@@ -9,32 +9,11 @@
 .jv-home-page > .jv-pagehead { padding-right: 44px; }
 .full-chat-main[data-home=true]:has(> .full-heading-actions .sync-state) .jv-home-page > .jv-pagehead { padding-right: 190px; }
 
-/* A real grid of 12 columns and fixed rows, so a saved layout looks the same every time and edit mode can draw the cells.
-   Activity cannot scroll, so it takes more rows when its tiles wrap in a narrow window (see the container rules below). */
-.jv-widgets { --jv-rowh: 72px; position: relative; isolation: isolate; grid-auto-rows: var(--jv-rowh); align-items: stretch; }
-.jv-widget { grid-row: span var(--rows); height: auto; }
-/* Free grid: each widget has its own place. The narrow rules below come later and return it to the flow. */
-.jv-widgets--free .jv-widget { grid-column: var(--x) / span var(--w, 4); grid-row: var(--y) / span var(--rows); }
-/* Edit mode shows the cells a widget snaps to when it is moved or resized, with two spare rows to grow into. */
-.is-editing .jv-widgets { padding-bottom: calc(2 * (var(--jv-rowh) + var(--jv-gap))); }
-.is-editing .jv-widgets::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; border-radius: var(--jv-r-tiny);
-  background: linear-gradient(90deg, color-mix(in srgb, var(--ink) 7%, transparent) calc(100% - var(--jv-gap)), transparent calc(100% - var(--jv-gap))) 0 0 / calc((100% + var(--jv-gap)) / 12) 100%;
-  -webkit-mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap)));
-  mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap))); }
-/* The grip sits in the middle of the header. */
-.jv-widget .jv-widget__grip { left: 50%; width: 28px; height: 16px; margin: -8px 0 0 -14px; }
-.jv-widget.is-moving { opacity: .6; box-shadow: 0 0 0 2px var(--focus), var(--shadow-float); }
-.is-dragging { user-select: none; } .is-dragging .jv-widget__grip { cursor: grabbing; }
-.jv-widget__grip { display: grid; place-items: center; padding: 0; border: 0; border-radius: 2px; background: none; touch-action: none; }
-.jv-widget__grip:focus-visible { opacity: 1; }
-.jv-home-page:not(.is-editing) .jv-widget__grip { pointer-events: none; opacity: 0 !important; }
-.jv-widget__size { padding: 0; border-top: 0; border-left: 0; background: none; touch-action: none; }
-.jv-widget__dim { display: inline-flex; }
+.jv-home-page.is-editing > .jv-dock { visibility: hidden; }
+.jv-home-page.is-editing .jv-home { padding-bottom: var(--space-4); }
 .jv-widget__name { width: min(220px, 40%); height: 22px; padding: 0 4px; margin: 0 -4px; border: 0; border-radius: var(--jv-r-tiny); outline: 0; background: var(--fill-field); box-shadow: 0 0 0 1px var(--focus); font-size: 13px; font-weight: 600; }
-.jv-hint { white-space: nowrap; }
 .is-editing .jv-widget .jv-panel__head .jv-sub { display: none; }
 .jv-note-line { padding: var(--space-3) var(--jv-pad); color: var(--ink-faint); font-size: 12px; }
-@container (max-width: 1340px) { .jv-hint { display: none; } }
 
 .jv-panel__foot .jv-link { color: var(--ink-muted); }
 .jv-home > .jv-empty { min-height: 280px; }
@@ -82,15 +61,15 @@ button.jv-note { width: 100%; border-width: 0 0 1px; border-style: solid; border
 .jv-wrap-text { white-space: normal; }
 
 
-/* Narrow windows: widgets take half the grid, then all of it. */
+/* Narrow reading views stack the widgets. Edit mode always shows their saved places. */
 @container (max-width: 1080px) {
-  .jv-home .jv-widget { grid-column: span max(var(--w, 4), 6); grid-row: span var(--rows); }
-  .jv-home .jv-widget--auto { grid-row: span max(var(--rows), 4); }
+  .jv-home-page:not(.is-editing) .jv-home .jv-widget { grid-column: span max(var(--w), 12); grid-row: span var(--rows); }
+  .jv-home-page:not(.is-editing) .jv-home .jv-widget--auto { grid-row: span max(var(--rows), 8); }
   .jv-hint { display: none; }
 }
 @container (max-width: 700px) {
-  .jv-home .jv-widget { grid-column: 1 / -1; }
-  .jv-home .jv-widget--auto { grid-row: span max(var(--rows), 7); }
+  .jv-home-page:not(.is-editing) .jv-home .jv-widget { grid-column: 1 / -1; }
+  .jv-home-page:not(.is-editing) .jv-home .jv-widget--auto { grid-row: span max(var(--rows), 14); }
 }
 
 

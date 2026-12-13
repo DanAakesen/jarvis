@@ -13,7 +13,7 @@ export interface WorkspaceGraphPayload {
 
 export interface WorkspaceItemRecord {
   readonly id: string;
-  readonly kind: WorkspaceItemKind;
+  readonly kind: Exclude<WorkspaceItemKind, 'research'>;
   readonly sourceId: string;
   readonly title: string;
   readonly promptSummary: string;
@@ -90,7 +90,8 @@ export class WorkspaceItemsStore {
     const parts = itemParts(record.id);
     const title = typeof record.title === 'string' ? oneLine(record.title) : '';
     const promptSummary = typeof record.promptSummary === 'string' ? oneLine(record.promptSummary) : '';
-    if (!ownerIdPattern.test(ownerObjectId) || parts.kind !== record.kind ||
+    // Existing reports can still be managed. Only current tools may create items.
+    if (!ownerIdPattern.test(ownerObjectId) || parts.kind === 'research' || parts.kind !== record.kind ||
         parts.sourceId !== record.sourceId || !ownerIdPattern.test(record.sourceId) ||
         !title || title.length > 200 || !promptSummary || promptSummary.length > 500 ||
         !Number.isFinite(Date.parse(record.createdAt)) || new Date(record.createdAt).toISOString() !== record.createdAt ||

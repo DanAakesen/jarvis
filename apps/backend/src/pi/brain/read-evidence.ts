@@ -49,7 +49,7 @@ export function withWakeReadEvidence(brain: PiBrainRun, tool: string, value: unk
     const row = item as Record<string, unknown>;
     if (typeof row.id !== 'string' || !row.id || row.id.length > 1024) return item;
     const id = /^[\w-]{1,120}$/u.test(row.id) ? row.id : createHash('sha256').update(row.id).digest('hex');
-    if (!mail) return cite(row, 'calendar', 'calendar-event:' + id, 'Primary calendar event', verifiedAt);
+    if (!mail) return cite(row, 'calendar', 'calendar-event:' + id, 'Personal calendar event', verifiedAt);
     if (typeof row.receivedDateTime !== 'string' || !Number.isFinite(Date.parse(row.receivedDateTime))) return item;
     return cite(row, 'mail', 'gmail-message:' + id, 'Gmail message', row.receivedDateTime);
   };

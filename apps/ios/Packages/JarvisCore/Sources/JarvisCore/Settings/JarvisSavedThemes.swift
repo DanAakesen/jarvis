@@ -71,18 +71,6 @@ public enum JarvisThemeLibrary {
         return builtInIDs.first { $0.rawValue == id }
     }
 
-    /// The `app-icon` value for a built-in theme. Blue is written as `blue`; a stored `violet` (older builds) reads
-    /// as Blue.
-    public static func iconSetting(_ theme: JarvisThemeID) -> String? {
-        theme == .custom ? nil : theme.rawValue
-    }
-
-    public static func normalizedIcon(_ value: String?) -> String? {
-        guard let value = value?.lowercased() else { return nil }
-        if value == "violet" { return "blue" }
-        return Self.builtIn(value)?.rawValue
-    }
-
     /// Reads `appearance.themes`, skipping malformed entries and anything past the limit.
     public static func themes(_ value: JarvisSettingsValue?) -> [JarvisSavedTheme] {
         guard case .array(let entries)? = value else { return [] }
@@ -110,9 +98,10 @@ public enum JarvisThemeLibrary {
     }
 
     /// Everything a selection writes in one save: `theme-id`, both colours explicitly and every other look value the
-    /// theme carries. Colours or an icon the theme lacks are the built-in theme's own, or Orange's for a saved
-    /// theme, so the flat keys never keep the previous theme's colour. Nil when the id is neither built in nor in the
-    /// list.
+    /// theme carries. Colours the theme lacks are the built-in theme's own, or Orange's for a saved theme, so the flat
+    /// keys never keep the previous theme's colour. The app has one icon: an `app-icon` a theme still carries (older
+    /// builds, the desktop) stays in the saved list but is never written or acted on. Nil when the id is neither built
+    /// in nor in the list.
     public static func selectionFields(_ id: String, themes: [JarvisSavedTheme]) -> [String: JarvisSettingsValue]? {
         let saved = entry(id, in: themes)
         let builtIn = Self.builtIn(id)
@@ -122,14 +111,9 @@ public enum JarvisThemeLibrary {
         if let pair = base.storedPair {
             fields["accent"] = .string(pair.primary)
             fields["accent-secondary"] = .string(pair.secondary)
-            if let icon = iconSetting(base) { fields["app-icon"] = .string(icon) }
         }
-        for (key, value) in saved?.values ?? [:] where value != .null || key == "card-glow-color" {
-            if key == "app-icon" {
-                if let icon = normalizedIcon(value.stringValue) { fields[key] = .string(icon) }
-            } else {
-                fields[key] = value
-            }
+        for (key, value) in saved?.values ?? [:] where key != "app-icon" && (value != .null || key == "card-glow-color") {
+            fields[key] = value
         }
         fields["theme-id"] = .string(saved?.id ?? builtIn?.rawValue ?? id)
         return fields

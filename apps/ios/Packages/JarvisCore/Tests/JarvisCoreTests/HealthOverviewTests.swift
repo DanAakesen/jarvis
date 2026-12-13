@@ -153,4 +153,45 @@ final class HealthOverviewTests: XCTestCase {
         XCTAssertEqual(partial.failure, .failed)
         XCTAssertFalse(partial.isStale)
     }
+
+    func testMealEstimateReadsBothAnswersAndRefusesAnythingElse() throws {
+        let body = Data(#"{"status":"estimated","estimate":{"name":"Rice and beans","mealType":"lunch","energyKcal":640,"proteinGrams":24.5,"carbsGrams":82,"fatGrams":18,"fiberGrams":9,"confidence":"estimate","captureMethod":"photo_estimate"}}"#.utf8)
+        guard case .estimated(let estimate) = try JarvisMealEstimateOutcome.parse(body) else { return XCTFail("no estimate") }
+        XCTAssertEqual(estimate.name, "Rice and beans")
+        XCTAssertEqual(estimate.proteinGrams, 24.5)
+        XCTAssertEqual(try JarvisMealEstimateOutcome.parse(Data(#"{"status":"could_not_estimate"}"#.utf8)), .couldNotEstimate)
+        XCTAssertThrowsError(try JarvisMealEstimateOutcome.parse(Data(#"{"status":"estimated"}"#.utf8)))
+        XCTAssertEqual(JarvisMealEstimateFailure(JarvisClientError.rateLimited(retryAfter: nil)), .busy)
+        XCTAssertEqual(JarvisMealEstimateFailure(JarvisClientError.networkFailure), .offline)
+        XCTAssertEqual(JarvisMealEstimateFailure(JarvisClientError.timedOut), .timedOut)
+    }
+
+    func testCorrectedEstimateSavesAsAPhotoEstimateWithOneKey() throws {
+        let estimate = JarvisMealPhotoEstimate(name: " Rice and beans ", mealType: "lunch", energyKcal: 640, proteinGrams: 24.5,
+                                               carbsGrams: 82, fatGrams: 18, fiberGrams: 9)
+        let key = UUID()
+        var draft = JarvisMealEstimateDraft(estimate: estimate, takenAt: Date(timeIntervalSince1970: 1_800_000_000), idempotencyKey: key)
+        XCTAssertEqual(draft.protein, "24.5")
+        XCTAssertEqual(draft.energy, "640")
+        draft.set(.energy, "700,5")
+        draft.set(.fiber, "")
+        draft.mealType = "dinner"
+        let meal = try XCTUnwrap(draft.meal())
+        XCTAssertEqual(meal, draft.meal(), "a retry sends the identical body")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(meal)) as? [String: Any])
+        XCTAssertEqual(json["captureMethod"] as? String, "photo_estimate")
+        XCTAssertEqual(json["confidence"] as? String, "estimate")
+        XCTAssertEqual(json["name"] as? String, "Rice and beans")
+        XCTAssertEqual(json["mealType"] as? String, "dinner")
+        XCTAssertEqual(json["energyKcal"] as? Double, 700.5)
+        XCTAssertEqual(json["carbsGrams"] as? Double, 82)
+        XCTAssertNil(json["fiberGrams"], "a blank macro is unknown, not zero")
+        XCTAssertEqual((json["idempotencyKey"] as? String).flatMap(UUID.init(uuidString:)), key)
+        draft.set(.energy, "0")
+        XCTAssertEqual(draft.invalidFields, [.energy])
+        XCTAssertNil(draft.meal())
+        // A plain Log meal still sends only its own fields.
+        let plain = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(JarvisManualMeal(energyKcal: 500))) as? [String: Any])
+        XCTAssertEqual(Set(plain.keys), ["idempotencyKey", "occurredAt", "energyKcal"])
+    }
 }

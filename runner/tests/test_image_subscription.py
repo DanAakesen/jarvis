@@ -31,7 +31,6 @@ def test_image_subscription_execution(monkeypatch, tmp_path, result):
     if not hasattr(app.os, "fchmod"):
         # Production containers are Linux. Windows test files inherit their directory ACLs.
         monkeypatch.setattr(app.os, "fchmod", lambda *_: None, raising=False)
-    monkeypatch.delenv("JARVIS_CODEX_TOOL_MODEL", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "unused-test-key")
     monkeypatch.setenv("CODEX_API_KEY", "unused-test-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://unused.invalid")

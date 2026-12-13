@@ -1,5 +1,6 @@
 import AVFoundation
 import JarvisCore
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -217,6 +218,9 @@ struct JarvisHealthNutritionTab: View {
     @State private var showingCamera = false
     @State private var captured: Data?
     @State private var captureError: String?
+    @State private var choosingPhotoSource = false
+    @State private var pickingPhoto = false
+    @State private var pickedPhoto: PhotosPickerItem?
 
     private var mealsKcal: Double { snapshot.meals.compactMap(\.kcal).reduce(0, +) }
     private var mealsProtein: Double { snapshot.meals.compactMap(\.protein).reduce(0, +) }
@@ -228,17 +232,46 @@ struct JarvisHealthNutritionTab: View {
             loggedDays
         }
         .fullScreenCover(isPresented: $showingCamera, onDismiss: {
-            if let captured { actions.photo?(captured); self.captured = nil }
+            if let captured { startScan(captured); self.captured = nil }
         }) {
             JarvisHealthMealCamera { photo in
                 captured = photo
                 showingCamera = false
             } failed: {
-                captureError = "The photo could not be attached. Try taking it again."
+                captureError = "The photo could not be used. Try taking it again."
                 showingCamera = false
             }
             .ignoresSafeArea()
         }
+        .photosPicker(isPresented: $pickingPhoto, selection: $pickedPhoto, matching: .images)
+        .onChange(of: pickedPhoto) { _, item in
+            guard let item else { return }
+            pickedPhoto = nil
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self) {
+                    startScan(data)
+                } else {
+                    captureError = "The photo could not be read. Choose another one."
+                }
+            }
+        }
+    }
+
+    private var canScan: Bool { snapshot.mealScan != nil && snapshot.client != nil }
+
+    private func startScan(_ photo: Data) {
+        guard let scan = snapshot.mealScan, let client = snapshot.client else { return }
+        captureError = nil
+        scan.start(photo, client: client)
+    }
+
+    /// What is left of today's allowance before a new meal; nil until today's energy is known.
+    private var kcalLeft: Double? {
+        let budget = snapshot.data.todayBudget?.kcal
+        guard budget != nil || mealsKnown else { return nil }
+        let eaten = budget?.eatenKcal ?? mealsKcal
+        let allowance = budget?.allowanceKcal ?? snapshot.goals.kcal
+        return allowance - eaten
     }
 
     private var mealsKnown: Bool {
@@ -305,11 +338,28 @@ struct JarvisHealthNutritionTab: View {
                 )
                 JarvisLabelledButton(
                     title: "Scan meal", systemImage: "camera", identifier: "health.nutrition.scan",
-                    isDisabled: actions.photo == nil, isFullWidth: true,
-                    hint: "Sends the photo to Jarvis in Chat", role: .standard
-                ) { Task { await openCamera() } }
+                    isDisabled: !canScan || snapshot.mealScan?.isLocked == true, isFullWidth: true,
+                    hint: canScan ? "Take or choose a photo; Jarvis estimates the meal for you to check"
+                        : JarvisHealthCopy(language: snapshot.language).text(.unavailable),
+                    role: .standard
+                ) { choosingPhotoSource = true }
+                // On the button, so the choice opens by it and within reach. On the whole tab it opened at the top
+                // of the screen, pointing at the middle of the tab (build 188).
+                .confirmationDialog("Scan meal", isPresented: $choosingPhotoSource, titleVisibility: .hidden) {
+                    Button("Take a photo") { Task { await openCamera() } }
+                    Button("Choose a photo") { pickingPhoto = true }
+                    Button("Cancel", role: .cancel) {}
+                }
             }
-            JarvisHealthNote(text: "A scan sends the photo to Jarvis in Chat. A calorie estimate on this screen is not available yet.")
+            if let scan = snapshot.mealScan, let client = snapshot.client, scan.isOpen {
+                JarvisMealScanSection(
+                    scan: scan, client: client, format: format, kcalLeft: kcalLeft,
+                    onAskJarvis: actions.photo, onLogByHand: actions.logMeal, onSaved: actions.mealSaved
+                )
+                JarvisDivider()
+            } else if let notice = snapshot.mealScan?.notice {
+                Text(notice).jarvisType(.bodySmall).foregroundStyle(palette.critical)
+            }
             if let receipt = snapshot.mealReceipt {
                 Text("\(format.number(receipt)) kcal logged").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
                     .accessibilityIdentifier("health.nutrition.saved")

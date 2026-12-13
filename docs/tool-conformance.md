@@ -21,19 +21,19 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 176 |
+| Registered tools | 173 |
 | Visible to chat and voice | 159 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
-| Legacy confirmation endpoints (HTTP only, not advertised) | 9 |
-| Static contract ok | 176 |
+| Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
+| Static contract ok | 173 |
 | Discoverable, top 3 | 167 |
 | Discoverable, listed (callable by name) | 0 |
 | Callable: ok | 165 |
 | Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
-| Callable: not advertised (legacy) | 9 |
+| Callable: not advertised (legacy) | 6 |
 | Callable: skipped | 2 |
 
 ## The 15 largest schemas
@@ -92,7 +92,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `calendar_next_event` | google | chat and voice | unclassified | ok | "when is my next meeting" (en, #1) | ok (3 calls) | 53 |  |
 | `calendar_today_agenda` | google | chat and voice | unclassified | ok | "what is on my calendar today" (en, #1) | ok | 16 |  |
 | `calendar_update_event` | google | chat and voice | action | ok | "change my recurring calendar meeting to every other week" (en, #1) | ok (4 calls, 2 typed refusals or failures proven) | 287 |  |
-| `cancel_job` | core | chat and voice | action | ok | "stop the research job" (en, #1) | ok (2 calls) | 44 |  |
+| `cancel_job` | core | chat and voice | action | ok | "stop the background job" (en, #1) | ok (2 calls) | 44 |  |
 | `cancel_task` | factory | chat and voice | action | ok | "cancel the worker task" (en, #1) | ok | 39 |  |
 | `checks_list` | factory | chat and voice | unclassified | ok | "Read check runs and GitHub Actions workflow run IDs for a commit or p…" (derived, #2) | ok (2 calls) | 102 |  |
 | `ci_log` | factory | chat and voice | unclassified | ok | "Read a failed GitHub Actions job log tail after removing tokens and s…" (derived, #1) | ok (2 calls) | 107 |  |
@@ -112,10 +112,10 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `folio_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #1) | ok (3 calls) | 53 |  |
 | `get_current_location` | core | chat and voice | read | ok | "where am I" (en, #1) | ok | 16 |  |
 | `get_deployment_status` | factory | chat and voice | unclassified | ok | "what is the deployment status" (en, #1) | ok | 41 |  |
-| `get_job` | core | chat and voice | unclassified | ok | "Get a background job by jobId, including its bounded step history, fa…" (derived, #1) | ok (2 calls) | 50 |  |
+| `get_job` | core | chat and voice | unclassified | ok | "how is the background job going" (en, #2) | ok (2 calls) | 50 |  |
 | `get_pending_issue` | factory | HTTP only (legacy) | unclassified | ok | n/a | not advertised | 16 | kept for cached clients; the door refuses it |
 | `get_release` | factory | chat and voice | unclassified | ok | "what is the deployment status" (en, #2) | ok | 41 |  |
-| `get_settings` | core | chat and voice | unclassified | ok | "gå til indstillinger" (da, #3) | ok (5 calls) | 59 |  |
+| `get_settings` | core | chat and voice | unclassified | ok | "gå til indstillinger" (da, #3) | ok (5 calls) | 57 |  |
 | `get_status_summary` | core | chat and voice | unclassified | ok | "is everything working" (en, #2) | ok | 16 |  |
 | `get_system_health` | core | chat and voice | unclassified | ok | "is everything working" (en, #3) | ok | 35 |  |
 | `get_task` | factory | chat and voice | read | ok | "how is the worker doing on task 5" (en, #3) | ok (2 calls) | 69 |  |
@@ -137,7 +137,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `health_show` | health | chat and voice | unclassified | ok | "show me a chart of my sleep" (en, #2) | ok (10 calls, 1 typed refusals or failures proven) | 498 |  |
 | `health_summary` | health | chat and voice | unclassified | ok | "give me a health overview" (en, #1) | ok (3 calls) | 268 |  |
 | `image_generation` | workspace | chat and voice | action | ok | "generate an image of a red bicycle" (en, #1) | ok | 40 |  |
-| `inbox_capture` | notes | chat and voice | action | ok | "save this idea for later" (en, #1) | ok (3 calls) | 77 |  |
+| `inbox_capture` | notes | chat and voice | action | ok | "save this idea for later" (en, #1) | ok (2 calls) | 77 |  |
 | `inbox_close` | notes | chat and voice | action | ok | "Close one inbox item because Dan said so: done, binned, handed over (…" (derived, #1) | ok | 62 |  |
 | `inbox_items` | notes | chat and voice | read | ok | "what is in my inbox" (en, #3) | ok (4 calls) | 78 |  |
 | `inbox_trail` | pi | background wake | action | ok | "Add one dated line to an inbox item's trail, for example that I nudge…" (derived, #1) | ok | 49 |  |
@@ -166,7 +166,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `memory_remember` | notes | chat and voice | action | ok | "remember that I prefer my coffee black" (en, #1) | ok (3 calls) | 85 |  |
 | `memory_search` | notes | chat and voice | read | ok | "what do you remember about my sister" (en, #2) | ok (2 calls) | 35 |  |
 | `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 444 |  |
-| `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls) | 1305 |  |
+| `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 1305 |  |
 | `pause_task` | factory | chat and voice | action | ok | "pause task 5" (en, #1) | ok | 39 |  |
 | `pc_act` | pc | chat and voice | action | ok | "click the Run button in VS Code" (en, #2) | ok (2 calls) | 35 |  |
 | `pc_active_window` | pc | chat and voice | unclassified | ok | "what is the active window on my pc" (en, #1) | ok | 16 |  |
@@ -200,9 +200,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `repo_overview` | factory | chat and voice | unclassified | ok | "Read a repository README excerpt, top-level tree, and key documentati…" (derived, #2) | ok (2 calls) | 76 |  |
 | `repo_read` | factory | chat and voice | unclassified | ok | "read repository file" (en, #2) | ok (2 calls) | 125 |  |
 | `repo_search` | factory | chat and voice | unclassified | ok | "Search code in one repository and return up to 20 matching line snipp…" (derived, #1) | ok (3 calls) | 172 |  |
-| `research` | workspace | HTTP only (legacy) | action | ok | n/a | not advertised | 60 | kept for cached clients; the door refuses it |
 | `resume_task` | factory | chat and voice | action | ok | "Continue an existing Software Factory task" (derived, #3) | ok | 39 |  |
-| `retry_job` | workspace | HTTP only (legacy) | action | ok | n/a | not advertised | 50 | kept for cached clients; the door refuses it |
 | `retry_task` | factory | chat and voice | action | ok | "Retry an eligible task that failed before sandbox work began" (derived, #1) | ok | 39 |  |
 | `search_web` | workspace | chat and voice | read | ok | "research the best noise cancelling headphones" (en, #1) | ok | 158 |  |
 | `search_x` | pi | chat and voice | read | ok | "search recent public posts on X for model releases" (en, #1) | ok | 53 |  |
@@ -236,7 +234,6 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `watch_stop` | pi | chat and voice | action | ok | "stop watching the flight price" (en, #1) | ok (2 calls) | 51 |  |
 | `watch_update` | pi | chat and voice | action | ok | "check the price less often" (en, #1) | ok (2 calls) | 109 |  |
 | `weather` | workspace | chat and voice | action | ok | "what is the weather in Aarhus tomorrow" (en, #1) | ok (4 calls) | 61 |  |
-| `web_research` | workspace | HTTP only (legacy) | unclassified | ok | n/a | not advertised | 35 | kept for cached clients; the door refuses it |
 | `workspace_command` | core | chat and voice | unclassified | ok | "open the workspace" (en, #3) | ok (27 calls) | 12597 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `workspaces_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #2) | ok (4 calls) | 105 |  |
 | `workspaces_open` | workspace | chat and voice | unclassified | ok | "open the workspace" (en, #2) | ok (4 calls) | 77 |  |

@@ -12,6 +12,10 @@ struct ContentView: View {
     @StateObject private var healthSyncModel = JarvisHealthSyncModel()
     @Namespace private var carryOver
     @State private var chatHandoff: JarvisChatHandoff?
+    /// Dictate lives above Home so a capture still answers after the owner leaves Home and comes back.
+    @State private var dictateCapture = JarvisDictateCapture()
+    @StateObject private var captureDictation = ChatDictation()
+    @State private var dictateRequested = false
     @State private var openSwipeRow: JarvisOpenSwipeRow?
     @State private var openingProactiveItemID: String?
     @State private var proactiveOpenError: String?
@@ -250,6 +254,8 @@ struct ContentView: View {
             guard let url = opened?.url, let destination = JarvisWidgetLink.destination(for: url) else { return }
             // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
             if destination == .notes { notesSelectedTab = .tasks }
+            // The Dictate widget and control open Home already listening.
+            if JarvisWidgetLink.startsDictate(url) { dictateRequested = true }
             navigate(to: destination)
         }
     }
@@ -514,7 +520,11 @@ struct ContentView: View {
                     notesSelectedTab = .tasks
                     navigate(to: .notes)
                 },
-                onSyncAppleHealth: refreshAppleHealth
+                onSyncAppleHealth: refreshAppleHealth,
+                capture: dictateCapture,
+                captureDictation: captureDictation,
+                startCapture: $dictateRequested,
+                onOpenChat: { navigate(to: .chat) }
             )
         } else if destination == .calendar {
             JarvisCalendarPage(

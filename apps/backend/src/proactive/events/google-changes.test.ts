@@ -8,10 +8,11 @@ import { createGoogleChanges } from './google-changes.js';
 import { groupKey } from './priority/signals.js';
 import { isOwnerEvent, type ProactiveEventInput } from './types.js';
 import type { SettingsStore } from '../../core/settings.js';
-import { WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../../google/calendar-mirror.js';
+import { mirrorEmailHash, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../../google/calendar-mirror.js';
 import { workDeclinedRule } from '../../pi/brain/wake.js';
 
-function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<string, unknown>>) {
+const primary = { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' };
+function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<string, unknown>>, calendars: Record<string, unknown>[] = [primary]) {
   const positions = new Map<string, { revision: number; position: GoogleChangePosition }>();
   const items = new Map<string, Map<string, GoogleChangeSnapshot>>();
   const store: GoogleChangeStore = {
@@ -29,13 +30,31 @@ function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<st
   const events: ProactiveEventInput[] = [];
   const enqueue = vi.fn(async (e: ProactiveEventInput) => { events.push(e); });
   const warn = vi.fn();
-  const google = { async openReadSession() { return { cacheKey: 'fixture', grantKey: 'fixture-grant', get: async (path: string) => get(new URL(path, 'https://example.test')) }; },
+  const google = { async openReadSession() { return { cacheKey: 'fixture', grantKey: 'fixture-grant', get: async (path: string) =>
+    path.startsWith('/users/me/calendarList?') ? { items: calendars } : get(new URL(path, 'https://example.test')) }; },
     request: async (_api: string, path: string) => get(new URL(path, 'https://example.test')) };
   const options = { store, google, sink: { enqueue }, now: () => new Date('2026-12-07T12:00Z'), warn };
   return { positions, items, events, warn, enqueue, google, poll: (source: 'mail' | 'calendar') =>
     createGoogleChanges(options)(source, 'initial', new AbortController().signal) };
 }
 describe('Google proactive synchronization', () => {
+  it('keeps separate checkpoints, coalesces a copied change and qualifies secondary IDs', async () => {
+    const f = fixture(path => {
+      const secondary = !path.pathname.includes('/primary/');
+      const cursor = secondary ? 'other' : 'main';
+      const sync = path.searchParams.get('syncToken');
+      if (sync) expect(sync).toBe(cursor);
+      return { nextSyncToken: cursor, items: sync ? [
+        { id: cursor, iCalUID: 'copied', etag: cursor, summary: 'Shared appointment' },
+        ...(secondary ? [{ id: 'same', etag: 'v1', summary: 'Visit' }] : []),
+      ] : [] };
+    }, [primary, { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' }]);
+    await f.poll('calendar');
+    await f.poll('calendar');
+    expect(f.positions.size).toBe(2);
+    expect(f.events.map(e => e.detail?.eventId)).toEqual(['main', expect.stringMatching(/^pc_.*_same$/u)]);
+  });
+
   it('pins primary sync to the same grant across token expiry and isolates a reconnected account', async () => {
     let ms = 0;
     let grant = 'first-account-fixture';
@@ -166,7 +185,7 @@ describe('Google proactive synchronization', () => {
     expect(f.events.filter(e => e.kind === 'message.new').every(e => e.signals?.group === groupKey('t'))).toBe(true);
   });
 
-  it('only reads primary calendar changes, including future moves and sparse cancellations', async () => {
+  it('reads primary calendar changes, including future moves and sparse cancellations', async () => {
     let invalid = false;
     const requested: string[] = [];
     const f = fixture(path => {
@@ -273,7 +292,9 @@ describe('Google proactive synchronization', () => {
 
   it('mirrors eligible upcoming events on calendar sync, stays silent on add/accept/tentative, and wakes once on work decline', async () => {
     const mirrorEmail = 'work@example.com';
+    let retiring: string[] = [];
     const settingsStore: SettingsStore = {
+      readInternal: async () => JSON.stringify({ pendingEmails: retiring }),
       read: async () => ({
         [WORK_MIRROR_EMAIL_KEY]: JSON.stringify(mirrorEmail),
         [WORK_MIRROR_PRIVATE_KEY]: 'true',
@@ -317,6 +338,8 @@ describe('Google proactive synchronization', () => {
       { nextSyncToken: 't5', items: [{ ...baseEvent, etag: 'v5', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'declined' }] }] },
       // Repeated sync while still declined: does not re-emit event.work_declined.
       { nextSyncToken: 't6', items: [{ ...baseEvent, etag: 'v6', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'declined' }] }] },
+      // An older event had the attendee and has no provenance marker. The owner removes it in Google.
+      { nextSyncToken: 'removed', items: [{ ...baseEvent, etag: 'removed', attendees: [guestWithDetails] }] },
       // Opt-out of previously mirrored event (mirror attendee removed + jarvisWorkMirror=off): sync must not re-mirror it.
       { nextSyncToken: 't7', items: [{ ...baseEvent, etag: 'v7', visibility: 'private', attendees: [guestWithDetails], extendedProperties: { private: { jarvisWorkMirror: 'off' } } }] },
     ];
@@ -344,6 +367,7 @@ describe('Google proactive synchronization', () => {
           cacheKey: 'fixture',
           grantKey: 'fixture-grant',
           get: async (path: string) => {
+            if (path.startsWith('/users/me/calendarList?')) throw new GoogleApiError('forbidden', 403);
             syncFields = new URL('https://g.test' + path).searchParams.get('fields') ?? '';
             return syncResponses[step++]!;
           },
@@ -367,7 +391,8 @@ describe('Google proactive synchronization', () => {
     expect(syncFields).toContain('extendedProperties(private)');
     expect(patches).toEqual([{
       path: '/calendars/primary/events/dentist?sendUpdates=all',
-      body: { attendees: [guestWithDetails, { email: mirrorEmail }], visibility: 'private' },
+      body: { attendees: [guestWithDetails, { email: mirrorEmail }], visibility: 'private',
+        extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(mirrorEmail) } } },
     }]);
     expect(warn).not.toHaveBeenCalledWith('calendar', 'work_mirror_failed');
     events.length = 0;
@@ -393,8 +418,44 @@ describe('Google proactive synchronization', () => {
     await poll('calendar', 'initial', new AbortController().signal);
     expect(events.filter((e) => e.kind === 'event.work_declined')).toHaveLength(0);
 
-    // Sync after opting out the previously mirrored event does not re-mirror it.
+    // A manual removal becomes a private opt-out without changing guests or notifying them.
     await poll('calendar', 'initial', new AbortController().signal);
-    expect(patches).toHaveLength(1);
+    expect(patches[1]).toEqual({ path: '/calendars/primary/events/dentist?sendUpdates=none',
+      body: { extendedProperties: { private: { jarvisWorkMirror: 'off' } } } });
+    await poll('calendar', 'initial', new AbortController().signal);
+    expect(patches).toHaveLength(2);
+
+    // Prior snapshots still show a guest when Free or a quick off/on removes the invitation.
+    const invite = { email: mirrorEmail };
+    const seen = { ...baseEvent, etag: 'seen', attendees: [invite] };
+    const cleared = { ...baseEvent, attendees: [], extendedProperties: { private: { jarvisWorkMirror: 'cleared' } } };
+    const sync = async (...items: unknown[]) => {
+      syncResponses.push({ nextSyncToken: 'next-' + step, items });
+      await poll('calendar', 'initial', new AbortController().signal);
+    };
+    await sync(seen, { ...seen, id: 'toggle' });
+    await sync({ ...baseEvent, etag: 'free', transparency: 'transparent', attendees: [] },
+      { ...cleared, id: 'toggle', etag: 'cleaned' });
+    expect(patches.slice(2)).toEqual([expect.objectContaining({ path: '/calendars/primary/events/toggle?sendUpdates=all' })]);
+    await sync({ ...cleared, etag: 'busy', transparency: 'opaque' });
+    expect(patches[3]?.body).toMatchObject({ attendees: [invite] });
+
+    // A hand-add after Free leaves the cleared mark. Seeing that guest again makes a later removal an opt-out.
+    await sync({ ...cleared, etag: 'free-again', transparency: 'transparent' });
+    await sync({ ...cleared, etag: 'manual', attendees: [invite] });
+    await sync({ ...cleared, etag: 'manual-removal' });
+    expect(patches.slice(4)).toEqual([{ path: '/calendars/primary/events/dentist?sendUpdates=none',
+      body: { extendedProperties: { private: { jarvisWorkMirror: 'off' } } } }]);
+
+    // The old proof blocks adding the new address only until cleanup finishes.
+    const other = 'retiring@example.test';
+    const swap = { ...baseEvent, id: 'swap', etag: 'pending', attendees: [{ email: other }],
+      extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(other) } } };
+    retiring = [other];
+    await sync(swap);
+    expect(patches).toHaveLength(5);
+    retiring = [];
+    await sync({ ...swap, etag: 'later' });
+    expect(patches[5]?.body).toMatchObject({ attendees: [{ email: other }, invite] });
   });
 });

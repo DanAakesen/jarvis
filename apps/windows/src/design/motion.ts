@@ -30,5 +30,9 @@ export function tick(box: HTMLElement, completing: boolean, done: () => void) {
   if (row?.classList.contains("is-ticking")) return;
   if (!completing || !row || still()) { done(); return; }
   row.classList.add("is-ticking");
-  window.setTimeout(() => { done(); window.setTimeout(() => row.classList.remove("is-ticking"), 500); }, 520);
+  const length = 390 * (Number(getComputedStyle(row).getPropertyValue("--jv-motion")) || 1);
+  window.setTimeout(() => {
+    done();
+    window.setTimeout(() => row.classList.remove("is-ticking"), 450);
+  }, length);
 }

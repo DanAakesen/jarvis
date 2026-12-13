@@ -8,7 +8,7 @@ it('retires the legacy tone, Style, and modeInstructions fields on /agent/settin
   const personality = { responseStyle: defaultSettings.personality.responseStyle };
   const check = (value: unknown) => checkAgentContract([], async () => ({
     ...defaultSettings, personality: value,
-    research: { timeoutSeconds: 30 }, capabilityInstructions: '',
+    capabilityInstructions: '',
   }));
   expect(await check(personality)).toEqual({ status: 'ok' });
   expect(await check({ ...personality, tone: 'direct' })).toMatchObject({ status: 'down' });
@@ -21,7 +21,7 @@ it('checks the Soul against the same Unicode limit the owner can save', async ()
     ...defaultSettings,
     personality: { responseStyle: defaultSettings.personality.responseStyle },
     identity: { description },
-    research: { timeoutSeconds: 30 }, capabilityInstructions: '',
+    capabilityInstructions: '',
   }));
   expect(await check('🌍'.repeat(3_000))).toEqual({ status: 'ok' });
   expect(await check('a'.repeat(3_001))).toMatchObject({ status: 'down' });

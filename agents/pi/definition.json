@@ -13,7 +13,13 @@
     "tokenEnv": "PI_GITHUB_TOKEN",
     "legacyConnection": "jarvis-pi-github"
   },
-  "builtinTools": "enabled",
+  "builtinTools": {
+    "web": false,
+    "subagents": false,
+    "shell": false,
+    "filesystem_read": false,
+    "filesystem_write": false
+  },
   "skills": [
     "jarvis-inbox-triage",
     "jarvis-workers",

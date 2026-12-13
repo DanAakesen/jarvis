@@ -13,7 +13,10 @@ import {
   isWorkMirrorOptedOut,
   mirrorVisibilityField,
   readWorkMirrorSettingsSafe,
-  withMirrorAttendee,
+  addedMirrorInvitation,
+  mirrorInvitation,
+  pendingMirrorSwap,
+  WORK_MIRROR_CLEARED,
   withoutMirrorAttendee,
   withSendUpdates,
   withWorkMirrorExtendedProperty,
@@ -22,7 +25,7 @@ import {
   WORK_MIRROR_OPT_OUT_VALUE,
   type PrimaryCalendarResolver,
 } from './calendar-mirror.js';
-import { alignRecurrenceKind, calendarIdPattern, endSeries, eventsPath, laterRecurrence, readSplit, SeriesRefusal } from './calendar-series.js';
+import { alignRecurrenceKind, calendarIdPattern, endSeries, eventsPath, matchesReplacement, readSplit, replacementRecurrence, SeriesRefusal } from './calendar-series.js';
 
 interface Reminders { useDefault?: boolean; minutes?: number[] }
 
@@ -196,7 +199,7 @@ export function registerCalendarEdits(
         ? {
           ...body,
           id: request.body.id,
-          attendees: withMirrorAttendee(body.attendees, mirrorEmail!),
+          ...mirrorInvitation(body, mirrorEmail!),
           ...mirrorVisibilityField(body, mirror.privateVisibility),
         }
         : { ...body, id: request.body.id };
@@ -261,19 +264,12 @@ export function registerCalendarEdits(
           return reply.code(400).send({ error: WORK_MIRROR_FREE_REFUSAL });
         }
         const zone = (split.master.start as { timeZone?: unknown } | undefined)?.timeZone;
-        const timeZone = typeof zone === 'string' && zone !== 'UTC' ? zone : defaultTimeZone;
-        const wasAllDay = typeof (split.master.start as { date?: unknown } | undefined)?.date === 'string';
+        const timeZone = typeof zone === 'string' && zone ? zone : defaultTimeZone;
         if (!request.body.allDay) {
           body.start = { ...(body.start as object), timeZone };
           body.end = { ...(body.end as object), timeZone };
         }
-        const rawLater = request.body.recurrence !== undefined ? request.body.recurrence
-          : [...laterRecurrence(split.recurrence, split.splitDay, split.remainingCount), ...split.deleted];
-        const masterTimedStart = typeof (split.master.start as { dateTime?: unknown } | undefined)?.dateTime === 'string'
-          ? (split.master.start as { dateTime: string }).dateTime : undefined;
-        const later = request.body.recurrence === undefined && rawLater.length && wasAllDay !== request.body.allDay
-          ? alignRecurrenceKind(rawLater, request.body.allDay, timeZone, request.body.allDay ? masterTimedStart : request.body.start)
-          : rawLater;
+        const later = replacementRecurrence(split, request.body, timeZone);
         if (later.length) body.recurrence = later; else delete body.recurrence;
         const note = (split.instance.extendedProperties as { private?: Record<string, unknown> } | undefined)?.private?.[noteProperty];
         for (const [key, value] of Object.entries({
@@ -293,7 +289,7 @@ export function registerCalendarEdits(
           canMirrorNewEvent(body, now(), timeZone, request.body.calendarId, primaryCalendarId),
         );
         if (shouldMirrorNew) {
-          body.attendees = withMirrorAttendee(body.attendees, mirrorEmail!);
+          Object.assign(body, mirrorInvitation(body, mirrorEmail!));
           const visibility = split.instance.visibility ?? split.master.visibility;
           Object.assign(body, mirrorVisibilityField({ visibility }, mirror!.privateVisibility));
         }
@@ -304,6 +300,12 @@ export function registerCalendarEdits(
           });
         } catch (error) {
           if (!(error instanceof GoogleApiError) || error.statusCode !== 409) throw error;
+          const saved = await google.request('calendar', collection + '/' + split.newId, { signal });
+          if (saved.id !== split.newId || !matchesReplacement(saved, body)) {
+            const reason = saved.status === 'cancelled' ? 'The later series was cancelled.'
+              : 'The later series has different details. Check the calendar for overlapping dates.';
+            return reply.code(409).send({ error: reason + ' The original is unchanged. Change one occurrence or the whole series instead.' });
+          }
         }
         const endOptions = mirrorEmail &&
           (hasMirrorAttendee(split.master, mirrorEmail) || hasMirrorAttendee(split.instance, mirrorEmail))
@@ -378,16 +380,18 @@ export function registerCalendarEdits(
       let sendUpdates: 'all' | undefined;
       if (mirrorEmail) {
         const alreadyMirrored = hasMirrorAttendee(existing, mirrorEmail);
-        if ((effectiveFree || optedOut) && alreadyMirrored && isOwnerOrganised(existing)) {
+        if ((effectiveFree || optedOut) && alreadyMirrored && isOwnerOrganised(existing) &&
+            (request.body.workMirror === false || addedMirrorInvitation(existing, mirrorEmail))) {
           body.attendees = withoutMirrorAttendee(existing.attendees, mirrorEmail);
+          if (!optedOut) body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_CLEARED);
           sendUpdates = 'all';
-        } else if (!alreadyMirrored && !optedOut && canMirrorExistingEvent(
+        } else if (!alreadyMirrored && !optedOut && !pendingMirrorSwap(existing, mirror!.retiringEmails) && canMirrorExistingEvent(
           { ...existing, ...body, extendedProperties: undefined },
           now(),
           defaultTimeZone,
           { calendarId: request.body.calendarId, primaryCalendarId, allowOccurrence: request.body.workMirror === true },
         )) {
-          body.attendees = withMirrorAttendee(existing.attendees, mirrorEmail);
+          Object.assign(body, mirrorInvitation({ ...body, attendees: existing.attendees }, mirrorEmail));
           Object.assign(body, mirrorVisibilityField(existing, mirror!.privateVisibility));
           sendUpdates = 'all';
         } else if (alreadyMirrored && !effectiveFree && !optedOut) {

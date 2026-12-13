@@ -9,21 +9,21 @@
 .jv-usage-page .jv-seg button:disabled { opacity: .45; cursor: not-allowed; }
 
 /* The figures wrap to more rows when the page is narrow. Each cell draws its own left and top hairline; the panel clips the outer ones. */
-.jv-usage-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(172px, 1fr)); }
+.jv-usage-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); }
 .jv-usage-kpis > .jv-kpi { box-shadow: -1px 0 0 var(--line), 0 -1px 0 var(--line); }
 .jv-usage-kpis .jv-kpi__foot span { overflow: hidden; text-overflow: ellipsis; }
 
 .jv-usage-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--jv-gap); }
-.jv-usage-grid > .jv-panel { grid-column: span 12; }
-.jv-usage-grid > .is-chart { grid-column: span 8; height: 344px; } .jv-usage-grid > .is-side { grid-column: span 4; height: 344px; }
-.jv-usage-grid > .is-flow { grid-column: span 7; height: 344px; } .jv-usage-grid > .is-models { grid-column: span 5; height: 344px; }
-.jv-usage-grid > .is-meters { grid-column: span 7; height: 300px; } .jv-usage-grid > .is-tools { grid-column: span 5; height: 300px; }
-.jv-usage-grid > .is-activity { max-height: 460px; }
+.jv-usage-grid:not(.is-custom) > .jv-panel-slot > .jv-panel { grid-column: span 12; }
+.jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-chart { grid-column: span 8; height: 344px; } .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-side { grid-column: span 4; height: 344px; }
+.jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-flow { grid-column: span 7; height: 344px; } .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-models { grid-column: span 5; height: 344px; }
+.jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-meters { grid-column: span 7; height: 300px; } .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-tools { grid-column: span 5; height: 300px; }
+.jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-activity { max-height: 460px; }
 .jv-usage-grid .is-chart .jv-panel__head { flex-wrap: wrap; padding-block: 6px; }
 .jv-usage-grid .jv-sub { overflow: hidden; text-overflow: ellipsis; }
 @container (max-width: 1080px) {
-  .jv-usage-grid > .jv-panel { grid-column: span 12; }
-  .jv-usage-grid > .is-chart { height: auto; }
+  .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .jv-panel { grid-column: span 12; }
+  .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-chart { height: auto; }
 }
 
 .jv-usage-page .jv-table .jv-key { display: inline-block; margin-right: 7px; }
@@ -43,3 +43,13 @@
 .jv-flow__n { font-weight: 600; } .jv-flow__v { fill: var(--ink-muted); }
 html[data-motion=reduced] .jv-flow__l { transition: none; }
 @media (prefers-reduced-motion: reduce) { .jv-flow__l { transition: none; } }
+
+.jv-usage-grid.is-custom .jv-usage-kpis { overflow: auto; flex: 1; }
+.jv-usage-grid.is-custom .jv-panel__body { overflow: auto; }
+.jv-usage-grid.is-custom .jv-panel__head { flex-wrap: wrap; padding-block: var(--space-1); }
+.jv-usage-grid.is-custom .jv-panel__head .jv-seg { max-width: 100%; overflow-x: auto; }
+.jv-usage-grid.is-custom .jv-panel__head h3 { overflow: hidden; text-overflow: ellipsis; }
+.jv-usage-grid .is-chart .jv-plot, .jv-usage-grid .is-flow .jv-plot { flex: 1; min-height: 140px; }
+.jv-usage-grid .is-flow .jv-plot { min-width: 520px; }
+.jv-usage-grid .jv-plot > .jv-svg { position: absolute; inset: 0; }
+@container (max-width: 1080px) { .jv-usage-grid:not(.is-custom) .is-chart .jv-plot { min-height: 232px; } }

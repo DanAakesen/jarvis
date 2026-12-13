@@ -492,16 +492,26 @@ extension JarvisNotePageView {
     var propertiesInfo: JarvisNotePropertiesInfo {
         let connections = baseline.flatMap { note in graph.map { JarvisNoteLinks.connections(of: note.path, in: $0) } }
         let words = bodyText.split(whereSeparator: \.isWhitespace).count
-        let edited = baseline.flatMap { note in graph?.nodes.first(where: { $0.path == note.path })?.updatedAt }
+        let edited = baseline?.updatedAt
+            ?? baseline.flatMap { note in graph?.nodes.first(where: { $0.path == note.path })?.updatedAt }
+        let bytes = baseline?.size.map { " \u{00B7} " + ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? ""
         return JarvisNotePropertiesInfo(
             folder: folder.isEmpty ? copy.vaultRoot : folder.replacingOccurrences(of: "/", with: " / "),
             file: baseline?.path.split(separator: "/").last.map(String.init),
+            created: baseline?.createdAt.flatMap(JarvisNotesGrouping.date).map(Self.createdText),
             edited: edited.map { JarvisNotesGrouping.stamp($0) },
-            size: "\(words) words \u{00B7} \(bodyText.count) characters",
+            size: "\(words) words \u{00B7} \(bodyText.count) characters" + bytes,
+            tags: JarvisNoteTags.tags(in: parts.head + "\n" + bodyText),
             linksTo: connections?.outgoing.map(\.title) ?? [],
             linkedFrom: connections?.incoming.map(\.title) ?? [],
             graphKnown: graph != nil
         )
+    }
+
+    /// "2 Dec 2026, 14:05": when the note was made, in full.
+    static func createdText(_ date: Date) -> String {
+        date.formatted(.dateTime.day().month(.abbreviated).year().hour(.twoDigits(amPM: .omitted)).minute()
+            .locale(Locale(identifier: "en_GB")))
     }
 }
 

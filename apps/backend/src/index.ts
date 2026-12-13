@@ -177,11 +177,11 @@ import { createInboxStore } from './inbox/store.js';
 import { createSqlOperationalDocuments } from './database/operational-documents.js';
 import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
-import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
+import { BudgetCheckError, createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
 import { createAzureCostReader } from './operations/azure-cost.js';
 import { createGitHubBillingReader } from './operations/github-billing.js';
 import { createUsageBilling } from './core/usage-billing.js';
-import { createGoogleApiClient } from './google/api-client.js';
+import { createGoogleApiClient, type GoogleApiClient } from './google/api-client.js';
 import { createWorkCalendarMirrorRunner, workMirrorNeedsBackfill } from './google/calendar-mirror.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
 import { vaultCredentials } from './icloud/credentials.js';
@@ -194,12 +194,8 @@ import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
 import { chooseMealPhotoModel, createMealPhotoEstimator } from './health/nutrition/photo-estimate.js';
 import { createScreenVisionModule, ScreenVisionService } from './vision/screen.js';
 import { createVisionWatchModule, VisionWatchService } from './vision/watch.js';
-import { createWebResearchModule } from './core/web-research.js';
 import { createMemoryWebSearchStore, createTavilyProvider, createWebSearchModule } from './core/web-search.js';
 import { createWebSearchStore } from './database/web-search-store.js';
-import { createResearchSmokeProbe, researchSmokeFailureReason } from './core/research-smoke.js';
-import { createHtmlResearchModule } from './core/research.js';
-import { HtmlArtifactStore } from './database/html-artifact-store.js';
 import { createConfirmationStore } from './database/confirmation-store.js';
 import { createOwnerInteractionService } from './core/owner-interactions.js';
 import { createAzureWatchTranscriber, SPEECH_AUTH_SCOPE } from './voice/watch-transcription.js';
@@ -238,6 +234,8 @@ import {
 } from './push/approval-notifications.js';
 import { createReplyNotificationWorker } from './push/reply-notifications.js';
 import { registerPushRoutes } from './push/routes.js';
+import { createReminderActions } from './database/reminder-actions.js';
+import { registerReminderActions } from './proactive/reminder-actions.js';
 import { createAutomaticReminderReceipts } from './database/automatic-reminder-receipts.js';
 import { createNativeProactiveDelivery } from './proactive/native-delivery.js';
 import { createSystemPushSender } from './proactive/push-delivery.js';
@@ -343,7 +341,6 @@ try {
   const settingsStore = database ? createSettingsStore(database.pool) : undefined;
   const readXWatchlist = settingsStore ? async () => (await readSettings(settingsStore)).xWatchlist : undefined;
   const reflectionCursor = database ? createProfileReflectionCursorStore(database.pool, config.auth.ownerObjectId) : undefined;
-  const htmlArtifactStore = database ? new HtmlArtifactStore(database.pool) : undefined;
   const workspaceHtmlArtifactStore = database ? new WorkspaceHtmlArtifactStore(database.pool) : undefined;
   const workspaceItemsStore = database ? new WorkspaceItemsStore(database.pool) : undefined;
   const workspacePinStore = database ? new WorkspacePinStore(database.pool) : undefined;
@@ -458,8 +455,9 @@ try {
       }),
     })
     : undefined;
-  const googleApiClient = rawGoogleApiClient
-    ? withCalendarWriteSignal(rawGoogleApiClient, () => triggerEventAlertPlanning())
+  const googleApiClient: GoogleApiClient | undefined = rawGoogleApiClient
+    ? { ...withCalendarWriteSignal(rawGoogleApiClient, () => triggerEventAlertPlanning()),
+        calendarCounts: counts => logger.info(counts, 'calendar.personal') }
     : undefined;
   const googleModule = googleApiClient
     ? createGoogleModule(googleApiClient, {
@@ -750,13 +748,24 @@ try {
       client: vaultClient,
       indexStore: vaultIndexStore,
       onTaskWrite: () => triggerTaskReminderPlanning(),
+      ...(piActionReceipts?.wasTaskAdded ? { wasWakeTaskAdded: piActionReceipts.wasTaskAdded } : {}),
+      onTaskListConflict: async (from, to, signal) => {
+        if (!chatDelivery) throw new Error('Task list notice unavailable');
+        // One atomic Chat receipt per old note, even across restarts or unrelated edits to the current list.
+        await chatDelivery.send({
+          text: `I left ${from} untouched because its tasks differ from ${to}. Tasks and reminders use only ${to}. Please check the old note.`,
+        }, { runId: 'legacy-tasks:' + from.split('/')[0], sent: [], wrote: [], looked: [] }, signal);
+      },
       onIndexChange: async change => {
         if (!proactiveEventSink || change.path.startsWith('PI/')) return;
         await proactiveEventSink.enqueue(vaultChangeEvent(change, new Date()));
       },
       memoryStore,
       apiMemoryStore: memoryStore,
-      ...(notesPreferencesStore ? { onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation) } : {}),
+      ...(notesPreferencesStore ? {
+        onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation),
+        renameJournal: notesPreferencesStore.renameJournal(config.auth.ownerObjectId),
+      } : {}),
       ...(notesPreferencesStore || proactiveStore ? {
         onTaskListRenamed: async moves => {
           if (notesPreferencesStore) {
@@ -936,14 +945,6 @@ try {
     }
     return client;
   };
-  const recordRunnerResult = (status: 'ok' | 'down', error?: unknown) => recordStatusEvidence('runner', {
-    status,
-    checkedAt: new Date().toISOString(),
-    details: { evidence: 'runner-invocation', ...(status === 'down' ? { reason: researchSmokeFailureReason(error) } : {}) },
-  });
-  const webResearchModule = database && credential && config.foundryEndpoints && config.foundryRunnerAgentName
-    ? createWebResearchModule(() => clientFor(config.foundryRunnerAgentName!), config.codexToolModel, { onResult: recordRunnerResult })
-    : undefined;
   // Without a key the module still registers: the tool then reports itself unavailable and the backend starts as usual.
   const webSearchModule = createWebSearchModule({
     provider: config.webSearch.tavilyApiKey ? createTavilyProvider({ apiKey: config.webSearch.tavilyApiKey }) : undefined,
@@ -951,15 +952,6 @@ try {
     monthlyCreditCap: config.webSearch.monthlyCreditCap,
     dailyCreditCap: config.webSearch.dailyCreditCap,
   });
-  const htmlResearchModule = htmlArtifactStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName
-    ? createHtmlResearchModule(
-      () => clientFor(config.foundryRunnerAgentName!),
-      config.codexToolModel,
-      htmlArtifactStore,
-      { onResult: recordRunnerResult },
-      workspaceItemsStore,
-    )
-    : undefined;
   const sandboxHeartbeat = database && config.foundryEndpoints
     ? new SandboxHeartbeat(createSandboxHeartbeatStore(database.pool, eventHub, alertNotifier), clientFor, {
       onDecision: (decision) => logger.info(decision, 'sandbox_heartbeat.decision'),
@@ -1447,9 +1439,7 @@ try {
     vault: vaultModule,
     inbox: inboxModule,
     pi: piModule,
-    webResearch: webResearchModule,
     webSearch: webSearchModule,
-    htmlResearch: htmlResearchModule,
     google: googleModule,
     googleDrive: googleDriveModule,
     githubWebhook: githubWebhookModule,
@@ -1574,16 +1564,6 @@ try {
         details: { configured: true },
       };
     },
-    research: createResearchSmokeProbe({
-      configured: Boolean(webResearchModule && config.foundryRunnerAgentName),
-      clientFor: () => clientFor(config.foundryRunnerAgentName!),
-      selectModel: async () => {
-        const selected = settingsStore
-          ? (await readSettings(settingsStore, await modelCatalogue.read())).roles.research
-          : undefined;
-        return selected ?? { model: config.codexToolModel, reasoningEffort: 'none' };
-      },
-    }),
     agent_contract: async () => {
       const app = runtime.app;
       if (!app) return { status: 'down' as const, reason: 'Agent contract could not be checked.' };
@@ -1703,7 +1683,7 @@ try {
       };
     },
     runner: async () => {
-      const configured = Boolean(webResearchModule);
+      const configured = Boolean(database && credential && config.foundryEndpoints && config.foundryRunnerAgentName);
       return {
         status: configured ? 'ok' : 'down',
         details: {
@@ -1905,6 +1885,14 @@ try {
       database && config.staticWebAppOrigin
     ? createPushStore(database.pool)
     : undefined;
+  const reminderActions = ownerReminderStore && vaultClient && vaultModule && database
+    ? createReminderActions(database.pool, config.auth.ownerObjectId) : undefined;
+  if (reminderActions && vaultClient && vaultModule) {
+    registerReminderActions(app, {
+      actions: reminderActions, vault: vaultClient, complete: vaultModule.completeReminderTask,
+      wake: at => scheduleOwnerReminderWake(at), now: () => new Date(),
+    });
+  }
   const nativeProactive = approvalNotifications
     ? createNativeProactiveDelivery(
       config.auth.ownerObjectId,
@@ -1912,6 +1900,8 @@ try {
       () => new Date(),
       ownerReminderStore,
       database ? createAutomaticReminderReceipts(database.pool, config.auth.ownerObjectId) : undefined,
+      reminderActions,
+      () => logger.warn('reminder.action_save_failed'),
     )
     : undefined;
   const alertPushSender = alertPushStore && config.staticWebAppOrigin
@@ -1991,6 +1981,7 @@ try {
       let spendMonth = monthKey(at);
       const noAdmission = new Error('Reflection did not receive a background slot');
       let reflectionStage = 'read_inputs';
+      const wake = { trigger: 'reflection' as const, ok: false, profile: false, memories: 0, map: false };
       const recordUsage = async (item: FoundryModelUsage) => {
         usage.push(item);
         await recordReflectionUsage(item);
@@ -1998,6 +1989,11 @@ try {
       try {
         const job = createProfileReflectionJob({
           onStage: stage => { reflectionStage = stage; },
+          // Keep completed writes even if a later step of this reflection fails.
+          onChange: change => {
+            if (change === 'memory') wake.memories++;
+            else wake[change] = true;
+          },
           messages: { readAfter: readReflectionMessages },
           cursor: reflectionCursor,
           captureSettings: async () => (await readSettings(settingsStore)).memory,
@@ -2059,11 +2055,12 @@ try {
         });
         const result = await job.run(jobSignal);
         if (result.outcome === 'completed') {
+          wake.ok = true;
           void vaultPiContext?.refreshMap(AbortSignal.timeout(3_000)).catch(() => undefined);
         }
         if (result.outcome === 'idle') return 'idle';
         logger.info({ outcome: 'completed', messages: result.messages, profileChanged: result.profileChanged,
-          memoriesSaved: result.memoriesSaved }, 'pi.reflection');
+          memoriesSaved: result.memoriesSaved, vaultMap: result.vaultMap }, 'pi.reflection');
         return 'done';
       } catch (error) {
         if (error === noAdmission) return deferred ? 'deferred' : 'idle';
@@ -2075,7 +2072,7 @@ try {
           const estimatedDkk = attempted && !usage.length ? PI_WAKE_PREFLIGHT_DKK :
             usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens).estimatedDkk, 0);
           await proactiveStore.spend.record({
-            runId, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
+            runId, wake, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
             outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),
             estimatedDkk, createdAt: new Date(),
           }).then(() => slots.reconcile(runId)).catch(() => logger.warn({ reason: 'spend_record_failed' }, 'pi.reflection'));
@@ -2089,7 +2086,7 @@ try {
       const [messages, archive, vault] = await Promise.all([
         readReflectionMessages?.('0', 6).catch(() => []) ?? [],
         settings.sources.memory ? memoryStore?.list(5, signal).catch(() => undefined) : undefined,
-        settings.sources.notes ? vaultPiContext?.read(signal).catch(() => '') : '',
+        settings.sources.notes ? vaultPiContext?.read(signal, { curatedMap: false }).catch(() => '') : '',
       ]);
       const history = messages.filter(message => !hasCredentialMarker(message.text))
         .map(({ id, text }) => ({ messageId: id, text: text.slice(0, 400) }));
@@ -2188,7 +2185,7 @@ try {
     ...(readXWatchlist ? { readXWatchlist } : {}),
     ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
     // The wake reads p0.md directly (readWakeSources), so the indexed copy keeps only the Vault maps.
-    ...(vaultPiContext ? { readIndexedContext: (signal: AbortSignal) => vaultPiContext.read(signal, { priorities: false }) } : {}),
+    ...(vaultPiContext ? { readIndexedContext: (signal: AbortSignal) => vaultPiContext.read(signal, { priorities: false, curatedMap: false }) } : {}),
     ...(memoryStore ? { readChangeRecall: async (events: readonly { readonly summary: string }[], signal: AbortSignal) => {
       const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
       const result = await readFusedRecallContext(memoryStore, '', text, signal);
@@ -2213,7 +2210,7 @@ try {
     ? createRehearsalRunner({
       ...sqlRehearsalSources(database.pool, config.auth.ownerObjectId, proactiveStore),
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
-      // The live X text is peeked, never taken: taking it would leave the real review of that post without its text.
+      // The live X text is peeked, never taken: a rehearsal must not change what the real review of that post records.
       scorer: priorityScorer, wake: piGateway.rehearseBrain,
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
       brainBusy: () => heldBrain?.busy ?? false,
@@ -2361,7 +2358,13 @@ try {
       stopBudgetMonitor = startBudgetAlertMonitor(
         budgetReader,
         budgetAlertStore,
-        (error) => logger.warn(safeErrorFields(error), 'budget_alert.check_failed'),
+        (error, attempts) => logger.warn({
+          // A step's own HTTP refusal reports itself; a thrown timeout, transport or identity failure reports its cause.
+          ...safeErrorFields(error instanceof BudgetCheckError && error.cause !== undefined ? error.cause : error),
+          ...(error instanceof BudgetCheckError ? { reason: error.reason } : {}),
+          attempts,
+        }, 'budget_alert.check_failed'),
+        (outcome, attempts) => logger.info({ outcome, attempts }, 'budget_alert.checked'),
       );
     });
   }

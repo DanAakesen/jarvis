@@ -17,7 +17,7 @@ struct JarvisAppearanceRefusal: Error, Equatable {
     private var state: JarvisAppearanceState
     private var validator: String?
     @ObservationIgnored private var syncing: Task<Void, Error>?
-    @ObservationIgnored private var iconTask: Task<Void, Never>?
+    @ObservationIgnored private var iconReset: Task<Void, Never>?
 
     private init() {
         state = UserDefaults.standard.data(forKey: Self.stateKey)
@@ -33,10 +33,6 @@ struct JarvisAppearanceRefusal: Error, Equatable {
         }
         if let value = saved?[JarvisNeuralEffects.motionEnabledKey] as? Bool {
             fields["background-motion"] = .boolean(value)
-        }
-        if let name = UIApplication.shared.alternateIconName,
-           let icon = JarvisIconTheme.allCases.first(where: { $0.iconName == name }) {
-            fields["app-icon"] = .string(icon.setting)
         }
         return fields
     }
@@ -131,8 +127,6 @@ struct JarvisAppearanceRefusal: Error, Equatable {
             if received {
                 persist()
                 apply()
-            } else {
-                applyIconIfNeeded()
             }
             while state.hasUnsavedEdits {
                 let operations = state.themeOperations.count
@@ -170,7 +164,6 @@ struct JarvisAppearanceRefusal: Error, Equatable {
     func resetSession() {
         syncing?.cancel()
         syncing = nil
-        iconTask?.cancel()
         validator = nil
         state = JarvisAppearanceState()
         JarvisSharedThemeProfile.clear()
@@ -211,23 +204,18 @@ struct JarvisAppearanceRefusal: Error, Equatable {
             JarvisSettingsResponse(settings: .object(["appearance": .object(values)]), options: .object([:]),
                                    credentials: []).applyNativePalette(profileChanged: profileChanged)
         }
-        applyIconIfNeeded()
     }
 
-    private func applyIconIfNeeded() {
+    /// The app has one icon (owner decision, 12 December 2026). A phone that still shows an alternate icon chosen
+    /// by an older build goes back to the main one, once; the stored `app-icon` setting is ignored. iOS shows its own
+    /// short notice when an icon changes; the app cannot hide it.
+    func restorePrimaryIconIfNeeded() {
         let app = UIApplication.shared
-        guard iconTask == nil, app.applicationState == .active, app.supportsAlternateIcons else { return }
-        func desiredIcon() -> JarvisIconTheme? {
-            JarvisIconTheme(setting: state.rendered["app-icon"]?.stringValue)
-        }
-        guard let desired = desiredIcon(), app.alternateIconName != desired.iconName else { return }
-        iconTask = Task { @MainActor in
-            defer { iconTask = nil }
-            while !Task.isCancelled, app.applicationState == .active,
-                  let target = desiredIcon(), target.iconName != app.alternateIconName {
-                do { try await app.setAlternateIconName(target.iconName) } catch { return }
-                if target == desiredIcon() { return }
-            }
+        guard iconReset == nil, app.supportsAlternateIcons, app.alternateIconName != nil else { return }
+        iconReset = Task { @MainActor in
+            defer { iconReset = nil }
+            guard app.applicationState == .active, app.alternateIconName != nil else { return }
+            try? await app.setAlternateIconName(nil)
         }
     }
 }

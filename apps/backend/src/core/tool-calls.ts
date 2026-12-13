@@ -1,4 +1,5 @@
 import { classifyResultStatus, normalizeResultStatus, receiptOutcome } from '../pi/action-outcome.js';
+import { sqlErrorFields, type SqlErrorFields } from '../database/sql-error.js';
 import { readOnlyTools } from './tool-effects.js';
 import type { ToolReceipt } from './tool-receipt.js';
 import type { ToolEffect } from './tool-registry.js';
@@ -14,11 +15,6 @@ export interface ToolCallRecord {
   readonly outcome: ToolCallOutcome;
 }
 
-export interface CodexToolUsageCount {
-  readonly tool: 'web_research';
-  readonly count: string;
-}
-
 export interface HealthMcpAuditRecord {
   readonly requestId: string;
   readonly tool: 'read_nutrition' | 'lookup_food' | 'log_food' | 'correct_food' | 'delete_food' | 'read_food_preferences' | 'manage_saved_food';
@@ -29,7 +25,6 @@ export interface HealthMcpAuditRecord {
 export interface ToolCallStore {
   record(call: ToolCallRecord): Promise<void>;
   recordHealthMcp?(call: HealthMcpAuditRecord): Promise<void>;
-  listCodexToolCalls?(from: Date, to: Date): Promise<CodexToolUsageCount[]>;
 }
 
 /** Only facts the iPhone can return in the lookup receipt, independent of presenting the card. */
@@ -212,7 +207,7 @@ export function confirmToolCall(
       if (action?.status === 'cancelled') return 'Cancelled. No Gmail change was made.';
     }
     if (tool.startsWith('calendar_')) {
-      const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown; replayed?: unknown } | null;
+      const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown; replayed?: unknown; travel?: unknown } | null;
       if (change?.replayed === true) return 'Already handled; nothing was changed.';
       if (change?.status === 'conflict') return 'The calendar change was not made because of a conflict. Nothing was changed.';
       if (change?.status === 'completed' && change.changed === false &&
@@ -220,6 +215,11 @@ export function confirmToolCall(
         return change.detail;
       }
       if (change?.status === 'completed') {
+        // The place can be saved even when travel conflicts or is unverified. Keep both outcomes.
+        if (tool === 'calendar_update_event' && change.travel && context?.receipt) {
+          const settled = receiptOutcome(context.receipt, context.input, result);
+          if (settled.kind !== 'unchanged') return settled.confirmation;
+        }
         return Array.isArray(change.items) && change.items.length > 1
           ? change.items.length === 2
             ? 'Both are in your calendar.'
@@ -353,7 +353,7 @@ export interface UnexpectedToolFailure {
     readonly errorCode?: string;
     readonly causeName?: string;
     readonly causeCode?: string;
-  };
+  } & SqlErrorFields;
 }
 
 // The connection was never made, so the request cannot have been delivered.
@@ -409,6 +409,8 @@ export function unexpectedToolFailure(error: unknown, aborted: boolean, effect: 
       ...(outer.code ? { errorCode: outer.code } : {}),
       ...(inner.name ? { causeName: inner.name } : {}),
       ...(inner.code ? { causeCode: inner.code } : {}),
+      // Which SQL Server error it was (number, class, state and line, integers only), when the error came from the database (#2527).
+      ...sqlErrorFields(error),
     },
   };
 }

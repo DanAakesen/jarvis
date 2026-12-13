@@ -1,6 +1,7 @@
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
+import { readWakeLog } from './proactive-wake-log.js';
 import { databaseReadRequest } from './wake-retry.js';
 import { copenhagenDayStart } from '../proactive/time.js';
 import { X_STREAM_CHECKPOINT_KEY } from '../proactive/tibo-reset-stream.js';
@@ -36,6 +37,7 @@ interface ItemRow {
   snoozed_until: Date | string | null;
   feedback: Item['feedback'];
   fewer_at: Date | string | null;
+  asked_in_chat_at: Date | string | null;
   run_id: string | null;
   todo_added: boolean;
   created_at: Date | string;
@@ -78,6 +80,50 @@ function parseEvidence(value: string | null): InternalEvidence {
   return { evidence: [] };
 }
 
+/** Run in the caller's transaction so evidence, task pins and the rename journal settle together. */
+export async function renameTaskEvidence(
+  transaction: sql.Transaction, owner: string, moves: readonly { from: string; to: string }[],
+  versions: readonly { path: string; before: string; after: string }[] = [],
+): Promise<number> {
+  const byFrom = new Map(moves.map(({ from, to }) => [from, to]));
+  const request = new sql.Request(transaction).input('owner', sql.UniqueIdentifier, owner);
+  const newVersions = new Map(versions.map(v => [v.path + '#' + v.before, v.after]));
+  const paths = new Set([...byFrom.keys(), ...versions.map(v => v.path)]);
+  const conditions = [...paths].map((path, index) => {
+    request.input(`from${index}`, sql.NVarChar(512), path);
+    return `CHARINDEX(@from${index}, evidence_json) > 0`;
+  });
+  const rows = await request.query<{ id: string; evidence_json: string | null }>(
+    `SELECT id, evidence_json FROM dbo.proactive_items WITH (UPDLOCK, HOLDLOCK)
+     WHERE owner_object_id = @owner AND evidence_json IS NOT NULL AND (${conditions.join(' OR ')});`,
+  );
+  let updated = 0;
+  for (const row of rows.recordset) {
+    let raw: unknown;
+    try { raw = row.evidence_json ? JSON.parse(row.evidence_json) : null; } catch { continue; }
+    const parsed = parseEvidence(row.evidence_json);
+    let changed = false;
+    const evidence = parsed.evidence.map((entry) => {
+      if (!entry.task) return entry;
+      const { path, version } = entry.task;
+      const nextPath = byFrom.get(path) ?? path;
+      const nextVersion = newVersions.get(path + '#' + version) ?? version;
+      if (nextPath === path && nextVersion === version) return entry;
+      changed = true;
+      return { ...entry, task: { ...entry.task, path: nextPath, version: nextVersion } };
+    });
+    if (!changed) continue;
+    const nextJson = Array.isArray(raw) ? JSON.stringify(evidence) : JSON.stringify({ ...parsed, evidence });
+    await new sql.Request(transaction)
+      .input('owner', sql.UniqueIdentifier, owner)
+      .input('id', sql.UniqueIdentifier, row.id)
+      .input('evidence', sql.NVarChar(sql.MAX), nextJson)
+      .query('UPDATE dbo.proactive_items SET evidence_json = @evidence WHERE id = @id AND owner_object_id = @owner;');
+    updated += 1;
+  }
+  return updated;
+}
+
 function mapItem(row: ItemRow): Item {
   const parsedEvidence = parseEvidence(row.evidence_json);
   return {
@@ -93,6 +139,7 @@ function mapItem(row: ItemRow): Item {
     suggestionScope: row.suggestion_scope ?? 'unknown',
     ...(parsedEvidence.relatedCategories === undefined ? {} : { relatedCategories: parsedEvidence.relatedCategories }),
     state: row.state,
+    ...(row.asked_in_chat_at ? { conversationState: 'asked_in_chat' } : {}),
     snoozedUntil: iso(row.snoozed_until),
     feedback: row.feedback,
     fewerLikeThis: row.fewer_at != null,
@@ -162,7 +209,7 @@ export function proactiveSettingsFromRow(
 
 const itemColumns = [
   'id', 'kind', 'title', 'body', 'category', 'owner_requested', 'suggestion_scope', 'urgency', 'due_at', 'evidence_json', 'state',
-  'snoozed_until', 'feedback', 'fewer_at', 'run_id', 'todo_added', 'created_at',
+  'snoozed_until', 'feedback', 'fewer_at', 'asked_in_chat_at', 'run_id', 'todo_added', 'created_at',
 ];
 function itemSelect(prefix = ''): string {
   return itemColumns.map((column) => prefix ? `${prefix}.${column}` : column).join(', ');
@@ -220,6 +267,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
     ))`;
   };
   return {
+    recentWakes: limit => readWakeLog(pool, owner, limit),
     settings: {
       read: readSettings,
       async patch(patch: ProactiveSettingsPatch, expectedRevision?: string) {
@@ -340,7 +388,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('limit', sql.Int, limit)
           .input('now', sql.DateTime2, now);
         const policy = applyItemPolicy(request, settings);
-        const where = state === 'all' ? '' : state === 'fewer' ? 'AND fewer_at IS NOT NULL' : state === 'open'
+        const where = state === 'asked_in_chat' ? 'AND asked_in_chat_at IS NOT NULL'
+          : state === 'all' ? '' : state === 'fewer' ? 'AND fewer_at IS NOT NULL' : state === 'open'
           ? `AND (state IN (N'new', N'seen') OR (state = N'snoozed' AND snoozed_until <= @now))`
           : state === 'earlier' ? `AND (state = N'dismissed' OR (state = N'snoozed' AND (snoozed_until IS NULL OR snoozed_until > @now)))`
           : 'AND state = @state';
@@ -528,6 +577,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('dueAt', sql.DateTime2, input.dueAt ? new Date(input.dueAt) : null)
             .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(evidence))
             .input('state', sql.NVarChar(16), state)
+            .input('changed', sql.Bit, changed)
             .input('runId', sql.UniqueIdentifier, input.runId);
           const saved = existing
             ? await query<ItemRow>(request, `UPDATE dbo.proactive_items SET
@@ -535,6 +585,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                   owner_requested = @ownerRequested,
                 urgency = @urgency,
                 due_at = @dueAt, evidence_json = @evidence, state = @state,
+                asked_in_chat_at = CASE WHEN @changed = 1 THEN NULL ELSE asked_in_chat_at END,
                 run_id = @runId, language = N'en', dedupe_key = @key
               OUTPUT ${itemSelect('inserted')}
               WHERE id = @id AND owner_object_id = @owner;`)
@@ -607,40 +658,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       },
       async renameEvidenceTaskPaths(moves: readonly { readonly from: string; readonly to: string }[]) {
         if (moves.length === 0) return 0;
-        const byFrom = new Map(moves.map(({ from, to }) => [from, to]));
         const transaction = new sql.Transaction(pool);
         await transaction.begin();
         try {
-          const request = new sql.Request(transaction).input('owner', sql.UniqueIdentifier, owner);
-          const conditions = moves.map((move, index) => {
-            request.input(`from${index}`, sql.NVarChar(512), move.from);
-            return `CHARINDEX(@from${index}, evidence_json) > 0`;
-          });
-          const rows = await request.query<{ id: string; evidence_json: string | null }>(
-            `SELECT id, evidence_json FROM dbo.proactive_items WITH (UPDLOCK, HOLDLOCK)
-             WHERE owner_object_id = @owner AND evidence_json IS NOT NULL AND (${conditions.join(' OR ')});`,
-          );
-          let updated = 0;
-          for (const row of rows.recordset) {
-            let raw: unknown;
-            try { raw = row.evidence_json ? JSON.parse(row.evidence_json) : null; } catch { continue; }
-            const parsed = parseEvidence(row.evidence_json);
-            let changed = false;
-            const evidence = parsed.evidence.map((entry) => {
-              const nextPath = entry.task ? byFrom.get(entry.task.path) : undefined;
-              if (!nextPath || nextPath === entry.task?.path) return entry;
-              changed = true;
-              return { ...entry, task: { ...entry.task!, path: nextPath } };
-            });
-            if (!changed) continue;
-            const nextJson = Array.isArray(raw) ? JSON.stringify(evidence) : JSON.stringify({ ...parsed, evidence });
-            await new sql.Request(transaction)
-              .input('owner', sql.UniqueIdentifier, owner)
-              .input('id', sql.UniqueIdentifier, row.id)
-              .input('evidence', sql.NVarChar(sql.MAX), nextJson)
-              .query('UPDATE dbo.proactive_items SET evidence_json = @evidence WHERE id = @id AND owner_object_id = @owner;');
-            updated += 1;
-          }
+          const updated = await renameTaskEvidence(transaction, owner, moves);
           await transaction.commit();
           return updated;
         } catch (error) {
@@ -850,6 +871,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('estimated', sql.Decimal(9, 4), input.estimatedDkk)
             .input('createdAt', sql.DateTime2, input.createdAt)
             .input('kind', sql.VarChar(16), input.kind ?? 'turn')
+            .input('wake', sql.NVarChar(sql.MAX), input.wake ? JSON.stringify(input.wake) : null)
             .query(`DECLARE @lockResult int;
               DECLARE @resource nvarchar(255) = CONCAT(
                 N'jarvis.proactive.spend:', LOWER(CONVERT(nvarchar(36), @owner)), N':',
@@ -873,7 +895,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
               SELECT TOP (1) @actual = estimated_dkk FROM dbo.proactive_spend
                 WHERE owner_object_id = @owner AND run_id = @run;
               UPDATE dbo.proactive_event_batches
-                SET actual_dkk = @actual, reconciled_at = @createdAt
+                SET actual_dkk = @actual, reconciled_at = @createdAt,
+                  wake_log_json = CASE WHEN DATALENGTH(@wake) <= 4096 AND ISJSON(@wake) = 1 THEN @wake END
                 WHERE owner_object_id = @owner AND id = @run AND actual_dkk IS NULL;`);
           await transaction.commit();
         } catch (error) {

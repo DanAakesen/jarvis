@@ -309,7 +309,8 @@ public final class JarvisClient: Sendable {
         idempotent: Bool,
         additionalSuccessStatuses: Set<Int> = [],
         accept: String = "application/json",
-        timeout: Duration? = nil
+        timeout: Duration? = nil,
+        limitToConfiguredTimeout: Bool = true
     ) async throws -> HTTPResponse {
         try await send(
             method: method,
@@ -322,7 +323,8 @@ public final class JarvisClient: Sendable {
             queryItems: queryItems,
             accept: accept,
             contentType: contentType,
-            timeout: timeout
+            timeout: timeout,
+            limitToConfiguredTimeout: limitToConfiguredTimeout
         )
     }
 

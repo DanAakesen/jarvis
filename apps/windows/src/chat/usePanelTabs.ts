@@ -2,14 +2,31 @@ import { useLayoutEffect, useEffect, useRef, useState } from "react";
 import type { WorkspaceDisplay } from "./useWorkspaceDisplay";
 import { externalWebUrl } from "../../shared/markdown-links.mjs";
 
-type WebTab={id:string;title:string;url:string;back:boolean;forward:boolean;loading:boolean;shared?:boolean;error?:string};
+const sizeKey="jarvis.windows.browser.size";
+function savedSize(){
+  let stored:Record<string,number>={};
+  try { stored=JSON.parse(localStorage.getItem(sizeKey)??"{}")??{}; } catch { /* Start with the standard split. */ }
+  const percent=(n:number,base:number,min:number,max:number)=>Number.isInteger(n)&&n>=min&&n<=max?n:base;
+  return {width:percent(stored.width,40,28,65),stack:percent(stored.stack,50,20,80),columns:percent(stored.columns,50,20,80)};
+}
+
+type WebTab={id:string;favicon?:string;draft?:string;operation?:"Reading"|"Interacting"|"Opening"|"";title:string;url:string;back:boolean;forward:boolean;loading:boolean;shared?:boolean;error?:string};
 type Selection={first:string|null;second:string|null;active:0|1;split:boolean};
 const single=():Selection=>({first:null,second:null,active:0,split:false});
 const key=(id:string)=>"result:"+id;
 export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
-  const [orientation,setOrientation]=useState<"stack"|"columns">("stack");
-  const [width,setWidth]=useState(40);
-  const [proportions,setProportions]=useState({stack:50,columns:50});
+  const [size]=useState(savedSize);
+  const [orientation,setOrientation]=useState<"stack"|"columns">("columns");
+  const [width,setWidth]=useState(size.width);
+  const [proportions,setProportions]=useState({stack:size.stack,columns:size.columns});
+  useEffect(()=>{
+    const timer=setTimeout(()=>{try{localStorage.setItem(sizeKey,JSON.stringify({width,...proportions}));}catch{/* Session only. */}},180);
+    return ()=>clearTimeout(timer);
+  },[width,proportions]);
+  const focusAddress=useRef<string|null>(null);
+  function editAddress(id:string,value?:string) {
+    setWeb(rows=>rows.map(r=>r.id===id?{...r,draft:value}:r));
+  }
   const [web,setWeb]=useState<WebTab[]>([]);
   const [selection,setSelection]=useState<Selection>(single);
   const own=useRef(new Set<string>());
@@ -27,6 +44,7 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
     if(own.current.size>=16||own.current.size+workspace.display.windows.length>=32)return null;
     own.current.add(id);
     const item={id,title:"New tab",url:"",back:false,forward:false,loading:false};
+    focusAddress.current=url?null:id;
     setWeb(v=>[...v,item]);select(id);
     if(url)void navigate(id,url);
     else void api?.panelBrowser(id,"register").catch(()=>{});
@@ -35,14 +53,15 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
   async function navigate(id:string,raw:string){
     const text=raw.trim();
     const url=externalWebUrl(/^[a-z][a-z0-9+.-]*:/i.test(text)?text:"https://"+text);
-    const error=(msg:string)=>setWeb(rows=>rows.map(r=>r.id===id?{...r,error:msg}:r));
+    const error=(msg:string)=>setWeb(rows=>rows.map(r=>r.id===id?{...r,loading:false,error:msg}:r));
     if(!url){error("Enter a web address.");return;}
     if(!api){error("Live browsing is available in the Windows app.");return;}
-    setWeb(rows=>rows.map(r=>r.id===id?{...r,url,loading:true,error:""}:r));
+    setWeb(rows=>rows.map(r=>r.id===id?{...r,url,draft:undefined,loading:true,error:""}:r));
     try{await api.panelBrowser(id,"navigate",url);}catch(e){if(own.current.has(id))error(e instanceof Error?e.message:"Could not open this page.");}
   }
   useEffect(()=>{
     const ids=own.current;
+    focusAddress.current=null;
     setWeb([]);setSelection(single());
     const unsubscribe=api?.onPanelBrowser(event=>{
       if(event.openUrl && externalWebUrl(event.openUrl) && !ids.has(event.id) && ids.size<16){
@@ -54,6 +73,7 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
       if(event.openUrl && !ids.has(event.id)){void api.panelBrowser(event.id,"close").catch(()=>{});return;}
       if(!ids.has(event.id))return;
       if(event.closed){ids.delete(event.id);setWeb(rows=>rows.filter(r=>r.id!==event.id));return;}
+      if(event.operation!==undefined){setWeb(rows=>rows.map(r=>r.id===event.id?{...r,operation:event.operation}:r));return;}
       if(event.focused){select(event.id);return;}
       if(event.popup){newTab(event.popup);return;}
       setWeb(rows=>rows.map(r=>r.id===event.id?{...r,...event,title:event.title||(externalWebUrl(event.url)?new URL(event.url!).hostname:r.title)}:r));
@@ -100,7 +120,7 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
     if(lastSignature.current!==signature){lastSignature.current=signature;workspace.publishPanel();}
     return ()=>{workspace.panel.current=null;};
   });
-  return {items,first,second,selection,width,setWidth,proportions,setProportions,orientation,setOrientation,newTab,select,close,split,navigate,setActive:(active:0|1)=>setSelection(s=>s.active===active?s:{...s,active})};
+  return {items,first,second,selection,width,setWidth,proportions,setProportions,orientation,setOrientation,newTab,select,close,split,navigate,editAddress,focusAddress,setActive:(active:0|1)=>setSelection(s=>s.active===active?s:{...s,active})};
 }
 export type PanelTabs=ReturnType<typeof usePanelTabs>;
 export type BrowserTab=WebTab;

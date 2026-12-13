@@ -97,7 +97,8 @@ html[data-transparency=solid] dialog.jv-palette { background: var(--surface-rais
 .jv-rail--wide .jv-rail__item[aria-current="page"] { font-weight: 600; } .jv-rail--wide .jv-rail__sep { width: auto; margin: 6px 4px; }
 /* The Proactive page: the checks and the Inbox side by side, each on a panel; one below the other in a narrow window. */
 .jv-proactive-page__body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: var(--space-5); width: 100%; max-width: 1320px; margin: 0 auto; padding: 2px 2px var(--space-5); }
-.jv-proactive-page__body > .jv-setalert { grid-column: 1 / -1; }
+.jv-proactive-page__body.is-custom { max-width: none; padding: 0; }
+.jv-proactive-page__body.is-custom .jv-panel-slot > :is(div:not(.jv-panel-tools), section) { flex: 1; overflow: auto; scrollbar-width: thin; }
 .jv-proactive-page .jv-setlist { border-radius: var(--jv-r-card); background: linear-gradient(180deg, var(--jv-sheen), transparent 96px), var(--surface); box-shadow: inset 0 0 0 1px var(--line), var(--jv-depth-1); }
 .jv-proactive-page .jv-proactive { padding: var(--space-4); gap: var(--space-4); } .jv-proactive-page .jv-proactive__facts dd.num-sm { font-size: 18px; line-height: 24px; }
 .jv-proactive-page .jv-proactive__runs { margin: 0 calc(var(--space-4) * -1) calc(var(--space-4) * -1); }

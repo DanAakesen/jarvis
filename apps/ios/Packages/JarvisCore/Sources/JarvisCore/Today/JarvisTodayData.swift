@@ -21,12 +21,15 @@ public struct JarvisTodayCalendarEntry: Codable, Equatable, Identifiable, Sendab
     /// Only the single-event read returns these two.
     public let reminders: JarvisCalendarReminders?
     public let noteId: String?
+    /// The work calendar mirror (#2443): true when the event is or will be on the work calendar, false when it is
+    /// kept off or shows as free, nil when the mirror is not set up or the event can never be mirrored.
+    public let workMirror: Bool?
 
     public init(id: String, title: String, start: Date, end: Date, location: String? = nil,
                 description: String? = nil, recurrence: [String]? = nil, recurringEventId: String? = nil,
                 timeZone: String? = nil, allDay: Bool? = nil, etag: String? = nil,
                 calendarId: String? = nil, readOnly: Bool? = nil, transparency: String? = nil,
-                reminders: JarvisCalendarReminders? = nil, noteId: String? = nil) {
+                reminders: JarvisCalendarReminders? = nil, noteId: String? = nil, workMirror: Bool? = nil) {
         self.id = id
         self.title = title
         self.start = start
@@ -43,6 +46,7 @@ public struct JarvisTodayCalendarEntry: Codable, Equatable, Identifiable, Sendab
         self.transparency = transparency
         self.reminders = reminders
         self.noteId = noteId
+        self.workMirror = workMirror
     }
 }
 

@@ -180,17 +180,41 @@ public enum JarvisHealthClientError: Error, Equatable, Sendable {
     case invalidStream
 }
 
+/// One `POST /health/meals` body. Optional fields that are nil are left out of the JSON, so a plain Log meal sends
+/// only energy and protein, as before. Replaying the identical body (same key) never saves twice.
 public struct JarvisManualMeal: Codable, Equatable, Sendable {
     public let idempotencyKey: UUID
     public let occurredAt: String
     public let energyKcal: Double
     public let proteinGrams: Double?
+    public let name: String?
+    public let mealType: String?
+    public let carbsGrams: Double?
+    public let fatGrams: Double?
+    public let fiberGrams: Double?
+    /// `manual` (the server's default when left out) or `photo_estimate`.
+    public let captureMethod: String?
+    /// `accurate`, `approximate` or `estimate`; a photo estimate is never `accurate`.
+    public let confidence: String?
 
     public init(energyKcal: Double, proteinGrams: Double? = nil, now: Date = Date()) {
-        self.idempotencyKey = UUID()
-        self.occurredAt = ISO8601DateFormatter().string(from: now)
+        self.init(idempotencyKey: UUID(), occurredAt: now, energyKcal: energyKcal, proteinGrams: proteinGrams)
+    }
+
+    public init(idempotencyKey: UUID, occurredAt: Date, energyKcal: Double, proteinGrams: Double?,
+                name: String? = nil, mealType: String? = nil, carbsGrams: Double? = nil, fatGrams: Double? = nil,
+                fiberGrams: Double? = nil, captureMethod: String? = nil, confidence: String? = nil) {
+        self.idempotencyKey = idempotencyKey
+        self.occurredAt = ISO8601DateFormatter().string(from: occurredAt)
         self.energyKcal = energyKcal
         self.proteinGrams = proteinGrams
+        self.name = name
+        self.mealType = mealType
+        self.carbsGrams = carbsGrams
+        self.fatGrams = fatGrams
+        self.fiberGrams = fiberGrams
+        self.captureMethod = captureMethod
+        self.confidence = confidence
     }
 }
 
@@ -271,7 +295,8 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         guard meal.energyKcal.isFinite, meal.energyKcal > 0, meal.energyKcal <= 10_000 else {
             throw JarvisClientError.invalidRequest
         }
-        if let protein = meal.proteinGrams, !(0...1000).contains(protein) {
+        for grams in [meal.proteinGrams, meal.carbsGrams, meal.fatGrams, meal.fiberGrams].compactMap({ $0 })
+        where !(0...1000).contains(grams) {
             throw JarvisClientError.invalidRequest
         }
         let response = try await client.performAuthenticatedRequest(
@@ -289,6 +314,35 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
             throw JarvisHealthClientError.invalidResponse
         }
     }
+
+    /// Scan meal: one JPEG (at most 1,000,000 bytes) becomes an estimate that is not saved. The server runs one
+    /// estimate at a time and may take up to 45 seconds, so the request waits 60 seconds and is never retried
+    /// automatically (each attempt is a paid model call). Throws `JarvisMealEstimateFailure`.
+    public func estimateMeal(jpeg: Data) async throws -> JarvisMealEstimateOutcome {
+        guard !jpeg.isEmpty, jpeg.count <= Self.mealPhotoLimit else { throw JarvisMealEstimateFailure.photoRejected }
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: .post, path: ["health", "meals", "estimate"],
+                headers: ["Cache-Control": "no-store"],
+                body: try JSONEncoder().encode(["image": jpeg.base64EncodedString()]),
+                idempotent: false, timeout: .seconds(60), limitToConfiguredTimeout: false
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw JarvisMealEstimateFailure(error)
+        }
+        guard response.statusCode == 200 else { throw JarvisMealEstimateFailure.invalidResponse }
+        do {
+            return try JarvisMealEstimateOutcome.parse(response.body)
+        } catch {
+            throw JarvisMealEstimateFailure.invalidResponse
+        }
+    }
+
+    /// The largest photo the estimate route takes, decoded.
+    public static let mealPhotoLimit = 1_000_000
 
     public func mealLog(period: JarvisHealthPeriod?, before: JarvisMealLogPage.Cursor?) async throws -> JarvisMealLogPage {
         var query: [URLQueryItem] = []

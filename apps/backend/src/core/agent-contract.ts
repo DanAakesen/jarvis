@@ -88,12 +88,6 @@ function validAgentSettings(value: unknown): boolean {
     return !Number.isInteger(timeout) || (timeout as number) < minimum || (timeout as number) > maximum;
   })) return false;
 
-  const research = value.research;
-  if (!isRecord(research) || Object.keys(research).some((key) => key !== 'timeoutSeconds')) return false;
-  const researchTimeout = research.timeoutSeconds ?? 305;
-  if (!Number.isInteger(researchTimeout) || (researchTimeout as number) < 1 ||
-      (researchTimeout as number) > 320) return false;
-
   const capabilityInstructions = value.capabilityInstructions;
   return typeof capabilityInstructions === 'string' &&
     Array.from(capabilityInstructions).length <= CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS &&

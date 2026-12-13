@@ -1,5 +1,6 @@
 .copy-action { display:inline-flex; flex:none; }
 .copy-action .jv-icon-btn { width:28px; height:28px; min-height:28px; padding:0; background:none; border:none; }
+@media(prefers-reduced-motion:no-preference){html[data-motion=full] .copy-action[data-busy=true] svg{animation:jv-spin .9s linear infinite}}
 .copy-action[data-feedback=true] .jv-icon-btn { color:var(--amber); }
 .chat-turn .chat-message.is-assistant:has(>.copy-action) { position:relative; padding-right:34px; }
 .is-assistant>.copy-action { position:absolute; right:0; top:0; transition:opacity .16s ease-out; }

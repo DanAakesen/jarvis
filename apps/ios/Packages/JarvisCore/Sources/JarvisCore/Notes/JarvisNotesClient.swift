@@ -64,15 +64,42 @@ public struct VaultNote: Codable, Equatable, Sendable, Identifiable {
     public let content: String
     public let sha: String
     public let url: String
+    /// UTF-8 bytes of `content`, from the note read.
+    public let size: Int?
+    /// From the Vault's history for this path. Nil when the server does not know it: show nothing, never a guess.
+    public let createdAt: String?
+    public let updatedAt: String?
 
-    public init(path: String, content: String, sha: String, url: String) {
+    public init(path: String, content: String, sha: String, url: String, size: Int? = nil, createdAt: String? = nil,
+                updatedAt: String? = nil) {
         self.path = path
         self.content = content
         self.sha = sha
         self.url = url
+        self.size = size
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
     }
 
     public var id: String { path }
+}
+
+/// One vault tag and how many notes carry it (`GET /notes/tags`, most used first).
+public struct VaultNoteTag: Codable, Equatable, Sendable, Identifiable {
+    public let name: String
+    public let count: Int
+
+    public init(name: String, count: Int) {
+        self.name = name
+        self.count = count
+    }
+
+    public var id: String { name.lowercased() }
+}
+
+public struct VaultNoteTagList: Codable, Equatable, Sendable {
+    public let tags: [VaultNoteTag]
+    public let truncated: Bool
 }
 
 public struct VaultNoteWrite: Codable, Equatable, Sendable {
@@ -379,9 +406,15 @@ public final class JarvisNotesClient: Sendable {
         query: String? = nil,
         folder: String? = nil,
         offset: Int = 0,
-        recentFirst: Bool = false
+        recentFirst: Bool = false,
+        tag: String? = nil
     ) async throws -> VaultNotePage {
-        let items = try Self.noteQuery(directory: directory, query: query, folder: folder, offset: offset, recentFirst: recentFirst)
+        var items = try Self.noteQuery(directory: directory, query: query, folder: folder, offset: offset, recentFirst: recentFirst)
+        if let tag {
+            let name = tag.hasPrefix("#") ? String(tag.dropFirst()) : tag
+            guard !name.isEmpty, name.count <= 100 else { throw JarvisNotesClientError.invalidRequest }
+            items.append(URLQueryItem(name: "tag", value: name))
+        }
         let response = try await client.performAuthenticatedRequest(
             method: .get, path: ["notes"], queryItems: items, headers: ["Cache-Control": "no-cache"], idempotent: true
         )
@@ -472,6 +505,18 @@ public final class JarvisNotesClient: Sendable {
                 $0.directory == Self.directory($0.path) && JarvisNotesLogic.isISODateTime($0.updatedAt) &&
                 seen.insert($0.path).inserted
         }
+    }
+
+    /// The vault's tags with how many notes carry each. Throws `JarvisClientError.serviceUnavailable` while the index
+    /// is not ready.
+    public func tags() async throws -> VaultNoteTagList {
+        let response = try await request(method: .get, path: ["notes", "tags"], idempotent: true)
+        guard response.body.count <= 1024 * 1024,
+              let list = try? JSONDecoder().decode(VaultNoteTagList.self, from: response.body),
+              list.tags.allSatisfy({ !$0.name.isEmpty && $0.count > 0 }) else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        return list
     }
 
     public func readNote(path: String) async throws -> VaultNote {
@@ -1008,5 +1053,140 @@ private extension JarvisNotesLogic {
         if formatter.date(from: value) != nil { return true }
         formatter.formatOptions.insert(.withFractionalSeconds)
         return formatter.date(from: value) != nil
+    }
+}
+
+/// A file stored next to a note (`GET /notes/attachments`).
+public struct VaultNoteAttachment: Codable, Equatable, Sendable, Identifiable {
+    public let name: String
+    public let path: String
+    public let size: Int?
+    public let sha: String
+    public let contentType: String
+
+    public var id: String { path }
+    public var isImage: Bool { contentType.hasPrefix("image/") }
+}
+
+/// The answer to an upload: the stored file and the embed to write into the note. `commit` is nil when the same bytes
+/// were already in the folder, so a retried upload never stores a second copy.
+public struct VaultNoteAttachmentUpload: Codable, Equatable, Sendable {
+    public let name: String
+    public let path: String
+    public let size: Int?
+    public let sha: String
+    public let contentType: String
+    public let commit: String?
+    public let embed: String
+}
+
+/// Why an attachment was not stored or opened. `refused` carries the server's own sentence (too large, not an image or
+/// PDF, 20 files already in the folder, two files with that name); `unknown` means the upload may have landed, and
+/// sending the same file again is safe.
+public enum JarvisNoteAttachmentError: Error, Equatable, Sendable {
+    case refused(String)
+    case unknown
+}
+
+public enum JarvisNoteAttachmentRules {
+    /// The server's upload limit; photos are scaled before this.
+    public static let maximumUploadBytes = 5 * 1024 * 1024
+
+    /// The targets of `![[file]]` and `![](file)` embeds in a note that point at an image or PDF, in order, once each.
+    public static func embeddedFiles(in content: String) -> [String] {
+        let pattern = #"!\[\[([^\]\|#]+)(?:[#\|][^\]]*)?\]\]|!\[[^\]]*\]\(([^)\s]+)\)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let text = content as NSString
+        var seen = Set<String>()
+        return regex.matches(in: content, range: NSRange(location: 0, length: text.length)).compactMap { match in
+            let range = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+            let raw = text.substring(with: range).trimmingCharacters(in: .whitespaces)
+            let target = raw.removingPercentEncoding ?? raw
+            let ext = (target as NSString).pathExtension.lowercased()
+            guard ["png", "jpg", "jpeg", "gif", "webp", "pdf"].contains(ext), !target.contains("://"),
+                  seen.insert(target).inserted else { return nil }
+            return target
+        }
+    }
+
+    static func multipart(_ data: Data, filename: String, mimeType: String, boundary: String) -> Data {
+        let safeName = filename.replacingOccurrences(of: "\"", with: "-").replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        var body = Data("--\(boundary)\r\n".utf8)
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        return body
+    }
+}
+
+public extension JarvisNotesClient {
+    func attachments(note: String) async throws -> [VaultNoteAttachment] {
+        struct List: Decodable { let attachments: [VaultNoteAttachment] }
+        guard JarvisNotesLogic.validNotePath(note) else { throw JarvisNotesClientError.invalidRequest }
+        let response = try await attachmentRequest(method: .get, path: ["notes", "attachments"], note: note)
+        guard response.statusCode == 200 else { throw Self.attachmentFailure(response) }
+        guard let list = try? JSONDecoder().decode(List.self, from: response.body) else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        return list.attachments
+    }
+
+    /// Stores one image or PDF next to the note. Safe to send again: the same bytes answer with the stored file.
+    func uploadAttachment(note: String, data: Data, filename: String, mimeType: String) async throws -> VaultNoteAttachmentUpload {
+        guard JarvisNotesLogic.validNotePath(note), !data.isEmpty else { throw JarvisNotesClientError.invalidRequest }
+        guard data.count <= JarvisNoteAttachmentRules.maximumUploadBytes else {
+            throw JarvisNoteAttachmentError.refused("The file is larger than the 5 MB limit for attachments.")
+        }
+        let boundary = "jarvis-" + UUID().uuidString
+        let body = JarvisNoteAttachmentRules.multipart(data, filename: filename, mimeType: mimeType, boundary: boundary)
+        let response: HTTPResponse
+        do {
+            response = try await attachmentRequest(
+                method: .post, path: ["notes", "attachments"], note: note, body: body,
+                contentType: "multipart/form-data; boundary=\(boundary)"
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch JarvisClientError.networkFailure, JarvisClientError.timedOut, JarvisClientError.serviceUnavailable {
+            throw JarvisNoteAttachmentError.unknown
+        }
+        guard response.statusCode == 200 || response.statusCode == 201 else { throw Self.attachmentFailure(response) }
+        guard let upload = try? JSONDecoder().decode(VaultNoteAttachmentUpload.self, from: response.body),
+              upload.embed.hasPrefix("![[") else {
+            throw JarvisNoteAttachmentError.unknown
+        }
+        return upload
+    }
+
+    /// The bytes of an embed, resolved from the note the way the note writes it.
+    func attachmentData(note: String, target: String) async throws -> Data {
+        guard JarvisNotesLogic.validNotePath(note), !target.isEmpty else { throw JarvisNotesClientError.invalidRequest }
+        let response = try await attachmentRequest(
+            method: .get, path: ["notes", "attachment"], note: note, extra: [URLQueryItem(name: "target", value: target)]
+        )
+        guard response.statusCode == 200 else { throw Self.attachmentFailure(response) }
+        return response.body
+    }
+
+    private func attachmentRequest(
+        method: HTTPMethod, path: [String], note: String, extra: [URLQueryItem] = [], body: Data? = nil,
+        contentType: String? = nil
+    ) async throws -> HTTPResponse {
+        try await client.performAuthenticatedRequest(
+            method: method, path: path, queryItems: [URLQueryItem(name: "path", value: note)] + extra, body: body,
+            contentType: contentType, idempotent: true, additionalSuccessStatuses: [201, 400, 404, 409, 413, 415, 422],
+            accept: method == .get && path.last == "attachment" ? "*/*" : "application/json",
+            timeout: .seconds(60), limitToConfiguredTimeout: false
+        )
+    }
+
+    private static func attachmentFailure(_ response: HTTPResponse) -> Error {
+        struct Reason: Decodable { let error: String }
+        if let reason = try? JSONDecoder().decode(Reason.self, from: response.body), !reason.error.isEmpty {
+            return JarvisNoteAttachmentError.refused(reason.error)
+        }
+        return response.statusCode == 404 ? JarvisNotesClientError.noteNotFound : JarvisNotesClientError.invalidResponse
     }
 }

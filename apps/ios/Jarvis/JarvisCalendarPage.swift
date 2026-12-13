@@ -73,26 +73,30 @@ struct JarvisCalendarPage: View {
             Task { await model.closeEditor() }
         }
         .sheet(isPresented: Bindable(model).isCalendarsPresented) { JarvisCalendarsSheet(model: model) }
-        .confirmationDialog(
-            unsavedTitle, isPresented: unsavedBinding, titleVisibility: .visible, presenting: model.unsavedPrompt
-        ) { _ in
-            Button("Save") { model.answerUnsaved(.save) }
-            Button("Discard", role: .destructive) { model.answerUnsaved(.discard) }
-            Button("Keep editing", role: .cancel) { model.answerUnsaved(.keepEditing) }
-        } message: { prompt in
-            Text(prompt.isNew
-                 ? "This event has not been created yet."
-                 : "This change to this and later events has not been applied yet.")
-        }
-        .confirmationDialog(
-            "Move a repeating event", isPresented: pendingMoveBinding, titleVisibility: .visible,
-            presenting: model.pendingMove
-        ) { pending in
-            Button("This one") { Task { await model.move(pending.entry, to: pending.start, scope: .occurrence) } }
-            Button("All") { Task { await model.move(pending.entry, to: pending.start, scope: .all) } }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("Move only this one, or every event of the series?")
+        // Leaving an edit and dropping a moved event have no button on screen: both choices open at the bottom edge.
+        .jarvisBottomChoice { anchor in
+            anchor
+                .confirmationDialog(
+                    unsavedTitle, isPresented: unsavedBinding, titleVisibility: .visible, presenting: model.unsavedPrompt
+                ) { _ in
+                    Button("Save") { model.answerUnsaved(.save) }
+                    Button("Discard", role: .destructive) { model.answerUnsaved(.discard) }
+                    Button("Keep editing", role: .cancel) { model.answerUnsaved(.keepEditing) }
+                } message: { prompt in
+                    Text(prompt.isNew
+                         ? "This event has not been created yet."
+                         : "This change to this and later events has not been applied yet.")
+                }
+                .confirmationDialog(
+                    "Move a repeating event", isPresented: pendingMoveBinding, titleVisibility: .visible,
+                    presenting: model.pendingMove
+                ) { pending in
+                    Button("This one") { Task { await model.move(pending.entry, to: pending.start, scope: .occurrence) } }
+                    Button("All") { Task { await model.move(pending.entry, to: pending.start, scope: .all) } }
+                    Button("Cancel", role: .cancel) {}
+                } message: { _ in
+                    Text("Move only this one, or every event of the series?")
+                }
         }
     }
 

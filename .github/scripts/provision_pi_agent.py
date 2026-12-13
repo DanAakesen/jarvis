@@ -82,7 +82,9 @@ def load_spec() -> dict:
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", spec["agentName"]) is not None, "agent_name_invalid")
     require(spec["reasoningEffort"] in {"none", "low", "medium", "high"}, "reasoning_effort_invalid")
     require(spec["mcp"]["requireApproval"] == "never", "approval_policy_unsupported")
-    require(spec["builtinTools"] in {"enabled", "disabled"}, "builtin_tools_invalid")
+    builtins = spec.get("builtinTools")
+    require(isinstance(builtins, dict) and set(builtins) == {"web", "subagents", "shell", "filesystem_read", "filesystem_write"}
+            and all(value is False for value in builtins.values()), "builtin_tools_invalid")
     require(spec["github"]["url"].startswith("https://") and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", spec["github"]["tokenEnv"]) is not None, "github_spec_invalid")
     require(re.fullmatch(r"[a-z][a-z0-9_]{0,31}", spec["mcp"]["serverLabel"]) is not None, "mcp_label_invalid")
     return spec
@@ -147,13 +149,8 @@ EXPERIMENTS = ("none", "builtins_off", "skills_off")
 
 
 def apply_experiment(spec: dict, skills: list[dict], experiment: str) -> tuple[dict, list[dict]]:
-    """A measurement variant of the agent: one thing switched off, to see what it costs per turn. Never the default.
-
-    The next Deploy without an experiment defines the full agent again (the fingerprint differs, so a new version is made).
-    """
+    """Keep the workflow's builtins_off option compatible. The deployed agent already has them off."""
     require(experiment in EXPERIMENTS, "experiment_unknown")
-    if experiment == "builtins_off":
-        return {**spec, "builtinTools": "disabled"}, skills
     if experiment == "skills_off":
         return spec, []
     return spec, skills
@@ -165,8 +162,8 @@ def build_definition(spec: dict, instructions: str, server_url: str, skills: lis
         "model": spec["model"], "reasoning": {"effort": spec["reasoningEffort"]},
         "instructions": instructions,
         "tools": [
-            # The harness built-ins (shell, filesystem read and write, web, sub-agents) follow the spec; "enabled" turns them all on.
-            {"type": "microsoft_copilot_toolset_preview", "default_config": {"enabled": spec["builtinTools"] == "enabled"}},
+            # One default also covers new or renamed capabilities without sending obsolete names.
+            {"type": "microsoft_copilot_toolset_preview", "default_config": {"enabled": False}},
             {"type": "mcp", "server_label": spec["mcp"]["serverLabel"], "server_url": server_url,
              "require_approval": spec["mcp"]["requireApproval"],
              # The secret lives in this project connection and is injected as a header; the tool carries no headers.
@@ -525,6 +522,16 @@ def remove_connection(project_id: str, name: str) -> None:
             raise
 
 
+def builtins_match(tools: list[dict]) -> bool:
+    # A missing override inherits the disabled default, including for newly added capabilities.
+    toolsets = [tool for tool in tools if tool.get("type") == "microsoft_copilot_toolset_preview"]
+    if len(toolsets) != 1 or (toolsets[0].get("default_config") or {}).get("enabled") is not False:
+        return False
+    if any(tool.get("type") not in {"microsoft_copilot_toolset_preview", "mcp"} for tool in tools):
+        return False
+    return not any(config.get("enabled") for config in toolsets[0].get("configs") or [])
+
+
 def verify(readback: dict, spec: dict) -> None:
     """Fail on drift in what code owns. The instructions text is never read."""
     definition = readback.get("definition") or {}
@@ -532,8 +539,7 @@ def verify(readback: dict, spec: dict) -> None:
     require(definition.get("model") == spec["model"], "readback_model_mismatch")
     require((definition.get("reasoning") or {}).get("effort") == spec["reasoningEffort"], "readback_reasoning_mismatch")
     tools = definition.get("tools") or []
-    toolset = [tool for tool in tools if tool.get("type") == "microsoft_copilot_toolset_preview"]
-    require(len(toolset) == 1 and (toolset[0].get("default_config") or {}).get("enabled") is (spec["builtinTools"] == "enabled"), "readback_builtins_mismatch")
+    require(builtins_match(tools), "readback_builtins_mismatch")
     mcp = {tool.get("server_label"): tool for tool in tools if tool.get("type") == "mcp"}
     wanted = {spec["mcp"]["serverLabel"]: spec["mcp"]["connection"]}
     require(len([tool for tool in tools if tool.get("type") == "mcp"]) == len(wanted) and set(mcp) == set(wanted), "readback_mcp_mismatch")
@@ -703,7 +709,8 @@ def provision(args: argparse.Namespace) -> dict:
     for legacy in (spec["github"]["legacyConnection"], spec["azure"]["legacyConnection"]):
         remove_connection(project_id, legacy)
     wanted = fingerprint(spec, server_url, skills)
-    unchanged = bool(state and state["metadata"].get(FINGERPRINT_KEY) == wanted and state.get("status") == "active")
+    unchanged = bool(state and state["metadata"].get(FINGERPRINT_KEY) == wanted and state.get("status") == "active"
+                     and builtins_match(state["readback"]["definition"].get("tools") or []))
     ensure_skills(foundry, skills, unchanged, state["skills"] if state else {})
     result = {"agent": name, "connection": spec["mcp"]["connection"], "connectionWritten": connection_written,
               "skills": {s["name"]: s["version"] for s in skills}, "reach": {"github": github_status, "azure": azure_status},

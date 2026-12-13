@@ -1,3 +1,5 @@
+import { columns, narrowest, shortest, finerBox, settle, resizedBox } from "../design/panel-layout.mjs";
+
 // The Home layout: which widgets are shown, in what order and size, and each widget's own settings.
 // Pure functions so the rules can be tested without a window.
 
@@ -9,12 +11,10 @@
  * and `colours` the slot of the theme's chart colours (2 to 5) of a single chart that does not use the first.
  * `off` lists the parts of the widget (the Activity tiles, the parts of a task or note row) that are not shown.
  * `x` and `y` are the column and row of the top left corner in the Free grid, from 1; 0 means not placed yet.
- * @typedef {{grid:Grid,items:Item[]}} Layout
+ * @typedef {{columns:number,grid:Grid,items:Item[]}} Layout
  */
 
-export const columns = 12;
-export const minSpan = 3;
-export const maxRows = 12;
+const maxRows = 24;
 
 /** @type {Record<WidgetId,{title:string,w:number,h:number,charts:string[],views:string[],pieces?:Record<string,string>,bare?:boolean,autoHeight?:boolean}>}
  * `pieces` are the parts of a widget that can be left out. One always stays, unless the widget is `bare`: its rows keep their title when every part is off. */
@@ -34,12 +34,12 @@ const ids = /** @type {WidgetId[]} */ (Object.keys(widgets));
 /** @param {WidgetId} id @returns {Item} */
 function fresh(id) {
   const spec = widgets[id];
-  return { id, w: spec.w, h: spec.h, x: 0, y: 0, hidden: false, title: "", chart: spec.charts[0] ?? "", parts: {}, colours: {}, off: [], view: defaultView[id] ?? "" };
+  return { id, w: 2 * spec.w, h: 2 * spec.h, x: 0, y: 0, hidden: false, title: "", chart: spec.charts[0] ?? "", parts: {}, colours: {}, off: [], view: defaultView[id] ?? "" };
 }
 
 /** @returns {Layout} */
 export function defaultLayout() {
-  return normalize({ grid: "free", items: ids.map(fresh) });
+  return normalize({ columns, grid: "free", items: ids.map(fresh) });
 }
 
 const whole = (value, low, high, fallback) =>
@@ -57,12 +57,13 @@ export function normalize(saved, lead) {
     const id = raw?.id;
     if (!ids.includes(id) || items.some(item => item.id === id)) continue;
     const base = fresh(id), spec = widgets[/** @type {WidgetId} */ (id)];
+    const box = source.columns === columns ? raw : finerBox(raw);
     items.push({
       id,
-      w: whole(raw.w, minSpan, columns, base.w),
-      h: whole(raw.h, 1, maxRows, base.h),
-      x: whole(raw.x, 0, columns, 0),
-      y: whole(raw.y, 0, 999, 0),
+      w: whole(box.w, narrowest, columns, base.w),
+      h: whole(box.h, shortest, maxRows, base.h),
+      x: whole(box.x, 0, columns, 0),
+      y: whole(box.y, 0, 1999, 0),
       hidden: raw.hidden === true,
       title: typeof raw.title === "string" ? raw.title.trim().slice(0, 60) : "",
       chart: spec.charts.includes(raw.chart) ? raw.chart : base.chart,
@@ -73,33 +74,13 @@ export function normalize(saved, lead) {
     });
   }
   for (const id of ids) if (!items.some(item => item.id === id)) items.push(fresh(id));
-  return { grid, items: grid === "free" ? arrange(items, lead) : items };
+  return { columns, grid, items: grid === "free" ? arrange(items, lead) : items };
 }
 
-const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
-
-/** Places the shown widgets in the Free grid without overlap. A widget stays where it was put, empty cells around it
- * included; one that is in the way of the lead, or of a widget higher up, moves down. A widget without a place (a layout saved
- * before places existed, or a widget just added) takes the first gap that fits, in the order of the list.
- * @param {Item[]} items @param {string} [lead] @returns {Item[]} */
+/** @param {Item[]} items @param {string} [lead] @returns {Item[]} */
 function arrange(items, lead) {
-  /** @type {Item[]} */
-  const settled = [];
-  const free = box => !settled.some(other => hit(box, other));
-  const shown = items.filter(item => !item.hidden), isPlaced = item => item.x >= 1 && item.y >= 1;
-  const rank = item => item.y - (item.id === lead ? 0.5 : 0);
-  const placed = shown.filter(isPlaced).map(item => ({ ...item, x: Math.min(item.x, columns - item.w + 1) }));
-  for (const item of placed.sort((a, b) => rank(a) - rank(b) || a.x - b.x)) {
-    let y = item.y;
-    while (!free({ ...item, y })) y++;
-    settled.push({ ...item, y });
-  }
-  let x = 1, y = 1;
-  for (const item of shown.filter(item => !isPlaced(item))) {
-    while (x + item.w - 1 > columns || !free({ ...item, x, y })) { if (++x + item.w - 1 > columns) { x = 1; y++; } }
-    settled.push({ ...item, x, y });
-  }
-  return items.map(item => settled.find(other => other.id === item.id) ?? { ...item, x: 0, y: 0 });
+  const placed = settle(items.filter(item => !item.hidden), lead);
+  return items.map(item => placed.find(other => other.id === item.id) ?? { ...item, x: 0, y: 0 });
 }
 
 /** The shown widgets in reading order: by place in the Free grid, by the list otherwise.
@@ -126,24 +107,16 @@ export function resize(layout, id, corner, size) {
   const item = layout.items.find(item => item.id === id);
   if (!item) return layout;
   if (layout.grid !== "free") return change(layout, id, { h: size.h });
-  const west = corner.endsWith("w"), north = corner.startsWith("n"), right = item.x + item.w - 1, bottom = item.y + item.h - 1;
-  const w = Math.max(minSpan, Math.min(size.w, west ? right : columns - item.x + 1));
-  const h = Math.max(1, Math.min(size.h, maxRows, north ? bottom : maxRows));
-  return change(layout, id, { w, h, x: west ? right - w + 1 : item.x, y: north ? bottom - h + 1 : item.y });
+  return change(layout, id, resizedBox(item, corner, size, maxRows));
 }
 
-/** Moves a widget one step with the keyboard. In the Free grid it moves one column sideways, or past the nearest
- * widget below it or up one row; in the other grids it moves one place in the order.
- * @param {Layout} layout @param {WidgetId} id @param {-1|0|1} dx @param {-1|0|1} dy @returns {Layout} */
+/** Move by the pointer or keyboard delta, or one place in equal-column grids.
+ * @param {Layout} layout @param {WidgetId} id @param {number} dx @param {number} dy @returns {Layout} */
 export function shift(layout, id, dx, dy) {
   const item = layout.items.find(item => item.id === id);
   if (!item) return layout;
   if (layout.grid !== "free") return step(layout, id, /** @type {-1|1} */ (dx || dy));
-  if (dx) return change(layout, id, { x: Math.max(1, Math.min(columns - item.w + 1, item.x + dx)) });
-  if (dy < 0) return change(layout, id, { y: Math.max(1, item.y - 1) });
-  // Down: one row, or past the widget directly below, which then keeps its rows.
-  const below = layout.items.find(other => !other.hidden && other.id !== id && other.x < item.x + item.w && item.x < other.x + other.w && other.y === item.y + item.h);
-  return change(layout, id, { y: below ? below.y + 1 : item.y + 1 });
+  return change(layout, id, { x: Math.max(1, Math.min(columns - item.w + 1, item.x + dx)), y: Math.max(1, item.y + dy) });
 }
 
 /** Moves a widget so it takes the place of another one.
@@ -162,15 +135,6 @@ export function step(layout, id, direction) {
   const shown = layout.items.filter(item => !item.hidden);
   const target = shown[shown.findIndex(item => item.id === id) + direction];
   return target ? move(layout, id, target.id) : layout;
-}
-
-/** Size in grid units for a pointer at (x, y) from the widget's top left corner.
- * @param {{x:number,y:number,column:number,row:number,gap:number}} pointer */
-export function snap({ x, y, column, row, gap }) {
-  return {
-    w: Math.max(minSpan, Math.min(columns, Math.round((x + gap) / (column + gap)))),
-    h: Math.max(1, Math.min(maxRows, Math.round((y + gap) / (row + gap)))),
-  };
 }
 
 /** A layout saved before the Activity widget could draw each tile in the way that suits it had "bars" as the type nobody
