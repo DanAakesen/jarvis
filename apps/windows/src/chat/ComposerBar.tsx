@@ -1,4 +1,5 @@
-import { ArrowUp, Microphone, Stop, StopCircle, WarningCircle, Waveform, X } from "@phosphor-icons/react";
+import { Microphone, StopCircle, WarningCircle, X } from "@phosphor-icons/react";
+import { ComposerGo } from "./ComposerDock";
 
 type Props = {
   bind: (element: HTMLTextAreaElement | null) => void;
@@ -27,9 +28,7 @@ export function ComposerBar(p: Props) {
       aria-label={p.dictating ? "Use dictation text" : p.live ? "Start dictation" : "Start dictation preview"}
       title={p.busy ? "Stop the reply before dictating" : p.dictating ? "Finish dictation" : "Dictate a message"} onClick={p.toggleDictation}>
       {p.dictating ? <StopCircle size={17} aria-hidden="true" /> : <Microphone size={17} aria-hidden="true" />}</button>
-    <button type={p.slot === "send" ? "submit" : "button"} className={"jv-icon-btn" + (p.slot === "voice" ? "" : " jv-icon-btn--primary")} aria-label={label}
-      title={p.slot === "voice" ? (p.live ? "Start voice" : "Start voice preview") : label}
-      disabled={p.dictating && p.slot !== "stop"} onClick={p.slot === "stop" ? p.stop : p.slot === "voice" ? p.voice : undefined}>
-      {p.slot === "stop" ? <Stop size={14} weight="fill" aria-hidden="true" /> : p.slot === "send" ? <ArrowUp size={16} weight="bold" aria-hidden="true" /> : <Waveform size={17} aria-hidden="true" />}</button>
+    <ComposerGo slot={p.slot} label={label} title={p.slot === "voice" ? (p.live ? "Start voice" : "Start voice preview") : label}
+      disabled={p.dictating && p.slot !== "stop"} onClick={p.slot === "stop" ? p.stop : p.slot === "voice" ? p.voice : undefined} />
   </form>;
 }
