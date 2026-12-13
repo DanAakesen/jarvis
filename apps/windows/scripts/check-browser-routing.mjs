@@ -130,7 +130,10 @@ async function check(){
   const reached=async()=>await evaluate(0,"location.href")===site+"/forecast";
   let verified=false;
   const agent=createBrowserAgent({decide:async()=>await reached()?{operation:"done",confidence:1}:{operation:"click",targetIndex:link.index,confidence:1}},
-    {generateText:async()=>null,verifyCompletion:async()=>verified=await reached()});
+    {generateText:async()=>null,verifyCompletion:async()=>{
+      verified=await reached();
+      return {status:verified?"complete":"not_complete"};
+    }});
   const result=await windowsTurn.run(origin,()=>agent.runSharedTask({goal:"Open forecast",screenDescription:"Shared tab"},request,signal));
   assert.equal(result.status,"completed");
   assert(verified&&await reached());
