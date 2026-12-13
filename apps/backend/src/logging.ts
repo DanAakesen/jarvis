@@ -172,6 +172,9 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     (typeof value === 'string' && categories.has(key))));
 }
 
+/** Tries one budget check run used (#2518); the monitor stops at four. */
+const budgetCheckAttempts = (value: unknown) => Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 10;
+
 // Apply an allowlist before either stdout or Application Insights sees a record.
 // Headers, bodies, URLs, query strings, arbitrary messages and errors are discarded.
 const authDenialReasons = new Set([
@@ -609,8 +612,10 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     return fields;
   }
   if (input.msg === 'budget_alert.checked') {
-    return typeof input.outcome === 'string' && (budgetCheckOutcomes as readonly string[]).includes(input.outcome)
-      ? { outcome: input.outcome } : {};
+    const fields: Record<string, unknown> = {};
+    if (typeof input.outcome === 'string' && (budgetCheckOutcomes as readonly string[]).includes(input.outcome)) fields.outcome = input.outcome;
+    if (budgetCheckAttempts(input.attempts)) fields.attempts = input.attempts;
+    return fields;
   }
   if (input.msg === 'proactive.billing') {
     return input.reason === 'daily_cost_retry' ? { reason: input.reason } : {};
@@ -899,6 +904,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
         input.statusCode >= 100 && input.statusCode <= 599) fields.statusCode = input.statusCode;
     if (input.msg === 'budget_alert.check_failed' && typeof input.reason === 'string' &&
         (budgetCheckFailures as readonly string[]).includes(input.reason)) fields.reason = input.reason;
+    if (input.msg === 'budget_alert.check_failed' && budgetCheckAttempts(input.attempts)) fields.attempts = input.attempts;
     if (input.msg === 'request.failed' && typeof input.route === 'string' &&
         /^\/[\w/:-]{0,100}$/u.test(input.route)) fields.route = input.route;
     return fields;
