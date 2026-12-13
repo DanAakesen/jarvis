@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-13 · Use the focused Windows screen for Chat and Voice ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+A Windows workspace command took 224 ms in a turn that took about nine seconds to reach the first tool result. Let the shared Decision path handle a simple navigation request before PI starts. The focused app advertises a revision, visible items in order, recent items and available actions. Count only items that support the requested action. In Tasks, “open the second one” skips the scope buttons. The originating app checks the revision and confirms the result. Direct owner calls keep their existing permissions.
+
+Keep evidence of a browser action if later verification fails. An acknowledged open and a failed page read are separate facts. A receipt for another tab cannot confirm navigation. If the browser already clicked or typed, report the uncertain outcome to PI to prevent a repeat. The owner still needs to check speed and accuracy in both Chat and Voice.
+
 ### 2026-12-13 · Reserve Voice windows for visuals ([#2550](https://github.com/DanAakesen/jarvis/issues/2550))
 
 The owner saw a paragraph in a forecast window and no sign of the lookup. Speak plain answers in Voice and write them directly in Chat. Use a window for a visual built from real data. For a forecast request, use hourly temperatures in °C against local time and omit missing hours. If a text window is refused, give the answer directly and do not retry the same words in another format. Keep older stored results readable.
