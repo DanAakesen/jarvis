@@ -6,10 +6,8 @@ type Json = Record<string, unknown>;
 export const tokensOf = (value: unknown): number => Math.ceil((typeof value === 'string' ? value : JSON.stringify(value)).length / 4);
 
 /**
- * Names the harness manages itself (its built-in toolset, plus the two door tools). A Jarvis tool must not reuse one: the model
- * would be told two different things for the same name. Source: the Copilot harness's built-ins as of this writing; extend the
- * list when Microsoft adds more. The `microsoft_copilot_toolset_preview` entry is disabled in our agent, but the names stay
- * reserved so enabling it later cannot create a clash.
+ * Reserve both MCP names and the Copilot harness names even while the deployed toolset disables
+ * each built-in capability. A rolling deployment can still serve an older agent version.
  */
 export const harnessManagedNames: ReadonlySet<string> = new Set([
   'find_tools', 'call_tool',

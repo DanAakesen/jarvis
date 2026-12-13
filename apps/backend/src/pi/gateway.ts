@@ -40,7 +40,7 @@ export type PiEvent =
   | { readonly kind: 'tools_listed'; readonly server: string; readonly tools: number; readonly failed: boolean; readonly code?: string; readonly status?: number }
   /** A follow-up request is about to answer the harness's client-side items; `answered` counts every item answered so far in the turn. */
   | { readonly kind: 'round_start'; readonly round: number; readonly answered: number }
-  /** The harness ran this many calls itself in a response (a sub-agent `task`, shell, file tools); nothing was answered for them. */
+  /** Calls already answered by the harness. PI normally has its built-ins disabled. */
   | { readonly kind: 'round_calls'; readonly native: number }
   /** One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these. */
   | { readonly kind: 'round_done'; readonly usage: PiUsage }
@@ -1127,9 +1127,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   }
 
   /**
-   * Sends one message and streams the reply. The harness runs most of its own calls itself (a sub-agent `task`, shell and file
-   * tools): they stream, finish and are never answered here. Only a call its response ends with, unanswered, is client-owned
-   * (see `classifyHarnessCall`). Those are answered and the same turn goes on: one follow-up request on the same conversation
+   * Sends one message and streams the reply. Only calls still unanswered at the end of the response are client-owned
+   * (see `classifyHarnessCall`). One follow-up request on the same conversation
    * carries a `function_call_output` per function call and an `mcp_approval_response` per approval request, for at most
    * `maxTurnRounds` rounds. A call id is settled once per turn, so a replayed call is never run or answered twice.
    * Callers see one stream and one `done` with the summed usage, so the turn is billed once; `round_done` reports each

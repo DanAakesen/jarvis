@@ -345,7 +345,6 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
     add(`- Stubbed, not run: ${tools('stubbed')}. Each told PI "Done.", so PI's later steps may differ from a real wake.`);
     add(`- Ran for real (read-only): ${tools('ran')}.`);
     add('- message_dan ran its checks and built its text but delivered nothing; its daily message limit and exact-repeat check were not applied.');
-    add("- The hosted agent's built-in tools ran in its own sandbox.");
   } else {
     add('- The wake was not run (add --wake), so no tool ran and no message_dan check was made.');
   }
