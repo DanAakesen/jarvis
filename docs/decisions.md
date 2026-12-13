@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-13 · Keep valid X posts when optional data is malformed ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+A single invalid quoted post could discard a valid watched post. One bad row could also lose the rest of a catch-up page. [The fix](https://github.com/DanAakesen/jarvis/pull/2556) checks each entry separately and preserves the existing watch filters, primary validation and read limits. Exclude a quote if an invalid entry gives the same ID. The [automated checks](https://github.com/DanAakesen/jarvis/actions/runs/49166593976) cover both paths with simulated posts.
+
+Use cumulative connection counts to distinguish a quiet feed from dropped data. Compare with the read ledger, event queue, message and push records. The owner judges delivery by a normal X push reaching his phone. The cause of the earlier silence is unconfirmed.
+
 ### 2026-12-13 · Use the focused Windows screen for Chat and Voice ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
 
 A Windows workspace command took 224 ms in a turn that took about nine seconds to reach the first tool result. Let the shared Decision path handle a simple navigation request before PI starts. The focused app advertises a revision, visible items in order, recent items and available actions. Count only items that support the requested action. In Tasks, “open the second one” skips the scope buttons. The originating app checks the revision and confirms the result. Direct owner calls keep their existing permissions.
