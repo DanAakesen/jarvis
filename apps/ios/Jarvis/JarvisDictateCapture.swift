@@ -147,17 +147,18 @@ struct JarvisDictateButton: View {
 }
 
 /// The one line Dictate answers with, above the composer: what it is doing, the server's own sentence once filed
-/// (with Undo while that is possible), or an honest reason it did not go through.
+/// (with Undo while that is possible), or an honest reason it did not go through. It is one of the composer's notices,
+/// so it ends before Home's +. Listening and writing the words down show in the composer itself, as in Chat: the level
+/// dots in the composer and its Stop, then the Dictate button busy, so this line says nothing until the words are sent.
 struct JarvisDictateStatus: View {
     let capture: JarvisDictateCapture
-    @ObservedObject var dictation: ChatDictation
     let client: JarvisClient?
     let onOpenChat: () -> Void
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        if capture.phase != .idle {
+        if isShown {
             HStack(alignment: .center, spacing: theme.spacing.small) {
                 content
             }
@@ -168,29 +169,23 @@ struct JarvisDictateStatus: View {
                 JarvisPanelBackground(shape: RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous),
                                       showsGlow: false)
             }
-            .padding(.horizontal, theme.spacing.large)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("today.capture.status")
+        }
+    }
+
+    private var isShown: Bool {
+        switch capture.phase {
+        case .idle, .dictating: false
+        default: true
         }
     }
 
     @ViewBuilder
     private var content: some View {
         switch capture.phase {
-        case .idle:
+        case .idle, .dictating:
             EmptyView()
-        case .dictating:
-            if dictation.isListening {
-                JarvisWaveform(levels: dictation.levels)
-                    .frame(maxWidth: .infinity, maxHeight: JarvisControlMetrics.iconButtonVisible)
-                    .accessibilityLabel("Listening")
-                button("Cancel", identifier: "today.capture.cancel") { capture.cancel(dictation: dictation) }
-                JarvisLabelledButton(title: "Done", identifier: "today.capture.done", isCompact: true, role: .primary) {
-                    capture.finish(dictation: dictation)
-                }
-            } else {
-                working("Writing it down")
-            }
         case .sending:
             working("Filing it")
         case .undoing:

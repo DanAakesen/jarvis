@@ -6,6 +6,28 @@ public enum JarvisWidgetTopic: String, Sendable {
     case dictate
 }
 
+/// What a widget, Lock Screen circle or control that starts Voice or Dictate shows: the word and the glyph of the
+/// button it stands for in the app, so it says what it starts. Voice is the composer's waveform, Dictate is Home's
+/// Dictate button; the microphone is never Voice's (build 189 drew it on the Voice control). Other topics have none.
+public extension JarvisWidgetTopic {
+    var launcherTitle: JarvisWidgetCopy? {
+        switch self {
+        case .voice: .voice
+        case .dictate: .dictate
+        default: nil
+        }
+    }
+
+    /// The SF Symbol name; `JarvisIconName` holds the same spelling.
+    var launcherSymbol: String? {
+        switch self {
+        case .voice: "waveform"
+        case .dictate: "waveform.badge.plus"
+        default: nil
+        }
+    }
+}
+
 /// The widgets, by identifier. The raw value is the WidgetKind `kind`: the first fourteen keep the names installed
 /// widgets already use.
 public enum JarvisWidgetKind: String, CaseIterable, Sendable {

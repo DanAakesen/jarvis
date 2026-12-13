@@ -25,4 +25,14 @@ final class JarvisWidgetLinkInboxTests: XCTestCase {
         inbox.handler = { received.append($0) }
         XCTAssertEqual(received.count, 2)
     }
+
+    func testTheVoiceAndDictateLaunchersSayAndShowWhatTheyStart() {
+        // Build 189: the control that starts Voice drew the microphone. Voice draws the composer's waveform.
+        XCTAssertEqual(JarvisWidgetKind.lockTalk.topic, .voice)
+        XCTAssertEqual(JarvisWidgetTopic.voice.launcherTitle?.text(language: .default), "Voice")
+        XCTAssertEqual(JarvisWidgetTopic.voice.launcherSymbol, "waveform")
+        XCTAssertEqual(JarvisWidgetTopic.dictate.launcherTitle?.text(language: .default), "Dictate")
+        XCTAssertNotEqual(JarvisWidgetTopic.dictate.launcherSymbol, JarvisWidgetTopic.voice.launcherSymbol)
+        XCTAssertFalse(JarvisWidgetTopic.voice.launcherSymbol?.hasPrefix("mic") ?? true)
+    }
 }

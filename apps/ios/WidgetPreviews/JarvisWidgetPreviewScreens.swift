@@ -164,8 +164,8 @@ struct JarvisWidgetsPreviewScreen: View {
     /// A stand-in for the Control Centre control, which only the system can draw.
     private var control: some View {
         VStack(spacing: 4) {
-            JarvisIcon(.micFill).font(JarvisWidgetType.text(22, .semibold))
-            Text(JarvisWidgetCopy.talk.text(language: .en)).font(JarvisWidgetType.text(12, .medium))
+            JarvisIcon(JarvisWidgetTopic.voice.launcherIcon).font(JarvisWidgetType.text(22, .semibold))
+            Text(JarvisWidgetTopic.voice.launcherText).font(JarvisWidgetType.text(12, .medium))
         }
         .foregroundStyle(JarvisWidgetTone.ink)
         .frame(width: 76, height: 76)
