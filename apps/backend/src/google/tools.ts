@@ -546,6 +546,8 @@ function travelWakeRefusal(input: Record<string, unknown>): string | undefined {
 }
 
 const directions = ['there', 'back'] as const;
+/** Legs the server builds from a new event's own journey plan; they keep that plan's rules, not the Chat onward check. */
+const serverLegs = new WeakSet<object>();
 type Direction = (typeof directions)[number];
 type TravelPlan = Record<Direction, string | Record<string, unknown>>;
 
@@ -1227,10 +1229,12 @@ export function createGoogleModule(
                 continue;
               }
             }
-            const written = object(await addTravel.execute({
+            const legInput = {
               from: leg.from, to: leg.to, summary: leg.summary, startDateTime: leg.startDateTime, endDateTime: leg.endDateTime,
               [direction === 'there' ? 'toEventId' : 'fromEventId']: saved.eventId,
-            }, request, signal));
+            };
+            serverLegs.add(legInput);
+            const written = object(await addTravel.execute(legInput, request, signal));
             journey[direction] = written?.status === 'completed' ? written.changed === false || written.replayed ? 'covered' : 'added'
               : written?.status === 'conflict' ? written.eventId ? 'removed' : 'conflict' : 'retry';
             mirrored ||= written?.workCalendarMirrored === true;
@@ -1245,7 +1249,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_add_travel_buffer',
-      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events.',
+      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events. In Chat, a drive after an event to a named place needs this turn’s apple_maps driving route with origin set to that event’s location.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1312,6 +1316,32 @@ export function createGoogleModule(
         const text = route && description ? `${route}\n${description}` : route ?? description;
         const mirror = await readScope(request);
         const source = await currentDanMessage(request);
+        // A drive the owner asked for after an event needs this turn's driving route from the event's own place (#2525).
+        // Checked before the action receipt, so a retry after the lookup is not answered with this refusal.
+        const travel = chatTravel.getStore();
+        if (travel && !wake && fromEventId && !toEventId && to && !serverLegs.has(raw as object)) {
+          let fromEvent: Record<string, unknown> | undefined;
+          try { fromEvent = await personalEvent(google, await discoverCalendars(google, signal, mirror.guardEmails), fromEventId); }
+          catch (error) { googleFailure(error, 'calendar event'); }
+          if (!fromEvent || fromEvent.status === 'cancelled' || declinedByDan(fromEvent)) {
+            throw new ToolRefusal('A selected source event is missing, cancelled or declined. Refresh the calendar before writing.');
+          }
+          const origin = typeof fromEvent.location === 'string' ? fromEvent.location.trim() : '';
+          if (!origin) throw new ToolRefusal('This event has no place, so the drive after it cannot be timed. Nothing was added.');
+          const seconds = await travel.onward(request.server, origin, to);
+          if (!seconds) {
+            throw new ToolRefusal('No drive from this event’s location to that destination was returned in this turn. Look it up with ' +
+              'apple_maps, driving, with origin set to the event’s location exactly, then add it. Nothing was added.');
+          }
+          const ends = googleDateTime(fromEvent.end, timeZone);
+          const minutes = Math.ceil(seconds / 60);
+          const length = end.getTime() - start.getTime();
+          if ((ends && start < ends) || length < Math.floor(seconds / 60) * 60_000 || length > seconds * 1000 + 15 * 60_000) {
+            const leave = ends && start < ends ? ends : start;
+            throw new ToolRefusal(`Apple Maps gives ${minutes} min for this drive. Use startDateTime ${leave.toISOString()} and endDateTime ` +
+              `${new Date(leave.getTime() + minutes * 60_000).toISOString()}, or a later start the owner gave. Nothing was added.`);
+          }
+        }
         const execute = async (executeSignal: AbortSignal): Promise<Record<string, unknown>> => {
           try {
             const calendars = await discoverCalendars(google, executeSignal, mirror.guardEmails);
@@ -1705,6 +1735,12 @@ export function createGoogleModule(
           }
           if (recurrence !== undefined && typeof event.recurringEventId === 'string') {
             throw new ToolRefusal('Repeat settings can only be changed for the whole series.');
+          }
+          // A route from the event's own place to the new place in this turn names where the owner goes afterwards (#2525).
+          const place = typeof event.location === 'string' ? event.location.trim() : '';
+          if (!wake && location !== undefined && place && chatTravel.getStore()?.routedOnwardTo(place, location)) {
+            throw new ToolRefusal('That place is where the owner goes after this event, not its place. Keep its location and add the drive ' +
+              'with calendar_add_travel_buffer and fromEventId. Nothing was changed.');
           }
           const eventZone = object(event.start)?.timeZone;
           const hadRecurrence = Array.isArray(event.recurrence) && event.recurrence.length > 0;
