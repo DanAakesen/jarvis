@@ -693,6 +693,134 @@ describe('vault_search straight after vault_write', () => {
     }
   });
 
+  describe('owner Notes saves and credentials (#2546)', () => {
+    const path = 'Setup reminders.md';
+    const before = '# Setup reminders\n\nCreate an app password for Mail on the new laptop.\n';
+    // Synthetic values only; the token is assembled so no scanner reads it as real.
+    const token = ['ghp', 'x'.repeat(36)].join('_');
+    type Fixture = Awaited<ReturnType<typeof fixture>>;
+    /** Saves through one owner route; returns the response and the path it targeted. */
+    const save = async (route: 'edit' | 'create', app: ReturnType<Fixture['ownerApp']>, vault: Fixture['vault'],
+      content: string, index: number) => {
+      const target = route === 'edit' ? path : `General/New setup ${index}.md`;
+      const response = await app.inject(route === 'edit'
+        ? { method: 'PUT', url: '/notes/note', headers, payload: { path, content, sha: (await vault.read(path, signal))!.sha } }
+        : { method: 'POST', url: '/notes', headers, payload: { path: target, content } });
+      return { response, target };
+    };
+    const harmless = [
+      `${before}\n![[IMG_0001.jpg]]\n`,
+      '# Mail\n\nRemember to set up an app-specific password for iCloud Mail, then sign in again.\n\n![[IMG_0001.jpg]]\n',
+      '# Mail\n\nOpret en app-adgangskode til iCloud mail på den nye computer.\n',
+      '# Laptop\n\n- [ ] Generate an app password!\n- [ ] Pick up the cable at the shop\n\n![[IMG_0002.png]]\n',
+      '# Mail\n\nHusk at lave en app-adgangskode.\nKøb mælk på vejen hjem.\n',
+      '# Setup\n\n**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\n\n![[IMG_0003.jpg]]\n',
+      '# Opsætning\n\n12. Opsætning: app-adgangskode, kør `scripts\\demo2.ps1`, forbind derefter\n',
+      '# Mail\n\nCreate an app password for Mail.\nCall mom this week.\n\n- [ ] Call mom this week\n',
+      '# Setup\n\n**82.** Setup: app password, `scripts\\demo2.ps1`, then connect\n\n![[IMG_0003.jpg]]\n',
+      '# Setup\n\n**82.** Setup: app password, `scripts\\demo2.ps1`\n\n![[IMG_0003.jpg]]\n\n## Next\n\n**83.** Call mom this week.\n',
+    ];
+    const refused: [string, string][] = [
+      ['labelled value', `${before}App password: abcd-efgh-ijkl-mnop\n`],
+      ['short plain assignment', `${before}password=hunter\n`],
+      ['plain disclosure', `${before}My app password is hunter\n`],
+      ['Danish disclosure', `${before}Min adgangskode er sommer\n`],
+      ['Danish code', `${before}Engangskode 482913\n`],
+      ['PIN with a value', `${before}The PIN is 4821\n`],
+      ['API key mention', `${before}API key for the weather service\n`],
+      ['token format', `${before}${token}\n`],
+      ['value after the setup phrase', 'Create an app password: hunter\n'],
+      ['digits after the setup phrase', 'Create an app password for Mail 4821\n'],
+      ['second mention on the setup line', 'Create an app password and keep the password hunter\n'],
+      ['harmless line beside a real one', `${before}\n![[IMG_0001.jpg]]\nPassword: hunter\n`],
+      ['short bare word after the phrase', 'Create an app password hunter\n'],
+      ['spaced groups on the same line', 'Use the app password abcd efgh ijkl mnop\n'],
+      ['spaced groups on the next line', 'Use the app password\nabcd efgh ijkl mnop\n'],
+      ['hyphen groups on the next line', 'Use the app password.\n\nabcd-efgh-ijkl-mnop\n'],
+      ['dotted groups later in the note', 'Create an app password for Mail.\n\nSome text.\n\nabcd.efgh.ijkl.mnop\n'],
+      ['groups after the purpose', 'Create an app password for Mail abcd-efgh-ijkl-mnop\n'],
+      ['spaced groups after the purpose', 'Create an app password for abcd efgh ijkl mnop\n'],
+      ['run of letters after the purpose', 'Create an app password for abcdefghijklmnop\n'],
+      ['groups in brackets', 'Create an app password (abcd efgh ijkl mnop)\n'],
+      ['bare token on the next line', 'Create an app password for Mail.\nhunter\n'],
+      ['bracketed token on the next line', 'Create an app password for Mail.\n(hunter)\n'],
+      ['Danish value after the purpose', 'Opret en app-adgangskode til Mail: abcd-efgh-ijkl-mnop\n'],
+      ['Danish groups on the next line', 'Brug app-kodeord\nabcd efgh ijkl mnop\n'],
+      ['Danish bare word after the phrase', 'Opret en app-adgangskode sommer\n'],
+      ['spaced groups after a photo', 'Create an app password for Mail.\n\n![[IMG_0001.jpg]]\nabcd efgh ijkl mnop\n'],
+      ['list item followed by a bare word', '**82.** Setup: app password, hunter, then connect\n'],
+      ['list item followed by spaced groups', '**82.** Setup: app password, abcd efgh ijkl mnop, then connect\n'],
+      ['list item followed by hyphen groups', '**82.** Setup: app password; abcd-efgh-ijkl-mnop\n'],
+      ['list item with a colon value', '**82.** Setup: app password: hunter, run `scripts\\demo2.ps1`\n'],
+      ['list item with a bracketed value', '**82.** Setup: app password (abcd efgh ijkl mnop), then connect\n'],
+      ['list item with a quoted value', '**82.** Setup: app password, use `Hunter2x`, then connect\n'],
+      ['list item with groups on the next line', '**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\nabcd efgh ijkl mnop\n'],
+      ['list item last, bare word on the next line', '**82.** Setup: app password\nhunter\n'],
+      ['list item with a second mention', '**82.** Setup: app password, password hunter, then connect\n'],
+      ['Danish list item followed by a bare word', '12. Opsætning: app-adgangskode, sommer, forbind derefter\n'],
+      ['groups after a neutral line', 'Create an app password for Mail.\nCall mom this week.\nabcd efgh ijkl mnop\n'],
+      ['Danish bulleted groups lines later', 'Opret en app-adgangskode til iCloud.\n\nKøb mælk.\n\n- abcd efgh ijkl mnop\n'],
+      ['labelled groups after a list line', '**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\nCall mom this week.\nCode: abcd efgh ijkl mnop\n'],
+      ['task groups after a task reminder', '- [ ] Generate an app password!\n- [ ] Call mom this week\n- [ ] wxyz 1234 abcd efgh\n'],
+      ['path item followed by a bare word', '**82.** Setup: app password, `scripts\\demo2.ps1`\nhunter\n'],
+      ['bare word in place of the path', '**82.** Setup: app password, hunter\n'],
+      ['non-path backtick value in place of the path', '**82.** Setup: app password, `Hunter2x`\n'],
+      ['token in place of the path', `**82.** Setup: app password, \`${token}\`\n`],
+      ['bold-numbered groups after a neutral line', '**82.** Setup: app password, `scripts\\demo2.ps1`\nCall mom this week.\n**84.** abcd efgh ijkl mnop\n'],
+      ['bold-labelled groups after a neutral line', 'Create an app password for Mail.\nCall mom this week.\n**Mail:** abcd efgh ijkl mnop\n'],
+      ['groups in code under a quote', 'Create an app password for Mail.\nCall mom this week.\n> `abcd efgh ijkl mnop`\n'],
+      ['emphasised groups on the next line', 'Create an app password for Mail.\n**abcd** efgh ijkl mnop\n'],
+    ];
+
+    it.each(['edit', 'create'] as const)('saves harmless app password setup reminders through %s', async (route) => {
+      const { ownerApp, vault, releaseReindex, module } = await fixture((seeded) => seeded.seed(path, before));
+      const app = ownerApp();
+      try {
+        for (const [index, content] of harmless.entries()) {
+          const { response, target } = await save(route, app, vault, content, index);
+          expect(response.statusCode).toBe(200);
+          expect(vault.files.get(target)).toBe(content);
+        }
+      } finally {
+        releaseReindex();
+        await module.synchronize(signal);
+        await app.close();
+      }
+    });
+
+    it.each(['edit', 'create'] as const)('refuses every real credential through %s without echoing the note', async (route) => {
+      const { ownerApp, vault, releaseReindex, module } = await fixture((seeded) => seeded.seed(path, before));
+      const app = ownerApp();
+      try {
+        for (const [index, [label, content]] of refused.entries()) {
+          const { response, target } = await save(route, app, vault, content, index);
+          expect(response.statusCode, label).toBe(400);
+          expect(response.json().error, label).toContain('password, key or code');
+          expect(response.body, label).not.toMatch(/hunter|sommer|abcd|mnop|4821|482913|ghp_|weather/u);
+          expect(vault.files.get(path), label).toBe(before);
+          if (route === 'create') expect(vault.files.has(target), label).toBe(false);
+        }
+      } finally {
+        releaseReindex();
+        await module.synchronize(signal);
+        await app.close();
+      }
+    });
+
+    it('keeps the word check for an agent write of the same harmless reminder', async () => {
+      const { vault, call, releaseReindex, module } = await fixture((seeded) => seeded.seed(path, before));
+      try {
+        await expect(call('vault_write', {
+          path, content: `${before}More.\n`, expectedSha: (await vault.read(path, signal))!.sha, reason: 'Dan asked', automaticCapture: false,
+        })).rejects.toThrow('Secrets and credentials');
+        expect(vault.files.get(path)).toBe(before);
+      } finally {
+        releaseReindex();
+        await module.synchronize(signal);
+      }
+    });
+  });
+
 });
 
 describe('browsing committed vault notes', () => {
