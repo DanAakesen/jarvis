@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { CalendarProvider } from '../proactive/sources/calendar-reader.js';
 import type { Appointment } from '../google/calendar-edit-routes.js';
 import { CalDav, cloudCalendarPattern, eventParts, resourceParts, strongTag, unavailable, type Collection } from './caldav.js';
-import { CalendarError, parseAccount, type ConnectionState, type ICloudCredentials } from './credentials.js';
+import { CalendarError, type ConnectionState, type ICloudCredentials } from './credentials.js';
 import { checkWritable, readEvents, serialize } from './events.js';
 
 export const calendarPattern = (google: string) => `(?!icloud_)(?:${google})|^${cloudCalendarPattern}$`;
@@ -12,6 +12,8 @@ export function calendarFailure(error: unknown, reply: FastifyReply) {
   const safe = error instanceof CalendarError ? error : unavailable();
   return reply.code(safe.status).send({ error: safe.message });
 }
+
+const discoveryTtl = 15 * 60_000;
 
 type Session = { client: CalDav; calendars: Collection[] };
 type Window = { from: Date; to: Date; query?: string | undefined };
@@ -49,7 +51,8 @@ export class ICloudCalendar implements CalendarProvider {
     try { return await action(); }
     catch (error) {
       const safe = error instanceof CalendarError ? error : unavailable();
-      if (safe.appleStatus === 401 || safe.appleStatus === 403) this.cache = undefined;
+      if (safe.state === 'needs_sign_in') this.cache = { result: safe, until: this.now().getTime() + discoveryTtl };
+      else if (safe.appleStatus === 403) this.cache = undefined;
       if (report && safe.state !== 'not_connected') {
         this.logger?.warn({ stage, appleStatus: safe.appleStatus ?? null }, 'calendar.icloud_failed');
       }
@@ -59,41 +62,34 @@ export class ICloudCalendar implements CalendarProvider {
 
   // Cache absence as well as successful discovery. Writes always recheck privileges.
   private async session(fresh = false, report = true) {
-    if (!fresh && this.cache && this.cache.until > this.now().getTime()) {
-      if (this.cache.result instanceof CalendarError) throw this.cache.result;
-      return this.cache.result;
+    if (this.cache && this.cache.until > this.now().getTime()) {
+      if (this.cache.result instanceof CalendarError) {
+        if (!fresh || this.cache.result.state === 'needs_sign_in') throw this.cache.result;
+      } else if (!fresh) return this.cache.result;
     }
     if (this.discovery) return this.discovery;
     this.cache = undefined;
     const pending: Promise<Session> = this.observe('discovery', async () => {
       const signal = AbortSignal.timeout(4500);
       const account = await this.store?.read(signal);
-      if (this.discovery !== pending) throw disconnected();
       if (!account) throw disconnected();
       const client = new CalDav(account, this.fetcher);
       const calendars = await client.discover(signal);
-      if (this.discovery !== pending) throw disconnected();
       return { client, calendars };
     }, report);
     this.discovery = pending;
     try {
       const result = await pending;
-      if (this.discovery === pending) this.cache = { result, until: this.now().getTime() + 60_000 };
+      this.cache = { result, until: this.now().getTime() + discoveryTtl };
       return result;
     } catch (error) {
-      if (this.discovery === pending && error instanceof CalendarError) {
+      if (error instanceof CalendarError && error.state !== 'needs_sign_in') {
         // Avoid hammering the vault during a transient outage, including on cold start.
         const ttl = error.state === 'not_connected' ? 60_000 : 5000;
         this.cache = { result: error, until: this.now().getTime() + ttl };
       }
       throw error;
-    } finally { if (this.discovery === pending) this.discovery = undefined; }
-  }
-
-  private reset() {
-    this.cache = undefined;
-    this.discovery = undefined;
-    this.reads.clear();
+    } finally { this.discovery = undefined; }
   }
 
   async list() {
@@ -117,25 +113,10 @@ export class ICloudCalendar implements CalendarProvider {
       reply.header('Cache-Control', 'private, no-store');
       return { state: (await this.list()).state };
     });
-    app.put(path, { bodyLimit: 1024 }, async (request, reply) => {
-      try {
-        const account = parseAccount(request.body);
-        const signal = AbortSignal.timeout(8000);
-        await this.observe('discovery', () => new CalDav(account, this.fetcher).discover(signal));
-        if (!this.store) throw disconnected();
-        await this.store.saveVerified(account, signal);
-        this.reset();
-        return { state: 'connected' };
-      } catch (error) { return calendarFailure(error, reply); }
-    });
-    app.delete(path, async (_request, reply) => {
-      try {
-        if (!this.store) throw disconnected();
-        await this.store.remove(AbortSignal.timeout(4500));
-        this.reset();
-        return { state: 'not_connected' };
-      } catch (error) { return calendarFailure(error, reply); }
-    });
+    // Reject before Fastify parses a body. Only the owner's PC handles credential input.
+    const refuse = async (_request: unknown, reply: FastifyReply) =>
+      reply.code(501).send({ error: 'Manage the iCloud connection from the PC setup script.' });
+    app.route({ method: ['PUT', 'DELETE'], url: path, preParsing: refuse, handler: refuse });
   }
 
   private async collection(id: string, fresh = false) {
@@ -160,15 +141,27 @@ export class ICloudCalendar implements CalendarProvider {
     return {
       state: 'connected' as const,
       calendars: (read: AbortSignal) => {
-        // One deadline across discovery and all batches. Later tools bind their own signal.
-        const limit = AbortSignal.any([read, AbortSignal.timeout(remaining)]);
+        // Charge discovery and Apple I/O, not earlier Google batches or a primary ID lookup.
+        const budget = remaining;
         remaining = 1000;
+        let limit: AbortSignal | undefined;
+        const run = <T>(stage: 'read' | 'query', action: (signal: AbortSignal) => Promise<T>) => {
+          // A turn may still hold a successful discovery after another read saw a 401.
+          if (this.cache?.result instanceof CalendarError && this.cache.result.state === 'needs_sign_in' &&
+              this.cache.until > this.now().getTime()) return Promise.reject<T>(this.cache.result);
+          const signal = limit ??= AbortSignal.any([read, AbortSignal.timeout(budget)]);
+          return bounded(signal, () => this.observe(stage, () => action(signal), false));
+        };
         return calendars.map(calendar => ({
           key: calendar.id,
-          range: (window: Window) => bounded(limit, () => this.query(client, calendar, window, limit, true)),
-          exact: (id: string) => bounded(limit, async () => {
+          range: (window: Window) => run('query', signal => this.query(client, calendar, window, signal, true)),
+          exact: (id: string) => run('read', async signal => {
             const { file, occurrence } = resourceParts(id);
-            const resource = await client.get(new URL(file + '.ics', calendar.url), limit);
+            const resource = await client.get(new URL(file + '.ics', calendar.url), signal).catch(error => {
+              if (error instanceof CalendarError && error.appleStatus === 404) return undefined;
+              throw error;
+            });
+            if (!resource) return undefined;
             return readEvents({ ...resource, file }, calendar, this.timeZone, undefined, occurrence, client)[0];
           }),
         }));

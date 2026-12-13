@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyRequest } from 'fastify';
 import pino from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -2624,7 +2625,7 @@ describe('iCloud in the owner Calendar API', () => {
       ['daily', hold('daily', 'DTSTART;TZID=Europe/Copenhagen:20260328T090000\nDTEND;TZID=Europe/Copenhagen:20260328T100000\nRRULE:FREQ=DAILY;COUNT=3')],
       ['holiday', hold('holiday', 'DTSTART;VALUE=DATE:20260329\nDTEND;VALUE=DATE:20260331')],
     ]);
-    const state = { stored: undefined as Account | undefined, down: false, slow: false, revoked: false, race: false, unsafe: false, discoveries: 0, elapsed: 0 };
+    const state = { stored: undefined as Account | undefined, down: false, slow: false, revoked: false, race: false, discoveryDelay: 0, discoveries: 0, elapsed: 0 };
     const writes: string[] = [];
     let version = 1;
     const multi = (rows: string) => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${rows}</d:multistatus>`, { status: 207 });
@@ -2641,7 +2642,8 @@ describe('iCloud in the owner Calendar API', () => {
       if (request.method === 'PROPFIND') {
         if (url.pathname === '/') {
           state.discoveries++;
-          return multi(row('/', `<d:current-user-principal><d:href>${state.unsafe ? 'http://caldav.icloud.com' : ''}/principal/</d:href></d:current-user-principal>`));
+          if (state.discoveryDelay) await delay(state.discoveryDelay);
+          return multi(row('/', '<d:current-user-principal><d:href>/principal/</d:href></d:current-user-principal>'));
         }
         if (url.pathname === '/principal/') return multi(row(url.pathname, '<c:calendar-home-set><d:href>/home/</d:href></c:calendar-home-set>'));
         const owner = '<d:owner><d:href>/principal/</d:href></d:owner>';
@@ -2668,11 +2670,7 @@ describe('iCloud in the owner Calendar API', () => {
       return new Response(null, { status: 204 });
     };
     const clock = () => new Date(now().getTime() + state.elapsed);
-    const iCloud = new ICloudCalendar(store ?? {
-      read: async () => state.stored,
-      async saveVerified(value) { state.stored = value; },
-      async remove() { state.stored = undefined; },
-    }, 'Europe/Copenhagen', clock, server);
+    const iCloud = new ICloudCalendar(store ?? { read: async () => state.stored }, 'Europe/Copenhagen', clock, server);
     const module = createGoogleModule({ ...google.client, calendarProviders: [iCloud] },
       { timeZone: 'Europe/Copenhagen', now: clock, iCloud });
     const app = buildApp(config, pino({ level: 'silent' }), {
@@ -2688,32 +2686,12 @@ describe('iCloud in the owner Calendar API', () => {
     return { app, google, module, files, state, writes, get, calendars, iCloud };
   }
 
-  it('verifies before saving, isolates sign-in errors and removes the account', async ({ onTestFinished }) => {
-    const { app, state, get } = fixture();
-    onTestFinished(() => app.close());
-    const put = { method: 'PUT' as const, url: connect, payload: pair, headers: owner };
-    expect((await get(connect)).state).toBe('not_connected');
-    const bad = await app.inject({ ...put, payload: { ...pair, appPassword: 'fake-fake-fake-fake' } });
-    expect(bad.statusCode).toBe(403);
-    expect(bad.body).not.toContain(pair.appPassword);
-    expect(state.stored).toBeUndefined();
-    state.unsafe = true;
-    expect((await app.inject(put)).statusCode).toBe(503);
-    state.unsafe = false;
-    expect((await app.inject(put)).json()).toEqual({ state: 'connected' });
-    expect(state.stored).toEqual(pair);
-    state.revoked = true;
-    expect((await get(connect)).state).toBe('needs_sign_in');
-    expect((await app.inject({ method: 'DELETE', url: connect, headers: owner })).json()).toEqual({ state: 'not_connected' });
-    expect(state.stored).toBeUndefined();
-  });
-
-  it('starts without a vault secret and refuses real storage even after successful verification', async ({ onTestFinished }) => {
+  it('starts without a vault secret and refuses connection changes before parsing the body', async ({ onTestFinished }) => {
     const { app, get, state } = fixture(vaultCredentials({ async getSecret() { throw { statusCode: 404 }; } }));
     onTestFinished(() => app.close());
     expect((await get(connect)).state).toBe('not_connected');
-    expect((await app.inject({ method: 'PUT', url: connect, headers: owner, payload: pair })).statusCode).toBe(501);
-    expect(state.discoveries).toBe(1);
+    expect((await app.inject({ method: 'PUT', url: connect, headers: { ...owner, 'content-type': 'application/json' }, payload: '{' })).statusCode).toBe(501);
+    expect(state.discoveries).toBe(0);
     expect((await app.inject({ method: 'DELETE', url: connect, headers: owner })).statusCode).toBe(501);
   });
 
@@ -2733,13 +2711,61 @@ describe('iCloud in the owner Calendar API', () => {
     files.set('other', hold('Other visit', 'DTSTART:20261123T150000Z\nDTEND:20261123T160000Z'));
     expect(await wake([iCloud])).toContain('Other visit');
     state.down = true;
-    state.elapsed += 61_000;
+    state.elapsed += 16 * 60_000;
     expect(await wake([iCloud])).toEqual(baseline);
     state.slow = true;
     state.elapsed += 61_000;
     expect(await wake([iCloud])).toEqual(baseline);
     expect(counts.filter(value => value.calendarsSkipped)).toEqual([{ calendarsSkipped: 1 }, { calendarsSkipped: 1 }]);
   }, 4_000);
+
+  it('rejoins a slow discovery before the final check and starts the Apple read budget after the first batch', async ({ onTestFinished }) => {
+    const { app, files, state, iCloud } = fixture();
+    onTestFinished(() => app.close());
+    state.stored = pair;
+    state.discoveryDelay = 1500;
+    files.set('visit', hold('Visit', 'DTSTART:20261123T090000Z\nDTEND:20261123T110000Z'));
+    let writing = false;
+    const { call, calls } = tools({ calendarProviders: [{
+      discover: async () => ({ state: 'connected', calendars: () => [1, 2, 3].map(index => ({
+        key: 'other:' + index, exact: async () => undefined,
+        async range() {
+          if (writing && index === 1) await delay(1100);
+          return { events: [], incomplete: false, truncated: false };
+        },
+      })) }),
+    }, iCloud] });
+    await calendarDiscovery.run({}, async () => {
+      expect(await call('calendar_today_agenda', {})).toMatchObject({ result: { events: [] } });
+      writing = true;
+      expect(await call('calendar_create_event', {
+        subject: 'Visit', startDateTime: '2026-11-23T09:00:00Z', endDateTime: '2026-11-23T11:00:00Z',
+      }, null, 'wake')).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('already on the calendar') } });
+    });
+    expect(state.discoveries).toBe(1);
+    expect(calls.filter(c => c.path === '/users/me/calendarList')).toHaveLength(1);
+    expect(writes(calls)).toEqual([]);
+  }, 8_000);
+
+  it('retries travel when its iCloud source is unavailable and settles a real 404 as missing', async ({ onTestFinished }) => {
+    const { app, state, files, iCloud } = fixture();
+    onTestFinished(() => app.close());
+    state.stored = pair;
+    files.set('visit', hold('Visit', 'DTSTART:20261123T090000Z\nDTEND:20261123T110000Z'));
+    const { call, calls } = tools({ calendarProviders: [iCloud] });
+    const agenda = await call('calendar_today_agenda', {});
+    const toEventId = (agenda.result as { events: Json[] }).events[0]!.id;
+    const travel = () => call('calendar_add_travel_buffer', {
+      toEventId, summary: 'Outbound drive', from: 'Origin', to: 'Destination',
+      startDateTime: '2026-11-23T08:30:00Z', endDateTime: '2026-11-23T09:00:00Z',
+    }, null, 'wake');
+    state.down = true;
+    expect(await travel()).toMatchObject({ outcome: 'error', result: { error: expect.stringContaining('incomplete') } });
+    state.down = false;
+    files.delete('visit');
+    expect(await travel()).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('missing') } });
+    expect(writes(calls)).toEqual([]);
+  });
 
   it('checks iCloud before writing, with one discovery and no iCloud writes even when a read fails', async ({ onTestFinished }) => {
     const { app, files, state, iCloud, writes: appleWrites } = fixture();
@@ -2799,9 +2825,18 @@ describe('iCloud in the owner Calendar API', () => {
       outcome: 'refused', result: { refused: expect.stringContaining('primary Google') },
     });
     state.down = true;
-    state.elapsed += 61_000;
+    state.elapsed += 16 * 60_000;
     expect(await get('/calendar/calendars')).toMatchObject({ iCloud: 'unavailable', calendars: [{ source: 'google' }] });
     expect(await get(url)).toMatchObject({ events: [{ id: 'g' }], failedCalendarIds: [family.id, shared.id], iCloud: 'unavailable' });
+    state.down = false;
+    state.revoked = true;
+    state.elapsed += 10_000;
+    expect(await get(connect)).toEqual({ state: 'needs_sign_in' });
+    state.revoked = false;
+    state.elapsed += 14 * 60_000;
+    expect(await get(connect)).toEqual({ state: 'needs_sign_in' });
+    state.elapsed += 61_000;
+    expect(await get(connect)).toEqual({ state: 'connected' });
   });
 
   it('edits an untitled Apple event without rewriting its embedded zone, folded location or other properties', async ({ onTestFinished }) => {

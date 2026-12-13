@@ -5,8 +5,6 @@ export type ConnectionState = 'not_connected' | 'connected' | 'needs_sign_in' | 
 
 export interface ICloudCredentials {
   read(signal: AbortSignal): Promise<Account | undefined>;
-  saveVerified(account: Account, signal: AbortSignal): Promise<void>;
-  remove(signal: AbortSignal): Promise<void>;
 }
 
 export class CalendarError extends Error {
@@ -15,19 +13,16 @@ export class CalendarError extends Error {
   }
 }
 
-export function parseAccount(value: unknown): Account {
+function parseAccount(value: unknown): Account {
   const { account, appPassword } = (value ?? {}) as Partial<Account>;
   if (typeof account !== 'string' || !/^[^\s:\p{Cc}]{1,254}$/u.test(account) ||
       typeof appPassword !== 'string' || !/^[a-z]{4}(?:-[a-z]{4}){3}$/iu.test(appPassword)) {
-    throw new CalendarError(400, 'Enter the Apple account and an app-specific password.');
+    throw new Error('Invalid stored credential');
   }
   return { account, appPassword };
 }
 
 export function vaultCredentials(client: Pick<SecretClient, 'getSecret'>): ICloudCredentials {
-  const unavailable = async (): Promise<never> => {
-    throw new CalendarError(501, 'Manage the iCloud connection from the PC setup script.');
-  };
   return {
     async read(signal) {
       let secret;
@@ -43,7 +38,5 @@ export function vaultCredentials(client: Pick<SecretClient, 'getSecret'>): IClou
         throw new CalendarError(503, 'Check the stored iCloud connection.', 'needs_sign_in');
       }
     },
-    saveVerified: unavailable,
-    remove: unavailable,
   };
 }

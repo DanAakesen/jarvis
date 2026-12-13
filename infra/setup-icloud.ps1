@@ -26,7 +26,10 @@ function Get-AppleProperties([uri]$Uri, [int]$Depth, [string]$Properties) {
         $body = '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>' + $Properties + '</d:prop></d:propfind>'
         $request.Content = [Net.Http.StringContent]::new($body, [Text.Encoding]::UTF8, 'application/xml')
         $response = $http.SendAsync($request).GetAwaiter().GetResult()
-        if ([int]$response.StatusCode -ne 207) { throw 'Discovery failed' }
+        if ([int]$response.StatusCode -ne 207) {
+            $script:failedStatus = [int]$response.StatusCode
+            throw 'Discovery failed'
+        }
         $doc = [Xml.XmlDocument]::new()
         $doc.XmlResolver = $null
         $settings = [Xml.XmlReaderSettings]::new()
@@ -57,6 +60,25 @@ function Get-AppleProperties([uri]$Uri, [int]$Depth, [string]$Properties) {
     }
 }
 
+function Invoke-ICloudVaultChange([Net.Http.HttpMethod]$Method) {
+    $path = if ($Method -eq [Net.Http.HttpMethod]::Post) { 'deletedsecrets/icloud-calendar/recover' } else { 'secrets/icloud-calendar' }
+    $uri = "https://$VaultName$suffix/${path}?api-version=2025-07-01"
+    $request = [Net.Http.HttpRequestMessage]::new($Method, $uri)
+    $response = $null
+    try {
+        $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $token)
+        if ($Method -eq [Net.Http.HttpMethod]::Put) {
+            $request.Content = [Net.Http.StringContent]::new($json, [Text.Encoding]::UTF8, 'application/json')
+        }
+        # Set, recover and delete can return credentials. Inspect the status only.
+        $response = $http.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        return [int]$response.StatusCode
+    } finally {
+        if ($response) { $response.Dispose() }
+        $request.Dispose()
+    }
+}
+
 $handler = [Net.Http.HttpClientHandler]::new()
 $handler.AllowAutoRedirect = $false
 $handler.UseCookies = $false
@@ -64,7 +86,7 @@ $http = [Net.Http.HttpClient]::new($handler)
 $http.Timeout = [TimeSpan]::FromSeconds(15)
 $http.MaxResponseContentBufferSize = 4MB
 $stage = 'Select the deployment subscription with az login or provide -VaultName.'
-$request = $response = $userInput = $passwordInput = $null
+$script:failedStatus = $userInput = $passwordInput = $null
 try {
     if (!$VaultName) {
         $VaultName = az deployment group show --name jarvis-infra --resource-group rg-jarvis --query properties.outputs.keyVaultName.value -o tsv --only-show-errors
@@ -76,10 +98,6 @@ try {
     $audience = 'https://' + $suffix.TrimStart('.')
     $token = az account get-access-token --resource $audience --query accessToken -o tsv --only-show-errors
     if ($LASTEXITCODE -or !$token) { throw 'Missing sign-in' }
-    $uri = "https://$VaultName$suffix/secrets/icloud-calendar?api-version=2025-07-01"
-    $method = if ($Remove) { [Net.Http.HttpMethod]::Delete } else { [Net.Http.HttpMethod]::Put }
-    $request = [Net.Http.HttpRequestMessage]::new($method, $uri)
-    $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $token)
     if (!$Remove) {
         $stage = 'Apple verification failed. Check the account, app-specific password and owned calendars. Nothing was saved.'
         $userInput = Read-Host 'Apple ID' -AsSecureString
@@ -100,17 +118,36 @@ try {
         # Neither the pair nor its JSON goes through a native command or a temporary file.
         $pair = ConvertTo-Json -Compress -InputObject @{ account = $account; appPassword = $password }
         $json = ConvertTo-Json -Compress -InputObject @{ value = $pair }
-        $request.Content = [Net.Http.StringContent]::new($json, [Text.Encoding]::UTF8, 'application/json')
     }
     $stage = 'Key Vault did not confirm the change. Check your access and the connection state before retrying.'
-    # A successful set returns the secret. Never read or print that response body.
-    $response = $http.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-    if (!$response.IsSuccessStatusCode) { throw 'Vault request failed' }
+    $method = if ($Remove) { [Net.Http.HttpMethod]::Delete } else { [Net.Http.HttpMethod]::Put }
+    $status = Invoke-ICloudVaultChange $method
+    $recovered = $false
+    if (!$Remove -and $status -eq 409) {
+        $stage = 'Key Vault could not recover the deleted secret after a conflict (HTTP 409). Check your recovery permission.'
+        $status = Invoke-ICloudVaultChange ([Net.Http.HttpMethod]::Post)
+        if ($status -ge 200 -and $status -lt 300) {
+            $recovered = $true
+            $stage = 'The previous secret was recovered but the replacement was not confirmed. Revoke the old password at Apple and retry setup.'
+            # Recovery can take a few seconds to release the name. Never purge the owner's history.
+            foreach ($attempt in 0..4) {
+                if ($attempt) { Start-Sleep -Seconds 2 }
+                $status = Invoke-ICloudVaultChange ([Net.Http.HttpMethod]::Put)
+                if ($status -ne 409) { break }
+            }
+        }
+    }
+    if ($status -lt 200 -or $status -ge 300) {
+        $script:failedStatus = $status
+        throw 'Vault request failed'
+    }
     if ($Remove) { Write-Host 'Connection removed. Revoke the app-specific password at Apple too.' }
-    else { Write-Host 'Saved icloud-calendar. Allow one minute for discovery to refresh.' }
+    elseif ($recovered) { Write-Host 'Recovered the deleted secret and saved the verified replacement. Allow up to 15 minutes for refresh.' }
+    else { Write-Host 'Saved icloud-calendar. Allow up to 15 minutes for refresh.' }
 } catch {
+    if ($script:failedStatus) { throw "HTTP $script:failedStatus. $stage" }
     throw $stage
 } finally {
-    foreach ($item in @($request, $response, $http, $userInput, $passwordInput)) { if ($item) { $item.Dispose() } }
+    foreach ($item in @($http, $userInput, $passwordInput)) { if ($item) { $item.Dispose() } }
     $token = $account = $password = $encoded = $basic = $pair = $json = $null
 }

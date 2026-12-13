@@ -157,30 +157,34 @@ export function isStaleCalendar(calendar: PersonalCalendar, error: unknown) {
     (error.kind === 'forbidden' || error.kind === 'not-found');
 }
 
-async function discover(google: GoogleApiClient, get: Get, signal: AbortSignal, work: readonly string[], polling: boolean) {
-  const enabled = (google.calendarProviders ?? []).filter(provider => !polling || provider.pollChanges !== false);
-  const [secondary, ...providers] = await Promise.all([googleCalendars(get, work), ...enabled.map(async provider => {
-    try {
-      const result = await provider.discover(signal, work);
-      if (result.state === 'not_connected') return undefined;
-      if (result.state !== 'connected') throw new Error('Calendar unavailable');
-      return { bind: result.calendars, bestEffort: provider.bestEffort };
-    } catch (error) {
-      if (!provider.bestEffort) throw error;
-      google.calendarCounts?.({ calendarsSkipped: 1 });
-      return undefined;
-    }
-  })] as const);
-  if (!secondary) google.calendarCounts?.({ primaryOnly: 1 });
-  return { secondary, providers };
-}
-
 // Only metadata lives for the wake or tool chain. Each read binds a fresh session and signal,
 // so the short wake preparation timeout cannot cancel the final checks before a write.
 export interface CalendarDiscovery {
-  current?: { google: GoogleApiClient; key: string; result: ReturnType<typeof discover> };
+  current?: {
+    google: GoogleApiClient;
+    key: string;
+    secondary: ReturnType<typeof googleCalendars>;
+    providers: Map<CalendarProvider, ReturnType<CalendarProvider['discover']>>;
+  };
 }
 export const calendarDiscovery = new AsyncLocalStorage<CalendarDiscovery>();
+
+async function discoverProvider(entry: NonNullable<CalendarDiscovery['current']>, provider: CalendarProvider,
+  signal: AbortSignal, work: readonly string[]) {
+  const pending = entry.providers.get(provider) ?? provider.discover(signal, work);
+  entry.providers.set(provider, pending);
+  try {
+    const result = await pending;
+    if (result.state === 'connected') return { bind: result.calendars, bestEffort: provider.bestEffort };
+    if (result.state !== 'not_connected') throw new Error('Calendar unavailable');
+  } catch (error) {
+    if (!provider.bestEffort) throw error;
+    entry.google.calendarCounts?.({ calendarsSkipped: 1 });
+  }
+  // A slow provider can finish in the background. Retry just that provider on the next read.
+  if (entry.providers.get(provider) === pending) entry.providers.delete(provider);
+  return undefined;
+}
 
 export async function discoverCalendars(google: GoogleApiClient, signal: AbortSignal, work: readonly string[], pinned?: Get) {
   try {
@@ -190,10 +194,17 @@ export async function discoverCalendars(google: GoogleApiClient, signal: AbortSi
     const key = JSON.stringify([session?.grantKey ?? session?.cacheKey, work]);
     let entry = scope?.current;
     if (!entry || entry.google !== google || entry.key !== key) {
-      entry = { google, key, result: discover(google, get, signal, work, Boolean(pinned)) };
+      const secondary = googleCalendars(get, work).then(ids => {
+        if (!ids) google.calendarCounts?.({ primaryOnly: 1 });
+        return ids;
+      });
+      entry = { google, key, secondary, providers: new Map() };
       if (scope) scope.current = entry;
     }
-    const { secondary, providers } = await entry.result.catch(error => {
+    const enabled = (google.calendarProviders ?? []).filter(provider => !pinned || provider.pollChanges !== false);
+    const [secondary, ...providers] = await Promise.all([
+      entry.secondary, ...enabled.map(provider => discoverProvider(entry, provider, signal, work)),
+    ] as const).catch(error => {
       if (scope?.current === entry) delete scope.current;
       throw error;
     });
@@ -240,8 +251,8 @@ export async function personalEvent(google: GoogleApiClient, { calendars, option
     return event && qualify(calendar.key, event);
   } catch (error) {
     if (!optional.has(calendar)) return readFailure(google, error);
-    google.calendarCounts?.({ calendarsSkipped: 1 });
-    return undefined;
+    // Missing is an explicit result from exact(). A failed lookup cannot settle a linked job.
+    return incompleteCalendar(google);
   }
 }
 

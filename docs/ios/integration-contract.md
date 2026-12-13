@@ -589,17 +589,17 @@ After `az login` in the deployment subscription, run the appropriate command fro
 .\infra\setup-icloud.ps1 -Remove
 ```
 
-The script reads the deployed vault name or accepts `-VaultName`. Use an account with permission to set or delete that secret. Type the Apple account and a new app-specific password at the hidden prompts. Discovery lists the owned calendars on the PC. A failed verification changes nothing. After removal, revoke the password at Apple too. A soft-deleted secret may require recovery before reconnection. Allow a minute for the server to refresh.
+The script reads the deployed vault name or accepts `-VaultName`. Use an account with permission to set or delete that secret. Type the Apple account and a new app-specific password at the hidden prompts. Discovery lists the owned calendars on the PC. A failed verification changes nothing. After `-Remove`, revoke the password at Apple immediately. The value stays recoverable in the vault during its retention period unless purged. If a replacement encounters HTTP 409, the script uses the signed-in owner’s existing recovery permission and retries the verified replacement. It never purges a secret. If replacement fails after recovery, the old version can be active again. Revoke the old password and retry setup. Cached reads can continue for up to 15 minutes.
 
 | Request | Response |
 | --- | --- |
 | `GET /calendar/icloud` | `200 { state }`. Values are `not_connected` (missing secret), `connected` (successful discovery), `needs_sign_in` (invalid stored pair or Apple 401) and `unavailable` (temporary failure). |
-| `PUT /calendar/icloud` | JSON `{ account: string, appPassword: string }` up to 1 KiB. Verification only. Invalid input returns 400, invalid sign-in 403 and failed discovery 503. Successful verification returns 501 and leaves the stored connection unchanged. |
+| `PUT /calendar/icloud` | Returns 501 before parsing the body. Never send credentials. The PC script handles verification and storage. |
 | `DELETE /calendar/icloud` | Returns 501. The server cannot remove the secret or revoke the password. |
 
 Errors have shape `{ error: string }`. The server never echoes the pair. Do not display a successful connection on 501.
 
-**iCloud event rules.** Treat both IDs as opaque. An iCloud calendar has the prefix `icloud:` and an event ID starts with `icloud_` and includes the calendar hash. Always send both for a detail read, change or deletion. A missing or mismatched calendar ID returns 400. Only calendars with the signed-in principal as DAV owner are included. Subscriptions and calendars owned by others are excluded. PI reads the same owned calendars when available and writes only to Google primary. Connection and list reads can reuse discovery for up to 60 seconds. Writes recheck access.
+**iCloud event rules.** Treat both IDs as opaque. An iCloud calendar has the prefix `icloud:` and an event ID starts with `icloud_` and includes the calendar hash. Always send both for a detail read, change or deletion. A missing or mismatched calendar ID returns 400. Only calendars with the signed-in principal as DAV owner are included. Subscriptions and calendars owned by others are excluded. PI reads the same owned calendars when available and writes only to Google primary. Connection and list reads cache successful discovery and `needs_sign_in` for 15 minutes, and `not_connected` for one minute. Writes recheck access and respect the sign-in cooldown.
 
 - A mixed range returns Google results with `iCloud: "unavailable"` and `failedCalendarIds` when an iCloud calendar fails. An iCloud-only outage returns 503. Each calendar returns up to 200 events and signals more with `truncated`. A skipped resource (unsupported name, malformed event or unresolved time zone) leaves the other events visible and returns `truncated: true` with `incompleteCalendarIds: string[]` naming the affected calendars. Show the partial results with an incomplete notice.
 
