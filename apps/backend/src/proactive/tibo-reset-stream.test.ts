@@ -842,7 +842,7 @@ describe('direct X reset watch', () => {
     }
     const posts = {
       lines: 5, unreadable: 0, ignored: 1, rejected: 1, unknownRules: 0, unmatched: 0, duplicates: 0, eligible: 2, filtered: 1, dropped: 2,
-      rejectedAuthorIdMissing: 1,
+      noteFallback: 0, rejectedAuthorIdMissing: 1,
     };
     const whileOpen = log.mock.calls.filter(([state]) => state === 'stream_counts');
     expect(whileOpen).toHaveLength(1);
@@ -884,7 +884,15 @@ describe('direct X reset watch', () => {
     const base = documented.data;
     const lines = [
       documented,
-      // Each rejected line carries text, IDs and an unknown field that must never reach a log.
+      // A malformed optional long text never costs a valid post: it falls back to the post's own text, and a quoted post's too.
+      ...[{}, { text: 42 }, { text: ' ' }, null, 'Private note'].map((note_tweet, index) => ({
+        data: { ...base, id: `186900000000000071${index}`, note_tweet }, matching_rules: [{ id: ruleId }],
+      })),
+      { ...documented, data: { ...base, id: '1869000000000000720' },
+        includes: { tweets: [{ id: '1869000000000000900', text: 'Quoted text.', note_tweet: { text: null } }] } },
+      // Each rejected line carries text, IDs and an unknown field that must never reach a log. A required field stays strict
+      // whatever the long text holds.
+      { data: { ...base, id: '1869000000000000730', text: undefined }, matching_rules: [{ id: ruleId }] },
       { data: { ...base, id: '1869000000000000702', created_at: '2026-12-13 21:58:12', private_field: 'Private personal text' }, matching_rules: [{ id: ruleId }] },
       { data: { ...base, id: '1869000000000000703' }, matching_rules: [{ id: Number(ruleId) }] },
       { data: { ...base, id: '1869000000000000704' } },
@@ -893,21 +901,24 @@ describe('direct X reset watch', () => {
     ];
     provider.feeds.at(-1)!.enqueue(new TextEncoder().encode(lines.map(line => JSON.stringify(line) + '\r\n').join('')));
     await vi.advanceTimersByTimeAsync(10);
-    expect(deliver.mock.calls.map(([notice, , liveText, quotedText]) => [notice.id, liveText, quotedText]))
-      .toEqual([['1869000000000000701', 'Full long post text.', 'Quoted text.']]);
+    expect(deliver.mock.calls.map(([notice, , liveText, quotedText]) => [notice.id, liveText, quotedText])).toEqual([
+      ['1869000000000000701', 'Full long post text.', 'Quoted text.'],
+      ...[0, 1, 2, 3, 4].map(index => [`186900000000000071${index}`, 'Truncated long post…', undefined]),
+      ['1869000000000000720', 'Full long post text.', 'Quoted text.'],
+    ]);
     await stream.stop();
     const closed = log.mock.calls.filter(([state]) => state === 'closed');
     expect(closed).toEqual([['closed', {
-      openMs: expect.any(Number), keepalives: 0, lines: 6, unreadable: 0, ignored: 0, rejected: 5, unknownRules: 0, unmatched: 0, duplicates: 0,
-      eligible: 1, filtered: 0, dropped: 0,
+      openMs: expect.any(Number), keepalives: 0, lines: 13, unreadable: 0, ignored: 0, rejected: 6, unknownRules: 0, unmatched: 0, duplicates: 0,
+      eligible: 7, filtered: 0, dropped: 0, noteFallback: 6,
       rejectedCreatedAtForm: 1, rejectedMatchingRulesForm: 1, rejectedMatchingRulesMissing: 1,
-      rejectedIdType: 1, rejectedTextMissing: 1, rejectedAuthorIdType: 1, rejectedDataType: 1,
+      rejectedIdType: 1, rejectedTextMissing: 2, rejectedAuthorIdType: 1, rejectedDataType: 1,
     }]]);
     const logged = JSON.stringify(log.mock.calls);
-    for (const text of ['Private', 'private_field', '186900000000000', 'sampleacct', 'from:', 'Quoted']) expect(logged).not.toContain(text);
+    for (const text of ['Private', 'private_field', '186900000000000', 'sampleacct', 'from:', 'Quoted', 'Truncated']) expect(logged).not.toContain(text);
   });
 
-  it('keeps the valid posts of a catch-up page that also holds a malformed row and a malformed included post (#2527)', async () => {
+  it('keeps the valid posts of a catch-up page that also holds a malformed row, a malformed included post and a malformed long text (#2527)', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
     const watch = { id: 'acct-6', handle: 'sampleacct', interest: 'Service status updates', enabled: true, delivery: 'push' as const };
@@ -917,6 +928,7 @@ describe('direct X reset watch', () => {
       if (url.pathname !== '/2/tweets/search/recent') return provider.fetcher(url, init);
       return Response.json({
         data: [
+          { id: '603', author_id: '55', text: 'Missed long post, short form.', created_at: '2026-12-12T11:50:00Z', note_tweet: { entities: {} } },
           { id: '602', author_id: '55', text: 'Valid missed post.', created_at: '2026-12-12T11:40:00Z', referenced_tweets: [{ type: 'quoted', id: '900602' }] },
           { id: '601', text: 'Row without author or date.' },
         ],
@@ -936,12 +948,15 @@ describe('direct X reset watch', () => {
       },
     });
     await vi.advanceTimersByTimeAsync(11_020);
-    expect(deliver).toHaveBeenCalledTimes(1);
-    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '602', watchIds: ['acct-6'] });
-    expect(deliver.mock.calls[0]?.[3]).toBeUndefined();
+    expect(deliver.mock.calls.map(([notice, , liveText, quotedText]) => [notice.id, liveText, quotedText])).toEqual([
+      ['602', 'Valid missed post.', undefined],
+      ['603', 'Missed long post, short form.', undefined],
+    ]);
     // Every ID X returned on the page is still billed once, the rejected row and the malformed included post too.
     expect(expanded).toEqual([['601', '900602']]);
-    expect(stream.dailyPosts()).toEqual({ utcDay: '2026-12-12', received: 3, cap: 10 });
-    expect(log).toHaveBeenCalledWith('catchup_completed', { queries: 1, returned: 2, processed: 1, matched: 1, rejected: 1, dropped: 1 });
+    expect(stream.dailyPosts()).toEqual({ utcDay: '2026-12-12', received: 4, cap: 10 });
+    expect(log).toHaveBeenCalledWith('catchup_completed', {
+      queries: 1, returned: 3, processed: 2, matched: 2, rejected: 1, dropped: 1, noteFallback: 1,
+    });
   });
 });
