@@ -3,9 +3,8 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { TaskWriteError, type TaskCompleteInput } from '../vault/task-writes.js';
 import { readVaultTasks, TodoDiscoveryError } from './todo-discovery.js';
 import { reminderTarget, taskReminderKey } from './reminders.js';
-import { dayKey, isQuietHour, localDateTimeInstant, localTimeLabel, shiftDate } from './time.js';
+import { dayKey, isQuietHour, localDateTimeInstant, localTimeLabel, shiftDate, tomorrowMorningInstant } from './time.js';
 
-const tomorrowLocalTime = '09:00';
 const tomorrowDayBoundary = '05:00';
 const decisions = ['done', 'in_one_hour', 'tomorrow'] as const;
 type Decision = typeof decisions[number];
@@ -39,7 +38,7 @@ interface Dependencies {
 function snoozeTime(decision: Decision, now: Date, observesQuietHours: boolean) {
   if (decision === 'done') return null;
   const fireAt = decision === 'in_one_hour' ? new Date(now.getTime() + 3_600_000)
-    : localDateTimeInstant(shiftDate(dayKey(now), localTimeLabel(now) < tomorrowDayBoundary ? 0 : 1), tomorrowLocalTime);
+    : tomorrowMorningInstant(now, tomorrowDayBoundary);
   if (!observesQuietHours || !isQuietHour(fireAt)) return fireAt;
   // Check expiry against the first time the automatic reminder may actually fire.
   const day = shiftDate(dayKey(fireAt), localTimeLabel(fireAt) < '07:00' ? 0 : 1);
