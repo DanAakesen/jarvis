@@ -23,6 +23,7 @@ import { calendarEventAlertLimit, summarizeOwnerReminderDeliveries } from '../pr
 interface OwnerReminderDatabaseRow {
   id: string;
   kind: OwnerReminderKind;
+  snooze_target: string | null;
   idempotency_key: string;
   task_identity: string;
   task_title: string;
@@ -50,7 +51,7 @@ interface OwnerReminderDatabaseRow {
   updated_at: Date | string;
 }
 
-const columns = `id, kind, idempotency_key, task_identity, task_title, fire_at, local_time, anchor_date, cadence,
+const columns = `id, kind, snooze_target, idempotency_key, task_identity, task_title, fire_at, local_time, anchor_date, cadence,
   until_task_done, state, reason, verify_attempts, send_attempts, next_attempt_at, item_id, last_fire_at,
   last_delivery, last_provider, last_provider_outcome, last_provider_status_code, recipient_count, accepted_recipient_count,
   claim_token, lease_until, created_at, updated_at`;
@@ -64,6 +65,7 @@ function mapRow(row: OwnerReminderDatabaseRow): OwnerReminderSchedule {
   return {
     id: row.id.toLowerCase(),
     kind: row.kind,
+    ...(row.snooze_target ? { snoozeTarget: row.snooze_target } : {}),
     idempotencyKey: row.idempotency_key,
     taskIdentity: row.task_identity,
     taskTitle: row.task_title,
@@ -131,6 +133,8 @@ interface OwnerReminderDeliveryDatabaseRow {
   item_id: string;
   registration_id: string;
   device_token: string;
+  reminder_actions: boolean;
+  show_actions: boolean;
   notification_id: string;
   expires_at: Date | string;
   attempt_count: number;
@@ -155,11 +159,29 @@ function mapClaimedDelivery(row: OwnerReminderDeliveryDatabaseRow): ClaimedOwner
     itemId: row.item_id.toLowerCase(),
     registrationId: row.registration_id.toLowerCase(),
     deviceToken: row.device_token,
+    ...(row.reminder_actions ? { reminderActions: true, showActions: row.show_actions } : {}),
     notificationId: row.notification_id,
     expiresAt: date(row.expires_at),
     attemptCount: row.attempt_count,
   };
 }
+
+const cancelPendingDeliveries = `
+  -- Every descendant points directly to its series, even after another snooze.
+  DECLARE @cancelledIds TABLE (id uniqueidentifier PRIMARY KEY);
+  INSERT @cancelledIds VALUES (@id);
+  IF @state=N'cancelled'
+    UPDATE dbo.owner_reminder_schedules
+    SET state=N'cancelled', reason=N'cancelled', next_attempt_at=NULL,
+        claim_token=NULL, lease_until=NULL, updated_at=SYSUTCDATETIME()
+    OUTPUT inserted.id INTO @cancelledIds
+    WHERE owner_object_id=@owner AND snooze_series_id=@id AND state IN (N'scheduled',N'retrying',N'sending');
+  UPDATE dbo.owner_reminder_deliveries
+    SET state = N'suppressed', last_result = N'cancelled',
+        completed_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
+        next_attempt_at = NULL, lease_owner = NULL, lease_until = NULL
+    WHERE owner_object_id = @owner AND reminder_id IN (SELECT id FROM @cancelledIds)
+      AND state IN (N'pending', N'retrying');`;
 
 export function createOwnerReminderStore(
   pool: sql.ConnectionPool,
@@ -194,7 +216,7 @@ export function createOwnerReminderStore(
       .input('kind', sql.NVarChar(16), kind ?? null)
       .query<{ cancelled: boolean }>(`SET XACT_ABORT ON;
         BEGIN TRANSACTION;
-        DECLARE @cancelled int;
+        DECLARE @cancelled int, @state nvarchar(16)=N'cancelled';
         UPDATE dbo.owner_reminder_schedules
           SET state = N'cancelled', reason = @reason,
             next_attempt_at = NULL, claim_token = NULL, lease_until = NULL,
@@ -203,12 +225,9 @@ export function createOwnerReminderStore(
             AND state IN (N'scheduled', N'retrying') AND (@kind IS NULL OR kind = @kind);
         SET @cancelled = @@ROWCOUNT;
         IF @cancelled = 1
-          UPDATE dbo.owner_reminder_deliveries
-            SET state = N'suppressed', last_result = N'cancelled',
-                completed_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
-                next_attempt_at = NULL, lease_owner = NULL, lease_until = NULL
-            WHERE owner_object_id = @owner AND reminder_id = @id
-              AND state IN (N'pending', N'retrying');
+        BEGIN
+          ${cancelPendingDeliveries}
+        END
         COMMIT TRANSACTION;
         SELECT CONVERT(bit, @cancelled) AS cancelled;`);
     return recordset[0]?.cancelled === true;
@@ -433,12 +452,9 @@ export function createOwnerReminderStore(
             AND state = N'sending' AND claim_token = @claimToken;
         SET @finished = @@ROWCOUNT;
         IF @finished = 1 AND @state IN (N'cancelled', N'failed', N'suppressed')
-          UPDATE dbo.owner_reminder_deliveries
-            SET state = N'suppressed', last_result = N'cancelled',
-                completed_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
-                next_attempt_at = NULL, lease_owner = NULL, lease_until = NULL
-            WHERE owner_object_id = @owner AND reminder_id = @id
-              AND state IN (N'pending', N'retrying');
+        BEGIN
+          ${cancelPendingDeliveries}
+        END
         COMMIT TRANSACTION;
         SELECT CONVERT(bit, @finished) AS finished;`);
       return recordset[0]?.finished === true;
@@ -620,7 +636,7 @@ export function createOwnerReminderStore(
           INNER JOIN due ON due.id = d.id;
           SELECT d.id, CONVERT(nvarchar(36), d.lease_owner) AS claim_token,
             d.reminder_id, d.occurrence_at, d.item_id, d.registration_id,
-            r.device_token, d.notification_id, d.expires_at, d.attempt_count
+            r.device_token, r.reminder_actions, r.show_actions, d.notification_id, d.expires_at, d.attempt_count
           FROM dbo.owner_reminder_deliveries d
           INNER JOIN @claimed claimed ON claimed.id = d.id
           INNER JOIN dbo.approval_notification_registrations r

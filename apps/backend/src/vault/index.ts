@@ -179,6 +179,7 @@ export function noteEdit(previous: string, current: string): VaultIndexChange['e
 }
 
 export interface VaultModule extends BackendModule {
+  completeReminderTask: ReturnType<typeof createTaskWriter>['complete'];
   synchronize(signal: AbortSignal): Promise<VaultSyncSummary>;
   queueSynchronization(origin?: VaultSyncOrigin): Promise<VaultSyncSummary>;
   /** Refreshes the fixed private PI map in the SQL search index without paid embeddings or event enqueue. */
@@ -2561,6 +2562,7 @@ export function createVaultModule(options: {
 
   return {
     id: 'vault',
+    completeReminderTask: taskWriter.complete,
     tools,
     synchronize,
     queueSynchronization,
