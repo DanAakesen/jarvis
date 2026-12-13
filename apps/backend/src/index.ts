@@ -178,7 +178,7 @@ import { createSqlOperationalDocuments } from './database/operational-documents.
 import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
 import { BudgetCheckError, createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
-import { createAzureCostReader } from './operations/azure-cost.js';
+import { AzureUsageError, createAzureCostReader } from './operations/azure-cost.js';
 import { createGitHubBillingReader } from './operations/github-billing.js';
 import { createUsageBilling } from './core/usage-billing.js';
 import { createGoogleApiClient, type GoogleApiClient } from './google/api-client.js';
@@ -1735,7 +1735,13 @@ try {
       ...(config.githubUsage?.token ? { token: config.githubUsage.token } : {}),
       included: config.githubUsage?.included ?? {},
     }),
-    onRefreshFailed: (key, error) => logger.warn({ ...safeErrorFields(error), part: key.split(':')[0] }, 'usage.billing_refresh_failed'),
+    onRefreshFailed: (key, error, served) => {
+      const [part, period] = key.split(':');
+      logger.warn({
+        ...safeErrorFields(error), part, ...(part === 'bill' ? { period } : {}), served,
+        ...(error instanceof AzureUsageError ? { reason: error.reason } : {}),
+      }, 'usage.billing_refresh_failed');
+    },
   });
   const app = buildApp(config, logger, {
     piAuth,

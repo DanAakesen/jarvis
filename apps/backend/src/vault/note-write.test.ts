@@ -693,6 +693,37 @@ describe('vault_search straight after vault_write', () => {
     }
   });
 
+  it('saves an owner edit that names an app password beside a photo, never a password value (#2546)', async () => {
+    const path = 'Setup reminders.md';
+    const before = '# Setup reminders\n\nCreate an app password for Mail on the new laptop.\n';
+    const { ownerApp, vault, releaseReindex, module, call } = await fixture((seeded) => seeded.seed(path, before));
+    const app = ownerApp();
+    const save = async (content: string) => app.inject({
+      method: 'PUT', url: '/notes/note', headers, payload: { path, content, sha: (await vault.read(path, signal))!.sha },
+    });
+    try {
+      const edited = `${before}The app password is required for iCloud Mail.\n\n![[IMG_0001.jpg]]\n`;
+      expect((await save(edited)).statusCode).toBe(200);
+      expect(vault.files.get(path)).toBe(edited);
+      for (const value of ['App password: abcd-efgh-ijkl-mnop', 'the app password is abcd efgh ijkl mnop', 'Password = Hunter2!x']) {
+        const refused = await save(`${edited}${value}\n`);
+        expect(refused.statusCode).toBe(400);
+        expect(refused.json().error).toContain('password, key or code');
+        expect(refused.body).not.toMatch(/abcd|Hunter2|iCloud/u);
+        expect(vault.files.get(path)).toBe(edited);
+      }
+      // An agent write still refuses the word itself.
+      await expect(call('vault_write', {
+        path, content: `${edited}More.\n`, expectedSha: (await vault.read(path, signal))!.sha, reason: 'Dan asked', automaticCapture: false,
+      })).rejects.toThrow('Secrets and credentials');
+      expect(vault.files.get(path)).toBe(edited);
+    } finally {
+      releaseReindex();
+      await module.synchronize(signal);
+      await app.close();
+    }
+  });
+
 });
 
 describe('browsing committed vault notes', () => {

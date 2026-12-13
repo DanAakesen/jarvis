@@ -12,6 +12,7 @@ import { allTurnKinds } from './pi/store.js';
 import { tiboCheckpointCauses, tiboStreamStates } from './proactive/tibo-reset-stream.js';
 import { outreachRefusalCodes } from './proactive/events/event-queue.js';
 import { budgetCheckFailures, budgetCheckOutcomes } from './operations/budget-alert.js';
+import { azureUsageFailures, azureUsagePeriods } from './operations/azure-cost.js';
 
 // This is the external export boundary, replaced by an offline sink in tests.
 export interface TelemetrySink {
@@ -37,7 +38,7 @@ const failureEvents = new Set([
   'daily.mcp_operation_failed', 'daily.mcp_audit_failed', 'tool.audit_failed',
   'sandbox_heartbeat.poll_failed', 'sandbox_heartbeat.configuration_missing', 'factory_worker.mailbox_failed',
   'budget_alert.check_failed', 'task_event_archive.failed', 'project_policy.confirmation_failed',
-  'project_policy.recheck_failed',
+  'project_policy.recheck_failed', 'usage.billing_refresh_failed',
   'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
   'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
   'google.calendar_batch_item_failed',
@@ -924,6 +925,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (input.msg === 'budget_alert.check_failed' && typeof input.reason === 'string' &&
         (budgetCheckFailures as readonly string[]).includes(input.reason)) fields.reason = input.reason;
     if (input.msg === 'budget_alert.check_failed' && budgetCheckAttempts(input.attempts)) fields.attempts = input.attempts;
+    if (input.msg === 'usage.billing_refresh_failed') {
+      // Which Usage part failed, the period, the Azure step (#2546) and whether the owner still saw the last answer.
+      if (['bill', 'budget', 'github'].includes(String(input.part))) fields.part = input.part;
+      if ((azureUsagePeriods as readonly unknown[]).includes(input.period)) fields.period = input.period;
+      if ((azureUsageFailures as readonly unknown[]).includes(input.reason)) fields.reason = input.reason;
+      if (input.served === 'stale' || input.served === 'none') fields.served = input.served;
+    }
     if (input.msg === 'request.failed' && typeof input.route === 'string' &&
         /^\/[\w/:-]{0,100}$/u.test(input.route)) fields.route = input.route;
     return fields;

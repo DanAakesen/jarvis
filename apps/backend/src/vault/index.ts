@@ -33,6 +33,7 @@ import {
 import {
   containsSensitiveOwnerData,
   hasCredentialMarker,
+  hasCredentialValue,
   memoryContainsCredential,
 } from '../core/memory-policy.js';
 import type { UsageStore } from '../core/usage.js';
@@ -1876,7 +1877,12 @@ export function createVaultModule(options: {
       throw new ToolRefusal('The vault write reason must be one line. Nothing was written.');
     }
     const folder = safeFolder(path);
-    assertCaptureIsSafe(reason, `${content}\n${reason}`);
+    // The owner's own Notes text may name a password ("create an app password"); only a value is refused. The
+    // commit reason and every agent, capture or memory write keep the stricter word check.
+    assertCaptureIsSafe(reason, reason);
+    if (hasCredentialValue(content)) {
+      throw new ToolRefusal('This note looks like it holds a password, key or code, so it was not saved. Remove the value and save again; the words around it can stay.');
+    }
     return { path, content, reason, folder };
   }
 

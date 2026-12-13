@@ -15,6 +15,26 @@ const secretValuePattern = new RegExp(
   'iu',
 );
 
+// A credential word followed by "is"/"er" and a value that looks like a secret: grouped like an app password
+// ("abcd efgh ijkl mnop"), at least 8 characters with a digit or symbol, or at least 16 letters run together.
+// "The app password is required for Mail" names no value and does not match.
+const statedSecretValue = String.raw`["']?(?:(?:[A-Za-z0-9]{4}[ -]){3}[A-Za-z0-9]{4}\b|(?=[^\s"']*[0-9!#$%&*+/<>?@\\^_|~])[^\s"']{8,}|[A-Za-z]{16,}\b)`;
+const statedCredentialPattern = new RegExp(
+  String.raw`\b${credentialTerms}\b(?:\s*[:=]\s*|\s+(?:is|er)\s+)${statedSecretValue}`,
+  'iu',
+);
+
+/**
+ * Whether owner-written note text holds a credential value, not just the word. The Notes editor saves the owner's own
+ * text, so "create an app password" is ordinary wording; "app password: abcd-efgh-ijkl-mnop", a labelled value of
+ * 8 or more characters, a private key block or a known token format is refused. Memory, agent writes and every other
+ * caller keep `hasCredentialMarker`, which refuses the word itself.
+ */
+export function hasCredentialValue(value: string): boolean {
+  const normalized = value.normalize('NFKC');
+  return [value, normalized].some(text => secretValuePattern.test(text) || statedCredentialPattern.test(text));
+}
+
 export function normalizeMemoryCategory(value: unknown): string | undefined {
   if (typeof value !== 'string' || value.length > 80) return undefined;
   return value.trim().normalize('NFC') || undefined;
