@@ -152,6 +152,13 @@ export function nextCopenhagenDayStart(date: Date): Date {
   return copenhagenDateStart(shiftDate(dayKey(date), 1));
 }
 
+export const tomorrowLocalTime = '07:00';
+
+export function tomorrowMorningInstant(now: Date, sameDayBefore?: string): Date {
+  const days = sameDayBefore && localTimeLabel(now) < sameDayBefore ? 0 : 1;
+  return localDateTimeInstant(shiftDate(dayKey(now), days), tomorrowLocalTime);
+}
+
 function slot(date: string, time: SlotTime): ProactiveSlot {
   const key = `${date}T${time}`;
   return { key, at: localSlotInstant(key) };
