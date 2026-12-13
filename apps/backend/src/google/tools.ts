@@ -1359,7 +1359,6 @@ export function createGoogleModule(
         const route = from && to ? `From ${from} to ${to}.` : undefined;
         const text = route && description ? `${route}\n${description}` : route ?? description;
         const mirror = await mirrorSettingsFor(request);
-        const mirrorEmail = mirror.email;
         const source = await currentDanMessage(request);
         const execute = async (executeSignal: AbortSignal): Promise<Record<string, unknown>> => {
           try {
@@ -1415,8 +1414,9 @@ export function createGoogleModule(
             }
             if (!complete) throw new ToolRefusal('The requested calendar window is incomplete. Refresh it before writing.');
             if (conflicts.length > 0) return { status: 'conflict', conflicts };
+            const mirrorEmail = mirror.email && pendingMirrorSwap(existing, mirror.email) ? undefined : mirror.email;
             const shouldMirror = Boolean(
-              mirrorEmail && !isWorkMirrorOptedOut(existing) && !pendingMirrorSwap(existing, mirrorEmail) && canMirrorNewEvent(body, now(), timeZone) &&
+              mirrorEmail && !isWorkMirrorOptedOut(existing) && canMirrorNewEvent(body, now(), timeZone) &&
               !(wake && existing && hasNonMirrorGuests(existing, mirror.guardEmails)),
             );
             const requireMirror = shouldMirror ? mirrorEmail : undefined;
