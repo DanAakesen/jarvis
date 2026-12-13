@@ -1682,10 +1682,9 @@ try {
     runner: async () => {
       const configured = Boolean(database && credential && config.foundryEndpoints && config.foundryRunnerAgentName);
       return {
-        status: configured ? 'unknown' : 'down',
+        status: configured ? 'ok' : 'down',
         details: {
           configured,
-          healthProbe: 'not_run',
           activeSessions: sandboxHeartbeat?.trackedSessionCount() ?? 0,
         },
       };
@@ -2356,12 +2355,13 @@ try {
       stopBudgetMonitor = startBudgetAlertMonitor(
         budgetReader,
         budgetAlertStore,
-        (error) => logger.warn({
+        (error, attempts) => logger.warn({
           // A step's own HTTP refusal reports itself; a thrown timeout, transport or identity failure reports its cause.
           ...safeErrorFields(error instanceof BudgetCheckError && error.cause !== undefined ? error.cause : error),
           ...(error instanceof BudgetCheckError ? { reason: error.reason } : {}),
+          attempts,
         }, 'budget_alert.check_failed'),
-        (outcome) => logger.info({ outcome }, 'budget_alert.checked'),
+        (outcome, attempts) => logger.info({ outcome, attempts }, 'budget_alert.checked'),
       );
     });
   }

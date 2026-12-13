@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { BudgetCheckError, createArmBudgetReader, recordBudgetThresholdIfReached } from './budget-alert.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BudgetCheckError, createArmBudgetReader, recordBudgetThresholdIfReached, startBudgetAlertMonitor } from './budget-alert.js';
 
 const at = new Date('2026-12-01T00:00:15Z');
 const signal = new AbortController().signal;
@@ -7,13 +7,17 @@ const scope = '/subscriptions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/resourceGroup
 
 const columns = [{ name: 'UsageDate' }, { name: 'Currency' }, { name: 'PreTaxCost' }];
 
+function budget() {
+  return Response.json({ properties: {
+    amount: 600, category: 'Cost', timeGrain: 'Monthly', timePeriod: { startDate: '2026-10-01' },
+    currentSpend: { amount: 2037.85, unit: 'DKK' }, filter: {},
+  } });
+}
+
 function setup(rows: unknown[][], costs: Response = Response.json({ properties: { columns, rows } }),
   getToken = async () => 'fixture') {
   const fetcher = vi.fn<typeof fetch>()
-    .mockResolvedValueOnce(Response.json({ properties: {
-      amount: 600, category: 'Cost', timeGrain: 'Monthly', timePeriod: { startDate: '2026-10-01' },
-      currentSpend: { amount: 2037.85, unit: 'DKK' }, filter: {},
-    } }))
+    .mockResolvedValueOnce(budget())
     .mockResolvedValueOnce(costs);
   const reader = createArmBudgetReader({ resourceId: scope + '/providers/Microsoft.Consumption/budgets/monthly',
     getToken, fetcher });
@@ -22,6 +26,38 @@ function setup(rows: unknown[][], costs: Response = Response.json({ properties: 
 }
 
 describe('monthly Azure budget alert', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  // #2518: production refused the start-up cost query with 429. The check waits as long as Azure says and tries again.
+  it('waits out a 429 for as long as Azure asks, then reports the normal outcome', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(at);
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(budget())
+      .mockResolvedValueOnce(new Response(null, {
+        status: 429, headers: { 'x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after': '40' },
+      }))
+      .mockResolvedValueOnce(budget())
+      .mockResolvedValueOnce(Response.json({ properties: { columns, rows: [[20261201, 'DKK', 0.55]] } }));
+    const reader = createArmBudgetReader({ resourceId: scope + '/providers/Microsoft.Consumption/budgets/monthly',
+      getToken: async () => 'fixture', fetcher });
+    const failed = vi.fn();
+    const checked = vi.fn();
+    const stop = startBudgetAlertMonitor(reader, { record: vi.fn(async () => true) }, failed, checked,
+      { firstCheckDelayMs: 90_000 });
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(fetcher).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(39_999);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(checked).toHaveBeenCalledExactlyOnceWith('below_threshold', 2);
+    expect(failed).not.toHaveBeenCalled();
+    await stop();
+  });
+
   it('uses the dated resource group costs when the budget still shows last month’s spend', async () => {
     const { fetcher, alerts, check } = setup([[20261201, 'DKK', 0.55]]);
     expect(await check()).toBe('below_threshold');

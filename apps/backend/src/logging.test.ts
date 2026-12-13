@@ -1172,13 +1172,13 @@ describe('structured log export', () => {
     const logger = createLogger({ logLevel: 'info' }, undefined, output);
     logger.warn({ kind: 'http', statusCode: 400, reason: 'cost_query', currency: 'XXX', amount: 123 }, 'budget_alert.check_failed');
     logger.warn({ kind: 'internal', reason: 'unexpected_currency: XXX' }, 'budget_alert.check_failed');
-    logger.info({ outcome: 'below_threshold', currentSpend: 123, currency: 'XXX' }, 'budget_alert.checked');
-    logger.info({ outcome: 'spent 123 XXX' }, 'budget_alert.checked');
+    logger.info({ outcome: 'below_threshold', attempts: 2, currentSpend: 123, currency: 'XXX' }, 'budget_alert.checked');
+    logger.info({ outcome: 'spent 123 XXX', attempts: 123 }, 'budget_alert.checked');
     const base = { level: expect.any(Number), time: expect.any(Number), service: 'jarvis-backend' };
     expect(records.map(record => JSON.parse(record) as unknown)).toEqual([
       { ...base, msg: 'budget_alert.check_failed', kind: 'http', statusCode: 400, reason: 'cost_query' },
       { ...base, msg: 'budget_alert.check_failed', kind: 'internal' },
-      { ...base, msg: 'budget_alert.checked', outcome: 'below_threshold' },
+      { ...base, msg: 'budget_alert.checked', outcome: 'below_threshold', attempts: 2 },
       { ...base, msg: 'budget_alert.checked' },
     ]);
   });
