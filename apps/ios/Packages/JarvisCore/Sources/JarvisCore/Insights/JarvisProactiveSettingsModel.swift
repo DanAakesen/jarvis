@@ -111,25 +111,29 @@ public final class JarvisProactiveSettingsModel {
     ) {
         self.init(
             debounceDuration: debounceDuration,
-            loadSettings: client.map { c in { try await c.settings() } },
-            saveSettings: client.map { c in { try await c.updateSettings($0) } },
-            loadStatus: client.map { c in { try await c.status() } },
-            loadBackground: client.map { c in { try await c.backgroundStatus() } },
-            setWake: client.map { c in { try await c.setBackgroundEnabled($0) } },
-            checkNow: client.map { c in { try await c.checkNow() } },
             onSettingsApplied: onSettingsApplied,
             onSettingsChanged: onSettingsChanged,
             onFailure: onFailure
         )
+        bind(client: client)
     }
 
     public func bind(client: JarvisProactiveClient?) {
-        settingsLoader = client.map { c in { try await c.settings() } }
-        settingsSaver = client.map { c in { try await c.updateSettings($0) } }
-        statusLoader = client.map { c in { try await c.status() } }
-        backgroundLoader = client.map { c in { try await c.backgroundStatus() } }
-        wakeSetter = client.map { c in { try await c.setBackgroundEnabled($0) } }
-        checkRunner = client.map { c in { try await c.checkNow() } }
+        if let client {
+            settingsLoader = { @Sendable in try await client.settings() }
+            settingsSaver = { @Sendable patch in try await client.updateSettings(patch) }
+            statusLoader = { @Sendable in try await client.status() }
+            backgroundLoader = { @Sendable in try await client.backgroundStatus() }
+            wakeSetter = { @Sendable enabled in try await client.setBackgroundEnabled(enabled) }
+            checkRunner = { @Sendable in try await client.checkNow() }
+        } else {
+            settingsLoader = nil
+            settingsSaver = nil
+            statusLoader = nil
+            backgroundLoader = nil
+            wakeSetter = nil
+            checkRunner = nil
+        }
     }
 
     public func setCallbacks(

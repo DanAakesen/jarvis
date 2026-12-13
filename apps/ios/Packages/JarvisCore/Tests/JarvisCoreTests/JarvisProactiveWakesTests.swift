@@ -178,7 +178,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
     func testRejectedSaveDoesNotRetryInfinitelyAndRecoversOnExplicitRetry() async {
         let rev1 = String(repeating: "a", count: 64)
         let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
-        var failures: [Error] = []
+        let failures = ErrorBox()
         let model = JarvisProactiveSettingsModel(
             debounceDuration: .zero,
             loadSettings: { try await server.load() },
@@ -198,7 +198,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertEqual(patchCount, 1, "Rejected save must not auto-retry")
         XCTAssertEqual(model.editor?.state, .failed(.failed))
         XCTAssertEqual(model.editor?.canRetry, true)
-        XCTAssertEqual(failures.count, 1)
+        XCTAssertEqual(failures.errors.count, 1)
 
         // Leaving/switching tabs must not retry a rejected save.
         model.flush()
@@ -256,7 +256,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
     func testForbiddenAndSignInErrorsLockReadOnlyAndSurfaceWithoutSwallowing() async {
         let rev1 = String(repeating: "a", count: 64)
         let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
-        var captured: [Error] = []
+        let captured = ErrorBox()
         let model = JarvisProactiveSettingsModel(
             debounceDuration: .zero,
             loadSettings: { try await server.load() },
@@ -274,7 +274,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertTrue(model.readOnly)
         XCTAssertEqual(model.accessFailure, .forbidden)
         XCTAssertFalse(model.canEdit)
-        XCTAssertEqual(captured.count, 1)
+        XCTAssertEqual(captured.errors.count, 1)
 
         // Further edits and retries are blocked while read-only.
         model.edit { setProactiveSource(&$0, .news, enabled: true) }
@@ -284,7 +284,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertEqual(patchCount, 1)
 
         // Sign-in required on initial load surfaces cleanly without hiding X path.
-        var signInErrors: [Error] = []
+        let signInErrors = ErrorBox()
         let signInModel = JarvisProactiveSettingsModel(
             debounceDuration: .zero,
             loadSettings: { throw JarvisClientError.signInRequired },
@@ -296,7 +296,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertTrue(signInModel.readOnly)
         XCTAssertEqual(signInModel.accessFailure, .signInRequired)
         XCTAssertEqual(signInModel.loadState, .failed(.signInRequired))
-        XCTAssertEqual(signInErrors.count, 1)
+        XCTAssertEqual(signInErrors.errors.count, 1)
     }
 
     @MainActor
@@ -350,6 +350,12 @@ private func setProactiveSource(
     if let index = draft.sources.firstIndex(where: { $0.id == id }) {
         draft.sources[index].enabled = enabled
     }
+}
+
+@MainActor
+private final class ErrorBox {
+    private(set) var errors: [Error] = []
+    func append(_ error: Error) { errors.append(error) }
 }
 
 private actor FakeProactiveSettingsServer {
