@@ -322,6 +322,8 @@ extension JarvisNotePageView {
     /// An attached file's embed. A picture goes on a line of its own and shows as a picture at once (#2530); a PDF
     /// stays a line of text.
     func insertPicture(_ embed: String) {
+        // While a newer version is waiting to be merged the note is not changed, as for removing a picture.
+        guard conflict == nil else { return }
         let index = activeIndex
         guard blocks.indices.contains(index) else { return insertAtCursor(embed) }
         let result = JarvisMarkdownBlock.insertingPicture(embed, into: blocks, at: index, replacing: editRange(index))

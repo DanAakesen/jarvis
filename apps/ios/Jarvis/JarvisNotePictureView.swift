@@ -8,6 +8,10 @@ import UIKit
 /// edge and the design's 12 pt corner. A tap opens it full size; a hold offers Share and, in the editor, Remove from
 /// note, which takes the line out of the note and leaves the file in the vault. While it loads its place is drawn; when
 /// it cannot be loaded a plain box names the file. The embed's text is never shown.
+///
+/// Memory: a picture is fetched only when it comes within a screen of the visible part of the note, decoded off the
+/// main actor to at most 2048 px, and only that small copy is kept. The original is fetched again only to open it full
+/// size.
 struct JarvisNotePictureView: View {
     let client: JarvisNotesClient?
     /// The note the embed is written in: the server resolves the file from it, as the note does. Nil before the first
@@ -18,12 +22,15 @@ struct JarvisNotePictureView: View {
 
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
-    @State private var phase: Phase = .loading
+    @State private var phase: Phase = .waiting
+    @State private var isNear = false
+    @State private var opening = false
+    @State private var openFailed = false
     @State private var preview: URL?
 
     private enum Phase: Equatable {
-        case loading
-        case loaded(UIImage, Data)
+        case waiting
+        case loaded(UIImage)
         case failed
     }
 
@@ -33,32 +40,52 @@ struct JarvisNotePictureView: View {
     private let hairline: CGFloat = 1
 
     private var name: String { (target as NSString).lastPathComponent }
+    private var key: String { (notePath ?? "") + "\n" + target }
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: theme.radius.scaled(Self.designCorner), style: .continuous)
     }
 
     var body: some View {
-        content
-            .frame(maxWidth: .infinity)
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(design.palette.line, lineWidth: hairline))
-            .contentShape(shape)
-            .quickLookPreview($preview)
-            .task(id: (notePath ?? "") + "|" + target) { await load() }
-            .accessibilityIdentifier("note.picture")
+        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            content
+                .frame(maxWidth: .infinity)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(design.palette.line, lineWidth: hairline))
+                .overlay { if opening { JarvisLoadingView(title: "Opening", size: .inline) } }
+                .contentShape(shape)
+            if openFailed {
+                Text("The full picture could not be opened.")
+                    .jarvisType(.caption)
+                    .foregroundStyle(design.palette.critical)
+            }
+        }
+        .onGeometryChange(for: Bool.self) { proxy in
+            // Within one screen of what the scroll view shows; outside a scroll view, always.
+            guard let visible = proxy.bounds(of: .scrollView) else { return true }
+            let frame = CGRect(origin: .zero, size: proxy.size)
+            return visible.insetBy(dx: 0, dy: -visible.height).intersects(frame)
+        } action: { near in
+            if near { isNear = true }
+        }
+        .quickLookPreview($preview)
+        .task(id: isNear ? key : "") {
+            guard isNear else { return }
+            await load()
+        }
+        .accessibilityIdentifier("note.picture")
     }
 
     @ViewBuilder
     private var content: some View {
         switch phase {
-        case .loading:
+        case .waiting:
             shape.fill(design.palette.track)
                 .frame(height: Self.placeholderHeight)
                 .jarvisBreathing()
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Loading picture \(name)")
-        case .loaded(let image, let data):
-            Button { open(data) } label: {
+        case .loaded(let image):
+            Button { Task { await open() } } label: {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
@@ -66,6 +93,7 @@ struct JarvisNotePictureView: View {
                     .background(design.palette.surfaceSunken)
             }
             .buttonStyle(.plain)
+            .disabled(opening)
             .accessibilityLabel("Picture \(name)")
             .accessibilityHint("Opens it full size.")
             .contextMenu { menu(image) }
@@ -106,45 +134,52 @@ struct JarvisNotePictureView: View {
     }
 
     private func load() async {
-        let key = JarvisNotePictureCache.key(note: notePath, target: target)
-        if let cached = JarvisNotePictureCache.shared.object(forKey: key) {
-            phase = .loaded(cached.image, cached.data)
+        if let cached = JarvisNotePictureCache.shared.object(forKey: key as NSString) {
+            phase = .loaded(cached)
             return
         }
         guard let client, let notePath else {
             phase = .failed
             return
         }
-        phase = .loading
         do {
             let data = try await client.attachmentData(note: notePath, target: target)
             guard !Task.isCancelled else { return }
-            guard let image = Self.downsampled(data) else {
+            // Decoded off the main actor; the fetched bytes are dropped once the small copy exists.
+            let image = await Task.detached(priority: .userInitiated) { Self.downsampled(data) }.value
+            guard !Task.isCancelled else { return }
+            guard let image else {
                 phase = .failed
                 return
             }
-            JarvisNotePictureCache.shared.setObject(.init(image: image, data: data), forKey: key)
-            phase = .loaded(image, data)
+            JarvisNotePictureCache.shared.setObject(image, forKey: key as NSString)
+            phase = .loaded(image)
         } catch {
             if !Task.isCancelled { phase = .failed }
         }
     }
 
-    /// Full size in Quick Look, from a copy in the app's temporary folder, as the attach sheet opens a file.
-    private func open(_ data: Data) {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("note-files", isDirectory: true)
-        let file = folder.appendingPathComponent(name)
+    /// Full size in Quick Look: the original is fetched now and written to the app's temporary folder, as the attach
+    /// sheet opens a file.
+    private func open() async {
+        guard let client, let notePath, !opening else { return }
+        opening = true
+        openFailed = false
+        defer { opening = false }
         do {
+            let data = try await client.attachmentData(note: notePath, target: target)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("note-files", isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let file = folder.appendingPathComponent(name)
             try data.write(to: file, options: [.atomic, .completeFileProtection])
             preview = file
         } catch {
-            preview = nil
+            openFailed = true
         }
     }
 
     /// A picture drawn in a note never needs more pixels than a phone screen shows, so a large photo is decoded small.
-    private static func downsampled(_ data: Data) -> UIImage? {
+    nonisolated private static func downsampled(_ data: Data) -> UIImage? {
         let maximumPixels = 2048
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
@@ -158,25 +193,12 @@ struct JarvisNotePictureView: View {
     }
 }
 
-/// Pictures already loaded, so scrolling a note or reopening it does not fetch them again. Memory only; the system
-/// empties it under pressure.
-final class JarvisNotePictureCache {
-    final class Entry {
-        let image: UIImage
-        let data: Data
-        init(image: UIImage, data: Data) {
-            self.image = image
-            self.data = data
-        }
-    }
-
-    static let shared: NSCache<NSString, Entry> = {
-        let cache = NSCache<NSString, Entry>()
+/// The small copies of pictures already loaded, so scrolling a note or reopening it does not fetch them again. Memory
+/// only; the system empties it under pressure.
+enum JarvisNotePictureCache {
+    static let shared: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 40
         return cache
     }()
-
-    static func key(note: String?, target: String) -> NSString {
-        ((note ?? "") + "\n" + target) as NSString
-    }
 }
