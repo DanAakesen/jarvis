@@ -39,6 +39,7 @@ beforeAll(async () => {
       identity_key nvarchar(200) NULL,
       material_hash char(64) NULL,
       not_before_at datetime2(7) NULL,
+      notice_wake_id uniqueidentifier NULL,
       reopenable bit NOT NULL DEFAULT 0;`);
   await pool.request().batch(`CREATE UNIQUE INDEX UX_proactive_events_owner_active_identity_test
       ON dbo.proactive_events (owner_object_id, identity_key)

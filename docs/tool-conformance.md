@@ -137,7 +137,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `health_show` | health | chat and voice | unclassified | ok | "show me a chart of my sleep" (en, #2) | ok (10 calls, 1 typed refusals or failures proven) | 498 |  |
 | `health_summary` | health | chat and voice | unclassified | ok | "give me a health overview" (en, #1) | ok (3 calls) | 268 |  |
 | `image_generation` | workspace | chat and voice | action | ok | "generate an image of a red bicycle" (en, #1) | ok | 40 |  |
-| `inbox_capture` | notes | chat and voice | action | ok | "save this idea for later" (en, #1) | ok (3 calls) | 77 |  |
+| `inbox_capture` | notes | chat and voice | action | ok | "save this idea for later" (en, #1) | ok (2 calls) | 77 |  |
 | `inbox_close` | notes | chat and voice | action | ok | "Close one inbox item because Dan said so: done, binned, handed over (…" (derived, #1) | ok | 62 |  |
 | `inbox_items` | notes | chat and voice | read | ok | "what is in my inbox" (en, #3) | ok (4 calls) | 78 |  |
 | `inbox_trail` | pi | background wake | action | ok | "Add one dated line to an inbox item's trail, for example that I nudge…" (derived, #1) | ok | 49 |  |
@@ -166,7 +166,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `memory_remember` | notes | chat and voice | action | ok | "remember that I prefer my coffee black" (en, #1) | ok (3 calls) | 85 |  |
 | `memory_search` | notes | chat and voice | read | ok | "what do you remember about my sister" (en, #2) | ok (2 calls) | 35 |  |
 | `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 444 |  |
-| `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls) | 1305 |  |
+| `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 1305 |  |
 | `pause_task` | factory | chat and voice | action | ok | "pause task 5" (en, #1) | ok | 39 |  |
 | `pc_act` | pc | chat and voice | action | ok | "click the Run button in VS Code" (en, #2) | ok (2 calls) | 35 |  |
 | `pc_active_window` | pc | chat and voice | unclassified | ok | "what is the active window on my pc" (en, #1) | ok | 16 |  |

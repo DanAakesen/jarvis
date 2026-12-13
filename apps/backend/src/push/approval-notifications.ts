@@ -1,3 +1,4 @@
+import { notificationFields } from './notification-kind.js';
 import { connect, type ClientHttp2Session } from 'node:http2';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
@@ -53,6 +54,7 @@ export interface ApprovalNotificationDispatcherOptions {
 
 export interface ApprovalNotificationPayloadInput extends BrowserConfirmation {
   showActions: boolean;
+  reminderActions?: boolean;
   timeZone: string;
 }
 
@@ -89,8 +91,7 @@ export function approvalNotificationPayload(input: ApprovalNotificationPayloadIn
     aps: {
       alert: { title: 'Jarvis', body },
       category: input.showActions ? approvalCategory : privateApprovalCategory,
-      'thread-id': approvalCategory,
-      sound: 'default',
+      ...notificationFields('approval', input.reminderActions),
     },
     confirmationID: input.id,
   }));
@@ -197,14 +198,16 @@ export async function createApprovalNotificationSender(
 function validateRegistration(value: unknown): ApprovalNotificationRegistration | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return;
   const input = value as Record<string, unknown>;
-  if (Object.keys(input).some((key) => !['deviceToken', 'showActions', 'timeZone'].includes(key)) ||
+  if (Object.keys(input).some((key) => !['deviceToken', 'showActions', 'timeZone', 'reminderActions'].includes(key)) ||
       typeof input.deviceToken !== 'string' || !deviceTokenPattern.test(input.deviceToken) ||
       typeof input.showActions !== 'boolean' ||
+      (input.reminderActions !== undefined && typeof input.reminderActions !== 'boolean') ||
       typeof input.timeZone !== 'string' || input.timeZone.length === 0 || input.timeZone.length > 64 ||
       !validTimeZone(input.timeZone)) return;
   return {
     deviceToken: input.deviceToken.toLowerCase(),
     showActions: input.showActions,
+    ...(input.reminderActions ? { reminderActions: true } : {}),
     timeZone: input.timeZone,
   };
 }
@@ -266,6 +269,7 @@ export function createApprovalNotificationDispatcher(
             approvalNotificationPayload({
               ...confirmation,
               showActions: registration.showActions,
+              ...(registration.reminderActions ? { reminderActions: true } : {}),
               timeZone: registration.timeZone,
             }),
             expiresAt,
