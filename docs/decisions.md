@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-13 · Notify the owner when an unread X post cannot be read in time ([#2226](https://github.com/DanAakesen/jarvis/issues/2226))
+
+A failed review can outlast the 15 minutes Jarvis holds an X post in memory. [#2549](https://github.com/DanAakesen/jarvis/pull/2549) (`400c4aa35`) sends a short Chat notice with a verified link only if a review had the text and failed, a later look could no longer read it, and the watch still allows pushes. A late first look, an Inbox watch or an explicit quiet decision stays silent. The notice describes the missed review without guessing what the post said.
+
+The server groups retries under the usual message limit and repeat check. Retrying uses no extra PI turn or X read. Deployment and readiness passed. A real notice still needs confirmation on the phone. Updates [Live X post text survives a failed wake within its 15-minute window](#2026-12-13--live-x-post-text-survives-a-failed-wake-within-its-15-minute-window-2226).
+
 ### 2026-12-13 · iCloud calendars through the server, behind the shared personal calendar reader ([#2292](https://github.com/DanAakesen/jarvis/issues/2292))
 
 The server part of iCloud calendars is merged into `main` ([#2494](https://github.com/DanAakesen/jarvis/pull/2494), merge `aaabefe65`, 13 December; updates [iCloud calendars wait until PI reads every calendar, and the password is stored by a one-time PC script](#2026-12-13--icloud-calendars-wait-until-pi-reads-every-calendar-and-the-password-is-stored-by-a-one-time-pc-script-2292)). It does nothing until the secret exists, and [#2292](https://github.com/DanAakesen/jarvis/issues/2292) stays open for the owner's test with a real account and the app screens.
@@ -74,10 +80,6 @@ Server work for iCloud calendars sits in draft pull request [#2494](https://gith
 ### 2026-12-13 · Old research reports and research jobs deleted from production ([#2283](https://github.com/DanAakesen/jarvis/issues/2283))
 
 Deleted on 13 December at 13:42 on the owner's go-ahead ("delete", given on 12 and 13 December): the two saved research reports from October with their stored text (one pinned) and the two research jobs that never produced a report (one cancelled in November, one failed in December). The deletion ran as one transaction that would have rolled back if the row counts had differed, leaving zero research reports and zero research jobs in production; the 11 saved HTML apps and all other jobs were untouched. Nothing was copied first, so the deleted rows cannot be brought back. Updates [Remove the old research code and paid Runner check](#2026-12-13--remove-the-old-research-code-and-paid-runner-check-2283). Still left on [#2283](https://github.com/DanAakesen/jarvis/issues/2283): confirm that an autonomous PI run still loads its skills (first chance at the 18:00 run on 13 December), and the owner switches on pay-as-you-go at the web search provider so search 1,001 in a month is not refused.
-
-### 2026-12-13 · Notify the owner when an unread X post cannot be read in time ([#2226](https://github.com/DanAakesen/jarvis/issues/2226))
-
-On 13 December the owner agreed that Jarvis should send a short notice with the link when a relevant X post could not be read in time and the second look fails too (today it is recorded without telling him). Decided, not started (one small server change; closes when a real case reaches the owner's phone or a test shows the notice). Updates [Live X post text survives a failed wake within its 15-minute window](#2026-12-13--live-x-post-text-survives-a-failed-wake-within-its-15-minute-window-2226).
 
 ### 2026-12-13 · Make "Add to tasks" match across iPhone and Windows ([#2199](https://github.com/DanAakesen/jarvis/issues/2199))
 
