@@ -327,14 +327,16 @@ public final class JarvisProactiveSettingsModel {
 
     public func setTextFocused(_ focused: Bool) {
         textFocused = focused
-        if !focused {
-            if savingInFlight {
-                if let current = editor, current.isDirty, !current.isFailed {
-                    flushRequested = true
-                }
-            } else if editor?.canConfirm == true, editor?.isFailed == false {
-                flush()
+        if focused {
+            flushRequested = false
+            return
+        }
+        if savingInFlight {
+            if let current = editor, !current.isFailed, (current.hasPendingPatch || current.state == .saving) {
+                flushRequested = true
             }
+        } else if editor?.canConfirm == true, editor?.isFailed == false {
+            flush()
         }
     }
 
@@ -346,7 +348,7 @@ public final class JarvisProactiveSettingsModel {
         textFocused = false
         guard !readOnly, settingsSaver != nil else { return }
         if savingInFlight {
-            if let current = editor, current.isDirty, !current.isFailed {
+            if let current = editor, !current.isFailed, (current.hasPendingPatch || current.state == .saving) {
                 flushRequested = true
             }
             return
@@ -420,18 +422,14 @@ public final class JarvisProactiveSettingsModel {
 
         while !Task.isCancelled, session == sessionGeneration, !readOnly {
             guard let settingsSaver else { break }
-            var drainingForFlush = flushRequested
-            flushRequested = false
             var didSaveThisPass = false
 
             while !Task.isCancelled, session == sessionGeneration, !readOnly {
-                if flushRequested {
-                    drainingForFlush = true
-                    flushRequested = false
-                }
+                let bypassFocus = flushRequested
+                flushRequested = false
                 guard var current = editor,
                       !current.isFailed,
-                      (!textFocused || drainingForFlush),
+                      (!textFocused || bypassFocus),
                       let patch = current.beginSave() else {
                     break
                 }
@@ -454,7 +452,7 @@ public final class JarvisProactiveSettingsModel {
                             guard !Task.isCancelled, session == sessionGeneration else { return }
                             onSettingsApplied?(latest)
                             editor?.rebase(onto: latest)
-                            if editor?.isDirty == false {
+                            if editor?.draft.isValid == true, editor?.hasPendingPatch == false {
                                 completedSaves += 1
                                 didSaveThisPass = true
                                 editor?.saveSucceeded(latest)

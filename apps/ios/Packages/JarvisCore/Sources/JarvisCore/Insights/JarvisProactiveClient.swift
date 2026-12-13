@@ -512,13 +512,18 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
     }
 
     public var isDirty: Bool { draft != JarvisProactiveSettingsDraft(saved) }
+    /// True when the draft is valid and produces a non-empty patch against `saved`.
+    public var hasPendingPatch: Bool {
+        guard let patch = draft.patch(from: saved) else { return false }
+        return !patch.isEmpty
+    }
     public var isFailed: Bool {
         if case .failed = state { return true }
         return false
     }
-    public var canConfirm: Bool { state != .saving && draft.isValid && isDirty }
+    public var canConfirm: Bool { state != .saving && hasPendingPatch }
     public var canRetry: Bool {
-        if case .failed = state { return draft.isValid && isDirty }
+        if case .failed = state { return hasPendingPatch }
         return false
     }
 

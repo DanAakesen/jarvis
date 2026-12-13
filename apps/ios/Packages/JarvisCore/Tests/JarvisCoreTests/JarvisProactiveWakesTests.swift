@@ -433,10 +433,152 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertEqual(model.draft?.sources.first { $0.id == .news }?.enabled, true)
     }
 
+    @MainActor
+    func testNormalizedUnchangedBudgetAndFeedsSettleWithoutSavingOrTimerLoopAndAllowLaterSave() async {
+        let rev1 = String(repeating: "a", count: 64)
+        let initialFeed = "https://example.com/rss"
+        let server = FakeProactiveSettingsServer(
+            config: makeConfig(revision: rev1, monthlyBudgetDkk: 50, enabledSources: [], newsFeeds: [initialFeed])
+        )
+        let sleepCounter = SleepCounter(limit: 5)
+        let callbackGate = AsyncGate()
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in try await sleepCounter.tick() },
+            onSettingsChanged: { await callbackGate.enter() }
+        )
+
+        await model.load()
+
+        // Variant 1: budget equal to saved value with trailing whitespace or leading zero.
+        model.edit { $0.budgetText = "50 " }
+        await model.settle()
+        XCTAssertFalse(model.isSaving)
+        XCTAssertEqual(model.editor?.canConfirm, false)
+        XCTAssertEqual(model.editor?.state, .idle)
+
+        model.edit { $0.budgetText = "050" }
+        model.flush()
+        await model.settle()
+        XCTAssertFalse(model.isSaving)
+        XCTAssertEqual(model.editor?.canConfirm, false)
+        XCTAssertEqual(model.editor?.state, .idle)
+
+        // Variant 2: unchanged feeds with extra blank lines and spaces.
+        model.edit { $0.feedsText = "\(initialFeed)\n\n  \n" }
+        model.flush()
+        await model.settle()
+        XCTAssertFalse(model.isSaving)
+        XCTAssertEqual(model.editor?.canConfirm, false)
+        XCTAssertEqual(model.editor?.state, .idle)
+
+        var patches = await server.patches
+        var sleepCount = await sleepCounter.count
+        XCTAssertTrue(patches.isEmpty)
+        XCTAssertEqual(sleepCount, 0)
+
+        // No-op raw text edit + flush during a held post-save callback must also settle cleanly without looping.
+        await callbackGate.hold()
+        model.edit({ setProactiveSource(&$0, .x, enabled: true) }, immediate: true)
+        await callbackGate.waitForEntry(1)
+        model.edit {
+            $0.budgetText = " 050 "
+            $0.feedsText = "\n\(initialFeed)\n\n"
+        }
+        model.flush()
+        await callbackGate.release()
+        await model.settle()
+
+        patches = await server.patches
+        sleepCount = await sleepCounter.count
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertFalse(model.isSaving)
+        XCTAssertEqual(model.editor?.isFailed, false)
+        XCTAssertEqual(sleepCount, 0)
+
+        // Invalid input must remain invalid and unconfirmed (not masked).
+        model.edit { $0.budgetText = "101" }
+        XCTAssertEqual(model.draft?.isValid, false)
+        XCTAssertEqual(model.draft?.issues.contains(.budgetOutOfRange), true)
+        XCTAssertEqual(model.editor?.canConfirm, false)
+        model.flush()
+        await model.settle()
+        let countAfterInvalid = await server.patches.count
+        XCTAssertEqual(countAfterInvalid, 1)
+
+        // A later real change saves normally.
+        let addedFeed = "https://example.org/feed"
+        model.edit {
+            $0.budgetText = "75"
+            $0.feedsText = "\(initialFeed)\n\(addedFeed)"
+        }
+        model.flush()
+        await model.settle()
+
+        patches = await server.patches
+        XCTAssertEqual(patches.count, 2)
+        XCTAssertEqual(patches[1].monthlyBudgetDkk, 75)
+        XCTAssertEqual(patches[1].newsFeeds, [initialFeed, addedFeed])
+        XCTAssertEqual(model.editor?.state, .saved)
+        XCTAssertFalse(model.isSaving)
+    }
+
+    @MainActor
+    func testConsumedFlushDoesNotSaveTypingAfterTextRefocusBeforeBlur() async {
+        let rev1 = String(repeating: "a", count: 64)
+        let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in }
+        )
+
+        await model.load()
+        await server.hold()
+
+        model.edit { setProactiveSource(&$0, .x, enabled: true) }
+        model.flush()
+        await server.waitForSave(1)
+
+        // Queue a second edit with flushRequested = true, then let save 1 finish so save 2 consumes the flush.
+        model.edit { setProactiveSource(&$0, .news, enabled: true) }
+        model.flush()
+        await server.releaseFirst()
+        await server.waitForSave(2)
+
+        // While save 2 (which consumed the flush) is in flight, refocus the text field and start typing.
+        model.setTextFocused(true)
+        model.edit { $0.brainInstructions = "Half" }
+
+        await server.release()
+        await model.settle()
+
+        var patches = await server.patches
+        XCTAssertEqual(patches.count, 2)
+        XCTAssertEqual(model.draft?.brainInstructions, "Half")
+        XCTAssertFalse(model.isSaving)
+
+        // Finishing the edit and blurring flushes once against the new revision.
+        model.edit { $0.brainInstructions = "Halfway done" }
+        model.setTextFocused(false)
+        await model.settle()
+
+        patches = await server.patches
+        let rev3 = await server.revisionHistory[2]
+        XCTAssertEqual(patches.count, 3)
+        XCTAssertEqual(patches[2].expectedRevision, rev3)
+        XCTAssertEqual(patches[2].brainInstructions, "Halfway done")
+        XCTAssertEqual(model.editor?.state, .saved)
+    }
+
     private func makeConfig(
         revision: String,
         monthlyBudgetDkk: Int = 50,
-        enabledSources: Set<JarvisProactiveSourceID>
+        enabledSources: Set<JarvisProactiveSourceID>,
+        newsFeeds: [String] = []
     ) -> JarvisProactiveConfig {
         JarvisProactiveConfig(
             paused: false,
@@ -445,7 +587,7 @@ final class JarvisProactiveWakesTests: XCTestCase {
             sources: JarvisProactiveSourceID.allCases.map {
                 JarvisProactiveToggle(id: $0, enabled: enabledSources.contains($0))
             },
-            newsFeeds: [],
+            newsFeeds: newsFeeds,
             brainInstructions: nil,
             revision: revision
         )
@@ -470,6 +612,21 @@ private func setProactiveSource(
 private final class ErrorBox {
     private(set) var errors: [Error] = []
     func append(_ error: Error) { errors.append(error) }
+}
+
+private actor SleepCounter {
+    private(set) var count = 0
+    private let limit: Int
+
+    init(limit: Int = 5) {
+        self.limit = limit
+    }
+
+    func tick() throws {
+        try Task.checkCancellation()
+        count += 1
+        if count > limit { throw CancellationError() }
+    }
 }
 
 private actor AsyncGate {
