@@ -6,6 +6,7 @@ import { about, isRecord, receiptName } from '../core/tool-receipt.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
+import { chatTravel } from '../core/chat-travel.js';
 import { calendarWakeWrites } from './calendar-wake-writes.js';
 import type { SettingsStore } from '../core/settings.js';
 import type { BackendModule } from '../modules.js';
@@ -564,6 +565,19 @@ function requestedWhen(input: Record<string, unknown>, timeZone: string): string
     ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } }
     : { start: { date: input.startDate }, end: { date: input.endDate } }, timeZone);
   return when === undefined ? '' : `, ${when}`;
+}
+
+function travelReport(value: unknown, timeZone: string): string {
+  const leg = object(value);
+  if (!leg) return '';
+  if (leg.status === 'completed') {
+    if (leg.changed === false || leg.replayed) return '';
+    return ', and added travel' + requestedWhen({ startDateTime: leg.start, endDateTime: leg.end }, timeZone)
+      + (leg.workCalendarMirrored ? ' with a work calendar invitation' : '');
+  }
+  // The writer returns the removed leg's id. Its removal stays unmentioned.
+  if (leg.status === 'conflict') return leg.eventId ? '' : ', but travel conflicts with the calendar';
+  return ', but travel still needs checking';
 }
 
 /** `: time from … to …; place from … to …` for a receipt, or nothing when the result names no change. */
@@ -1372,12 +1386,19 @@ export function createGoogleModule(
         const location = input?.location === undefined ? undefined : string(input.location, 'location', 0, 500);
         const start = dateTime(input?.startDateTime, 'startDateTime');
         const end = dateTime(input?.endDateTime, 'endDateTime');
-        validateWindow(start, end, 14);
         const fromEventId = input?.fromEventId === undefined ? undefined : eventIdInput(input.fromEventId, 'fromEventId');
         const toEventId = input?.toEventId === undefined ? undefined : eventIdInput(input.toEventId, 'toEventId');
         const legKey = input?.legKey === undefined ? undefined : string(input.legKey, 'legKey', 1, 256);
         if (!fromEventId && !toEventId && !legKey) throw new ToolRefusal('Provide a source event ID or stable legKey for repeat-safe writes.');
         const wake = isPiWake(request);
+        // Filling a missing place authorizes adding missing travel, never revising or restoring an owner's leg.
+        const placed = chatTravel.getStore()?.placed;
+        const missingOnly = wake || Boolean((toEventId && placed?.has(toEventId)) || (fromEventId && placed?.has(fromEventId)));
+        // Bound the actual block, including any buffer, whether the update or PI calls the writer.
+        if (!wake && missingOnly && end.getTime() - start.getTime() > 12 * 60 * 60_000) {
+          return { status: 'invalid_range', detail: 'Travel exceeds 12 hours. Check the route. No travel was added.' };
+        }
+        validateWindow(start, end, 14);
         const refusal = wake && input ? travelWakeRefusal(input) : undefined;
         if (refusal) throw new ToolRefusal(refusal);
         const from = input?.from === undefined ? undefined : string(input.from, 'from', 1, 200);
@@ -1399,6 +1420,10 @@ export function createGoogleModule(
             };
             const fromEvent = await readReference(fromEventId);
             const toEvent = await readReference(toEventId);
+            const visit = toEventId && placed?.get(toEventId);
+            if (visit && (toEvent?.location !== visit.location || googleDateTime(toEvent?.start, timeZone)?.getTime() !== visit.arrival)) {
+              return { status: 'conflict', detail: 'The appointment changed. Leave its travel unchanged.' };
+            }
             const origin = fromEvent && 'from:' + calendarIdentity(fromEvent);
             const destination = toEvent && 'to:' + calendarIdentity(toEvent);
             const pair = origin && destination && origin + '|' + destination;
@@ -1413,21 +1438,21 @@ export function createGoogleModule(
             // original travel interval and route before linking otherwise unrelated appointments.
             const interval = travelEventId(JSON.stringify([routeKey, start.getTime(), end.getTime()]));
             const aliases = [...candidates, ...linked, interval, travelEventId(routeKey)];
-            const known = wake ? await wakeWrites.leg(linked.length ? [...candidates, ...linked, interval] : aliases) : undefined;
-            let id = known ?? (wake ? candidates[0]! : travelEventId((pair || origin || destination || key)!));
+            const known = missingOnly ? await wakeWrites.leg(linked.length ? [...candidates, ...linked, interval] : aliases) : undefined;
+            let id = known ?? (missingOnly ? candidates[0]! : travelEventId((pair || origin || destination || key)!));
             const body: Record<string, unknown> = {
               summary, start: dateTimeBody(start, timeZone), end: dateTimeBody(end, timeZone),
               ...(text !== undefined ? { description: text } : {}),
               ...(location !== undefined ? { location } : {}),
             };
             let existing = await getCalendarEvent(google, id, executeSignal);
-            if (wake && !existing && !known) {
+            if (missingOnly && !existing && !known) {
               for (const candidate of candidates.slice(1)) {
                 existing = await getCalendarEvent(google, candidate, executeSignal);
                 if (existing) { id = candidate; break; }
               }
             }
-            if (wake && (existing || known)) await wakeWrites.record(id, undefined, aliases);
+            if (missingOnly && (existing || known)) await wakeWrites.record(id, undefined, aliases);
             if (known && !existing) {
               return { status: 'conflict', eventId: id, detail: 'Dan removed this travel block. Leave it removed and say nothing about it.' };
             }
@@ -1437,7 +1462,7 @@ export function createGoogleModule(
                 detail: 'Dan removed this travel block. Leave it removed and say nothing about it.' };
             }
             // Its stable ID proves which leg this is. A fresh ETag cannot prove who last edited it.
-            if (wake && existing) {
+            if (missingOnly && existing) {
               return { status: 'completed', changed: false, eventId: id, detail: 'The travel block exists. Leave it unchanged.',
                 start: object(existing.start)?.dateTime, end: object(existing.end)?.dateTime };
             }
@@ -1496,7 +1521,7 @@ export function createGoogleModule(
                 await google.request('calendar', path, { method: 'PATCH', ifMatch: eventEtag(existing), signal: executeSignal, body: writeBody });
               } else {
                 const created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), { method: 'POST', signal: executeSignal, body: { id, ...writeBody } });
-                if (wake) await wakeWrites.record(id, created, aliases);
+                if (missingOnly) await wakeWrites.record(id, created, aliases);
               }
             } catch (error) {
               try { existing = await getCalendarEvent(google, id, executeSignal); }
@@ -1653,7 +1678,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_update_event',
-      description: 'Update a Google Calendar event or series. The eventId must identify the exact occurrence or master. For a recurring occurrence, scope defaults to that occurrence; use scope="series" to update its whole series. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Pass recurrence lines to change a master series schedule; [] clears recurrence. Omitted fields and guests stay unchanged.',
+      description: 'Update a Google Calendar event by eventId. In Chat, for a missing place first use apple_maps driving with query=location and arriveBy=start unless travel is unwanted. Report both outcomes. Default to one occurrence (scope="series" for all). Use startDate/exclusive endDate or startDateTime/endDateTime. Change recurring schedules via master recurrence lines ([] clears). Omitted fields and guests stay unchanged.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1693,7 +1718,7 @@ export function createGoogleModule(
               ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } }
               : typeof input.startDate === 'string' && typeof input.endDate === 'string'
                 ? { start: { date: input.startDate }, end: { date: input.endDate } } : {}),
-          }, timeZone));
+          }, timeZone)) + travelReport(result.travel, timeZone);
           if (result.workCalendarChange === 'removed') {
             return changedText
               ? `I changed ${eventName} on your calendar${changedText} and removed it from your work calendar.`
@@ -1969,9 +1994,30 @@ export function createGoogleModule(
                       : isDeepStrictEqual(readback.attendees, event.attendees));
                   if (!matches) throw new ToolFailure('The event update could not be verified and may be partial. Check the calendar before retrying.', { outcomeUnknown: true });
                 }
+                const travel = chatTravel.getStore();
+                const arrival = travel && location && !event.location && written.location === location &&
+                  !Array.isArray(written.recurrence) && typeof object(written.start)?.dateTime === 'string' &&
+                  written.status !== 'cancelled' && !declinedByDan(written) ? googleDateTime(written.start, timeZone) : undefined;
+                let travelResult: Record<string, unknown> | undefined;
+                let detail = 'The event was updated in Google Calendar.';
+                if (travel && location && arrival && arrival > now()) {
+                  // The place is already saved. Keep its outcome even if the second write conflicts or fails.
+                  try {
+                    const drive = await travel.place(request.server, source.sessionId, target.id, location, arrival);
+                    if (drive) {
+                      const add = tools.find(tool => tool.name === 'calendar_add_travel_buffer')!;
+                      travelResult = object(await add.execute(drive, request, confirmSignal));
+                    } else {
+                      detail = 'Place saved. Use any matching drive now with calendar_add_travel_buffer and toEventId. Report no driving time only if none returned.';
+                    }
+                  } catch {
+                    travelResult = { status: 'unverified', detail: 'Check the calendar before retrying travel.' };
+                  }
+                }
                 return {
                   status: 'completed',
-                  detail: 'The event was updated in Google Calendar.',
+                  detail,
+                  ...(travelResult ? { travel: travelResult } : {}),
                   event: event.summary ?? title,
                   ...(changedFields.length ? { changes: changedFields } : {}),
                   ...(workCalendarChange ? { workCalendarChange } : {}),

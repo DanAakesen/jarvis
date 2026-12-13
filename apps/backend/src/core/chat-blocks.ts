@@ -42,6 +42,13 @@ export class ChatBlockBuffer {
     return true;
   }
 
+  discardMaps(sessionId: string, ids: Set<string>): void {
+    const entry = this.pending.get(sessionId);
+    if (!entry) return;
+    entry.blocks = entry.blocks.filter(block => block.type !== 'view' || !('view' in block.data) ||
+      block.data.view.renderer !== 'map' || !ids.has(block.data.view.data.lookupId));
+  }
+
   take(sessionId: string): ChatBlock[] {
     const blocks = this.pending.get(sessionId)?.blocks ?? [];
     this.pending.delete(sessionId);

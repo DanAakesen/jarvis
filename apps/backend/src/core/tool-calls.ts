@@ -206,7 +206,7 @@ export function confirmToolCall(
       if (action?.status === 'cancelled') return 'Cancelled. No Gmail change was made.';
     }
     if (tool.startsWith('calendar_')) {
-      const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown; replayed?: unknown } | null;
+      const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown; replayed?: unknown; travel?: unknown } | null;
       if (change?.replayed === true) return 'Already handled; nothing was changed.';
       if (change?.status === 'conflict') return 'The calendar change was not made because of a conflict. Nothing was changed.';
       if (change?.status === 'completed' && change.changed === false &&
@@ -214,6 +214,11 @@ export function confirmToolCall(
         return change.detail;
       }
       if (change?.status === 'completed') {
+        // The place can be saved even when travel conflicts or is unverified. Keep both outcomes.
+        if (tool === 'calendar_update_event' && change.travel && context?.receipt) {
+          const settled = receiptOutcome(context.receipt, context.input, result);
+          if (settled.kind !== 'unchanged') return settled.confirmation;
+        }
         return Array.isArray(change.items) && change.items.length > 1
           ? change.items.length === 2
             ? 'Both are in your calendar.'
