@@ -34,6 +34,7 @@ struct JarvisNotesCopy {
             case .folderAlreadyExists: return self.folderAlreadyExists
             case .noteNotFound: return self.noteMissing
             case .invalidRequest, .invalidResponse: return self.unavailable
+            case .writeRefused: return self.saveRefused
             }
         }
         return self.unavailable

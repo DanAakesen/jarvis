@@ -23,6 +23,8 @@ struct JarvisNotePageView: View {
 
     enum SaveState: Equatable {
         case idle, saving, saved(Date), failed, needsTitle
+        /// The server refused the text itself; it stays on the page and on this phone until the owner changes it.
+        case refused
     }
 
     enum PageSheet: Identifiable {
@@ -66,6 +68,11 @@ struct JarvisNotePageView: View {
     @State var saveState = SaveState.idle
     @State var saving = false
     @State var autosaveTick = 0
+    /// The text the server refused. Exactly this text is not sent again by autosave, Back or the background resend;
+    /// an edit or the owner's own Try again sends it.
+    @State var refusedContent: String?
+    /// Set by the owner's Try again on a refusal: the next save sends the refused text once more.
+    @State var retryingRefused = false
     @State var conflict: VaultNote?
     /// The server version the owner chose to keep editing against: the same conflict is not raised again for it.
     @State var heldConflictSha: String?
@@ -366,6 +373,8 @@ struct JarvisNotePageView: View {
             }
             .padding(.horizontal, theme.spacing.large)
             .padding(.vertical, theme.spacing.small)
+            // Solid, so the note's first lines never show through the file name while scrolling (build 191).
+            .background { palette.page.ignoresSafeArea(edges: .top) }
         }
     }
 
@@ -382,6 +391,7 @@ struct JarvisNotePageView: View {
         case .saving: JarvisFreshness(state: .partial, text: "Saving")
         case let .saved(date): JarvisFreshness(state: .live, text: copy.savedAt(date.formatted(.dateTime.hour().minute())))
         case .failed: JarvisFreshness(state: .failed, text: draftStored ? copy.waitingToBeSent : "Not saved")
+        case .refused: JarvisFreshness(state: .failed, text: copy.refusedState)
         case .needsTitle: JarvisFreshness(state: .stale, text: "Add a title")
         case .idle:
             if draftStored { JarvisFreshness(state: .stale, text: copy.waitingToBeSent) }
@@ -523,7 +533,7 @@ struct JarvisNotePageView: View {
             guard blockedReason(leaving: leaving) == nil else { return false }
             await save(leaving: leaving, explicit: explicit)
             switch saveState {
-            case .failed, .needsTitle: return false
+            case .failed, .needsTitle, .refused: return false
             default: break
             }
         }

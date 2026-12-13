@@ -25,9 +25,10 @@ extension JarvisNotePageView {
             content: baseline == nil ? bodyText : draftContent, baseContent: baseline?.content
         )
         do {
+            // A refused text waits for the owner: the background resend leaves it alone until it changes.
             let record = try JarvisDraftRecord(
                 kind: .note, key: draftKey, baseVersion: baseline?.sha, idempotencyKey: draftIdempotencyKey,
-                isNew: baseline == nil, body: body
+                isNew: baseline == nil, body: body, needsOwner: refusedContent != nil && refusedContent == draftContent
             )
             try JarvisDraftStore.shared.write(record)
             draftStored = true

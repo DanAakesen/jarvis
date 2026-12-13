@@ -32,8 +32,8 @@ extension JarvisNotesArea {
         selectedFolder.isEmpty ? copy[.allFolders] : selectedFolder.replacingOccurrences(of: "/", with: " / ")
     }
 
-    /// The page header is the title (ScreenPhoneNotes), and on Graph the passive item and link counts. Folders are the
-    /// chips on the list, and everything that can be pressed floats in the bar at the bottom.
+    /// The page header is the title (ScreenPhoneNotes), and on Graph the passive item and link counts. Folders are rows on
+    /// the list, and everything that can be pressed floats in the bar at the bottom.
     var header: some View {
         JarvisNotesPageHeader(
             title: copy.title(for: selectedTab), language: language,
@@ -120,7 +120,9 @@ extension JarvisNotesArea {
                     JarvisFloatingBarButton(title: copy.search, systemImage: "magnifyingglass", identifier: "notes.search") {
                         isSearchOpen = true
                     }
-                    if selectedTab != .notes {
+                    if selectedTab == .notes {
+                        notesLevelButton
+                    } else {
                         headerMenu
                     }
                     if showsDockPlus {
@@ -131,6 +133,20 @@ extension JarvisNotesArea {
             }
         }
         .environment(\.jarvisFloatingBarOpaque, true)
+    }
+
+    /// On the Notes list: inside a folder, back up one level; at the top, the tags (they were a chip before build 191).
+    @ViewBuilder
+    private var notesLevelButton: some View {
+        if !selectedFolder.isEmpty {
+            let parent = JarvisNotesPresentation.parentFolder(of: selectedFolder) ?? ""
+            let place = parent.isEmpty ? copy.allNotes : (parent.split(separator: "/").last.map(String.init) ?? parent)
+            JarvisFloatingBarButton(title: copy.backTo(place), systemImage: "chevron.left", identifier: "notes.folder.up") {
+                selectedFolder = parent
+            }
+        } else if client != nil {
+            JarvisFloatingBarButton(title: copy.tagsTitle, systemImage: "tag", identifier: "notes.tags") { sheet = .tags }
+        }
     }
 
     /// The Tasks page owns its own round plus and inline quick add, so only the Graph tab keeps a plus in the dock.

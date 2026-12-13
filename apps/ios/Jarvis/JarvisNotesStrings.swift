@@ -53,6 +53,16 @@ extension JarvisNotesCopy {
     func movedTo(_ folder: String) -> String { "Moved to \(folder)" }
     func savedAt(_ time: String) -> String { "Saved \(time)" }
     func saveFailed(_ title: String) -> String { "Could not save \u{201C}\(title)\u{201D}. Kept on this phone." }
+    /// The server refused the text itself. Says why it usually happens without quoting any of the note.
+    var saveRefused: String {
+        "The server refused this version, so nothing was saved. It is kept on this phone. A password, key or code in the note is the usual cause: change that part and the note saves."
+    }
+    var refusedState: String { "Refused" }
+    var foldersTitle: String { "Folders" }
+    var tagsTitle: String { "Tags" }
+    func folderNoteCount(_ count: Int) -> String { count == 1 ? "1 note" : "\(count) notes" }
+    func backTo(_ place: String) -> String { "Back to \(place)" }
+    var saveAgain: String { "Try again" }
     func matchCount(_ current: Int, of total: Int) -> String { total == 0 ? "No matches" : "\(current) of \(total)" }
     func graphMatches(_ total: Int) -> String { total == 1 ? "1 match" : "\(total) matches" }
     func graphCounts(items: Int, links: Int) -> String {

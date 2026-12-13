@@ -21,6 +21,13 @@ extension JarvisNotePageView {
             saveState = .failed
             return
         }
+        // The server refused exactly this text: it is not sent again until it changes or the owner asks (#2530).
+        let contentAtSubmit = draftContent
+        if contentAtSubmit == refusedContent, !retryingRefused {
+            saveState = .refused
+            return
+        }
+        retryingRefused = false
         // Write-ahead: the text is on disk before the request leaves, so a crash or a lost answer cannot lose it.
         storeDraft(createPath: baseline == nil ? target.path : nil)
         saving = true
@@ -28,6 +35,7 @@ extension JarvisNotePageView {
         let titleAtSubmit = draftTitle
         let bodyAtSubmit = bodyText
         await write(path: target.path, submitted: target.content, title: titleAtSubmit, body: bodyAtSubmit, explicit: explicit)
+        if saveState == .refused { refusedContent = contentAtSubmit }
         followDraftKey()
         if !storeDraft() { showToast(copy.draftNotKept) }
         saving = false
@@ -67,6 +75,7 @@ extension JarvisNotePageView {
             baseline = fresh
             unconfirmedCreate = nil
             heldConflictSha = nil
+            refusedContent = nil
             saveState = .saved(Date())
         } catch {
             saveState = .failed
@@ -91,6 +100,14 @@ extension JarvisNotePageView {
         case .notFound:
             if !retriedCreate { unconfirmedCreate = nil }
             fail(copy.noteMissing)
+        case .refused:
+            // Nothing was written, so a create may pick its name again; the text stays on the page and the phone.
+            if !retriedCreate { unconfirmedCreate = nil }
+            saveState = .refused
+            showToast(copy.saveRefused, actionTitle: copy.saveAgain) {
+                retryingRefused = true
+                autosaveTick += 1
+            }
         case .outcomeUnknown, .other:
             fail(copy.saveFailed(noteTitle), retry: true)
         }

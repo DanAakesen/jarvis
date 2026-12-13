@@ -31,6 +31,23 @@ final class JarvisNotesRedesignTests: XCTestCase {
         XCTAssertEqual(JarvisNotesGrouping.folderCounts(notes).map(\.name), ["Work", "Home"])
     }
 
+    func testBrowsingKeepsRootNotesAndOpensTheFolderTreeOneLevelAtATime() {
+        // Build 191: folders below Pinned replace the chips; root notes stay on the first level.
+        let notes = ["Root.md", "Work/a.md", "Work/Projects/b.md", "Work/Projects/Old/c.md", "Home/d.md"].map {
+            VaultNoteSummary(path: $0, title: $0, folder: "", directory: "", updatedAt: "")
+        }
+        let root = JarvisNotesGrouping.level("", notes: notes, directories: ["Archive", "Work/Projects"])
+        XCTAssertEqual(root.notes.map(\.path), ["Root.md"])
+        XCTAssertEqual(root.folders.map(\.path), ["Archive", "Home", "Work"])
+        XCTAssertEqual(root.folders.map(\.count), [0, 1, 3])
+        let work = JarvisNotesGrouping.level("Work", notes: notes, directories: [])
+        XCTAssertEqual(work.notes.map(\.path), ["Work/a.md"])
+        XCTAssertEqual(work.folders.map(\.name), ["Projects"])
+        XCTAssertEqual(work.folders.map(\.count), [2])
+        XCTAssertEqual(JarvisNotesGrouping.level("Work/Projects", notes: notes, directories: []).folders.map(\.path),
+                       ["Work/Projects/Old"])
+    }
+
     func testKeyboardToolLayoutMovesRemovesRestoresAndIgnoresUnknownStoredNames() {
         var layout = JarvisNoteToolLayout()
         XCTAssertEqual(layout.bar.count, 18)

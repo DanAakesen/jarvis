@@ -42,10 +42,11 @@ public struct JarvisDraftRecord: Codable, Equatable, Sendable, Identifiable {
     }
 
     public init<Body: Encodable>(kind: JarvisDraftKind, key: String, baseVersion: String?, savedAt: Date = Date(),
-                                 idempotencyKey: String = UUID().uuidString, isNew: Bool, body: Body) throws {
+                                 idempotencyKey: String = UUID().uuidString, isNew: Bool, body: Body,
+                                 needsOwner: Bool = false) throws {
         let payload = try JarvisDraftStore.encoder().encode(body)
         self.init(kind: kind, key: key, baseVersion: baseVersion, savedAt: savedAt, idempotencyKey: idempotencyKey,
-                  isNew: isNew, payload: payload)
+                  isNew: isNew, payload: payload, needsOwner: needsOwner)
     }
 
     public func body<Body: Decodable>(_ type: Body.Type = Body.self) -> Body? {

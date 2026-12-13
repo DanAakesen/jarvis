@@ -58,6 +58,9 @@ public enum JarvisNoteDraftOutcome: Equatable, Sendable {
     case conflict(VaultNote)
     /// The note no longer exists on the server. The draft stays, marked as needing the owner, and is not retried.
     case missing
+    /// The server refused this text. Nothing was written. The draft stays, marked as needing the owner, and is not sent
+    /// again by itself: only an edit of it or the owner's own retry sends it.
+    case refused
     /// The draft was discarded or replaced while it was being sent. Nothing was written.
     case changed
     /// Not sent (offline, server error): the draft stays and is tried again.
@@ -127,6 +130,7 @@ public struct JarvisNoteDraftSender: Sendable {
                 guard let existing = try? await transport.readNote(path: target.path) else { return .failed }
                 return existing.content == target.content ? confirm(record) : .conflict(existing)
             }
+            if JarvisNoteSaveFailure.classify(error) == .refused { return refused(record) }
             if JarvisNoteSaveFailure.classify(error) == .outcomeUnknown,
                let existing = try? await transport.readNote(path: target.path), existing.content == target.content {
                 return confirm(record)
@@ -153,6 +157,8 @@ public struct JarvisNoteDraftSender: Sendable {
             switch JarvisNoteSaveFailure.classify(error) {
             case .notFound:
                 return gone(record)
+            case .refused:
+                return refused(record)
             case .conflict, .outcomeUnknown:
                 // A save whose answer was lost may have landed: the note then already holds this text.
                 guard let current = try? await transport.readNote(path: path) else { return .failed }
@@ -167,6 +173,11 @@ public struct JarvisNoteDraftSender: Sendable {
     /// The note is gone: the draft stays for the owner and the background resend stops trying it.
     private func gone(_ record: JarvisDraftRecord) -> JarvisNoteDraftOutcome {
         store.markNeedsOwner(record) ? .missing : .changed
+    }
+
+    /// The server refused the text: the draft stays for the owner and the background resend stops trying it.
+    private func refused(_ record: JarvisDraftRecord) -> JarvisNoteDraftOutcome {
+        store.markNeedsOwner(record) ? .refused : .changed
     }
 
     private func confirm(_ record: JarvisDraftRecord) -> JarvisNoteDraftOutcome {

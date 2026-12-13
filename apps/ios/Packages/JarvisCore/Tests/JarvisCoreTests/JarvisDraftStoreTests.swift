@@ -123,6 +123,30 @@ final class JarvisDraftStoreTests: XCTestCase {
         XCTAssertEqual(creates, 1)
     }
 
+    func testARefusedDraftWaitsForTheOwnerAndIsSentOnlyOnceItChanges() async throws {
+        // #2530: the server refused a note's text. The draft stays, is not sent again as it is, and goes once edited.
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        try store.write(try noteRecord("Refused text"))
+        let server = FakeNotesServer(note: VaultNote(path: "Inbox/a.md", content: "old", sha: "v1", url: ""))
+        await server.refuse("Refused text")
+        let resender = JarvisNoteDraftResender(transport: server, store: store)
+
+        let first = await resender.resendAll()
+        let second = await resender.resendAll()
+        XCTAssertEqual([first, second], [0, 0])
+        let refusals = await server.refusedCount
+        XCTAssertEqual(refusals, 1)
+        XCTAssertEqual(store.read(.note, key: "Inbox/a.md")?.needsOwner, true)
+        XCTAssertEqual(store.read(.note, key: "Inbox/a.md")?.body(JarvisNoteDraftBody.self)?.content, "Refused text")
+
+        try store.write(try noteRecord("Changed text"))
+        let sent = await resender.resendAll()
+        XCTAssertEqual(sent, 1)
+        XCTAssertNil(store.read(.note, key: "Inbox/a.md"))
+        let saved = await server.note(at: "Inbox/a.md")
+        XCTAssertEqual(saved?.content, "Changed text")
+    }
+
     func testResendSkipsADraftAnOpenPageHolds() async throws {
         let store = JarvisDraftStore(directory: directory, account: "a")
         try store.write(try noteRecord("Held", path: "Inbox/held.md"))
@@ -184,6 +208,8 @@ private actor FakeNotesServer: JarvisNoteDraftTransport {
     private var failSave = false
     private var loseCreate = false
     private var readHook: (@Sendable () -> Void)?
+    private var refused: Set<String> = []
+    private(set) var refusedCount = 0
     private(set) var saveCount = 0
     private(set) var createCount = 0
 
@@ -198,6 +224,7 @@ private actor FakeNotesServer: JarvisNoteDraftTransport {
     var paths: [String] { notes.keys.sorted() }
 
     func failNextSave() { failSave = true }
+    func refuse(_ content: String) { refused.insert(content) }
     func onRead(_ hook: @escaping @Sendable () -> Void) { readHook = hook }
     func loseNextCreateAnswer() { loseCreate = true }
     func note(at path: String) -> VaultNote? { notes[path] }
@@ -222,6 +249,10 @@ private actor FakeNotesServer: JarvisNoteDraftTransport {
         if failSave {
             failSave = false
             throw JarvisClientError.networkFailure
+        }
+        if refused.contains(content) {
+            refusedCount += 1
+            throw JarvisNotesClientError.writeRefused
         }
         guard let current = notes[path] else { throw JarvisNotesClientError.noteNotFound }
         guard current.sha == sha else {

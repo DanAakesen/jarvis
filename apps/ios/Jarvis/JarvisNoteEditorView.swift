@@ -20,6 +20,8 @@ struct JarvisNoteEditorSheet: View {
 
     private enum Failure: Equatable {
         case failed, unconfirmed, exists, missing, notSignedIn(String)
+        /// The server refused the text itself. Nothing was written; the owner changes it or tries again.
+        case refused
     }
 
     let client: JarvisNotesClient
@@ -322,6 +324,11 @@ struct JarvisNoteEditorSheet: View {
             JarvisInlineBanner(message: copy[.noteExists], identifier: "editor.failure") {
                 JarvisLabelledButton(title: copy[.continueEditing], isCompact: true) { failure = nil }
             }
+        case .refused:
+            // This editor sends only when the owner presses Save, so the refused text is never sent again by itself.
+            JarvisInlineBanner(message: copy.saveRefused, identifier: "editor.failure") {
+                JarvisLabelledButton(title: copy[.continueEditing], isCompact: true) { failure = nil }
+            }
         case .missing:
             JarvisInlineBanner(message: copy.noteMissing, identifier: "editor.failure") {
                 JarvisLabelledButton(title: copy[.continueEditing], isCompact: true) { failure = nil }
@@ -453,6 +460,7 @@ struct JarvisNoteEditorSheet: View {
                 await presentConflict(path: source, submitted: submitted, reported: Self.reportedLatest(error, path: source, url: baseline?.url))
             }
         case .outcomeUnknown: failure = .unconfirmed
+        case .refused: failure = .refused
         case .notFound: failure = .missing
         case .signInRequired:
             failure = .notSignedIn((error as? JarvisClientError) == .notOwner ? copy.notOwner : copy.signIn)

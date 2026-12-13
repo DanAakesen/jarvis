@@ -243,6 +243,9 @@ public enum JarvisNotesClientError: Error, Equatable, Sendable {
     case destinationExists
     case folderAlreadyExists
     case writeOutcomeUnknown
+    /// The server refused this text (400), for example because part of it looks like a password or key. Nothing was
+    /// written, and sending the same text again is refused again.
+    case writeRefused
 }
 
 public struct VaultTaskGroups: Equatable, Sendable {
@@ -853,6 +856,8 @@ public final class JarvisNotesClient: Sendable {
                 throw JarvisNotesClientError.writeOutcomeUnknown
             }
             return write
+        } catch JarvisClientError.httpStatus(400) {
+            throw JarvisNotesClientError.writeRefused
         } catch JarvisClientError.httpStatus(422) {
             throw JarvisNotesClientError.destinationExists
         } catch JarvisClientError.httpStatus(404) {

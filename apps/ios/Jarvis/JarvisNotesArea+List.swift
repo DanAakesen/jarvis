@@ -2,6 +2,13 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+/// A pinned note drawn as a tile at the top of the Notes list.
+struct JarvisPinnedTileItem: Identifiable {
+    let path: String
+    let title: String
+    var id: String { path }
+}
+
 /// A short message with an optional action, shown above the floating bar for a few seconds (Deleted + Undo).
 struct JarvisNotesToast: Identifiable {
     let id = UUID()
@@ -10,9 +17,11 @@ struct JarvisNotesToast: Identifiable {
     var action: (() -> Void)?
 }
 
-/// The Notes list as drawn in ScreenPhoneNotes: folder chips, groups with counts, rows in a panel with a swipe for Pin
-/// and Delete, and a round button for a new note. The list comes from the knowledge graph's notes (the one read that
-/// lists every note with its folder and last change) and falls back to the folders read so far.
+/// The Notes list: pinned notes as the same tiles as Home, then the folders of this level, then the notes directly in it
+/// (at the top, the notes at the vault root) in groups with counts, rows in a panel with a swipe for Pin and Delete, and
+/// a round button for a new note. A folder opens in place; the bar at the bottom goes back up (build 191, replacing the
+/// folder chips). The list comes from the knowledge graph's notes (the one read that lists every note with its folder
+/// and last change) and falls back to the folders read so far. Browsing never moves or writes a file.
 extension JarvisNotesArea {
     var listNotes: [VaultNoteSummary] {
         var rows: [VaultNoteSummary]
@@ -28,29 +37,50 @@ extension JarvisNotesArea {
         return rows
     }
 
-    private var folderNames: [(name: String, count: Int)] {
-        let counted = JarvisNotesGrouping.folderCounts(listNotes)
-        let seen = Set(counted.map(\.name))
-        let empty = Set((tree?.directories ?? []).compactMap { $0.split(separator: "/").first.map(String.init) })
-            .subtracting(seen).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        return counted + empty.map { (name: $0, count: 0) }
+    /// The folders and notes of the open level. Manual sort keeps the owner's folder order; otherwise by name.
+    private var browseLevel: (folders: [JarvisNoteFolderTarget], notes: [VaultNoteSummary]) {
+        var level = JarvisNotesGrouping.level(selectedFolder, notes: listNotes, directories: tree?.directories ?? [])
+        if noteSort == .manual {
+            let order = childFolders.map(\.path)
+            level.folders.sort { (order.firstIndex(of: $0.path) ?? Int.max) < (order.firstIndex(of: $1.path) ?? Int.max) }
+        }
+        return level
+    }
+
+    /// The pinned notes in the owner's pin order, drawn as tiles at the top of the list.
+    private var pinnedTiles: [JarvisPinnedTileItem] {
+        let known = Dictionary(listNotes.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        return pinnedPaths.map { path in
+            let title = (known[path] ?? pinnedSummaries[path])?.title ?? ""
+            return JarvisPinnedTileItem(path: path, title: title.isEmpty ? JarvisNoteTitle.fileTitle(path: path) : title)
+        }
     }
 
     private var isOffline: Bool { loadError == copy.offline }
 
     var notesListPage: some View {
         let notes = listNotes
-        let groups = JarvisNotesGrouping.groups(notes: notes, pinned: pinnedPaths, folder: selectedFolder, sort: noteSort)
+        let level = browseLevel
+        let atRoot = selectedFolder.isEmpty
+        let tiles = atRoot ? pinnedTiles : []
+        let tiled = Set(tiles.map(\.path))
+        // At the top the pinned notes are tiles, so their rows are not repeated below them.
+        let groups = JarvisNotesGrouping.groups(
+            notes: level.notes.filter { !tiled.contains($0.path) }, pinned: atRoot ? [] : pinnedPaths, folder: "",
+            sort: noteSort
+        )
         let isLoading = graph == nil && directoryNotes.isEmpty && loadError == nil
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
-                folderChips
+                if !atRoot { folderTrail }
                 if !noteDrafts.isEmpty { draftsSection }
                 if loadError != nil, !notes.isEmpty { listProblem }
                 if isLoading {
                     loadingRows
-                } else if groups.isEmpty {
-                    emptyOrFailed
+                } else {
+                    if !tiles.isEmpty { pinnedSection(tiles) }
+                    if !level.folders.isEmpty { foldersSection(level.folders) }
+                    if groups.isEmpty, level.folders.isEmpty, tiles.isEmpty { emptyOrFailed }
                 }
                 ForEach(groups) { group in
                     VStack(alignment: .leading, spacing: 6) {
@@ -75,27 +105,79 @@ extension JarvisNotesArea {
         }
     }
 
-    // MARK: Chips
+    // MARK: Pinned and folders
 
-    private var folderChips: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 6) {
-                JarvisChip(title: copy.allNotes, isOn: selectedFolder.isEmpty, identifier: "notes.chip.all") {
-                    selectedFolder = ""
+    /// Where the open folder sits, as passive text; going back up is in the bar at the bottom.
+    private var folderTrail: some View {
+        HStack(spacing: 6) {
+            JarvisIcon(.folder).font(JarvisFont.font(size: 12, weight: .medium))
+            Text(selectedFolder.split(separator: "/").joined(separator: " / "))
+                .font(JarvisFont.font(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.head)
+        }
+        .foregroundStyle(design.palette.inkMuted)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("notes.folder.trail")
+    }
+
+    /// The same tiles as Pinned notes on Home: hold for Unpin and Delete (Delete offers Undo here).
+    private func pinnedSection(_ tiles: [JarvisPinnedTileItem]) -> some View {
+        VStack(alignment: .leading, spacing: theme.spacing.small) {
+            JarvisGroupHeading(title: copy.groupTitle(.pinned), count: tiles.count)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: theme.spacing.small),
+                                     count: libraryTypeSize.isAccessibilitySize ? 1 : 2), spacing: theme.spacing.small) {
+                ForEach(tiles) { tile in
+                    let location = JarvisNoteTitle.location(path: tile.path)
+                    let busy = openingNotePaths.contains(tile.path)
+                    Button { Task { await openNote(path: tile.path) } } label: {
+                        JarvisPinnedNoteTile(title: tile.title, location: location.isEmpty ? copy.vaultRoot : location,
+                                             opening: busy)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .jarvisDashboardSurface()
+                    .jarvisPinnedNoteMenu(copy: copy, onUnpin: {
+                        Task { await setPinned(tile.path, pinned: false) }
+                    }, onDelete: {
+                        Task { await deleteNoteWithUndo(path: tile.path) }
+                    })
+                    .disabled(busy)
+                    .accessibilityIdentifier("notes.pin." + tile.path)
                 }
-                if client != nil {
-                    JarvisChip(title: "Tags", systemImage: "tag", identifier: "notes.chip.tags") { sheet = .tags }
-                }
-                ForEach(folderNames, id: \.name) { folder in
-                    JarvisChip(title: folder.name, systemImage: "folder", isOn: selectedFolder == folder.name,
-                               identifier: "notes.chip." + folder.name) {
-                        selectedFolder = folder.name
+            }
+        }
+    }
+
+    /// The folders of this level, each opening in place, with the notes in it and below it.
+    private func foldersSection(_ folders: [JarvisNoteFolderTarget]) -> some View {
+        let palette = design.palette
+        return VStack(alignment: .leading, spacing: 6) {
+            JarvisGroupHeading(title: copy.foldersTitle, count: folders.count)
+            JarvisPanel(isFlush: true) {
+                ForEach(Array(folders.enumerated()), id: \.element.id) { index, folder in
+                    VStack(spacing: 0) {
+                        JarvisRowButton(identifier: "notes.folder." + folder.path, action: { selectedFolder = folder.path }) {
+                            HStack(spacing: NoteSpace.s3) {
+                                JarvisIcon(.folder).font(JarvisFont.font(size: 14, weight: .medium))
+                                    .foregroundStyle(palette.inkMuted)
+                                Text(folder.name)
+                                    .font(JarvisFont.font(size: 14, weight: .semibold))
+                                    .foregroundStyle(palette.ink).lineLimit(1)
+                                Spacer(minLength: 0)
+                                Text(folder.count.formatted())
+                                    .font(JarvisFont.font(size: 12)).monospacedDigit().foregroundStyle(palette.inkFaint)
+                                JarvisIcon(.chevronForward).font(JarvisFont.font(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.inkFaint).accessibilityHidden(true)
+                            }
+                            .padding(.vertical, NoteSpace.s3).padding(.horizontal, NoteSpace.s3)
+                        }
+                        .accessibilityLabel(folder.name)
+                        .accessibilityValue(copy.folderNoteCount(folder.count))
+                        if index < folders.count - 1 { JarvisDivider() }
                     }
                 }
             }
-            .padding(.horizontal, NoteSpace.half)
         }
-        .scrollIndicators(.hidden)
+        .jarvisStale(loadError != nil && !isOffline)
     }
 
     // MARK: Drafts
