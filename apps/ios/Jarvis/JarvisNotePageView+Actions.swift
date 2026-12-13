@@ -253,8 +253,8 @@ extension JarvisNotePageView {
     // MARK: Keyboard tools
 
     var activeIndex: Int {
-        blocks.firstIndex(where: { $0.id == activeBlock && $0.table == nil })
-            ?? blocks.lastIndex(where: { $0.table == nil }) ?? 0
+        blocks.firstIndex(where: { $0.id == activeBlock && $0.isText })
+            ?? blocks.lastIndex(where: \.isText) ?? 0
     }
 
     func editRange(_ index: Int) -> Range<String.Index> {
@@ -319,6 +319,25 @@ extension JarvisNotePageView {
 
     func insertAtCursor(_ value: String) { replace(editRange(activeIndex), with: value) }
 
+    /// An attached file's embed. A picture goes on a line of its own and shows as a picture at once (#2530); a PDF
+    /// stays a line of text.
+    func insertPicture(_ embed: String) {
+        let index = activeIndex
+        guard blocks.indices.contains(index) else { return insertAtCursor(embed) }
+        let result = JarvisMarkdownBlock.insertingPicture(embed, into: blocks, at: index, replacing: editRange(index))
+        guard let picture = result.picture else { return insertAtCursor(embed) }
+        blocks = result.blocks
+        selections = [:]
+        activeBlock = blocks.indices.contains(picture + 1) ? blocks[picture + 1].id : nil
+        focus = nil
+    }
+
+    func removePicture(_ id: UUID) {
+        blocks = JarvisMarkdownBlock.removingPicture(id, from: blocks)
+        selections = [:]
+        if let activeBlock, !blocks.contains(where: { $0.id == activeBlock }) { self.activeBlock = nil }
+    }
+
     private func insertTable() {
         let index = activeIndex
         let text = blocks[index].text
@@ -362,7 +381,7 @@ extension JarvisNotePageView {
 
     /// The tools that match the line the caret is on, lit in the bar.
     var litTools: Set<JarvisNoteTool> {
-        guard focus != nil, blocks.indices.contains(activeIndex), blocks[activeIndex].table == nil else { return [] }
+        guard focus != nil, blocks.indices.contains(activeIndex), blocks[activeIndex].isText else { return [] }
         let line = currentLine(activeIndex).drop(while: { $0 == " " })
         if line.hasPrefix("#") { return [.heading] }
         if line.hasPrefix("> ") { return [.quote] }
@@ -388,7 +407,7 @@ extension JarvisNotePageView {
     var findMatches: [JarvisNoteFindMatch] {
         guard let query = find?.query, !query.isEmpty else { return [] }
         var found: [JarvisNoteFindMatch] = []
-        for block in blocks where block.table == nil {
+        for block in blocks where block.isText {
             let text = block.text as NSString
             var from = 0
             while from < text.length {

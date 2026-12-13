@@ -182,6 +182,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisNoteLinkPickerSheet", { JarvisNoteLinkPickerSheet.Body.self }),
         ("JarvisNoteMoveSheet", { JarvisNoteMoveSheet.Body.self }),
         ("JarvisNotePageView", { JarvisNotePageView.Body.self }),
+        ("JarvisNotePictureView", { JarvisNotePictureView.Body.self }),
         ("JarvisNotePropertiesSheet", { JarvisNotePropertiesSheet.Body.self }),
         ("JarvisNoteReaderView", { JarvisNoteReaderView.Body.self }),
         ("JarvisNoteSheetHeader", { JarvisNoteSheetHeader.Body.self }),

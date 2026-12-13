@@ -209,7 +209,7 @@ struct JarvisNotePageView: View {
     }
 
     func focusBody() {
-        if let id = activeBlock ?? blocks.first(where: { $0.table == nil })?.id { focus = .body(id) }
+        if let id = activeBlock ?? blocks.first(where: \.isText)?.id { focus = .body(id) }
     }
 
     // MARK: Body
@@ -313,7 +313,16 @@ struct JarvisNotePageView: View {
                     .padding(.horizontal, theme.spacing.large)
                     .accessibilityIdentifier("editor.title")
                     ForEach($blocks) { $block in
-                        if block.table != nil {
+                        if let picture = block.picture {
+                            // A photo shows as a photo where it was attached, while reading and while editing (#2530).
+                            JarvisNotePictureView(
+                                client: client, notePath: baseline?.path, target: picture,
+                                onRemove: conflict == nil ? { removePicture(block.id) } : nil
+                            )
+                            .padding(.horizontal, theme.spacing.large)
+                            .padding(.vertical, theme.spacing.xSmall)
+                            .id(block.id)
+                        } else if block.table != nil {
                             JarvisNoteTableGrid(block: $block)
                                 .padding(.horizontal, theme.spacing.large)
                         } else {
@@ -548,7 +557,7 @@ struct JarvisNotePageView: View {
         case .attach:
             JarvisNoteAttachSheet(
                 client: client, copy: copy, notePath: baseline?.path, content: bodyText,
-                onInsert: { insertAtCursor($0) }, onClose: { sheet = nil }
+                onInsert: { insertPicture($0) }, onClose: { sheet = nil }
             )
         case let .linkPicker(embed):
             JarvisNoteLinkPickerSheet(

@@ -82,7 +82,7 @@ struct JarvisNoteEditorSheet: View {
     private var bodyText: String { JarvisMarkdownBlock.document(blocks) }
 
     private func focusBody() {
-        if let id = activeBlock ?? blocks.first(where: { $0.table == nil })?.id {
+        if let id = activeBlock ?? blocks.first(where: \.isText)?.id {
             focus = .body(id)
         }
     }
@@ -154,7 +154,14 @@ struct JarvisNoteEditorSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach($blocks) { $block in
-                        if block.table != nil {
+                        if let picture = block.picture {
+                            // A photo shows as a photo here too (#2530).
+                            JarvisNotePictureView(client: client, notePath: baseline?.path, target: picture) {
+                                blocks = JarvisMarkdownBlock.removingPicture(block.id, from: blocks)
+                                selections = [:]
+                            }
+                            .jarvisPadding(.vertical, .xSmall)
+                        } else if block.table != nil {
                             JarvisNoteTableGrid(block: $block)
                         } else {
                             JarvisNoteBodyEditor(text: $block.text, selection: $selections[block.id],
@@ -332,7 +339,7 @@ struct JarvisNoteEditorSheet: View {
     }
 
     private var activeIndex: Int {
-        blocks.firstIndex(where: { $0.id == activeBlock && $0.table == nil }) ?? blocks.lastIndex(where: { $0.table == nil }) ?? 0
+        blocks.firstIndex(where: { $0.id == activeBlock && $0.isText }) ?? blocks.lastIndex(where: \.isText) ?? 0
     }
 
     private func editRange(_ index: Int) -> Range<String.Index> {

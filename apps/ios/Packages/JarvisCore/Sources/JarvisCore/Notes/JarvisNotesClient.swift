@@ -1109,6 +1109,24 @@ public enum JarvisNoteAttachmentRules {
         }
     }
 
+    /// The file a line shows when the line holds nothing but one picture embed, with or without a list marker before it:
+    /// `![[Photo.jpg]]`, `- ![[Photo.jpg|300]]` or `![](Photo.png)`. Any other line, a PDF and a link to the web give nil.
+    public static func pictureTarget(line: String) -> String? {
+        let pattern = #"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:!\[\[([^\]\|#]+)(?:[#\|][^\]]*)?\]\]|!\[[^\]]*\]\(([^)\s]+)\))\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let text = line as NSString
+        guard let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: text.length)) else { return nil }
+        let range = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+        let raw = text.substring(with: range).trimmingCharacters(in: .whitespaces)
+        let target = raw.removingPercentEncoding ?? raw
+        let ext = (target as NSString).pathExtension.lowercased()
+        guard pictureExtensions.contains(ext), !target.contains("://") else { return nil }
+        return target
+    }
+
+    /// The picture files a note shows inline.
+    static let pictureExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic"]
+
     static func multipart(_ data: Data, filename: String, mimeType: String, boundary: String) -> Data {
         let safeName = filename.replacingOccurrences(of: "\"", with: "-").replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: "\n", with: "")
