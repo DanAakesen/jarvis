@@ -1166,6 +1166,23 @@ describe('structured log export', () => {
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
   });
 
+  it('says once per budget check whether it worked, with a fixed step or outcome and no amounts (#2518)', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    logger.warn({ kind: 'http', statusCode: 400, reason: 'cost_query', currency: 'XXX', amount: 123 }, 'budget_alert.check_failed');
+    logger.warn({ kind: 'internal', reason: 'unexpected_currency: XXX' }, 'budget_alert.check_failed');
+    logger.info({ outcome: 'below_threshold', currentSpend: 123, currency: 'XXX' }, 'budget_alert.checked');
+    logger.info({ outcome: 'spent 123 XXX' }, 'budget_alert.checked');
+    const base = { level: expect.any(Number), time: expect.any(Number), service: 'jarvis-backend' };
+    expect(records.map(record => JSON.parse(record) as unknown)).toEqual([
+      { ...base, msg: 'budget_alert.check_failed', kind: 'http', statusCode: 400, reason: 'cost_query' },
+      { ...base, msg: 'budget_alert.check_failed', kind: 'internal' },
+      { ...base, msg: 'budget_alert.checked', outcome: 'below_threshold' },
+      { ...base, msg: 'budget_alert.checked' },
+    ]);
+  });
+
   it.each(['http', 'auth', 'timeout', 'aborted', 'transport', 'protocol', 'internal'])(
     'retains the safe error kind %s and HTTP status boundaries', (kind) => {
       expect(safeErrorFields({ kind, statusCode: 100, message: 'message-secret' })).toEqual({ kind, statusCode: 100 });

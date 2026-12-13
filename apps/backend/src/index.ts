@@ -177,7 +177,7 @@ import { createInboxStore } from './inbox/store.js';
 import { createSqlOperationalDocuments } from './database/operational-documents.js';
 import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
-import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
+import { BudgetCheckError, createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
 import { createAzureCostReader } from './operations/azure-cost.js';
 import { createGitHubBillingReader } from './operations/github-billing.js';
 import { createUsageBilling } from './core/usage-billing.js';
@@ -2356,7 +2356,12 @@ try {
       stopBudgetMonitor = startBudgetAlertMonitor(
         budgetReader,
         budgetAlertStore,
-        (error) => logger.warn(safeErrorFields(error), 'budget_alert.check_failed'),
+        (error) => logger.warn({
+          // A step's own HTTP refusal reports itself; a thrown timeout, transport or identity failure reports its cause.
+          ...safeErrorFields(error instanceof BudgetCheckError && error.cause !== undefined ? error.cause : error),
+          ...(error instanceof BudgetCheckError ? { reason: error.reason } : {}),
+        }, 'budget_alert.check_failed'),
+        (outcome) => logger.info({ outcome }, 'budget_alert.checked'),
       );
     });
   }
