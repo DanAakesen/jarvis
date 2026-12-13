@@ -636,6 +636,7 @@ describe('structured log export', () => {
     ['proactive.tibo_stream', { state: 'connected', gapMs: 18004 }],
     ['proactive.tibo_stream', { state: 'rate_limited', refusal: 'request', httpStatus: 429, remaining: 0, reset: 12345 }],
     ['proactive.tibo_stream', { state: 'catchup_completed', queries: 3, returned: 2, processed: 1, matched: 1 }],
+    ['proactive.tibo_stream', { state: 'checkpoint_error', cause: 'database', sqlNumber: 1205, sqlClass: 13, sqlState: 51, sqlLine: 1 }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -1090,6 +1091,7 @@ describe('structured log export', () => {
     const fields = {
       tool: 'calendar_create', failureClass: 'dropped', effect: 'action',
       errorName: 'TypeError', causeName: 'SocketError', causeCode: 'UND_ERR_SOCKET',
+      sqlNumber: 8016, sqlClass: 16, sqlState: 2, sqlLine: 1,
     };
     logger.warn({ ...fields, message: 'private-message', arguments: { title: 'private-title' }, error: new Error('private-error') }, 'tool.execution_failed');
     expect(JSON.parse(records[0]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'tool.execution_failed', ...fields });
@@ -1098,7 +1100,8 @@ describe('structured log export', () => {
     }));
     logger.warn({
       tool: 'private/tool', failureClass: 'private', effect: 'private', errorName: 'Bearer secret', errorCode: 'has spaces',
-      causeName: 'private-name', causeCode: 'private-code',
+      causeName: 'private-name', causeCode: 'private-code', sqlNumber: -1, sqlClass: 99, sqlState: 1.5, sqlLine: 'private',
+      sqlProcedure: 'private_procedure',
     }, 'tool.execution_failed');
     expect(JSON.parse(records[1]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'tool.execution_failed' });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');

@@ -9,7 +9,7 @@ import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagno
 import { brainGatewayStages, brainLogReasons, brainTickOutcomes, isBrainFailureDetail, reflectionFailureReasons, vaultMapOutcomes, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
-import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
+import { tiboCheckpointCauses, tiboStreamStates } from './proactive/tibo-reset-stream.js';
 import { outreachRefusalCodes } from './proactive/events/event-queue.js';
 import { budgetCheckFailures, budgetCheckOutcomes } from './operations/budget-alert.js';
 
@@ -260,6 +260,21 @@ const piTurnKinds = new Set<string>(allTurnKinds);
 /** What a proactive push alert was about; `proactive.alert` lists them, comma-separated. */
 const proactiveAlertClasses = new Set(['deadline_24h', 'calendar_clash', 'travel_disruption', 'insight']);
 const streamStates = new Set<string>(tiboStreamStates);
+const streamCheckpointCauses = new Set<string>(tiboCheckpointCauses);
+
+/**
+ * Which SQL Server error it was: its number, class, state and line, each a bounded integer, as `sqlErrorFields` reads them (#2527).
+ * Nothing else: never a string, so no message, SQL text, procedure name or parameter value.
+ */
+function sqlErrorLogFields(input: Record<string, unknown>): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  const limits = { sqlNumber: 2_147_483_647, sqlClass: 25, sqlState: 255, sqlLine: 1_000_000 } as const;
+  for (const [key, max] of Object.entries(limits)) {
+    const value = input[key];
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max) fields[key] = value;
+  }
+  return fields;
+}
 /** Who owned a harness call, and which rule decided: `native` calls ran inside the harness and were never answered. */
 const piHarnessCallClasses = new Set(['native', 'client_owned', 'unknown']);
 const piHarnessCallRules = new Set([
@@ -534,7 +549,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       const value = input[key];
       if (typeof value === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/u.test(value)) fields[key] = value;
     }
-    return fields;
+    return { ...fields, ...sqlErrorLogFields(input) };
   }
   if (input.msg === 'image_generation.failed') {
     const fields: Record<string, unknown> = {};
@@ -625,6 +640,10 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     const fields: Record<string, unknown> = { state: input.state };
     if (input.endpoint === 'stream' || input.endpoint === 'rules' || input.endpoint === 'recent') fields.endpoint = input.endpoint;
     if (input.refusal === 'connection' || input.refusal === 'request' || input.refusal === 'unknown') fields.refusal = input.refusal;
+    if (input.state === 'checkpoint_error') {
+      if (typeof input.cause === 'string' && streamCheckpointCauses.has(input.cause)) fields.cause = input.cause;
+      Object.assign(fields, sqlErrorLogFields(input));
+    }
     for (const key of ['httpStatus', 'limit', 'remaining', 'reset', 'retryAfterMs', 'delayMs', 'gapMs', 'queries', 'returned', 'processed', 'matched']) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value;
