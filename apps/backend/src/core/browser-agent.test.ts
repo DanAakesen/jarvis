@@ -76,7 +76,7 @@ describe('an open the browser acknowledged is kept when the first read or decisi
     };
     const request = {
       log: { info: () => undefined, warn: (fields: unknown) => warnings.push(fields) }, agentPrincipal: null, principal: { objectId: owner },
-      server: { ownerObjectId: owner, workspaceCommands: {}, jarvisTools: { get: (name: string) => ({ execute: async () => tools[name] }) } },
+      server: { ownerObjectId: owner, workspaceCommands: { execute: async () => undefined }, jarvisTools: { get: (name: string) => ({ execute: async () => tools[name] }) } },
     } as unknown as FastifyRequest;
     return { warnings, result: createBrowserAgent(idle, text).runTask({ goal, url }, request, live()) };
   }

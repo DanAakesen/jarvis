@@ -278,7 +278,8 @@ describe('the Decision fast path on a Windows turn', () => {
       ], recent: [{ ref: 'n1', label: 'Edited note: Trip plan', actions: ['resume'] }] },
     } as const;
     const operations = (windows?: { windows: true }) =>
-      createWorkspaceReflexTargets(tool, snapshot, windows).map(({ arguments: { commandId: _, ...rest } }) => rest);
+      createWorkspaceReflexTargets(tool, snapshot, windows).map(({ arguments: args }) =>
+        Object.fromEntries(Object.entries(args).filter(([key]) => key !== 'commandId')));
     expect(operations()).not.toContainEqual(expect.objectContaining({ operation: 'control' }));
     expect(operations()).not.toContainEqual(expect.objectContaining({ operation: 'navigate' }));
     const windows = operations({ windows: true });

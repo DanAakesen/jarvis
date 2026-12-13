@@ -2117,8 +2117,8 @@ export function createBrowserAgent(
         : progress.phase === 'reading' && error instanceof ToolFailure && !error.outcomeUnknown
           ? 'first_read_failed'
           : progress.phase === 'deciding' && error instanceof BrowserDecisionUnavailable ? 'decision_unavailable' : undefined;
-      if (reason) {
-        const displayUrl = cleanObservedText(redactObservedUrl(progress.navigatedUrl!), 160);
+      if (reason && tabId && progress.navigatedUrl) {
+        const displayUrl = cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160);
         const rest = isNavigationOnlyGoal(input.goal) ? '' : ' The rest of the request was not done.';
         const message = cleanObservedText(`Opened ${displayUrl} in ${target.phrase}, but ${reason === 'first_read_failed'
           ? 'reading the page failed' : 'the next step could not be decided'}, so the page was not checked; nothing was clicked or changed.${rest} Check the page before repeating.`, 490);

@@ -6,6 +6,7 @@ import { declaredEffectOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTo
 import { isWorkspaceReflexOperation } from './workspace-commands.js';
 import { startWorkPresentation } from './work-presentation.js';
 import {
+  isJevFailure,
   jevChoiceConfidenceThreshold,
   jevFailureFromStatus,
   reflexAddressedThreshold,
@@ -15,7 +16,6 @@ import {
 } from './jev.js';
 import type { DecisionProviderId, DecisionTarget, DecisionTargetResolver } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
-import { isJevFailure } from './jev.js';
 import { sharedVoiceTab, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 
 const requestTimeoutMs = 1_200;
