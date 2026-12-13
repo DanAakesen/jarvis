@@ -44,6 +44,10 @@ export interface PersonalCalendar {
 }
 
 export interface CalendarProvider {
+  /** Count failures without invalidating Google coverage or deferring a Google write. */
+  bestEffort?: boolean;
+  /** Opt out of discovery for the incremental change tick. */
+  pollChanges?: boolean;
   /** Verify ownership without reading events. Bind the read signal when the collections are used. */
   discover(signal: AbortSignal, work: readonly string[]): Promise<
     { state: 'connected'; calendars: (signal: AbortSignal) => PersonalCalendar[] } | { state: 'not_connected' | 'needs_sign_in' | 'unavailable' }
@@ -153,25 +157,34 @@ export function isStaleCalendar(calendar: PersonalCalendar, error: unknown) {
     (error.kind === 'forbidden' || error.kind === 'not-found');
 }
 
-async function discover(google: GoogleApiClient, get: Get, signal: AbortSignal, work: readonly string[]) {
-  const secondary = await googleCalendars(get, work);
-  if (!secondary) google.calendarCounts?.({ primaryOnly: 1 });
-  const providers = [];
-  for (const provider of google.calendarProviders ?? []) {
-    const result = await provider.discover(signal, work);
-    if (result.state === 'not_connected') continue;
-    if (result.state !== 'connected') throw new Error('Calendar unavailable');
-    providers.push(result.calendars);
-  }
-  return { secondary, providers };
-}
-
 // Only metadata lives for the wake or tool chain. Each read binds a fresh session and signal,
 // so the short wake preparation timeout cannot cancel the final checks before a write.
 export interface CalendarDiscovery {
-  current?: { google: GoogleApiClient; key: string; result: ReturnType<typeof discover> };
+  current?: {
+    google: GoogleApiClient;
+    key: string;
+    secondary: ReturnType<typeof googleCalendars>;
+    providers: Map<CalendarProvider, ReturnType<CalendarProvider['discover']>>;
+  };
 }
 export const calendarDiscovery = new AsyncLocalStorage<CalendarDiscovery>();
+
+async function discoverProvider(entry: NonNullable<CalendarDiscovery['current']>, provider: CalendarProvider,
+  signal: AbortSignal, work: readonly string[]) {
+  const pending = entry.providers.get(provider) ?? provider.discover(signal, work);
+  entry.providers.set(provider, pending);
+  try {
+    const result = await pending;
+    if (result.state === 'connected') return { bind: result.calendars, bestEffort: provider.bestEffort };
+    if (result.state !== 'not_connected') throw new Error('Calendar unavailable');
+  } catch (error) {
+    if (!provider.bestEffort) throw error;
+    entry.google.calendarCounts?.({ calendarsSkipped: 1 });
+  }
+  // A slow provider can finish in the background. Retry just that provider on the next read.
+  if (entry.providers.get(provider) === pending) entry.providers.delete(provider);
+  return undefined;
+}
 
 export async function discoverCalendars(google: GoogleApiClient, signal: AbortSignal, work: readonly string[], pinned?: Get) {
   try {
@@ -181,17 +194,31 @@ export async function discoverCalendars(google: GoogleApiClient, signal: AbortSi
     const key = JSON.stringify([session?.grantKey ?? session?.cacheKey, work]);
     let entry = scope?.current;
     if (!entry || entry.google !== google || entry.key !== key) {
-      entry = { google, key, result: discover(google, get, signal, work) };
+      const secondary = googleCalendars(get, work).then(ids => {
+        if (!ids) google.calendarCounts?.({ primaryOnly: 1 });
+        return ids;
+      });
+      entry = { google, key, secondary, providers: new Map() };
       if (scope) scope.current = entry;
     }
-    const { secondary, providers } = await entry.result.catch(error => {
+    const enabled = (google.calendarProviders ?? []).filter(provider => !pinned || provider.pollChanges !== false);
+    const [secondary, ...providers] = await Promise.all([
+      entry.secondary, ...enabled.map(provider => discoverProvider(entry, provider, signal, work)),
+    ] as const).catch(error => {
       if (scope?.current === entry) delete scope.current;
       throw error;
     });
     const calendars = ['primary', ...(secondary ?? [])].map(id => googleCollection(get, id));
-    for (const bind of providers) calendars.push(...bind(signal));
+    const optional = new Set<PersonalCalendar>();
+    for (const provider of providers) {
+      if (!provider) continue;
+      for (const calendar of provider.bind(signal)) {
+        calendars.push(calendar);
+        if (provider.bestEffort) optional.add(calendar);
+      }
+    }
     if (new Set(calendars.map(c => c.key)).size !== calendars.length) throw new Error('Ambiguous calendar');
-    return { calendars };
+    return { calendars, optional };
   } catch (error) { return readFailure(google, error); }
 }
 
@@ -213,7 +240,7 @@ function qualify(key: string, event: Row): Row {
     ...(typeof event.recurringEventId === 'string' ? { recurringEventId: calendarRef(key, event.recurringEventId) } : {}) };
 }
 
-export async function personalEvent(google: GoogleApiClient, { calendars }: Selection, ref: string) {
+export async function personalEvent(google: GoogleApiClient, { calendars, optional }: Selection, ref: string) {
   const source = /^pc_[a-f0-9]{20}_/u.exec(ref)?.[0] ?? '';
   const calendar = calendars.find(c => prefix(c.key) === source);
   const id = ref.slice(source.length);
@@ -222,7 +249,11 @@ export async function personalEvent(google: GoogleApiClient, { calendars }: Sele
     const event = await calendar.exact(id);
     if (event && event.id !== id) throw new Error('Invalid event');
     return event && qualify(calendar.key, event);
-  } catch (error) { return readFailure(google, error); }
+  } catch (error) {
+    if (!optional.has(calendar)) return readFailure(google, error);
+    // Missing is an explicit result from exact(). A failed lookup cannot settle a linked job.
+    return incompleteCalendar(google);
+  }
 }
 
 export function occurrenceKey(event: Row) {
@@ -232,7 +263,7 @@ export function occurrenceKey(event: Row) {
   return JSON.stringify([event.iCalUID, occurrence]);
 }
 
-export async function personalRange(google: GoogleApiClient, { calendars }: Selection, window: Window, thread?: string) {
+export async function personalRange(google: GoogleApiClient, { calendars, optional }: Selection, window: Window, thread?: string) {
   const copies: Row[] = [];
   const starts = new Map<Row, number>();
   let threadFound = false;
@@ -244,18 +275,25 @@ export async function personalRange(google: GoogleApiClient, { calendars }: Sele
         const [match, range] = await Promise.allSettled([thread && calendar.hasThread?.(thread), calendar.range(window)]);
         if (match.status === 'fulfilled' && match.value) threadFound = true;
         for (const result of [range, match]) {
-          if (result.status === 'rejected' && !isStaleCalendar(calendar, result.reason)) throw result.reason;
+          if (result.status === 'rejected' && !optional.has(calendar) && !isStaleCalendar(calendar, result.reason)) throw result.reason;
         }
         if (range.status === 'rejected') {
           google.calendarCounts?.({ calendarsSkipped: 1 });
           return [];
         }
         const page = range.value;
-        if (page.incomplete || page.truncated) throw new Error('Incomplete calendar');
+        if (page.incomplete || page.truncated) {
+          if (!optional.has(calendar)) throw new Error('Incomplete calendar');
+          google.calendarCounts?.({ incompleteReads: 1 });
+        }
         return page.events.filter(e => e.status !== 'cancelled').flatMap(e => {
           const start = eventInstant(e.start);
           const end = eventInstant(e.end);
-          if (!start || !end || start.allDay !== end.allDay || start.date > end.date) throw new Error('Invalid event time');
+          if (!start || !end || start.allDay !== end.allDay || start.date > end.date) {
+            if (!optional.has(calendar)) throw new Error('Invalid event time');
+            google.calendarCounts?.({ incompleteReads: 1 });
+            return [];
+          }
           if (+start.date === +end.date) return [];
           const event = qualify(calendar.key, e);
           starts.set(event, start.date.getTime());

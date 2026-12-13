@@ -184,6 +184,8 @@ import { createUsageBilling } from './core/usage-billing.js';
 import { createGoogleApiClient, type GoogleApiClient } from './google/api-client.js';
 import { createWorkCalendarMirrorRunner, workMirrorNeedsBackfill } from './google/calendar-mirror.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
+import { vaultCredentials } from './icloud/credentials.js';
+import { ICloudCalendar } from './icloud/calendar.js';
 import { createGoogleModule } from './google/tools.js';
 import { createGoogleDriveModule } from './google/drive-tools.js';
 import { withCalendarWriteSignal } from './proactive/calendar-event-alerts.js';
@@ -454,13 +456,17 @@ try {
       }),
     })
     : undefined;
+  const iCloud = googleSecretClient && config.googleTimeZone
+    ? new ICloudCalendar(vaultCredentials(googleSecretClient), config.googleTimeZone, () => new Date()) : undefined;
   const googleApiClient: GoogleApiClient | undefined = rawGoogleApiClient
     ? { ...withCalendarWriteSignal(rawGoogleApiClient, () => triggerEventAlertPlanning()),
+        calendarProviders: iCloud ? [iCloud] : [],
         calendarCounts: counts => logger.info(counts, 'calendar.personal') }
     : undefined;
   const googleModule = googleApiClient
     ? createGoogleModule(googleApiClient, {
       timeZone: config.googleTimeZone!,
+      ...(iCloud ? { iCloud } : {}),
       ...(settingsStore ? { settingsStore } : {}),
     })
     : undefined;

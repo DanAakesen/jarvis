@@ -1,6 +1,12 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyRequest } from 'fastify';
 import pino from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { vaultCredentials, type Account, type ICloudCredentials } from '../icloud/credentials.js';
+import { ICloudCalendar } from '../icloud/calendar.js';
+import { calendarDiscovery } from '../proactive/sources/calendar-reader.js';
+import { defaultProactiveSettings } from '../proactive/store.js';
+import { readWakeSources } from '../pi/brain/wake-sources.js';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
@@ -1108,14 +1114,14 @@ describe('several calendars and splitting a series', () => {
 
   it('lists calendars, and says consent is needed instead of failing when Google denies the scope', async () => {
     calendarList = () => ({ items: [{ id: 'me', summary: 'Me', summaryOverride: 'Mine', backgroundColor: '#112233', accessRole: 'owner', primary: true, selected: true }, { id: 'other', summary: 'Other', accessRole: 'reader' }] });
-    expect((await app.inject({ method: 'GET', url: '/calendar/calendars', headers: owner })).json()).toEqual({ status: 'ok', calendars: [
-      { id: 'me', name: 'Mine', colour: '#112233', accessRole: 'owner', primary: true, selected: true },
-      { id: 'other', name: 'Other', accessRole: 'reader', primary: false, selected: false },
+    expect((await app.inject({ method: 'GET', url: '/calendar/calendars', headers: owner })).json()).toEqual({ status: 'ok', iCloud: 'not_connected', calendars: [
+      { id: 'me', name: 'Mine', source: 'google', readOnly: false, colour: '#112233', accessRole: 'owner', primary: true, selected: true },
+      { id: 'other', name: 'Other', source: 'google', readOnly: true, accessRole: 'reader', primary: false, selected: false },
     ] });
     calendarList = () => { throw new GoogleApiError('forbidden', 403); };
     const denied = await app.inject({ method: 'GET', url: '/calendar/calendars', headers: owner });
     expect(denied.statusCode).toBe(200);
-    expect(denied.json()).toEqual({ status: 'needs_consent', calendars: [] });
+    expect(denied.json()).toEqual({ status: 'needs_consent', iCloud: 'not_connected', calendars: [] });
   });
 
   const following = {
@@ -2602,5 +2608,383 @@ describe('work calendar mirror', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe('iCloud in the owner Calendar API', () => {
+  const config = loadConfig({});
+  const owner = { authorization: 'Bearer test.owner.fixture' };
+  const pair = { account: 'fixture', appPassword: 'fake-test-only-pass' };
+  const window = '?from=2026-03-26T00:00:00Z&to=2026-04-02T00:00:00Z';
+  const base = '/calendar/events';
+  const connect = '/calendar/icloud';
+  const hold = (id: string, lines: string) => `BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:${id}\nSUMMARY:${id}\n${lines}\nEND:VEVENT\nEND:VCALENDAR`;
+  function fixture(store?: ICloudCredentials) {
+    const google = scriptedGoogle({ calendarPage: () => ({ items: [{ id: 'g', summary: 'Google', start: { date: '2026-03-28' }, end: { date: '2026-03-29' } }] }) });
+    const files = new Map([
+      ['daily', hold('daily', 'DTSTART;TZID=Europe/Copenhagen:20260328T090000\nDTEND;TZID=Europe/Copenhagen:20260328T100000\nRRULE:FREQ=DAILY;COUNT=3')],
+      ['holiday', hold('holiday', 'DTSTART;VALUE=DATE:20260329\nDTEND;VALUE=DATE:20260331')],
+    ]);
+    const state = { stored: undefined as Account | undefined, password: pair.appPassword, missingStatus: 404,
+      down: false, slow: false, race: false, discoveryDelay: 0, discoveries: 0, elapsed: 0 };
+    const writes: string[] = [];
+    let version = 1;
+    const multi = (rows: string) => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${rows}</d:multistatus>`, { status: 207 });
+    const row = (href: string, props: string) => `<d:response><d:href>${href}</d:href><d:propstat><d:prop>${props}</d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+    const server: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (state.slow) return new Promise<Response>(() => {});
+      if (state.down) throw new Error(pair.appPassword);
+      if (request.headers.get('authorization') !== 'Basic ' + Buffer.from(pair.account + ':' + state.password).toString('base64')) {
+        return new Response(pair.appPassword, { status: 401 });
+      }
+      if (request.method === 'PROPFIND') {
+        if (url.pathname === '/') {
+          state.discoveries++;
+          if (state.discoveryDelay) await delay(state.discoveryDelay);
+          return multi(row('/', '<d:current-user-principal><d:href>/principal/</d:href></d:current-user-principal>'));
+        }
+        if (url.pathname === '/principal/') return multi(row(url.pathname, '<c:calendar-home-set><d:href>/home/</d:href></c:calendar-home-set>'));
+        const owner = '<d:owner><d:href>/principal/</d:href></d:owner>';
+        return multi(row('/home/feed/', owner + '<d:resourcetype><c:calendar/><c:subscribed/></d:resourcetype>') +
+          row('/home/other/', '<d:owner><d:href>/other/</d:href></d:owner><d:resourcetype><c:calendar/></d:resourcetype>') +
+          ['family', 'shared'].map((name) => row(`/home/${name}/`, `<d:displayname>${name}</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+          ${owner}<d:current-user-privilege-set><d:privilege><d:${name === 'family' ? 'write' : 'read'}/></d:privilege></d:current-user-privilege-set>`)).join(''));
+      }
+      const etag = `"v${version}"`;
+      if (request.method === 'REPORT') {
+        if (!url.pathname.endsWith('/family/')) return multi('');
+        return multi([...files].map(([name, text]) => row(url.pathname + name + '.ics',
+          `<d:getetag>${etag}</d:getetag><c:calendar-data content-type="text/calendar" version="2.0"><![CDATA[${text}]]></c:calendar-data>`)).join(''));
+      }
+      const name = url.pathname.split('/').at(-1)!.slice(0, -4);
+      if (request.method === 'GET') return files.has(name) ? new Response(files.get(name), { headers: { etag } }) : new Response(null, { status: state.missingStatus });
+      writes.push(request.method);
+      if (state.race || (files.has(name) ? request.headers.get('if-match') !== etag : request.headers.get('if-none-match') !== '*')) {
+        return new Response(null, { status: 412 });
+      }
+      if (request.method === 'DELETE') files.delete(name);
+      else files.set(name, await request.text());
+      version++;
+      return new Response(null, { status: 204 });
+    };
+    const clock = () => new Date(now().getTime() + state.elapsed);
+    const iCloud = new ICloudCalendar(store ?? { read: async () => state.stored }, 'Europe/Copenhagen', clock, server);
+    const module = createGoogleModule({ ...google.client, calendarProviders: [iCloud] },
+      { timeZone: 'Europe/Copenhagen', now: clock, iCloud });
+    const app = buildApp(config, pino({ level: 'silent' }), {
+      modules: [coreModule, module], auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+    });
+    const get = async (url: string) => (await app.inject({ method: 'GET', headers: owner, url })).json();
+    const calendars = async () => {
+      state.stored = pair;
+      const result = await get('/calendar/calendars');
+      expect(result.iCloud).toBe('connected');
+      return result.calendars;
+    };
+    return { app, google, module, files, state, writes, get, calendars, iCloud };
+  }
+
+  it('starts without a vault secret and refuses connection changes before parsing the body', async ({ onTestFinished }) => {
+    const { app, get, state } = fixture(vaultCredentials({ async getSecret() { throw { statusCode: 404 }; } }));
+    onTestFinished(() => app.close());
+    expect((await get(connect)).state).toBe('not_connected');
+    expect((await app.inject({ method: 'PUT', url: connect, headers: { ...owner, 'content-type': 'application/json' }, payload: '{' })).statusCode).toBe(501);
+    expect(state.discoveries).toBe(0);
+    expect((await app.inject({ method: 'DELETE', url: connect, headers: owner })).statusCode).toBe(501);
+  });
+
+  it('uses a replacement on the same read and cools down only when Apple rejects the stored pair', async ({ onTestFinished }) => {
+    let reads = 0;
+    let stored = pair;
+    const { app, state, files, iCloud, get } = fixture({ read: async () => { reads++; return stored; } });
+    onTestFinished(() => app.close());
+    files.set('visit', hold('Visit', 'DTSTART:20261123T090000Z\nDTEND:20261123T110000Z'));
+    const { call } = tools({ calendarProviders: [iCloud] });
+    const agenda = () => call('calendar_today_agenda', {});
+    await calendarDiscovery.run({}, async () => {
+      expect(await agenda()).toMatchObject({ result: { events: [{ subject: 'Visit' }] } });
+      expect(reads).toBe(1);
+      stored = { ...pair, appPassword: 'fake-next-only-pass' };
+      state.password = stored.appPassword;
+      state.elapsed += 14 * 60_000;
+      // Both calendars reject the cached password. They share one check and one rediscovery.
+      expect(await agenda()).toMatchObject({ result: { events: [{ subject: 'Visit' }] } });
+      expect(reads).toBe(2);
+      expect(state.discoveries).toBe(2);
+      state.password = pair.appPassword;
+      expect(await agenda()).toMatchObject({ result: { events: [] } });
+      expect(await get(connect)).toEqual({ state: 'needs_sign_in' });
+      stored = pair;
+      state.elapsed += 14 * 60_000;
+      expect(await agenda()).toMatchObject({ result: { events: [] } });
+      expect(await get(connect)).toEqual({ state: 'needs_sign_in' });
+      expect(reads).toBe(3);
+      state.elapsed += 61_000;
+      expect(await get(connect)).toEqual({ state: 'connected' });
+      expect(reads).toBe(4);
+    });
+  });
+
+  it('keeps Google wake text byte-identical within budget on absent, failed or stalled iCloud discovery', async ({ onTestFinished }) => {
+    const { app, state, files, iCloud } = fixture();
+    onTestFinished(() => app.close());
+    const google = scriptedGoogle({ events: [event('visit', 'Existing visit', '10:00', '11:00')] });
+    const counts: Json[] = [];
+    const wake = async (providers: ICloudCalendar[]) => (await readWakeSources([], {
+      now: now(), admittedWake: true, settings: defaultProactiveSettings(), signal: AbortSignal.timeout(12_000),
+    }, undefined, undefined, { ...google.client, calendarProviders: providers, calendarCounts: value => counts.push(value) })).join('\n');
+    const baseline = await wake([]);
+    expect(baseline).toContain('Existing visit');
+    expect(await wake([iCloud])).toEqual(baseline);
+    state.stored = pair;
+    state.elapsed += 61_000;
+    files.set('other', hold('Other visit', 'DTSTART:20261123T150000Z\nDTEND:20261123T160000Z'));
+    expect(await wake([iCloud])).toContain('Other visit');
+    state.down = true;
+    state.elapsed += 16 * 60_000;
+    expect(await wake([iCloud])).toEqual(baseline);
+    state.slow = true;
+    state.elapsed += 61_000;
+    expect(await wake([iCloud])).toEqual(baseline);
+    expect(counts.filter(value => value.calendarsSkipped)).toEqual([{ calendarsSkipped: 1 }, { calendarsSkipped: 1 }]);
+  }, 4_000);
+
+  it('rejoins a slow discovery before the final check and starts the Apple read budget after the first batch', async ({ onTestFinished }) => {
+    const { app, files, state, iCloud } = fixture();
+    onTestFinished(() => app.close());
+    state.stored = pair;
+    state.discoveryDelay = 1500;
+    files.set('visit', hold('Visit', 'DTSTART:20261123T090000Z\nDTEND:20261123T110000Z'));
+    let writing = false;
+    const { call, calls } = tools({ calendarProviders: [{
+      discover: async () => ({ state: 'connected', calendars: () => [1, 2, 3].map(index => ({
+        key: 'other:' + index, exact: async () => undefined,
+        async range() {
+          if (writing && index === 1) await delay(1100);
+          return { events: [], incomplete: false, truncated: false };
+        },
+      })) }),
+    }, iCloud] });
+    await calendarDiscovery.run({}, async () => {
+      expect(await call('calendar_today_agenda', {})).toMatchObject({ result: { events: [] } });
+      writing = true;
+      expect(await call('calendar_create_event', {
+        subject: 'Visit', startDateTime: '2026-11-23T09:00:00Z', endDateTime: '2026-11-23T11:00:00Z',
+      }, null, 'wake')).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('already on the calendar') } });
+    });
+    expect(state.discoveries).toBe(1);
+    expect(calls.filter(c => c.path === '/users/me/calendarList')).toHaveLength(1);
+    expect(writes(calls)).toEqual([]);
+  }, 8_000);
+
+  it('retries travel when its iCloud source is unavailable and treats 404 and 410 as missing', async ({ onTestFinished }) => {
+    const { app, state, files, iCloud } = fixture();
+    onTestFinished(() => app.close());
+    state.stored = pair;
+    files.set('visit', hold('Visit', 'DTSTART:20261123T090000Z\nDTEND:20261123T110000Z'));
+    const { call, calls } = tools({ calendarProviders: [iCloud] });
+    const agenda = await call('calendar_today_agenda', {});
+    const toEventId = (agenda.result as { events: Json[] }).events[0]!.id;
+    const travel = () => call('calendar_add_travel_buffer', {
+      toEventId, summary: 'Outbound drive', from: 'Origin', to: 'Destination',
+      startDateTime: '2026-11-23T08:30:00Z', endDateTime: '2026-11-23T09:00:00Z',
+    }, null, 'wake');
+    state.down = true;
+    expect(await travel()).toMatchObject({ outcome: 'error', result: { error: expect.stringContaining('incomplete') } });
+    state.down = false;
+    files.delete('visit');
+    expect(await travel()).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('missing') } });
+    state.missingStatus = 410;
+    expect(await travel()).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('missing') } });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it('checks iCloud before writing, with one discovery and no iCloud writes even when a read fails', async ({ onTestFinished }) => {
+    const { app, files, state, iCloud, writes: appleWrites } = fixture();
+    onTestFinished(() => app.close());
+    state.stored = pair;
+    files.set('visit', hold('Visit', 'DTSTART:20261123T090000Z\nDTEND:20261123T110000Z'));
+    const { call, calls } = tools({ calendarProviders: [iCloud] });
+    const booking = { subject: 'Visit', startDateTime: '2026-11-23T09:00:00Z', endDateTime: '2026-11-23T11:00:00Z' };
+    await calendarDiscovery.run({}, async () => {
+      expect(await call('calendar_next_event', {})).toMatchObject({ result: { event: { subject: 'Visit' } } });
+      state.elapsed += 61_000;
+      expect(await call('calendar_find_free_slots', { ...booking, durationMinutes: 30 })).toMatchObject({ result: { slots: [] } });
+      expect(await call('calendar_create_event', booking, null, 'wake')).toMatchObject({
+        outcome: 'refused', result: { refused: expect.stringContaining('already on the calendar') },
+      });
+      expect(writes(calls)).toEqual([]);
+      state.down = true;
+      expect(await call('calendar_today_agenda', {})).toEqual(await tools().call('calendar_today_agenda', {}));
+      expect(await call('calendar_create_event', { ...booking, subject: 'Missing' }, null, 'wake')).toMatchObject({ result: { status: 'completed' } });
+    });
+    expect(state.discoveries).toBe(1);
+    expect(writes(calls).map(c => c.path)).toEqual(['/calendars/primary/events']);
+    expect(appleWrites).toEqual([]);
+  });
+
+  it('reads one week through DST with one shared discovery, opens the occurrence and keeps Google available during an outage', async ({ onTestFinished }) => {
+    const { app, get, calendars, state, module, writes } = fixture();
+    onTestFinished(() => app.close());
+    const listed = await calendars();
+    expect(listed).toHaveLength(3);
+    const [main, family, shared] = listed;
+    expect(main.source).toBe('google');
+    expect(family).toMatchObject({ name: 'family', source: 'icloud', readOnly: false });
+    expect(shared.readOnly).toBe(true);
+    const url = base + window + '&calendarIds=primary,' + family.id + ',' + shared.id;
+    const result = await get(url);
+    expect(state.discoveries).toBe(1);
+    expect(result.events.map((row: Json) => row.start)).toEqual([
+      '2026-03-28', '2026-03-28T08:00:00.000Z', '2026-03-29', '2026-03-29T07:00:00.000Z', '2026-03-30T07:00:00.000Z',
+    ]);
+    expect(result.events[2]).toMatchObject({ allDay: true, end: '2026-03-31', source: 'icloud' });
+    const occurrence = result.events[3];
+    expect(occurrence).toMatchObject({ readOnly: true, etag: '"v1"', recurringEventId: expect.any(String) });
+    const detail = base + '/' + occurrence.id + '?calendarId=' + family.id;
+    expect(await get(detail)).toMatchObject({ timeZone: 'Europe/Copenhagen', event: { id: occurrence.id, start: occurrence.start } });
+    expect((await app.inject({ method: 'DELETE', url: detail, headers: { ...owner, 'if-match': occurrence.etag } })).statusCode).toBe(400);
+    expect(writes).toEqual([]);
+    const tool = module.tools.find((item) => item.name === 'calendar_list_events')!;
+    const agenda = await tool.execute({ start: '2026-03-26', end: '2026-04-01' }, {} as FastifyRequest, AbortSignal.timeout(5000));
+    const id = (agenda as { events: Json[] }).events.find(e => e.start === occurrence.start)!.id;
+    expect(id).toMatch(/^pc_[\w-]{1,117}$/u);
+    const reference = 'calendar-event:' + id;
+    expect(await tool.execute({ eventId: reference }, {} as FastifyRequest, AbortSignal.timeout(5000))).toMatchObject({
+      event: { id, start: occurrence.start },
+    });
+    expect(await tools().call('calendar_delete_event', { eventId: reference })).toMatchObject({
+      outcome: 'refused', result: { refused: expect.stringContaining('primary Google') },
+    });
+    state.down = true;
+    state.elapsed += 16 * 60_000;
+    expect(await get('/calendar/calendars')).toMatchObject({ iCloud: 'unavailable', calendars: [{ source: 'google' }] });
+    expect(await get(url)).toMatchObject({ events: [{ id: 'g' }], failedCalendarIds: [family.id, shared.id], iCloud: 'unavailable' });
+  });
+
+  it('edits an untitled Apple event without rewriting its embedded zone, folded location or other properties', async ({ onTestFinished }) => {
+    const { app, calendars, get, files } = fixture();
+    onTestFinished(() => app.close());
+    const [, family] = await calendars();
+    const structured = 'X-APPLE-STRUCTURED-LOCATION;X-ADDRESS="Oak Road\\\\nTown";\r\n X-TITLE=Park:geo:55.1,10.2\r\n';
+    const original = [
+      'BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VTIMEZONE', 'TZID:Fixture Standard Time',
+      'BEGIN:STANDARD', 'DTSTART:19700101T000000', 'TZOFFSETFROM:+0300', 'TZOFFSETTO:+0300',
+      'END:STANDARD', 'END:VTIMEZONE', 'BEGIN:VEVENT', 'UID:apple',
+      'DTSTART;TZID="Fixture Standard Time":20260329T120000', 'DTEND;TZID="Fixture Standard Time":20260329T130000',
+      'DTSTAMP:20260101T000000Z', 'LAST-MODIFIED:20260101T000000Z', 'DESCRIPTION:Before',
+      'LOCATION:Park', structured + 'URL:https://caldav.icloud.com/day', 'X-FIXTURE;FLAG="A":one\\ntwo',
+      'END:VEVENT', 'END:VCALENDAR', '',
+    ].join('\r\n');
+    files.set('apple', original);
+    const page = await get(base + window + '&calendarIds=' + family.id);
+    const row = page.events.find((item: Json) => item.subject === '(No title)');
+    expect(row.start).toBe('2026-03-29T09:00:00.000Z');
+    const url = base + '/' + row.id;
+    const edit = async (location: string) => {
+      const { event } = await get(url + '?calendarId=' + family.id);
+      const response = await app.inject({ method: 'PATCH', url, headers: { ...owner, 'if-match': event.etag },
+        payload: { subject: event.subject, start: event.start, end: event.end, calendarId: family.id,
+          allDay: false, location, description: 'After', transparency: event.transparency } });
+      expect(response.statusCode).toBe(204);
+    };
+    await edit('Park');
+    const expected = original.replaceAll('20260101T000000Z', '20261123T071500Z').replace('DESCRIPTION:Before', 'DESCRIPTION:After');
+    expect(files.get('apple')).toBe(expected);
+    await edit('Beach');
+    expect(files.get('apple')).toBe(expected.replace(structured, '').replace('LOCATION:Park', 'LOCATION:Beach'));
+  });
+
+  it('keeps good events and identifies only the incomplete calendar when a resource cannot be read', async ({ onTestFinished }) => {
+    const { app, calendars, get, files } = fixture();
+    onTestFinished(() => app.close());
+    const [, family, shared] = await calendars();
+    for (const [file, text] of [
+      ['invalid', 'broken'], ['unknown', hold('unknown', 'DTSTART;TZID=Unknown/Zone:20260329T080000')],
+      ['bad.name', hold('unsupported', 'DTSTART:20260329T120000Z')],
+    ] as const) {
+      files.set(file, text);
+      const result = await get(base + window + '&calendarIds=' + family.id + ',' + shared.id);
+      expect(result).toMatchObject({ truncated: true, incompleteCalendarIds: [family.id] });
+      expect(result.failedCalendarIds).toBeUndefined();
+      expect(result.events.map((row: Json) => row.subject)).toEqual(['daily', 'holiday', 'daily', 'daily']);
+      files.delete(file);
+    }
+  });
+
+  it('refuses both edit and delete on a single event with an alarm or attendee', async ({ onTestFinished }) => {
+    const { app, calendars, get, files, writes } = fixture();
+    onTestFinished(() => app.close());
+    const [, family] = await calendars();
+    for (const extra of ['BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\nEND:VALARM', 'ATTENDEE:urn:uuid:fixture']) {
+      files.set('busy', hold('busy', 'DTSTART:20260329T110000Z\nDTEND:20260329T120000Z\n' + extra));
+      const page = await get(base + window + '&calendarIds=' + family.id);
+      const row = page.events.find((item: Json) => item.subject === 'busy');
+      expect(row.readOnly).toBe(true);
+      const url = base + '/' + row.id;
+      const headers = { ...owner, 'if-match': row.etag };
+      expect((await app.inject({ method: 'PATCH', url, headers,
+        payload: { calendarId: family.id, subject: 'Moved', start: row.start, end: row.end, allDay: false } })).statusCode).toBe(400);
+      expect((await app.inject({ method: 'DELETE', url: url + '?calendarId=' + family.id, headers })).statusCode).toBe(400);
+    }
+    expect(writes).toEqual([]);
+  });
+
+  it('retains the calendar date and named zone on a move across the spring clock change', async ({ onTestFinished }) => {
+    const { app, calendars, get, files } = fixture();
+    onTestFinished(() => app.close());
+    const [, family] = await calendars();
+    files.set('lesson', hold('lesson', 'DTSTART;TZID=Europe/Copenhagen:20260328T090000\nDTEND;TZID=Europe/Copenhagen:20260328T100000'));
+    for (const [file, allDay, start, end] of [
+      ['holiday', true, '2026-03-28', '2026-03-30'],
+      ['lesson', false, '2026-03-29T07:00:00.000Z', '2026-03-29T08:00:00.000Z'],
+    ] as const) {
+      const page = await get(base + window + '&calendarIds=' + family.id);
+      const url = base + '/' + page.events.find((item: Json) => item.subject === file).id;
+      const read = url + '?calendarId=' + family.id;
+      const { event } = await get(read);
+      const response = await app.inject({ method: 'PATCH', url, headers: { ...owner, 'if-match': event.etag },
+        payload: { subject: 'Moved', calendarId: family.id, start, end, allDay } });
+      expect(response.statusCode).toBe(204);
+      expect(await get(read)).toMatchObject({ event: { allDay, start, end }, timeZone: 'Europe/Copenhagen' });
+    }
+    expect(files.get('lesson')).toContain('DTSTART;TZID=Europe/Copenhagen:20260329T090000');
+    expect(files.get('holiday')).toContain('DTEND;VALUE=DATE:20260330');
+  });
+
+  it('uses conditional writes only on the chosen writable calendar, including a race after the read', async ({ onTestFinished }) => {
+    const { app, get, calendars, state, files, google, writes } = fixture();
+    onTestFinished(() => app.close());
+    const [, family, shared] = await calendars();
+    google.calls.length = 0;
+    const id = 'a'.repeat(32);
+    const details = { subject: 'Swim', allDay: false, start: '2026-03-28T09:00:00+01:00', end: '2026-03-28T10:00:00+01:00', calendarId: family.id };
+    const post = (body: Json) => app.inject({ method: 'POST', url: base, headers: owner, payload: { ...details, id, ...body } });
+    expect((await post({ calendarId: shared.id })).statusCode).toBe(403);
+    expect((await post({ attendees: ['fixture'] })).statusCode).toBe(400);
+    expect((await post({ workMirror: true })).statusCode).toBe(400);
+    const created = await post({});
+    expect(created.statusCode).toBe(201);
+    const url = base + '/' + created.json().id;
+    const query = url + '?calendarId=' + family.id;
+    expect((await get(query)).event).toMatchObject({ start: '2026-03-28T08:00:00.000Z', etag: '"v2"' });
+    const patch = { method: 'PATCH' as const, url, headers: { ...owner, 'if-match': '"v2"' }, payload: { ...details, subject: 'Pool' } };
+    expect((await app.inject({ ...patch, headers: owner })).statusCode).toBe(400);
+    state.race = true;
+    expect((await app.inject(patch)).statusCode).toBe(409);
+    expect(files.get(id)).toContain('SUMMARY:Swim');
+    state.race = false;
+    expect((await app.inject(patch)).statusCode).toBe(204);
+    expect(files.get(id)).toContain('SUMMARY:Pool');
+    const remove = (path: string, tag: string) => app.inject({ method: 'DELETE', url: path, headers: { ...owner, 'if-match': tag } });
+    expect((await remove(url, '"v3"')).statusCode).toBe(400);
+    expect((await remove(query, '"v2"')).statusCode).toBe(409);
+    expect((await remove(query, '"v3"')).statusCode).toBe(204);
+    expect(files.has(id)).toBe(false);
+    expect(writes).toEqual(['PUT', 'PUT', 'PUT', 'DELETE']);
+    expect(google.calls).toEqual([]);
   });
 });

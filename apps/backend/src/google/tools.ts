@@ -1,3 +1,7 @@
+import { byStart, calendarFailure, calendarPattern, ICloudCalendar } from '../icloud/calendar.js';
+import { isCloud, isCloudEvent } from '../icloud/caldav.js';
+import { CalendarError } from '../icloud/credentials.js';
+import { calendarLocalTime, localDateTimeUtc, validDateParts } from '../calendar-time.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { FastifyRequest } from 'fastify';
@@ -120,6 +124,7 @@ const createEventSchema = {
 };
 
 interface GoogleOptions {
+  readonly iCloud?: ICloudCalendar;
   readonly timeZone: string;
   readonly now?: () => Date;
   readonly pendingActions?: PendingGoogleActions;
@@ -147,6 +152,7 @@ function string(value: unknown, name: string, min: number, max: number, allowLin
 /** An event id as PI may copy it from a wake's calendar row, `calendar-event:<id>` (#2269); the prefix is not part of the id. */
 function eventIdInput(value: unknown, name: string): string {
   const id = string(value, name, 1, 512).replace(/^calendar-event:/u, '');
+  if (isCloudEvent(id) || isCloud(id)) throw new ToolRefusal('Use the Calendar screen to change iCloud events.');
   if (!id) throw new ToolRefusal(`${name} must name an event.`);
   return id;
 }
@@ -208,13 +214,6 @@ function parseAllDayRange(startValue: unknown, endValue: unknown): { startDate: 
   if (days < 1) throw new ToolRefusal('The all-day endDate must be after startDate (exclusive).');
   if (days > 14) throw new ToolRefusal('The time window can be at most 14 days long.');
   return { startDate: startValue, endDate: endValue };
-}
-
-function calendarLocalTime(value: Date, timeZone: string): string {
-  return new Intl.DateTimeFormat('en-GB', {
-    timeZone, day: '2-digit', month: 'long', year: 'numeric',
-    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }).format(value);
 }
 
 function createEvent(raw: unknown, timeZone: string) {
@@ -349,57 +348,6 @@ function zonedMidnightUtc(year: number, month: number, day: number, timeZone: st
   return new Date(candidate);
 }
 
-function validDateParts(value: string): { year: number; month: number; day: number } | undefined {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(value);
-  if (!match) return undefined;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const date = new Date(0);
-  date.setUTCFullYear(year, month - 1, day);
-  date.setUTCHours(0, 0, 0, 0);
-  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
-    ? { year, month, day }
-    : undefined;
-}
-
-function localDateTimeUtc(value: string, timeZone: string): Date | undefined {
-  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/u.exec(value);
-  const dateParts = match ? validDateParts(match[1]!) : undefined;
-  if (!match || !dateParts) return undefined;
-  const hour = Number(match[2]);
-  const minute = Number(match[3]);
-  const second = Number(match[4]);
-  if (hour > 23 || minute > 59 || second > 59) return undefined;
-  const millisecond = Number((match[5] ?? '').padEnd(3, '0'));
-  const targetDate = new Date(0);
-  targetDate.setUTCFullYear(dateParts.year, dateParts.month - 1, dateParts.day);
-  targetDate.setUTCHours(hour, minute, second, millisecond);
-  const target = targetDate.getTime() - millisecond;
-  let candidate = target;
-  const format = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const parts = format.formatToParts(new Date(candidate));
-    const part = (type: string) => Number(parts.find((item) => item.type === type)?.value);
-    const representedDate = new Date(0);
-    representedDate.setUTCFullYear(part('year'), part('month') - 1, part('day'));
-    representedDate.setUTCHours(part('hour'), part('minute'), part('second'), 0);
-    const adjustment = target - representedDate.getTime();
-    candidate += adjustment;
-    if (adjustment === 0) break;
-  }
-  return new Date(candidate + millisecond);
-}
-
 function googleDateTime(value: unknown, timeZone: string): Date | undefined {
   const start = object(value);
   if (typeof start?.date === 'string') {
@@ -429,6 +377,7 @@ async function calendarTarget(
   scope: 'instance' | 'series' | undefined,
   signal: AbortSignal,
 ): Promise<{ id: string; event: Record<string, unknown>; selectedWasOccurrence: boolean }> {
+  if (/^pc_[a-f0-9]{20}_/u.test(eventId)) throw new ToolRefusal('PI can change only primary Google calendar events.');
   const get = async (id: string) => requiredEvent(await google.request(
     'calendar', `/calendars/primary/events/${encodeURIComponent(id)}`, { signal },
   ));
@@ -952,10 +901,11 @@ function confirmationResult(
 
 export function createGoogleModule(
   google: GoogleApiClient,
-  { timeZone, now = () => new Date(), pendingActions = new PendingGoogleActions(), settingsStore }: GoogleOptions,
+  { timeZone, now = () => new Date(), pendingActions = new PendingGoogleActions(), settingsStore, iCloud }: GoogleOptions,
 ): BackendModule {
   try { new Intl.DateTimeFormat('en-GB', { timeZone }); }
   catch { throw new TypeError('Google Calendar time zone is invalid'); }
+  const cloud = iCloud ?? new ICloudCalendar(undefined, timeZone, now);
   const wakeWrites = calendarWakeWrites(settingsStore);
   const mirrorSettingsFor = (request: FastifyRequest) => readWorkMirrorSettingsSafe(
     settingsStore ?? request.server?.settingsStore,
@@ -971,7 +921,7 @@ export function createGoogleModule(
   const tools: JarvisTool[] = [
     {
       name: 'calendar_today_agenda',
-      description: 'Read Dan’s Google Calendar events for today in his configured local time zone. Read-only and safe for a quick reflex answer.',
+      description: 'Read Dan’s personal calendar events for today in his configured local time zone. Read-only and safe for a quick reflex answer.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       sensitive: true,
       reflexSafe: true,
@@ -1011,6 +961,7 @@ export function createGoogleModule(
         const mirror = await readScope(request);
         if (input?.eventId !== undefined) {
           const eventId = string(input.eventId, 'eventId', 1, 1024).replace(/^calendar-event:/u, '');
+          if (isCloudEvent(eventId) || isCloud(eventId)) throw new ToolRefusal('Use the event reference from a personal calendar search.');
           try {
             const calendars = await discoverCalendars(google, signal, mirror.guardEmails);
             const found = await personalEvent(google, calendars, eventId);
@@ -1048,7 +999,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_next_event',
-      description: 'Find Dan’s next non-declined Google Calendar event starting after now, or after an explicit timezone-aware ISO date-time. Searches up to 60 days ahead. Read-only and safe for a quick reflex answer.',
+      description: 'Find Dan’s next non-declined personal calendar event starting after now, or after an explicit timezone-aware ISO date-time. Searches up to 60 days ahead. Read-only and safe for a quick reflex answer.',
       inputSchema: {
         type: 'object',
         properties: { after: dateTimeSchema },
@@ -1071,7 +1022,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_find_free_slots',
-      description: 'Find open intervals in Dan’s Google Calendar. Use when Dan asks when he is free. Supply ISO 8601 start/end times with explicit time zones and a required slot length in minutes.',
+      description: 'Find open intervals across Dan’s personal calendars. Use when Dan asks when he is free. Supply ISO 8601 start/end times with explicit time zones and a required slot length in minutes.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2671,9 +2622,11 @@ export function createGoogleModule(
     },
     registerRoutes: async (app) => {
       const primaryCalendar = createPrimaryCalendarResolver(google, now);
-      registerCalendarEdits(app, google, timeZone, now, primaryCalendar);
+      cloud.register(app);
+      registerCalendarEdits(app, google, timeZone, now, primaryCalendar, cloud);
       // The calendars the owner's Google account lists. A token granted before the calendar-list scope was added gets a 403 here.
       app.get('/calendar/calendars', async (request, reply) => {
+        const discovery = cloud.list();
         try {
           const params = new URLSearchParams({
             minAccessRole: 'freeBusyReader', maxResults: '250',
@@ -2683,11 +2636,11 @@ export function createGoogleModule(
           if (!Array.isArray(payload.items)) throw new ToolFailure('Google Calendar returned an invalid response.');
           const calendars = payload.items.flatMap((raw) => {
             const item = object(raw);
-            if (typeof item?.id !== 'string' || !item.id) return [];
+            if (typeof item?.id !== 'string' || !item.id || isCloud(item.id)) return [];
             if (item.primary === true) primaryCalendar.remember(item.id);
             const name = [item.summaryOverride, item.summary].find((value): value is string => typeof value === 'string' && value !== '');
             return [{
-              id: item.id,
+              id: item.id, source: 'google', readOnly: !['writer', 'owner'].includes(String(item.accessRole)),
               name: name ?? item.id,
               ...(typeof item.backgroundColor === 'string' ? { colour: item.backgroundColor } : {}),
               accessRole: typeof item.accessRole === 'string' ? item.accessRole : 'reader',
@@ -2696,13 +2649,15 @@ export function createGoogleModule(
             }];
           });
           reply.header('Cache-Control', 'private, no-store');
-          return { status: 'ok', calendars };
+          const { state: iCloud, calendars: additional } = await discovery;
+          return { status: 'ok', iCloud, calendars: [...calendars, ...additional] };
         } catch (error) {
           if (error instanceof GoogleApiError) {
             request.log.warn({ kind: error.kind }, 'calendar.list_failed');
             if (error.kind === 'forbidden') {
               reply.header('Cache-Control', 'private, no-store');
-              return { status: 'needs_consent', calendars: [] };
+              const { state: iCloud, calendars } = await discovery;
+              return { status: 'needs_consent', iCloud, calendars };
             }
             return reply.code(error.kind === 'throttled' ? 429 : 502).send({ error: googleFailureReason(error, 'calendar list') });
           }
@@ -2729,7 +2684,7 @@ export function createGoogleModule(
         reply.raw.once('close', () => { if (!reply.raw.writableFinished) controller.abort(); });
         const requested = request.query.calendarIds === undefined ? undefined
           : [...new Set(request.query.calendarIds.split(',').map((id) => id.trim()).filter(Boolean))];
-        const idPattern = new RegExp(calendarIdPattern, 'u');
+        const idPattern = new RegExp(calendarPattern(calendarIdPattern), 'u');
         if (requested && (requested.length < 1 || requested.length > 20 || requested.some((id) => !idPattern.test(id)))) {
           return reply.code(400).send({ error: 'calendarIds must list between 1 and 20 calendar ids separated by commas.' });
         }
@@ -2739,14 +2694,16 @@ export function createGoogleModule(
           validateWindow(from, to, request.query.q ? 366 : 42 + 1);
           const ids: (string | undefined)[] = requested ?? [undefined];
           const mirror = await mirrorSettingsFor(request);
-          const needsPrimaryCheck = Boolean(mirror.email && ids.some((id) => id !== undefined && id !== 'primary'));
+          const needsPrimaryCheck = Boolean(mirror.email && ids.some((id) => id !== undefined && !isCloud(id) && id !== 'primary'));
           const [primaryCalendarId, results] = await Promise.all([
             needsPrimaryCheck ? primaryCalendar.resolve() : Promise.resolve(undefined),
-            Promise.allSettled(ids.map((id) => pagedCalendarEvents(google, from, to, 200, controller.signal, request.query.q, id))),
+            Promise.allSettled(ids.map((id) => isCloud(id) ? cloud.range(id!, { from, to, query: request.query.q })
+              : pagedCalendarEvents(google, from, to, 200, controller.signal, request.query.q, id))),
           ]);
           if (results.every((result) => result.status === 'rejected')) throw results[0]!.reason;
           const events: Record<string, unknown>[] = [];
           const failedCalendarIds: string[] = [];
+          const incompleteCalendarIds: string[] = [];
           let truncated = false;
           results.forEach((result, index) => {
             const calendarId = ids[index] ?? 'primary';
@@ -2756,23 +2713,31 @@ export function createGoogleModule(
               return;
             }
             truncated ||= result.value.truncated;
+            if (isCloud(calendarId)) {
+              if ('incomplete' in result.value && result.value.incomplete) incompleteCalendarIds.push(calendarId);
+              events.push(...result.value.events);
+              return;
+            }
             const readOnly = result.value.accessRole === 'reader' || result.value.accessRole === 'freeBusyReader';
             for (const event of result.value.events) {
               const workMirror = workMirrorReadValue(event, mirror.email, now(), timeZone, { calendarId, primaryCalendarId, readOnly });
               events.push({
-                ...eventSummary(event, timeZone), etag: event.etag, calendarId, readOnly,
+                ...eventSummary(event, timeZone), etag: event.etag, calendarId, source: 'google', readOnly,
                 transparency: event.transparency === 'transparent' ? 'free' : 'busy',
                 ...(workMirror !== undefined ? { workMirror } : {}),
               });
             }
           });
-          if (ids.length > 1) {
-            const startOf = (event: Record<string, unknown>) => Date.parse(String(event.start));
-            events.sort((left, right) => startOf(left) - startOf(right));
-          }
+          if (ids.length > 1) events.sort(byStart);
           reply.header('Cache-Control', 'private, no-store');
-          return { timeZone, events, truncated, ...(failedCalendarIds.length ? { failedCalendarIds } : {}) };
+          return {
+            timeZone, events, truncated,
+            ...(incompleteCalendarIds.length ? { incompleteCalendarIds } : {}),
+            ...(failedCalendarIds.some(isCloud) ? { iCloud: 'unavailable' } : {}),
+            ...(failedCalendarIds.length ? { failedCalendarIds } : {}),
+          };
         } catch (error) {
+          if (error instanceof CalendarError) return calendarFailure(error, reply);
           if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
           if (error instanceof GoogleApiError) {
             request.log.warn({ kind: error.kind }, 'calendar.events_failed');
@@ -2790,11 +2755,16 @@ export function createGoogleModule(
           },
           querystring: {
             type: 'object', additionalProperties: false,
-            properties: { calendarId: { type: 'string', pattern: calendarIdPattern } },
+            properties: { calendarId: { type: 'string', pattern: calendarPattern(calendarIdPattern) } },
           },
         },
       }, async (request, reply) => {
         try {
+          if (isCloud(request.query.calendarId) || isCloudEvent(request.params.id)) {
+            reply.header('Cache-Control', 'private, no-store');
+            try { return await cloud.detail(request.query.calendarId, request.params.id); }
+            catch (error) { return calendarFailure(error, reply); }
+          }
           const mirror = await mirrorSettingsFor(request);
           const needsPrimaryCheck = Boolean(mirror.email && request.query.calendarId !== undefined && request.query.calendarId !== 'primary');
           const [primaryCalendarId, rawEvent] = await Promise.all([
@@ -2812,7 +2782,7 @@ export function createGoogleModule(
           return {
             event: {
               ...summary,
-              calendarId,
+              calendarId, source: 'google',
               ...eventExtras(event),
               ...(workMirror !== undefined ? { workMirror } : {}),
               ...(typeof event.etag === 'string' ? { etag: event.etag } : {}),
