@@ -761,6 +761,11 @@ export function gmailHeaders(payload: Record<string, unknown>): Record<string, s
   }));
 }
 
+function receiptMail(result: Record<string, unknown>): string {
+  const sender = receiptName(result.from, 60);
+  return about('email', result.subject) + (sender ? ' from ' + sender : '');
+}
+
 function mimeMessage(to: readonly string[], subject: string, body: string, headers: Record<string, string> = {}): string {
   const encodedSubject = `=?UTF-8?B?${Buffer.from(subject, 'utf8').toString('base64')}?=`;
   const messageId = messageIds(headers['message-id'] ?? '').at(-1);
@@ -2393,7 +2398,7 @@ export function createGoogleModule(
       receipt: {
         intent: () => 'archive an email',
         changed: (result) => result.status === 'completed'
-          ? `I archived ${about('email', result.subject)}${receiptName(result.from, 60) ? ` from ${receiptName(result.from, 60)}` : ''}.` : undefined,
+          ? `I archived ${receiptMail(result)}.` : undefined,
       },
       execute: async (raw, request, signal) => {
         const messageId = string(object(raw)?.messageId, 'messageId', 1, 512);
@@ -2444,7 +2449,7 @@ export function createGoogleModule(
           const names = (value: unknown) => (Array.isArray(value) ? value.flatMap(label => receiptName(label, 40) ?? []).slice(0, 5) : [])
             .map(label => `"${label}"`).join(', ');
           const parts = [names(input.add) && `added ${names(input.add)}`, names(input.remove) && `removed ${names(input.remove)}`].filter(Boolean);
-          return `I updated the labels on an email${parts.length ? ` (${parts.join('; ')})` : ''}.`;
+          return `I updated the labels on ${receiptMail(result)}${parts.length ? ` (${parts.join('; ')})` : ''}.`;
         },
       },
       execute: async (raw, request, signal) => {
@@ -2496,7 +2501,14 @@ export function createGoogleModule(
             ].join('; ')}.`,
             execute: async (confirmSignal) => {
               try {
-                await google.request('gmail', `/users/me/messages/${encodeURIComponent(messageId)}/modify`, {
+                const path = `/users/me/messages/${encodeURIComponent(messageId)}`;
+                const current = await google.request('gmail', path + '?format=metadata', { signal: confirmSignal });
+                const headers = gmailHeaders(current);
+                const labels = current.labelIds;
+                if (Array.isArray(labels) && addLabelIds.every(id => labels.includes(id)) && removeLabelIds.every(id => !labels.includes(id))) {
+                  return { status: 'completed', changed: false, detail: 'The Gmail message labels already matched.' };
+                }
+                await google.request('gmail', path + '/modify', {
                   method: 'POST',
                   signal: confirmSignal,
                   body: {
@@ -2504,7 +2516,8 @@ export function createGoogleModule(
                     ...(removeLabelIds.length ? { removeLabelIds } : {}),
                   },
                 });
-                return { status: 'completed', detail: 'The Gmail message labels were updated.' };
+                return { status: 'completed', detail: 'The Gmail message labels were updated.',
+                  subject: (headers.subject ?? '').slice(0, 200), from: (headers.from ?? '').slice(0, 200) };
               } catch (error) { googleFailure(error, 'Gmail message'); }
             },
           });
@@ -2527,7 +2540,7 @@ export function createGoogleModule(
       receipt: {
         intent: () => 'save a reply draft to an email',
         changed: (result) => result.status === 'completed'
-          ? `I saved a reply draft to ${about('email', result.subject)}${receiptName(result.from, 60) ? ` from ${receiptName(result.from, 60)}` : ''}. It is waiting in Gmail for you to send.` : undefined,
+          ? `I saved a reply draft to ${receiptMail(result)}. It is waiting in Gmail for you to send.` : undefined,
       },
       execute: async (raw, request, signal) => {
         const input = object(raw);

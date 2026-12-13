@@ -13,7 +13,7 @@ import {
   hasCredentialMarker,
   blocksAutomaticMemory,
   type PersonalMemoryCaptureSettings,
-  memoryContainsCredential, normalizeMemoryCategory, normalizeMemoryKey,
+  memoryContainsCredential, normalizeMemoryCategory, normalizeMemoryKey, normalizeMemoryPolicyText,
 } from './memory-policy.js';
 import type { UsageStore } from './usage.js';
 import { ToolRefusal } from './tool-registry.js';
@@ -243,7 +243,8 @@ function confirmation(action: 'saved' | 'updated' | 'forgotten', categoryName: M
   return `Forgot the ${categoryName.replace('_', ' ')}: ${key}.`;
 }
 
-const memoryName = (result: Record<string, unknown>): string => about('memory', result.key);
+const memoryName = (result: Record<string, unknown>): string =>
+  about('memory', typeof result.category === 'string' ? normalizeMemoryPolicyText(result.category) : undefined);
 
 const rememberReceipt: ToolReceipt = {
   intent: () => 'save something to your Personal Memory',

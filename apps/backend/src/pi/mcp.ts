@@ -345,6 +345,12 @@ export function createPiMcpRoutes(options: {
     const store = options.actionReceipts;
     const line = (certainty: PiActionCertainty, confirmation: string) =>
       boundedConfirmation(safeActionConfirmation({ certainty, confirmation }));
+    // Both attempts target the same unclaimed row. A lost DELETE response is safe to retry.
+    const withdraw = async (id: string) => {
+      if (!store) return;
+      try { await store.discard(owner, id); }
+      catch { await store.discard(owner, id).catch(() => undefined); }
+    };
     const dropRecoveredFailures = async (settledId: string): Promise<void> => {
       const stillCovered = new Set((brain.sent ?? []).flatMap(message => message.actionIds ?? []));
       const superseded: string[] = [];
@@ -357,7 +363,7 @@ export function createPiMcpRoutes(options: {
         }
       }
       if (superseded.length) {
-        await Promise.all(superseded.map(oldId => store!.discard(owner, oldId).catch(() => undefined)));
+        await Promise.all(superseded.map(withdraw));
       }
     };
     const covered = new Set((brain.sent ?? []).flatMap(message => message.actionIds ?? []));
@@ -422,7 +428,7 @@ export function createPiMcpRoutes(options: {
       /** The tool did not change anything, so there is nothing to tell the owner. */
       async discard(): Promise<void> {
         replace(undefined);
-        if (persisted) await store!.discard(owner, id).catch(() => undefined);
+        if (persisted) await withdraw(id);
       },
     };
   }
@@ -487,9 +493,13 @@ export function createPiMcpRoutes(options: {
     const remoteEffect = remoteExecution ? effectOf({ execution: remoteExecution }, args) : 'unclassified';
     // A rehearsal runs a remote tool only when its server marks it read-only.
     if (grant.brain?.rehearsal && remoteEffect !== 'read') return rehearsalStub(grant, name, args, undefined);
+    // Only the catalogue operation, never arguments, service descriptions, payloads or error text.
+    const words = name.slice(bridge.prefix.length).replace(/([a-z])([A-Z])/gu, '$1 $2').replace(/[_-]+/gu, ' ').toLowerCase();
+    const operation = /^[a-z]{2,16}(?: [a-z]{2,16}){0,5}$/u.test(words) ? `the "${words}" request` : 'the request';
+    const reported = `${bridge.label} reported success for ${operation}, but I could not verify the result. Please check.`;
     const remoteReceipt: ToolReceipt = {
-      intent: () => `make a change in ${bridge.label}`,
-      changed: () => `${bridge.label} reported success for a change I asked for, but I could not verify it. Please check.`,
+      intent: () => `send ${operation} to ${bridge.label}`,
+      changed: () => reported,
     };
     const attachReceiptId = (value: unknown, actionReceiptId: string | undefined): unknown => {
       if (!actionReceiptId) return value;
@@ -498,9 +508,15 @@ export function createPiMcpRoutes(options: {
         : { data: value, actionReceiptId };
     };
     const run = async (): Promise<PiToolAnswer> => {
-      const ahead = grant.brain && remoteEffect === 'action'
+      const ahead = grant.brain && remoteEffect !== 'read'
         ? await writeAhead(grant.brain, grant.ownerObjectId, name, remoteReceipt, args, door.asked)
         : undefined;
+      if (signal.aborted) {
+        await ahead?.discard();
+        grant.results.push({ tool: name, outcome: 'error' });
+        return { outcome: 'error', isError: true, truncated: false,
+          text: JSON.stringify({ tool: name, outcome: 'error', result: { error: 'The request was cancelled before dispatch.' } }) };
+      }
       grant.remote.unverified += 1;
       let done;
       try {
@@ -523,13 +539,16 @@ export function createPiMcpRoutes(options: {
       if (done.outcome === 'ok' && isRemoteAction) grant.actions.count += 1;
       let actionReceiptId: string | undefined;
       if (ahead) {
-        if (done.outcome === 'ok') {
-          await ahead.settle('reported', `${bridge.label} reported success for a change I asked for, but I could not verify it. Please check.`);
+        if (done.readOnly) {
+          // A catalogue refresh may have established read-only status after discovery.
+          await ahead.discard();
+        } else if (done.outcome === 'ok') {
+          await ahead.settle('reported', reported);
           actionReceiptId = ahead.id;
         } else if (done.outcomeUnknown) {
           actionReceiptId = ahead.id;
         } else if (!ahead.reused) {
-          await ahead.settle('failed', failedText(intentOf(remoteReceipt, args), errorReason(done.result)));
+          await ahead.settle('failed', failedText(intentOf(remoteReceipt, args)));
           actionReceiptId = ahead.id;
         } else {
           actionReceiptId = ahead.id;
@@ -796,6 +815,11 @@ export function createPiMcpRoutes(options: {
             ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments, door.asked, job)
             : undefined;
         } catch { return failed(false); }
+        // Cancellation during the write-ahead is still before dispatch. After inject starts, keep the uncertainty.
+        if (abort.aborted) {
+          await ahead?.discard();
+          return failed(false, ahead?.reused ? ahead.id : undefined);
+        }
         try {
           const response = await app.inject({
             method: 'POST',
