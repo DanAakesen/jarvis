@@ -27,6 +27,7 @@ import {
   nonMirrorAttendeeEmails,
   readWorkMirrorSettingsSafe,
   mirrorInvitation,
+  pendingMirrorSwap,
   withMirrorAttendee,
   withoutMirrorAttendee,
   withSendUpdates,
@@ -1415,7 +1416,7 @@ export function createGoogleModule(
             if (!complete) throw new ToolRefusal('The requested calendar window is incomplete. Refresh it before writing.');
             if (conflicts.length > 0) return { status: 'conflict', conflicts };
             const shouldMirror = Boolean(
-              mirrorEmail && !isWorkMirrorOptedOut(existing) && canMirrorNewEvent(body, now(), timeZone) &&
+              mirrorEmail && !isWorkMirrorOptedOut(existing) && !pendingMirrorSwap(existing, mirrorEmail) && canMirrorNewEvent(body, now(), timeZone) &&
               !(wake && existing && hasNonMirrorGuests(existing, mirror.guardEmails)),
             );
             const requireMirror = shouldMirror ? mirrorEmail : undefined;
@@ -1786,6 +1787,7 @@ export function createGoogleModule(
           let removedMirror = false;
           if (mirrorEmail) {
             const merged = { ...event, ...patch, extendedProperties: undefined };
+            const swapping = pendingMirrorSwap(event, mirrorEmail);
             if (optedOut) {
               if (attendees !== undefined) {
                 patch.attendees = withoutMirrorAttendee(patch.attendees, mirrorEmail);
@@ -1795,7 +1797,7 @@ export function createGoogleModule(
                 removedMirror = true;
               }
             } else if (attendees !== undefined) {
-              if (canMirrorExistingEvent(merged, now(), timeZone, { allowOccurrence: workMirror === true })) {
+              if (!swapping && canMirrorExistingEvent(merged, now(), timeZone, { allowOccurrence: workMirror === true })) {
                 if (!alreadyMirrored && !hasMirrorAttendee(patch, mirrorEmail)) {
                   Object.assign(patch, mirrorInvitation(patch, mirrorEmail));
                   addedMirror = true;
@@ -1803,7 +1805,7 @@ export function createGoogleModule(
                   patch.attendees = withMirrorAttendee(patch.attendees, mirrorEmail);
                 }
               }
-            } else if (!alreadyMirrored && !(wake && otherGuests) &&
+            } else if (!swapping && !alreadyMirrored && !(wake && otherGuests) &&
                 canMirrorExistingEvent(merged, now(), timeZone, { allowOccurrence: workMirror === true })) {
               Object.assign(patch, mirrorInvitation({ attendees: event.attendees }, mirrorEmail));
               addedMirror = true;
@@ -1995,7 +1997,8 @@ export function createGoogleModule(
             }
           }
           const alreadyMirrored = hasMirrorAttendee(event, mirrorEmail);
-          const shouldAddMirror = Boolean(mirrorEmail && !alreadyMirrored && canMirrorExistingEvent({ ...event, ...moveBody }, now(), timeZone));
+          const shouldAddMirror = Boolean(mirrorEmail && !alreadyMirrored && !pendingMirrorSwap(event, mirrorEmail) &&
+            canMirrorExistingEvent({ ...event, ...moveBody }, now(), timeZone));
           if (shouldAddMirror) {
             Object.assign(moveBody, mirrorInvitation({ attendees: event.attendees }, mirrorEmail!));
             Object.assign(moveBody, mirrorVisibilityField(event, mirror.privateVisibility));

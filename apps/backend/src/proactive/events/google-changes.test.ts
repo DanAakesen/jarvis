@@ -402,5 +402,26 @@ describe('Google proactive synchronization', () => {
       body: { extendedProperties: { private: { jarvisWorkMirror: 'off' } } } });
     await poll('calendar', 'initial', new AbortController().signal);
     expect(patches).toHaveLength(2);
+
+    // Prior snapshots still show a guest when Free or a quick off/on removes the invitation.
+    const invite = { email: mirrorEmail };
+    const seen = { ...baseEvent, etag: 'seen', attendees: [invite] };
+    const cleared = { ...baseEvent, attendees: [], extendedProperties: { private: { jarvisWorkMirror: 'cleared' } } };
+    const sync = async (...items: unknown[]) => {
+      syncResponses.push({ nextSyncToken: 'next-' + step, items });
+      await poll('calendar', 'initial', new AbortController().signal);
+    };
+    await sync(seen, { ...seen, id: 'toggle' });
+    await sync({ ...baseEvent, etag: 'free', transparency: 'transparent', attendees: [] },
+      { ...cleared, id: 'toggle', etag: 'cleaned' });
+    expect(patches.slice(2)).toEqual([expect.objectContaining({ path: '/calendars/primary/events/toggle?sendUpdates=all' })]);
+    await sync({ ...cleared, etag: 'busy', transparency: 'opaque' });
+    expect(patches[3]?.body).toMatchObject({ attendees: [invite] });
+
+    // A different proven invitation must wait for cleanup to make the swap.
+    const other = 'retiring@example.test';
+    await sync({ ...baseEvent, id: 'swap', etag: 'pending', attendees: [{ email: other }],
+      extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(other) } } });
+    expect(patches).toHaveLength(4);
   });
 });

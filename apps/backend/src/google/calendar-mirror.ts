@@ -10,6 +10,7 @@ export const WORK_MIRROR_BACKFILL_KEY = 'calendar.work_mirror_backfill';
 export const WORK_MIRROR_CLEANUP_KEY = 'calendar.work_mirror_cleanup';
 export const WORK_MIRROR_PROPERTY = 'jarvisWorkMirror';
 export const WORK_MIRROR_OPT_OUT_VALUE = 'off';
+export const WORK_MIRROR_CLEARED = 'cleared';
 export const WORK_MIRROR_FREE_REFUSAL = 'Free events cannot be added to the work calendar. Mark the event as busy first.';
 export const WORK_MIRROR_INELIGIBLE_REFUSAL = 'This event cannot be mirrored to the work calendar.';
 const PRIMARY_CALENDAR_CACHE_TTL_MS = 60 * 60_000;
@@ -298,8 +299,8 @@ export function isActiveEvent(event: Json): boolean {
   return event.status !== 'cancelled';
 }
 
-/** The private property holds either an explicit opt-out or proof of an automatic invitation. */
-function workMirrorMark(event: Json | undefined): unknown {
+/** Distinguish an owner opt-out, a proven invitation and Jarvis clearing its own invitation. */
+export function workMirrorMark(event: Json | undefined): unknown {
   const ext = isRecord(event?.extendedProperties) ? event.extendedProperties : undefined;
   const priv = isRecord(ext?.private) ? ext.private : undefined;
   return priv?.[WORK_MIRROR_PROPERTY];
@@ -384,9 +385,15 @@ export function withMirrorAttendee(existingAttendees: unknown, mirrorEmail: stri
   return [...existing, { email: mirrorEmail }];
 }
 
+// Only cleanup may exchange the proven invitation for a new one, in one conditional write.
+export function pendingMirrorSwap(event: Json | undefined, email: string): boolean {
+  const mark = workMirrorMark(event);
+  return typeof mark === 'string' && mark.startsWith('added:') && mark !== invitationMark(email) && !isWorkMirrorOptedOut(event);
+}
+
 // Write the proof with the invitation itself. An address the owner already supplied earns no proof.
 export function mirrorInvitation(event: Json, email: string): Json {
-  if (hasMirrorAttendee(event, email)) return {};
+  if (hasMirrorAttendee(event, email) || pendingMirrorSwap(event, email)) return {};
   return {
     attendees: withMirrorAttendee(event.attendees, email),
     extendedProperties: withWorkMirrorExtendedProperty(event.extendedProperties, invitationMark(email)),
@@ -739,7 +746,7 @@ export async function runWorkCalendarMirrorBackfill(options: {
             body: replace ? {
               ...mirrorInvitation({ attendees }, nextEmail),
               ...mirrorVisibilityField(item, privateVisibility),
-            } : { attendees, extendedProperties: withWorkMirrorExtendedProperty(undefined, null) },
+            } : { attendees, extendedProperties: withWorkMirrorExtendedProperty(undefined, WORK_MIRROR_CLEARED) },
           });
           removed += 1;
           if (replace) mirrored += 1;
@@ -816,7 +823,7 @@ export async function runWorkCalendarMirrorBackfill(options: {
         if (options.signal.aborted) return partialResult('aborted');
         const id = typeof item.id === 'string' && item.id ? item.id : undefined;
         // Already-mirrored or ineligible events never count toward the per-pass cap.
-        if (!id || hasMirrorAttendee(item, mirrorEmail) ||
+        if (!id || hasMirrorAttendee(item, mirrorEmail) || pendingMirrorSwap(item, mirrorEmail) ||
             !canMirrorExistingEvent(item, startedAt, options.timeZone, { trustedFutureSeries: true })) {
           skipped += 1;
           continue;

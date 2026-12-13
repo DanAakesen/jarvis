@@ -7,7 +7,11 @@ import {
   addedMirrorInvitation,
   canMirrorExistingEvent,
   hasMirrorAttendee,
+  isBusyEvent,
   isMirrorAttendee,
+  pendingMirrorSwap,
+  workMirrorMark,
+  WORK_MIRROR_CLEARED,
   isUpcomingEvent,
   mirrorResponseStatus,
   mirrorVisibilityField,
@@ -269,11 +273,12 @@ export function createGoogleChanges(options: {
         if (!position.baseline) {
           // An older event may predate invitation marks. A previously observed guest disappearing on the
           // same setting is an opt-out too. Keep this evidence on a failed PATCH until the next observation.
-          const removed = mirrorEmail && !mirrorResponse && (addedMirrorInvitation(event, mirrorEmail) ||
-            (!isWorkMirrorOptedOut(event) && (previous?.mirrorEmailHash === addressHash ||
-              (previous?.mirrorResponse && !previous.mirrorEmailHash && !mirror.retiringEmails.length))));
+          const removed = mirrorEmail && !mirrorResponse && isBusyEvent(event) && workMirrorMark(event) !== WORK_MIRROR_CLEARED &&
+            (addedMirrorInvitation(event, mirrorEmail) ||
+              (!isWorkMirrorOptedOut(event) && (previous?.mirrorEmailHash === addressHash ||
+                (previous?.mirrorResponse && !previous.mirrorEmailHash && !mirror.retiringEmails.length))));
           if (mirrorEmail && !cancelled && !hasMirrorAttendee(event, mirrorEmail) &&
-              (removed ? isWorkMirrorEligibleEvent(event) : canMirrorExistingEvent(event, options.now(), timeZone))) {
+              !pendingMirrorSwap(event, mirrorEmail) && (removed ? isWorkMirrorEligibleEvent(event) : canMirrorExistingEvent(event, options.now(), timeZone))) {
             if (removed && addressHash) snapshot.mirrorEmailHash = addressHash;
             try {
               if (typeof event.etag !== 'string' || !event.etag) throw new Error('Missing calendar version');

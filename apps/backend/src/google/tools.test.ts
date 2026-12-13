@@ -18,6 +18,7 @@ import {
   WORK_MIRROR_PATCH_DELAY_MS,
   WORK_MIRROR_PRIVATE_KEY,
 } from './calendar-mirror.js';
+import { matchesReplacement } from './calendar-series.js';
 import { createGoogleModule, travelLegIds } from './tools.js';
 import type { SettingsStore } from '../core/settings.js';
 
@@ -1007,10 +1008,16 @@ describe('several calendars and splitting a series', () => {
       expect((await app.inject(following)).statusCode).toBeGreaterThanOrEqual(500);
       const changed = await app.inject({ ...following, payload: { ...following.payload, subject: 'Different lesson' } });
       expect(changed.statusCode).toBe(409);
+      expect(changed.json().error).toContain('Change one occurrence or the whole series instead');
       const copy = replacement!;
       replacement = { ...copy, status: 'cancelled' };
-      expect((await app.inject(following)).statusCode).toBe(409);
-      replacement = copy;
+      const cancelled = await app.inject(following);
+      expect(cancelled.statusCode).toBe(409);
+      expect(cancelled.json().error).toContain('cancelled');
+      const guests = [{ self: true }, { email: 'guest@example.test' }];
+      expect(matchesReplacement({ ...copy, attendees: guests }, { ...copy, attendees: [{ email: 'Guest@example.test' }] })).toBe(true);
+      expect(matchesReplacement({ ...copy, attendees: guests }, copy)).toBe(false);
+      replacement = { ...copy, attendees: [{ self: true }] };
       expect(calls.filter(call => call.method === 'PATCH')).toHaveLength(1);
       expect((await app.inject(following)).statusCode).toBe(200);
       expect(calls.filter(call => call.method === 'PATCH')).toHaveLength(2);
@@ -1691,6 +1698,13 @@ describe('work calendar mirror', () => {
     expect(partial.status).toBe('partial');
     expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
 
+    // A foreground edit while the swap is paused cannot cover the old proof with a second invitation.
+    const editing = scriptedGoogle({ events: cleanupItems });
+    const update = createGoogleModule(editing.client, { timeZone: 'Europe/Copenhagen', now, settingsStore: store })
+      .tools.find(tool => tool.name === 'calendar_update_event')!;
+    await update.execute({ eventId: 'has-old', title: 'Updated' }, makeReq(false), new AbortController().signal);
+    expect(writes(editing.calls)[0]?.body).toEqual({ summary: 'Updated' });
+
     const resumed = await runWorkCalendarMirrorBackfill({
       google: cleanupClient, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, patchDelayMs: 0,
     });
@@ -1763,6 +1777,7 @@ describe('work calendar mirror', () => {
       google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, maxPatches: 2, patchDelayMs: 0,
     });
     expect(clean2).toMatchObject({ status: 'completed', removed: 1, truncated: false });
+    expect(items[1]).toMatchObject({ extendedProperties: { private: { jarvisWorkMirror: 'cleared' } } });
     expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).not.toContain(mirrorEmail);
 
     // Switching back to the original address re-runs backfill rather than skipping as previously completed.
@@ -2053,6 +2068,18 @@ describe('work calendar mirror', () => {
       expect(otherOrgFalse.statusCode).toBe(400);
       expect(otherOrgFalse.json().error).toBe('This event cannot be mirrored to the work calendar.');
       expect(calls.filter((c) => c.method !== 'GET')).toEqual([]);
+
+      // A Free edit releases a proven invitation, without opting out when it goes back to Busy.
+      byId.set('marked', { ...mirroredWithGuest, id: 'marked',
+        extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(mirrorEmail) } } });
+      const free = await app.inject({
+        method: 'PATCH', url: '/calendar/events/marked', headers: { ...owner, 'if-match': '"m1"' },
+        payload: { subject: 'Sample', start: '2026-11-23T10:00:00+01:00', end: '2026-11-23T11:00:00+01:00', allDay: false, transparency: 'free' },
+      });
+      expect(free.statusCode).toBe(204);
+      expect(writes(calls).at(-1)?.body).toMatchObject({
+        attendees: [guestWithDetails], extendedProperties: { private: { jarvisWorkMirror: 'cleared' } },
+      });
 
       // Opt-out on an already-mirrored event removes only the mirror attendee, keeping other guests intact.
       calls.length = 0;

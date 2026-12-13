@@ -224,7 +224,8 @@ export function matchesReplacement(saved: Json, planned: Json): boolean {
       recurrence: event.recurrence ?? [], description: event.description ?? '', location: event.location ?? '',
       reminders: event.reminders ?? { useDefault: true }, transparency: event.transparency ?? 'opaque',
       visibility: event.visibility ?? 'default', private: record(event.extendedProperties)?.private ?? {},
-      guests: Array.isArray(event.attendees) ? event.attendees.map(guest => record(guest)?.email).sort() : [],
+      guests: Array.isArray(event.attendees) ? event.attendees.map(record).filter(guest => guest?.self !== true)
+        .map(guest => typeof guest?.email === 'string' ? guest.email.trim().toLowerCase() : undefined).sort() : [],
     };
   };
   return saved.status !== 'cancelled' && isDeepStrictEqual(details(saved), details(planned));
