@@ -11,11 +11,9 @@ void app.whenReady().then(async()=>{
  const wc=win.webContents;
  wc.setFrameRate(30);wc.setAudioMuted(true);
  wc.session.setPermissionRequestHandler((_,__,reply)=>reply(false));
- await win.loadURL("http://127.0.0.1:5178/");
+ await win.loadURL("http://127.0.0.1:5178/scripts/check-hooks.html");
  await wc.executeJavaScript(`(async()=>{
-   const dep=name=>performance.getEntriesByType('resource').find(r=>r.name.includes('/deps/'+name+'.js'))?.name;
-   const {default:React}=await import(dep('react'));
-   const {default:dom}=await import(dep('react-dom_client'));
+   const {React,createRoot}=window.testRenderer;
    const {useDesktopVoice}=await import('/src/chat/useDesktopVoice.ts');
    const {createVoiceTransport}=await import('/electron/voice-transport.mjs');
    const wait=async predicate=>{
@@ -54,7 +52,7 @@ void app.whenReady().then(async()=>{
      voice=useDesktopVoice("sample",{patch:p=>Object.assign(state,p),status:s=>status=s,error:e=>error=e,ended:()=>ended++});
      return null;
    }
-   const root=dom.createRoot(document.createElement('div'));
+   const root=createRoot(document.createElement('div'));
    root.render(React.createElement(Test));await wait(()=>voice);
    await voice.start();await voice.start();
    check(!error&&sockets.length===1&&!track.enabled,"start must wait for relay");

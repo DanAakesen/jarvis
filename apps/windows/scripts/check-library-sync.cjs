@@ -9,11 +9,9 @@ void app.whenReady().then(async()=>{
  const win=new BrowserWindow({width:1280,height:840,useContentSize:true,show:false,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true}});
  const wc=win.webContents;
  wc.setFrameRate(30);
- await win.loadURL("http://127.0.0.1:5178/");
+ await win.loadURL("http://127.0.0.1:5178/scripts/check-hooks.html");
  await wc.executeJavaScript(`(async()=>{
-   const dep=name=>performance.getEntriesByType('resource').find(r=>r.name.includes('/deps/'+name+'.js'))?.name;
-   const {default:React}=await import(dep('react'));
-   const {default:dom}=await import(dep('react-dom_client'));
+   const {React,createRoot}=window.testRenderer;
    const {useLibrary}=await import("/src/library/useLibrary.ts");
    const check=(value,message)=>{if(!value)throw Error(message);};
    const wait=async predicate=>{
@@ -63,7 +61,7 @@ void app.whenReady().then(async()=>{
      }
    };
    function Test(){l=useLibrary("sample");return null;}
-   const root=dom.createRoot(document.createElement("div"));
+   const root=createRoot(document.createElement("div"));
    root.render(React.createElement(Test));
    await wait(()=>releasePage&&l.notes.items.length===1);
    check(l.loading,"first page arrived too late");
@@ -90,7 +88,7 @@ void app.whenReady().then(async()=>{
    l.tasks.change({...l.tasks.draft,title:"Local task"});
    await wait(()=>recovery.notes.length&&recovery.tasks.length);
    root.unmount();l=null;
-   const next=dom.createRoot(document.createElement("div"));
+   const next=createRoot(document.createElement("div"));
    next.render(React.createElement(Test));
    await wait(()=>l?.notes.edits.size&&l?.tasks.edits.size);
    await l.notes.open("A.md");l.tasks.open("T");
@@ -113,7 +111,7 @@ void app.whenReady().then(async()=>{
    l.saveTask();await wait(()=>recovery.tasks[0]?.queued&&!l.saving);
    check(task.version==="2","Sent offline update");
    next.unmount();
-   const resumed=dom.createRoot(document.createElement("div"));
+   const resumed=createRoot(document.createElement("div"));
    resumed.render(React.createElement(Test));
    await new Promise(r=>setTimeout(r,200));
    await wait(()=>l.queued===1);
