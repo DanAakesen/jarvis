@@ -1,4 +1,5 @@
 import { classifyResultStatus, normalizeResultStatus, receiptOutcome } from '../pi/action-outcome.js';
+import { sqlErrorFields, type SqlErrorFields } from '../database/sql-error.js';
 import { readOnlyTools } from './tool-effects.js';
 import type { ToolReceipt } from './tool-receipt.js';
 import type { ToolEffect } from './tool-registry.js';
@@ -352,7 +353,7 @@ export interface UnexpectedToolFailure {
     readonly errorCode?: string;
     readonly causeName?: string;
     readonly causeCode?: string;
-  };
+  } & SqlErrorFields;
 }
 
 // The connection was never made, so the request cannot have been delivered.
@@ -408,6 +409,8 @@ export function unexpectedToolFailure(error: unknown, aborted: boolean, effect: 
       ...(outer.code ? { errorCode: outer.code } : {}),
       ...(inner.name ? { causeName: inner.name } : {}),
       ...(inner.code ? { causeCode: inner.code } : {}),
+      // Which SQL Server error it was (number, class, state, line, procedure), when the error came from the database (#2527).
+      ...sqlErrorFields(error),
     },
   };
 }

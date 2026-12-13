@@ -393,6 +393,30 @@ describe('direct X reset watch', () => {
     });
   });
 
+  it('says why a checkpoint write failed, with the SQL error class but never its message (#2527)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(new Date('2026-12-12T09:00:00Z'));
+    const fetcher = vi.fn(async (url: URL) => url.pathname.endsWith('/rules')
+      ? Response.json({ data: [rule] }) : new Response(new ReadableStream()));
+    const failures = [
+      Object.assign(new Error('private: Transaction was deadlocked'), { name: 'RequestError', number: 1205, class: 13, state: 51, lineNumber: 1 }),
+      new Error('x_stream_lease_lost'),
+    ];
+    const log = vi.fn();
+    const stream = start({
+      token: async () => 'test', fetcher: fetcher as unknown as typeof fetch, deliver: vi.fn(), log,
+      checkpoint: { read: async () => null, write: async () => { throw failures.shift() ?? new Error('private'); } },
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    await stream.stop();
+    const checkpointErrors = log.mock.calls.filter(([state]) => state === 'checkpoint_error').map(([, fields]) => fields);
+    expect(checkpointErrors).toEqual([
+      { cause: 'database', sqlNumber: 1205, sqlClass: 13, sqlState: 51, sqlLine: 1 },
+      { cause: 'lease_lost' },
+    ]);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private');
+  });
+
   it('catches up missed posts after a gap with bounded recent-search, de-duplicates prior reads, respects caps and passes quoted text', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));

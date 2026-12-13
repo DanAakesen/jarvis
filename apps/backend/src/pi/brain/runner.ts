@@ -426,6 +426,11 @@ export function createBrain(options: BrainOptions) {
       const refusal = eventCode ? { reason: outreachRefusalReason(eventCode), code: eventCode }
         : run.heldEventIds?.includes(id) ? held : unnamed;
       const reason = quiet.get(id);
+      // PI already chose to tell the owner and only the save failed (#2527). Until a message reaches him, no quiet judgement,
+      // missing source text or missing read closes it: it keeps returning, and after the last try the server tells him.
+      const failedEarlier = returnedHold(event.heldOutreach);
+      const unsaved = failedEarlier?.code === 'delivery_failed' && (!refusal || isCorrectableHold(refusal.reason))
+        ? failedEarlier : undefined;
       if (run.stoppedChanges?.has(id)) finish('watch stopped');
       else if (run.incomplete?.has(id) && event.kind !== 'action.resume') finish('follow-up queued');
       // Delivery belongs to the receipt outbox. Only its SQL transaction can upgrade this to sent.
@@ -433,7 +438,9 @@ export function createBrain(options: BrainOptions) {
       else if (run.inboxEventIds?.includes(id)) finish(backgroundOutreachReceipt('quiet', 'inbox_only'));
       else if (!missingRead && !run.incomplete?.has(id) && told.has(id)) finish(digest ? 'digest sent outreach' : backgroundOutreachReceipt('sent'));
       else if (run.previouslyTold?.has(id)) finish(backgroundOutreachReceipt('quiet', 'covered'));
-      else if (options.isLiveSourceTextUnavailable?.(event)) {
+      else if (unsaved && event.kind !== 'action.resume') {
+        returning.push({ event, held: { reason: unsaved.reason, ...(unsaved.code ? { code: unsaved.code } : {}) } });
+      } else if (options.isLiveSourceTextUnavailable?.(event)) {
         // Transient text cannot be recovered or persisted. Record the gap, never train on it as silence.
         finish('unread:text_unavailable');
       } else if (event.kind === 'action.resume' && (run.incomplete?.has(id) || refusal || reason !== 'covered')) {

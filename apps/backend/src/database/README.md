@@ -28,7 +28,12 @@ and their nested acquisitions share one 90-second budget from the original read
 start; ordinary reads without resume failures retain the 120-second query timeout.
 The marking is at reviewed store call sites, never inferred from SQL text.
 Writes, transactional reads, transaction BEGIN and prepared statements are never
-replayed after execution.
+replayed after execution here. The one write its caller runs again is the PI message
+transaction (`addProactiveMessage`): `comms.ts` reruns it after a deadlock, lock
+time-out, Azure SQL 40197/40501/40613 or a dropped connection, at most three runs,
+and the run and text-hash receipt it reads first finds a commit that a dropped
+connection hid. [`sql-error.ts`](sql-error.ts) decides which errors qualify and
+gives logs a SQL error's number, class, state, line and procedure, never its text.
 Request cancellation and shutdown stop waits immediately. A late acquisition
 is released without executing SQL; late startup connections are closed.
 

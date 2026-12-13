@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { XWatchlist } from '@jarvis/contracts';
+import { sqlErrorFields, type SqlErrorFields } from '../database/sql-error.js';
 import { readBoundedJson } from './sources/bounded-json.js';
 import type { SourceStatus } from './types.js';
 import { desiredWatchRules, managedTag, matchWatchPost, type WatchNotice, type WatchRule } from './x-watch-rules.js';
@@ -81,6 +82,12 @@ export const tiboStreamStates = [
   'daily_cap', 'catchup_completed', 'catchup_failed', 'catchup_aborted', 'catchup_truncated',
 ] as const;
 type State = typeof tiboStreamStates[number];
+/**
+ * Why a checkpoint write failed (#2527): the stream was stopping or reconnecting (`stopped`), the write's own 1.5 s bound ran out
+ * (`timeout`), another process holds the stream (`lease_lost`), or the database refused it (`database`, with its SQL error fields).
+ */
+export const tiboCheckpointCauses = ['stopped', 'timeout', 'lease_lost', 'database'] as const;
+type CheckpointCause = typeof tiboCheckpointCauses[number];
 type StreamSourceStatus = Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
 
 function sourceState(state: State): Omit<StreamSourceStatus, 'observedAt'> | undefined {
@@ -144,7 +151,8 @@ export interface XDailyPosts { utcDay: string; received: number; cap: number }
 const utcDay = (at: Date) => at.toISOString().slice(0, 10);
 const untilNextUtcDay = (at: Date) => Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate() + 1) - at.getTime();
 
-interface StreamFields {
+interface StreamFields extends SqlErrorFields {
+  cause?: CheckpointCause;
   endpoint?: 'rules' | 'stream' | 'recent';
   refusal?: 'connection' | 'request' | 'unknown';
   httpStatus?: number;
@@ -699,8 +707,12 @@ export function createTiboResetStream(options: Options) {
     lastCheckpointWriteMs = now().getTime();
     if (!options.checkpoint) return;
     const checkpoint = retryUntil > now().getTime() ? { ...next, retryAt: new Date(retryUntil).toISOString() } : next;
-    await options.checkpoint.write(checkpoint, AbortSignal.any([signal, AbortSignal.timeout(1_500)]))
-      .catch(() => options.log('checkpoint_error'));
+    const bound = AbortSignal.timeout(1_500);
+    await options.checkpoint.write(checkpoint, AbortSignal.any([signal, bound])).catch((error: unknown) => {
+      const cause: CheckpointCause = error instanceof Error && error.message === 'x_stream_lease_lost' ? 'lease_lost'
+        : signal.aborted ? 'stopped' : bound.aborted ? 'timeout' : 'database';
+      options.log('checkpoint_error', { cause, ...(cause === 'database' ? sqlErrorFields(error) : {}) });
+    });
   }
 
   async function readSettings() {

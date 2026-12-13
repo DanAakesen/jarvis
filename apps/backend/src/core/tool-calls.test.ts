@@ -229,5 +229,15 @@ describe('the result given for a tool that threw something unexpected', () => {
     // A name or code that is not a plain token is dropped rather than logged.
     const odd = Object.assign(new Error('x'), { name: 'Bearer secret value', code: 'has spaces' });
     expect(unexpectedToolFailure(odd, false, 'read').log).toEqual({ failureClass: 'unexpected', effect: 'read' });
+    // A database error adds which SQL Server error it was (#2527), never its message or a parameter.
+    const refused = Object.assign(new Error("Parameter 3 ('@run'): invalid data length, value secret"), {
+      name: 'RequestError', code: 'EREQUEST', number: 8016, class: 16, state: 2, lineNumber: 0, procName: '',
+    });
+    const { log: sqlLog } = unexpectedToolFailure(refused, false, 'action');
+    expect(sqlLog).toEqual({
+      failureClass: 'unexpected', effect: 'action', errorName: 'RequestError', errorCode: 'EREQUEST',
+      sqlNumber: 8016, sqlClass: 16, sqlState: 2, sqlLine: 0,
+    });
+    expect(JSON.stringify(sqlLog)).not.toMatch(/secret|@run/u);
   });
 });

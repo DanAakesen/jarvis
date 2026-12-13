@@ -866,6 +866,31 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(receipt?.evidence).toMatchObject([{ source: 'mail', origin: 'event' }]);
   });
 
+  it('keeps an event whose message could not be saved open when later wakes judge it quiet, and tells the owner after the last try (#2527)', async () => {
+    let down = true;
+    const t = setup({ failBeforeCommit: () => down, decide: async ({ run }) => {
+      if (t.gateway.wakes.length === 1) {
+        // PI chose to tell the owner and the save failed, as message_dan records it.
+        await t.comms.send({ text: 'Dan, meeting 112 moved.', evidence: run.evidence ?? [] }, run, signal()).catch(() => {
+          run.outreachHeld = 'delivery_error';
+          run.holdCode = 'delivery_failed';
+        });
+        return { text: 'Tried.', tools: [{ tool: 'message_dan', outcome: 'error' }] };
+      }
+      down = false;
+      return { text: JSON.stringify({ quiet: { [run.evidence![0]!.ref!]: 'irrelevant' } }) };
+    } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await t.enqueue(event(112));
+    for (let wake = 0; wake < 6; wake += 1) {
+      await t.tick();
+      t.advance(MIN_WAKE_GAP_MS);
+    }
+    expect(t.gateway.wakes).toHaveLength(4);
+    expect(sentToDan(t).map(message => message.text)).toEqual([expect.stringMatching(/^I could not complete my message to you about /u)]);
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['held_notice_sent:delivery_error:delivery_failed']);
+  });
+
   it('sends one notice for a whole batch when the held message named no event, listing three summaries and the rest as a count', async () => {
     const t = setup({ decide: async ({ run }) => {
       run.outreachHeld = 'missing_evidence';
