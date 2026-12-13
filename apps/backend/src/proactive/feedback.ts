@@ -1,16 +1,21 @@
 import type { FeedbackAction } from './store.js';
+import { tomorrowMorningInstant } from './time.js';
 
 export const itemIdPattern = /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/u;
 
 export function itemFeedback(value: unknown, now: Date): { action: FeedbackAction; snoozeUntil?: string } | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const body = value as Record<string, unknown>;
-  if (Object.keys(body).some((key) => !['action', 'snoozeUntil'].includes(key)) ||
+  if (Object.keys(body).some((key) => !['action', 'snoozeUntil', 'preset'].includes(key)) ||
       typeof body.action !== 'string' ||
       !['seen', 'dismiss', 'snooze', 'useful', 'wrong', 'fewer', 'undo_fewer'].includes(body.action)) return undefined;
   if (body.action !== 'snooze') {
-    if (Object.hasOwn(body, 'snoozeUntil')) return undefined;
+    if (Object.hasOwn(body, 'snoozeUntil') || Object.hasOwn(body, 'preset')) return undefined;
     return { action: body.action as Exclude<FeedbackAction, 'snooze'> };
+  }
+  if (Object.hasOwn(body, 'preset')) {
+    if (Object.hasOwn(body, 'snoozeUntil') || body.preset !== 'tomorrow') return undefined;
+    return { action: 'snooze', snoozeUntil: tomorrowMorningInstant(now).toISOString() };
   }
   if (typeof body.snoozeUntil !== 'string' ||
       !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?Z$/u.test(body.snoozeUntil)) return undefined;
