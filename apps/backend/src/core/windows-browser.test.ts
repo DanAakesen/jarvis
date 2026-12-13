@@ -833,7 +833,8 @@ describe('Windows pane operations', () => {
         error instanceof ToolRefusal && /only click links/u.test(error.message));
     expect(panel.mock.calls.filter(([, op]) => op.kind === 'act')).toHaveLength(0);
 
-    // Sharing-ended ToolRefusal mid-task (after an action already ran) stays ToolRefusal, never converted to outcomeUnknown.
+    // Sharing ended mid-task after a real click: the refusal keeps its reason and also says the click already ran, as an
+    // unknown outcome, so nobody repeats the click (#2553).
     let callsAfterAct = 0;
     const endedRequest = {
       ...sharedRequest,
@@ -861,7 +862,8 @@ describe('Windows pane operations', () => {
     await expect(windowsTurn.run(origin, () =>
       postClickAgent.runSharedTask({ goal: 'Click Continue', screenDescription: 'Checkout tab' }, endedRequest, new AbortController().signal)))
       .rejects.toSatisfy((error: unknown) =>
-        error instanceof ToolRefusal && /Sharing ended for this tab/u.test(error.message));
+        error instanceof ToolFailure && error.outcomeUnknown === true &&
+        /^Already ran page actions in the shared internal browser tab, but .*Sharing ended for this tab\. Ask Dan to share the tab again\./u.test(error.message));
   });
 
   it('refuses reading an unshared internal browser tab when no share grant is bound to the turn', async () => {

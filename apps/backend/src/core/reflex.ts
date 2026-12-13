@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
-import type { WorkspaceSnapshot } from '@jarvis/contracts';
+import { workspaceSettingsSections, type WorkspaceSnapshot } from '@jarvis/contracts';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
-import { isWorkspaceReflexOperation } from './workspace-commands.js';
+import { isWorkspaceFastPathOperation } from './workspace-commands.js';
+import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
 import {
+  isJevFailure,
   jevChoiceConfidenceThreshold,
   jevFailureFromStatus,
   reflexAddressedThreshold,
@@ -15,6 +17,7 @@ import {
 } from './jev.js';
 import type { DecisionProviderId, DecisionTarget, DecisionTargetResolver } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
+import { sharedVoiceTab, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 
 const requestTimeoutMs = 1_200;
 const maxResponseBytes = 256 * 1024;
@@ -142,10 +145,26 @@ export async function findChatReflexReplay(
   const entry = chatReflexFlights.get(messageId);
   if (!entry) return null;
   const action = await entry.result;
-  if (!action || action.tool !== tool ||
-      action.argumentsFingerprint !== fingerprintArguments(replayArguments(tool, arguments_))) return null;
-  return { tool: action.tool, result: action.result, outcome: action.outcome, note: action.note };
+  if (!action) return null;
+  if (action.tool === tool &&
+      action.argumentsFingerprint === fingerprintArguments(replayArguments(tool, arguments_))) {
+    return { tool: action.tool, result: action.result, outcome: action.outcome, note: action.note };
+  }
+  // Browser work the fast path already did, or may have done, for this message is not run again with other arguments:
+  // the caller gets that receipt instead. Only a read-only look at the page still runs.
+  if (browserTools.has(tool) && browserTools.has(action.tool) && action.outcome !== 'refused' &&
+      record(arguments_)?.mode !== 'observe') {
+    return {
+      tool,
+      outcome: 'refused',
+      result: { refused: `Not repeated: the fast path already ran ${action.tool} for this message (${action.outcome}).`, fastPath: { outcome: action.outcome, result: action.result } },
+      note: `Not repeated, so nothing new was done by this call. ${action.note} Tell Dan this outcome; if it is not confirmed, say so and ask before trying again.`,
+    };
+  }
+  return null;
 }
+
+const browserTools = new Set(['browser_do', 'browser_do_shared']);
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -231,7 +250,8 @@ export function createJevReflexClassifier(
 
       const choices: Record<string, string> = { main_agent: 'Use the main Jarvis agent.' };
       for (const target of targets) {
-        choices[target.choice] = `${target.description ?? target.tool.name} with arguments ${JSON.stringify(target.arguments)}`;
+        // The command ID is minted per choice and means nothing to Decision; leave it out of every choice.
+        choices[target.choice] = `${target.description ?? target.tool.name} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`;
       }
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       const questions: Record<string, unknown> = {
@@ -250,12 +270,12 @@ export function createJevReflexClassifier(
         },
         target: {
           type: 'choice',
-          instructions: 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request.',
+          instructions: 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. For an ordinal such as "the second one", count only the listed items with the requested action, as their descriptions number them; if the reference is ambiguous, use main_agent.',
           criteria: choices,
         },
         needs_confirmation: {
           type: 'noul',
-          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel is reversible UI state and needs no confirmation.',
+          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, and opening, selecting or resuming an item its screen lists are reversible UI state and need no confirmation.',
         },
       };
       if (context) {
@@ -437,7 +457,7 @@ export async function executeReflexAction(
     request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
   );
   try {
-    const execute = () => target.tool.execute(target.arguments, request, signal);
+    const execute = () => runFastPathToolCall(request, () => target.tool.execute(target.arguments, request, signal));
     result = /^[1-9][0-9]{0,18}$/u.test(messageId) &&
         BigInt(messageId) <= 9223372036854775807n
       ? await withConfirmationTurn(messageId, execute)
@@ -631,16 +651,33 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
       clearTimeout(timeout);
     }
   }
-  return createReflexTargets(request.server.jarvisTools.list(), taskIds, browserGoal, workspace);
+  const origin = windowsTurn.getStore();
+  const windows = origin !== undefined && origin.ownerId === request.principal?.objectId;
+  // On Windows the internal browser can only act without a url in a tab shared with this turn; anything else needs PI.
+  const browserTarget = !windows || request.sharedScreenContext?.windowsTab !== undefined;
+  return createReflexTargets(
+    request.server.jarvisTools.list(), taskIds, browserTarget ? browserGoal : undefined, workspace,
+    requestedAppName(browserGoal),
+    windows ? { windows: true, health: request.server.jarvisTools.get('health_query')?.moduleId === 'health' } : undefined,
+  );
 }
 
 export function workspaceReflexSafe(target: ReflexTarget): boolean {
-  return target.tool.name === 'workspace_command' && isWorkspaceReflexOperation(target.arguments);
+  return target.tool.name === 'workspace_command' && isWorkspaceFastPathOperation(target.arguments);
 }
+
+export interface WindowsReflexOptions {
+  readonly windows: true;
+  /** Health is a page only when its module is enabled. */
+  readonly health?: boolean;
+}
+
+const windowsNavigationPages = ['home', 'factory', 'settings', 'usage', 'notes', 'knowledge', 'workspaces', 'status'] as const;
 
 export function createWorkspaceReflexTargets(
   tool: RegisteredTool,
   snapshot: WorkspaceSnapshot,
+  windows?: WindowsReflexOptions,
 ): ReflexTarget[] {
   const targets: ReflexTarget[] = [];
   const add = (description: string, arguments_: Record<string, unknown>) => {
@@ -664,6 +701,31 @@ export function createWorkspaceReflexTargets(
   for (const action of ['open', 'close']) {
     add(`${action} the Jarvis context panel`, { operation: 'context-panel', action });
   }
+  if (!windows) return targets;
+  // App page navigation and the items the focused Windows surface advertises (#2553). Decision may only pick one of these.
+  for (const page of [...windowsNavigationPages, ...(windows.health ? ['health'] : [])]) {
+    add(`go to the Jarvis ${page} page`, { operation: 'navigate', page });
+  }
+  for (const section of workspaceSettingsSections) {
+    add(`go to the ${section} section of Jarvis settings`, { operation: 'navigate', page: 'settings', section });
+  }
+  const context = snapshot.controlContext;
+  if (context) {
+    // Ordinals count only the entries offering the same action, in the order given: on Tasks the scope choices (select)
+    // come before the rows (open), so "the second one" is the second row that can be opened. Decision does the
+    // understanding; these descriptions only state the order.
+    const describe = (list: 'visible' | 'recent', entries: typeof context.targets) => {
+      for (const action of ['open', 'select', 'resume'] as const) {
+        const offering = entries.filter(({ actions }) => actions.includes(action));
+        offering.forEach(({ ref, label }, index) => {
+          add(`${action} ${JSON.stringify(label)} on the ${context.surface} screen: ${list} item ${index + 1} of the ${offering.length} ${list} items that can be ${action === 'open' ? 'opened' : action === 'select' ? 'selected' : 'resumed'}${list === 'recent' ? ', most recent first' : ', in display order'}`,
+            { operation: 'control', revision: context.revision, ref, action });
+        });
+      }
+    };
+    describe('visible', context.targets);
+    describe('recent', context.recent);
+  }
   return targets;
 }
 
@@ -673,11 +735,12 @@ export function createReflexTargets(
   browserGoal?: string,
   workspace?: WorkspaceSnapshot,
   appName = requestedAppName(browserGoal),
+  windows?: WindowsReflexOptions,
 ): ReflexTarget[] {
   const targets: ReflexTarget[] = [];
   for (const tool of tools) {
     if (tool.name === 'workspace_command' && workspace) {
-      targets.push(...createWorkspaceReflexTargets(tool, workspace));
+      targets.push(...createWorkspaceReflexTargets(tool, workspace, windows));
       continue;
     }
     if (tool.name === 'pc_open') {
@@ -763,4 +826,132 @@ export function createBrowserUrlTargets(tool: RegisteredTool | undefined, text: 
     tool,
     arguments: { target: 'url', value: `https://${domain}/` },
   }];
+}
+
+async function raceWithAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  if (signal.aborted) return undefined;
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<undefined>((resolve) => {
+    onAbort = () => resolve(undefined);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([operation, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+export interface ReflexTurnOptions {
+  readonly source: 'chat' | 'voice-final';
+  /** How long target building and the decision may take; the action itself runs to its own receipt. */
+  readonly budgetMs: number;
+  readonly onLatency?: (phase: 'reflex_targets' | 'jev', startedAt: number) => void;
+}
+
+/**
+ * The Decision fast path for one owner message, shared by Chat and Voice: build the safe targets, ask Decision for one,
+ * and run it only when every check passes. Best effort: any failure returns null and PI handles the message as usual.
+ */
+export async function runReflexTurn(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  text: string,
+  messageId: string,
+  signal: AbortSignal,
+  options: ReflexTurnOptions,
+): Promise<ReflexActionResult | null> {
+  const budgetController = new AbortController();
+  const timeout = setTimeout(() => budgetController.abort(), options.budgetMs);
+  const classificationSignal = AbortSignal.any([signal, budgetController.signal]);
+  const startedAt = performance.now();
+  let attempted = false;
+  let classification: ReflexClassification | null = null;
+  let action: ReflexActionResult | null = null;
+  let failureReason: string | undefined;
+  let failedProvider: DecisionProviderId | undefined;
+  try {
+    const targetsStartedAt = performance.now();
+    let targets: ReflexTarget[];
+    try {
+      const resolvedTargets = await raceWithAbort(reflexTargets(request, text), classificationSignal);
+      if (resolvedTargets === undefined) return null;
+      targets = resolvedTargets;
+    } finally {
+      options.onLatency?.('reflex_targets', targetsStartedAt);
+    }
+    if (classificationSignal.aborted) return null;
+
+    const jevStartedAt = performance.now();
+    attempted = true;
+    try {
+      const result = await raceWithAbort(
+        classifier.classify(text, targets, classificationSignal),
+        classificationSignal,
+      );
+      if (result === undefined) return null;
+      if (isJevFailure(result)) {
+        failureReason = result.failure;
+        failedProvider = result.provider;
+      } else classification = result;
+    } finally {
+      options.onLatency?.('jev', jevStartedAt);
+    }
+    if (classificationSignal.aborted) return null;
+    action = await executeReflexAction(classification, request, messageId, signal);
+    return action;
+  } catch {
+    // Reflex is best effort; the agent stream owns the response.
+    return null;
+  } finally {
+    if (attempted) {
+      logReflexDecision(request, classification, options.source, startedAt, classificationSignal, action, failureReason, failedProvider);
+    }
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * The Voice side of the Windows fast path: the same Decision targets and checks as Chat, started as soon as the owner's
+ * message is stored. The PI turn waits for the returned note. A tab shared with the call is the turn's shared tab, as it
+ * is for PI's own tool calls.
+ */
+export function startWindowsVoiceFastPath(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  text: string,
+  messageId: string,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  const finish = registerChatReflex(messageId);
+  const shared = sharedVoiceTab(origin);
+  const turnRequest = shared
+    ? Object.assign(Object.create(request) as FastifyRequest, { requireSharedScreenContext: true, sharedScreenContext: shared })
+    : request;
+  const run = windowsTurn.run(origin, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
+    source: 'voice-final', budgetMs: windowsReflexBudgetMs,
+  }));
+  void run.then(finish, () => finish(null));
+  return run.then(reflexTurnNote, () => undefined);
+}
+
+/** On Windows the turn waits for the fast path, which then also covers the Decision provider's own 1.2 s timeout. */
+export const windowsReflexBudgetMs = 1_500;
+
+/**
+ * The trusted note PI gets when the fast path already acted on this message, so it reports that outcome instead of
+ * repeating it. A refusal did nothing, so PI simply handles the message.
+ */
+export function reflexTurnNote(action: ReflexActionResult | null): string | undefined {
+  if (!action) return undefined;
+  if (action.outcome === 'refused') {
+    // A browser refusal can come after the page was already opened, so PI hears it rather than starting over blind.
+    if (!browserTools.has(action.tool)) return undefined;
+    return `[The fast decision path tried ${action.tool} for this message and it was refused: ${action.note} ` +
+      'Do not repeat the same browser work blindly; check the page or ask Dan before trying again.]';
+  }
+  return `[Already acted on for this message by the fast decision path, before this turn: ${action.note} ` +
+    'Do not repeat it or redo it another way. Tell Dan the outcome as the receipt states it, and only handle any part of his request it did not cover. ' +
+    'If the outcome is not confirmed, say so and check before retrying.]';
 }

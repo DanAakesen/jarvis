@@ -120,7 +120,7 @@ const events = new Set([
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
-  'pc_act.step', 'browser_do.verification_failed',
+  'pc_act.step', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
   'reflex.decision',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
@@ -1064,6 +1064,15 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['click', 'type', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
       .includes(String(input.action))) fields.action = input.action;
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
+  }
+  if (input.msg === 'browser_do.opened_unverified' || input.msg === 'browser_do.open_receipt') {
+    if (input.msg === 'browser_do.opened_unverified' && input.reason === 'decision_unavailable') {
+      fields.reason = input.reason;
+    }
+    if (input.msg === 'browser_do.open_receipt' && ['unconfirmed', 'mismatched'].includes(String(input.receipt))) {
+      fields.receipt = input.receipt;
+    }
+    if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
   }
   if (input.msg === 'browser_do.verification_failed') {
     if (typeof input.reason === 'string' && browserVerificationReasons.has(input.reason)) fields.reason = input.reason;

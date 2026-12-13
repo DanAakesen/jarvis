@@ -24,6 +24,8 @@ export interface PiVoiceTurn {
   readonly proactiveContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
+  /** The Windows Decision fast path for this message; PI starts once it settles and is told what it already did. */
+  readonly fastPath?: Promise<string | undefined>;
   readonly visualContext?: import('../core/visual-context.js').VisualContext;
   /** `performance.now()` when the final transcript arrived, so the log can say how long Dan waited. */
   readonly startedAt: number;
@@ -116,6 +118,14 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     let reply: string | undefined;
     try {
       signal.throwIfAborted();
+      const fastPathNote = turn.fastPath ? await Promise.race([
+        turn.fastPath.catch(() => undefined),
+        new Promise<never>((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+      ]) : undefined;
+      signal.throwIfAborted();
       let partial = '';
       for await (const chunk of options.agent.stream({
         messageId: turn.messageId, requestId, sessionId: turn.sessionId, text: turn.text, channel: 'voice', deadlineAt,
@@ -123,6 +133,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
         ...(turn.visualContext ? {visualContext:turn.visualContext} : {}),
         ...(turn.windowsOrigin?.grant ? { windowsVoiceTabShared: true } : {}),
         ...(turn.windowsOrigin ? { windowsSurface: turn.windowsOrigin.surface } : {}),
+        ...(fastPathNote ? { fastPathNote } : {}),
         ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
         ...(options.tool ? { onToolActivity } : {}),
         onTurnDeadline(text) {
