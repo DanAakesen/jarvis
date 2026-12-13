@@ -15,7 +15,7 @@ import {
   isUpcomingEvent,
   mirrorResponseStatus,
   mirrorVisibilityField,
-  readWorkMirrorSettingsSafe,
+  readWorkMirrorSettings,
   isWorkMirrorEligibleEvent,
   isWorkMirrorOptedOut,
   mirrorEmailHash,
@@ -26,6 +26,7 @@ import {
   type MirrorEmails,
 } from '../../google/calendar-mirror.js';
 import { gmailHeaders } from '../../google/tools.js';
+import { calendarRef, discoverCalendars, isStaleCalendar, occurrenceKey, type PersonalCalendar } from '../sources/calendar-reader.js';
 import { cleanSourceText } from '../sources/shared.js';
 import { decodeHeaderWords } from '../sources/mail.js';
 import { contentField, EVENT_CONTENT_KEY, EVENT_CONTENT_MAX_BYTES, eventContent } from './content.js';
@@ -231,22 +232,21 @@ export function createGoogleChanges(options: {
     }
   }
 
-  async function calendar(get: Get, account: string, generation: string, signal: AbortSignal) {
-    const stream = hash(['calendar', account, 'primary', generation]);
-    const mirror = await readWorkMirrorSettingsSafe(options.settingsStore, () => {
-      options.warn('calendar', 'work_mirror_settings_read_failed');
-    });
-    const mirrorEmail = mirror.email;
+  async function calendar(collection: PersonalCalendar, account: string, generation: string, signal: AbortSignal,
+    mirror: Awaited<ReturnType<typeof readWorkMirrorSettings>>, emitted: Set<string>) {
+    if (!collection.changes) throw new Error('Missing calendar change reader');
+    const stream = hash(['calendar', account, collection.key, generation]);
+    const mirrorEmail = collection.key === 'primary' ? mirror.email : undefined;
     const addressHash = mirrorEmail && mirrorEmailHash(mirrorEmail);
     const timeZone = options.timeZone ?? 'Europe/Copenhagen';
     let { position, revision } = await store.read(stream);
     for (let page = 0; page < 4; page++) {
       const params = new URLSearchParams({ singleEvents: 'false', showDeleted: 'true', maxResults: '250',
-        fields: 'nextPageToken,nextSyncToken,items(id,etag,summary,start,end,status,eventType,location,updated,recurringEventId,originalStartTime,description,hangoutLink,conferenceData(entryPoints(uri)),attendees,organizer(self),transparency,visibility,recurrence,extendedProperties(private))' });
+        fields: 'nextPageToken,nextSyncToken,items(id,iCalUID,etag,summary,start,end,status,eventType,location,updated,recurringEventId,originalStartTime,description,hangoutLink,conferenceData(entryPoints(uri)),attendees,organizer(self),transparency,visibility,recurrence,extendedProperties(private))' });
       if (position.token) params.set('syncToken', position.token);
       if (position.page) params.set('pageToken', position.page);
       let payload: Row;
-      try { payload = await get('/calendars/primary/events?' + params); }
+      try { payload = await collection.changes(params); }
       catch (error) {
         if (!status(error, 410)) throw error;
         if (await store.commit(stream, revision, { baseline: true }, new Map(), true)) options.warn('calendar', 'cursor_expired');
@@ -324,9 +324,13 @@ export function createGoogleChanges(options: {
           const signals = {
             ownerDirect: true,
             ...(start ? { subjectAt: new Date(start) } : {}),
-            ...(typeof event.recurringEventId === 'string' && event.recurringEventId ? { group: groupKey(event.recurringEventId) } : {}),
+            ...(typeof event.recurringEventId === 'string' && event.recurringEventId ? { group: groupKey(calendarRef(collection.key, event.recurringEventId)) } : {}),
           };
-          if (!echo || (!mirrorChanged && !mirrorDeclined)) {
+          // Copies have different provider IDs and versions. Advance both cursors, but offer
+          // an identical change only once in this poll. A silent refresh never hides a real edit.
+          const uid = occurrenceKey(event);
+          const copy = uid && !echo ? hash([uid, kind, shown, snapshot.fingerprint]) : undefined;
+          if ((!copy || !emitted.has(copy)) && (!echo || (!mirrorChanged && !mirrorDeclined))) {
             const content = eventContent(
               `Change: ${kind.slice(6)}`, contentField('Title', title, 140),
               start ? `Starts: ${start}` : undefined, end ? `Ends: ${end}` : undefined,
@@ -334,13 +338,15 @@ export function createGoogleChanges(options: {
               moved && previous.location !== location ? contentField('Place', location, 100) : undefined,
             );
             const contentPart = content ? { [EVENT_CONTENT_KEY]: content } : {};
-            const detail = { eventId: id, ...shown, ...contentPart,
+            const eventId = calendarRef(collection.key, id);
+            const detail = { eventId, ...shown, ...contentPart,
               ...(moved ? { previousStart: previous.start ?? null, previousEnd: previous.end ?? null, previousLocation: previous.location ?? null } : {}) };
             await sink.enqueue({ source: 'calendar', kind, dedupeKey: 'calendar:' + key, material: key,
               summary: cleanSourceText(`Calendar ${kind.slice(6)}: ${title}${start ? ' · ' + start : ''}`, 360),
-              detail: Buffer.byteLength(JSON.stringify(detail)) <= EVENT_DETAIL_MAX_BYTES ? detail : { eventId: id, start, end, ...contentPart },
+              detail: Buffer.byteLength(JSON.stringify(detail)) <= EVENT_DETAIL_MAX_BYTES ? detail : { eventId, start, end, ...contentPart },
               occurredAt: options.now(), ...(echo ? { baseline: true } : {}),
               signals });
+            if (copy) emitted.add(copy);
           }
           if (mirrorDeclined) {
             const declineKey = hash([stream, id, version, 'work_declined']);
@@ -383,6 +389,28 @@ export function createGoogleChanges(options: {
     if (source === 'mail') return mail(session.get, generation);
     const account = session.grantKey;
     if (!account) throw new Error('Missing Google Calendar grant identity');
-    await calendar(session.get, account, generation, signal);
+    const mirror = await readWorkMirrorSettings(options.settingsStore);
+    const { calendars } = await discoverCalendars(options.google, signal, mirror.guardEmails, session.get);
+    options.google.calendarCounts?.({ calendarsTried: calendars.length });
+    const emitted = new Set<string>();
+    let failures = 0;
+    let failure: GoogleApiError | undefined;
+    for (const collection of calendars) {
+      try {
+        await calendar(collection, account, generation, signal, mirror, emitted);
+      } catch (error) {
+        if (isStaleCalendar(collection, error)) {
+          options.google.calendarCounts?.({ calendarsSkipped: 1 });
+          continue;
+        }
+        if (error instanceof GoogleApiError) failure ??= error;
+        failures++;
+        if (signal.aborted) break;
+      }
+    }
+    if (failures) {
+      options.google.calendarCounts?.({ incompleteReads: failures });
+      throw failure ?? new Error('Incomplete calendar sync');
+    }
   };
 }

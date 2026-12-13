@@ -5,6 +5,7 @@ import type { XWatchlist } from '@jarvis/contracts';
 import {
   budgetState, canRunWithinBudget, effectiveProactiveBudget,
 } from '../../proactive/budget.js';
+import { calendarDiscovery } from '../../proactive/sources/calendar-reader.js';
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
 import { digestWindow, nextDigestAt } from '../../proactive/events/digest.js';
 import {
@@ -1414,7 +1415,7 @@ export function createBrain(options: BrainOptions) {
       return;
     }
     scheduledActive = true;
-    try { await runScheduledOnce(claim, signal); }
+    try { await calendarDiscovery.run({}, runScheduledOnce, claim, signal); }
     finally { scheduledActive = false; }
   }
 
@@ -1452,7 +1453,7 @@ export function createBrain(options: BrainOptions) {
         return Promise.resolve({ outcome: 'idle', claimed: 0 });
       }
       if (nextWorkAt !== null && nextWorkAt <= current) nextWorkAt = null;
-      running = runTick(signal).then(async (tick): Promise<BrainTick> => {
+      running = calendarDiscovery.run({}, runTick, signal).then(async (tick): Promise<BrainTick> => {
         // Another wake may have replaced a later deadline; read the queue again so no event is lost. Blocked outcomes keep their own deadline.
         if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'daily_budget', 'waiting'].includes(tick.outcome)) {
           const due = await queue.nextDueAt().catch(() => null);

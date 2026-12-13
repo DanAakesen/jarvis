@@ -34,6 +34,8 @@ export interface GoogleReadSession {
 }
 
 export interface GoogleApiClient {
+  readonly calendarProviders?: readonly import('../proactive/sources/calendar-reader.js').CalendarProvider[];
+  readonly calendarCounts?: (counts: import('../proactive/sources/calendar-reader.js').CalendarCounts) => void;
   openReadSession?(api: GoogleApi, signal: AbortSignal): Promise<GoogleReadSession>;
   request(api: GoogleApi, path: string, options: GoogleApiRequest): Promise<Record<string, unknown>>;
   /** A file's bytes (a media download or an export), at most `maxBytes`; a larger file fails with reason `too-large`. */

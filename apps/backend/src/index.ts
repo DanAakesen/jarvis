@@ -181,7 +181,7 @@ import { BudgetCheckError, createArmBudgetReader, startBudgetAlertMonitor } from
 import { createAzureCostReader } from './operations/azure-cost.js';
 import { createGitHubBillingReader } from './operations/github-billing.js';
 import { createUsageBilling } from './core/usage-billing.js';
-import { createGoogleApiClient } from './google/api-client.js';
+import { createGoogleApiClient, type GoogleApiClient } from './google/api-client.js';
 import { createWorkCalendarMirrorRunner, workMirrorNeedsBackfill } from './google/calendar-mirror.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
 import { createGoogleModule } from './google/tools.js';
@@ -454,8 +454,9 @@ try {
       }),
     })
     : undefined;
-  const googleApiClient = rawGoogleApiClient
-    ? withCalendarWriteSignal(rawGoogleApiClient, () => triggerEventAlertPlanning())
+  const googleApiClient: GoogleApiClient | undefined = rawGoogleApiClient
+    ? { ...withCalendarWriteSignal(rawGoogleApiClient, () => triggerEventAlertPlanning()),
+        calendarCounts: counts => logger.info(counts, 'calendar.personal') }
     : undefined;
   const googleModule = googleApiClient
     ? createGoogleModule(googleApiClient, {

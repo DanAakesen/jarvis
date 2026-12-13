@@ -38,6 +38,9 @@ const event = (id: string, summary: string | undefined, from: string, to: string
  */
 function scriptedGoogle(options: {
   events?: Json[];
+  calendarProviders?: GoogleApiClient['calendarProviders'];
+  calendars?: Json[];
+  secondary?: Json[];
   calendarPage?: (query: URLSearchParams) => Json;
   fail?: (call: Call, nth: number) => GoogleApiError | undefined;
   normalizeCalendarWrite?: (event: Json) => Json;
@@ -45,11 +48,19 @@ function scriptedGoogle(options: {
   const events = options.events ?? [];
   const calls: Call[] = [];
   const client: GoogleApiClient = {
+    calendarProviders: options.calendarProviders ?? [],
     async request(_api, path, { method = 'GET', ifMatch, body }) {
       const call = { method, path: path.split('?')[0]!, sendUpdates: new URLSearchParams(path.split('?')[1] ?? '').get('sendUpdates'), ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) };
       calls.push(call);
       const failure = options.fail?.(call, calls.filter((other) => other.method === method && other.path === call.path).length);
       if (failure) throw failure;
+      if (call.path === '/users/me/calendarList') return { items: options.calendars ?? [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] };
+      if (call.path.startsWith('/calendars/fixture%40group.calendar.google.com/events')) {
+        const rows = options.secondary ?? [];
+        if (path.includes('privateExtendedProperty')) return { items: [] };
+        if (call.path.endsWith('/events')) return { items: rows };
+        return rows.find(row => call.path.endsWith('/' + String(row.id)))!;
+      }
       if (method === 'POST' && call.path === '/calendars/primary/events' && call.body && typeof call.body === 'object') {
         const normalized = options.normalizeCalendarWrite?.(call.body as Json) ?? { id: `created-${calls.length}`, ...(call.body as Json) };
         const inserted = { ...normalized, etag: '"written-v1"' } as Json;
@@ -107,6 +118,91 @@ function calendarPages(pages: Json[][]) {
     return { items: pages[index], ...(index + 1 < pages.length ? { nextPageToken: String(index + 1) } : {}) };
   };
 }
+
+describe('personal calendar coverage', () => {
+  const calendars = [
+    { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+    { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' },
+    { id: 'fixture.shared@gmail.com', accessRole: 'reader' },
+    { id: 'shared@group.calendar.google.com', dataOwner: 'fixture.shared@gmail.com', accessRole: 'owner' },
+    { id: 'work@example.test', accessRole: 'owner' },
+    { id: 'feed@import.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'owner' },
+    { id: 'unknown@group.calendar.google.com', accessRole: 'writer' },
+    { id: 'team@group.calendar.google.com', dataOwner: 'work@example.test', accessRole: 'owner' },
+  ];
+  const booking = { subject: 'Workshop', startDateTime: '2026-11-23T09:00:00Z', endDateTime: '2026-11-23T11:00:00Z' };
+  const slot = { startDateTime: booking.startDateTime, endDateTime: booking.endDateTime, durationMinutes: 30 };
+
+  it('checks an owned secondary booking but never queries another person’s primary or group, work, feeds or unverified calendars', async () => {
+    const secondary = [event('visit', booking.subject, '10:00', '12:00')];
+    const { call, calls } = tools({ calendars, secondary });
+    expect(await call('calendar_create_event', booking, null, 'wake')).toMatchObject({ outcome: 'refused',
+      result: { refused: expect.stringContaining('already on the calendar') } });
+    const agenda = await call('calendar_today_agenda', {});
+    const id = (agenda.result as { events: Json[] }).events[0]!.id;
+    expect(id).toMatch(/^pc_/u);
+    expect(await call('calendar_list_events', { eventId: id })).toMatchObject({ result: { event: { id, subject: booking.subject } } });
+    expect(await call('calendar_next_event', {})).toMatchObject({ result: { event: { id } } });
+    expect(await call('calendar_find_free_slots', slot)).toMatchObject({ result: { slots: [] } });
+    expect(calls.every(c => /^\/(?:users\/me\/calendarList|calendars\/(?:primary|fixture%40group.calendar.google.com)\/events)/u.test(c.path))).toBe(true);
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it.each([403, 404])('skips a stale secondary calendar (%i) and still writes the missing event to primary', async status => {
+    const failure = new GoogleApiError(status === 403 ? 'forbidden' : 'not-found', status);
+    const { call, calls } = tools({ calendars, fail: c => c.path.includes('fixture%40') ? failure : undefined });
+    expect(await call('calendar_create_event', booking, null, 'wake')).toMatchObject({ result: { status: 'completed' } });
+    expect(calls.some(c => c.path.includes('fixture%40'))).toBe(true);
+    expect(writes(calls).map(c => c.path)).toEqual(['/calendars/primary/events']);
+  });
+
+  it('skips a zero-length event without losing the rest of the agenda', async () => {
+    const { call } = tools({ events: [event('point', 'Marker', '09:00', '09:00'), event('visit', 'Visit', '10:00', '12:00')] });
+    expect(await call('calendar_today_agenda', {})).toMatchObject({ result: { events: [{ id: 'visit' }] } });
+  });
+
+  it('uses primary silently for an unverified owner but cannot establish free time after a temporary list failure', async () => {
+    const { call, calls } = tools({ calendars: [{ ...calendars[0], id: 'owner@example.test' }, ...calendars.slice(1)],
+      fail: (c, nth) => c.path === '/users/me/calendarList' && nth === 2 ? throttled() : undefined });
+    expect(await call('calendar_find_free_slots', slot)).toEqual(await tools().call('calendar_find_free_slots', slot));
+    expect(await call('calendar_find_free_slots', slot)).toMatchObject({ outcome: 'error', result: { error: expect.stringContaining('incomplete') } });
+    expect(calls.filter(c => c.path.includes('/events')).map(c => c.path)).toEqual(['/calendars/primary/events']);
+  });
+
+  it('leaves a failed read retryable and adds only the missing leg beside a free drive on a second provider', async () => {
+    let incomplete = true;
+    const drive = event('owner-leg', 'Drive Origin → Destination', '09:15', '10:00', { transparency: 'transparent' });
+    const { call, calls } = tools({ calendarProviders: [
+      { discover: async () => ({ state: 'not_connected' }) },
+      { discover: async () => ({ state: 'connected', calendars: () => [{
+        key: 'other:shared', exact: async id => id === drive.id ? drive : undefined,
+        range: async () => ({ events: [drive], incomplete, truncated: false }),
+      }] }) },
+    ] });
+    const there = { from: 'Origin', to: 'Destination', summary: 'Outbound estimate',
+      startDateTime: '2026-11-23T08:00:00Z', endDateTime: booking.startDateTime };
+    const plan = { ...booking, location: 'Destination', mailThreadId: 'confirmation',
+      journey: { there, back: { from: there.to, to: there.from, summary: 'Return estimate',
+        startDateTime: booking.endDateTime, endDateTime: '2026-11-23T12:00:00Z' } } };
+    const create = (wake: string) => call('calendar_create_event', plan, null, wake);
+    expect(await create('wake-1')).toMatchObject({ outcome: 'error', result: { error: expect.stringContaining('incomplete') } });
+    expect(await call('calendar_find_free_slots', slot)).toMatchObject({ outcome: 'error' });
+    expect(writes(calls)).toEqual([]);
+    incomplete = false;
+    const lists = () => calls.filter(c => c.path === '/users/me/calendarList').length;
+    const before = lists();
+    const added = await create('wake-1');
+    expect(lists() - before).toBe(1);
+    expect(added).toMatchObject({ result: { journey: { there: 'covered', back: 'added' }, retryJourney: false } });
+    expect(receiptOutcome(declared('calendar_create_event'), plan, added.result)).toMatchObject({
+      kind: 'changed', confirmation: expect.stringContaining('return travel added'),
+    });
+    expect(receiptOutcome(declared('calendar_create_event'), plan, (await create('wake-3')).result)).toEqual({ kind: 'unchanged' });
+    expect(writes(calls).map(c => [c.path, (c.body as Json).summary])).toEqual([
+      ['/calendars/primary/events', 'Workshop'], ['/calendars/primary/events', 'Return estimate'],
+    ]);
+  });
+});
 
 describe('bounded calendar pagination', () => {
   const meeting = (id: string) => event(id, id, '14:00', '15:00');

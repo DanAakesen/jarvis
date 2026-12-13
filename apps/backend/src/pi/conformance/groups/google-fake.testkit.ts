@@ -420,6 +420,7 @@ export function createFakeGoogle(runtime: FakeGoogleRuntime): FakeGoogle {
   }
 
   function calendar(method: string, url: URL, body: unknown): Response {
+    if (method === 'GET' && url.pathname === '/calendar/v3/users/me/calendarList') return json(200, { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] });
     const collection = /^\/calendar\/v3\/calendars\/([^/]+)\/events$/u.exec(url.pathname);
     const single = /^\/calendar\/v3\/calendars\/([^/]+)\/events\/([^/]+)$/u.exec(url.pathname);
     const calendarId = decodeURIComponent((collection ?? single)?.[1] ?? '');

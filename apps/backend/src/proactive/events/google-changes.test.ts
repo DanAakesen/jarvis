@@ -11,7 +11,8 @@ import type { SettingsStore } from '../../core/settings.js';
 import { mirrorEmailHash, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../../google/calendar-mirror.js';
 import { workDeclinedRule } from '../../pi/brain/wake.js';
 
-function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<string, unknown>>) {
+const primary = { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' };
+function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<string, unknown>>, calendars: Record<string, unknown>[] = [primary]) {
   const positions = new Map<string, { revision: number; position: GoogleChangePosition }>();
   const items = new Map<string, Map<string, GoogleChangeSnapshot>>();
   const store: GoogleChangeStore = {
@@ -29,13 +30,31 @@ function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<st
   const events: ProactiveEventInput[] = [];
   const enqueue = vi.fn(async (e: ProactiveEventInput) => { events.push(e); });
   const warn = vi.fn();
-  const google = { async openReadSession() { return { cacheKey: 'fixture', grantKey: 'fixture-grant', get: async (path: string) => get(new URL(path, 'https://example.test')) }; },
+  const google = { async openReadSession() { return { cacheKey: 'fixture', grantKey: 'fixture-grant', get: async (path: string) =>
+    path.startsWith('/users/me/calendarList?') ? { items: calendars } : get(new URL(path, 'https://example.test')) }; },
     request: async (_api: string, path: string) => get(new URL(path, 'https://example.test')) };
   const options = { store, google, sink: { enqueue }, now: () => new Date('2026-12-07T12:00Z'), warn };
   return { positions, items, events, warn, enqueue, google, poll: (source: 'mail' | 'calendar') =>
     createGoogleChanges(options)(source, 'initial', new AbortController().signal) };
 }
 describe('Google proactive synchronization', () => {
+  it('keeps separate checkpoints, coalesces a copied change and qualifies secondary IDs', async () => {
+    const f = fixture(path => {
+      const secondary = !path.pathname.includes('/primary/');
+      const cursor = secondary ? 'other' : 'main';
+      const sync = path.searchParams.get('syncToken');
+      if (sync) expect(sync).toBe(cursor);
+      return { nextSyncToken: cursor, items: sync ? [
+        { id: cursor, iCalUID: 'copied', etag: cursor, summary: 'Shared appointment' },
+        ...(secondary ? [{ id: 'same', etag: 'v1', summary: 'Visit' }] : []),
+      ] : [] };
+    }, [primary, { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' }]);
+    await f.poll('calendar');
+    await f.poll('calendar');
+    expect(f.positions.size).toBe(2);
+    expect(f.events.map(e => e.detail?.eventId)).toEqual(['main', expect.stringMatching(/^pc_.*_same$/u)]);
+  });
+
   it('pins primary sync to the same grant across token expiry and isolates a reconnected account', async () => {
     let ms = 0;
     let grant = 'first-account-fixture';
@@ -166,7 +185,7 @@ describe('Google proactive synchronization', () => {
     expect(f.events.filter(e => e.kind === 'message.new').every(e => e.signals?.group === groupKey('t'))).toBe(true);
   });
 
-  it('only reads primary calendar changes, including future moves and sparse cancellations', async () => {
+  it('reads primary calendar changes, including future moves and sparse cancellations', async () => {
     let invalid = false;
     const requested: string[] = [];
     const f = fixture(path => {
@@ -348,6 +367,7 @@ describe('Google proactive synchronization', () => {
           cacheKey: 'fixture',
           grantKey: 'fixture-grant',
           get: async (path: string) => {
+            if (path.startsWith('/users/me/calendarList?')) throw new GoogleApiError('forbidden', 403);
             syncFields = new URL('https://g.test' + path).searchParams.get('fields') ?? '';
             return syncResponses[step++]!;
           },

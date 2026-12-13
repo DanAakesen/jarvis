@@ -501,10 +501,16 @@ describe('PI MCP server', () => {
   });
 
   it('reads the changed Gmail thread and primary calendar event through the regular background tool door', async () => {
+    let lists = 0;
     const google = { request: async (_api: string, path: string) => {
       if (path.startsWith('/users/me/threads/thread-1?')) return { messages: [{ id: 'm1' }] };
       if (path === '/users/me/messages/m1?format=full') return { internalDate: '1750000000000',
         payload: { headers: [], mimeType: 'text/plain', body: { data: Buffer.from('The room moved to 4B.').toString('base64url') } } };
+      if (path.startsWith('/users/me/calendarList?')) {
+        lists++;
+        return { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] };
+      }
+      if (path.startsWith('/calendars/primary/events?')) return { items: [] };
       if (path === '/calendars/primary/events/evt') return { id: 'evt', status: 'cancelled' };
       throw new Error('Unexpected Google read');
     } };
@@ -523,12 +529,14 @@ describe('PI MCP server', () => {
         stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [] } });
     for (const [name, args, expected] of [
       ['mail_search', { threadId: 'thread-1' }, { messages: [{ id: 'm1', body: 'The room moved to 4B.' }] }],
+      ['calendar_list_events', { start: '2026-11-17', end: '2026-11-18' }, { events: [] }],
       ['calendar_list_events', { eventId: 'evt' }, { event: { id: 'evt', status: 'cancelled' } }],
     ] as const) {
       await tool('find_tools', { turn: grant.turn, query: name });
       const read = await tool('call_tool', { turn: grant.turn, name, arguments: args });
       expect(read.body).toMatchObject({ outcome: 'ok', result: expected });
     }
+    expect(lists).toBe(1);
     await tool('find_tools', { turn: grant.turn, query: 'vault_read' });
     const noteRead = await tool('call_tool', { turn: grant.turn, name: 'vault_read', arguments: { path: longNote.path } });
     expect(noteRead.body).toMatchObject({ outcome: 'ok', result: {
