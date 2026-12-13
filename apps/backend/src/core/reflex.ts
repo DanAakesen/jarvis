@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
-import { workspaceSettingsSections, type WorkspaceSnapshot } from '@jarvis/contracts';
+import { workspaceSettingsSections, type JarvisToolCallStatus, type WorkspaceSnapshot } from '@jarvis/contracts';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { isWorkspaceFastPathOperation } from './workspace-commands.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
-import { explicitWebAddress } from './browser-agent.js';
+import { explicitNavigationAddress, isOpenedUnverifiedBrowserResult } from './browser-agent.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -484,12 +484,19 @@ export async function executeReflexAction(
     if (outcome === 'error') request.server.systemHealthDiagnostics.record('failed');
     presentation.finish(result, outcome === 'ok');
   }
+  const toolCallStatus: JarvisToolCallStatus | undefined = outcome === 'ok' &&
+    (target.tool.name === 'browser_do' || target.tool.name === 'browser_do_shared') &&
+    isOpenedUnverifiedBrowserResult(result)
+    ? 'opened_unverified'
+    : undefined;
   try {
     await request.server.toolCallStore!.record({
       messageId,
       tool: target.tool.name,
       arguments: target.tool.sensitive ? { redacted: true } : target.arguments,
-      result: target.tool.sensitive ? { redacted: true } : result,
+      result: target.tool.sensitive
+        ? (toolCallStatus ? { redacted: true, status: toolCallStatus } : { redacted: true })
+        : result,
       outcome,
     });
   } catch {
@@ -510,6 +517,7 @@ export async function executeReflexAction(
     type: 'tool-call-finished', activityId,
     source: request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
     toolName: target.tool.name, outcome, ...activityMessage,
+    ...(toolCallStatus === undefined ? {} : { status: toolCallStatus }),
   });
   const confirmation = confirmToolCall(target.tool.name, outcome, result, {
     effect: declaredEffectOf(target.tool, target.arguments),
@@ -655,18 +663,19 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
   const origin = windowsTurn.getStore();
   const windows = origin !== undefined && origin.ownerId === request.principal?.objectId;
   // On Windows the internal browser can only act without a url in a tab shared with this turn. Without a shared tab
-  // the fast path may only open the one web address Dan wrote himself; anything else needs PI.
+  // the fast path may only open a web address when the whole message asks for nothing else, and only in the internal
+  // browser: the compact widget has none, and Chrome, a compound request or anything unclear needs PI.
   const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
   const browserTarget = !windows || sharedTab;
-  const webAddress = windows && !sharedTab && !request.requireSharedScreenContext && browserGoal !== undefined
-    ? explicitWebAddress(browserGoal) : undefined;
+  const webAddress = windows && !sharedTab && !request.requireSharedScreenContext && origin?.surface !== 'widget' &&
+    browserGoal !== undefined ? explicitNavigationAddress(browserGoal) : undefined;
   return createReflexTargets(
     request.server.jarvisTools.list(), taskIds, browserTarget ? browserGoal : undefined, workspace,
     requestedAppName(browserGoal),
     windows ? {
       windows: true,
       health: request.server.jarvisTools.get('health_query')?.moduleId === 'health',
-      ...(webAddress ? { webAddress, internalBrowser: origin?.surface !== 'widget' } : {}),
+      ...(webAddress ? { webAddress } : {}),
     } : undefined,
   );
 }
@@ -679,31 +688,21 @@ export interface WindowsReflexOptions {
   readonly windows: true;
   /** Health is a page only when its module is enabled. */
   readonly health?: boolean;
-  /** The one web address Dan wrote in this message, on a turn with no shared tab (#2553). */
+  /** The web address of a navigation-only message, on a desktop turn with no shared tab (#2553). */
   readonly webAddress?: string;
-  /** False on the compact widget, which has no internal browser pane: only Chrome can open the address there. */
-  readonly internalBrowser?: boolean;
 }
 
 /**
- * Opening the web address Dan wrote, through the normal browser_do tool: in the internal browser (the Windows default)
- * or in Chrome, which Decision may choose only when he asked for it. The goal is navigation only, so the tool opens the
- * page and checks it without planning any further step.
+ * Opening the web address of a navigation-only message in the internal browser, through the normal browser_do tool.
+ * The goal is navigation only and the call runs inside the fast path, so the tool opens and reads the page and stops.
  */
 function createWebAddressTargets(tool: RegisteredTool, windows: WindowsReflexOptions): ReflexTarget[] {
   const url = windows.webAddress;
   if (!url) return [];
-  const goal = `Open ${url}`;
-  return [
-    ...(windows.internalBrowser ? [{
-      choice: 'open_web_address', tool, arguments: { goal, url },
-      description: `open the web address ${url} that Dan wrote, in the Jarvis internal browser (the default when he names no browser); nothing else is done on the page`,
-    }] : []),
-    {
-      choice: 'open_web_address_chrome', tool, arguments: { goal, url, surface: 'chrome' },
-      description: `open the web address ${url} that Dan wrote, in the external browser (Chrome) on the PC, only when he explicitly asks for Chrome or his own browser; nothing else is done on the page`,
-    },
-  ];
+  return [{
+    choice: 'open_web_address', tool, arguments: { goal: `Open ${url}`, url },
+    description: `open the web address ${url} in the Jarvis internal browser and do nothing else`,
+  }];
 }
 
 /**

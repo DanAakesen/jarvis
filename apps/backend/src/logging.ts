@@ -1066,7 +1066,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
   }
   if (input.msg === 'browser_do.opened_unverified' || input.msg === 'browser_do.open_receipt') {
-    if (input.msg === 'browser_do.opened_unverified' && input.reason === 'decision_unavailable') {
+    if (input.msg === 'browser_do.opened_unverified' &&
+        (input.reason === 'decision_unavailable' || input.reason === 'fast_path_stopped')) {
       fields.reason = input.reason;
     }
     if (input.msg === 'browser_do.open_receipt' && ['unconfirmed', 'mismatched'].includes(String(input.receipt))) {

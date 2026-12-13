@@ -11,6 +11,7 @@ import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
 import { defaultSettings, readSettings } from './settings.js';
 import type { RoleModelSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { isFastPathToolCall } from './tool-origin.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -254,7 +255,8 @@ export interface BrowserTaskResult {
 }
 
 export function isOpenedUnverifiedBrowserResult(value: unknown): boolean {
-  return isRecord(value) && value.status === 'unverified' && value.verification === 'unavailable';
+  return isRecord(value) && value.status === 'unverified' &&
+    (value.verification === 'unavailable' || value.navigated === true);
 }
 
 export interface BrowserAgent {
@@ -1089,39 +1091,40 @@ function isSingleUrlOrDomain(target: string): boolean {
 }
 
 /**
- * The one web address Dan wrote out in a message (a full HTTP(S) URL or a bare domain such as youtube.com), as the URL
- * the browser would open, or undefined when he wrote none or more than one. Only what he typed or said is used: a
- * name without its domain ("YouTube") is never turned into an address. Whether he asked to open it is not decided here.
- */
-export function explicitWebAddress(text: string): string | undefined {
-  if (text.length > 4_000) return undefined;
-  const found = new Set<string>();
-  for (const word of text.split(/\s+/u)) {
-    const token = word.replace(/^[("'`“‘<[]+/u, '').replace(/[)"'`”’>\],;:!?]+$/u, '').replace(/\.+$/u, '');
-    if (!token || !isSingleUrlOrDomain(token)) continue;
-    const url = safeUrl(/^https?:\/\//iu.test(token) ? token : `https://${token}`);
-    if (url) found.add(url);
-  }
-  return found.size === 1 ? [...found][0] : undefined;
-}
-
-/**
  * Strict allowlist for single-intent navigation goals: an English or Danish open/go-to/visit verb
  * followed by a single HTTP(S) URL or domain, optionally followed by one generic noun
  * (page/site/side/siden), and nothing after it. Anything else goes through the planner and verifier.
  */
 export function isNavigationOnlyGoal(goal: string): boolean {
+  return navigationOnlyTarget(goal) !== undefined;
+}
+
+/** The URL or domain a navigation-only goal names, as written. */
+function navigationOnlyTarget(goal: string): string | undefined {
   const trimmed = goal.trim();
-  if (!trimmed || trimmed.length > 160) return false;
-  if (trimmed.endsWith('?')) return false;
-  if (secretRequest(trimmed)) return false;
-  if (/["'`“”\r\n]/u.test(trimmed)) return false;
+  if (!trimmed || trimmed.length > 160) return undefined;
+  if (trimmed.endsWith('?')) return undefined;
+  if (secretRequest(trimmed)) return undefined;
+  if (/["'`“”\r\n]/u.test(trimmed)) return undefined;
   const withoutTerminalPunctuation = trimmed.replace(/(?<![.!])[.!]$/u, '');
   const match = navigationOnlyGoalPattern.exec(withoutTerminalPunctuation);
-  if (!match) return false;
-  const target = match[1]?.trim() ?? '';
-  if (!target) return false;
-  return isSingleUrlOrDomain(target);
+  const target = match?.[1]?.trim() ?? '';
+  return target && isSingleUrlOrDomain(target) ? target : undefined;
+}
+
+/**
+ * The web address of a whole message that is only a navigation request (the same strict test as isNavigationOnlyGoal),
+ * and only when it is written as a web address: with http:// or https://, or starting with www. A bare name such as
+ * youtube.com, report.pdf or Node.js is left out, because it cannot be told from a file name without guessing; so is a
+ * message with more words, a question, a negation, a request to a named browser or a second address.
+ */
+export function explicitNavigationAddress(text: string): string | undefined {
+  const target = navigationOnlyTarget(text);
+  if (!target) return undefined;
+  if (/^https?:\/\//iu.test(target)) return safeUrl(target);
+  if (!/^www\./iu.test(target)) return undefined;
+  const url = safeUrl(`https://${target}`);
+  return url && new URL(url).hostname.split('.').length >= 3 ? url : undefined;
 }
 
 function normalizeNavigationHost(hostname: string): string {
@@ -2002,6 +2005,46 @@ export function createBrowserAgent(
             steps: 1,
             observed: formatObservedSnapshot(snapshot),
             result: `Opened ${displayUrl} in ${target.phrase}; nothing else was done.`,
+          };
+        }
+        // The Decision fast path only opens: on a sign-in, consent, error, empty or other page than the one asked for it
+        // stops here with what it saw, and never plans, clicks or types.
+        if (isFastPathToolCall(request)) {
+          if (snapshot.tabId !== tab.id) {
+            throw new ToolFailure(cleanObservedText(`Opened ${cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160)} in ${target.phrase}, but the page read came from another tab, so the open is not confirmed. Check the tab before repeating.`, 490), { outcomeUnknown: true });
+          }
+          const requested = cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160);
+          const seenUrl = cleanObservedText(redactObservedUrl(snapshot.url), 160);
+          const interstitial = detectBrowserInterstitial(snapshot);
+          const mismatch = !navigationMatchesSnapshot(progress.navigatedUrl, snapshot.url);
+          const lead = interstitial === 'login'
+            ? `Reached a sign-in page at ${seenUrl} in ${target.phrase} instead`
+            : interstitial === 'consent'
+              ? `Reached a consent page at ${seenUrl} in ${target.phrase} instead`
+              : interstitial === 'error'
+                ? `Reached an error page at ${seenUrl} in ${target.phrase} instead`
+                : mismatch
+                  ? `Opened ${requested} in ${target.phrase}, but it showed ${seenUrl} instead`
+                  : `Opened ${requested} in ${target.phrase}, but the page looked empty or was still loading`;
+          const message = cleanObservedText(`${lead}; nothing was clicked or changed. Check the page before repeating.`, 490);
+          request.log.warn({
+            reason: 'fast_path_stopped',
+            surface: panelTask.getStore()
+              ? (windowsTurn.getStore()?.grant ? 'shared_internal_browser' : 'internal_browser')
+              : 'chrome',
+          }, 'browser_do.opened_unverified');
+          last = { browser: target.label, step: 1, action: 'open', detail: message };
+          await publishProgress(request, viewId, { ...last, final: true }, deadline, created);
+          return {
+            status: 'unverified',
+            acted: false,
+            navigated: true,
+            ...(interstitial ? { interstitial } : {}),
+            browser: target.label,
+            tabId: tab.id,
+            steps: 1,
+            observed: formatObservedSnapshot(snapshot),
+            result: message,
           };
         }
       }

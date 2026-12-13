@@ -337,11 +337,93 @@ describe('the Decision fast path on a Windows turn', () => {
     expect(pages).toContainEqual(['daily', 'go to the Jarvis calendar page']);
     expect(pages.map(([page]) => page)).not.toContain('workspaces');
     expect(pages.map(([page]) => page)).not.toContain('tasks');
+    const pagesWithHealth = createWorkspaceReflexTargets(tool, snapshot, { windows: true, health: true })
+      .filter(({ arguments: { operation, section } }) => operation === 'navigate' && section === undefined)
+      .map(({ arguments: { page }, description }) => [page, description]);
+    expect(pagesWithHealth).toContainEqual(['daily', 'go to the Jarvis calendar page']);
+    expect(pagesWithHealth).toContainEqual(['health', 'go to the Jarvis health page']);
     const ran = { tool: 'workspace_command', arguments: {}, result: {}, note: 'Reflex already did open "Pay rent" (ok): Done.' };
     expect(reflexTurnNote({ ...ran, outcome: 'refused' })).toBeUndefined();
     expect(reflexTurnNote({ ...ran, tool: 'browser_do', outcome: 'refused' })).toMatch(/was refused.*Do not repeat the same browser work blindly/u);
     expect(reflexTurnNote(null)).toBeUndefined();
     expect(reflexTurnNote({ ...ran, outcome: 'ok' })).toMatch(/Reflex already did open "Pay rent".*Do not repeat it/u);
+  });
+
+  it('dispatches Windows Calendar (daily) with Health off and Windows Health as health when enabled, while keeping non-Windows gating and daily rewrite', async () => {
+    const owner = 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef';
+    const clientId = randomUUID();
+    const origin = { clientId, ownerId: owner, surface: 'desktop' as const };
+    const broker = new WorkspaceCommandBroker();
+    const windowsReceived: Array<{ commandId: string; page?: string }> = [];
+    const webReceived: Array<{ commandId: string; page?: string }> = [];
+    const winTab = broker.connect(owner, (...[, data]) => {
+      windowsReceived.push((data as { command: { commandId: string; page?: string } }).command);
+      return true;
+    }, false, clientId);
+    broker.updateSnapshot(owner, winTab.sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'desktop' } }, clientId);
+    const webTab = broker.connect(owner, (...[, data]) => {
+      webReceived.push((data as { command: { commandId: string; page?: string } }).command);
+      return true;
+    }, true);
+    broker.updateSnapshot(owner, webTab.sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'desktop' } });
+
+    const makeRequest = (healthEnabled: boolean, agent: boolean) => ({
+      headers: {},
+      agentPrincipal: agent ? { kind: 'foundry-agent', objectId: 'agent' } : null,
+      principal: agent ? null : { objectId: owner },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      server: {
+        ownerObjectId: owner,
+        workspaceCommands: broker,
+        jarvisTools: {
+          list: () => [],
+          get: (name: string) => (healthEnabled && name === 'health_query' ? { moduleId: 'health' } : undefined),
+        },
+      },
+    }) as unknown as FastifyRequest;
+
+    // 1. Windows turn with Health OFF: Calendar ('daily') dispatches to Windows; 'health' and cross-client 'daily' stay refused.
+    const calCmd = { commandId: randomUUID(), operation: 'navigate', page: 'daily' } as const;
+    const winOff = makeRequest(false, false);
+    const calPending = windowsTurn.run(origin, () =>
+      runFastPathToolCall(winOff, () => workspaceCommandTool.execute(calCmd, winOff, new AbortController().signal)));
+    expect(windowsReceived).toEqual([expect.objectContaining({ commandId: calCmd.commandId, operation: 'navigate', page: 'daily' })]);
+    expect(webReceived).toEqual([]);
+    broker.acknowledge(owner, winTab.sessionId, calCmd.commandId, true);
+    await expect(calPending).resolves.toMatchObject({ applied: true, page: 'daily' });
+
+    await expect(windowsTurn.run(origin, () =>
+      runFastPathToolCall(winOff, () => workspaceCommandTool.execute(
+        { commandId: randomUUID(), operation: 'navigate', page: 'health' }, winOff, new AbortController().signal))))
+      .rejects.toThrow('Health services are not enabled. No page was opened.');
+    await expect(windowsTurn.run(origin, () =>
+      runFastPathToolCall(winOff, () => workspaceCommandTool.execute(
+        { commandId: randomUUID(), operation: 'navigate', page: 'daily', target: 'all' }, winOff, new AbortController().signal))))
+      .rejects.toThrow('Health services are not enabled. No page was opened.');
+
+    // 2. Non-Windows turn with Health OFF: 'daily' is still refused (existing behavior intact).
+    const webOff = makeRequest(false, true);
+    await expect(workspaceCommandTool.execute(
+      { commandId: randomUUID(), operation: 'navigate', page: 'daily' }, webOff, new AbortController().signal))
+      .rejects.toThrow('Health services are not enabled. No page was opened.');
+
+    // 3. Windows turn with Health ON: 'health' arrives on Windows as 'health' (not rewritten to Calendar 'daily').
+    const healthCmd = { commandId: randomUUID(), operation: 'navigate', page: 'health' } as const;
+    const winOn = makeRequest(true, false);
+    const healthPending = windowsTurn.run(origin, () =>
+      runFastPathToolCall(winOn, () => workspaceCommandTool.execute(healthCmd, winOn, new AbortController().signal)));
+    expect(windowsReceived.at(-1)).toMatchObject({ commandId: healthCmd.commandId, operation: 'navigate', page: 'health' });
+    broker.acknowledge(owner, winTab.sessionId, healthCmd.commandId, true);
+    await expect(healthPending).resolves.toMatchObject({ applied: true, page: 'health' });
+
+    // 4. Non-Windows turn with Health ON: 'health' is still rewritten to 'daily' on the wire for other clients.
+    const webHealthCmd = { commandId: randomUUID(), operation: 'navigate', page: 'health' } as const;
+    const webOn = makeRequest(true, true);
+    const webHealthPending = workspaceCommandTool.execute(webHealthCmd, webOn, new AbortController().signal);
+    expect(webReceived.at(-1)).toMatchObject({ commandId: webHealthCmd.commandId, operation: 'navigate', page: 'daily' });
+    broker.acknowledge(owner, webTab.sessionId, webHealthCmd.commandId, true);
+    await expect(webHealthPending).resolves.toMatchObject({ applied: true, page: 'health' });
+    broker.dispose();
   });
 });
 
