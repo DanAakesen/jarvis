@@ -1,14 +1,12 @@
+import { LayoutHandles, type LayoutActions } from "./LayoutHandles";
 import { createContext, useCallback, useContext, useRef, useState, type ReactNode } from "react";
-import { ArrowClockwise, ArrowsOutSimple, Check, DotsSix, DotsThree, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
+import { ArrowClockwise, ArrowsOutSimple, Check, DotsThree, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
 import { Menu, MenuRow } from "./Menu";
 import { Swatches } from "./charts";
 import { refreshDim, refreshLine } from "./Loading";
 
-export type WidgetControls = {
+export type WidgetControls = LayoutActions & {
   editing: boolean;
-  /** Text for the size badge, columns × rows. */
-  size: string;
-  title: string;
   defaultTitle: string;
   charts: { id: string; name: string; icon: ReactNode }[];
   chart: string;
@@ -24,22 +22,11 @@ export type WidgetControls = {
   togglePiece: (id: string) => void;
   /** Every part can be off: the rows keep their title. */
   bare?: boolean;
-  resizable: boolean;
   rename: (title: string) => void;
   /** Sets the type of one chart (`part`), or of the whole widget, which drops the single ones. */
   setChart: (chart: string, part?: string) => void;
-  remove: () => void;
   edit: () => void;
-  grip: (event: React.PointerEvent<HTMLElement>) => void;
-  /** Starts a resize from one corner; the opposite corner is the fixed point. */
-  corner: (event: React.PointerEvent<HTMLElement>, corner: Corner) => void;
-  /** Moves the widget one step: columns sideways, rows up or down. */
-  nudge: (columns: -1 | 0 | 1, rows: -1 | 0 | 1) => void;
-  /** Adds columns and rows at one corner; the opposite corner is the fixed point. */
-  grow: (columns: number, rows: number, corner: Corner) => void;
 };
-export type Corner = "nw" | "ne" | "sw" | "se";
-const corners: { id: Corner; name: string }[] = [{ id: "nw", name: "top left" }, { id: "ne", name: "top right" }, { id: "sw", name: "bottom left" }, { id: "se", name: "bottom right" }];
 export const WidgetContext = createContext<WidgetControls | null>(null);
 
 /** A panel the user owns: rename, options, and in edit mode move, resize and remove. */
@@ -76,21 +63,14 @@ export function Widget({ sub, count, fresh, controls, footer, flush, busy, child
   }
   const startRename = () => { done.current = false; setRenaming(true); };
   return <>
+    {widget.editing && <LayoutHandles page="Home" actions={widget} />}
     <header className={"jv-panel__head" + (busy ? refreshLine : "")}>
-      <button type="button" className="jv-widget__grip" aria-label={"Move " + widget.title} title={widget.editing ? "Drag to move, or use the arrow keys" : "Move"}
-        onPointerDown={widget.grip}
-        onKeyDown={e => {
-          const by = ({ ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] } as Record<string, [-1 | 0 | 1, -1 | 0 | 1]>)[e.key];
-          if (by) { e.preventDefault(); widget.nudge(by[0], by[1]); }
-        }}>
-        <DotsSix size={16} weight="bold" aria-hidden="true" /></button>
       {renaming
         ? <input className="jv-widget__name" aria-label="Widget title" defaultValue={widget.title} maxLength={60} autoFocus onFocus={e => e.currentTarget.select()}
             onBlur={e => finish(e.currentTarget.value)}
             onKeyDown={e => { e.stopPropagation(); if (e.key === "Enter") finish(e.currentTarget.value); if (e.key === "Escape") finish(null); }} />
         : <h3 onDoubleClick={startRename} title="Double-click to rename">{widget.title}</h3>}
       {!renaming && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-widget__edit" aria-label={"Rename " + widget.title} onClick={startRename}><PencilSimple size={13} aria-hidden="true" /></button>}
-      {widget.editing && <span className="jv-widget__dim">{widget.size}</span>}
       {sub && <span className="jv-sub">{sub}</span>}
       {count !== undefined && <span className="jv-count">{count}</span>}
       <span className="jv-grow" />
@@ -98,9 +78,7 @@ export function Widget({ sub, count, fresh, controls, footer, flush, busy, child
       {controls}
       {widget.editing && current && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Chart type for " + widget.title + ": " + current.name} data-tip="Chart type"
         aria-haspopup="menu" aria-expanded={!!chartAt} onClick={e => setChartAt(chartAt ? null : { anchor: e.currentTarget })}>{current.icon}</button>}
-      {widget.editing
-        ? <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Remove " + widget.title + " from Home"} data-tip="Remove" onClick={widget.remove}><X size={15} aria-hidden="true" /></button>
-        : <button ref={more} type="button" className="jv-icon-btn jv-icon-btn--sm jv-widget__more" aria-label={widget.title + " options"} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><DotsThree size={18} weight="bold" aria-hidden="true" /></button>}
+      {!widget.editing && <button ref={more} type="button" className="jv-icon-btn jv-icon-btn--sm jv-widget__more" aria-label={widget.title + " options"} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><DotsThree size={18} weight="bold" aria-hidden="true" /></button>}
     </header>
     {children && <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "") + (busy ? refreshDim : "")}
       onClickCapture={widget.editing && current ? e => {
@@ -108,15 +86,6 @@ export function Widget({ sub, count, fresh, controls, footer, flush, busy, child
         if (chart) { e.preventDefault(); e.stopPropagation(); setChartAt({ anchor: chart, part: chart.closest<HTMLElement>("[data-chart]")?.dataset.chart }); }
       } : undefined}>{children}</div>}
     {footer && <footer className="jv-panel__foot">{footer}</footer>}
-    {widget.editing && widget.resizable && corners.map(({ id, name }) => <button type="button" key={id} className="jv-widget__size" data-corner={id}
-      aria-label={"Resize " + widget.title + " from the " + name + " corner, " + widget.size} title="Drag to resize, or use the arrow keys"
-      onPointerDown={event => widget.corner(event, id)}
-      onKeyDown={e => {
-        // An arrow that points away from the widget makes it larger.
-        const x = id.endsWith("w") ? -1 : 1, y = id.startsWith("n") ? -1 : 1;
-        const by = ({ ArrowLeft: [-x, 0], ArrowRight: [x, 0], ArrowUp: [0, -y], ArrowDown: [0, y] } as Record<string, [number, number]>)[e.key];
-        if (by) { e.preventDefault(); widget.grow(by[0], by[1], id); }
-      }} />)}
     {menu && more.current && <Menu anchor={more.current} label={widget.title + " options"} onClose={() => setMenu(false)}>
       {widget.charts.length > 0 && <div className="jv-menu-head">Chart type</div>}
       {chartRows()}

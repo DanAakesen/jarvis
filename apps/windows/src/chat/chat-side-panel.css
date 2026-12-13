@@ -1,7 +1,4 @@
 .chat-result-links {display:flex;flex-wrap:wrap;gap:8px;}
-.browser-progress {display:flex;align-items:flex-start;gap:10px;padding:10px 14px;border-top:1px solid var(--control-line);font-size:13px;line-height:1.45}
-.browser-progress>svg {flex:none;color:var(--amber);margin-top:3px}
-.browser-progress span {flex:1;white-space:pre-wrap;max-height:98px;overflow:auto;overflow-wrap:anywhere}
 .chat-side-panel {flex:none;position:relative;min-width:min(290px,49%);min-height:0;display:flex;flex-direction:column;border-inline-start:1px solid var(--control-line);background:transparent;border-radius:0;}
 .chat-side-panel>header {display:flex;align-items:center;justify-content:space-between;padding:8px 14px;border-bottom:1px solid var(--control-line);}
 .chat-side-panel>header>span {display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;}
@@ -63,3 +60,26 @@
 .browser-bookmark-shortcuts svg {flex:none;color:var(--muted);}
 .browser-bookmark-shortcuts span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
 .browser-bookmark-bar>.jv-icon-btn {flex:none;}
+
+/* Keep the browser controls legible as the panes split and the thread reflows. */
+.jv-ctx .context-tile { container-type: inline-size; }
+.jv-ctx .jv-ctx__head, .jv-ctx .context-tiles { overflow: clip; }
+.jv-ctx .browser-location { border-color: var(--line); }
+.jv-ctx .browser-location label { background: var(--fill-field); color: var(--ink-muted); border-color: var(--line); border-radius: var(--jv-r-control); }
+.jv-ctx .browser-location label:focus-within { box-shadow: inset 0 0 0 1px var(--focus); }
+.jv-ctx .browser-location input { color: var(--ink); font: inherit; font-size: 13px; }
+.jv-ctx .context-tiles:not([data-layout=single]) .context-tile[data-current=true] .browser-location { background: var(--fill-selected); }
+.jv-ctx .jv-tabs > [data-shared] { color: var(--accent-ink); background: var(--accent-soft); border-radius: var(--jv-r-control); }
+.jv-ctx .jv-tabs [role=tab] svg, .jv-ctx .jv-tabs [role=tab] img { flex: none; }
+.jv-ctx .jv-tabs [aria-selected=true] { background: var(--fill-selected); }
+.jv-browser-state { display: flex; align-items: center; gap: var(--space-2); padding: 3px var(--space-3); font-size: 12px; color: var(--ink-muted); }
+.jv-browser-state .jv-wait { flex: none; }
+@keyframes jv-browser-spin { to { rotate: 1turn; } }
+html[data-motion=full] .jv-browser-working { animation: jv-browser-spin 1s linear infinite; }
+@media (prefers-reduced-motion: reduce) { html[data-motion=full] .jv-browser-working { animation: none; } }
+@container (max-width: 410px) {
+  .jv-ctx .browser-location { flex-wrap: wrap; }
+  .jv-ctx .browser-location label { flex: 1 0 calc(100% - 34px); order: -2; }
+  .jv-ctx .browser-location button[type=submit] { order: -1; }
+  .jv-ctx .browser-location :is(.browser-sharing, [aria-label="Share this tab with Jarvis"]) { margin-left: auto; }
+}

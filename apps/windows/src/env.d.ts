@@ -37,7 +37,7 @@ interface Window {
     onVoiceEvent:(callback:(event:Record<string,unknown>)=>void)=>()=>void;
     readBrowserBookmarks:()=>Promise<import("./chat/BrowserBookmarks").BookmarkSnapshot>;
     panelBrowser:(id:string,action:"share"|"register"|"navigate"|"back"|"forward"|"reload"|"bounds"|"hide"|"close",value?:unknown)=>Promise<void>;
-    onPanelBrowser:(cb:(event:{id:string;openUrl?:string;closed?:boolean;shared?:boolean;popup?:string;focused?:boolean;url?:string;title?:string;back?:boolean;forward?:boolean;loading?:boolean;error?:string})=>void)=>()=>void;
+    onPanelBrowser:(cb:(event:{id:string;favicon?:string;operation?:"Reading"|"Interacting"|"Opening"|"";openUrl?:string;closed?:boolean;shared?:boolean;popup?:string;focused?:boolean;url?:string;title?:string;back?:boolean;forward?:boolean;loading?:boolean;error?:string})=>void)=>()=>void;
     openWebLink:(url:string)=>Promise<void>;
     downloadAttachment:(id:string,name:string,size:number)=>Promise<boolean>;
     prepareArtifact:(kind:"html"|"image"|"saved-image"|"attachment",id:string,theme?:{dark:boolean;ink:string;accent:string;surface:string})=>Promise<{url:string;title?:string}>;

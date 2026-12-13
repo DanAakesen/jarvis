@@ -1,3 +1,4 @@
+import { useReflow } from "../design/useReflow";
 import { tick } from "../design/motion";
 import { useCallback, useContext } from "react";
 import { Check, CheckCircle, NotePencil, Plus, PushPin } from "@phosphor-icons/react";
@@ -13,6 +14,7 @@ const upcomingShown = 8;
 export function TasksWidget({ library, today, scope, setScope, inspect, create }: {
   library: Library; today: string; scope: Scope; setScope: (scope: Scope) => void; inspect: (id: string) => void; create: () => void;
 }) {
+  const list = useReflow<HTMLDivElement>(library.tasks.items, ".jv-task");
   // The parts of a row the owner left on in the widget's menu.
   const off = useContext(WidgetContext)?.off ?? [], show = (part: string) => !off.includes(part);
   const inScope = (task: Task) => scope === "All" || library.taskScope(task) === scope;
@@ -51,7 +53,7 @@ export function TasksWidget({ library, today, scope, setScope, inspect, create }
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="New task" data-tip={scope === "All" ? "New task" : "New " + scope.toLowerCase() + " task"} onClick={create}><Plus size={15} aria-hidden="true" /></button></>}
     footer={<>{overdue > 0 && <span>{overdue} overdue</span>}<span className="jv-grow" /><span>{week} open this week</span></>}>
     {/* Today first, then what comes next under its own heading, so an empty day still shows the tasks ahead. */}
-    {due.length || done.length || upcoming.length ? <div className="jv-scroll jv-tasks">
+    {due.length || done.length || upcoming.length ? <div ref={list} className="jv-scroll jv-tasks">
         {group("Overdue", late)}
         {group("Today", [...now_, ...done], upcoming.length ? "No " + scoped + "tasks due today" : undefined)}
         {group("Upcoming", upcoming)}

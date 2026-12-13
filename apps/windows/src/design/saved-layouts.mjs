@@ -1,4 +1,4 @@
-// Named arrangements of a page (Home, Health), kept on this PC beside the arrangement in use.
+// Named arrangements of a dashboard, kept on this PC beside the arrangement in use.
 
 export const layoutLimit = 12;
 /** @param {unknown} value */

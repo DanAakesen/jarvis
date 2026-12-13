@@ -25,6 +25,16 @@ export function enterInOrder(root: HTMLElement, forMs = 2600) {
   mark();
   const observer = new MutationObserver(mark);
   observer.observe(root, { childList: true, subtree: true });
-  const timer = window.setTimeout(() => observer.disconnect(), forMs);
-  return () => { observer.disconnect(); window.clearTimeout(timer); };
+  // A tab switch, filter or scroll during the first wave should reveal the new content immediately.
+  const input = new AbortController();
+  const finish = () => {
+    observer.disconnect();
+    input.abort();
+    root.dataset.arrived = "";
+  };
+  for (const event of ["pointerdown", "keydown", "wheel", "click"]) {
+    root.addEventListener(event, finish, { capture: true, signal: input.signal });
+  }
+  const timer = window.setTimeout(finish, forMs);
+  return () => { observer.disconnect(); input.abort(); window.clearTimeout(timer); };
 }

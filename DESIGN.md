@@ -109,6 +109,16 @@ Source and simulator results do not establish [device acceptance](PLAN.md#next-s
 
 ## Windows app
 
+Widget dashboards share a 24-column grid. Each vertical step is half the previous row spacing, including the gap. Show the grip, size, remove button and corner handles only while editing. Keep the controls clear of panel actions. Move displaced widgets smoothly while the dragged widget tracks the pointer.
+
+Use the full page entrance on the first visit. End the stagger as soon as the owner interacts. On return, use a short fade and restore the selection and scroll position. Updated figures start from the displayed value. Honour reduced motion.
+
+Keep one conversation and one draft across full Chat and Chat beside a page. Show the proposed context before adding it. Keep the reading position steady as panes change width. In the browser, show permission to share separately from current activity.
+
+Keep the orb out of the conversation thread. Put tool outcomes under the step count. While a call is active, show one set of voice controls and keep the text draft until typing resumes.
+
+In Notes, keep the title and body in one scroll area and the formatting tools at the bottom. Preserve the draft and reading position across linked notes. In Tasks, pair scope names with icons and keep calendar dates aligned. Both panes reflect the same confirmed completion state.
+
 In the Chat browser pane, place Dan’s bookmarks bar below the address field. Folders and All bookmarks expand above the webpage. Selecting a bookmark opens it in the current embedded tab.
 
 Click the docked orb to open Chat. Orb only and Mini bar share the centered header, staggered icon motion and a temporary accent trace. Dragging keeps the current view. The desktop adds a collapsible navigation rail, quick actions and a split, tabbed Chat panel. Both views share inline Notes and Tasks, the composer, live orb, neural pulses and owner Appearance. Reduced motion keeps static state cues.

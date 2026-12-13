@@ -16,8 +16,8 @@ app.setPath("userData",temp);
 setTimeout(()=>{console.error("Routing test timed out.");app.exit(1);},90000).unref();
 
 async function check(){
-  const {createServer}=await import("vite");
-  const vite=await createServer({root:resolve(process.env.JARVIS_BACKEND_SOURCE??"../backend"),configFile:false,envDir:false,cacheDir:join(temp,"vite"),
+  const {createServer:createViteServer}=await import("vite");
+  const vite=await createViteServer({root:resolve(process.env.JARVIS_BACKEND_SOURCE??"../backend"),configFile:false,envDir:false,cacheDir:join(temp,"vite"),
     server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true,include:[]}});
   const load=p=>vite.ssrLoadModule("/src/core/"+p+".ts");
   const {WorkspaceCommandBroker}=await load("workspace-commands");
@@ -130,7 +130,10 @@ async function check(){
   const reached=async()=>await evaluate(0,"location.href")===site+"/forecast";
   let verified=false;
   const agent=createBrowserAgent({decide:async()=>await reached()?{operation:"done",confidence:1}:{operation:"click",targetIndex:link.index,confidence:1}},
-    {generateText:async()=>null,verifyCompletion:async()=>verified=await reached()});
+    {generateText:async()=>null,verifyCompletion:async()=>{
+      verified=await reached();
+      return {status:verified?"complete":"not_complete"};
+    }});
   const result=await windowsTurn.run(origin,()=>agent.runSharedTask({goal:"Open forecast",screenDescription:"Shared tab"},request,signal));
   assert.equal(result.status,"completed");
   assert(verified&&await reached());
