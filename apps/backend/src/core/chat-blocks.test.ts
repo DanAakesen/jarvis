@@ -130,6 +130,16 @@ describe('show_in_chat', () => {
     expect(app.chatBlocks.take('7')).toEqual([]);
   });
 
+  it('refuses prose as a block for good, so the words go in the reply instead', async () => {
+    const { app } = setup(async function* () { yield 'unused'; });
+    const prose = { version: 1, type: 'view', title: 'Weather today', source: { label: 'Open-Meteo' }, summary: 'Cloudy, about four degrees.',
+      data: { view: { version: 1, title: 'Weather today', renderer: 'text', source: { id: 'now', status: 'complete' },
+        data: { format: 'plain', content: 'Cloudy, about four degrees.' } } } };
+    await expect(showInChatTool.execute(prose, toolRequest(app, { 'x-jarvis-message-id': '1' }), new AbortController().signal))
+      .rejects.toThrow(/final for these words.*typed reply/su);
+    expect(app.chatBlocks.take('7')).toEqual([]);
+  });
+
   it('refuses a spoken turn, which has no typed reply to hold a block, and points to the screen', async () => {
     const { app } = setup(async function* () { yield 'unused'; }, 'voice');
     await expect(showInChatTool.execute(forecastInput, toolRequest(app, { 'x-jarvis-message-id': '1' }), new AbortController().signal))

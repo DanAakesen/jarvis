@@ -1063,6 +1063,47 @@ describe('GPT-Live authoritative client events', () => {
       await until(() => writes.length === 3, 'acknowledgement and answer persisted');
     }, 20_000);
 
+    it('sends tool work while an acknowledgement is spoken, including a call that finishes at once', async () => {
+      // The shape of the failed weather request: a spoken note, a fast weather call, then a slow window call.
+      let report!: (state: 'started' | 'finished', id: string) => void;
+      let answer!: (text: string) => void;
+      const agent: PiVoiceAgent = {
+        async *stream(input) {
+          report = (state, id) => input.onToolActivity?.({ state, id });
+          yield 'Checking the weather.';
+          yield { type: 'acknowledgment', text: 'Checking the weather.' };
+          yield await new Promise<string>(resolve => { answer = resolve; });
+        },
+      };
+      const relay = await startRelay(recordingStore([]), agent);
+      const tools = () => relay.received.filter(event => String(event.type).startsWith('jarvis.voice.tool.'));
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      word(relay, 'weather-question', 'Show me the weather for today', 0, 800);
+      delegate(relay, 'weather-delegation', 800);
+      await until(() => commentary(relay).length === 1, 'acknowledgement handed to GPT-Live');
+      speak(relay, 'weather-ack', 'Checking the weather.');
+      await until(() => activity(relay).at(-1) === 'speaking', 'acknowledgement audio');
+
+      report('started', 'weather');
+      report('finished', 'weather');
+      report('started', 'window');
+      await until(() => tools().length === 3, 'work sent while speaking');
+      // Nothing waited for the speech to end: the work went out while the app was told Jarvis is speaking.
+      const firstTool = relay.received.findIndex(event => event.type === 'jarvis.voice.tool.started');
+      expect(relay.received.slice(0, firstTool).filter(event => event.type === 'jarvis.voice.activity').at(-1)?.state).toBe('speaking');
+      report('finished', 'window');
+      answer('It is on your screen.');
+      await until(() => tools().length === 4, 'window call finished');
+      const [weather, , window] = tools().map(event => event.toolCallId);
+      expect(tools()).toEqual([
+        { type: 'jarvis.voice.tool.started', toolCallId: weather, running: 1 },
+        { type: 'jarvis.voice.tool.finished', toolCallId: weather, running: 0 },
+        { type: 'jarvis.voice.tool.started', toolCallId: window, running: 1 },
+        { type: 'jarvis.voice.tool.finished', toolCallId: window, running: 0 },
+      ]);
+      expect(weather).not.toBe(window);
+    }, 20_000);
+
     it('keeps Thinking through silent audio before and after a spoken acknowledgement', async () => {
       const { agent, runs } = gatedAgent();
       const relay = await startRelay(recordingStore([]), agent);

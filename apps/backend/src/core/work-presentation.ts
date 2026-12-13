@@ -61,57 +61,51 @@ const incompleteNotes = {
   noDrafts: 'No drafts were found in the part of the mailbox that was searched.',
 } as const;
 const googleRowLimit = 50;
-const agendaCharacterBudget = 9_000;
 
-/** A readable agenda for calendar_list_events / calendar_next_event results, or undefined for any other shape. */
-function calendarAgenda(value: Record<string, unknown>): { text: string; incomplete?: string } | undefined {
+/** A short result with no rows: an empty search, an action's outcome, a confirmation that waits. Never a paragraph in a window. */
+type GoogleStatus = { label: string; value?: string; state: 'ok' | 'warning' | 'unknown' };
+
+/**
+ * An agenda for calendar_list_events / calendar_next_event results, one list item per event (subject, then its day, time and
+ * place), or undefined for any other shape. A result the tool reports as truncated, or one with more events than the list holds,
+ * ends with a plain note item and is marked incomplete; an empty result is a status, and never claims nothing exists when the
+ * search was incomplete.
+ */
+function calendarAgenda(value: Record<string, unknown>):
+  { items: GeneratedViewListItem[]; incomplete?: string } | { status: GoogleStatus; incomplete?: string } | undefined {
   if (!Array.isArray(value.events)) return undefined;
   const zone = typeof value.timeZone === 'string' ? value.timeZone : 'UTC';
   try {
     const day = new Intl.DateTimeFormat('en-GB', { timeZone: zone, weekday: 'long', day: 'numeric', month: 'long' });
     const time = new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
     const allDay = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long' });
-    const lines: string[] = [];
-    let heading = '';
-    let used = 0;
-    let cut = false;
+    const items: GeneratedViewListItem[] = [];
     for (const raw of value.events) {
       const event = object(raw);
       const subject = safeText(event.subject, 200) || 'Untitled event';
       const location = safeText(event.location, 120);
       const start = typeof event.start === 'string' ? event.start : '';
       const end = typeof event.end === 'string' ? event.end : '';
-      let label: string;
-      let group: string;
+      let when: string;
       if (event.allDay === true) {
         const date = new Date(`${start}T12:00:00Z`);
         if (Number.isNaN(date.getTime())) return undefined;
-        group = allDay.format(date);
-        label = 'All day';
+        when = `${allDay.format(date)} · All day`;
       } else {
         const from = new Date(start);
         const to = new Date(end);
         if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return undefined;
-        group = day.format(from);
-        label = `${time.format(from)}–${time.format(to)}`;
+        when = `${day.format(from)} · ${time.format(from)}–${time.format(to)}`;
       }
-      const line = `${label} · ${subject}${location ? ` (${location})` : ''}`;
-      const added = group === heading ? [line] : [...(lines.length ? [''] : []), group, line];
-      const size = added.reduce((total, entry) => total + entry.length + 1, 0);
-      // The text view is capped, so stop at a whole event rather than let the cap cut the list and its note.
-      if (used + size > agendaCharacterBudget) { cut = true; break; }
-      used += size;
-      lines.push(...added);
-      heading = group;
+      items.push({ title: subject, description: location ? `${when} · ${location}` : when });
     }
-    const truncated = value.truncated === true || cut;
-    if (!lines.length) {
-      return truncated ? { text: incompleteNotes.noEvents, incomplete: incompleteNotes.noEvents }
-        : { text: 'No events in this period.' };
+    const incomplete = value.truncated === true || items.length > googleRowLimit;
+    if (!items.length) {
+      return incomplete ? { status: { label: incompleteNotes.noEvents, state: 'warning' }, incomplete: incompleteNotes.noEvents }
+        : { status: { label: 'No events in this period.', state: 'ok' } };
     }
-    if (!truncated) return { text: lines.join('\n') };
-    lines.push('', incompleteNotes.moreEvents);
-    return { text: lines.join('\n'), incomplete: incompleteNotes.moreEvents };
+    if (!incomplete) return { items };
+    return { items: [...items.slice(0, googleRowLimit - 1), { title: incompleteNotes.moreEvents }], incomplete: incompleteNotes.moreEvents };
   } catch { return undefined; }
 }
 
@@ -134,7 +128,7 @@ function mailReceived(value: unknown): string {
 }
 
 type GooglePresentation =
-  | { title: string; text: string; incomplete?: string }
+  | { title: string; status: GoogleStatus; incomplete?: string }
   | { title: string; items: GeneratedViewListItem[]; incomplete?: string };
 
 /**
@@ -149,7 +143,8 @@ function mailList(
   const incomplete = truncated || rows.length > googleRowLimit;
   const items = rows.slice(0, incomplete ? googleRowLimit - 1 : googleRowLimit).map(item);
   if (!items.length) {
-    return incomplete ? { title, text: texts.noneIncomplete, incomplete: texts.noneIncomplete } : { title, text: texts.none };
+    return incomplete ? { title, status: { label: texts.noneIncomplete, state: 'warning' }, incomplete: texts.noneIncomplete }
+      : { title, status: { label: texts.none, state: 'ok' } };
   }
   return incomplete ? { title, items: [...items, { title: texts.more }], incomplete: texts.more } : { title, items };
 }
@@ -162,17 +157,20 @@ function mailList(
 function googlePresentation(tool: string, value: Record<string, unknown>): GooglePresentation | undefined {
   const title = tool.startsWith('mail_') ? 'Mail' : 'Calendar';
   const status = value.status;
-  if (status === 'awaiting_confirmation') return typeof value.summary === 'string' ? { title, text: value.summary } : undefined;
+  if (status === 'awaiting_confirmation') {
+    return typeof value.summary === 'string'
+      ? { title, status: { label: 'Waiting for your confirmation.', value: safeText(value.summary, 500), state: 'unknown' } } : undefined;
+  }
   if ((status === 'completed' || status === 'cancelled' || status === 'partial') && typeof value.summary === 'string') {
-    return { title, text: `${outcomeLabels[status]}\n\n${value.summary}` };
+    return { title, status: { label: outcomeLabels[status]!, value: safeText(value.summary, 500), state: status === 'partial' ? 'warning' : 'ok' } };
   }
   const truncated = value.truncated === true;
   const agenda = calendarAgenda(value);
   if (agenda !== undefined) return { title, ...agenda };
   if (tool === 'calendar_next_event' && 'event' in value) {
     if (value.event === null) {
-      return truncated ? { title, text: incompleteNotes.noNextEvent, incomplete: incompleteNotes.noNextEvent }
-        : { title, text: 'No upcoming event in the next 60 days.' };
+      return truncated ? { title, status: { label: incompleteNotes.noNextEvent, state: 'warning' }, incomplete: incompleteNotes.noNextEvent }
+        : { title, status: { label: 'No upcoming event in the next 60 days.', state: 'ok' } };
     }
     const next = calendarAgenda({ timeZone: value.timeZone, events: [value.event], truncated: value.truncated });
     return next === undefined ? undefined : { title, ...next };
@@ -193,24 +191,23 @@ function googlePresentation(tool: string, value: Record<string, unknown>): Googl
   }
   if (tool === 'calendar_find_free_slots' && Array.isArray(value.slots)) {
     const length = Number.isSafeInteger(value.durationMinutes) ? `${String(value.durationMinutes)}-minute ` : '';
-    const lines = value.slots.slice(0, googleRowLimit).map((raw) => {
+    const items: GeneratedViewListItem[] = value.slots.slice(0, googleRowLimit).flatMap((raw) => {
       const slot = object(raw);
       const from = safeText(slot.startLocal, 60);
       const to = safeText(slot.endLocal, 60);
-      return from && to ? `${from} to ${to}` : '';
-    }).filter(Boolean);
+      return from && to ? [{ title: `${from} to ${to}` }] : [];
+    });
     const cut = value.slots.length > googleRowLimit;
-    if (!lines.length) {
-      return truncated || cut ? { title: 'Free time', text: incompleteNotes.noSlots, incomplete: incompleteNotes.noSlots }
-        : { title: 'Free time', text: `No free ${length}slots found in that period.` };
+    if (!items.length) {
+      return truncated || cut ? { title: 'Free time', status: { label: incompleteNotes.noSlots, state: 'warning' }, incomplete: incompleteNotes.noSlots }
+        : { title: 'Free time', status: { label: `No free ${length}slots found in that period.`, state: 'ok' } };
     }
     // Free time is computed from the events the tool read, so an incomplete event list can show busy time as free.
     const note = [...(truncated ? [incompleteNotes.uncertainSlots] : []), ...(cut ? [incompleteNotes.moreSlots] : [])].join(' ');
-    return {
-      title: 'Free time',
-      text: [`Free ${length}slots:`, ...lines, ...(note ? ['', note] : [])].join('\n'),
-      ...(note ? { incomplete: note } : {}),
-    };
+    const title = length ? `Free ${length}slots` : 'Free time';
+    return note
+      ? { title, items: [...items.slice(0, googleRowLimit - 1), { title: note.slice(0, 200) }], incomplete: note }
+      : { title, items };
   }
   return undefined;
 }
@@ -356,11 +353,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
             if (shown && 'items' in shown) {
               showView(`google-${turnId}`, { version: 1, title: shown.title, renderer: 'list', source, data: { items: shown.items } });
             } else if (shown) {
-              // The text renderer escapes on output, so escaping here would show entities such as &quot;.
-              showView(`google-${turnId}`, {
-                version: 1, title: shown.title, renderer: 'text', source,
-                data: { format: 'plain', content: redactWorkContent(shown.text).slice(0, 10_000) },
-              });
+              showView(`google-${turnId}`, { version: 1, title: shown.title, renderer: 'status', source, data: shown.status });
             }
           }
         } catch { /* Never change the tool outcome for a presentation failure. */ }
