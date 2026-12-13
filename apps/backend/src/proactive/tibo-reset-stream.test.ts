@@ -792,4 +792,103 @@ describe('direct X reset watch', () => {
     expect(expanded).toEqual([['900401'], ['888402']]);
     expect(stream.dailyPosts()).toMatchObject({ received: 4, cap: 10 });
   });
+
+  it('keeps a valid post whose included post is malformed, never attributes that quote, and logs content-free counts (#2527)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(new Date('2026-12-13T21:00:00Z'));
+    const watch = { id: 'acct-5', handle: 'sampleacct', interest: 'Service status updates', enabled: true, delivery: 'push' as const };
+    const provider = fakeProvider();
+    const expanded: string[][] = [];
+    const deliver = vi.fn();
+    const onCandidate = vi.fn().mockResolvedValue(undefined);
+    const log = vi.fn();
+    const stream = start({
+      getWatchlist: async () => ({ watches: [watch] }), token: async () => 'test', fetcher: provider.fetcher, deliver, onCandidate, log,
+      dailyCap: { limit: async () => 10, receivedToday: async () => 0 },
+      recordExpandedReads: async (ids) => { expanded.push(ids); },
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    const ruleId = provider.remote()[0]!.id;
+    const at = '2026-12-13T20:59:00Z';
+    const lines = [
+      // A valid primary whose quoted post lacks its text: the post is kept, the quote is not passed on.
+      { data: { id: '501', author_id: '77', text: 'Primary with a broken quote.', created_at: at, referenced_tweets: [{ type: 'quoted', id: '900501' }] },
+        includes: { tweets: [{ id: '900501', note_tweet: { text: 'Broken quote text' } }] }, matching_rules: [{ id: ruleId }] },
+      // A valid quote next to an entry with no readable ID: the quote is passed on, the other entry dropped.
+      { data: { id: '502', author_id: '77', text: 'Primary with a good quote.', created_at: at, referenced_tweets: [{ type: 'quoted', id: '900502' }] },
+        includes: { tweets: [{ id: '900502', text: 'Valid quoted text.' }, { id: 7 }] }, matching_rules: [{ id: ruleId }] },
+      // An invalid primary (no author) is never admitted.
+      { data: { id: '503', text: 'No author.', created_at: at }, matching_rules: [{ id: ruleId }] },
+      // A repost is stored for billing only.
+      { data: { id: '504', author_id: '77', text: 'A repost.', created_at: at, referenced_tweets: [{ type: 'retweeted', id: '900504' }] },
+        matching_rules: [{ id: ruleId }] },
+      { meta: { sent: at } },
+    ];
+    provider.feeds.at(-1)!.enqueue(new TextEncoder().encode(lines.map(line => JSON.stringify(line) + '\r\n').join('')));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(deliver.mock.calls.map(([notice, , liveText, quotedText]) => [notice.id, liveText, quotedText])).toEqual([
+      ['501', 'Primary with a broken quote.', undefined],
+      ['502', 'Primary with a good quote.', 'Valid quoted text.'],
+    ]);
+    expect(onCandidate.mock.calls.map(([id]) => id)).toEqual(['501', '502', '504']);
+    // X billed the malformed included post too.
+    expect(expanded).toEqual([['900501'], ['900502']]);
+    expect(stream.dailyPosts()).toMatchObject({ received: 5, cap: 10 });
+    // Keep-alives every 20 seconds; the counts ride on them once the stream has been open 30 minutes, not on every one.
+    for (let beat = 0; beat < 91; beat++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      provider.feeds.at(-1)!.enqueue(new TextEncoder().encode('\r\n'));
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    const posts = { lines: 5, unreadable: 0, ignored: 1, rejected: 1, unknownRules: 0, unmatched: 0, duplicates: 0, eligible: 2, filtered: 1, dropped: 2 };
+    const whileOpen = log.mock.calls.filter(([state]) => state === 'stream_counts');
+    expect(whileOpen).toHaveLength(1);
+    expect(whileOpen[0]![1]).toEqual({ ...posts, keepalives: expect.any(Number), openMs: expect.any(Number) });
+    expect(whileOpen[0]![1].openMs).toBeGreaterThanOrEqual(30 * 60_000);
+    await stream.stop();
+    const closed = log.mock.calls.filter(([state]) => state === 'closed');
+    expect(closed).toHaveLength(1);
+    expect(closed[0]![1]).toEqual({ ...posts, keepalives: 91, openMs: expect.any(Number) });
+    for (const [, fields] of [...whileOpen, ...closed]) expect(Object.values(fields).every(value => Number.isSafeInteger(value))).toBe(true);
+    const logged = JSON.stringify(log.mock.calls);
+    for (const text of ['sampleacct', 'Broken quote', 'Valid quoted', 'No author', 'from:']) expect(logged).not.toContain(text);
+  });
+
+  it('keeps the valid posts of a catch-up page that also holds a malformed row and a malformed included post (#2527)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+    const watch = { id: 'acct-6', handle: 'sampleacct', interest: 'Service status updates', enabled: true, delivery: 'push' as const };
+    const provider = fakeProvider();
+    const expanded: string[][] = [];
+    const fetcher = vi.fn(async (url: URL, init?: RequestInit) => {
+      if (url.pathname !== '/2/tweets/search/recent') return provider.fetcher(url, init);
+      return Response.json({
+        data: [
+          { id: '602', author_id: '55', text: 'Valid missed post.', created_at: '2026-12-12T11:40:00Z', referenced_tweets: [{ type: 'quoted', id: '900602' }] },
+          { id: '601', text: 'Row without author or date.' },
+        ],
+        includes: { tweets: [{ id: '900602', text: 42 }] },
+      });
+    });
+    const deliver = vi.fn();
+    const log = vi.fn();
+    const stream = start({
+      getWatchlist: async () => ({ watches: [watch] }), token: async () => 'test', fetcher: fetcher as unknown as typeof fetch, deliver, log,
+      dailyCap: { limit: async () => 10, receivedToday: async () => 0 },
+      alreadyRead: async () => new Set(),
+      recordExpandedReads: async (ids) => { expanded.push(ids); },
+      checkpoint: {
+        read: async () => ({ lastConnectedAt: '2026-12-12T11:00:00.000Z', gapStartedAt: '2026-12-12T11:00:00.000Z' }),
+        write: async () => {},
+      },
+    });
+    await vi.advanceTimersByTimeAsync(11_020);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '602', watchIds: ['acct-6'] });
+    expect(deliver.mock.calls[0]?.[3]).toBeUndefined();
+    // Every ID X returned on the page is still billed once, the rejected row and the malformed included post too.
+    expect(expanded).toEqual([['601', '900602']]);
+    expect(stream.dailyPosts()).toEqual({ utcDay: '2026-12-12', received: 3, cap: 10 });
+    expect(log).toHaveBeenCalledWith('catchup_completed', { queries: 1, returned: 2, processed: 1, matched: 1, rejected: 1, dropped: 1 });
+  });
 });
