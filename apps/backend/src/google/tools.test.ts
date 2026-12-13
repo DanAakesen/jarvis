@@ -435,6 +435,17 @@ describe('the receipts the Google tools declare', () => {
     }
   });
 
+  it('identifies labelled mail by sender without a subject and skips unchanged labels', async () => {
+    const input = { messageId: 'mail-1', add: ['Travel'] };
+    const message = { id: input.messageId, payload: { headers: [{ name: 'From', value: 'Sample sender' }] } };
+    expect((await outcomeOf('mail_label', input, { events: [message] })).outcome).toEqual({
+      kind: 'changed', confirmation: 'I updated the labels on an email from Sample sender (added "Travel").',
+    });
+    const same = await outcomeOf('mail_label', input, { events: [{ ...message, labelIds: ['Label_1'] }] });
+    expect(same.outcome).toEqual({ kind: 'unchanged' });
+    expect(writes(same.calls)).toHaveLength(0);
+  });
+
   it('claims nothing for a mail that was already archived, and writes nothing', async () => {
     const { outcome, calls } = await outcomeOf('mail_archive', { messageId: 'mail-1' }, { events: [mail(['Label_1'])] });
     expect(outcome).toEqual({ kind: 'unchanged' });
