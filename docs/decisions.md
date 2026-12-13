@@ -19,19 +19,19 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
-### 2026-12-13 · Azure budget check logs one line per run and names the failing step ([#2518](https://github.com/DanAakesen/jarvis/issues/2518))
+### 2026-12-13 · Azure budget check logs each run, delays after start and retries 429s ([#2518](https://github.com/DanAakesen/jarvis/issues/2518))
 
-First step of [#2518](https://github.com/DanAakesen/jarvis/issues/2518) ([#2519](https://github.com/DanAakesen/jarvis/pull/2519), merge `e19da13bc`): the cause of the standing budget-check failures is not yet found, and the 80% warning still cannot fire until it is.
+Fixes the standing Azure budget-check failures ([#2519](https://github.com/DanAakesen/jarvis/pull/2519), merge `e19da13bc`; [#2520](https://github.com/DanAakesen/jarvis/pull/2520), merge `6f9004a51`; both live 13 December; [#2518](https://github.com/DanAakesen/jarvis/issues/2518) closed as fixed).
 
-- **One log line per run.** Every run logs either `budget_alert.checked` with a fixed `outcome` or `budget_alert.check_failed` with error `kind`, HTTP `statusCode` when Azure refused, and a fixed `reason` naming the failing step, with no amounts, currencies or identifiers, so a standing failure can be told apart from a quiet run.
-- **HTTP classification for cost queries.** A refused Azure cost query is recorded as kind `http` with its status code, like a refused budget read, instead of `internal`.
+- **One log line per run and HTTP classification.** Every run logs either `budget_alert.checked` with a fixed `outcome` and `attempts` or `budget_alert.check_failed` with error `kind`, HTTP `statusCode` when Azure refused, a fixed `reason` naming the failing step, and `attempts`, with no amounts, currencies or identifiers. A refused Azure cost query is recorded as kind `http` with its status code instead of `internal` ([#2519](https://github.com/DanAakesen/jarvis/pull/2519), [#2520](https://github.com/DanAakesen/jarvis/pull/2520)).
+- **Delayed first check and 429 retry.** The first check runs at a random point 1 to 3 minutes after server start instead of at once, avoiding start-up collisions with the daily cost report and sibling revisions under Azure Cost Management's per-tenant quotas. Only a `429` is retried, up to four tries per run, waiting as long as `x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after` (or `Retry-After`) asks (clamped to 5 s–1 h, or 1, 2 and 4 minutes when Azure gives no time). No shared cost reading is built for now because the three Cost Management callers differ in scope, granularity, month boundary and forecast; it remains the next step if `429`s return ([#2520](https://github.com/DanAakesen/jarvis/pull/2520)).
 
 ### 2026-12-13 · Remove the old research code and paid Runner check ([#2283](https://github.com/DanAakesen/jarvis/issues/2283))
 
-Following the owner's 12 December decision for one public web lookup (`search_web`), removes the old Codex lookup, report job, `research` model role, dedicated Runner endpoints and paid deployment smoke check ([#2517](https://github.com/DanAakesen/jarvis/pull/2517), merge `d9bb3d7af`; backend and Runner deploys live 13 December; [#2283](https://github.com/DanAakesen/jarvis/issues/2283) stays open until the next look shows the skills load and the owner has decided about the old data).
+Following the owner's 12 December decision for one public web lookup (`search_web`), removes the old Codex lookup, report job, `research` model role, dedicated Runner endpoints and paid deployment smoke check ([#2517](https://github.com/DanAakesen/jarvis/pull/2517), merge `d9bb3d7af`; backend and Runner deploys live 13 December; [#2283](https://github.com/DanAakesen/jarvis/issues/2283) stays open until the next look shows the skills load and the owner has decided about the old data). This replaces the `research` model role in [Use the Codex subscription for image generation](#2026-12-03--use-the-codex-subscription-for-image-generation) and the old public-research comparison path in [Proactive calendar and research](#2026-12-07--proactive-calendar-and-research).
 
 - **Code and configuration only; no stored data deleted.** Saved research reports and old jobs stay readable (Workspaces, Folio, Chat search and reopening finished job results by ID still work), while new research jobs and reports are rejected and retry is disabled. Client cleanup and the owner's decision on stored data remain open.
-- **Older apps and Runner status.** Older apps get fixed harmless answers (`GET/PATCH /settings` retired fields and placeholder role; `GET /usage` keeps `codexToolCallsToday: null`) until client screens update. The Runner status line shows `unknown` when configured (and `down` when unconfigured) because the paid research check was its only proof and no new probe was added.
+- **Older apps and Runner status.** Older apps get fixed harmless answers (`GET/PATCH /settings` retired fields and placeholder role; `GET /usage` keeps `codexToolCallsToday: null`) until client screens update. The 1 December status-evidence rule ([Gym, cost and Status evidence](#2026-12-01--gym-cost-and-status-evidence)) stands: a configured Runner stays working between uses ([#2521](https://github.com/DanAakesen/jarvis/pull/2521), merge `35528b479`, live 13 December, restored this the same morning after [#2517](https://github.com/DanAakesen/jarvis/pull/2517) briefly showed `unknown`).
 
 ### 2026-12-13 · PI reaches the web only through `search_web` ([#2283](https://github.com/DanAakesen/jarvis/issues/2283))
 
@@ -702,7 +702,7 @@ About me supplies the owner profile to background review and Inbox follow-up. Pr
 
 ### 2026-12-07 · Proactive calendar and research
 
-Use corroborating mail or Vault details to fill a missing appointment address on the primary calendar. Reserve 30 minutes as estimated travel on either side when the corresponding location is unknown. An open choice in the owner's priorities can justify a comparison and a standing watch for material changes.
+Use corroborating mail or Vault details to fill a missing appointment address on the primary calendar. Reserve 30 minutes as estimated travel on either side when the corresponding location is unknown. An open choice in the owner's priorities can justify a comparison and a standing watch for material changes. Superseded in part by [Remove the old research code and paid Runner check](#2026-12-13--remove-the-old-research-code-and-paid-runner-check-2283): by the owner's 12 December decision ([#2283](https://github.com/DanAakesen/jarvis/issues/2283)), the old research path is removed and public web lookup uses `search_web`.
 
 ### 2026-12-07 · Direct provider evidence
 
@@ -799,7 +799,7 @@ One standalone Electron application in `apps/windows` owns the desktop and float
 
 ### 2026-12-03 · Use the Codex subscription for image generation
 
-Dan selected a single subscription-backed image route. GPT-6 Luna handles image prompts and bounded tasks. GPT-6.1 Terra continues to handle ordinary Chat and interprets screenshots. GPT-6.2 Sol handles research and is the default coding worker. GPT-6.2 Astra is an explicit per-task coding choice. Voice keeps its realtime model. A failed image request reports the failure and never triggers a separately billed generation.
+Dan selected a single subscription-backed image route. GPT-6 Luna handles image prompts and bounded tasks. GPT-6.1 Terra continues to handle ordinary Chat and interprets screenshots. GPT-6.2 Sol handles research and is the default coding worker. GPT-6.2 Astra is an explicit per-task coding choice. Voice keeps its realtime model. A failed image request reports the failure and never triggers a separately billed generation. Superseded in part by [Remove the old research code and paid Runner check](#2026-12-13--remove-the-old-research-code-and-paid-runner-check-2283): by the owner's 12 December decision ([#2283](https://github.com/DanAakesen/jarvis/issues/2283)), the `research` model role is removed.
 
 ### 2026-12-03 · Share X interests and delivery settings
 
