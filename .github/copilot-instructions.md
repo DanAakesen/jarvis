@@ -90,6 +90,7 @@ Dan's rules for what Jarvis is. They apply to every design, proposal and brief, 
 - **Work data is out of bounds.** Jarvis never reads Dan's work calendar or work mail: no feeds, no on-device reading, no forwarded work mail. Design only from personal to work, such as inviting his work address to personal events; that address lives in settings, never in the repository.
 - **Banking.** Nothing is built for banking until Dan says so.
 - **Clients.** iPhone and the Windows app are the future clients. The web client (`apps/web`) is an unmaintained prototype: no features or fixes unless Dan asks or a shared change would break its build, a web-only benefit counts for little, and it and its checks stay until he says otherwise.
+- **Notification sound is out of scope.** Dan controls sound on his phone. Nothing in Jarvis chooses, changes or offers a setting for notification sound, no design draws it, and nobody asks him about it.
 - **Look and reach.** The hard rules in the `jarvis-design` skill bind every design and proposal: no purple, violet or cyan; no large gradients; small, dense, professional screens with engineering-grade charts; no one-sided colour borders; on iPhone nothing to press at the top, with tabs, toggles and search in a floating bar above the bottom navigation. No travel or driving Live Activities; the leave time beside the next event stays on widgets and the Watch.
 
 ## Frontend requirements
