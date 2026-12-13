@@ -314,18 +314,29 @@ describe('the Decision fast path on a Windows turn', () => {
       { operation: 'control', revision: 'r-2', ref: 'n1', action: 'resume' },
     ]);
     // Tasks draws its scope choices before its rows: ordinals count only the entries offering the same action.
+    // The Tasks rail destination is one more select entry, never a page and never counted among the rows to open.
     const mixed = { ...snapshot, controlContext: { ...snapshot.controlContext, targets: [
+      { ref: 'rail', label: 'Tasks', actions: ['select'] },
       { ref: 's1', label: 'Personal', actions: ['select'] }, { ref: 's2', label: 'Work', actions: ['select'] },
       { ref: 'r1', label: 'Pay rent', actions: ['open'] }, { ref: 'r2', label: 'Book dentist', actions: ['open'] },
     ] } } as const;
     const described = createWorkspaceReflexTargets(tool, mixed, { windows: true })
       .filter(({ arguments: { operation } }) => operation === 'control')
       .map(({ arguments: { ref }, description }) => [ref, description]);
+    expect(described).toContainEqual(['rail', 'select "Tasks" on the tasks screen: visible item 1 of the 3 visible items that can be selected, in display order']);
+    expect(described).toContainEqual(['r1', expect.stringContaining('visible item 1 of the 2 visible items that can be opened')]);
     expect(described).toContainEqual(['r2', expect.stringContaining('visible item 2 of the 2 visible items that can be opened')]);
-    expect(described).toContainEqual(['s2', expect.stringContaining('visible item 2 of the 2 visible items that can be selected')]);
+    expect(described).toContainEqual(['s2', expect.stringContaining('visible item 3 of the 3 visible items that can be selected')]);
     expect(described).toContainEqual(['n1', expect.stringContaining('recent item 1 of the 1 recent items that can be resumed, most recent first')]);
     expect(windows).toContainEqual({ operation: 'navigate', page: 'notes' });
     expect(windows).not.toContainEqual({ operation: 'navigate', page: 'health' });
+    // Windows draws Calendar as the daily page and has no Workspaces page.
+    const pages = createWorkspaceReflexTargets(tool, snapshot, { windows: true })
+      .filter(({ arguments: { operation, section } }) => operation === 'navigate' && section === undefined)
+      .map(({ arguments: { page }, description }) => [page, description]);
+    expect(pages).toContainEqual(['daily', 'go to the Jarvis calendar page']);
+    expect(pages.map(([page]) => page)).not.toContain('workspaces');
+    expect(pages.map(([page]) => page)).not.toContain('tasks');
     const ran = { tool: 'workspace_command', arguments: {}, result: {}, note: 'Reflex already did open "Pay rent" (ok): Done.' };
     expect(reflexTurnNote({ ...ran, outcome: 'refused' })).toBeUndefined();
     expect(reflexTurnNote({ ...ran, tool: 'browser_do', outcome: 'refused' })).toMatch(/was refused.*Do not repeat the same browser work blindly/u);

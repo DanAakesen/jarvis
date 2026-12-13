@@ -706,7 +706,14 @@ function createWebAddressTargets(tool: RegisteredTool, windows: WindowsReflexOpt
   ];
 }
 
-const windowsNavigationPages = ['home', 'factory', 'settings', 'usage', 'notes', 'knowledge', 'workspaces', 'status'] as const;
+/**
+ * The pages the Windows app draws, by the name Dan sees: Calendar is the `daily` page. Workspaces is not a Windows page,
+ * and Tasks is not a page either: the Tasks screen advertises its rail destination as a `select` entry in controlContext.
+ */
+const windowsNavigationPages: ReadonlyArray<readonly [name: string, page: string]> = [
+  ['home', 'home'], ['calendar', 'daily'], ['factory', 'factory'], ['settings', 'settings'], ['usage', 'usage'],
+  ['notes', 'notes'], ['knowledge', 'knowledge'], ['status', 'status'],
+];
 
 export function createWorkspaceReflexTargets(
   tool: RegisteredTool,
@@ -737,8 +744,8 @@ export function createWorkspaceReflexTargets(
   }
   if (!windows) return targets;
   // App page navigation and the items the focused Windows surface advertises (#2553). Decision may only pick one of these.
-  for (const page of [...windowsNavigationPages, ...(windows.health ? ['health'] : [])]) {
-    add(`go to the Jarvis ${page} page`, { operation: 'navigate', page });
+  for (const [name, page] of [...windowsNavigationPages, ...(windows.health ? [['health', 'health'] as const] : [])]) {
+    add(`go to the Jarvis ${name} page`, { operation: 'navigate', page });
   }
   for (const section of workspaceSettingsSections) {
     add(`go to the ${section} section of Jarvis settings`, { operation: 'navigate', page: 'settings', section });
