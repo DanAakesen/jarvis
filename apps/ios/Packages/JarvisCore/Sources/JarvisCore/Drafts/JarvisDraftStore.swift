@@ -18,8 +18,8 @@ public struct JarvisDraftRecord: Codable, Equatable, Sendable, Identifiable {
     public var isNew: Bool
     /// The full unsaved content, encoded by `init(kind:key:baseVersion:isNew:body:)`.
     public var payload: Data
-    /// The background resend found that the item is gone from the server and stopped trying; the owner decides. A
-    /// new write of the draft clears it.
+    /// The background resend found that the item is gone from the server, or the server refused it, and stopped
+    /// trying; the owner decides. A new write of the draft clears it unless the writer sets it again.
     public var needsOwner: Bool
     /// The layout of this file. A file with a newer layout than this build knows is set aside, never overwritten.
     public var schemaVersion: Int
@@ -177,14 +177,16 @@ public final class JarvisDraftStore: @unchecked Sendable {
         read(sent.kind, key: sent.key)?.payload == sent.payload
     }
 
-    /// Marks the draft as waiting for the owner, unless it was replaced or removed since `sent` was read.
+    /// Marks the draft as waiting for the owner, unless it was replaced or removed since `sent` was read. `payload`, when
+    /// given, replaces the content in the same write, such as a note draft that now records the text the server refused.
     @discardableResult
-    public func markNeedsOwner(_ sent: JarvisDraftRecord) -> Bool {
+    public func markNeedsOwner(_ sent: JarvisDraftRecord, payload: Data? = nil) -> Bool {
         let marked: Bool = lock.withLock {
             guard let directory = accountDirectory() else { return false }
             let target = Self.url(directory, sent.kind, sent.key)
             guard var current = load(target, kind: sent.kind, key: sent.key), current.payload == sent.payload else { return false }
             current.needsOwner = true
+            if let payload { current.payload = payload }
             guard let data = try? Self.encoder().encode(current) else { return false }
             #if canImport(Darwin)
             return (try? data.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil

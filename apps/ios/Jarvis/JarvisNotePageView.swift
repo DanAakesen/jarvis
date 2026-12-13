@@ -68,9 +68,9 @@ struct JarvisNotePageView: View {
     @State var saveState = SaveState.idle
     @State var saving = false
     @State var autosaveTick = 0
-    /// The text the server refused. Exactly this text is not sent again by autosave, Back or the background resend;
-    /// an edit or the owner's own Try again sends it.
-    @State var refusedContent: String?
+    /// The text the server refused. Exactly this text is not sent again by autosave, Back, a restart or the background
+    /// resend: the draft keeps it, so a reopened page holds it too. An edit or the owner's own Try again sends it.
+    @State var held: JarvisNoteHeldText?
     /// Set by the owner's Try again on a refusal: the next save sends the refused text once more.
     @State var retryingRefused = false
     @State var conflict: VaultNote?
@@ -127,21 +127,35 @@ struct JarvisNotePageView: View {
             let sameBase = note.sha == draft.baseVersion
             let base = sameBase ? note : VaultNote(path: note.path, content: saved.baseContent ?? "", sha: draft.baseVersion ?? "", url: note.url)
             let parts = JarvisNoteParts(saved.content)
+            let blocks = JarvisMarkdownBlock.parse(parts.body)
+            let title = parts.displayedTitle(path: note.path)
             _parts = State(initialValue: parts)
-            _blocks = State(initialValue: JarvisMarkdownBlock.parse(parts.body))
-            _draftTitle = State(initialValue: parts.displayedTitle(path: note.path))
+            _blocks = State(initialValue: blocks)
+            _draftTitle = State(initialValue: title)
             _folder = State(initialValue: note.path.split(separator: "/").dropLast().joined(separator: "/"))
             _baseline = State(initialValue: note.content == saved.content ? note : base)
             _conflict = State(initialValue: sameBase || note.content == saved.content ? nil : note)
+            // A draft that still holds the text the server refused comes back held and says Refused, in the page's own
+            // form of that text, so the editor's tidying of it is not taken for an edit. One that waits for the owner
+            // for another reason, such as a note that is gone, has no refused text and is not called Refused.
+            let hold = saved.isHeld(isNew: false)
+                ? Self.pageText(parts: parts, blocks: blocks, title: title, path: note.path) : nil
+            _held = State(initialValue: hold)
+            _saveState = State(initialValue: hold == nil ? .idle : .refused)
         } else if initial == nil, let saved, draft?.isNew == true {
             let parts = JarvisNoteParts(newTitle: saved.title, body: saved.content)
+            let blocks = JarvisMarkdownBlock.parse(saved.content)
             _parts = State(initialValue: parts)
-            _blocks = State(initialValue: JarvisMarkdownBlock.parse(saved.content))
+            _blocks = State(initialValue: blocks)
             _draftTitle = State(initialValue: saved.title)
             _folder = State(initialValue: saved.folder)
             _baseline = State(initialValue: nil)
             _unconfirmedCreate = State(initialValue: saved.path)
             _restoredCreate = State(initialValue: saved.path)
+            let hold = saved.isHeld(isNew: true)
+                ? Self.pageText(parts: parts, blocks: blocks, title: saved.title, path: nil) : nil
+            _held = State(initialValue: hold)
+            _saveState = State(initialValue: hold == nil ? .idle : .refused)
         } else if let note = initial {
             let parts = JarvisNoteParts(note.content)
             _parts = State(initialValue: parts)
@@ -161,6 +175,25 @@ struct JarvisNotePageView: View {
     // MARK: Draft
 
     var bodyText: String { JarvisMarkdownBlock.document(blocks) }
+
+    /// The page's text as its draft stores it, the form a refusal is held in.
+    var heldText: JarvisNoteHeldText {
+        Self.pageText(parts: parts, blocks: blocks, title: draftTitle, path: baseline?.path)
+    }
+
+    /// A new note (`path` nil): its title and the text under it. An existing note: its whole file text, as `draftContent`
+    /// builds it.
+    static func pageText(parts: JarvisNoteParts, blocks: [JarvisMarkdownBlock], title: String,
+                         path: String?) -> JarvisNoteHeldText {
+        let body = JarvisMarkdownBlock.document(blocks)
+        guard let path else { return JarvisNoteHeldText(isNew: true, title: title, content: body) }
+        var parts = parts
+        parts.body = body
+        return JarvisNoteHeldText(isNew: false, title: title, content: parts.content(editedTitle: title, path: path))
+    }
+
+    /// The page still holds exactly the text the server refused.
+    var isHeld: Bool { held != nil && held == heldText }
 
     var draftContent: String {
         var parts = self.parts
@@ -440,6 +473,11 @@ struct JarvisNotePageView: View {
             Button { Task { await duplicate() } } label: { Label(copy.duplicate, systemImage: "plus.square.on.square") }
                 .disabled(baseline == nil)
             Button { sheet = .properties } label: { Label(copy.properties, systemImage: "info.circle") }
+            if isHeld {
+                // Stays here after the toast is gone: the refused text is sent again only when the owner asks.
+                Button { retryRefused() } label: { Label(copy.saveAgain, systemImage: "arrow.clockwise") }
+                    .accessibilityIdentifier("note.retryRefused")
+            }
             if draftStored {
                 Button(role: .destructive) { confirmingDiscard = true } label: {
                     Label(copy.discardChanges, systemImage: "arrow.uturn.backward")

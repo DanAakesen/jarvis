@@ -22,8 +22,8 @@ extension JarvisNotePageView {
             return
         }
         // The server refused exactly this text: it is not sent again until it changes or the owner asks (#2530).
-        let contentAtSubmit = draftContent
-        if contentAtSubmit == refusedContent, !retryingRefused {
+        let textAtSubmit = heldText
+        if let held, held.holdsBack(textAtSubmit, ownerRetry: retryingRefused) {
             saveState = .refused
             return
         }
@@ -35,7 +35,7 @@ extension JarvisNotePageView {
         let titleAtSubmit = draftTitle
         let bodyAtSubmit = bodyText
         await write(path: target.path, submitted: target.content, title: titleAtSubmit, body: bodyAtSubmit, explicit: explicit)
-        if saveState == .refused { refusedContent = contentAtSubmit }
+        if saveState == .refused { held = textAtSubmit }
         followDraftKey()
         if !storeDraft() { showToast(copy.draftNotKept) }
         saving = false
@@ -75,7 +75,7 @@ extension JarvisNotePageView {
             baseline = fresh
             unconfirmedCreate = nil
             heldConflictSha = nil
-            refusedContent = nil
+            held = nil
             saveState = .saved(Date())
         } catch {
             saveState = .failed
@@ -104,13 +104,17 @@ extension JarvisNotePageView {
             // Nothing was written, so a create may pick its name again; the text stays on the page and the phone.
             if !retriedCreate { unconfirmedCreate = nil }
             saveState = .refused
-            showToast(copy.saveRefused, actionTitle: copy.saveAgain) {
-                retryingRefused = true
-                autosaveTick += 1
-            }
+            showToast(copy.saveRefused, actionTitle: copy.saveAgain) { retryRefused() }
         case .outcomeUnknown, .other:
             fail(copy.saveFailed(noteTitle), retry: true)
         }
+    }
+
+    /// The owner's Try again, from the toast or the More menu: the refused text is sent once more, now. Refused again,
+    /// it is held again.
+    func retryRefused() {
+        retryingRefused = true
+        Task { await save() }
     }
 
     private func fail(_ message: String, retry: Bool = false) {
