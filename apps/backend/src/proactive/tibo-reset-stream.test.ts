@@ -840,7 +840,10 @@ describe('direct X reset watch', () => {
       provider.feeds.at(-1)!.enqueue(new TextEncoder().encode('\r\n'));
       await vi.advanceTimersByTimeAsync(10);
     }
-    const posts = { lines: 5, unreadable: 0, ignored: 1, rejected: 1, unknownRules: 0, unmatched: 0, duplicates: 0, eligible: 2, filtered: 1, dropped: 2 };
+    const posts = {
+      lines: 5, unreadable: 0, ignored: 1, rejected: 1, unknownRules: 0, unmatched: 0, duplicates: 0, eligible: 2, filtered: 1, dropped: 2,
+      rejectedAuthorIdMissing: 1,
+    };
     const whileOpen = log.mock.calls.filter(([state]) => state === 'stream_counts');
     expect(whileOpen).toHaveLength(1);
     expect(whileOpen[0]![1]).toEqual({ ...posts, keepalives: expect.any(Number), openMs: expect.any(Number) });
@@ -852,6 +855,56 @@ describe('direct X reset watch', () => {
     for (const [, fields] of [...whileOpen, ...closed]) expect(Object.values(fields).every(value => Number.isSafeInteger(value))).toBe(true);
     const logged = JSON.stringify(log.mock.calls);
     for (const text of ['sampleacct', 'Broken quote', 'Valid quoted', 'No author', 'from:']) expect(logged).not.toContain(text);
+  });
+
+  it('admits a post in the documented stream shape and counts each rejected post by field and failure, never its content (#2527)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(new Date('2026-12-13T22:00:00Z'));
+    const watch = { id: 'acct-7', handle: 'sampleacct', interest: 'Service status updates', enabled: true, delivery: 'push' as const };
+    const provider = fakeProvider();
+    const deliver = vi.fn();
+    const log = vi.fn();
+    const stream = start({ getWatchlist: async () => ({ watches: [watch] }), token: async () => 'test', fetcher: provider.fetcher, deliver, log });
+    await vi.advanceTimersByTimeAsync(10);
+    const { id: ruleId, tag } = provider.remote()[0]!;
+    // The shape of X's filtered stream reference: 19-digit string IDs, millisecond UTC times, a tagged rule, a long post's
+    // note_tweet with entities, and fields Jarvis does not request or read.
+    const documented = {
+      data: {
+        id: '1869000000000000701', author_id: '1869000000000000077', text: 'Truncated long post…', created_at: '2026-12-13T21:58:12.000Z',
+        edit_history_tweet_ids: ['1869000000000000701'], note_tweet: { text: 'Full long post text.', entities: { hashtags: [{ start: 0, end: 4, tag: 'x' }] } },
+        referenced_tweets: [{ type: 'quoted', id: '1869000000000000900' }],
+      },
+      includes: {
+        tweets: [{ id: '1869000000000000900', text: 'Quoted text.', author_id: '1869000000000000078', edit_history_tweet_ids: ['1869000000000000900'] }],
+        users: [{ id: '1869000000000000078', name: 'Quoted Person', username: 'quotedperson' }],
+      },
+      matching_rules: [{ id: ruleId, tag }],
+    };
+    const base = documented.data;
+    const lines = [
+      documented,
+      // Each rejected line carries text, IDs and an unknown field that must never reach a log.
+      { data: { ...base, id: '1869000000000000702', created_at: '2026-12-13 21:58:12', private_field: 'Private personal text' }, matching_rules: [{ id: ruleId }] },
+      { data: { ...base, id: '1869000000000000703' }, matching_rules: [{ id: Number(ruleId) }] },
+      { data: { ...base, id: '1869000000000000704' } },
+      { data: { ...base, id: 705, text: undefined, author_id: null }, matching_rules: [{ id: ruleId }] },
+      { data: [base], matching_rules: [{ id: ruleId }] },
+    ];
+    provider.feeds.at(-1)!.enqueue(new TextEncoder().encode(lines.map(line => JSON.stringify(line) + '\r\n').join('')));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(deliver.mock.calls.map(([notice, , liveText, quotedText]) => [notice.id, liveText, quotedText]))
+      .toEqual([['1869000000000000701', 'Full long post text.', 'Quoted text.']]);
+    await stream.stop();
+    const closed = log.mock.calls.filter(([state]) => state === 'closed');
+    expect(closed).toEqual([['closed', {
+      openMs: expect.any(Number), keepalives: 0, lines: 6, unreadable: 0, ignored: 0, rejected: 5, unknownRules: 0, unmatched: 0, duplicates: 0,
+      eligible: 1, filtered: 0, dropped: 0,
+      rejectedCreatedAtForm: 1, rejectedMatchingRulesForm: 1, rejectedMatchingRulesMissing: 1,
+      rejectedIdType: 1, rejectedTextMissing: 1, rejectedAuthorIdType: 1, rejectedDataType: 1,
+    }]]);
+    const logged = JSON.stringify(log.mock.calls);
+    for (const text of ['Private', 'private_field', '186900000000000', 'sampleacct', 'from:', 'Quoted']) expect(logged).not.toContain(text);
   });
 
   it('keeps the valid posts of a catch-up page that also holds a malformed row and a malformed included post (#2527)', async () => {

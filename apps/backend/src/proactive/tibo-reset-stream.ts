@@ -74,6 +74,40 @@ const postSchema = z.object({
   includes: z.unknown().optional(),
   matching_rules: z.array(z.object({ id: z.string() })),
 });
+/**
+ * Why a stream post was rejected (#2527), as fixed count names only: which validated field failed and how. `Missing` means
+ * the field is absent, `Type` that it holds the wrong JSON type (null included), `Form` that the type is right but the
+ * value is not (an ID or time in another form, or a malformed entry inside a list or object). `rejectedDataType` is a
+ * `data` that is not one object; `rejectedOther` is any other path. A post can count under several names. Never a value.
+ */
+const rejectionFields = {
+  id: 'Id', author_id: 'AuthorId', text: 'Text', created_at: 'CreatedAt',
+  note_tweet: 'NoteTweet', referenced_tweets: 'ReferencedTweets', matching_rules: 'MatchingRules',
+} as const;
+const rejectionKinds = ['Missing', 'Type', 'Form'] as const;
+type RejectionKey = 'rejectedDataType' | 'rejectedOther' |
+  `rejected${typeof rejectionFields[keyof typeof rejectionFields]}${typeof rejectionKinds[number]}`;
+export const tiboRejectionKeys: readonly RejectionKey[] = [
+  'rejectedDataType', 'rejectedOther',
+  ...Object.values(rejectionFields).flatMap(field => rejectionKinds.map(kind => `rejected${field}${kind}` as const)),
+];
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function rejectionReasons(event: Record<string, unknown>, issues: readonly z.core.$ZodIssue[]): Set<RejectionKey> {
+  const reasons = new Set<RejectionKey>();
+  const data = event.data;
+  if (!isRecord(data)) return reasons.add('rejectedDataType');
+  for (const { path } of issues) {
+    const field = path[0] === 'matching_rules' ? 'matching_rules' : path[0] === 'data' ? path[1] : undefined;
+    if (typeof field !== 'string' || !Object.hasOwn(rejectionFields, field)) { reasons.add('rejectedOther'); continue; }
+    const name = rejectionFields[field as keyof typeof rejectionFields];
+    const value = field === 'matching_rules' ? event.matching_rules : data[field];
+    const rightType = field === 'note_tweet' ? isRecord(value)
+      : field === 'referenced_tweets' || field === 'matching_rules' ? Array.isArray(value) : typeof value === 'string';
+    reasons.add(`rejected${name}${value === undefined ? 'Missing' : rightType ? 'Form' : 'Type'}`);
+  }
+  return reasons;
+}
 // Rows and expansions are read one by one, so one malformed entry never discards the page's valid posts.
 const recentSearchSchema = z.object({
   data: z.array(z.unknown()).optional(),
@@ -158,7 +192,7 @@ export interface XDailyPosts { utcDay: string; received: number; cap: number }
 const utcDay = (at: Date) => at.toISOString().slice(0, 10);
 const untilNextUtcDay = (at: Date) => Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate() + 1) - at.getTime();
 
-interface StreamFields extends SqlErrorFields, Partial<StreamCounts> {
+interface StreamFields extends SqlErrorFields, Partial<StreamCounts>, Partial<Record<RejectionKey, number>> {
   cause?: CheckpointCause;
   endpoint?: 'rules' | 'stream' | 'recent';
   refusal?: 'connection' | 'request' | 'unknown';
@@ -189,7 +223,7 @@ interface StreamCounts {
   unreadable: number;
   /** Lines without a post that were not a disconnect notice. */
   ignored: number;
-  /** Lines with a post whose primary fields or rule list failed validation: never delivered. */
+  /** Lines with a post whose primary fields or rule list failed validation: never delivered. Split by field in the `rejected…` counts. */
   rejected: number;
   /** Posts naming a rule this connection does not own; the first one closes the connection (`mixed_rules`). */
   unknownRules: number;
@@ -700,7 +734,9 @@ async function readStream(
       openMs: 0, keepalives: 0, lines: 0, unreadable: 0, ignored: 0, rejected: 0, unknownRules: 0,
       unmatched: 0, duplicates: 0, eligible: 0, filtered: 0, dropped: 0,
     };
-    const snapshot = (): StreamCounts => ({ ...counts, openMs: Math.max(0, now().getTime() - connectedAt.getTime()) });
+    // Only the rejection reasons seen on this connection, so a quiet connection logs none of them.
+    const reasons: Partial<Record<RejectionKey, number>> = {};
+    const snapshot = (): StreamFields => ({ ...counts, ...reasons, openMs: Math.max(0, now().getTime() - connectedAt.getTime()) });
     let countsLoggedAt = connectedAt.getTime();
     try {
       let pending = '';
@@ -747,8 +783,10 @@ async function readStream(
           }
           const parsed = postSchema.safeParse(event);
           if (!parsed.success) {
-            if (event?.data) counts.rejected += 1;
-            else counts.ignored += 1;
+            if (event?.data) {
+              counts.rejected += 1;
+              for (const key of rejectionReasons(event, parsed.error.issues)) reasons[key] = (reasons[key] ?? 0) + 1;
+            } else counts.ignored += 1;
             continue;
           }
           const { data, includes, matching_rules } = parsed.data;
