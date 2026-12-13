@@ -469,6 +469,15 @@ function travelEventId(identity: string): string {
 }
 
 /**
+ * The marks Jarvis already puts on what it creates: the private mail thread property of an entry from a confirmation, or
+ * the stable SHA-256 id of a travel block or wake confirmation (an occurrence id starts with its series id).
+ */
+function madeByJarvis(id: string, event: Record<string, unknown>): boolean {
+  return /^[0-9a-f]{64}(?:_|$)/u.test(id) ||
+    typeof object(object(event.extendedProperties)?.private)?.[mailThreadProperty] === 'string';
+}
+
+/**
  * The ids of the one-sided travel legs this tool writes for an entry: `there` ends at it (toEventId), `back` leaves it
  * (fromEventId). The wake's calendar uses them to show which entries already have PI's travel (#2269).
  */
@@ -1832,8 +1841,14 @@ export function createGoogleModule(
           }
           let addedMirror = false;
           let removedMirror = false;
-          if (wake && !await wakeWrites.owns(target.id, event.etag)) {
-            throw new ToolRefusal('I cannot verify this is still the event I added. Leave it unchanged and do not retry.');
+          if (wake) {
+            // Jarvis's own entry changes only while it holds Jarvis's last write, so Dan's later edit sticks. Dan's own entry
+            // (no proof, no Jarvis mark) a wake may change; the write below records proof, so his next edit sticks too.
+            const proof = await wakeWrites.proof(target.id, event.etag);
+            if (proof === 'changed') throw new ToolRefusal('Dan changed this event after I last wrote it. Leave it unchanged and do not retry.');
+            if (proof === 'unproven' || (!proof && madeByJarvis(target.id, event))) {
+              throw new ToolRefusal('I cannot verify this is still the event I added. Leave it unchanged and do not retry.');
+            }
           }
           if (mirrorEmail) {
             const merged = { ...event, ...patch, extendedProperties: undefined };

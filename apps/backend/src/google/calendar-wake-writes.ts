@@ -19,10 +19,16 @@ export function calendarWakeWrites(store?: SettingsStore) {
   }
 
   return {
-    async owns(id: string, etag: unknown) {
-      if (typeof etag !== 'string' || !etag) return false;
+    /**
+     * Jarvis's proof for an event: `current` when it still has the version of Jarvis's last write, `changed` when it has
+     * another, `unproven` when no version was kept, undefined when Jarvis has no proof row for it.
+     */
+    async proof(id: string, etag: unknown): Promise<'current' | 'changed' | 'unproven' | undefined> {
       const hash = digest(id);
-      return (await read()).find(row => row.id === hash)?.version === digest(etag);
+      const row = (await read()).find(item => item.id === hash);
+      if (!row) return undefined;
+      if (!row.version || typeof etag !== 'string' || !etag) return 'unproven';
+      return row.version === digest(etag) ? 'current' : 'changed';
     },
     async leg(aliases: string[]) {
       const rows = await read();
@@ -49,7 +55,7 @@ export function calendarWakeWrites(store?: SettingsStore) {
         const updated = [next, ...rows.filter(row => row.id !== hash)].slice(0, 512);
         if (store?.writeInternal) await store.writeInternal(key, JSON.stringify(updated));
         else local = updated;
-      }).catch(() => { /* Google already committed. Missing proof prevents future updates. */ });
+      }).catch(() => { /* Google already committed. Without proof, an entry with a Jarvis mark stays unchanged. */ });
       return writing;
     },
   };

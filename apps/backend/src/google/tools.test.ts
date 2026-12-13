@@ -159,7 +159,7 @@ describe('repeating a write', () => {
     ],
   };
 
-  it('matches the last Google write ETag after restart and refuses an owner event or a manually moved leg', async () => {
+  it('changes an owner appointment once with its receipt, keeps his later edits and matches Jarvis writes after restart', async () => {
     const wake = '00000000-0000-4000-8000-000000000701';
     const values = new Map<string, string>();
     const store = { read: async () => ({}), readInternal: async (key: string) => values.get(key),
@@ -171,14 +171,28 @@ describe('repeating a write', () => {
     await first.call('calendar_add_travel_buffer', leg, null, wake);
     const { call, calls, events } = tools({ events: first.events }, store);
     const update = (eventId: string, title: string) => call('calendar_update_event', { eventId, title }, null, wake);
-    expect(await update('appointment', 'Moved')).toMatchObject({ outcome: 'refused' });
+    // Dan's own appointment: a wake may change it, and says from what to what.
+    const later = { eventId: 'appointment', startDateTime: '2026-11-23T15:00:00+01:00', endDateTime: '2026-11-23T16:00:00+01:00' };
+    const moved = await call('calendar_update_event', later, null, wake);
+    expect(moved).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(receiptOutcome(declared('calendar_update_event'), later, moved.result)).toEqual({ kind: 'changed',
+      confirmation: 'I changed the event "Sample" on your calendar: time from 23 Nov 14:00–15:00 to 23 Nov 15:00–16:00.' });
+    expect(writes(calls)[0]).toMatchObject({ ifMatch: '"owner"' });
+    // Once Dan edits it again, his edit sticks.
+    Object.assign(events[0]!, { etag: '"owner-edit"', summary: 'Sample, his time' });
+    expect(await update('appointment', 'Moved')).toEqual({ outcome: 'refused',
+      result: { refused: 'Dan changed this event after I last wrote it. Leave it unchanged and do not retry.' } });
     const id = travelLegIds('appointment').there;
     expect(await update(id, 'Revised travel')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
     expect(await update(id, 'Revised travel')).toMatchObject({ outcome: 'ok', result: { changed: false } });
-    expect(writes(calls)[0]).toMatchObject({ ifMatch: '"written-v1"' });
+    expect(writes(calls)[1]).toMatchObject({ ifMatch: '"written-v1"' });
     Object.assign(events[1]!, { etag: '"owner-edit"', start: { dateTime: '2026-11-23T11:15:00Z' } });
     expect(await update(id, 'Travel')).toMatchObject({ outcome: 'refused' });
-    expect(writes(calls)).toHaveLength(1);
+    // An entry Jarvis made from mail, with no proof of its last write, stays as it is.
+    events.push(event('from-mail', 'Booked', '18:00', '19:00', { etag: '"v1"', extendedProperties: { private: { jarvisMailThread: 'thread-1' } } }));
+    expect(await update('from-mail', 'Renamed')).toEqual({ outcome: 'refused',
+      result: { refused: 'I cannot verify this is still the event I added. Leave it unchanged and do not retry.' } });
+    expect(writes(calls)).toHaveLength(2);
   });
 
   it('does not mistake an exclusive all-day end date for a one-day-longer PI update', async () => {
@@ -1522,11 +1536,11 @@ describe('work calendar mirror', () => {
     });
     expect(created).not.toHaveProperty('guests');
 
-    // Only the entry Jarvis just added is eligible for a wake correction.
+    // A wake corrects the entry it just added, and Dan's own entry with another guest stays silent.
     await run('calendar_update_event', { eventId: (created as Json).eventId, title: 'Visit updated' }, true);
     expect(google.calls.filter((c) => c.method === 'PATCH').at(-1)).toMatchObject({ sendUpdates: 'all' });
-    await expect(run('calendar_update_event', { eventId: 'shared', title: 'Lunch updated' }, true)).rejects.toThrow(/leave it unchanged/iu);
-    expect(google.calls.filter(c => c.method === 'PATCH')).toHaveLength(1);
+    await run('calendar_update_event', { eventId: 'shared', title: 'Lunch updated' }, true);
+    expect(google.calls.filter((c) => c.method === 'PATCH').at(-1)).toMatchObject({ sendUpdates: 'none' });
 
     // Travel buffer mirrors with private visibility and sendUpdates=all, and stays repeat-safe on replay.
     await run('calendar_add_travel_buffer', {
@@ -1721,16 +1735,16 @@ describe('work calendar mirror', () => {
     expect(await recordWorkMirrorEmailChange(store, mirrorEmail, nextEmail, now())).toBe(true);
     expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
 
-    // A retiring address does not establish that Jarvis created the event.
+    // While cleanup is pending, wake update treats the retiring address as a mirror address (not a real guest).
     const retiringEvent = event('retiring', 'Dentist', '10:00', '11:00', {
       etag: '"r1"', organizer: { self: true }, attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }],
     });
     const wakeGoogle = scriptedGoogle({ events: [retiringEvent] });
     const wakeTools = createGoogleModule(wakeGoogle.client, { timeZone: 'Europe/Copenhagen', now, settingsStore: store }).tools;
-    await expect(wakeTools.find((t) => t.name === 'calendar_update_event')!.execute(
+    await wakeTools.find((t) => t.name === 'calendar_update_event')!.execute(
       { eventId: 'retiring', title: 'Dentist updated' }, makeReq(true), new AbortController().signal,
-    )).rejects.toThrow(/leave it unchanged/iu);
-    expect(writes(wakeGoogle.calls)).toEqual([]);
+    );
+    expect(wakeGoogle.calls.filter((c) => c.method === 'PATCH').at(-1)).toMatchObject({ sendUpdates: 'all' });
 
     // Interrupted cleanup (transient 503) stays pending and resumes on the next run, preserving other guests' details.
     let failCleanupOnce = true;
