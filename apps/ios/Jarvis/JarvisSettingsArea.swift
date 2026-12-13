@@ -84,6 +84,7 @@ private enum JarvisSettingsGroupID: String, CaseIterable, Identifiable {
 private struct JarvisSettingsEntry: Identifiable {
     enum Action {
         case page(JarvisSettingsPageID)
+        case openProactiveSettings
         case memory
         case minimiseWindows
         case unavailable
@@ -103,8 +104,8 @@ struct JarvisSettingsArea: View {
     @Environment(\.jarvisDesign) private var design
 
     let client: JarvisSettingsClient?
-    var proactiveClient: JarvisProactiveClient?
     @Binding var initialPage: JarvisSettingsPageID?
+    var onOpenProactiveSettings: () -> Void = {}
     let onSignedOut: () -> Void
 
     @State private var model: JarvisSettingsSaveModel
@@ -122,13 +123,13 @@ struct JarvisSettingsArea: View {
 
     init(
         client: JarvisSettingsClient?,
-        proactiveClient: JarvisProactiveClient? = nil,
         initialPage: Binding<JarvisSettingsPageID?> = .constant(nil),
+        onOpenProactiveSettings: @escaping () -> Void = {},
         onSignedOut: @escaping () -> Void
     ) {
         self.client = client
-        self.proactiveClient = proactiveClient
         self._initialPage = initialPage
+        self.onOpenProactiveSettings = onOpenProactiveSettings
         self.onSignedOut = onSignedOut
         _model = State(initialValue: JarvisSettingsSaveModel(client: client, didSave: { await JarvisAppCache.invalidate(.settings) }))
     }
@@ -268,8 +269,6 @@ struct JarvisSettingsArea: View {
                       action: .minimiseWindows),
                 .init(id: "memory", title: JarvisSettingsCopy.memory, note: JarvisSettingsCopy.memoryNote,
                       action: .memory, needsSettings: true),
-                .init(id: "proactive", title: JarvisSettingsCopy.proactive, note: JarvisSettingsCopy.proactiveNote,
-                      action: .page(.proactive)),
                 .init(id: "savedMemories", title: JarvisSettingsCopy.savedMemories, note: JarvisSettingsCopy.savedMemoriesNote,
                       action: .page(.savedMemories)),
             ]
@@ -306,8 +305,6 @@ struct JarvisSettingsArea: View {
                       action: .page(.appearance), needsSettings: true),
                 .init(id: "notifications", title: JarvisSettingsCopy.notifications, note: JarvisSettingsCopy.notificationsNote,
                       action: .page(.notifications)),
-                .init(id: "location", title: JarvisSettingsCopy.location, note: JarvisSettingsCopy.locationNote,
-                      action: .page(.location)),
                 .init(id: "appleHealth", title: JarvisSettingsCopy.appleHealth, note: JarvisSettingsCopy.appleHealthNote,
                       action: .page(.healthCredential)),
             ]
@@ -417,6 +414,15 @@ struct JarvisSettingsArea: View {
                 title: entry.title, note: entry.note, value: entry.value, isDisabled: blocked, showsDivider: showsDivider,
                 identifier: "settings.row.\(entry.id)"
             ) { path.append(id) }
+        case .openProactiveSettings:
+            JarvisSettingsNavRow(
+                title: entry.title, note: entry.note, value: entry.value,
+                showsChevron: true, showsDivider: showsDivider,
+                identifier: "settings.row.\(entry.id)"
+            ) {
+                search = ""
+                onOpenProactiveSettings()
+            }
         case .memory:
             JarvisSettingsNavRow(
                 title: entry.title, note: entry.note, isDisabled: blocked, showsChevron: false, showsDivider: showsDivider,
@@ -451,7 +457,15 @@ struct JarvisSettingsArea: View {
             query: search,
             language: language
         )
-        let matches = ids.compactMap { id in all.first(where: { $0.id == id }) }
+        let redirect = JarvisSettingsLogic.matchesProactiveRedirect(query: search, language: language)
+            ? [JarvisSettingsEntry(
+                id: "proactiveRedirect",
+                title: JarvisSettingsCopy.proactiveSearchTitle,
+                note: JarvisSettingsCopy.proactiveSearchNote,
+                action: .openProactiveSettings
+            )]
+            : []
+        let matches = ids.compactMap { id in all.first(where: { $0.id == id }) } + redirect
         if matches.isEmpty {
             Text(JarvisSettingsCopy.noMatch)
                 .font(JarvisFont.font(size: 14))
@@ -502,17 +516,11 @@ struct JarvisSettingsArea: View {
                 model: model, language: language, startsCustom: debugState == "appearance-custom",
                 onFailure: noteResourceFailure
             )
-        case .proactive:
-            JarvisSettingsProactivePage(
-                client: proactiveClient, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure
-            )
         case .account:
             JarvisSettingsAccountPage(
                 model: model, language: language, signingOut: signingOut, signOutError: signOutError,
                 startsConfirming: debugState == "signout-confirm"
             ) { allDevices in Task { await signOut(allDevices: allDevices) } }
-        case .location:
-            JarvisSettingsLocationPage(proactiveClient: proactiveClient, language: language)
         case .notifications:
             JarvisSettingsNotificationsPage()
         case .savedMemories:
@@ -636,7 +644,7 @@ struct JarvisSettingsArea: View {
         case "memory":
             openGroup = .jarvis
             memoryOpen = true
-        case "proactive": path = [.proactive]
+        case "proactive", "location": onOpenProactiveSettings()
         case "appearance", "appearance-custom": path = [.appearance]
         case "models": path = [.models]
         case "instructions": path = [.instructions]

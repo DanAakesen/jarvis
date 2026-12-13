@@ -377,7 +377,7 @@
 "insights.usageProactiveDailyTurns" = "Daily turns";
 "insights.usageProactiveTurnsCount" = "%1$d of %2$d";
 "insights.usageProactiveEditLimits" = "Edit limits";
-"insights.usageProactiveEditLimitsNote" = "Budget, daily turns and sources in Settings";
+"insights.usageProactiveEditLimitsNote" = "Budget, daily turns and sources in Proactive";
 "insights.usageProactiveStatusStale" = "Showing saved Proactive limits.";
 "insights.usageSourceOther" = "Other";
 "insights.usageCallsTodayNote" = "Calls today";
@@ -403,7 +403,7 @@
 "insights.proactiveTodayCountOne" = "1 today";
 "insights.proactiveConfigure" = "Configure";
 "insights.proactiveConfigureNote" = "Sources, budget, quiet hours and routine";
-"insights.proactiveXWatch" = "X watch";
+"insights.proactiveXWatch" = "People and topics on X";
 "insights.proactiveXWatchNote" = "Accounts and topics Jarvis follows on X";
 "insights.proactiveEmptyAllTitle" = "Nothing from Proactive yet";
 "insights.proactiveEmptyAllMessage" = "Jarvis checks your connected sources on schedule and posts findings here.";

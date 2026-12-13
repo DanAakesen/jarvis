@@ -35,6 +35,7 @@ struct ContentView: View {
     private let settingsClient: JarvisSettingsClient?
     @State private var notesClient: JarvisNotesClient?
     @State private var notesSelectedTab: JarvisNotesTab = .notes
+    @State private var proactiveSelectedTab: JarvisProactiveTab = .log
     /// A quick action from Home waiting for its page; the page clears it.
     @State private var quickAction: JarvisQuickAction?
     @State private var pendingSettingsPage: JarvisSettingsPageID?
@@ -173,6 +174,10 @@ struct ContentView: View {
         _usageClient = State(initialValue: insightsClient.map { JarvisUsageClient(client: $0) })
         _statusClient = State(initialValue: insightsClient.map { JarvisStatusClient(client: $0) })
         _proactiveClient = State(initialValue: insightsClient.map { JarvisProactiveClient(client: $0) })
+        let opensProactiveSettings = arguments.contains("--screenshot-settings-state=proactive")
+            || arguments.contains("--screenshot-settings-state=location")
+            || arguments.contains("--screenshot-proactive-settings")
+        _proactiveSelectedTab = State(initialValue: opensProactiveSettings ? .settings : .log)
         _factoryClient = State(initialValue: Self.makeFactoryClient(
             previewState: factoryScreenshot?.state ?? (navigationFixtureMode ? .board : nil),
             fixtureMode: factoryFixtureMode
@@ -578,10 +583,7 @@ struct ContentView: View {
                 proactiveClient: proactiveClient,
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
-                onOpenProactiveSettings: {
-                    pendingSettingsPage = .proactive
-                    navigate(to: .settings)
-                },
+                onOpenProactiveSettings: { openProactiveSettings() },
                 fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
             )
         } else if destination == .status {
@@ -600,10 +602,7 @@ struct ContentView: View {
                 onRetryConfiguration: { remakeInsightsClients() },
                 addTask: { item in try await addProactiveTask(item) },
                 onOpenChat: { navigate(to: .chat) },
-                onOpenSettings: {
-                    pendingSettingsPage = .proactive
-                    navigate(to: .settings)
-                },
+                selectedTab: $proactiveSelectedTab,
                 liveUpdates: !navigationFixtureMode,
                 fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
             )
@@ -623,8 +622,8 @@ struct ContentView: View {
         } else if destination == .settings {
             JarvisSettingsArea(
                 client: settingsClient,
-                proactiveClient: proactiveClient,
                 initialPage: $pendingSettingsPage,
+                onOpenProactiveSettings: { openProactiveSettings() },
                 onSignedOut: {
                     NotificationCenter.default.post(name: .jarvisSessionRevoked, object: nil)
                 }
@@ -741,6 +740,11 @@ struct ContentView: View {
     }
 #endif
 
+    private func openProactiveSettings() {
+        proactiveSelectedTab = .settings
+        navigate(to: .proactive)
+    }
+
     private func navigate(to destination: JarvisDestination) {
         navigation.navigate(to: destination)
     }
@@ -754,6 +758,7 @@ struct ContentView: View {
 
     private func prepareNavigation(to destination: JarvisDestination, from previous: JarvisDestination) {
         if previous == .notes && destination != .notes { notesSelectedTab = .notes }
+        if previous == .proactive && destination != .proactive { proactiveSelectedTab = .log }
         if destination == .voice {
             // Content Jarvis presented while a session was minimised carries over into the panel; a new session
             // drops stale content when it starts (VoiceScreenView).
@@ -800,7 +805,14 @@ struct ContentView: View {
             state.navigate(to: .today)
         }
         if arguments.contains("--screenshot-sidebar-open") { state.openSidebar() }
-        if arguments.contains("--screenshot-settings-fixture") { state.navigate(to: .settings) }
+        if arguments.contains("--screenshot-settings-fixture") {
+            if arguments.contains("--screenshot-settings-state=proactive")
+                || arguments.contains("--screenshot-settings-state=location") {
+                state.navigate(to: .proactive)
+            } else {
+                state.navigate(to: .settings)
+            }
+        }
         if arguments.contains("--screenshot-voice-connection-lost") {
             state.navigate(to: .voice)
         } else if fixtureMode,

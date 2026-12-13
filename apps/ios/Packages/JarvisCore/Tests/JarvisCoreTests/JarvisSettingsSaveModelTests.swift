@@ -308,4 +308,23 @@ final class JarvisSettingsSaveModelTests: XCTestCase {
         XCTAssertNil(model.undoSteps)
         XCTAssertEqual(model.status, .saved)
     }
+
+    func testSettingsSearchRedirectsProactiveTermsWithoutDuplicatingRows() {
+        for query in [
+            "proactive", "Proaktiv", "People and topics on X", "x updates",
+            "quiet hours", "stille timer", "background location", "baggrundslokation",
+            "budget", "kilder", "rutine", "news feeds",
+        ] {
+            XCTAssertTrue(
+                JarvisSettingsLogic.matchesProactiveRedirect(query: query, language: .en),
+                "Expected Proactive Settings redirect for '\(query)'"
+            )
+        }
+        for query in ["", "   ", "appearance", "models", "factory", "apple health", "sign out"] {
+            XCTAssertFalse(
+                JarvisSettingsLogic.matchesProactiveRedirect(query: query, language: .en),
+                "Unexpected Proactive Settings redirect for '\(query)'"
+            )
+        }
+    }
 }

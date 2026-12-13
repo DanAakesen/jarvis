@@ -313,6 +313,104 @@ final class JarvisNavigationUITests: XCTestCase {
         _ = waitUntil(timeout: 3) { !self.moreSheet.exists }
     }
 
+    /// Real-tap regression for Proactive Settings consolidation (#2498): navigates via the normal screens without
+    /// `--screenshot-x-watches`, opens People and topics on X even with X source off in fixture, opens Add person
+    /// or topic, returns via Back to Proactive > Settings, and checks Usage > Edit limits and Settings search.
+    func testProactiveSettingsAndXWatchNavigation() {
+        launch(["--ui-test-navigation", "--ui-test-today"])
+        XCTAssertTrue(screen(.today).waitForExistence(timeout: 15), "Home did not appear after launch")
+        openFromWheel("navigation.proactive", picture: nil)
+        XCTAssertTrue(screen(.proactive).waitForExistence(timeout: 15), "Proactive did not open from More")
+        XCTAssertTrue(element("proactive.status").waitForExistence(timeout: 15), "Proactive Log summary is missing")
+        XCTAssertTrue(element("proactive.filter").waitForExistence(timeout: 5), "Filter must sit in the top-right header")
+        XCTAssertTrue(element("proactive.refresh").waitForExistence(timeout: 5), "Refresh must sit in the top-right header")
+        XCTAssertFalse(element("proactive.settings").exists, "Redundant Settings shortcut row must be removed from Log")
+
+        tapElement("proactive.tab.settings")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 10),
+                      "Proactive Settings tab did not open from floating bar")
+        XCTAssertTrue(element("proactive.xWatch.open").waitForExistence(timeout: 10),
+                      "People and topics on X row must be visible even when X source is off")
+
+        tapElement("proactive.xWatch.open")
+        XCTAssertTrue(element("proactive.xWatch.add").waitForExistence(timeout: 10),
+                      "X updates view did not open with Add person or topic")
+        XCTAssertTrue(element("proactive.xWatch.sample-person").waitForExistence(timeout: 5),
+                      "X updates view did not load existing watches")
+        tapElement("proactive.xWatch.add")
+        XCTAssertTrue(element("proactive.xWatch.interest").waitForExistence(timeout: 5),
+                      "Add person or topic editor did not open")
+        let cancel = app.buttons["Cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5), "Cancel button missing in Add person or topic")
+        cancel.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !self.element("proactive.xWatch.interest").exists },
+                      "Add person or topic editor did not close")
+
+        tapElement("proactive.xWatch.back")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 5),
+                      "Back from X updates must return to Proactive > Settings")
+        XCTAssertTrue(element("proactive.xWatch.open").waitForExistence(timeout: 5),
+                      "People and topics on X row must stay visible after returning from X updates")
+
+        // Usage > GitHub > Edit limits opens Proactive > Settings directly.
+        openFromWheel("navigation.usage", picture: nil)
+        XCTAssertTrue(screen(.usage).waitForExistence(timeout: 15), "Usage did not open")
+        let githubTab = app.buttons["GitHub"]
+        XCTAssertTrue(githubTab.waitForExistence(timeout: 10), "Usage GitHub tab missing")
+        githubTab.tap()
+        let editLimits = element("usage.proactiveSettings")
+        for _ in 0..<4 where !editLimits.exists || !editLimits.isHittable {
+            app.swipeUp(velocity: .fast)
+        }
+        XCTAssertTrue(editLimits.waitForExistence(timeout: 5), "Usage Edit limits row missing")
+        tapElement("usage.proactiveSettings")
+        XCTAssertTrue(screen(.proactive).waitForExistence(timeout: 10), "Edit limits must open Proactive")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 10),
+                      "Edit limits must land on Proactive > Settings")
+
+        // General Settings has no duplicate Proactive or Location pages, and Search redirects to Proactive > Settings.
+        tapIcon("more")
+        XCTAssertTrue(moreSheet.waitForExistence(timeout: 5), "More did not open for Settings check")
+        openSettings("proactive-single-home")
+        tapElement("settings.group.jarvis")
+        XCTAssertTrue(element("settings.row.instructions").waitForExistence(timeout: 5), "Jarvis group did not expand")
+        XCTAssertFalse(element("settings.row.proactive").exists, "Duplicate Proactive row must not appear in Settings")
+        tapElement("settings.group.phone")
+        XCTAssertTrue(element("settings.row.appearance").waitForExistence(timeout: 5), "Phone group did not expand")
+        XCTAssertFalse(element("settings.row.location").exists, "Duplicate Location row must not appear in Settings")
+
+        let searchField = element("settings.search")
+        XCTAssertTrue(searchField.waitForExistence(timeout: 5), "Settings search field missing")
+        searchField.tap()
+        searchField.typeText("proactive")
+        XCTAssertTrue(element("settings.row.proactiveRedirect").waitForExistence(timeout: 5),
+                      "Settings search must redirect proactive queries to Proactive > Settings")
+        tapElement("settings.row.proactiveRedirect")
+        XCTAssertTrue(screen(.proactive).waitForExistence(timeout: 10), "Settings redirect must open Proactive")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 10),
+                      "Settings redirect must land on Proactive > Settings")
+    }
+
+    /// Proactive > Settings and People and topics on X remain reachable when Log/Checks fail to load.
+    func testProactiveSettingsReachableWhenLogFails() {
+        launch(["--ui-test-navigation", "--screenshot-screen=proactive", "--ui-test-insights=error"])
+        XCTAssertTrue(screen(.proactive).waitForExistence(timeout: 15), "Proactive did not open")
+        XCTAssertTrue(element("proactive.error").waitForExistence(timeout: 15), "Proactive Log error state did not appear")
+
+        tapElement("proactive.tab.settings")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 10),
+                      "Proactive Settings tab must remain reachable when Log fails")
+        XCTAssertTrue(element("proactive.xWatch.open").waitForExistence(timeout: 10),
+                      "People and topics on X must remain reachable when Proactive reads fail")
+
+        tapElement("proactive.xWatch.open")
+        XCTAssertTrue(element("proactive.xWatch.add").waitForExistence(timeout: 10),
+                      "X updates must still open from Proactive > Settings when Proactive reads fail")
+        tapElement("proactive.xWatch.back")
+        XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 5),
+                      "Back from X updates must return to Proactive > Settings")
+    }
+
     /// Swipes up a few times over a view (its element, or the middle of the screen) to reach its bottom.
     private func scrollToBottom(_ identifier: String?) {
         let target = identifier.map { element($0) }

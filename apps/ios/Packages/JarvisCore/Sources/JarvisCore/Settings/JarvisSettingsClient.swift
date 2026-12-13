@@ -729,6 +729,27 @@ public enum JarvisSettingsLogic {
         }
     }
 
+    /// Search terms (English and Danish) that redirect general Settings search to Proactive > Settings
+    /// without duplicating any proactive options inside general Settings.
+    public static let proactiveRedirectSearchTerms: [String] = [
+        "proactive", "proaktiv", "proactive settings", "proaktiv indstillinger",
+        "people and topics on x", "personer og emner pa x", "x updates", "x watch", "x-opdateringer",
+        "quiet hours", "stille timer", "stilletid",
+        "proactive sources", "kilder", "news feeds", "nyhedsfeeds",
+        "background location", "baggrundslokation", "location", "lokation", "placering",
+        "daily turns", "monthly budget", "budget", "review routine", "rutine",
+    ]
+
+    public static func matchesProactiveRedirect(query: String, language: JarvisAppLanguage) -> Bool {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: language.locale)
+        guard !term.isEmpty else { return false }
+        return proactiveRedirectSearchTerms.contains { candidate in
+            candidate.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: language.locale)
+                .contains(term)
+        }
+    }
+
     public static func changes(from saved: JarvisSettingsValue, to edited: JarvisSettingsValue) -> JarvisSettingsPatch? {
         guard case .object(let savedAreas) = saved, case .object(let editedAreas) = edited else { return nil }
         var areas: [String: [String: JarvisSettingsValue]] = [:]

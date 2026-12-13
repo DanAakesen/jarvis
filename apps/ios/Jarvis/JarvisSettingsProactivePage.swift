@@ -1,15 +1,20 @@
 import JarvisCore
 import SwiftUI
 
-/// Proactive: the long page from the card. Every control is live and a change is saved on its own after a short
-/// pause, with the same single draft, revision and conflict handling as the Proactive screen's editor.
-struct JarvisSettingsProactivePage: View {
+/// Proactive settings embedded in the Proactive screen's Settings tab: the single home on iPhone for all
+/// proactive options (wake switch, People and topics on X, sources, background location, categories, budget
+/// and daily turns, news feeds, scope and review routine). Opening the tab never writes any setting; only
+/// explicit user edits commit after a short pause or on leaving.
+struct JarvisProactiveSettingsTabView: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     let client: JarvisProactiveClient?
     let language: JarvisAppLanguage
-    let readOnly: Bool
-    let onFailure: (Error) -> Void
+    var readOnly = false
+    var reloadToken = 0
+    var onOpenXWatches: () -> Void = {}
+    var onSettingsChanged: () -> Void = {}
+    var onFailure: (Error) -> Void = { _ in }
 
     private enum Load: Equatable { case loading, loaded, failed(JarvisInsightsFailure) }
 
@@ -38,23 +43,56 @@ struct JarvisSettingsProactivePage: View {
     }
 
     var body: some View {
-        JarvisSettingsPage(title: JarvisSettingsCopy.proactive, model: nil, onLeave: { commit() }) {
-            statusLine
-            wakePanel
+        JarvisThemeVStack(alignment: .leading, spacing: .large) {
+            statusLine.jarvisTypeBoundary()
+            wakePanel.jarvisTypeBoundary()
+            xWatchPanel.jarvisTypeBoundary()
             if editor != nil {
-                sourcesPanel
-                categoriesPanel
-                budgetPanel
-                feedsPanel
-                scopePanel
-                instructionsPanel
+                sourcesPanel.jarvisTypeBoundary()
+                locationPanel.jarvisTypeBoundary()
+                categoriesPanel.jarvisTypeBoundary()
+                budgetPanel.jarvisTypeBoundary()
+                feedsPanel.jarvisTypeBoundary()
+                scopePanel.jarvisTypeBoundary()
+                instructionsPanel.jarvisTypeBoundary()
             } else {
-                loadPanel
+                loadPanel.jarvisTypeBoundary()
             }
         }
-        .task { await loadAll() }
+        .task(id: reloadToken) { await loadAll() }
+        .onDisappear { commit() }
         .onChange(of: editor?.draft) { _, _ in scheduleCommit() }
         .jarvisMotion(.fast, value: editor?.state)
+    }
+
+    // MARK: People and topics on X
+
+    private var xWatchPanel: some View {
+        let xSourceOff = editor.map { $0.draft.sources.first { $0.id == .x }?.enabled == false } ?? false
+        return JarvisSettingsGroupPanel(title: text(.proactiveSourceX)) {
+            JarvisSettingsNavRow(
+                title: text(.proactiveXWatch),
+                note: text(.proactiveXWatchNote),
+                value: xSourceOff ? text(.proactiveSourceOff) : nil,
+                showsDivider: false,
+                identifier: "proactive.xWatch.open",
+                action: onOpenXWatches
+            )
+        }
+    }
+
+    private var locationPanel: some View {
+        let locationSourceEnabled = editor?.saved.sources.first { $0.id == .location }?.enabled ?? false
+        return JarvisSettingsGroupPanel(
+            title: text(.proactiveSourceLocation),
+            note: "Used by Proactive checks. Requires the Location source to be on."
+        ) {
+            JarvisBackgroundLocationControl(
+                language: language,
+                isLocationSourceEnabled: locationSourceEnabled
+            )
+            .jarvisPadding(.large)
+        }
     }
 
     // MARK: Status
@@ -342,18 +380,25 @@ struct JarvisSettingsProactivePage: View {
             load = .failed(.notConfigured)
             return
         }
-        load = .loading
+        if editor == nil { load = .loading }
         async let latestStatus = try? client.status()
         async let latestBackground = try? client.backgroundStatus()
         do {
             let settings = try await client.settings()
             if Task.isCancelled { return }
             JarvisDeviceLocation.shared.setLocationSourceEnabled(settings.sources.first { $0.id == .location }?.enabled ?? false)
-            editor = JarvisProactiveSettingsEditor(settings: settings)
+            if var current = editor, current.isDirty {
+                current.rebase(onto: settings)
+                editor = current
+            } else {
+                editor = JarvisProactiveSettingsEditor(settings: settings)
+            }
             load = .loaded
         } catch {
             if Task.isCancelled { return }
-            load = .failed(JarvisInsightsFailure(error))
+            if editor == nil {
+                load = .failed(JarvisInsightsFailure(error))
+            }
             onFailure(error)
         }
         status = await latestStatus
@@ -386,6 +431,7 @@ struct JarvisSettingsProactivePage: View {
             editor?.saveSucceeded(settings)
             savedAt = Date()
             status = try? await client.status()
+            onSettingsChanged()
         } catch {
             onFailure(error)
             if JarvisInsightsFailure(error) == .conflict, let latest = try? await client.settings() {
@@ -405,12 +451,16 @@ struct JarvisSettingsProactivePage: View {
             do {
                 background = try await client.setBackgroundEnabled(enabled)
                 status = try? await client.status()
+                onSettingsChanged()
             } catch {
                 onFailure(error)
                 // A response can fail after the server saved, so read back before showing a failure.
                 if let latest = try? await client.backgroundStatus() {
                     background = latest
-                    if latest.available, latest.enabled == enabled, latest.allowsProactiveWakes == enabled { return }
+                    if latest.available, latest.enabled == enabled, latest.allowsProactiveWakes == enabled {
+                        onSettingsChanged()
+                        return
+                    }
                 }
                 wakeFailed = true
             }
@@ -426,6 +476,7 @@ struct JarvisSettingsProactivePage: View {
             do {
                 try await client.checkNow()
                 status = try? await client.status()
+                onSettingsChanged()
             } catch {
                 checkFailed = true
                 onFailure(error)

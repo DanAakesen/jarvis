@@ -30,4 +30,35 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertFalse(wakes[1].isRunning)
         XCTAssertEqual(wakes[1].triggerTitle, "Morning")
     }
+
+    func testOpeningProactiveSettingsProducesNoAutomaticSaveWhenOffOrPaused() {
+        let sources = JarvisProactiveSourceID.allCases.map {
+            JarvisProactiveToggle(id: $0, enabled: $0 != .x && $0 != .location)
+        }
+        let config = JarvisProactiveConfig(
+            paused: true,
+            monthlyBudgetDkk: 50,
+            backgroundTurnsPerDay: 12,
+            sources: sources,
+            newsFeeds: [],
+            brainInstructions: nil
+        )
+        var editor = JarvisProactiveSettingsEditor(settings: config)
+        XCTAssertFalse(editor.isDirty)
+        XCTAssertFalse(editor.canConfirm)
+        XCTAssertNil(editor.beginSave(), "Opening Proactive Settings must never produce an automatic PATCH")
+        XCTAssertEqual(editor.state, .idle)
+
+        // Reloading with newer server revision still emits no save when untouched.
+        let reloaded = JarvisProactiveConfig(
+            paused: true,
+            monthlyBudgetDkk: 50,
+            backgroundTurnsPerDay: 12,
+            sources: sources,
+            revision: String(repeating: "b", count: 64)
+        )
+        editor.rebase(onto: reloaded)
+        XCTAssertFalse(editor.isDirty)
+        XCTAssertNil(editor.beginSave())
+    }
 }

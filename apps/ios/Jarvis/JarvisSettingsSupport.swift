@@ -98,7 +98,7 @@ enum JarvisSettingsCopy {
     static let thisIPhone = "This iPhone"
 
     static let groupJarvis = "Jarvis"
-    static let groupJarvisNote = "Instructions, voice, memory, Proactive"
+    static let groupJarvisNote = "Instructions, voice, memory"
     static let groupModels = "Models"
     static let groupModelsNote = "Chat model, roles, deployments, limits"
     static let groupFactory = "Factory"
@@ -106,7 +106,7 @@ enum JarvisSettingsCopy {
     static let groupHealth = "Health"
     static let groupHealthNote = "Training, nutrition and body targets"
     static let groupPhone = "This iPhone"
-    static let groupPhoneNote = "Appearance, notifications, location"
+    static let groupPhoneNote = "Appearance, notifications, Apple Health"
     static let groupAccount = "Account"
 
     static let instructionsNote = "Soul, About me, standing instruction, daily brief"
@@ -122,6 +122,8 @@ enum JarvisSettingsCopy {
     static let graphSimilarity = "Graph similarity"
     static let memoryUnavailable = "Memory settings are not in this account's settings yet."
     static let proactive = "Proactive"
+    static let proactiveSearchTitle = "Proactive settings"
+    static let proactiveSearchNote = "Sources, X updates, budget, location and routine in Proactive"
     static let savedMemories = "Saved memories"
 
     static let chatModel = "Chat model"
