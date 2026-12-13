@@ -338,13 +338,14 @@ struct JarvisWidgetSparkline: View {
     }
 }
 
-/// The widget's own deep link: a button that opens one app page and does nothing else.
+/// The widget's own deep link: a target that opens one app page and does nothing else. A `Link`, as Apple documents
+/// for several targets in a small or larger widget; the app gets the URL in `onOpenURL` like the widget's own tap.
+/// (A `Button` with `OpenURLIntent` did nothing on a device, build 188: that intent opens only universal links.)
 struct JarvisWidgetOpenButton<Label: View>: View {
     let topic: JarvisWidgetTopic
     @ViewBuilder let label: Label
 
     var body: some View {
-        Button(intent: OpenURLIntent(JarvisWidgetLink.url(for: topic))) { label }
-            .buttonStyle(.plain)
+        Link(destination: JarvisWidgetLink.url(for: topic)) { label }
     }
 }
