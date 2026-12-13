@@ -1395,8 +1395,11 @@ export function createGoogleModule(
             // appointments can share a route on the same day, so only a key-only retry uses the day alone.
             const routeKey = JSON.stringify([localDateParts(start, timeZone), from?.toLowerCase(), to?.toLowerCase()]);
             const linked = [fromEvent, toEvent].flatMap(event => event ? [travelEventId(calendarIdentity(event) + routeKey)] : []);
-            const aliases = [...candidates, ...linked, travelEventId(routeKey)];
-            const known = wake ? await wakeWrites.leg(linked.length ? [...candidates, ...linked] : aliases) : undefined;
+            // One wake may know only the departure appointment, another only the arrival. Require the exact
+            // original travel interval and route before linking otherwise unrelated appointments.
+            const interval = travelEventId(JSON.stringify([routeKey, start.getTime(), end.getTime()]));
+            const aliases = [...candidates, ...linked, interval, travelEventId(routeKey)];
+            const known = wake ? await wakeWrites.leg(linked.length ? [...candidates, ...linked, interval] : aliases) : undefined;
             let id = known ?? (wake ? candidates[0]! : travelEventId((pair || origin || destination || key)!));
             const body: Record<string, unknown> = {
               summary, start: dateTimeBody(start, timeZone), end: dateTimeBody(end, timeZone),

@@ -216,6 +216,23 @@ describe('vault paths', () => {
     expect(writeLogs).toEqual([{ event: 'vault.write', fields: { outcome: 'refused', folder: 'Personal', reason: 'unmatched_legacy_task' } }]);
   });
 
+  it('bounds a failed legacy notice independently of the rename and changing current note', async () => {
+    const vault = memoryVault({ [LEGACY_VAULT_TASK_LIST_PATHS.personal]: '- [ ] Old', [VAULT_TASK_LIST_PATHS.personal]: '# Current' });
+    const notice = vi.fn(async () => { throw new Error('Offline'); });
+    const reasons: unknown[] = [];
+    const module = createVaultModule({
+      client: vault as never, indexStore: indexStoreFake(), memoryStore: { getSourceMessage: vi.fn() },
+      onTaskListConflict: notice, log: (_, fields) => { if (fields.outcome === 'error') reasons.push(fields.reason); },
+    });
+    for (let i = 0; i < 5; i++) {
+      vault.files.set(VAULT_TASK_LIST_PATHS.personal, '# Current ' + i);
+      await module.synchronize(signal);
+    }
+    expect(notice).toHaveBeenCalledTimes(3);
+    expect(reasons).toEqual(Array(3).fill('notice_failed'));
+    expect(vault.move).not.toHaveBeenCalled();
+  });
+
   it('keeps stale and reparented lines in their old note, outside tasks and wake reads', async () => {
     const legacy = '# Inbox\n- [ ] Checked\n- [ ] Deleted\n- [ ] Parent\n  - [ ] Child\n';
     const current = '# Personal tasks\n- [x] Checked\n- [ ] Parent\n- [ ] Other\n';

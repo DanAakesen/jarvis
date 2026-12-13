@@ -226,3 +226,5 @@ The follow-up [0143_reminder_actions.sql](0143_reminder_actions.sql) extends bot
 `0141_pi_action_source.sql` adds nullable `job_key` and `source_event_id` to the existing action receipts. Leave the links in place on application rollback. Older writers omit them. The down script removes the links alone after all readers retire.
 
 `0142_proactive_wake_log.sql` (#2294) adds nullable wake facts (JSON, at most 2,048 characters) to `proactive_event_batches`, a separate `notice_wake_id` for server decisions on `proactive_events` and the Chat handoff time to `proactive_items`. It indexes both event links, action receipts including those without a message, and message receipts for the owner-scoped wake lookup. No backfill. Older revisions ignore the additions. Leave them in place on application rollback. After all readers and writers retire, the down script drops only the new indexes, facts, notice links and handoff markers.
+
+`0144_pi_task_digest.sql` (#2246) adds nullable `task_digest char(64)` to `dbo.pi_action_receipts`. It follows 0143. Older rows stay null. Roll back the application with the column in place. The down script refuses to lose recorded digests.

@@ -387,6 +387,7 @@ export function createPiMcpRoutes(options: {
     const id = randomUUID();
     const action = {
       id, runId: brain.runId, tool, certainty: 'unconfirmed' as const,
+      ...(job?.taskDigest ? { taskDigest: job.taskDigest } : {}),
       ...(job ? { jobKey: job.key, ...(job.eventRef ? { eventRef: job.eventRef } : {}) } : {}),
       confirmation: line('unconfirmed', unconfirmedOutcome(receipt, args).confirmation),
     };
@@ -803,6 +804,7 @@ export function createPiMcpRoutes(options: {
               authorization: `Bearer ${auth.dispatch.token}`,
               'content-type': 'application/json',
               ...(job?.tool === 'vault_task_create' ? { 'x-jarvis-task-key': job.key } : {}),
+              ...(job?.taskDigest ? { 'x-jarvis-task-digest': job.taskDigest } : {}),
               // The stored owner message of this turn, from the grant. A brain wake has no owner message: it carries its run id.
               ...(grant.smoke === true ? { 'x-jarvis-smoke': 'true' }
                 : grant.brain ? { 'x-jarvis-pi': 'wake', 'x-jarvis-brain': grant.brain.runId }

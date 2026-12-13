@@ -507,6 +507,22 @@ ${selected.description}`,
     expect(calls.find(item => item.method === 'POST')?.sendUpdates).toBe('none');
   });
 
+  it('joins opposite one-end requests at the same interval and remembers new links after twelve aliases', async () => {
+    const { call, events, calls } = tools({ events: [event('a', 'Start', '10:00', '11:00'), event('b', 'End', '12:00', '13:00')] });
+    const leg = { summary: 'Transfer', from: 'Room A', to: 'Room B',
+      startDateTime: '2026-11-23T10:42:00Z', endDateTime: '2026-11-23T11:00:00Z' };
+    const add = (extra: object) => call('calendar_add_travel_buffer', { ...leg, ...extra }, null, 'wake');
+    await add({ fromEventId: 'a' });
+    const block = events[2]!;
+    block.start = { dateTime: '2026-11-23T09:00:00Z' };
+    block.end = { dateTime: '2026-11-23T09:15:00Z' };
+    expect(await add({ toEventId: 'b' })).toMatchObject({ result: { changed: false, eventId: block.id } });
+    for (let n = 0; n < 14; n++) await add({ toEventId: 'b', legKey: 'link-' + n });
+    block.status = 'cancelled';
+    expect(await add({ legKey: 'link-13', from: 'Revised origin' })).toMatchObject({ result: { status: 'conflict', eventId: block.id } });
+    expect(writes(calls)).toHaveLength(1);
+  });
+
   it('applies a different PI-selected interval from a stable leg key and validates its readback', async () => {
     const { call, calls, events } = tools();
     const args = {
