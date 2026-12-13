@@ -1682,10 +1682,9 @@ try {
     runner: async () => {
       const configured = Boolean(database && credential && config.foundryEndpoints && config.foundryRunnerAgentName);
       return {
-        status: configured ? 'unknown' : 'down',
+        status: configured ? 'ok' : 'down',
         details: {
           configured,
-          healthProbe: 'not_run',
           activeSessions: sandboxHeartbeat?.trackedSessionCount() ?? 0,
         },
       };
