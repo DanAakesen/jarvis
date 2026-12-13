@@ -23,6 +23,12 @@ const DEFAULT_MAX_AGE_MS = 24 * HOUR_MS;
  */
 export const X_UNREAD_NOTICE_PENDING = 'x unread notice pending';
 
+/**
+ * What an X watch candidate carries back from a review wake that was given the post's text and then failed (#2226): the one
+ * durable proof that a real look happened and failed. Only an event with it may later earn the owner's unread notice.
+ */
+export const X_REVIEW_FAILED = 'x review failed';
+
 /** Count actual presentations, including a lost lease. A claim increments attempts before the wake starts. */
 export function reviewExhausted(event: QueuedEvent, now: Date, justClaimed = false): boolean {
   const attempts = event.attempts - (justClaimed ? 1 : 0);
