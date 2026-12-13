@@ -62,8 +62,6 @@ session as `agent_session_id` to resume, steer, or pause.
 | Credential probe | `{"agent":"copilot","probe":"key-vault"}` |
 | Codex renewal | `{"agent":"codex","mode":"renew-codex","min_days_left":3}` |
 | Codex image | `{"agent":"codex","mode":"codex-tool","task":"<image prompt>","artifact_upload_key":"<one-time upload key>","model":"gpt-6-luna"}` |
-| Codex web research | `{"agent":"codex","mode":"codex-tool","tool":"web_research","query":"...","model":"gpt-6.2-sol","reasoning":"high"}` (`reasoning` optional) |
-| Codex HTML report | `{"agent":"codex","mode":"codex-tool","tool":"html_report","query":"<bounded JSON report request>","model":"gpt-6.2-sol","reasoning":"high"}` (`reasoning` optional) |
 
 Start, steer and renewal return `invocation_id`, `session_id`, `status`,
 `agent`, and `mode`. Poll the invocation for bounded events, result, error, and
@@ -262,7 +260,7 @@ existing `codex-login` Key Vault secret is the authorized Jarvis ChatGPT/Codex
 subscription login used by the runner. See the
 [Codex login rules](../docs/architecture.md#sandbox-credentials).
 
-### Codex tools
+### Codex image generation
 
 Image generation uses the Jarvis ChatGPT subscription login and the native
 `image_gen.imagegen` tool. The `model` request field selects the model that calls
@@ -271,28 +269,6 @@ GPT-6.2 models. Runner CI checks the executable version without submitting a pro
 The runner isolates each invocation, disables the shell, and uploads one validated
 PNG or JPEG from the tool's private output directory. A failed sign-in, usage
 limit or missing image ends the request without a second generation attempt.
-
-The backend sends a bounded `web_research` query or JSON `html_report` request
-and configured model in `mode=codex-tool`; it does not send a repository,
-GitHub token, or API key. The runner accepts only the registered Codex tool name
-and a ChatGPT-supported model. It starts `codex --disable shell_tool exec
---skip-git-repo-check -s read-only` in a fresh temporary directory. Live web
-search is enabled only for `web_research`; report generation receives the
-collected findings as untrusted JSON evidence. Disabling
-`shell_tool` is required: the read-only filesystem sandbox still permits reads,
-including of a file-backed `CODEX_HOME/auth.json`. The temporary Codex home
-contains only the authorized login file and minimal config; the workspace, home,
-and auth file are removed after the call. No repository is cloned.
-
-The query is passed as argument data (never through a shell) and prompts treat
-retrieved pages and research findings as untrusted evidence. Each invocation is bounded by
-`JARVIS_CODEX_TOOL_TIMEOUT_SECONDS` (1–600 seconds; default 300), stdout/stderr
-and the last-message file (256 KiB each); cancellation kills the Codex process.
-Only invocation status/mode/tool metadata persist, not the query or result. A
-Codex usage-limit stop returns the visible exact failure
-`Codex usage limit reached`; there is no paid API fallback. The backend validates
-the answer and at most ten unique HTTPS sources, supplies backend receipt times,
-and explicitly reports an empty source list.
 
 ## Images and deployment
 

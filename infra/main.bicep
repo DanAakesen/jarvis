@@ -101,9 +101,6 @@ param vaultMirrorMaxChanged int = 25
 @maxValue(10)
 param vaultMirrorMaxDeletes int = 3
 
-@description('The Codex orchestration model for research requests without a Settings role selection.')
-param codexToolModel string = 'gpt-6.2-sol'
-
 @description('Turns on the event-driven proactive path (#1858): queue, rules, GPT-6.1 Terra reasoning and three interrupt tiers. Off by default; the 07:00 and 18:00 checks run either way.')
 param proactiveEventsEnabled bool = false
 
@@ -1053,10 +1050,6 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             {
               name: 'FOUNDRY_RUNNER_AGENT_NAME'
               value: 'jarvis-runner-base-1x2'
-            }
-            {
-              name: 'JARVIS_CODEX_TOOL_MODEL'
-              value: codexToolModel
             }
             {
               // Backend half of the Health switch; the web half is VITE_HEALTH_ENABLED in deploy.yml. To turn Health off, revert the whole change or set both to 'false' and update health/default-off.test.ts in the same commit.

@@ -3,9 +3,7 @@ import { expect } from 'vitest';
 import type { GeneratedView, WorkspacePin } from '@jarvis/contracts';
 import { createHtmlViewModule } from '../../../core/html-view.js';
 import { createImageGenerationModule } from '../../../core/image-generation.js';
-import { createHtmlResearchModule } from '../../../core/research.js';
 import { createWeatherModule } from '../../../core/weather.js';
-import { createWebResearchModule } from '../../../core/web-research.js';
 import { createMemoryWebSearchStore, createWebSearchModule, type WebSearchProvider } from '../../../core/web-search.js';
 import { createWorkspacePinsModule } from '../../../core/workspace-pins.js';
 import { createWorkspacesModule } from '../../../core/workspaces.js';
@@ -15,7 +13,7 @@ import type { WorkspaceItemsStore } from '../../../database/workspace-items-stor
 import type { WorkspacePinStore } from '../../../database/workspace-pin-store.js';
 import type { BackendModule } from '../../../modules.js';
 import type { GroupFactory, ToolCase } from '../types.testkit.js';
-import { createFoundryStub, createImageRunnerStub, createOpenMeteoStub, htmlDocument } from './workspace-services.testkit.js';
+import { createImageRunnerStub, createOpenMeteoStub, htmlDocument } from './workspace-services.testkit.js';
 import { InMemoryHtmlArtifacts, InMemoryImageArtifacts, InMemoryWorkspaceItems, InMemoryWorkspacePins } from './workspace-stores.testkit.js';
 
 /**
@@ -74,7 +72,6 @@ export const workspaceGroup: GroupFactory = (context) => {
   const images = new InMemoryImageArtifacts(blobAccount);
   const pins = new InMemoryWorkspacePins();
   const openMeteo = createOpenMeteoStub();
-  const foundry = createFoundryStub();
   const imageRunner = createImageRunnerStub(images);
 
   const page = (key: keyof typeof saved, title: string, body: string, itemKind: 'html_app' | 'research', summary: string, createdAt: string) => {
@@ -269,16 +266,14 @@ export const workspaceGroup: GroupFactory = (context) => {
 
   return {
     id: 'workspace',
-    covers: ['workspaces', 'workspacePins', 'htmlView', 'weather', 'imageGeneration', 'webResearch', 'webSearch', 'htmlResearch'],
+    covers: ['workspaces', 'workspacePins', 'htmlView', 'weather', 'imageGeneration', 'webSearch'],
     modules: [
       rememberApp(createWorkspacesModule(items as unknown as WorkspaceItemsStore, html as unknown as WorkspaceHtmlArtifactStore, images as unknown as WorkspaceArtifactStore)),
       createWorkspacePinsModule(pins as unknown as WorkspacePinStore),
       createHtmlViewModule(html as unknown as WorkspaceHtmlArtifactStore, items as unknown as WorkspaceItemsStore),
       createWeatherModule(html, openMeteo.fetch, items as unknown as WorkspaceItemsStore),
       createImageGenerationModule({ runner: imageRunner, selectModel: async () => ({ model: 'gpt-6-luna', reasoningEffort: 'none' }), artifacts: images as unknown as WorkspaceArtifactStore, workspaceItems: items as unknown as WorkspaceItemsStore }),
-      createWebResearchModule(() => foundry.client, 'test-model'),
       createWebSearchModule({ provider: searchProvider, store: createMemoryWebSearchStore(), monthlyCreditCap: 100 }),
-      createHtmlResearchModule(() => foundry.client, 'test-model', html, {}, items as unknown as WorkspaceItemsStore),
     ],
     appOptions: { workspaceHtmlArtifacts: html },
     cases,

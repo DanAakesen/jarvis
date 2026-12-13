@@ -40,7 +40,7 @@ const maxDoorBodyBytes = 2 * 1024 * 1024 + 16 * 1024;
 const notFound = 'Unknown tool, or not looked up yet. Call find_tools first, then call_tool. Nothing was done.';
 const unknownTurn = 'This turn is not active, so nothing was done. Use the exact turn reference from the current message.';
 /** Where the reference is, said by the tools themselves on every request, not only by the Foundry-owned instructions. */
-const turnWhere = 'Pass as turn the jt- value of the [Turn jt-... | local time] line that opens the latest message, also when context and notes follow that line.';
+const turnWhere = 'Pass the jt- token from the latest message’s first line as turn.';
 
 const turn = z.string().regex(piTurnPattern, 'The turn reference is the jt- value of the [Turn jt-... | local time] line that opens the latest message.');
 const findSchema = z.object({ turn, query: z.string().min(2).max(100) }).strict();
@@ -709,7 +709,9 @@ export function createPiMcpRoutes(options: {
     }));
     server.registerTool('call_tool', {
       title: 'Run a Jarvis tool',
-      description: 'Run a tool from find_tools (in tools or otherMatches) using its exact name and schema. ' + turnWhere + ' Report what the result says, never more.',
+      description: 'Call search_web directly with {query: "public terms"}. Optional news=true, recent=day|week|month|year, language=2 lowercase letters. ' +
+        'One query, up to 2 distinct follow-ups only if needed. Cite returned links only. ' +
+        'Other tools need find_tools first. ' + turnWhere + ' Report only supported results.',
       inputSchema: callSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     }, ledgered<z.infer<typeof callSchema>>((input) => ({ tool: input.name, question: input.arguments }), async (input, ctx, door) => {
@@ -750,7 +752,7 @@ export function createPiMcpRoutes(options: {
       const visible = tool && (grant.brain
         ? isWakeTool(tool.name)
         : isCurrentAssistantTool(tool.name) || isSituationActivationTool(tool.name));
-      if (!tool || !visible || !grant.discovered.has(tool.name)) {
+      if (!tool || !visible || (tool.name !== 'search_web' && !grant.discovered.has(tool.name))) {
         if (azureRequested) grant.azure.undiscoveredRefusals += 1;
         return say({ tool: input.name, outcome: 'refused', result: { refused: notFound } });
       }

@@ -79,9 +79,7 @@ export const writingTools: Readonly<Record<string, ToolExecutionMetadata>> = Obj
   proactive_item_feedback: action,
   proactive_x_watch: operations('operation', { list: 'read', add: 'action' }),
   renew_credential: action,
-  research: action,
   resume_task: action,
-  retry_job: action,
   retry_task: action,
   set_jarvis_model: action,
   set_task_model: action,
@@ -113,5 +111,5 @@ export const readOnlyTools: ReadonlySet<string> = new Set([
   'health_summary', 'list_capabilities', 'list_jobs', 'list_projects', 'list_releases', 'list_tasks', 'mail_list_drafts',
   'mail_search', 'pc_active_window', 'pc_browser_snapshot', 'pc_browser_tabs', 'pc_clipboard_read', 'pin_restore', 'pins_list',
   'pr_diff', 'pr_get', 'pr_reviews', 'read_html_view', 'read_window', 'repo_issues', 'repo_list', 'repo_overview', 'repo_read',
-  'repo_search', 'show_knowledge', 'vault_read', 'vault_search', 'web_research', 'workspaces_open', 'workspaces_search',
+  'repo_search', 'show_knowledge', 'vault_read', 'vault_search', 'workspaces_open', 'workspaces_search',
 ]);

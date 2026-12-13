@@ -9,6 +9,7 @@ import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-ag
 import type { ConversationStore } from '../core/conversation-store.js';
 import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { coreModule } from '../core/index.js';
+import { createMemoryWebSearchStore, createWebSearchModule } from '../core/web-search.js';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { about, type ToolReceipt } from '../core/tool-receipt.js';
@@ -155,6 +156,34 @@ describe('PI MCP server', () => {
     const { rpc } = setup([], { tools });
     const names = ((await rpc(`jp.${secret}`, 'tools/list')).json?.result?.tools as Array<{ name: string }>).map((tool) => tool.name).sort();
     expect(names).toEqual(['call_tool', 'find_tools']);
+  });
+
+  it('accepts direct or discovered web search on live Chat and Voice turns and still checks the wake source', async () => {
+    const search = vi.fn(async () => ({ hits: [], credits: 1 }));
+    const web = createWebSearchModule({ provider: { search }, store: createMemoryWebSearchStore(), monthlyCreditCap: 10 });
+    const { registry, tool } = setup([], { tools: [...web.tools] });
+    const base = { ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: live() };
+    const activation = { id: randomUUID(), slotKey: null, stateRevision: 0, stateHash: null,
+      policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [] };
+    const call = (turn: string) => tool('call_tool', { turn, name: 'search_web', arguments: { query: 'library hours' } });
+    for (const grant of [registry.open(base), registry.open({ ...base, activation: { ...activation, type: 'voice', source: 'voice' } })]) {
+      expect((await call(grant.turn)).body?.outcome).toBe('ok');
+      const found = await tool('find_tools', { turn: grant.turn, query: 'search_web' });
+      expect(found.body?.result.tools[0].name).toBe('search_web');
+      expect((await call(grant.turn)).body?.outcome).toBe('ok');
+      registry.close(grant.turn);
+      expect((await call(grant.turn)).body?.outcome).toBe('refused');
+    }
+    const wake = registry.open({ ...base, brain: { runId: randomUUID(), sent: [], wrote: [], looked: [] },
+      activation: { ...activation, type: 'event', source: 'timer', disabledSources: ['news'] } });
+    expect((await call(wake.turn)).body?.outcome).toBe('refused');
+    const allowed = registry.open({ ...base, brain: { runId: randomUUID(), sent: [], wrote: [], looked: [] },
+      activation: { ...activation, type: 'event', source: 'timer' } });
+    const args = { query: 'library hours', news: true, recent: 'week', language: 'en' };
+    const result = await tool('call_tool', { turn: allowed.turn, name: 'search_web', arguments: args });
+    expect(result.body?.outcome).toBe('ok');
+    expect(search).toHaveBeenCalledTimes(5);
+    expect(search).toHaveBeenLastCalledWith(expect.objectContaining(args), expect.any(AbortSignal));
   });
 
   it('calls calendar through the existing door with a discovered tool and a live turn', async () => {

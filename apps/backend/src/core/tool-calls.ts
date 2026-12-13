@@ -14,11 +14,6 @@ export interface ToolCallRecord {
   readonly outcome: ToolCallOutcome;
 }
 
-export interface CodexToolUsageCount {
-  readonly tool: 'web_research';
-  readonly count: string;
-}
-
 export interface HealthMcpAuditRecord {
   readonly requestId: string;
   readonly tool: 'read_nutrition' | 'lookup_food' | 'log_food' | 'correct_food' | 'delete_food' | 'read_food_preferences' | 'manage_saved_food';
@@ -29,7 +24,6 @@ export interface HealthMcpAuditRecord {
 export interface ToolCallStore {
   record(call: ToolCallRecord): Promise<void>;
   recordHealthMcp?(call: HealthMcpAuditRecord): Promise<void>;
-  listCodexToolCalls?(from: Date, to: Date): Promise<CodexToolUsageCount[]>;
 }
 
 /** Only facts the iPhone can return in the lookup receipt, independent of presenting the card. */

@@ -138,7 +138,7 @@ export const intentAliases: readonly IntentAlias[] = [
   { stems: ['research*', 'undersøg*', 'undersoeg*', 'udforsk*', 'investigat*'], terms: ['web', 'search'] },
   { stems: ['web*', 'nettet', 'internet*', 'online'], terms: ['web'] },
   { stems: ['google'], light: true, terms: ['web'] },
-  { stems: ['retry'], phrases: ['try again', 'prøv igen'], terms: ['retry', 'job'] },
+  { stems: ['retry'], phrases: ['try again', 'prøv igen'], terms: ['retry'] },
   { stems: ['usage', 'brugt*', 'forbrug*', 'spend', 'spent', 'spending', 'budget*', 'penge', 'money', 'dkk'], terms: ['usage'] },
   { stems: ['cost*', 'koster', 'koste*', 'pris*', 'udgift*'], terms: ['usage', 'cost'] },
   { stems: ['working', 'virker', 'fungerer', 'status', 'operational'], terms: ['status', 'system'] },
@@ -146,8 +146,6 @@ export const intentAliases: readonly IntentAlias[] = [
     phrases: ['something wrong', 'noget galt', 'virker ikke', 'er noget'], terms: ['system', 'status'] },
   { stems: ['fejlede', 'fejl'], phrases: ['why did you fail', 'why did it fail', 'why did that request fail', 'what went wrong', 'hvad gik galt', 'your errors', 'dine fejl', 'backend logs'], terms: ['backend', 'logs'] },
   { stems: [], phrases: ['tidy up', 'ryd op', 'arrange windows', 'close all windows', 'side by side', 'minimise', 'minimize', 'luk alle vinduer', 'ordne vinduer'], terms: ['workspace', 'command'] },
-  { stems: [], phrases: ['research going', 'how is the research', 'går det med research', 'research job', 'status of the research'], terms: ['jobs', 'job'] },
-  { stems: [], phrases: ['stop research', 'cancel research', 'stop den research', 'afbryd research', 'stop the research'], terms: ['cancel', 'job'] },
   { stems: [], phrases: ['what can you do', 'what can you', 'hvad kan du', 'what are you able', 'your capabilities', 'dine funktioner', 'hvilke værktøjer', 'which tools'], terms: ['capabilities'] },
   { stems: ['sprog', 'language'], phrases: ['the voice', 'stemmen', 'turn off voice', 'end voice'], terms: ['workspace', 'command'] },
   { stems: ['job*', 'baggrund*', 'background'], terms: ['jobs'] },
@@ -207,9 +205,8 @@ export const intentAliases: readonly IntentAlias[] = [
   { stems: [], phrases: ['i min indbakke efter', 'indbakke efter', 'search my inbox', 'my inbox for', 'find i min indbakke', 'søg i min indbakke'], terms: ['mail', 'search'] },
   { stems: ['put', 'sæt', 'læg'], also: ['task', 'tasks', '*opgave*', 'todo*', 'to-do', 'huskeliste*'], terms: ['vault', 'task', 'create'] },
   { stems: ['factory'], terms: ['list', 'task', 'work', 'status'] },
-  // Looking things up, research jobs, and where a result is shown
+  // Looking things up and where a result is shown
   { stems: [], phrases: ['look up', 'latest news', 'news about', 'seneste nyheder', 'nyheder om', 'opening hours', 'åbningstider'], terms: ['web', 'search'] },
-  { stems: ['researchjob*'], terms: ['jobs', 'job'] },
   { stems: [], phrases: ['i chatten', 'in the chat', 'in chat'], terms: ['show', 'chat'] },
   { stems: ['præsenter*', 'present*'], light: true, terms: ['show', 'list', 'read'] },
   { stems: [], phrases: ['open the settings', 'settings page', 'åbn indstillinger', 'siden med indstillinger', 'indstillingssiden', 'on the screen', 'on my screen', 'as a window', 'på skærmen', 'på min skærm', 'som et vindue', 'i et vindue'], terms: ['workspace', 'command'] },

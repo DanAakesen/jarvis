@@ -8,7 +8,6 @@ import type {
   UsageRoleCoverage,
   UsageToolCallCount,
 } from '@jarvis/contracts';
-import type { CodexToolUsageCount } from './tool-calls.js';
 import type { JarvisTool } from './tool-registry.js';
 import { ToolFailure } from './tool-registry.js';
 import { validImageItemId, validSessionId } from '../vision/screen.js';
@@ -85,12 +84,6 @@ const roleCoverage: UsageRoleCoverage[] = [
     note: 'Foundry-reported tokens and published list-price estimates.',
   },
   {
-    role: 'research',
-    usageStatus: 'unverified',
-    costStatus: 'unverified',
-    note: 'Subscription-backed research calls are counted; provider token and monetary usage are unavailable.',
-  },
-  {
     role: 'embeddings',
     usageStatus: 'measured',
     costStatus: 'unverified',
@@ -140,7 +133,7 @@ function summarizeSpend(entries: UsageEntry[], key: (entry: UsageEntry) => strin
   })).sort((a, b) => (a.label ?? '').localeCompare(b.label ?? ''));
 }
 
-const foundryUsageRoles = ['chat', 'smoke', 'voice', 'vision', 'research', 'embeddings'] as const;
+const foundryUsageRoles = ['chat', 'smoke', 'voice', 'vision', 'embeddings'] as const;
 
 function validFoundryUsage(value: unknown): value is FoundryModelUsage {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -181,16 +174,6 @@ export async function registerUsageRoutes(app: FastifyInstance) {
     const now = new Date();
     const { from, to } = usageRange(period, now);
     const report = await app.usageStore.list(from, to, period === 'all' ? 'month' : 'day', now);
-    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    const tomorrowStart = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000);
-    let codexToolCallsToday: CodexToolUsageCount[] | null = null;
-    if (app.toolCallStore?.listCodexToolCalls) {
-      try {
-        codexToolCallsToday = await app.toolCallStore.listCodexToolCalls(todayStart, tomorrowStart);
-      } catch {
-        request.log.warn('usage.codex_tool_counts_unavailable');
-      }
-    }
     const { healthToolCounts = [], ...usageReport } = report;
     const result = {
       period,
@@ -206,7 +189,7 @@ export async function registerUsageRoutes(app: FastifyInstance) {
       monthlyCostTotals: report.monthlyCostTotals ?? [],
       toolCalls: report.toolCalls ?? [],
       roleCoverage,
-      codexToolCallsToday,
+      codexToolCallsToday: null, // Older clients require this field.
       truncated: BigInt(report.totalEntries) > BigInt(report.entries.length),
     } satisfies UsageReport;
     if (Buffer.byteLength(JSON.stringify(result)) > maxResponseBytes) {

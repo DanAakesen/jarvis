@@ -20,26 +20,26 @@ class DefinitionTest(unittest.TestCase):
     def definition(self):
         return pi.build_definition(self.spec, self.instructions, "https://backend.example/pi/mcp", self.skills)
 
-    def test_reasoning_effort_is_in_the_definition_and_builtins_are_on(self):
+    def test_the_harness_keeps_skills_but_disables_every_builtin(self):
         definition = self.definition()
         self.assertEqual(definition["reasoning"], {"effort": "low"})
         self.assertEqual(definition["harness"], {"type": "microsoft_copilot_preview"})
-        toolset = [tool for tool in definition["tools"] if tool["type"] == "microsoft_copilot_toolset_preview"]
-        self.assertEqual(self.spec["builtinTools"], "enabled")
-        self.assertEqual(toolset, [{"type": "microsoft_copilot_toolset_preview", "default_config": {"enabled": True}}])
+        expected = {"web": False, "subagents": False, "shell": False, "filesystem_read": False, "filesystem_write": False}
+        self.assertEqual(self.spec["builtinTools"], expected)
+        self.assertEqual(definition["tools"][0], {
+            "type": "microsoft_copilot_toolset_preview", "default_config": {"enabled": False},
+        })
+        self.assertEqual([skill["name"] for skill in definition["skills"]], self.spec["skills"])
+        old = {**self.spec, "builtinTools": "enabled"}
+        self.assertNotEqual(pi.fingerprint(old, "https://b/pi/mcp", self.skills), pi.fingerprint(self.spec, "https://b/pi/mcp", self.skills))
 
-    def test_an_experiment_switches_one_thing_off_and_changes_the_fingerprint_but_never_the_default(self):
+    def test_the_legacy_builtins_off_option_is_inert_and_skills_off_still_changes_the_fingerprint(self):
         full = pi.fingerprint(self.spec, "https://b/pi/mcp", self.skills)
-        spec, skills = pi.apply_experiment(self.spec, self.skills, "builtins_off")
-        self.assertEqual((spec["builtinTools"], skills), ("disabled", self.skills))
-        toolset = [tool for tool in pi.build_definition(spec, self.instructions, "https://b/pi/mcp", skills)["tools"] if tool["type"] == "microsoft_copilot_toolset_preview"]
-        self.assertEqual(toolset[0]["default_config"], {"enabled": False})
-        self.assertNotEqual(full, pi.fingerprint(spec, "https://b/pi/mcp", skills))
+        self.assertEqual(pi.apply_experiment(self.spec, self.skills, "builtins_off"), (self.spec, self.skills))
         spec, skills = pi.apply_experiment(self.spec, self.skills, "skills_off")
-        self.assertEqual((spec["builtinTools"], skills), ("enabled", []))
+        self.assertEqual((spec, skills), (self.spec, []))
         self.assertNotEqual(full, pi.fingerprint(spec, "https://b/pi/mcp", skills))
         self.assertEqual(pi.apply_experiment(self.spec, self.skills, "none"), (self.spec, self.skills))
-        self.assertEqual(self.spec["builtinTools"], "enabled")
         with self.assertRaises(pi.Blocked):
             pi.apply_experiment(self.spec, self.skills, "everything_off")
 
@@ -175,14 +175,27 @@ class DefinitionTest(unittest.TestCase):
         self.assertEqual(pi.SKILL_FEATURES, "Skills=V1Preview")
         self.assertIn("MicrosoftCopilot=V1Preview", pi.AGENT_FEATURES)
 
+    def test_readback_accepts_the_disabled_default_alone_and_inherited_or_disabled_entries(self):
+        readback = {"definition": self.definition()}
+        toolset = readback["definition"]["tools"][0]
+        self.assertNotIn("configs", toolset)
+        pi.verify(readback, self.spec)
+        toolset["configs"] = [{"name": "web"}, {"name": "future", "enabled": False}]
+        pi.verify(readback, self.spec)
+
     def test_verify_rejects_a_readback_whose_builtins_differ_from_the_spec(self):
         readback = {"definition": self.definition()}
-        pi.verify(readback, self.spec)
         with_headers = json.loads(json.dumps(readback))
         with_headers["definition"]["tools"][1]["headers"] = {"Authorization": "x"}
         with self.assertRaises(pi.Blocked):
             pi.verify(with_headers, self.spec)
-        readback["definition"]["tools"][0]["default_config"]["enabled"] = False
+        toolset = readback["definition"]["tools"][0]
+        for name in [*self.spec["builtinTools"], "future"]:
+            toolset["configs"] = [{"name": name, "enabled": True}]
+            with self.assertRaisesRegex(pi.Blocked, "readback_builtins_mismatch"):
+                pi.verify(readback, self.spec)
+        del toolset["configs"]
+        toolset["default_config"]["enabled"] = True
         with self.assertRaises(pi.Blocked):
             pi.verify(readback, self.spec)
 
@@ -291,6 +304,15 @@ class MainAgentInstructionsTest(unittest.TestCase):
         self.assertEqual(posted[0]["metadata"], {pi.FINGERPRINT_KEY: pi.fingerprint(self.spec, self.url, self.skills)})
         self.assertLess(calls.index(("POST", "/agents/jarvis-pi/versions")), calls.index(("PATCH", "/agents/jarvis-pi")))
         self.assertEqual(calls[-1], ("PATCH", "/agents/jarvis-pi"))
+
+    def test_a_web_override_cannot_hide_behind_the_current_fingerprint(self):
+        previous = self.version()
+        previous["definition"]["tools"][0]["configs"] = [{"name": "web", "enabled": True}]
+        result, calls, posted = self.run_provision(self.pinned("2"), {"2": previous})
+        self.assertTrue(result["created"])
+        self.assertEqual(posted[0]["definition"]["instructions"], self.live)
+        pi.verify(posted[0], self.spec)
+        self.assertIn(("PATCH", "/agents/jarvis-pi"), calls)
 
     def test_a_changed_mcp_url_also_carries_the_live_text_forward(self):
         self.args.backend_fqdn = "other.example"
