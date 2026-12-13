@@ -288,15 +288,19 @@ struct JarvisTaskDetailSheet: View {
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .interactiveDismissDisabled(busy || dirty)
         .accessibilityIdentifier("task.detail")
-        .confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
-            Button(copy.discard, role: .destructive, action: onClose)
-            Button(copy[.keepEditing], role: .cancel) {}
-        }
-        .confirmationDialog(copy[.deleteTaskTitle], isPresented: $deletePresented, titleVisibility: .visible) {
-            Button(copy[.deleteTask], role: .destructive) { Task { await delete() } }
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text(copy[.deleteTaskMessage])
+        // More and Close sit at the top of the sheet; their choices open at the bottom edge, within reach (build 188).
+        .jarvisBottomChoice { anchor in
+            anchor
+                .confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
+                    Button(copy.discard, role: .destructive, action: onClose)
+                    Button(copy[.keepEditing], role: .cancel) {}
+                }
+                .confirmationDialog(copy[.deleteTaskTitle], isPresented: $deletePresented, titleVisibility: .visible) {
+                    Button(copy[.deleteTask], role: .destructive) { Task { await delete() } }
+                    Button(copy.cancel, role: .cancel) {}
+                } message: {
+                    Text(copy[.deleteTaskMessage])
+                }
         }
     }
 
@@ -526,9 +530,12 @@ struct JarvisTaskEditorSheet: View {
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.large])
         .interactiveDismissDisabled(isDirty || saving)
-        .confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
-            Button(copy.discard, role: .destructive) { dismiss() }
-            Button(copy[.keepEditing], role: .cancel) {}
+        // Cancel is in the bar at the bottom; the choice opens at the bottom edge, by it (build 188).
+        .jarvisBottomChoice { anchor in
+            anchor.confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
+                Button(copy.discard, role: .destructive) { dismiss() }
+                Button(copy[.keepEditing], role: .cancel) {}
+            }
         }
         .sheet(isPresented: $scheduleOpen) {
             JarvisTaskScheduleSheet(

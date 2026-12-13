@@ -42,6 +42,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisBarChart", { JarvisBarChart.Body.self }),
         ("JarvisBodyTrendPlot", { JarvisBodyTrendPlot.Body.self }),
         ("JarvisBottomBackdrop", { JarvisBottomBackdrop.Body.self }),
+        ("JarvisBottomChoiceAnchor", { JarvisBottomChoiceAnchor.Body.self }),
         ("JarvisBottomNavigation", { JarvisBottomNavigation.Body.self }),
         ("JarvisBrandMark", { JarvisBrandMark.Body.self }),
         ("JarvisBulletMeter", { JarvisBulletMeter.Body.self }),

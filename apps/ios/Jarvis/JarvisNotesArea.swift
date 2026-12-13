@@ -197,23 +197,27 @@ struct JarvisNotesArea: View {
                     .jarvisDockClearance()
             }
         }
-        .confirmationDialog(
-            deletionTitle, isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
-            titleVisibility: .visible, presenting: pendingDeletion
-        ) { item in
-            Button(deletionAction(item), role: .destructive) { Task { await confirmDeletion(item) } }
-            Button(copy.cancel, role: .cancel) {}
-        } message: { item in
-            Text(deletionMessage(item))
-        }
-        .confirmationDialog(
-            copy.discardChangesTitle, isPresented: Binding(get: { discardingDraft != nil }, set: { if !$0 { discardingDraft = nil } }),
-            titleVisibility: .visible, presenting: discardingDraft
-        ) { record in
-            Button(copy.discardChanges, role: .destructive) { discardDraft(record) }
-            Button(copy.cancel, role: .cancel) {}
-        } message: { _ in
-            Text(copy.discardChangesMessage)
+        // Asked from a swipe or a row menu: the choices open at the bottom edge of the page, within reach (build 188).
+        .jarvisBottomChoice { anchor in
+            anchor
+                .confirmationDialog(
+                    deletionTitle, isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
+                    titleVisibility: .visible, presenting: pendingDeletion
+                ) { item in
+                    Button(deletionAction(item), role: .destructive) { Task { await confirmDeletion(item) } }
+                    Button(copy.cancel, role: .cancel) {}
+                } message: { item in
+                    Text(deletionMessage(item))
+                }
+                .confirmationDialog(
+                    copy.discardChangesTitle, isPresented: Binding(get: { discardingDraft != nil }, set: { if !$0 { discardingDraft = nil } }),
+                    titleVisibility: .visible, presenting: discardingDraft
+                ) { record in
+                    Button(copy.discardChanges, role: .destructive) { discardDraft(record) }
+                    Button(copy.cancel, role: .cancel) {}
+                } message: { _ in
+                    Text(copy.discardChangesMessage)
+                }
         }
         .alert(copy.title, isPresented: $noticePresented) {
             Button(copy.ok, role: .cancel) { notice = nil }

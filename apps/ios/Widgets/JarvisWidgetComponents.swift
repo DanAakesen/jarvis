@@ -8,7 +8,7 @@ enum JarvisWidgetPalette {
     static var lift: Color { JarvisWidgetTone.data1 }
     static var run: Color { JarvisWidgetTone.data2 }
     static var secondaryAccent: Color { JarvisWidgetTone.data2 }
-    static var secondaryText: Color { JarvisWidgetTone.inkMuted }
+    static var secondaryText: Color { JarvisWidgetTone.ink }
 
     static func status(_ status: JarvisFactoryWidgetData.Status) -> Color {
         switch status {
@@ -20,14 +20,13 @@ enum JarvisWidgetPalette {
     }
 }
 
+/// Cached content keeps its full strength. Dimming it greyed every line on a dark surface, and on a tinted or clear
+/// Home Screen the system keeps only the alpha, so a dimmed widget read as grey throughout (build 188).
 private struct JarvisWidgetStaleAppearance: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.widgetRenderingMode) private var renderingMode
     let isStale: Bool
 
     func body(content: Content) -> some View {
-        // Keep cached content legible on a light widget surface.
-        content.opacity(isStale && (colorScheme == .dark || renderingMode != .fullColor) ? 0.55 : 1)
+        content
     }
 }
 
@@ -207,7 +206,7 @@ private struct JarvisWidgetLabels: View {
             ForEach(labels.indices, id: \.self) { index in
                 Text(labels[index])
                     .font(JarvisWidgetType.text(9.5, index == labels.count - 1 ? .semibold : .regular))
-                    .foregroundStyle(index == labels.count - 1 ? JarvisWidgetTone.ink : JarvisWidgetTone.inkMuted)
+                    .foregroundStyle(JarvisWidgetTone.ink)
                     .frame(maxWidth: .infinity)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)

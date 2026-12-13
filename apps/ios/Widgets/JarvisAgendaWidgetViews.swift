@@ -130,7 +130,7 @@ struct JarvisAgendaSmallWidgetView: View {
                 .lineLimit(2)
             Text(JarvisWidgetAgenda.detail(next, language: language))
                 .font(JarvisWidgetType.text(12))
-                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .foregroundStyle(JarvisWidgetTone.ink)
                 .lineLimit(1)
             Spacer(minLength: 4)
             if let following {

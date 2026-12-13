@@ -274,18 +274,6 @@ struct JarvisNotePageView: View {
             JarvisDraftStore.shared.claim(.note, key: draftKey)
         }
         .sheet(item: $sheet) { presented in sheetContent(presented) }
-        .confirmationDialog(copy.discardChangesTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
-            Button(copy.discardChanges, role: .destructive) { discardChanges() }
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text(copy.discardChangesMessage)
-        }
-        .confirmationDialog(copy[.deleteNoteTitle], isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button(copy[.deleteNote], role: .destructive) { Task { await deleteNote() } }
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text("\(noteTitle)\n\(copy[.deleteNoteMessage])")
-        }
         .sheet(item: $conflict) { latest in
             JarvisNoteConflictSheet(
                 copy: copy, draft: draftContent, latest: latest,
@@ -455,6 +443,20 @@ struct JarvisNotePageView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(copy[.more])
         .accessibilityIdentifier("note.more")
+        // On the menu in the bar at the bottom, so its choices open by it. On the whole page they could open at the
+        // top of the screen (build 188).
+        .confirmationDialog(copy.discardChangesTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button(copy.discardChanges, role: .destructive) { discardChanges() }
+            Button(copy.cancel, role: .cancel) {}
+        } message: {
+            Text(copy.discardChangesMessage)
+        }
+        .confirmationDialog(copy[.deleteNoteTitle], isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button(copy[.deleteNote], role: .destructive) { Task { await deleteNote() } }
+            Button(copy.cancel, role: .cancel) {}
+        } message: {
+            Text("\(noteTitle)\n\(copy[.deleteNoteMessage])")
+        }
     }
 
     @ViewBuilder

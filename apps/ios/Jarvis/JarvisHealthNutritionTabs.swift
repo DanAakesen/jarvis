@@ -243,11 +243,6 @@ struct JarvisHealthNutritionTab: View {
             }
             .ignoresSafeArea()
         }
-        .confirmationDialog("Scan meal", isPresented: $choosingPhotoSource, titleVisibility: .hidden) {
-            Button("Take a photo") { Task { await openCamera() } }
-            Button("Choose a photo") { pickingPhoto = true }
-            Button("Cancel", role: .cancel) {}
-        }
         .photosPicker(isPresented: $pickingPhoto, selection: $pickedPhoto, matching: .images)
         .onChange(of: pickedPhoto) { _, item in
             guard let item else { return }
@@ -348,6 +343,13 @@ struct JarvisHealthNutritionTab: View {
                         : JarvisHealthCopy(language: snapshot.language).text(.unavailable),
                     role: .standard
                 ) { choosingPhotoSource = true }
+                // On the button, so the choice opens by it and within reach. On the whole tab it opened at the top
+                // of the screen, pointing at the middle of the tab (build 188).
+                .confirmationDialog("Scan meal", isPresented: $choosingPhotoSource, titleVisibility: .hidden) {
+                    Button("Take a photo") { Task { await openCamera() } }
+                    Button("Choose a photo") { pickingPhoto = true }
+                    Button("Cancel", role: .cancel) {}
+                }
             }
             if let scan = snapshot.mealScan, let client = snapshot.client, scan.isOpen {
                 JarvisMealScanSection(
