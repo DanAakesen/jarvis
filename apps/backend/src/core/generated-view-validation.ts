@@ -33,8 +33,8 @@ export function proseViewGuidance(input: unknown): string | undefined {
   const source = 'type' in input && input.type === 'view' && 'data' in input ? input.data : input;
   if (!source || typeof source !== 'object' || !('view' in source) || !source.view || typeof source.view !== 'object' ||
       !('renderer' in source.view) || source.view.renderer !== 'text') return undefined;
-  return 'Nothing was shown: a window or block is for a visual, never for prose. Say the answer aloud in Voice or write it in the ' +
-    'typed reply, and do not say anything is on screen. When a visual helps, show real values from a tool result as a chart, ' +
-    'table, list, detail, timeline or status; for a forecast, call weather with report false and hourly true and chart the ' +
-    'hourly temperature (°C) against the local times.';
+  return 'Nothing was shown, and this refusal is final for these words: a window or block is for a visual, never for prose. ' +
+    'Do not retry them in another view (detail, list, status, table, HTML or any other). Give the answer now in words, spoken ' +
+    'in Voice or written in the typed reply, and do not say anything is on screen. Only a real visual of values from a tool ' +
+    'result belongs on screen, such as a line chart of the hourly temperatures that weather returns with hourly true.';
 }

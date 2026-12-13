@@ -40,14 +40,22 @@ it.each(['disconnected Chat', 'desktop Chat', 'native Chat', 'Voice'] as const)(
   const period = { startDate: '2026-11-20', endDate: '2026-11-22', timeZone: 'Europe/Copenhagen' } as const;
   const signal = new AbortController().signal;
   const result: HealthQueryResult = {
-    source: 'daily.health.sleep', period, status: 'empty', units: {}, items: [], revision: 'example',
+    source: 'daily.health.sleep', period, status: 'available', units: {}, revision: 'example',
+    items: [{ sleep_date: '2026-11-21', asleep_hours: 7.2, total_sleep_hours: 7.5, in_bed_hours: 8 }],
     provenance: { store: 'daily-sql', detail: 'retained-record', calculations: 'existing-read-model', consistency: 'independent-committed-reads' },
     freshness: { observedAt: new Date().toISOString(), sourceProcessedCommittedAt: null, latestReturnedRecordUpdatedAt: null, staleness: 'unknown' },
-    coverage: { returned: 0, hasMore: false, next: null, sourceCompleteness: 'unknown' },
+    coverage: { returned: 1, hasMore: false, next: null, sourceCompleteness: 'unknown' },
   };
   const health = healthShowTool({ query: async () => result });
-  const receipt = await health.execute({ source: result.source, startDate: period.startDate, endDate: period.endDate }, request, signal);
-  expect(receipt).toMatchObject({ view: { operation: voice ? 'refreshed' : 'attached' } });
+  const selector = { source: result.source, startDate: period.startDate, endDate: period.endDate };
+  // An empty read is the model's to say: no window, no block, and the "no records" fact comes back whole.
+  const empty = await healthShowTool({ query: async () => ({ ...result, status: 'empty', items: [], coverage: { ...result.coverage, returned: 0 } }) })
+    .execute(selector, request, signal);
+  expect(empty).toMatchObject({ view: { operation: 'not_shown', renderer: 'none' }, answer: expect.stringContaining('No sleep records were returned from') });
+  expect(commands).toEqual([]);
+  expect(chatBlocks.take('7')).toEqual([]);
+  const receipt = await health.execute(selector, request, signal);
+  expect(receipt).toMatchObject({ view: { operation: voice ? 'refreshed' : 'attached', renderer: 'table' } });
   const artifacts = new InMemoryHtmlArtifacts();
   const weather = createWeatherModule(artifacts, createOpenMeteoStub().fetch, new InMemoryWorkspaceItems(artifacts));
   const forecast = await weather.tools[0]!.execute({ location: 'Copenhagen', report: true }, request, signal);

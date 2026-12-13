@@ -332,7 +332,18 @@ describe('PI MCP server', () => {
     // The same summary as "label: value" lines is still a text panel, however structured it looks on a phone.
     const summary = await show('weather-summary', { title: 'Weather today', renderer: 'text',
       data: { format: 'plain', content: 'Conditions: Cloudy\nHigh: 4.6°C\nLow: 2.4°C\nRain: 35%' } });
-    expect(summary.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('chart the hourly temperature') } });
+    expect(summary.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('final for these words') } });
+    expect(summary.body?.result.refused).toContain('Do not retry them in another view');
+    // Updating the window or opening a context panel with the same words is refused the same way.
+    const textView = { version: 1, title: 'Weather today', renderer: 'text', source: { id: 'now', status: 'complete' },
+      data: { format: 'plain', content: 'Cloudy, about four degrees.' } };
+    for (const args of [
+      { commandId: 'weather-update', operation: 'update', viewId: 'weather-today', view: textView },
+      { commandId: 'weather-panel', operation: 'context-panel', action: 'open', view: textView },
+    ]) {
+      expect((await tool('call_tool', { turn: grant.turn, name: 'workspace_command', arguments: args })).body)
+        .toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('Nothing was shown') } });
+    }
     expect(shown).toEqual([]);
     expect(saveVoiceWindow).not.toHaveBeenCalled();
 
