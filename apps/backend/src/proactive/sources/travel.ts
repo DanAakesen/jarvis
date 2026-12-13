@@ -34,7 +34,7 @@ export function createTravelSource(google?: GoogleApiClient, settingsStore?: Set
       try {
         const mirror = await readWorkMirrorSettings(settingsStore);
         const travelStart = context.now.getTime() + CALENDAR_WINDOW_HOURS * 60 * 60_000;
-        const { events, coverageNote } = await readCalendarEvents(google, {
+        const { events } = await readCalendarEvents(google, {
           from: new Date(travelStart),
           to: new Date(context.now.getTime() + TRAVEL_WINDOW_DAYS * 24 * 60 * 60_000),
           signal, includeFree: true,
@@ -45,7 +45,7 @@ export function createTravelSource(google?: GoogleApiClient, settingsStore?: Set
         return {
           source: 'travel',
           state: 'ok',
-          reason: coverageNote ?? null,
+          reason: null,
           facts: selected.slice(0, TRAVEL_MAX_FACTS)
             .map((event) => calendarFact(event, 'Travel', observedAt)),
           observedAt,

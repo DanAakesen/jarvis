@@ -293,7 +293,7 @@ async function readComingUpCalendar(
     const mirror = await readWorkMirrorSettings(settingsStore);
     const until = copenhagenDateStart(shiftDate(dates.at(-1)!, 1));
     // Free events count: Google marks an all-day event, such as a stay, as free by default.
-    const { events, coverageNote } = await readCalendarEvents(google, {
+    const { events } = await readCalendarEvents(google, {
       from: copenhagenDateStart(dates[0]!),
       to: until,
       signal,
@@ -309,13 +309,12 @@ async function readComingUpCalendar(
         ...(event.free ? { free: true } : {}), ...(event.response ? { response: event.response } : {}),
         ...(event.id && blocks.has(event.id) ? { travelBlock: true } : event.id && legs.has(event.id) ? { travel: legs.get(event.id) } : {}),
       }));
-    const note = coverageNote ? ' ' + coverageNote : '';
-    if (!events.length) return { ok: true, text: `Calendar for ${days} (whole days): no events.` + note };
+    if (!events.length) return { ok: true, text: `Calendar for ${days} (whole days): no events.` };
     return {
       ok: true,
       text: `Calendar for ${days} (whole days, source data; travel: PI's legs for an entry, travelBlock: such a leg; response: his answer to an invitation): ${JSON.stringify(rows.slice(0, MAX_CALENDAR_ROWS))}` +
         (rows.length > MAX_CALENDAR_ROWS || rows.length < events.length ? ' ' + calendarOmission : '') +
-        (laterUnread ? ' Travel after these days could not be read; add no leg back after them.' : '') + note,
+        (laterUnread ? ' Travel after these days could not be read; add no leg back after them.' : ''),
       entries: true,
     };
   } catch (error) {

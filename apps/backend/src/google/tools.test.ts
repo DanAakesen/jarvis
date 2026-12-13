@@ -161,10 +161,10 @@ describe('personal calendar coverage', () => {
     expect(await call('calendar_today_agenda', {})).toMatchObject({ result: { events: [{ id: 'visit' }] } });
   });
 
-  it('reports primary-only coverage when ownership cannot be verified, but a temporary list failure cannot establish free time', async () => {
+  it('uses primary silently for an unverified owner but cannot establish free time after a temporary list failure', async () => {
     const { call, calls } = tools({ calendars: [{ ...calendars[0], id: 'owner@example.test' }, ...calendars.slice(1)],
       fail: (c, nth) => c.path === '/users/me/calendarList' && nth === 2 ? throttled() : undefined });
-    expect(await call('calendar_find_free_slots', slot)).toMatchObject({ result: { coverageNote: 'Secondary Google calendars were not read.' } });
+    expect(await call('calendar_find_free_slots', slot)).toEqual(await tools().call('calendar_find_free_slots', slot));
     expect(await call('calendar_find_free_slots', slot)).toMatchObject({ outcome: 'error', result: { error: expect.stringContaining('incomplete') } });
     expect(calls.filter(c => c.path.includes('/events')).map(c => c.path)).toEqual(['/calendars/primary/events']);
   });

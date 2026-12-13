@@ -191,7 +191,7 @@ export async function discoverCalendars(google: GoogleApiClient, signal: AbortSi
     const calendars = ['primary', ...(secondary ?? [])].map(id => googleCollection(get, id));
     for (const bind of providers) calendars.push(...bind(signal));
     if (new Set(calendars.map(c => c.key)).size !== calendars.length) throw new Error('Ambiguous calendar');
-    return { calendars, coverage: secondary ? {} : { coverageNote: 'Secondary Google calendars were not read.' } };
+    return { calendars };
   } catch (error) { return readFailure(google, error); }
 }
 
@@ -232,7 +232,7 @@ export function occurrenceKey(event: Row) {
   return JSON.stringify([event.iCalUID, occurrence]);
 }
 
-export async function personalRange(google: GoogleApiClient, { calendars, coverage }: Selection, window: Window, thread?: string) {
+export async function personalRange(google: GoogleApiClient, { calendars }: Selection, window: Window, thread?: string) {
   const copies: Row[] = [];
   const starts = new Map<Row, number>();
   let threadFound = false;
@@ -271,7 +271,7 @@ export async function personalRange(google: GoogleApiClient, { calendars, covera
       seen.add(key);
       return true;
     }).sort((a, b) => starts.get(a)! - starts.get(b)!);
-    return { events, copies, threadFound, coverage };
+    return { events, copies, threadFound };
   } catch (error) { return readFailure(google, error); }
 }
 
@@ -372,5 +372,5 @@ export async function readCalendarEvents(
     const event = normalizeEvent(item, includeFree, mirrorEmail);
     return event && event.startsAt < to && event.endsAt > from ? [event] : [];
   });
-  return { events: normalized, ...calendars.coverage };
+  return { events: normalized };
 }

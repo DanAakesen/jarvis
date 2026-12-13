@@ -2599,7 +2599,7 @@ describe('seeing the brain: what it logs and reports about itself', () => {
       decide: async ({ body, run }) => {
         // Script only the model's decision. Exercise the real primary writer, both legs, replay and receipt delivery.
         expect(body).toContain('Visit confirmed');
-        expect(body.includes('Secondary Google calendars were not read.')).toBe(!permitted);
+        expect(body).not.toContain('Secondary Google calendars were not read.');
         expect(body).toContain(mailCalendarCheck);
         for (const id of [run.runId, 'retry']) {
           const request = { agentPrincipal: {}, jarvisPi: 'wake', headers: { 'x-jarvis-brain': id } } as unknown as FastifyRequest;
