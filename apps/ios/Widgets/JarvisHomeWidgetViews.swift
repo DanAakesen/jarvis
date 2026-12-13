@@ -42,7 +42,7 @@ struct JarvisDictateWidgetView: View {
             Spacer(minLength: 0)
             Text(JarvisWidgetCopy.dictateHint.text(language: language))
                 .font(JarvisWidgetType.text(12))
-                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .foregroundStyle(JarvisWidgetTone.ink)
                 .lineLimit(2)
             Spacer(minLength: 0)
             JarvisWidgetOpenButton(topic: .dictate) {
@@ -80,7 +80,7 @@ private struct JarvisAgendaSection<Content: View>: View {
     private func line(_ copy: JarvisWidgetCopy) -> some View {
         Text(copy.text(language: language))
             .font(JarvisWidgetType.text(12))
-            .foregroundStyle(JarvisWidgetTone.inkMuted)
+            .foregroundStyle(JarvisWidgetTone.ink)
             .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
@@ -121,7 +121,7 @@ struct JarvisHomeMediumWidgetView: View {
             if rows.isEmpty {
                 Text(JarvisWidgetCopy.nothingMoreToday.text(language: language))
                     .font(JarvisWidgetType.text(12))
-                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+                    .foregroundStyle(JarvisWidgetTone.ink)
             }
             ForEach(rows, id: \.id) { event in
                 JarvisWidgetEventRow(
@@ -144,7 +144,7 @@ struct JarvisHomeMediumWidgetView: View {
             if rows.isEmpty {
                 Text(JarvisWidgetCopy.emptyTasks.text(language: language))
                     .font(JarvisWidgetType.text(12))
-                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+                    .foregroundStyle(JarvisWidgetTone.ink)
             }
             ForEach(rows, id: \.id) { task in
                 JarvisWidgetTaskRow(
@@ -199,7 +199,7 @@ struct JarvisHomeLargeWidgetView: View {
             if rows.isEmpty {
                 Text(JarvisWidgetCopy.nothingMoreToday.text(language: language))
                     .font(JarvisWidgetType.text(12))
-                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+                    .foregroundStyle(JarvisWidgetTone.ink)
             }
             ForEach(rows, id: \.id) { event in
                 JarvisWidgetEventRow(
@@ -219,7 +219,7 @@ struct JarvisHomeLargeWidgetView: View {
             if rows.isEmpty {
                 Text(JarvisWidgetCopy.emptyTasks.text(language: language))
                     .font(JarvisWidgetType.text(12))
-                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+                    .foregroundStyle(JarvisWidgetTone.ink)
             }
             ForEach(rows, id: \.id) { task in
                 JarvisWidgetTaskRow(

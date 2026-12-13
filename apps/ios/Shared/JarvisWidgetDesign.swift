@@ -4,6 +4,9 @@ import SwiftUI
 import WidgetKit
 
 /// Colours for widget content. They come from the shared design palette, so a widget follows the theme chosen in the app.
+/// Home Screen widget text is drawn in `ink` only: the muted and faint inks read as grey on the widget surface and on
+/// the system glass of a tinted or clear Home Screen (build 188). Hierarchy is size and weight; colour stays for the
+/// accent, the status and the up and down deltas.
 /// The palette is read from the App Group each time, so a Live Activity that stays on screen picks up a new theme.
 enum JarvisWidgetTone {
     private final class Cache: @unchecked Sendable {
@@ -142,7 +145,7 @@ struct JarvisWidgetHeader: View {
             JarvisWidgetMark(size: 15)
             Text(title)
                 .font(JarvisWidgetType.text(11.5, .semibold))
-                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .foregroundStyle(JarvisWidgetTone.ink)
                 .lineLimit(1)
                 .padding(.leading, 5)
             Spacer(minLength: 6)
@@ -150,7 +153,7 @@ struct JarvisWidgetHeader: View {
                 // The line on the right is the news; it always shows in full and the title gives way.
                 trailing
                     .font(JarvisWidgetType.text(11.5))
-                    .foregroundStyle(trailingIsAccent ? JarvisWidgetTone.accent : JarvisWidgetTone.inkFaint)
+                    .foregroundStyle(trailingIsAccent ? JarvisWidgetTone.accent : JarvisWidgetTone.ink)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
@@ -174,7 +177,7 @@ struct JarvisWidgetFooter: View {
     var body: some View {
         Text(text)
             .font(JarvisWidgetType.text(11.5))
-            .foregroundStyle(JarvisWidgetTone.inkFaint)
+            .foregroundStyle(JarvisWidgetTone.ink)
             .lineLimit(1)
             .minimumScaleFactor(0.85)
     }
@@ -193,7 +196,7 @@ struct JarvisWidgetEventRow: View {
             Text(time)
                 .font(JarvisWidgetType.text(12))
                 .monospacedDigit()
-                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .foregroundStyle(JarvisWidgetTone.ink)
                 .frame(width: 36, alignment: .leading)
             Capsule().fill(JarvisWidgetTone.calendar(slot: slot)).frame(width: 3, height: 14)
                 .accessibilityHidden(true)
@@ -227,7 +230,7 @@ struct JarvisWidgetTaskRow: View {
                 Text(trailing)
                     .font(JarvisWidgetType.text(11))
                     .monospacedDigit()
-                    .foregroundStyle(late ? JarvisWidgetTone.critical : JarvisWidgetTone.inkFaint)
+                    .foregroundStyle(late ? JarvisWidgetTone.critical : JarvisWidgetTone.ink)
                     .lineLimit(1)
             }
         }
