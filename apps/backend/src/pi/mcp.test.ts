@@ -329,6 +329,10 @@ describe('PI MCP server', () => {
       data: { format: 'plain', content: 'Today starts cold at about two degrees and warms to nearly five by late morning.' } });
     expect(prose.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('Nothing was shown') } });
     expect(prose.body?.result.refused).toContain('do not say anything is on screen');
+    // The same summary as "label: value" lines is still a text panel, however structured it looks on a phone.
+    const summary = await show('weather-summary', { title: 'Weather today', renderer: 'text',
+      data: { format: 'plain', content: 'Conditions: Cloudy\nHigh: 4.6°C\nLow: 2.4°C\nRain: 35%' } });
+    expect(summary.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('chart the hourly temperature') } });
     expect(shown).toEqual([]);
     expect(saveVoiceWindow).not.toHaveBeenCalled();
 
