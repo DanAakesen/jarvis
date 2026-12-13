@@ -72,27 +72,19 @@ extension JarvisNotesArea {
         let isLoading = graph == nil && directoryNotes.isEmpty && loadError == nil
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
-                if !atRoot { folderTrail }
-                if !noteDrafts.isEmpty { draftsSection }
-                if loadError != nil, !notes.isEmpty { listProblem }
+                // Each section is its own type (#2454): as one type the list exceeded the main-thread stack guard.
+                if !atRoot { folderTrail.jarvisTypeBoundary() }
+                if !noteDrafts.isEmpty { draftsSection.jarvisTypeBoundary() }
+                if loadError != nil, !notes.isEmpty { listProblem.jarvisTypeBoundary() }
                 if isLoading {
-                    loadingRows
+                    loadingRows.jarvisTypeBoundary()
                 } else {
-                    if !tiles.isEmpty { pinnedSection(tiles) }
-                    if !level.folders.isEmpty { foldersSection(level.folders) }
-                    if groups.isEmpty, level.folders.isEmpty, tiles.isEmpty { emptyOrFailed }
+                    if !tiles.isEmpty { pinnedSection(tiles).jarvisTypeBoundary() }
+                    if !level.folders.isEmpty { foldersSection(level.folders).jarvisTypeBoundary() }
+                    if groups.isEmpty, level.folders.isEmpty, tiles.isEmpty { emptyOrFailed.jarvisTypeBoundary() }
                 }
-                ForEach(groups) { group in
-                    VStack(alignment: .leading, spacing: 6) {
-                        JarvisGroupHeading(title: copy.groupTitle(group.kind), count: group.notes.count)
-                        JarvisPanel(isFlush: true) {
-                            ForEach(Array(group.notes.enumerated()), id: \.element.id) { index, note in
-                                listRow(note, isPinned: group.kind == .pinned, isLast: index == group.notes.count - 1)
-                            }
-                        }
-                    }
-                    .jarvisStale(loadError != nil && !isOffline)
-                }
+                // The groups are erased once as a list, never per group or row: each group and row keeps its own diffing.
+                if !groups.isEmpty { noteGroupsSection(groups).jarvisTypeBoundary() }
             }
             .padding(.horizontal, theme.spacing.large)
             .padding(.bottom, NoteSpace.s8 + NoteSpace.s7)
@@ -101,7 +93,23 @@ extension JarvisNotesArea {
         .task(id: "\(selectedFolder)|\(graph == nil && failedReads.contains(.graph))") { await loadFallbackDirectories() }
         .accessibilityIdentifier("notes.scroll")
         .overlay(alignment: .bottomTrailing) {
-            if !keyboard.isVisible { newNoteButton }
+            if !keyboard.isVisible { newNoteButton.jarvisTypeBoundary() }
+        }
+    }
+
+    private func noteGroupsSection(_ groups: [JarvisNoteGroup]) -> some View {
+        LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
+            ForEach(groups) { group in
+                VStack(alignment: .leading, spacing: 6) {
+                    JarvisGroupHeading(title: copy.groupTitle(group.kind), count: group.notes.count)
+                    JarvisPanel(isFlush: true) {
+                        ForEach(Array(group.notes.enumerated()), id: \.element.id) { index, note in
+                            listRow(note, isPinned: group.kind == .pinned, isLast: index == group.notes.count - 1)
+                        }
+                    }
+                }
+                .jarvisStale(loadError != nil && !isOffline)
+            }
         }
     }
 
@@ -185,18 +193,19 @@ extension JarvisNotesArea {
     /// One line saying how many changes are waiting, and the drafts that have no row in the list: notes that exist only
     /// as a draft so far, and edits of a note the list does not show (deleted elsewhere). A note that is in the list
     /// carries its own mark.
-    @ViewBuilder
     private var draftsSection: some View {
-        JarvisStatusBanner(systemImage: "clock.arrow.circlepath", title: copy.changesWaiting(noteDrafts.count))
-        let listed = Set(listNotes.map(\.path))
-        let listLoaded = graph != nil || !directoryNotes.isEmpty
-        let fresh = noteDrafts.filter { $0.isNew || (!listed.contains($0.key) && (listLoaded || $0.needsOwner)) }
-        if !fresh.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                JarvisGroupHeading(title: copy.newNoteDraftsTitle, count: fresh.count)
-                JarvisPanel(isFlush: true) {
-                    ForEach(Array(fresh.enumerated()), id: \.element.id) { index, record in
-                        draftRow(record, isLast: index == fresh.count - 1)
+        VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            JarvisStatusBanner(systemImage: "clock.arrow.circlepath", title: copy.changesWaiting(noteDrafts.count))
+            let listed = Set(listNotes.map(\.path))
+            let listLoaded = graph != nil || !directoryNotes.isEmpty
+            let fresh = noteDrafts.filter { $0.isNew || (!listed.contains($0.key) && (listLoaded || $0.needsOwner)) }
+            if !fresh.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    JarvisGroupHeading(title: copy.newNoteDraftsTitle, count: fresh.count)
+                    JarvisPanel(isFlush: true) {
+                        ForEach(Array(fresh.enumerated()), id: \.element.id) { index, record in
+                            draftRow(record, isLast: index == fresh.count - 1)
+                        }
                     }
                 }
             }

@@ -284,8 +284,14 @@ final class JarvisNavigationUITests: XCTestCase {
         // The bottom of each view: the last hours scroll clear of the bars, and the view runs on under them.
         scrollToBottom("calendar.days")
         picture("legibility-device-profile-a-calendar-days-bottom")
+        let beforeToday = heads.firstMatch.identifier
         tapElement("calendar.today")
-        XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier == first }, "Today did not bring back today")
+        // Calendar uses Europe/Copenhagen; if the run crosses Copenhagen midnight between opening Calendar and tapping
+        // Today, Today lands on the new day rather than `first`.
+        XCTAssertTrue(waitUntil(timeout: 3) {
+            let current = heads.firstMatch.identifier
+            return current != beforeToday && (current == first || current == self.copenhagenDayIdentifier(Date()))
+        }, "Today did not bring back today")
         for mode in ["agenda", "month"] {
             tapElement("calendar.mode.\(mode)")
             _ = waitUntil(timeout: 2) { false }
@@ -393,8 +399,10 @@ final class JarvisNavigationUITests: XCTestCase {
 
     /// Proactive > Settings and People and topics on X remain reachable when Log/Checks fail to load.
     func testProactiveSettingsReachableWhenLogFails() {
-        launch(["--ui-test-navigation", "--screenshot-screen=proactive", "--ui-test-insights=error"])
-        XCTAssertTrue(screen(.proactive).waitForExistence(timeout: 15), "Proactive did not open")
+        launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-insights=error"])
+        XCTAssertTrue(screen(.today).waitForExistence(timeout: 15), "Home did not appear after launch")
+        openFromWheel("navigation.proactive", picture: nil)
+        XCTAssertTrue(screen(.proactive).waitForExistence(timeout: 15), "Proactive did not open from More")
         XCTAssertTrue(element("proactive.error").waitForExistence(timeout: 15), "Proactive Log error state did not appear")
 
         tapElement("proactive.tab.settings")
@@ -409,6 +417,12 @@ final class JarvisNavigationUITests: XCTestCase {
         tapElement("proactive.xWatch.back")
         XCTAssertTrue(element("proactive.settings.tab").waitForExistence(timeout: 5),
                       "Back from X updates must return to Proactive > Settings")
+    }
+
+    private func copenhagenDayIdentifier(_ date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Copenhagen") ?? TimeZone(secondsFromGMT: 0)!
+        return "calendar.days.day.\(calendar.component(.day, from: date))"
     }
 
     /// Swipes up a few times over a view (its element, or the middle of the screen) to reach its bottom.
