@@ -9,6 +9,7 @@ import {
   isSafeKeySequence,
 } from './keyboard-actions.js';
 import { confirmToolCall } from './tool-calls.js';
+import { runFastPathToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
@@ -1821,6 +1822,8 @@ describe('opening a web address Dan wrote, through the Windows Decision fast pat
       "Don't open https://www.youtube.com/",
       'Can you open https://www.youtube.com/?',
       'Open https://www.youtube.com/?',
+      'Open https://www.youtube.com/? page',
+      'Open https://www.dr.dk/nyheder/indland/kæmpe-køer-på-motorvejen-efter-ulykke-ved-køge-bugt-politiet-efterlyser-vidner-til-uheldet-på-e45',
       'Remind me to open https://www.youtube.com/',
       'Open https://www.youtube.com/ in Chrome',
     ];
@@ -1875,5 +1878,60 @@ describe('opening a web address Dan wrote, through the Windows Decision fast pat
       expect(reflexTurnNote(action)).toMatch(/was refused.*Do not repeat the same browser work blindly/u);
       expect(refused.decide).not.toHaveBeenCalled();
     }
+  });
+
+  it('stops intrinsically after open and read on any unshared Windows fast-path call even when the goal fails isNavigationOnlyGoal, while preserving shared-tab and PI calls', async () => {
+    const encodedDrUrl = new URL('https://www.dr.dk/nyheder/indland/kæmpe-køer-på-motorvejen-efter-ulykke-ved-køge-bugt-politiet-efterlyser-vidner-til-uheldet-på-e45').href;
+    expect(`Open ${encodedDrUrl}`.length).toBeGreaterThan(160);
+    const edgeCases = [
+      { name: 'percent-encoded >160 goal', goal: `Open ${encodedDrUrl}`, url: encodedDrUrl, observedUrl: encodedDrUrl },
+      { name: 'normalized trailing ?', goal: 'Open https://www.youtube.com/?', url: 'https://www.youtube.com/?', observedUrl: 'https://www.youtube.com/' },
+      { name: 'compound goal under fast-path authority', goal: 'Open https://www.youtube.com/ and click Sign in', url: 'https://www.youtube.com/', observedUrl: 'https://www.youtube.com/' },
+    ];
+    for (const edge of edgeCases) {
+      const { panel, chrome, decide, request } = fixture({
+        inspect: (op) => ({
+          tabId: op.tabId, snapshotId: randomUUID(), title: 'Loaded Page', url: edge.url,
+          elements: [{ index: 0, role: 'link', name: 'Home', value: '' }],
+        }),
+      });
+      const req = request();
+      const browserDo = req.server.jarvisTools.get('browser_do')!;
+      const result = await windowsTurn.run(desktop, () =>
+        runFastPathToolCall(req, () => browserDo.execute({ goal: edge.goal, url: edge.url }, req, new AbortController().signal)));
+      expect(result, edge.name).toMatchObject({
+        status: 'unverified',
+        acted: false,
+        navigated: true,
+        observed: expect.objectContaining({ url: edge.observedUrl }),
+        result: expect.stringMatching(/stopped before any other steps; nothing was clicked or changed/u),
+      });
+      expect(panel.mock.calls.map(([, op]) => op.kind), edge.name).toEqual(['open', 'inspect']);
+      expect(decide, edge.name).not.toHaveBeenCalled();
+      expect(chrome, edge.name).not.toHaveBeenCalled();
+      expect(req.log.warn, edge.name).toHaveBeenCalledWith(
+        { reason: 'fast_path_stopped', surface: 'internal_browser' },
+        'browser_do.opened_unverified',
+      );
+    }
+
+    // Shared-tab fast-path calls still run the planner/action loop on the shared tab.
+    const sharedTabId = 'web-' + randomUUID();
+    const sharedGrant = randomUUID();
+    const shared = fixture();
+    const sharedReq = shared.request('/chat', { id: sharedTabId, grant: sharedGrant });
+    const sharedBrowserDo = sharedReq.server.jarvisTools.get('browser_do')!;
+    await windowsTurn.run({ ...desktop, surface: 'browser', tabId: sharedTabId }, () =>
+      runFastPathToolCall(sharedReq, () => sharedBrowserDo.execute(
+        { goal: 'Click Home on the shared page' }, sharedReq, new AbortController().signal)));
+    expect(shared.decide).toHaveBeenCalledTimes(1);
+
+    // Standard PI (non-fast-path) calls on an unshared Windows tab still run the planner when the goal is not navigation-only.
+    const pi = fixture();
+    const piReq = pi.request();
+    const piBrowserDo = piReq.server.jarvisTools.get('browser_do')!;
+    await windowsTurn.run(desktop, () =>
+      piBrowserDo.execute({ goal: 'Open https://www.youtube.com/ and click Home', url: 'https://www.youtube.com/' }, piReq, new AbortController().signal));
+    expect(pi.decide).toHaveBeenCalledTimes(1);
   });
 });
