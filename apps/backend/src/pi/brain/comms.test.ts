@@ -123,9 +123,11 @@ describe('the brain\'s chat message', () => {
 
   it('stops at the daily limit, which is the only cap: every message that is sent pushes', async () => {
     const { comms, pushes } = setup();
+    await comms.send({ text: 'Old task note.' }, run('legacy-tasks:Personal'), signal);
     for (let n = 0; n < MAX_BRAIN_MESSAGES_PER_DAY; n += 1) await comms.send({ text: `News ${n}.` }, run(), signal);
+    await comms.send({ text: 'Other old task note.' }, run('legacy-tasks:Work'), signal);
     await expect(comms.send({ text: 'One more.' }, run(), signal)).rejects.toThrow('limit');
-    expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY);
+    expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY + 2);
   });
 
   it('delivers the requested cost report once per day even if billing revises it, independently of the push cap', async () => {

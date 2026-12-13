@@ -960,7 +960,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (typeof failed === 'number' && Number.isInteger(failed) && failed >= 0 && failed <= 50) fields.failed = failed;
   }
   if (input.msg === 'vault.write') {
-    if (input.reason === 'unmatched_legacy_task') fields.reason = input.reason;
+    if (input.reason === 'unmatched_legacy_task' || input.reason === 'notice_failed') fields.reason = input.reason;
     if (['ok', 'error', 'refused'].includes(String(input.outcome))) fields.outcome = input.outcome;
     fields.folder = ['People', 'Work', 'Personal', 'General'].includes(String(input.folder))
       ? input.folder : 'other';

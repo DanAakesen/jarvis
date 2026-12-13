@@ -11,6 +11,7 @@ export interface PiActionReceipt {
   readonly id: string;
   readonly runId: string;
   readonly jobKey?: string;
+  readonly taskDigest?: string;
   readonly eventRef?: string;
   readonly tool: string;
   readonly certainty: PiActionCertainty;
@@ -56,7 +57,7 @@ export interface PiActionReceiptStore {
   release(owner: string, runId: string, claimToken: string, failure?: PiActionReceiptFailure): Promise<void>;
   latestDelivered?(owner: string, tools: readonly string[]): Promise<ReadonlyMap<string, DeliveredPiActionReceipt>>;
   hasRecentSucceeded?(owner: string, since: Date): Promise<boolean>;
-  wasTaskAdded?(jobKey: string): Promise<boolean>;
+  wasTaskAdded?(jobKey: string, digest?: string): Promise<boolean>;
 }
 
 interface ActionRow {
@@ -90,10 +91,11 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         .input('tool', sql.VarChar(128), action.tool)
         .input('certainty', sql.VarChar(12), action.certainty)
         .input('job', sql.Char(64), action.jobKey ?? null)
+        .input('digest', sql.Char(64), action.taskDigest ?? null)
         .input('confirmation', sql.NVarChar(1500), action.confirmation)
         .query(`IF NOT EXISTS (SELECT 1 FROM dbo.pi_action_receipts WITH (UPDLOCK, HOLDLOCK) WHERE id = @id)
-          INSERT dbo.pi_action_receipts (id, owner_object_id, run_id, tool, certainty, confirmation, job_key)
-          VALUES (@id, @owner, @run, @tool, @certainty, @confirmation, @job);`);
+          INSERT dbo.pi_action_receipts (id, owner_object_id, run_id, tool, certainty, confirmation, job_key, task_digest)
+          VALUES (@id, @owner, @run, @tool, @certainty, @confirmation, @job, @digest);`);
     },
     async settle(ownerInput, id, outcome) {
       ownReceipt(ownerInput, id);
@@ -144,12 +146,14 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
       return out;
     },
 
-    async wasTaskAdded(jobKey) {
+    async wasTaskAdded(jobKey, digest) {
       const result = await pool.request()
         .input('owner', sql.UniqueIdentifier, ownerId)
         .input('job', sql.Char(64), jobKey)
+        .input('digest', sql.Char(64), digest ?? null)
         .query(`SELECT TOP (1) 1 FROM dbo.pi_action_receipts
-          WHERE owner_object_id = @owner AND tool = 'vault_task_create' AND job_key = @job AND certainty = 'confirmed';`);
+          WHERE owner_object_id = @owner AND tool = 'vault_task_create' AND certainty = 'confirmed'
+            AND (job_key = @job OR task_digest = @digest);`);
       return result.recordset.length !== 0;
     },
 

@@ -44,7 +44,7 @@ export function calendarWakeWrites(store?: SettingsStore) {
         if (written?.id === id && typeof written.etag === 'string' && written.etag) next.version = digest(written.etag);
         if (aliases || prior?.aliases) {
           next.leg = id;
-          next.aliases = [...new Set([...(prior?.aliases ?? []), ...(aliases ?? [])])].slice(0, 12);
+          next.aliases = [...new Set([...(aliases ?? []), ...(prior?.aliases ?? [])])].slice(0, 12);
         }
         const updated = [next, ...rows.filter(row => row.id !== hash)].slice(0, 512);
         if (store?.writeInternal) await store.writeInternal(key, JSON.stringify(updated));

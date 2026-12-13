@@ -120,6 +120,7 @@ export async function renameLegacyTaskListNotes(options: {
   readonly log?: (event: string, data: Record<string, unknown>) => void;
   readonly pairs?: readonly VaultTaskListRename[];
   readonly skipped?: Map<string, string>;
+  readonly noticeFailures?: Map<string, number>;
   readonly onConflict?: (from: string, to: string, signal: AbortSignal) => Promise<void>;
 }): Promise<{ readonly moves: readonly TaskListMove[] }> {
   const pairs = options.pairs ?? VAULT_TASK_LIST_RENAMES;
@@ -129,6 +130,7 @@ export async function renameLegacyTaskListNotes(options: {
     const sourceSha = treeSha.get(pair.from);
     if (!sourceSha) {
       options.skipped?.delete(pair.from);
+      options.noticeFailures?.delete(pair.from);
       continue;
     }
     const pairKey = `${sourceSha}:${treeSha.get(pair.to) ?? ''}`;
@@ -167,8 +169,18 @@ export async function renameLegacyTaskListNotes(options: {
         const merged = mergeTaskListNotes(target.content, source.content);
         if (merged.status === 'conflict') {
           options.log?.('vault.task_list_rename', { outcome: 'refused', scope, reason: 'unmatched_legacy_task' });
-          // Cache the conflict only after delivery. A failed notice gets another chance on the next sync.
-          await options.onConflict?.(from, to, options.signal);
+          // Limit attempts per old path, even if the current note changes on every sync.
+          const failures = options.noticeFailures?.get(from) ?? 0;
+          if (options.onConflict && failures < maxAttempts) {
+            try {
+              await options.onConflict(from, to, options.signal);
+            } catch (error) {
+              if (options.signal.aborted) throw error;
+              options.log?.('vault.task_list_rename', { outcome: 'error', scope, reason: 'notice_failed' });
+              options.noticeFailures?.set(from, failures + 1);
+              if (failures + 1 < maxAttempts) break;
+            }
+          }
           options.skipped?.set(from, `${source.sha}:${target.sha}`);
           break;
         }

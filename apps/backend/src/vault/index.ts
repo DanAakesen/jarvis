@@ -4,7 +4,7 @@ import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { approvalDeciderFor, MAX_VAULT_EXPORT_REPLY_CHARS, MAX_VAULT_EXPORT_SUMMARY_CHARS, vaultExportRequestFits } from '../core/approval-interpreter.js';
 import {
-  createTaskWriter, TaskWriteError, WAKE_TASK_SOURCE, type TaskCreateInput, type TaskEditInput,
+  createTaskWriter, newTaskText, TaskWriteError, WAKE_TASK_SOURCE, type TaskCreateInput, type TaskEditInput,
   taskCreateSchema, taskCompleteSchema, taskDeleteSchema, taskEditSchema,
   validateTaskCreateInput, validateTaskCompleteInput, validateTaskEditInput,
 } from './task-writes.js';
@@ -57,7 +57,7 @@ import {
 } from '../proactive/todo-discovery.js';
 import { dayKey } from '../proactive/time.js';
 import { isTodoFileWritable } from '../proactive/todo-lines.js';
-import { parseTodosWithContext, sanitizeFactText, taskLineVersion, taskMetadata } from '../proactive/todo-file.js';
+import { parseTodosWithContext, sanitizeFactText, taskLineVersion } from '../proactive/todo-file.js';
 import { encodeTaskMetadata, inheritedTaskScope, setTaskScopeMetadata, type TaskScope, taskLocalInstant, taskMetadataComment } from './task-metadata.js';
 import { completeRepeatingTaskLine, hasRepeatMark, inferRepeatAnchorDay, reopenRepeatingTaskLine } from './task-recurrence.js';
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
@@ -127,7 +127,7 @@ export type VaultFolderChange =
 const folderRules: FolderRules = { isNote: isIndexedNotePath, visibleSegment: visibleDirectorySegment };
 
 export interface VaultLogFields {
-  readonly reason?: 'unmatched_legacy_task';
+  readonly reason?: 'unmatched_legacy_task' | 'notice_failed';
   readonly outcome: 'ok' | 'error' | 'refused';
   readonly added?: number;
   readonly changed?: number;
@@ -864,16 +864,6 @@ function appendVaultTask(existing: string | null, taskLine: string, heading = 'P
   return { content: `${base}${taskLine}${ending}`, line: base.split(/\r?\n/u).length };
 }
 
-function newTaskText(value: string): string {
-  return Array.from(value
-    .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
-    .replace(/<!--|--!?>/gu, ' ')
-    .replace(/\[reminder::[^\]]*\]/giu, ' ')
-    .replace(taskMetadata, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim()).slice(0, 400).join('');
-}
-
 function queryTerms(value: string): string[] {
   return [...new Set(value.match(/[\p{L}\p{N}]{2,}/gu)?.map((term) => term.toLowerCase()) ?? [])].slice(0, 12);
 }
@@ -1073,7 +1063,7 @@ export function createVaultModule(options: {
   readonly onTaskListRenamed?: (moves: readonly TaskListMove[], signal: AbortSignal) => Promise<void>;
   readonly onFolderChange?: (change: VaultFolderChange) => Promise<void>;
   readonly onTaskWrite?: () => void;
-  readonly wasWakeTaskAdded?: (jobKey: string) => Promise<boolean>;
+  readonly wasWakeTaskAdded?: (jobKey: string, digest?: string) => Promise<boolean>;
   readonly onTaskListConflict?: (from: string, to: string, signal: AbortSignal) => Promise<void>;
   readonly onIndexChange?: (change: VaultIndexChange) => Promise<void>;
   readonly embedder?: MemoryEmbedder;
@@ -1110,6 +1100,7 @@ export function createVaultModule(options: {
   let folderChangeActive = false;
   let checkedLegacyTaskState = false;
   const skippedLegacyTaskRenames = new Map<string, string>();
+  const legacyNoticeFailures = new Map<string, number>();
   let graphCache: { readonly key: string; readonly value: Promise<KnowledgeGraph> } | undefined;
   const tagIndex = createTagIndex({
     files: async (signal) => (await options.indexStore.graphFiles(signal)).filter(({ path }) => isIndexedNotePath(path)),
@@ -1262,11 +1253,12 @@ export function createVaultModule(options: {
       client: options.client,
       signal,
       skipped: skippedLegacyTaskRenames,
+      noticeFailures: legacyNoticeFailures,
       ...(options.onTaskListConflict ? { onConflict: options.onTaskListConflict } : {}),
       log: (_event, data) => log('vault.write', {
         outcome: data.outcome === 'error' ? 'error' : data.outcome === 'refused' ? 'refused' : 'ok',
         folder: data.scope === 'work' ? 'Work' : 'Personal',
-        ...(data.reason === 'unmatched_legacy_task' ? { reason: data.reason } : {}),
+        ...(data.reason === 'unmatched_legacy_task' || data.reason === 'notice_failed' ? { reason: data.reason } : {}),
       }),
     });
     const selfRenamedPaths = new Set<string>();
@@ -2085,10 +2077,10 @@ export function createVaultModule(options: {
       validateInput: (value: unknown) => parsePiTaskCreateInput(value) !== undefined,
       explainInvalidInput: () => 'Required: text. Optional scope personal/work defaults to personal. time HH:mm needs due YYYY-MM-DD (Copenhagen). remindAtDue true needs both and priority high (default).',
       receipt: taskReceipt('add a task', result => `I added ${about('task', result.text)} to your ${vaultTaskListLabel(typeof result.path === 'string' ? result.path : undefined)}.`),
-      action: (value: unknown, signal: AbortSignal, sourceMessageId: string, submissionId?: string) => {
+      action: (value: unknown, signal: AbortSignal, sourceMessageId: string, submissionId?: string, digest?: string) => {
         const parsed = parsePiTaskCreateInput(value);
         if (!parsed) throw new ToolRefusal('Invalid task creation arguments.');
-        return taskWriter.create({ ...parsed.input, priority: parsed.input.priority ?? 'high' }, signal, sourceMessageId, submissionId);
+        return taskWriter.create({ ...parsed.input, priority: parsed.input.priority ?? 'high' }, signal, sourceMessageId, submissionId, undefined, digest);
       },
     },
     {
@@ -2202,7 +2194,9 @@ export function createVaultModule(options: {
       }
       try {
         const job = wakeOwnTask ? request.headers['x-jarvis-task-key'] : undefined;
-        const result = await action(value, signal, actionSourceId, typeof job === 'string' ? job : undefined);
+        const digest = wakeOwnTask ? request.headers['x-jarvis-task-digest'] : undefined;
+        const result = await action(value, signal, actionSourceId, typeof job === 'string' ? job : undefined,
+          typeof digest === 'string' ? digest : undefined);
         if (result.commit === null) {
           const unchanged = definition.name === 'vault_task_create'
             ? `Already in the tasks, nothing added: ${result.text}.`
