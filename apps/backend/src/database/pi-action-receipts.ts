@@ -56,6 +56,7 @@ export interface PiActionReceiptStore {
   release(owner: string, runId: string, claimToken: string, failure?: PiActionReceiptFailure): Promise<void>;
   latestDelivered?(owner: string, tools: readonly string[]): Promise<ReadonlyMap<string, DeliveredPiActionReceipt>>;
   hasRecentSucceeded?(owner: string, since: Date): Promise<boolean>;
+  wasTaskAdded?(jobKey: string): Promise<boolean>;
 }
 
 interface ActionRow {
@@ -141,6 +142,15 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         out.set(row.tool, { certainty: row.certainty, confirmation: row.confirmation, createdAt });
       }
       return out;
+    },
+
+    async wasTaskAdded(jobKey) {
+      const result = await pool.request()
+        .input('owner', sql.UniqueIdentifier, ownerId)
+        .input('job', sql.Char(64), jobKey)
+        .query(`SELECT TOP (1) 1 FROM dbo.pi_action_receipts
+          WHERE owner_object_id = @owner AND tool = 'vault_task_create' AND job_key = @job AND certainty = 'confirmed';`);
+      return result.recordset.length !== 0;
     },
 
     async hasRecentSucceeded(ownerInput, since) {

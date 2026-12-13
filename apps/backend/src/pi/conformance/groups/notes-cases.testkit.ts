@@ -200,11 +200,6 @@ export function buildNotesCases(fixtures: NotesFixtures): Readonly<Record<string
         arguments: { title: 'Compare bike lights for winter', note: 'Dan wants brighter lights before the dark months.' },
         check: (result) => { expect(record(result)).toMatchObject({ created: false }); },
       },
-      {
-        label: 'a background wake saves an idea without an owner message', turn: 'wake',
-        arguments: { title: 'Follow up on the demo agenda', note: 'The agenda for the Jarvis demo is still open.' },
-        check: (result) => { expect(record(result)).toMatchObject({ title: 'Follow up on the demo agenda', created: true }); },
-      },
     ],
     inbox_close: [
       {
@@ -288,9 +283,8 @@ export function buildNotesCases(fixtures: NotesFixtures): Readonly<Record<string
         check: (result) => { expect(record(result)).toMatchObject({ operation: 'cancel', cancelled: true }); },
       },
       {
-        label: 'a background wake sets a reminder without an owner message', turn: 'wake',
+        label: 'a background wake cannot change reminders', turn: 'wake', expect: 'refused',
         arguments: live(() => ({ operation: 'create', task: 'Review the Jarvis release notes', fireAt: hours(5) })),
-        check: (result) => { expect(record(result)).toMatchObject({ operation: 'create', created: true }); },
       },
     ],
   };

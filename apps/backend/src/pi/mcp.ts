@@ -802,7 +802,7 @@ export function createPiMcpRoutes(options: {
             headers: {
               authorization: `Bearer ${auth.dispatch.token}`,
               'content-type': 'application/json',
-              ...(job?.tool === 'vault_task_create' ? { 'x-jarvis-task-key': job.key.slice(0, 36) } : {}),
+              ...(job?.tool === 'vault_task_create' ? { 'x-jarvis-task-key': job.key } : {}),
               // The stored owner message of this turn, from the grant. A brain wake has no owner message: it carries its run id.
               ...(grant.smoke === true ? { 'x-jarvis-smoke': 'true' }
                 : grant.brain ? { 'x-jarvis-pi': 'wake', 'x-jarvis-brain': grant.brain.runId }

@@ -219,6 +219,7 @@ export interface TaskWriterOptions {
   vaultTaskId: (path: string, line: number) => string;
   loggedFolder: (path: string) => string;
   onWrite: () => void;
+  wasWakeTaskAdded?: (jobKey: string) => Promise<boolean>;
   onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
   log: (event: 'vault.write', fields: { outcome: 'ok' | 'error' | 'refused'; folder: string }) => void;
   now?: () => Date;
@@ -312,10 +313,11 @@ export function createTaskWriter(options: TaskWriterOptions) {
     // A wake's own task is the same task whatever note it carries: a reworded note from a later wake must not add it again.
     const notes = sourceMessageId === WAKE_TASK_SOURCE ? undefined : input.notes;
     if (notes !== undefined || input.timeZone !== undefined || input.dueAt !== undefined) identity.push({ notes, timeZone: input.timeZone, dueAt: input.dueAt });
-    const stableId = submissionId ?? (sourceMessageId ? createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 24) : undefined);
+    const legacyId = sourceMessageId ? createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 24) : undefined;
+    const stableId = submissionId ?? legacyId;
     const metadata = encodeTaskMetadata({ notes: input.notes, timeZone: input.timeZone, dueAt: input.dueAt });
     const taskLine = `- [ ] ${text}${priority}${input.due ? ` 📅 ${input.due}${input.time ? ` ${input.time}` : ''}` : ''}${input.remindAtDue ? ' [reminder:: at_due_time]' : ''}${stableId ? ` 🆔 ${stableId}` : ''}${metadata ? ` ${metadata}` : ''}`;
-    return { folder, path, stableId, taskLine, text };
+    return { folder, path, stableId, legacyId, taskLine, text };
   }
 
   function safeLog(outcome: 'ok' | 'error' | 'refused', folder: string) {
@@ -464,7 +466,11 @@ export function createTaskWriter(options: TaskWriterOptions) {
     ): Promise<TaskWriteResult> {
       let folder = 'other';
       return run(() => folder, async () => {
-        const planned = planCreate(input, sourceMessageId, submissionId);
+        // The note keeps its original short marker. The full job key proves a prior add even after deletion.
+        const job = sourceMessageId === WAKE_TASK_SOURCE ? submissionId : undefined;
+        const planned = planCreate(input, sourceMessageId, job?.slice(0, 36) ?? submissionId);
+        const sameDeadline = (task: { dueDate: string | null; dueTime: string | null }) =>
+          (task.dueDate ?? null) === (input.due ?? null) && (task.dueTime ?? null) === (input.time ?? null);
         folder = planned.folder;
         const { path, stableId, taskLine, text } = planned;
         if (expectedLine !== undefined && taskLine !== expectedLine) {
@@ -474,17 +480,33 @@ export function createTaskWriter(options: TaskWriterOptions) {
           signal.throwIfAborted();
           const current = await options.client.read(path, signal);
           if (stableId && current) {
-            const existing = current.content.split(/\r?\n/u).findIndex((line) => new RegExp(`🆔\\s*${stableId}(?![a-z\\d-])`, 'iu').test(line));
+            const lines = current.content.split(/\r?\n/u);
+            const findMarker = (id: string) => lines.findIndex(line => new RegExp(`🆔\\s*${id}(?![a-z\\d-])`, 'iu').test(line));
+            let existing = findMarker(stableId);
+            if (existing < 0 && sourceMessageId === WAKE_TASK_SOURCE) {
+              // Check the former wording-based ID even on completed lines. An exact open task needs no marker.
+              if (submissionId && planned.legacyId) existing = findMarker(planned.legacyId);
+              if (existing < 0) {
+                const open = parseTodosWithContext(current.content, path).find(task => !task.done && task.text === text && sameDeadline(task));
+                if (open) return persisted(current.content, path, open.line, null);
+              }
+            }
             if (existing >= 0) {
-              if (expectedLine !== undefined && current.content.split(/\r?\n/u)[existing] !== expectedLine) {
+              if (expectedLine !== undefined && lines[existing] !== expectedLine) {
                 throw new TaskWriteError(409, 'A different task line already holds this task identity. Nothing was added.');
               }
               const prior = persisted(current.content, path, existing + 1, null);
               if (submissionId && sourceMessageId === WAKE_TASK_SOURCE && prior.text !== text) {
                 throw new TaskWriteError(409, WAKE_TASK_CONFLICT);
               }
+              if (job && !sameDeadline(prior)) {
+                throw new TaskWriteError(409, 'This item already has a different deadline. Leave it unchanged. For a separate obligation use the next unused item number.');
+              }
               return prior;
             }
+          }
+          if (job && await options.wasWakeTaskAdded?.(job)) {
+            throw new TaskWriteError(409, 'I already added this item and it is no longer here. Leave it removed. Only a separate obligation gets a new item number.');
           }
           const next = options.appendVaultTask(current?.content ?? null, taskLine, vaultTaskListLabel(input.scope));
           if (!next) throw new TaskWriteError(400, `The ${vaultTaskListLabel(input.scope)} note ends inside a code block, so nothing was added.`);

@@ -57,6 +57,7 @@ async function fixture(
   seed?: (vault: ReturnType<typeof createMemoryVault>) => void,
   embedder?: MemoryEmbedder,
   sourceText = 'Save a note about the pergola.',
+  wasWakeTaskAdded?: (key: string) => Promise<boolean>,
 ) {
   const vault = createMemoryVault();
   vault.seed('Personal/Garden plan.md', gardenPlan);
@@ -84,6 +85,7 @@ async function fixture(
   const onIndexChange = vi.fn(async () => {});
   const module = createVaultModule({
     onPreferenceChange,
+    ...(wasWakeTaskAdded ? { wasWakeTaskAdded } : {}),
     onIndexChange,
     client: vault, indexStore: index,
     ...(embedder ? { embedder } : {}),
@@ -487,6 +489,44 @@ describe('natural-language Vault export intent', () => {
     await separate.finish();
     expect(await queue.peekDue(due, 2)).toEqual([]);
     expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps task completion and scheduling in owner turns even with an exact task version', async () => {
+    const row = '- [ ] Check the sample';
+    const path = 'Personal/Personal tasks.md';
+    const { call, write } = await fixture(files => files.seed(path, row + '\n'));
+    const wake = { ...request, jarvisPi: 'wake', headers: { 'x-jarvis-brain': 'wake' } } as unknown as FastifyRequest;
+    const task = { path, line: 1, text: 'Check the sample', version: taskLineVersion(row) };
+    await expect(call('vault_task_edit', { ...task, newText: task.text, due: '2026-11-30' }, wake)).rejects.toThrow(/background/iu);
+    await expect(call('vault_task_complete', { ...task, done: true }, wake)).rejects.toThrow(/background/iu);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('recognises the pre-source-key task even after completion and an open unmarked task', async () => {
+    const path = 'Personal/Personal tasks.md';
+    const { call, write, vault } = await fixture();
+    const wake = (key?: string) => ({ ...request, jarvisPi: 'wake', headers: { 'x-jarvis-brain': 'wake',
+      ...(key ? { 'x-jarvis-task-key': key } : {}) } }) as unknown as FastifyRequest;
+    const task = { text: 'Check the sample' };
+    await call('vault_task_create', task, wake());
+    vault.seed(path, vault.files.get(path)!.replace('[ ]', '[x]') + '\n- [ ] Return the sample\n');
+    await expect(call('vault_task_create', task, wake('b'.repeat(36)))).resolves.toMatchObject({ commit: null, done: true });
+    await expect(call('vault_task_create', { text: 'Return the sample' }, wake('c'.repeat(36)))).resolves.toMatchObject({ commit: null });
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it('respects a deleted source item while allowing identical wording on another deadline', async () => {
+    const first = '1'.repeat(64);
+    const second = '2'.repeat(36);
+    const path = 'Personal/Personal tasks.md';
+    const { call, vault } = await fixture(files => files.seed(path, '- [ ] Check sample 📅 2026-11-27\n'),
+      undefined, undefined, async key => key === first);
+    const add = (key: string) => call('vault_task_create', { text: 'Check sample', due: '2026-11-30' },
+      { ...request, jarvisPi: 'wake', headers: { 'x-jarvis-brain': 'wake', 'x-jarvis-task-key': key } } as unknown as FastifyRequest);
+    await expect(add(second)).resolves.toMatchObject({ commit: expect.any(String), dueDate: '2026-11-30' });
+    vault.seed(path, '# Tasks\n');
+    await expect(add(first)).rejects.toThrow(/leave it removed/iu);
+    expect(vault.files.get(path)).toBe('# Tasks\n');
   });
 
   it('lets a wake add its own task once, without an owner request or a reminder time, and only as a new task', async () => {

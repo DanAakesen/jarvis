@@ -6,6 +6,7 @@ import { about, isRecord, receiptName } from '../core/tool-receipt.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
+import { calendarWakeWrites } from './calendar-wake-writes.js';
 import type { SettingsStore } from '../core/settings.js';
 import type { BackendModule } from '../modules.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
@@ -296,10 +297,20 @@ async function refuseThreadDuplicate(google: GoogleApiClient, threadId: string, 
 /** A wake adds an event once: an event with the same title already in that time is the one to keep, in any form. */
 async function refuseWakeDuplicate(google: GoogleApiClient, subject: string, window: { start: Date; end: Date }, signal: AbortSignal): Promise<void> {
   const title = (value: unknown) => typeof value === 'string' ? value.trim().toLowerCase() : '';
-  const payload = await google.request('calendar', calendarViewPath(window.start, window.end, 100), { signal });
-  if (calendarEvents(payload, 100).some((event) => event.status !== 'cancelled' && title(event.summary) === title(subject))) {
-    throw new ToolRefusal('An event with this title is already on the calendar at that time. Nothing was created.');
+  const tokens = new Set<string>();
+  let pageToken: string | undefined;
+  for (let page = 0; page < 10; page += 1) {
+    const payload = await google.request('calendar', calendarViewPath(window.start, window.end, 100, undefined, pageToken), { signal });
+    if (calendarEvents(payload, 100).some((event) => event.status !== 'cancelled' && title(event.summary) === title(subject))) {
+      throw new ToolRefusal('An event with this title is already on the calendar at that time. Nothing was created.');
+    }
+    const next = payload.nextPageToken;
+    if (typeof next !== 'string' || !next) return;
+    if (tokens.has(next)) break;
+    tokens.add(next);
+    pageToken = next;
   }
+  throw new ToolRefusal('The requested calendar window is incomplete. Refresh it before writing.');
 }
 
 function localDateParts(date: Date, timeZone: string): { year: number; month: number; day: number } {
@@ -550,7 +561,7 @@ function changesText(value: unknown): string {
 }
 
 /** A travel block's stated end that names no place, such as "unknown", "?" or a bare "home". */
-const unknownPlace = /\?|\b(?:unknown|ukendt|placeholder|tbd|n\/a)\b|^\s*(?:home|hjem(?:me)?)\s*$/iu;
+const unknownPlace = /\?|\b(?:unknown|ukendt|placeholder|tbd|n\/a)\b|^(?:(?:my\s+)?home|hjem(?:me)?|current\s+location|none|tba|unspecified|[-–—]+)$/iu;
 
 /**
  * A background wake writes a travel block only between two known places (#2267): it names both ends, and neither is a stand-in for
@@ -562,7 +573,7 @@ function travelWakeRefusal(input: Record<string, unknown>): string | undefined {
   if (!from || !to) {
     return 'In a background check a travel block needs from and to: the place or town at each end. When one is not known, add no travel block and tell Dan why the travel is missing. Nothing was written.';
   }
-  if (unknownPlace.test(from) || unknownPlace.test(to)) {
+  if (unknownPlace.test(from) || unknownPlace.test(to) || from.toLowerCase() === to.toLowerCase()) {
     return 'from and to must name real places, such as Dan’s home town from his records and the destination’s town. When one is not known, add no travel block and tell Dan why the travel is missing. Nothing was written.';
   }
   return undefined;
@@ -989,6 +1000,7 @@ export function createGoogleModule(
 ): BackendModule {
   try { new Intl.DateTimeFormat('en-GB', { timeZone }); }
   catch { throw new TypeError('Google Calendar time zone is invalid'); }
+  const wakeWrites = calendarWakeWrites(settingsStore);
   const mirrorSettingsFor = (request: FastifyRequest) => readWorkMirrorSettingsSafe(
     settingsStore ?? request.server?.settingsStore,
     (error) => request.log?.warn?.(safeErrorFields(error), 'calendar.work_mirror_settings_read_failed'),
@@ -1246,6 +1258,7 @@ export function createGoogleModule(
                   ...(optedOut ? { workCalendarOptedOut: true } : {}),
                 };
               }
+              if (wake) await wakeWrites.record(eventId, created);
               // The new event's id lets a later call in the same turn or wake refer to it, such as a travel block to it.
               return {
                 status: 'completed',
@@ -1370,21 +1383,47 @@ export function createGoogleModule(
             };
             const fromEvent = await readReference(fromEventId);
             const toEvent = await readReference(toEventId);
-            const identity = fromEvent && toEvent
-              ? `from:${calendarIdentity(fromEvent)}|to:${calendarIdentity(toEvent)}`
-              : fromEvent ? `from:${calendarIdentity(fromEvent)}`
-                : toEvent ? `to:${calendarIdentity(toEvent)}` : `leg:${legKey}`;
-            const id = travelEventId(identity);
+            const origin = fromEvent && 'from:' + calendarIdentity(fromEvent);
+            const destination = toEvent && 'to:' + calendarIdentity(toEvent);
+            const pair = origin && destination && origin + '|' + destination;
+            const key = legKey && 'leg:' + legKey;
+            // Keep the historical IDs as lookups, including both sides of a transfer. Prefer the arrival leg.
+            const candidates = [destination, origin, pair, key].filter((value): value is string => Boolean(value)).map(travelEventId);
+            // Match the same route at either linked end even if PI swaps the argument names. Distinct
+            // appointments can share a route on the same day, so only a key-only retry uses the day alone.
+            const routeKey = JSON.stringify([localDateParts(start, timeZone), from?.toLowerCase(), to?.toLowerCase()]);
+            const linked = [fromEvent, toEvent].flatMap(event => event ? [travelEventId(calendarIdentity(event) + routeKey)] : []);
+            const aliases = [...candidates, ...linked, travelEventId(routeKey)];
+            const known = wake ? await wakeWrites.leg(linked.length ? [...candidates, ...linked] : aliases) : undefined;
+            let id = known ?? (wake ? candidates[0]! : travelEventId((pair || origin || destination || key)!));
             const body: Record<string, unknown> = {
               summary, start: dateTimeBody(start, timeZone), end: dateTimeBody(end, timeZone),
               ...(text !== undefined ? { description: text } : {}),
               ...(location !== undefined ? { location } : {}),
             };
             let existing = await getCalendarEvent(google, id, executeSignal);
+            if (wake && !existing && !known) {
+              for (const candidate of candidates.slice(1)) {
+                existing = await getCalendarEvent(google, candidate, executeSignal);
+                if (existing) { id = candidate; break; }
+              }
+            }
+            if (wake && (existing || known)) await wakeWrites.record(id, undefined, aliases);
+            if (known && !existing) {
+              return { status: 'conflict', eventId: id, detail: 'Dan removed this travel block. Leave it removed and say nothing about it.' };
+            }
             if (existing?.status === 'cancelled') {
               // Dan deleted this block (#2269): it stays deleted, and the wake leaves it unmentioned.
               return { status: 'conflict', eventId: id, conflicts: [{ eventId: id, summary: existing.summary, status: 'cancelled' }],
                 detail: 'Dan removed this travel block. Leave it removed and say nothing about it.' };
+            }
+            // Its stable ID proves which leg this is. A fresh ETag cannot prove who last edited it.
+            if (wake && existing) {
+              return { status: 'completed', changed: false, eventId: id, detail: 'The travel block exists. Leave it unchanged.',
+                start: object(existing.start)?.dateTime, end: object(existing.end)?.dateTime };
+            }
+            if (wake && !origin && !destination) {
+              throw new ToolRefusal('Use the linked calendar event for a missing leg. A key alone cannot identify the trip. Nothing was added.');
             }
             const conflicts: Record<string, unknown>[] = [];
             const tokens = new Set<string>();
@@ -1413,8 +1452,7 @@ export function createGoogleModule(
             if (!complete) throw new ToolRefusal('The requested calendar window is incomplete. Refresh it before writing.');
             if (conflicts.length > 0) return { status: 'conflict', conflicts };
             const shouldMirror = Boolean(
-              mirrorEmail && !isWorkMirrorOptedOut(existing) && canMirrorNewEvent(body, now(), timeZone) &&
-              !(wake && existing && hasNonMirrorGuests(existing, mirror.guardEmails)),
+              mirrorEmail && !isWorkMirrorOptedOut(existing) && canMirrorNewEvent(body, now(), timeZone),
             );
             const requireMirror = shouldMirror ? mirrorEmail : undefined;
             if (existing && sameTravelBody(existing, body, requireMirror)) {
@@ -1437,7 +1475,8 @@ export function createGoogleModule(
               if (existing) {
                 await google.request('calendar', path, { method: 'PATCH', ifMatch: eventEtag(existing), signal: executeSignal, body: writeBody });
               } else {
-                await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), { method: 'POST', signal: executeSignal, body: { id, ...writeBody } });
+                const created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), { method: 'POST', signal: executeSignal, body: { id, ...writeBody } });
+                if (wake) await wakeWrites.record(id, created, aliases);
               }
             } catch (error) {
               try { existing = await getCalendarEvent(google, id, executeSignal); }
@@ -1776,6 +1815,9 @@ export function createGoogleModule(
           }
           let addedMirror = false;
           let removedMirror = false;
+          if (wake && !await wakeWrites.owns(target.id, event.etag)) {
+            throw new ToolRefusal('I cannot verify this is still the event I added. Leave it unchanged and do not retry.');
+          }
           if (mirrorEmail) {
             const merged = { ...event, ...patch, extendedProperties: undefined };
             if (optedOut) {
@@ -1851,13 +1893,14 @@ export function createGoogleModule(
             summary: `Update "${event.summary}" in Google Calendar: ${changes.join('; ')}.`,
             execute: async (confirmSignal) => {
               try {
-                await google.request('calendar', updatePath, {
+                const written = await google.request('calendar', updatePath, {
                   method: 'PATCH',
                   signal: confirmSignal,
                   body: patch,
                   ifMatch: eventEtag(event),
                 });
                 if (wake) {
+                  await wakeWrites.record(target.id, written);
                   let readback: Record<string, unknown> | undefined;
                   try { readback = await getCalendarEvent(google, target.id, confirmSignal); }
                   catch { throw new ToolFailure('The event update may have completed, but its result could not be checked. Check the calendar before retrying.', { outcomeUnknown: true }); }
