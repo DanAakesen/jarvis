@@ -39,6 +39,7 @@ describe('the GitHub bridge', () => {
     const tools = await bridge.tools(signal());
     expect(tools.map(({ name }) => name)).toEqual(['gh_issue_write']);
     expect(tools[0]!.description).toBe('GitHub: Create or update an issue');
+    expect(tools[0]!.execution).toEqual({ defaultEffect: 'action' });
     expect(seen.every(({ auth }) => auth === 'Bearer github_pat_x')).toBe(true);
     const calls = seen.length;
     await bridge.tools(signal());

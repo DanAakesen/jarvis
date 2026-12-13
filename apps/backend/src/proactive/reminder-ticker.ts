@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { PushStore } from '../database/push-store.js';
 import type { createGitHubVaultClient } from '../vault/github-client.js';
 import { readVaultTasks } from './todo-discovery.js';
-import { reminderDedupeKey, reminderKey, reminderTitle } from './reminders.js';
+import { reminderDedupeKey, reminderTarget, taskReminderKey, reminderTitle } from './reminders.js';
 import type { AlertLedgerStore } from './alert-ledger.js';
 import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
 import type { ProactiveReminderStore, ReminderRow } from './reminder-store.js';
@@ -115,7 +115,7 @@ function itemBody(row: ReminderRow, now: Date): string {
 
 function findingFor(row: ReminderRow, now: Date, suggestionScope: SuggestionScope, ownerRequested: boolean, task?: {path:string; version:string}): FindingInput {
   return {
-    dedupeKey: reminderDedupeKey(row.reminderKey),
+    dedupeKey: reminderDedupeKey(row.originalKey ?? row.reminderKey),
     shareReminderInChat: true,
     title: row.title,
     body: itemBody(row, now),
@@ -226,26 +226,32 @@ export function createReminderTicker(options: {
     const hasRecipients = subscriptions.length > 0 || await options.hasNativeRecipients?.() === true;
     if (signal.aborted) return;
 
-    let verifiedKeys: Map<string, { scope: SuggestionScope; taskIdentity: string; ownerRequested: boolean; task?: {path:string;version:string} }> | undefined;
+    let verifiedKeys: Map<string, { scope: SuggestionScope; taskIdentity: string; targetHash: string; ownerRequested: boolean; task?: {path:string;version:string} }> | undefined;
     try {
       const todos = await readTodos(options.vault, signal);
-      const ambiguous = new Set<string>();
-      const seen = new Set<string>();
+      const byKey = new Map<string, typeof todos>();
       for (const todo of todos) {
-        if (!todo.dueAt || !Number.isFinite(Date.parse(todo.dueAt))) continue;
-        const key = reminderKey(todo.text, new Date(todo.dueAt).toISOString(), todo.remindAtDue);
-        if (seen.has(key)) ambiguous.add(key);
-        seen.add(key);
+        const key = taskReminderKey(todo);
+        if (!key) continue;
+        const matches = byKey.get(key) ?? [];
+        matches.push(todo);
+        byKey.set(key, matches);
       }
-      verifiedKeys = new Map(todos.filter((todo) => !todo.done && todo.highPriority && todo.dueHasTime &&
-        typeof todo.dueAt === 'string' && Number.isFinite(Date.parse(todo.dueAt)))
-        .map((todo) => [reminderKey(todo.text, new Date(todo.dueAt!).toISOString(), todo.remindAtDue), {
+      verifiedKeys = new Map();
+      for (const row of remaining) {
+        const matches = byKey.get(row.originalKey ?? row.reminderKey) ?? [];
+        const todo = matches.filter(task => !task.done && task.highPriority && task.dueHasTime).at(-1);
+        if (!todo) continue;
+        const targetHash = reminderTarget(matches);
+        if (row.snoozeTarget && row.snoozeTarget !== targetHash) continue;
+        verifiedKeys.set(row.reminderKey, {
           scope: todo.scopeOverride ?? taskFolderScope(todo.path) ?? 'unknown',
           taskIdentity: todo.taskIdentity,
-          ...(!ambiguous.has(reminderKey(todo.text, new Date(todo.dueAt!).toISOString(), todo.remindAtDue))
-            ? {task:{path:todo.path,version:todo.version}} : {}),
+          targetHash,
+          ...(matches.length === 1 ? { task: { path: todo.path, version: todo.version } } : {}),
           ownerRequested: todo.remindAtDue === true,
-        }]));
+        });
+      }
     } catch {
       // Automatic rows remain untouched at night when current provenance cannot be read.
       if (signal.aborted || quiet) return;
@@ -281,6 +287,11 @@ export function createReminderTicker(options: {
     const eligible: ReminderRow[] = [];
     if (!options.ledger) return;
     for (const row of sendable.slice(0, maxDueRows)) {
+      // A snooze is an explicit follow-up, even if another alert fired for the same task.
+      if (row.snoozeTarget) {
+        eligible.push(row);
+        continue;
+      }
       const taskIdentity = verifiedKeys?.get(row.reminderKey)?.taskIdentity;
       if (taskIdentity && options.ownerReminders &&
           await options.ownerReminders.hasTaskReminderNear(taskIdentity, row.fireAt, 5 * 60_000)) {
@@ -302,11 +313,11 @@ export function createReminderTicker(options: {
     const today = dayKey(now);
     const alreadySent = await options.reminders.countSent(today);
     const allowance = Math.max(0, maxHealthReminders - alreadySent);
-    // Provider retries already have a shared message and do not consume another slot.
-    const newOccurrences = eligible.filter(row => !row.sentDayKey);
+    // Retries and requested snoozes do not compete for the automatic daily allowance.
+    const newOccurrences = eligible.filter(row => !row.sentDayKey && !row.snoozeTarget);
     const capped = newOccurrences.slice(allowance);
     await Promise.all(capped.map((row) => update(row, { state: 'suppressed', reason: 'daily_cap' })));
-    const allowed = [...eligible.filter(row => row.sentDayKey), ...newOccurrences.slice(0, allowance)];
+    const allowed = [...eligible.filter(row => row.sentDayKey || row.snoozeTarget), ...newOccurrences.slice(0, allowance)];
     if (allowed.length === 0 || signal.aborted) return;
 
     const items = [];
@@ -358,7 +369,10 @@ export function createReminderTicker(options: {
         count: items.length,
         itemId: items[0]!.item.id,
         origin: 'proactive_reminder',
-        automaticOccurrences: items.map(({ row, item }) => ({ id: row.id, itemId: item.id, title: row.title, dueAt: row.dueAt, leaseUntil: row.fireAt })),
+        automaticOccurrences: items.map(({ row, item }) => ({
+          id: row.id, itemId: item.id, title: row.title, dueAt: row.dueAt, leaseUntil: row.fireAt,
+          targetHash: verifiedKeys!.get(row.reminderKey)!.targetHash,
+        })),
         details: [...items].sort((left, right) => left.row.dueAt.getTime() - right.row.dueAt.getTime())
           .slice(0, 3).map(({ row }) => ({ title: row.title, dueAt: ownerRequested ? null : row.dueAt.toISOString() })),
       }, signal);
@@ -400,6 +414,7 @@ export function createReminderTicker(options: {
     now: Date;
     signal: AbortSignal;
     taskTitle?: string;
+    targetHash?: string;
     eventAlert?: SystemPushRequest['eventAlert'];
     /** An event alert that ended without a device says so in Chat, instead of the task reminders' brain signal. */
     onUndelivered?: (miss: Extract<EventAlertMiss, 'no_subscription' | 'delivery_failed'>) => Promise<void>;
@@ -442,6 +457,7 @@ export function createReminderTicker(options: {
       details: [{ title: input.title, dueAt: null }],
       ...(input.eventAlert ? { eventAlert: input.eventAlert } : {}),
       ownerReminderDelivery: {
+        ...(input.targetHash ? { targetHash: input.targetHash } : {}),
         scheduleId: schedule.id,
         claimToken: schedule.claimToken!,
         occurrenceAt: schedule.fireAt,
@@ -693,8 +709,14 @@ export function createReminderTicker(options: {
         });
         continue;
       }
+      const targetHash = reminderTarget(matches);
+      if (schedule.snoozeTarget && schedule.snoozeTarget !== targetHash) {
+        await schedules.finishClaim(schedule.id, schedule.claimToken!, { state: 'cancelled', reason: 'rescheduled' });
+        continue;
+      }
       if (!await deliverOwnerOccurrence({
         schedule,
+        targetHash,
         finding: ownerReminderFinding(schedule, task!, now),
         title: reminderTitle(task!.text),
         next: nextOwnerOccurrence(schedule, now),

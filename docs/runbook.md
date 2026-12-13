@@ -62,6 +62,8 @@ Even if traffic never moved, the [applied migration ledger](../db/migrations/REA
 
 If an unhealthy revision is serving and the known-good revision is compatible, use the backend app from the infrastructure outputs and [`az containerapp revision copy`](https://learn.microsoft.com/en-us/cli/azure/containerapp/revision?view=azure-cli-latest#az-containerapp-revision-copy) with `--from-revision <known-good-revision>`. Verify that the copy is serving, healthy and works for the affected path within the authorised scope. Retain the failed revision and evidence until triage; reconcile through a reviewed PR.
 
+**Task reminder snoozes** ([migration 0143](../db/migrations/0143_reminder_actions.sql)). Keep the schema in place. Older workers skip automatic reminders in the `snoozed` state. Roll forward promptly to a compatible worker. If the rollback lasts beyond 24 hours after the task deadline, the worker marks the snooze expired on roll-forward. The reminder never fires even though the owner received `moved`.
+
 ### Foundry version
 
 Determine which agent serves the affected path before changing a pin. Normal Chat and Voice use `jarvis-pi` and `jarvis-pi-live`, not the isolated hosted `jarvis` agent. Use the [agent ownership rules](architecture.md#the-two-foundry-agents) and the [readback procedure](agent-context.md#verify-the-live-agents-read-only). A version rollback is an owner operation: pin the known-good version, verify what is serving and preserve `KEEP THIS BLOCK`. Do not change Active concurrently with Deploy, delete the affected version or infer that existing sessions restarted. If the problem is code-owned, reconcile the source through a PR.

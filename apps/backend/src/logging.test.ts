@@ -569,7 +569,7 @@ describe('structured log export', () => {
     ['pi.brain_tick', { outcome: 'daily_budget', refusedBy: 'daily_allowance', spendTodayDkk: 2.4, allowanceTodayDkk: 2.8 }],
     ['pi.brain_state', { enabled: false, paused: true }],
     ['pi.brain_state', { reason: 'unreadable' }],
-    ['pi.reflection', { outcome: 'completed', messages: 8, memoriesSaved: 1, profileChanged: true }],
+    ['pi.reflection', { outcome: 'completed', messages: 8, memoriesSaved: 1, profileChanged: true, vaultMap: 'not_selected' }],
     ['pi.reflection', { outcome: 'held', reason: 'budget_exhausted' }],
     ['pi.reflection', { outcome: 'failed', reason: 'reflection_memories_invalid' }],
     ['pi.brain', { reason: 'scheduled_done', trigger: 'manual', events: 0, sent: 1, tools: 4, pending: 2, costDkk: 0.1234 }],
@@ -580,6 +580,11 @@ describe('structured log export', () => {
       outcome: 'ok', firstTextMs: 900, totalMs: 4000, inputTokens: 12_000, cachedTokens: 9_000, outputTokens: 300, estimated: false, costDkk: 0.12,
       tools: 3, activationId: '11111111-1111-4111-8111-111111111111', activationType: 'event', activationSource: 'watch', stateRevision: 7,
       staleSourceCount: 0, actionCount: 1, pushCount: 1,
+    }],
+    ['pi.stream_cancelled', { reqId: '11111111-1111-4111-8111-111111111111', round: 2, attempt: 1 }],
+    ['pi.brain_run', {
+      outcome: 'timeout', stage: 'stream', headersReceived: true, firstEventMs: 42, sawModelActivity: true, round: 2,
+      attempt: 1, mcpRequests: 3, mcpCompleted: 2, errorDetail: 'brain_deadline', cancelConfirmed: true,
     }],
     ['pi.brain_run', { outcome: 'ok', tools: 2, holdCode: 'no_match', refusalCodes: 'no_match,text_invalid' }],
   ])('exports only the fixed words and numbers of %s and strips everything else', (event, fields) => {
@@ -597,7 +602,9 @@ describe('structured log export', () => {
       nextDueInSec: Infinity, spendMonthDkk: Number.NaN, events: -1, sent: 1.5, tools: 'many', pending: -2, costDkk: Infinity,
       firstTextMs: -1, totalMs: Number.NaN, inputTokens: 1.5, cachedTokens: -1, outputTokens: 'x', estimated: 'no', activationId: 'private id',
       activationType: 'private', activationSource: 'Private Source!', stateRevision: -1, staleSourceCount: 1e9, actionCount: 1.5, pushCount: -1,
-      holdCode: 'private code', refusalCodes: 'no_match,private',
+      holdCode: 'private code', refusalCodes: 'no_match,private', vaultMap: 'private map',
+      reqId: 'private', stage: 'private', errorDetail: 'private', round: -1, attempt: 4, mcpRequests: -1, mcpCompleted: 1.5,
+      headersReceived: 'yes', firstEventMs: -1, sawModelActivity: 1, cancelConfirmed: 'no',
     }, event);
     expect(JSON.parse(records[1]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: event });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
@@ -665,6 +672,7 @@ describe('structured log export', () => {
     })).toEqual({ reason: 'done', holdCode: 'no_match' });
     expect(safeHistoricalLogFields({
       msg: 'pi.brain_run', outcome: 'ok', holdCode: 'text_invalid', refusalCodes: 'no_match,text_invalid',
+      stage: 'complete', round: 1, attempt: 1, firstEventMs: 9, mcpRequests: 3, mcpCompleted: 3, sawModelActivity: true, cancelConfirmed: false,
     })).toEqual({ outcome: 'ok', holdCode: 'text_invalid', refusalCodes: 'no_match,text_invalid' });
     expect(safeHistoricalLogFields({
       msg: 'pi.brain_run', outcome: 'ok', holdCode: 'Dan was told about the mail', refusalCodes: 'no_match,anything else',

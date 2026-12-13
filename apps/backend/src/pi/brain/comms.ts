@@ -131,6 +131,8 @@ function storeRefusal(error: unknown): BrainCommsRefusal | undefined {
 }
 
 export interface BrainCommsSend {
+  /** A check-in with receipts and its plain fallback share the same atomic delivery key. */
+  readonly checkInText?: string;
   readonly text: string;
   readonly notificationTitle?: string;
   /** The lock-screen body. Without it a push shows the message text itself; a receipt always sets a generic one. */
@@ -173,10 +175,11 @@ export function createBrainComms(options: BrainCommsOptions) {
     if (shouldRedact(text)) throw new BrainCommsRefusal('Secrets and credentials are never sent. Nothing was sent.');
     // Owner subscriptions have stable event IDs. A replay or updated wording must reuse the receipt.
     const subscription = /^(?:azure-cost:\d{4}-\d{2}-\d{2}|tibo-reset:[1-9]\d{0,19})$/u.test(run.runId);
+    const legacyNotice = /^legacy-tasks:(?:Personal|Work)$/u.test(run.runId);
     const watchFinding = /^x-watch-finding:[0-9a-f]{32}$/u.test(run.runId);
     // A receipt message is identified by its run and exact action set: a retry reuses it, a later group of the same run is a new message.
     const actionSet = [...new Set((input.actionIds ?? []).map(id => id.toLowerCase()))].sort().join(',');
-    const messageHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : text);
+    const messageHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : input.checkInText?.trim() ?? text);
     const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
       ...entry,
       origin: entry.origin ?? 'event',
@@ -249,7 +252,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         ...(input.actionReceipt ? { actionReceipt: true } : {}),
         at,
         dayStart: copenhagenDayStart(at),
-        maxMessages: subscription || input.actionReceipt ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
+        maxMessages: subscription || legacyNotice || input.actionReceipt ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
       }).catch((error: unknown) => { throw storeRefusal(error) ?? error; });
       if (atomic.status === 'daily_limit') {
         throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`, 'daily_limit');

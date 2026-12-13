@@ -1836,6 +1836,12 @@ export function createMemoryPiSituationStore(
               ? { ...entry, activatedAt: ref.verifiedAt! }
               : entry);
       }
+      for (const observation of input.observations) {
+        if (observation.state === 'ok') continue;
+        known = known.map(ref => ref.source === observation.source && ref.activatedAt !== null && ref.invalidatedAt === null
+          ? { ...ref, invalidatedAt: observation.verifiedAt, staleReason: observation.reason ?? 'source_unavailable' }
+          : ref);
+      }
       const activation = input.activation;
       const record: PiSituationRecord = {
         owner: input.owner,

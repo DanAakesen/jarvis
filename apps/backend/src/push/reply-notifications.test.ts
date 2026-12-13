@@ -8,7 +8,7 @@ import type {
   ReplyNotificationStore,
 } from '../database/reply-notification-store.js';
 import type { ApprovalNotificationSender } from './approval-notifications.js';
-import { createApprovalNotificationDispatcher } from './approval-notifications.js';
+import { approvalNotificationPayload, createApprovalNotificationDispatcher } from './approval-notifications.js';
 import {
   createReplyNotificationWorker,
   replyNotificationMaxAttempts,
@@ -277,6 +277,30 @@ describe('reply notification contract', () => {
     expect(preview).toMatch(/ words…$/u);
   });
 
+  it('keeps installed-client alerts and gates Focus levels by kind and registration', () => {
+    const approval = { id: 'a'.repeat(43), summary: 'Review', actionKind: 'other' as const,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(), showActions: false, timeZone: 'UTC' };
+    const legacy = JSON.parse(approvalNotificationPayload(approval).toString());
+    const capable = JSON.parse(approvalNotificationPayload({ ...approval, reminderActions: true }).toString());
+    expect(legacy.aps).not.toHaveProperty('interruption-level');
+    expect(capable.aps).toEqual({ ...legacy.aps, 'interruption-level': 'time-sensitive' });
+    expect(capable.aps.category).toBe('jarvis.approval.private');
+    for (const [kind, extra, level] of [
+      ['reply', {}, 'active'], ['proactive', { proactiveText: 'Update' }, 'active'],
+      ['morning', { proactiveText: 'Brief', morningCheckIn: true }, 'passive'],
+      ['factory', { factory: true }, 'passive'],
+    ] as const) {
+      const input = { ...delivery(), ...extra };
+      const old = JSON.parse(replyNotificationPayload(input).toString());
+      const updated = JSON.parse(replyNotificationPayload({ ...input, reminderActions: true }).toString());
+      expect(old.aps).toMatchObject({ category: 'jarvis.reply', 'thread-id': 'jarvis.' + kind, sound: 'default' });
+      expect(old.aps).not.toHaveProperty('interruption-level');
+      expect(updated.aps['interruption-level']).toBe(level);
+      expect(updated.aps.sound).toBe(level === 'passive' ? undefined : 'default');
+      expect(updated.aps.alert).toEqual(old.aps.alert);
+    }
+  });
+
   it('carries the exact session and message identity', () => {
     const payload = JSON.parse(replyNotificationPayload({
       ...delivery(), notificationTitle: 'A proactive subject',
@@ -303,7 +327,7 @@ describe('reply notification contract', () => {
     expect(payload).toEqual({
       kind: 'reply', proactive: true, sessionID: '41', messageID: messageId,
       aps: {
-        'thread-id': 'jarvis.reply', category: 'jarvis.reply', sound: 'default',
+        'thread-id': 'jarvis.proactive', category: 'jarvis.reply', sound: 'default',
         alert: { title: 'Morning check-in', body: proactiveText },
       },
     });

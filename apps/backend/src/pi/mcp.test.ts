@@ -339,10 +339,11 @@ describe('PI MCP server', () => {
     expect(grant.requests.count).toBe(1);
     const pending = tool('call_tool', { turn: grant.turn, name: 'probe_slow', arguments: {} });
     await started;
-    expect(grant.requests.count).toBe(2);
+    expect(grant.requests).toEqual({ count: 2, completed: 1 });
     expect(grant.results).toEqual([]);
     release();
     await pending;
+    expect(grant.requests.completed).toBe(2);
     expect(grant.results).toEqual([{ tool: 'probe_slow', outcome: 'ok' }]);
   });
 
@@ -1029,6 +1030,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
   it('discards the receipt written ahead of a refused call, and keeps the in-memory receipt when the store is down', async () => {
     const refusing = counting('calendar_delete_event', { defaultEffect: 'action' }, () => { throw new ToolRefusal('Not allowed right now.'); }, meetingReceipt);
     const refusedStore = actionReceiptStore();
+    refusedStore.discard.mockRejectedValueOnce(new Error('temporary outage'));
     const first = setup([], { tools: [refusing.tool], actionReceipts: refusedStore });
     const refusedGrant = open(first.registry, { sessionId: '', messageId: '', brain: {
       runId: '00000000-0000-4000-8000-000000000050', sent: [], wrote: [], looked: [], actions: [],
@@ -1036,7 +1038,8 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     refusedGrant.discovered.add('calendar_delete_event');
     expect((await first.tool('call_tool', call(refusedGrant.turn, 'calendar_delete_event', { text: 'Weekly sync' }))).body?.outcome).toBe('refused');
     expect(refusedGrant.brain?.actions).toEqual([]);
-    expect(refusedStore.discard).toHaveBeenCalledTimes(1);
+    expect(refusedStore.discard).toHaveBeenCalledTimes(2);
+    expect(refusedStore.discard.mock.calls[0]).toEqual(refusedStore.discard.mock.calls[1]);
 
     const down = { ...actionReceiptStore(), record: vi.fn(async () => { throw new Error('store is down'); }) };
     const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({ saved: true }), meetingReceipt);
@@ -1052,17 +1055,39 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(down.settle).not.toHaveBeenCalled();
   }, 15_000);
 
-  it('records an explicitly classified successful remote write without reloading the bridge', async () => {
+  it('withdraws a fresh receipt if the wake stops during write-ahead and never enters the tool', async () => {
+    const stop = new AbortController();
+    const actionReceipts = actionReceiptStore();
+    actionReceipts.record.mockImplementationOnce(async () => { stop.abort(); });
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({ saved: true }), meetingReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', signal: stop.signal, brain: {
+      runId: '00000000-0000-4000-8000-000000000057', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add(write.tool.name);
+    await tool('call_tool', call(grant.turn, write.tool.name, { text: 'Sample' }));
+    expect(write.runs.count).toBe(0);
+    expect(actionReceipts.discard).toHaveBeenCalledOnce();
+    expect(grant.brain?.actions).toEqual([]);
+  });
+
+  it.each([true, false])('records a remote write before dispatch without reloading the bridge (classified=%s)', async classified => {
+    const actionReceipts = actionReceiptStore();
     const write = {
       name: 'gh_issue_write', description: 'Update a GitHub issue.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-      execution: { defaultEffect: 'action' as const }, execute: async () => ({}),
+      ...(classified ? { execution: { defaultEffect: 'action' as const } } : {}), execute: async () => ({}),
     };
     const bridge: RemoteMcpBridge = {
       prefix: 'gh_', label: 'GitHub', status: () => ({ state: 'ready' }), warm: () => {},
-      tools: vi.fn(async () => [write]), call: async () => ({ outcome: 'ok', result: { accepted: true } }),
+      tools: vi.fn(async () => [write]), call: async () => {
+        expect(actionReceipts.record).toHaveBeenCalledWith(expect.objectContaining({
+          certainty: 'unconfirmed', confirmation: expect.stringContaining('issue write'),
+        }));
+        return { outcome: 'ok', result: { accepted: true } };
+      },
     };
-    const { registry, tool } = setup([bridge]);
+    const { registry, tool } = setup([bridge], { actionReceipts });
     const grant = open(registry, { sessionId: '', messageId: '', brain: {
       runId: '00000000-0000-4000-8000-000000000045', sent: [], wrote: [], looked: [], actions: [],
     } });
@@ -1072,7 +1097,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(bridge.tools).toHaveBeenCalledTimes(loadCalls);
     expect(grant.brain?.actions).toEqual([expect.objectContaining({
       id: expect.stringMatching(/^[0-9a-f-]{36}$/iu), tool: 'gh_issue_write', certainty: 'reported',
-      confirmation: 'GitHub reported success for a change I asked for, but I could not verify it. Please check.',
+      confirmation: 'GitHub reported success for the "issue write" request, but I could not verify the result. Please check.',
     })]);
     expect(result.body?.result.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
   });
