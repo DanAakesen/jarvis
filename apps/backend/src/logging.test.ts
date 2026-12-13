@@ -664,7 +664,7 @@ describe('structured log export', () => {
     ['proactive.tibo_stream', { state: 'checkpoint_error', cause: 'database', sqlNumber: 1205, sqlClass: 13, sqlState: 51, sqlLine: 1 }],
     ['proactive.tibo_stream', {
       state: 'stream_counts', openMs: 1_800_000, keepalives: 90, lines: 3, unreadable: 0, ignored: 0, rejected: 1, unknownRules: 0,
-      unmatched: 0, duplicates: 0, eligible: 1, filtered: 1, dropped: 1,
+      unmatched: 0, duplicates: 0, eligible: 1, filtered: 1, dropped: 1, rejectedCreatedAtForm: 1, rejectedMatchingRulesForm: 1,
     }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
@@ -680,7 +680,7 @@ describe('structured log export', () => {
     logger.warn({
       kind: 'private kind', activationId: 'private id', code: 'private code', reason: 'private reason', source: 'Private Source',
       classes: 'private,deadline_24h', state: 'private token', runId: 'private run', count: -1, events: 1.5, outreach: Infinity, dropped: Number.NaN,
-      outputTokens: 'x', durationMs: -5,
+      outputTokens: 'x', durationMs: -5, rejected_private_path: 1, rejectedOther: 'private value',
     }, event);
     expect(JSON.parse(records[1]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: event });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');

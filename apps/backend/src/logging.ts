@@ -9,7 +9,7 @@ import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagno
 import { brainGatewayStages, brainLogReasons, brainTickOutcomes, isBrainFailureDetail, reflectionFailureReasons, vaultMapOutcomes, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
-import { tiboCheckpointCauses, tiboStreamStates } from './proactive/tibo-reset-stream.js';
+import { tiboCheckpointCauses, tiboRejectionKeys, tiboStreamStates } from './proactive/tibo-reset-stream.js';
 import { outreachRefusalCodes } from './proactive/events/event-queue.js';
 import { budgetCheckFailures, budgetCheckOutcomes } from './operations/budget-alert.js';
 import { azureUsageFailures, azureUsagePeriods } from './operations/azure-cost.js';
@@ -645,9 +645,11 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.cause === 'string' && streamCheckpointCauses.has(input.cause)) fields.cause = input.cause;
       Object.assign(fields, sqlErrorLogFields(input));
     }
-    // Counts only (#2527): `stream_counts` and `closed` say what one connection received, line by line, never which post or rule.
+    // Counts only (#2527): `stream_counts` and `closed` say what one connection received, line by line, never which post or rule,
+    // and which validated field a rejected post failed, by its fixed count name only.
     for (const key of ['httpStatus', 'limit', 'remaining', 'reset', 'retryAfterMs', 'delayMs', 'gapMs', 'queries', 'returned', 'processed', 'matched',
-      'rejected', 'dropped', 'openMs', 'keepalives', 'lines', 'unreadable', 'ignored', 'unknownRules', 'unmatched', 'duplicates', 'eligible', 'filtered']) {
+      'rejected', 'dropped', 'openMs', 'keepalives', 'lines', 'unreadable', 'ignored', 'unknownRules', 'unmatched', 'duplicates', 'eligible', 'filtered',
+      ...tiboRejectionKeys]) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value;
     }
