@@ -131,6 +131,7 @@ Start dictation and Voice on the first press, recover the route when it drops, a
 - Multi-user or team administration.
 - A second Chat/Voice runtime, an automatic switch back to the old harness, or an unapproved legacy deletion. No silent default read-only mode or extra PI approval.
 - No unapproved paid provider checks or cost increases.
+- Notification sound: Dan controls sound on his phone; nothing in Jarvis chooses, changes or offers a setting for it.
 
 ## Standing rules
 
