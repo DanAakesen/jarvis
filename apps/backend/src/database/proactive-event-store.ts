@@ -1181,11 +1181,13 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       return recordset[0]?.count ?? 0;
     },
 
-    async hasSource(source) {
+    async hasSource(source, kind) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
         .input('source', sql.NVarChar(64), source)
-        .query(`SELECT TOP (1) 1 AS found FROM dbo.proactive_events WHERE owner_object_id = @owner AND source = @source;`);
+        .input('kind', sql.NVarChar(96), kind ?? null)
+        .query(`SELECT TOP (1) 1 AS found FROM dbo.proactive_events
+          WHERE owner_object_id = @owner AND source = @source AND (@kind IS NULL OR kind = @kind);`);
       return recordset.length > 0;
     },
 

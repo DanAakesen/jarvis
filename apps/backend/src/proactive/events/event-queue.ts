@@ -329,7 +329,7 @@ export interface EventQueueStore extends PriorityQueueStore {
     readonly retrying: number;
   }>;
   escalatedSince(source: string, since: Date): Promise<number>;
-  hasSource(source: string): Promise<boolean>;
+  hasSource(source: string, kind?: string): Promise<boolean>;
   lastDigest(): Promise<DigestDecision | null>;
   lastOutreach(): Promise<BackgroundOutreachDecision | null>;
   purge(olderThan: Date): Promise<number>;
@@ -769,7 +769,9 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       return [...rows.values()].filter((row) => row.source === source && row.batchId !== null &&
         row.processedAt !== null && row.processedAt >= since).length;
     },
-    async hasSource(source) { return [...rows.values()].some((row) => row.source === source); },
+    async hasSource(source, kind) {
+      return [...rows.values()].some(row => row.source === source && (kind === undefined || row.kind === kind));
+    },
     async lastDigest() {
       let last: DigestDecision | null = null;
       for (const row of rows.values()) {

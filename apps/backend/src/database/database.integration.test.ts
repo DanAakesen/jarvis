@@ -1301,7 +1301,10 @@ describe('real SQL Server migration contract', () => {
             sources: [{ id: 'travel', label: 'Travel', async read() {
               return { source: 'travel', state: 'ok', reason: null, observedAt: clock.toISOString(), facts: itineraryFacts };
             } }],
-            sink: { enqueue: async (event) => { queued.push(event); } },
+            sink: { enqueue: async (event) => {
+              if (event.kind === 'observation.baseline') await fullQueue.enqueue(event, clock);
+              else queued.push(event);
+            } },
             queue: fullQueue,
             now: () => clock,
             settings: async () => defaultProactiveSettings(),
@@ -1318,6 +1321,8 @@ describe('real SQL Server migration contract', () => {
           expect(afterFirst.facts).toEqual(fullState.facts);
           expect(afterFirst.sources.find(({ id }) => id === 'travel')).toMatchObject({ state: 'missing', observedAt: null });
           expect(await fullProactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'travel', state: 'ok' }));
+          expect(await fullQueue.hasSource('travel', 'observation.baseline')).toBe(firstCount === 0);
+          expect((await fullQueue.recovery(clock)).pending).toBe(0);
           expect(queued).toHaveLength(0);
 
           advance();
