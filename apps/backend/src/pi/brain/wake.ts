@@ -142,6 +142,8 @@ export interface WakeInput {
   readonly morningCheckIn?: boolean | undefined;
 }
 
+export const calendarOmission = 'Calendar entries omitted. Read the full range with calendar_list_events before acting.';
+
 const HARNESS_ENVELOPE_TOKENS = 16_500;
 
 function eventWakeMaxBytes(hasMailEvent: boolean): number {
@@ -231,6 +233,31 @@ export function formatWake(input: WakeInput): string {
         }
       }
       body = lines.join('\n');
+    }
+  }
+  // Fit only the calendar preview to the remaining bytes. Keep whole records, the dates,
+  // the mail evidence and its comparison. Never cut the JSON or instructions mid-line.
+  const excess = Buffer.byteLength(body) - eventWakeMaxBytes(hasMailEvent);
+  if (excess > 0) {
+    const index = sectionIndices.find(i => lines[i]!.startsWith('Calendar for ') && lines[i]!.includes('(whole days, source data;'));
+    if (index !== undefined) {
+      const section = lines[index]!;
+      const first = section.split('\n', 1)[0]!;
+      const start = first.indexOf('[');
+      const end = first.lastIndexOf(']');
+      if (start >= 0 && end > start) {
+        const rows = JSON.parse(first.slice(start, end + 1)) as unknown[];
+        const suffix = first.slice(end + 1).replace(' ' + calendarOmission, '');
+        const limit = Buffer.byteLength(first) - excess;
+        let preview: string;
+        do {
+          rows.pop();
+          preview = first.slice(0, start) + JSON.stringify(rows) + ' ' + calendarOmission + suffix;
+        } while (rows.length && Buffer.byteLength(preview) > limit);
+        if (!rows.length) preview = first.split(' (')[0] + '. ' + calendarOmission + suffix;
+        lines[index] = preview + section.slice(first.length);
+        body = lines.join('\n');
+      }
     }
   }
   return body;

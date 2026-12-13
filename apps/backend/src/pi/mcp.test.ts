@@ -505,6 +505,7 @@ describe('PI MCP server', () => {
       if (path.startsWith('/users/me/threads/thread-1?')) return { messages: [{ id: 'm1' }] };
       if (path === '/users/me/messages/m1?format=full') return { internalDate: '1750000000000',
         payload: { headers: [], mimeType: 'text/plain', body: { data: Buffer.from('The room moved to 4B.').toString('base64url') } } };
+      if (path.startsWith('/users/me/calendarList?')) return { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] };
       if (path === '/calendars/primary/events/evt') return { id: 'evt', status: 'cancelled' };
       throw new Error('Unexpected Google read');
     } };

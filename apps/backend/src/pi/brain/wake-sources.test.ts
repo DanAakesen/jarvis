@@ -158,6 +158,7 @@ describe('sources on an admitted review', () => {
     const google = (failMail = false, emptyCalendar = false): GoogleApiClient => ({
       async request(api, path) {
         if (api === 'calendar') {
+          if (path.startsWith('/users/me/calendarList?')) return { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] };
           if (emptyCalendar) return { items: [] };
           // An all-day stay is free by default in Google Calendar; it must still count. It is one instance of a series, and it ends
           // after these days, so its leg back (PI's block, its id derived from the instance) is found by a second read.
@@ -221,11 +222,35 @@ describe('sources on an admitted review', () => {
     expect(lists).toHaveLength(0);
   });
 
+  it('merges copies by UID and original slot, preserving a free drive and the next occurrence', async () => {
+    const google: GoogleApiClient = {
+      async request(api, path) {
+        if (api === 'gmail') return { messages: [] };
+        if (path.startsWith('/users/me/calendarList?')) return { items: [
+          { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+          { id: 'other@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'owner' },
+        ] };
+        const visit = { id: 'one', iCalUID: 'weekly', summary: 'Visit', originalStartTime: { date: '2026-11-27' },
+          start: { date: '2026-11-27' }, end: { date: '2026-11-28' } };
+        return { items: path.includes('/primary/') ? [visit] : [
+          { ...visit, id: 'copy' },
+          { ...visit, id: 'two', originalStartTime: visit.end, start: visit.end, end: { date: '2026-11-29' } },
+          { id: 'drive', summary: 'Drive Origin → Destination', transparency: 'transparent',
+            start: { dateTime: '2026-11-27T09:00:00Z' }, end: { dateTime: '2026-11-27T10:00:00Z' } },
+        ] };
+      },
+    };
+    const section = (await readWakeSources([], context(), undefined, undefined, google))[0]!;
+    expect(section.match(/"text":"Visit"/gu)).toHaveLength(2);
+    expect(section).toMatch(/Drive Origin → Destination.*"free":true/u);
+    expect(section).not.toContain('_copy');
+  });
+
   it('lists the mail since the previous look for a scheduled look only, bounded, and says when Gmail cannot be read (#2412)', async () => {
     const asked: string[] = [];
     const google = (fail?: 'list' | 'reads'): GoogleApiClient => ({
       async request(api, path) {
-        if (api === 'calendar') return { items: [] };
+        if (api === 'calendar') return { items: path.startsWith('/users/me/calendarList?') ? [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] : [] };
         const url = new URL(path, 'https://gmail.test');
         const q = url.searchParams.get('q') ?? '';
         if (url.pathname === '/users/me/messages' && !q.includes('after:')) return { messages: [] };

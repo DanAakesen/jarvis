@@ -31,7 +31,10 @@ import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, heldEventNotice, type BrainOptions } from './runner.js';
 import { parseMorningCheckIn, MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
 import { readWakeSources } from './wake-sources.js';
-import type { GoogleApiClient } from '../../google/api-client.js';
+import { GoogleApiError, type GoogleApiClient } from '../../google/api-client.js';
+import { createGoogleModule } from '../../google/tools.js';
+import { receiptOutcome } from '../action-outcome.js';
+import type { FastifyRequest } from 'fastify';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
@@ -2501,6 +2504,8 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     const after: number[] = [];
     const google: GoogleApiClient = {
       async request(api, path) {
+        if (path.startsWith('/users/me/calendarList?')) return { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }, { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.shared@gmail.com', accessRole: 'reader' }] };
+        if (path.includes('/calendars/primary/')) return { items: [] };
         if (api === 'calendar') return { items: [{ id: 'e1', summary: 'Invented stay', start: { date: '2026-11-01' }, end: { date: '2026-12-31' } }] };
         const since = /after:(\d+)/u.exec(decodeURIComponent(path))?.[1];
         if (since) after.push(Number(since));
@@ -2511,7 +2516,12 @@ describe('seeing the brain: what it logs and reports about itself', () => {
         };
       },
     };
-    const t = setup({ readWakeSources: (context, record) => readWakeSources([], context, undefined, record, google) });
+    const t = setup({ readWakeSources: async (context, record) => {
+      const sections = await readWakeSources([], context, undefined, record, google);
+      expect(sections[0]).toContain('Invented stay');
+      expect(sections[0]).toContain('calendar-event:pc_');
+      return sections;
+    } });
     await t.ready;
     await t.piStore.recordMessage({ ownerObjectId: owner, runId: 'earlier', sessionId: 's', messageId: '1', textHash: 'h', text: 'Invented earlier message' }, t.now(), signal());
     await t.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:1', summary: 'A clash', occurredAt: t.now() });
@@ -2524,6 +2534,7 @@ describe('seeing the brain: what it logs and reports about itself', () => {
       .toEqual(['event calendar', 'scheduled timer', 'scheduled manual']);
     for (const { body } of t.gateway.wakes) {
       expect(body).toContain('Coming up in mail (source data');
+      expect(body).toMatch(/Invented stay|Read the full range with calendar_list_events before acting/u);
       expect(body).toContain(calendarTravelCheck);
       expect(body).toContain(mailCalendarCheck);
       expect(body).toContain(actionRule);
@@ -2537,6 +2548,87 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(JSON.parse(/: (\[.*?\])/u.exec(listed)![1]!)).toEqual([{ from: 'Invented Travel', subject: 'Booking confirmed', arrived: new Date(1795000000000).toISOString() }]);
     const lookStart = Date.parse((await t.proactive.runs.list(5)).find(run => run.slot === '2026-11-16T18:00')!.startedAt);
     expect(after).toEqual([(lookStart - 24 * 60 * 60_000) / 1_000, lookStart / 1_000]);
+  });
+
+  it.each(['event', 'scheduled', 'manual'] as const)('adds a missing confirmed visit and travel once in a %s wake', async trigger => {
+    const saved: Record<string, unknown>[] = [];
+    const google: GoogleApiClient = {
+      async request(api, path, { method, body }) {
+        if (api === 'gmail') return path.startsWith('/users/me/messages?')
+          ? { messages: [{ id: 'm', threadId: 'confirmation' }] }
+          : { id: 'm', internalDate: '1794800000000', snippet: 'Visit confirmed for November 17 at the venue',
+            payload: { headers: [{ name: 'Subject', value: 'Visit confirmed' }] } };
+        if (path.startsWith('/users/me/calendarList?')) return { items: [
+          { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+          { id: 'other@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'owner' },
+        ] };
+        if (method === 'POST' && path.startsWith('/calendars/primary/events?')) {
+          const event = { ...body as object, etag: 'version' };
+          saved.push(event);
+          return event;
+        }
+        if (path.includes('/events?')) return { items: path.includes('/primary/') ? saved : [] };
+        const event = saved.find(e => path.endsWith('/' + String(e.id)));
+        if (!event) throw new GoogleApiError('not-found', 404);
+        return event;
+      },
+    };
+    const at = (hour: string) => '2026-11-17T' + hour + ':00:00Z';
+    const booking = { subject: 'Visit', location: 'Venue', mailThreadId: 'confirmation', startDateTime: at('10'), endDateTime: at('11'),
+      journey: {
+        there: { from: 'Origin', to: 'Venue', summary: 'Outbound estimate', startDateTime: at('09'), endDateTime: at('10') },
+        back: { from: 'Venue', to: 'Origin', summary: 'Return estimate', startDateTime: at('11'), endDateTime: at('12') },
+      } };
+    const tool = createGoogleModule(google, { timeZone: 'Europe/Copenhagen' }).tools.find(t => t.name === 'calendar_create_event')!;
+    const t = setup({ readWakeSources: context => readWakeSources([], context, undefined, undefined, google),
+      decide: async ({ body, run }) => {
+        // Script only the model's decision. Exercise the real primary writer, both legs, replay and receipt delivery.
+        expect(body).toContain('Visit confirmed');
+        expect(body).toContain(mailCalendarCheck);
+        for (const id of [run.runId, 'retry']) {
+          const request = { agentPrincipal: {}, jarvisPi: 'wake', headers: { 'x-jarvis-brain': id } } as unknown as FastifyRequest;
+          const result = await tool.execute(booking, request, signal());
+          const receipt = receiptOutcome(tool.receipt!, booking, result);
+          if (receipt.kind === 'changed') run.actions!.push({ id, tool: tool.name, certainty: 'confirmed', confirmation: receipt.confirmation });
+          if (id === 'retry') expect(receipt.kind).toBe('unchanged');
+        }
+        return { text: 'Handled.' };
+      } });
+    await t.ready;
+    if (trigger === 'event') {
+      await t.enqueue({ source: 'mail', kind: 'message.new', summary: 'Confirmation', occurredAt: t.now(), dedupeKey: 'visit' });
+      await t.tick();
+    } else {
+      await t.brain.runScheduled((await t.proactive.runs.claim({ trigger,
+        slot: trigger === 'manual' ? null : '2026-11-16T18:00', now: t.now() }))!, signal());
+    }
+    expect(saved.map(event => event.summary)).toEqual(['Visit', 'Outbound estimate', 'Return estimate']);
+    expect(sentToDan(t).map(m => m.text)).toEqual([expect.stringContaining('outbound travel added, return travel added')]);
+    expect(t.pushes).toHaveLength(1);
+  });
+
+  it.each(['mail', 'calendar'] as const)('fits crowded personal calendars in one %s wake and marks omissions', async source => {
+    const google: GoogleApiClient = {
+      async request(api, path) {
+        if (api === 'gmail') return { messages: [] };
+        if (path.startsWith('/users/me/calendarList?')) return { items: [
+          { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+          { id: 'other@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'owner' },
+        ] };
+        return { items: Array.from({ length: 40 }, (_, i) => ({
+          id: 'copy-' + i, iCalUID: 'uid-' + i, summary: 'Busy ' + 'ø'.repeat(90),
+          start: { date: '2026-11-17' }, end: { date: '2026-11-18' },
+        })) };
+      },
+    };
+    const t = setup({ readWakeSources: context => readWakeSources([], context, undefined, undefined, google) });
+    await t.enqueue({ source, kind: source === 'mail' ? 'message.new' : 'calendar.clash',
+      summary: 'Invented change', occurredAt: t.now(), dedupeKey: 'crowded' });
+    expect((await t.tick()).outcome).toBe('done');
+    const wake = t.gateway.wakes[0]!;
+    expect(wake.body.match(/Calendar for /gu)).toHaveLength(1);
+    expect(wake.body).toContain('Read the full range with calendar_list_events before acting.');
+    expect(wake.estimatedInputTokens).toBeLessThanOrEqual(source === 'mail' ? 19_125 : 18_931);
   });
 
   it('settles an expired coarse location without a paid turn or push', async () => {

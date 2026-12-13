@@ -116,14 +116,19 @@ describe('show_in_chat through the PI door', () => {
 });
 
 describe('Apple Maps through the shared PI door', () => {
-  it('uses the phone route after a place search to add the missing drive and keeps only that map', async () => {
+  it.each([true, false])('uses the phone route only for a missing drive and keeps only that map (already there=%s)', async covered => {
     const arriveBy = '2026-11-24T10:00:00+01:00';
     const seed = googleSeed();
     seed.events = [{ id: 'visit', summary: 'Visit', status: 'confirmed', start: { dateTime: arriveBy },
       end: { dateTime: '2026-11-24T11:00:00+01:00' } }];
     const google = createFakeGoogle({ seed, down: new Set(), now: () => NOW, timeZone: TIME_ZONE,
       owner: { name: 'Owner', email: 'owner@example.test' } });
-    const { app, registry, tool } = setup('chat', undefined, createGoogleModule(google.client, { timeZone: TIME_ZONE, now: () => NOW }));
+    const drive = { id: 'drive', summary: 'Drive to Invented Hall', transparency: 'transparent',
+      start: { dateTime: '2026-11-24T08:45:00Z' }, end: { dateTime: arriveBy } };
+    const client = { ...google.client, calendarProviders: [{ discover: async () => ({ state: 'connected' as const, calendars: [{
+      key: 'other:personal', exact: async () => drive, range: async () => ({ events: covered ? [drive] : [], incomplete: false, truncated: false }),
+    }] }) }] };
+    const { app, registry, tool } = setup('chat', undefined, createGoogleModule(client, { timeZone: TIME_ZONE, now: () => NOW }));
     const owner = config.auth.ownerObjectId;
     const { turn } = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal });
     const call = async (name: string, args: Json) => {
@@ -155,9 +160,10 @@ describe('Apple Maps through the shared PI door', () => {
     expect(JSON.stringify(route)).not.toMatch(/Example Way|latitude|jpeg/);
     const update = await call('calendar_update_event', { eventId: 'visit', location });
     expect(update).toMatchObject({ result: { status: 'completed', travel: { status: 'completed' } },
-      confirmation: expect.stringContaining('added travel') });
+      confirmation: covered ? expect.not.stringContaining('added travel') : expect.stringContaining('added travel') });
     expect(google.event('visit')?.location).toBe(location);
-    expect(google.event(travelLegIds('visit').there)).toMatchObject({
+    if (covered) expect(google.event(travelLegIds('visit').there)).toBeUndefined();
+    else expect(google.event(travelLegIds('visit').there)).toMatchObject({
       start: { dateTime: '2026-11-24T08:48:00.000Z' }, end: { dateTime: '2026-11-24T09:00:00.000Z' },
     });
     expect(app.chatBlocks.take('7')).toMatchObject([{ data: { view: { data: { lookupId: routeId } } } }]);

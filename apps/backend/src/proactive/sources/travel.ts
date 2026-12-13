@@ -1,6 +1,6 @@
 import type { SettingsStore } from '../../core/settings.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
-import { readWorkMirrorSettingsSafe } from '../../google/calendar-mirror.js';
+import { readWorkMirrorSettings } from '../../google/calendar-mirror.js';
 import type { ProactiveSource, SourceContext, SourceResult } from '../types.js';
 import { readCalendarEvents } from './calendar-reader.js';
 import { CALENDAR_WINDOW_HOURS } from './calendar.js';
@@ -9,7 +9,7 @@ import { calendarFact, observedAtOrEpoch, sourceFailureReason, sourceSignal } fr
 export const TRAVEL_WINDOW_DAYS = 7;
 export const TRAVEL_MAX_FACTS = 20;
 export const TRAVEL_KEYWORDS = [
-  'flight', 'airport', 'boarding', 'departure', 'arrival', 'train', 'ferry',
+  'drive', 'driving', 'kørsel', 'flight', 'airport', 'boarding', 'departure', 'arrival', 'train', 'ferry',
   'hotel', 'check-in', 'check-out', 'trip', 'journey', 'fly', 'lufthavn',
   'tog', 'faerge', 'færge', 'rejse', 'afrejse', 'ankomst', 'indtjekning',
 ] as const;
@@ -32,12 +32,12 @@ export function createTravelSource(google?: GoogleApiClient, settingsStore?: Set
       if (!google) return { source: 'travel', state: 'unavailable', reason: 'not_connected', facts: [], observedAt };
       const signal = sourceSignal(context.signal);
       try {
-        const mirror = await readWorkMirrorSettingsSafe(settingsStore);
+        const mirror = await readWorkMirrorSettings(settingsStore);
         const travelStart = context.now.getTime() + CALENDAR_WINDOW_HOURS * 60 * 60_000;
         const events = await readCalendarEvents(google, {
           from: new Date(travelStart),
           to: new Date(context.now.getTime() + TRAVEL_WINDOW_DAYS * 24 * 60 * 60_000),
-          signal,
+          signal, includeFree: true,
           ...(mirror.guardEmails.length ? { mirrorEmail: mirror.guardEmails } : {}),
         });
         const selected = events.filter((event) =>
