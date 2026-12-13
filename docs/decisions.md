@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-14 · Keep a valid X post when the optional long text fails ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+Revision `0000993` rejected a post before PI because only its optional long-text field failed validation. [Use the post’s own validated ordinary text](https://github.com/DanAakesen/jarvis/pull/2558) when the long text is absent or unusable. Apply the same rule to the stream, catch-up and quoted posts. Keep all required fields and reference checks strict. A shortened post can omit a topic or an exclusion word. Record uses of the fallback as `noteFallback`, without post content or identifiers. The [automated tests](https://github.com/DanAakesen/jarvis/actions/runs/49177274405) cover the input cases. Confirm delivery separately through a real push.
+
 ### 2026-12-14 · Stop after opening a web address on Windows ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
 
 [Direct opening](https://github.com/DanAakesen/jarvis/pull/2555) in Windows Chat and Voice needs one explicit web address (`http://`, `https://` or `www.`). Without a shared tab, the server lets the internal browser open and read the page once. The server stops before any click or typing, even after a redirect or sign-in prompt. The receipt describes what the app actually saw. Site names, bare domains, requests for Chrome, compact widget turns and compound tasks stay with PI. This avoids guessing a destination or using a signed-in browser by mistake.
