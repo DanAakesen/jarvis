@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-13 · Count why X posts fail validation ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+The first connection with counters received two data lines and rejected both before PI. The documented post format passed the existing checks offline. Keep validation and watch filters unchanged. [Record only counts](https://github.com/DanAakesen/jarvis/pull/2557) for a missing field, a wrong type or a malformed value, using a fixed set of field names. Exclude raw values, field paths and identifiers. The [tests](https://github.com/DanAakesen/jarvis/actions/runs/49171927129) cover accepted posts and rejected variants. The earlier rejections remain unexplained.
+
 ### 2026-12-13 · Keep valid X posts when optional data is malformed ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
 
 A single invalid quoted post could discard a valid watched post. One bad row could also lose the rest of a catch-up page. [The fix](https://github.com/DanAakesen/jarvis/pull/2556) checks each entry separately and preserves the existing watch filters, primary validation and read limits. Exclude a quote if an invalid entry gives the same ID. The [automated checks](https://github.com/DanAakesen/jarvis/actions/runs/49166593976) cover both paths with simulated posts.
