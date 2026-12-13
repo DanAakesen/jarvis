@@ -13,7 +13,7 @@ import {
   hasCredentialMarker,
   blocksAutomaticMemory,
   type PersonalMemoryCaptureSettings,
-  memoryContainsCredential, normalizeMemoryCategory, normalizeMemoryKey,
+  memoryContainsCredential, normalizeMemoryCategory, normalizeMemoryKey, normalizeMemoryPolicyText,
 } from './memory-policy.js';
 import type { UsageStore } from './usage.js';
 import { ToolRefusal } from './tool-registry.js';
@@ -243,7 +243,8 @@ function confirmation(action: 'saved' | 'updated' | 'forgotten', categoryName: M
   return `Forgot the ${categoryName.replace('_', ' ')}: ${key}.`;
 }
 
-const memoryName = (result: Record<string, unknown>): string => about('memory', result.key);
+const memoryName = (result: Record<string, unknown>): string =>
+  about('memory', typeof result.category === 'string' ? normalizeMemoryPolicyText(result.category) : undefined);
 
 const rememberReceipt: ToolReceipt = {
   intent: () => 'save something to your Personal Memory',
@@ -371,7 +372,7 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
   const tools = [
     {
       name: 'memory_remember',
-      description: 'Save a clearly stated fact using a concise, model-selected category label. Explicit remember, don’t forget, remember this and equivalent English or Danish requests always use Personal Memory, never Vault. sourceIntent labels the model’s interpretation but the stored Dan message proves authority. Never save a secret or credential. Do not store the owner’s work email address in Personal Memory: use update_settings (calendar.workMirrorEmail) for the work calendar mirror instead, or ask one short question first if it is unclear. Automatic capture saves durable facts the owner clearly states about himself. Follow the current capture settings for health and financial information. Store personal facts only in private SQL memory. Never copy them into Git-backed notes or external research. Use a stable key; search first and preserve corrections under the same key.',
+      description: 'Save a clearly stated fact using a concise, model-selected category label. Explicit remember, don’t forget, remember this and equivalent English or Danish requests always use Personal Memory, never Vault. sourceIntent labels the model’s interpretation but the stored Dan message proves authority. Never save a secret or credential. Do not store the owner’s work email address in Personal Memory: use update_settings (calendar.workMirrorEmail) for the work calendar mirror instead, or ask one short question first if it is unclear. Automatic capture saves durable facts the owner clearly states about himself. Follow the current capture settings for health and financial information. Store personal facts only in private SQL memory. Never copy them into Git-backed notes or external lookups. Use a stable key; search first and preserve corrections under the same key.',
       execution: { defaultEffect: 'action' },
       receipt: rememberReceipt,
       inputSchema: {

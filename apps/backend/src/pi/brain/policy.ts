@@ -5,6 +5,7 @@
 export const brainOnlyTools: ReadonlySet<string> = new Set(['message_dan', 'pi_note', 'inbox_trail', 'watch_look']);
 const interactiveOnlyTools: ReadonlySet<string> = new Set([
   'update_profile', 'vault_write',
+  'vault_task_complete', 'vault_task_edit', 'inbox_capture', 'inbox_close',
   // Interactive-only controls: device/desktop/workspace/UI/settings/health-logging/approval-code tools
   // that belong to a live conversation and do not run in background wakes.
   'confirm_create_issue', 'confirm_project_archive',

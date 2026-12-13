@@ -859,7 +859,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
       notificationTitle: 'Please check this yourself', notificationBody: 'Open Chat for details.',
     });
-    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['held_notice_sent:missing_evidence:no_match']);
+    expect(settles.mock.calls.flatMap(([items]) => items)).toEqual([{
+      id: expect.any(String), noticeWakeId: t.gateway.wakes.at(-1)!.runId, outcome: 'held_notice_sent:missing_evidence:no_match',
+    }]);
     const [receipt] = [...t.conversations.proactiveReceipts.values()];
     expect(receipt?.evidence).toMatchObject([{ source: 'mail', origin: 'event' }]);
   });
@@ -1166,6 +1168,64 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     ]);
   });
 
+  /** A relevant post as the X stream hands it over: its text to the live context, its event (IDs only) to the queue. */
+  function liveCandidate(t: ReturnType<typeof setup>, liveX: ReturnType<typeof createLiveXContext>, postId: string, text: string) {
+    liveX.offer(postId, text);
+    return t.enqueue({
+      source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:' + postId, material: postId, occurredAt: t.now(),
+      summary: 'Post candidate', detail: { postId, url: 'https://x.com/i/web/status/' + postId, watchIds: ['w1'], delivery: 'push', semanticReviewCandidate: true },
+    });
+  }
+
+  it('gives the X post of a failed wake to the retry with its text, reports it once and never presents it again (#2226)', async () => {
+    let failFirst = true;
+    const liveX = createLiveXContext(() => t.now().getTime());
+    const t = setup({
+      takeLiveSourceContext: liveX.take,
+      isLiveSourceTextUnavailable: (item) => typeof item.detail.postId === 'string' && liveX.textUnavailable(item.detail.postId),
+      decide: async ({ run }) => {
+        if (failFirst) { failFirst = false; return { text: '', fail: true }; }
+        await t.comms.send({ text: 'A post you follow announced a major change.', evidence: run.evidence ?? [] }, run, signal());
+        return { text: 'Reported.', tools: [{ tool: 'message_dan', outcome: 'ok' }] };
+      },
+    });
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await liveCandidate(t, liveX, '1200000000000000001', 'Major announcement text.');
+    expect((await t.tick()).outcome).toBe('failed');
+    expect(t.gateway.wakes[0]!.body).toContain('Major announcement text.');
+    t.advance(MIN_WAKE_GAP_MS);
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.gateway.wakes[1]!.body).toContain('Major announcement text.');
+    expect(t.gateway.wakes[1]!.body).not.toContain('source text is unavailable');
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['background_outreach:sent']);
+    // A replay of the same post while its text is still held finds the settled event and wakes nothing.
+    await liveCandidate(t, liveX, '1200000000000000001', 'Major announcement text.');
+    t.advance(MIN_WAKE_GAP_MS);
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(2);
+    expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it('ends an X post whose retries outlive its text in a recorded outcome, never silence (#2226)', async () => {
+    const liveX = createLiveXContext(() => t.now().getTime());
+    const t = setup({
+      takeLiveSourceContext: liveX.take,
+      isLiveSourceTextUnavailable: (item) => typeof item.detail.postId === 'string' && liveX.textUnavailable(item.detail.postId),
+      decide: async () => ({ text: '', fail: true }),
+    });
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await liveCandidate(t, liveX, '1200000000000000002', 'Another announcement text.');
+    for (let wake = 0; wake < 6 && t.gateway.wakes.length < 4; wake += 1) { await t.tick(); t.advance(MIN_WAKE_GAP_MS); }
+    // The 10-minute wake gap fits two looks in the 15-minute lifetime: both carry the text, the third finds it gone.
+    expect(t.gateway.wakes.map(wake => wake.body.includes('Another announcement text.'))).toEqual([true, true, false]);
+    expect(t.gateway.wakes[2]!.body).toContain('leave this candidate quiet');
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['unread:text_unavailable']);
+    expect(sentToDan(t)).toEqual([]);
+  });
+
   it('never pushes a held X watch match the owner kept in the inbox: it settles with its hold and no notice', async () => {
     const t = setup({ decide: async ({ run }) => {
       run.outreachHeld = 'missing_evidence';
@@ -1393,6 +1453,23 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.pushes).toHaveLength(1);
     expect(t.gateway.wakes[0]!.body).not.toContain('# Brain: acting on a wake');
     expect(t.gateway.wakes[0]!.body).toContain('type=scheduled');
+    expect((await t.proactive.runs.latest())?.status).toBe('done');
+  });
+
+  it('does not send a second check-in if the store commits the combined message then loses its reply', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.actions!.push({ id: 'action-task', tool: 'vault_task_create', certainty: 'confirmed', confirmation: 'I added the task.' });
+      return { text: JSON.stringify({ title: 'Morning', message: 'Good morning.' }) };
+    } });
+    await t.ready;
+    const save = t.conversations.store.addProactiveMessage;
+    vi.spyOn(t.conversations.store, 'addProactiveMessage').mockImplementationOnce(async input => {
+      await save(input);
+      throw new Error('Reply lost after commit');
+    });
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(sentToDan(t).map(message => message.text)).toEqual(['Good morning.\n\nI added the task.']);
+    expect(t.conversations.addMessageInputs).toHaveLength(1);
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 
@@ -2138,6 +2215,7 @@ describe('priority screening before a wake', () => {
       });
       await watched.enqueue(news(1, watched.now()));
       expect(await watched.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+      expect(await watched.proactive.recentWakes(1)).toMatchObject([{ trigger: 'watch', eventCount: 1 }]);
     });
 
     it('lets a scheduled look take the waiting events through screening, which closes what is below the floor', async () => {

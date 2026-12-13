@@ -1,5 +1,5 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
-import { isPiWake, piWakeSource } from '../core/pi-authority.js';
+import { isPiWake } from '../core/pi-authority.js';
 import {
   InboxCaptureCredentialLimit, InboxCaptureCredentialUnavailable, maxInboxCaptureCredentials,
   type InboxCaptureCredentials,
@@ -114,7 +114,7 @@ export function createInboxModule(options: {
   const { store, index } = options;
 
   async function ownerMessage(request: FastifyRequest, signal: AbortSignal): Promise<{ id: string; text: string }> {
-    if (isPiWake(request)) return { id: piWakeSource(request).sessionId, text: '' };
+    if (isPiWake(request)) throw new ToolRefusal('A background check cannot change the Inbox. Nothing was changed.');
     const header = request.headers['x-jarvis-message-id'] ??
       request.jarvisConversationMessage?.id ?? request.jarvisMemorySourceMessageId;
     if (typeof header !== 'string' || !messageIdPattern.test(header) || BigInt(header) > maxSqlMessageId) {
@@ -370,6 +370,7 @@ export function createInboxModule(options: {
   if (credentials) {
     tools.push({
       name: 'inbox_capture_credential',
+      wakeRefusal: input => input.operation === 'list' ? undefined : 'A background check cannot change the Inbox. Nothing was changed.',
       description: [
         "Create, list or revoke an inbox credential that Dan puts in an iPhone Shortcut, a script or an AI assistant so it can reach his inbox and nothing else. It cannot read other vault notes or anything outside the inbox, and revoking it stops it at once.",
         `operation issue needs a short label such as "iPhone Shortcut" (at most ${maxInboxCaptureCredentials} credentials exist); the credential is returned once and can never be shown again, so give it to Dan in this reply and tell him to paste it into the Shortcut now. scope write (the default, for a Shortcut or script) can only add items; scope read_write is for an AI assistant such as Claude, Copilot or Codex connected over MCP and can also list and close items. operation list shows labels, scopes, ids and when each was last used; operation revoke needs the id from list.`,

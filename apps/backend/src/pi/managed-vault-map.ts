@@ -14,9 +14,14 @@ export function createManagedVaultMapStore(vault: PiVault) {
     async readCurrent(signal: AbortSignal) {
       return (await area.read(MANAGED_VAULT_MAP_PATH, signal))?.content ?? null;
     },
-    update(expected: string, existed: boolean, sourceHash: string, links: string, signal: AbortSignal) {
-      return area.transform(MANAGED_VAULT_MAP_PATH, signal, 'PI: curate Vault map', current =>
-        updateManagedVaultMap(current, expected, existed, sourceHash, links));
+    async update(expected: string, existed: boolean, sourceHash: string, links: string, signal: AbortSignal) {
+      let refused = false;
+      const result = await area.transform(MANAGED_VAULT_MAP_PATH, signal, 'PI: curate Vault map', current => {
+        const next = updateManagedVaultMap(current, expected, existed, sourceHash, links);
+        refused = next === null;
+        return next;
+      });
+      return { ...result, refused };
     },
   };
 }

@@ -185,8 +185,8 @@ export interface PiTurnGrant {
   readonly identities: { readonly asked: Map<string, string>; reused: boolean };
   /** Successful chat pushes from message_dan, recorded by the wake itself. */
   readonly pushes: { count: number };
-  /** MCP requests the model made in this turn, counted when a request ENTERS the server (results are written only after a tool returns). */
-  readonly requests: { count: number };
+  /** MCP requests entered and replies ready, including discovery, replays and refusals that produce no tool result. */
+  readonly requests: { count: number; completed: number };
 }
 
 export interface PiTurnRegistry {
@@ -227,7 +227,7 @@ export function createPiTurnRegistry(): PiTurnRegistry {
         ...input, turn, discovered: new Set(), results: [], receipts: [], remote: { unverified: 0 },
         azure: { catalogue: 'not_searched', attempts: 0, undiscoveredRefusals: 0 },
         actions: { count: 0 }, actionRuns: [], remoteTools: new Map(), identities: { asked: new Map(), reused: false },
-        pushes: { count: 0 }, requests: { count: 0 },
+        pushes: { count: 0 }, requests: { count: 0, completed: 0 },
       };
       grants.set(turn, grant);
       return grant;

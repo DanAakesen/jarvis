@@ -69,6 +69,18 @@ export function describePiActionReceiptContract(
       expect(claimed!.actions.find(action => action.id === first.id)).toEqual(first);
     });
 
+    it('matches a removed task across item numbers only after confirmation', async () => {
+      const t = await start();
+      const item = { ...t.action(randomUUID(), 'task'), tool: 'vault_task_create', jobKey: 'a'.repeat(64), taskDigest: 'b'.repeat(64) };
+      await t.receipts.record({ ...item, certainty: 'unconfirmed' });
+      const another = 'c'.repeat(64);
+      expect(await t.receipts.wasTaskAdded!(another, item.taskDigest)).toBe(false);
+      await t.receipts.settle(t.owner, item.id, item);
+      expect(await t.receipts.wasTaskAdded!(another, item.taskDigest)).toBe(true);
+      expect(await t.receipts.wasTaskAdded!(another)).toBe(false);
+      expect(await t.receipts.wasTaskAdded!(item.jobKey)).toBe(true);
+    });
+
     it('claims a ready group at once, and only one claimer gets it', async () => {
       const t = await start();
       const runId = randomUUID();

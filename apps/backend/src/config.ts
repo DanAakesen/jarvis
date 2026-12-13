@@ -29,7 +29,6 @@ export interface BackendConfig {
   pi?: { agentName: string; mcpSecret: string; monthlyCapDkk: number; githubToken?: string; azureMcp?: { url: string; clientId: string } };
   foundryProjectEndpoint?: string;
   foundryMemoryEmbeddingDeploymentName?: string;
-  codexToolModel: string;
   githubAppId?: string;
   googleTimeZone?: string;
   /** Google Drive caps (#2414): largest file read or filed, PDF pages read per file and bytes downloaded per UTC day. */
@@ -228,10 +227,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (foundryRunnerAgentName !== undefined && !/^[A-Za-z0-9._-]{1,128}$/u.test(foundryRunnerAgentName)) {
     throw new ConfigurationError('FOUNDRY_RUNNER_AGENT_NAME must be a valid agent name');
   }
-  const codexToolModel = env.JARVIS_CODEX_TOOL_MODEL ?? 'gpt-6.2-sol';
-  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/u.test(codexToolModel) || codexToolModel === 'gpt-6.1-sol') {
-    throw new ConfigurationError('JARVIS_CODEX_TOOL_MODEL must be a supported ChatGPT Codex model');
-  }
   const githubAppId = env.GITHUB_APP_ID;
   if (githubAppId !== undefined && !/^[1-9][0-9]{0,19}$/u.test(githubAppId)) {
     throw new ConfigurationError('GITHUB_APP_ID must be a positive decimal identifier');
@@ -362,7 +357,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     ...(pi === undefined ? {} : { pi }),
     ...(foundryProjectEndpoint === undefined ? {} : { foundryProjectEndpoint }),
     ...(foundryMemoryEmbeddingDeploymentName === undefined ? {} : { foundryMemoryEmbeddingDeploymentName }),
-    codexToolModel,
     ...(githubAppId === undefined ? {} : { githubAppId }),
     webSearch: { ...(tavilyApiKey ? { tavilyApiKey } : {}), monthlyCreditCap: webSearchMonthlyCreditCap, dailyCreditCap: webSearchDailyCreditCap },
     ...(googleTimeZone === undefined ? {} : { googleTimeZone }),

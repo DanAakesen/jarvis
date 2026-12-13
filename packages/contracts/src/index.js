@@ -195,12 +195,12 @@ export function isAppearanceFieldValue(key, value) {
 
 export const generatedViewVersion = 1;
 export const systemSmokeCheckIds = Object.freeze([
-  'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'pc_bridge', 'agent_contract',
+  'google', 'github_app', 'vault', 'foundry.embeddings', 'pc_bridge', 'agent_contract',
   'chat_canary', 'chat_identity', 'chat_capabilities', 'chat_github_read', 'chat_jobs',
   'chat_navigation', 'chat_no_timestamp', 'chat_plain_approval',
 ]);
 export const modelRoles = Object.freeze([
-  'chat', 'vision', 'research', 'image', 'voice', 'embedding', 'codex', 'copilot',
+  'chat', 'vision', 'image', 'voice', 'embedding', 'codex', 'copilot',
 ]);
 export const reasoningEfforts = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
 export const modelCapabilities = Object.freeze([
@@ -221,20 +221,11 @@ export function isClipboardWriteResult(value) {
   return isObject(value) && Object.keys(value).length === 1 && value.written === true;
 }
 
+// Only for installed settings screens until the client update.
 export const researchDepths = Object.freeze(['quick', 'standard', 'deep']);
 export const researchSettingsBounds = Object.freeze({
   maxSources: Object.freeze({ minimum: 1, maximum: 50 }),
   timeoutSeconds: Object.freeze({ minimum: 1, maximum: 320 }),
-});
-export const researchSettingsSchema = Object.freeze({
-  type: 'object',
-  minProperties: 1,
-  additionalProperties: false,
-  properties: Object.freeze({
-    depth: Object.freeze({ type: 'string', enum: [...researchDepths] }),
-    maxSources: Object.freeze({ type: 'integer', ...researchSettingsBounds.maxSources }),
-    timeoutSeconds: Object.freeze({ type: 'integer', ...researchSettingsBounds.timeoutSeconds }),
-  }),
 });
 export const timeoutSettingsBounds = Object.freeze({
   toolTimeoutSeconds: Object.freeze({ minimum: 1, maximum: 120 }),
@@ -452,11 +443,6 @@ const sourceSchema = object({
     nextOffset: { anyOf: [{ type: 'integer', minimum: 0, maximum: 10_000 }, { type: 'null' }] },
   }, ['limit', 'offset', 'nextOffset']),
 }, ['id', 'status']);
-const webResearchSourceSchema = object({
-  title: string(200, 1),
-  url: { type: 'string', format: 'uri', maxLength: 2_048, pattern: '^https://' },
-  retrievedAt: dateTime,
-});
 const htmlArtifactSourceSchema = object({
   title: string(200, 1),
   url: { type: 'string', format: 'uri', maxLength: 2_048, pattern: '^https://' },
@@ -549,10 +535,6 @@ const htmlArtifactFrameSchemaValue = object({
   pinned: { type: 'boolean' },
 });
 export const htmlArtifactFrameSchema = Object.freeze(htmlArtifactFrameSchemaValue);
-export const webResearchResultSchema = Object.freeze(object({
-  answer: string(20_000, 1),
-  sources: array(webResearchSourceSchema, 10),
-}));
 const cell = { anyOf: [string(2_000), { type: 'number' }, { type: 'boolean' }, { type: 'null' }] };
 const dataSchemas = {
   map: appleMapsViewSchema,
@@ -1033,38 +1015,6 @@ export function isGeneratedView(value, options = {}) {
 
 export const chatBlockInputSchema = createChatBlockInputSchema(modelViewSchema);
 export const isChatBlock = createChatBlockValidator(isGeneratedView);
-
-export function isWebResearchResult(value) {
-  if (!isObject(value) ||
-    Object.keys(value).some((key) => !['answer', 'sources'].includes(key)) ||
-    !boundedString(value.answer, 20_000, 1) ||
-    !Array.isArray(value.sources) || value.sources.length > 10) return false;
-  const urls = new Set();
-  const containsAsciiControl = (text, includeSpace = false) =>
-    Array.from(text).some((character) => {
-      const code = character.charCodeAt(0);
-      return code === 0x7f || code < (includeSpace ? 0x21 : 0x20);
-    });
-  return value.sources.every((source) => {
-    if (!isObject(source) || Object.keys(source).some((key) => !['title', 'url', 'retrievedAt'].includes(key)) ||
-      !boundedString(source.title, 200, 1) || source.title !== source.title.trim() ||
-      containsAsciiControl(source.title) ||
-      !boundedString(source.url, 2_048, 1) || source.url !== source.url.trim() ||
-      containsAsciiControl(source.url, true) ||
-      typeof source.retrievedAt !== 'string' || !Number.isFinite(Date.parse(source.retrievedAt))) return false;
-    try {
-      const url = new URL(source.url);
-      if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.port ||
-        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(source.retrievedAt) ||
-        new Date(source.retrievedAt).toISOString() !== source.retrievedAt ||
-        urls.has(url.href)) return false;
-      urls.add(url.href);
-      return true;
-    } catch {
-      return false;
-    }
-  });
-}
 
 function validHtml(value) {
   if (!boundedString(value, htmlArtifactByteLimit, 1) ||
@@ -1853,7 +1803,7 @@ export function isJarvisVoiceWakeEvent(value) {
 }
 
 export const backgroundTurnAllowance = Object.freeze({ minimum: 1, maximum: 30, defaultValue: 12 });
-export const backgroundJobKinds = Object.freeze(['research', 'image', 'html_app', 'embedding', 'proactive']);
+export const backgroundJobKinds = Object.freeze(['image', 'html_app', 'embedding', 'proactive']);
 export const backgroundJobStatuses = Object.freeze(['running', 'done', 'failed', 'cancelled']);
 const jobIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const viewIdPattern = /^[A-Za-z0-9_-]{1,64}$/;
@@ -1874,7 +1824,7 @@ export function isBackgroundJob(value) {
     'resultId', 'resultDelivery', 'startedAt', 'updatedAt'];
   if (Object.keys(value).some((key) => !allowed.includes(key))) return false;
   return typeof value.jobId === 'string' && jobIdPattern.test(value.jobId) &&
-    backgroundJobKinds.includes(value.kind) && boundedText(value.title, 80) &&
+    (backgroundJobKinds.includes(value.kind) || value.kind === 'research') && boundedText(value.title, 80) &&
     backgroundJobStatuses.includes(value.status) &&
     Number.isSafeInteger(value.steps) && value.steps >= 1 && value.steps <= 20 &&
     Number.isSafeInteger(value.step) && value.step >= 0 && value.step <= value.steps &&

@@ -106,7 +106,6 @@ class ModelSettings:
     tool_timeout_seconds: int = 30
     long_tool_timeout_seconds: int = 320
     backend_http_timeout_seconds: int = 10
-    research_timeout_seconds: int = 305
     capability_instructions: str = ""
     identity_description: str = ""
     identity_contract_version: int = 1

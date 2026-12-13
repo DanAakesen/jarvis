@@ -39,6 +39,7 @@ export interface OwnerReminderSchedule {
   id: string;
   /** Absent means a task reminder. */
   kind?: OwnerReminderKind;
+  snoozeTarget?: string;
   idempotencyKey: string;
   taskIdentity: string;
   taskTitle: string;
@@ -102,6 +103,8 @@ export interface OwnerReminderNativeDeliveryInput {
 }
 
 export interface ClaimedOwnerReminderDelivery {
+  reminderActions?: boolean;
+  showActions?: boolean;
   id: string;
   claimToken: string;
   scheduleId: string;
