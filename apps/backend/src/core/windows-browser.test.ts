@@ -1613,8 +1613,8 @@ describe('opening a web address Dan wrote, through the Windows Decision fast pat
     return { panel, chrome, decide, request, rows, activityEvents, offered, decision };
   }
 
-  const chat = (request: FastifyRequest, classifier: ReflexClassifier, text: string, messageId: string, origin: WindowsTurnOrigin | undefined = desktop) =>
-    windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, messageId, new AbortController().signal, { source: 'chat', budgetMs: windowsReflexBudgetMs }));
+  const chat = (request: FastifyRequest, classifier: ReflexClassifier, text: string, messageId: string, origin: WindowsTurnOrigin | null = desktop) =>
+    windowsTurn.run(origin ?? undefined, () => runReflexTurn(request, classifier, text, messageId, new AbortController().signal, { source: 'chat', budgetMs: windowsReflexBudgetMs }));
 
   it('opens an explicit web address in a new internal browser tab from Chat (or in the originating unshared tab), tells PI, and never runs it again for the same message', async () => {
     const { panel, chrome, decide, request, rows, activityEvents, offered, decision } = fixture();
@@ -1835,7 +1835,7 @@ describe('opening a web address Dan wrote, through the Windows Decision fast pat
       await expect(findChatReflexReplay(messageId, 'browser_do', { goal: text, url: 'https://www.youtube.com/' })).resolves.toBeNull();
     }
     // iPhone and web turns keep the old Chrome path; another owner's origin is not this turn's Windows app.
-    await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9304', undefined);
+    await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9304', null);
     expect(offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { goal: 'Open https://www.youtube.com/' } }]);
     await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9305', { ...desktop, ownerId: 'someone-else' });
     expect(choices()).toEqual([]);
