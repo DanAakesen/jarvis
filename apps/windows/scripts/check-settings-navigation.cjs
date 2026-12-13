@@ -5,8 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-route-')));
 const check = (async () => {
-    const R = (await import('/node_modules/.vite/deps/react.js')).default;
-    const D = (await import('/node_modules/.vite/deps/react-dom_client.js')).default;
+    const { React: R, createRoot } = window.testRenderer;
     const { useWorkspaceDisplay } = await import('/src/chat/useWorkspaceDisplay.ts');
     const { DesktopSettings } = await import('/src/ui/DesktopSettings.tsx');
     const {DesktopFactory}=await import('/src/chat/DesktopFactory.tsx');
@@ -30,7 +29,7 @@ const check = (async () => {
         display=useWorkspaceDisplay('fixture', p, set, voice);
         return R.createElement('div', { className: 'desktop-page-content', 'data-destination': p }, p === 'factory' ? R.createElement(DesktopFactory,{account:null}) : p === 'settings' ? R.createElement(DesktopSettings, { controller: { account: null, settingsBaseline: {}, drafts }, openAppearance: () => { } }) : null);
     }
-    D.createRoot(document.body.appendChild(document.createElement('div'))).render(R.createElement(Test));
+    createRoot(document.body.appendChild(document.createElement('div'))).render(R.createElement(Test));
     for (let i = 0; !event && i < 50; i++)
         await sleep();
     delete window.jarvisWindow;
@@ -46,6 +45,15 @@ const check = (async () => {
         event({type:'command',command:{operation:'navigate',page,section,commandId:id},expiresAt:Date.now()+3500});
         for(let i=0;i<80&&ack?.id!==id;i++) await sleep();
         if(ack?.id!==id||!ack.ok) throw Error(id);
+    }
+    // The browser agent sends a transient progress stream through the result channel.
+    for(const operation of ["create","update"]){
+        const commandId="status-"+operation;
+        const progress={renderer:"text",title:"Browser task",source:{id:"now"},data:{content:"Checking the page"}};
+        event({type:"command",command:{operation,viewId:"browserTask_fixture",view:progress,commandId},expiresAt:Date.now()+3500});
+        for(let i=0;i<80&&ack?.id!==commandId;i++)await sleep();
+        if(ack?.id!==commandId||!ack.ok||display.display.windows.length||display.display.panelOpen||view.page!=="settings")
+            throw Error("Browser progress changed the workspace or was not acknowledged");
     }
     await navigate('settings','personality','edit');
     const field=()=>document.querySelector('.settings-content textarea');
@@ -84,7 +92,7 @@ app.whenReady().then(async () => {
         show: false,
         webPreferences: { sandbox: true, backgroundThrottling: false }
     });
-    await window.loadURL('http://127.0.0.1:5178/');
+    await window.loadURL('http://127.0.0.1:5178/scripts/check-hooks.html');
     console.log(await window.webContents.executeJavaScript('(' + check.toString() + ')()'));
     app.exit(0);
 }).catch(error => {

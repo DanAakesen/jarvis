@@ -1,5 +1,5 @@
 import { Columns } from "../design/Columns";
-import { sizeOf, usePanelPlace } from "../health/HealthLayout";
+import { sizeOf, usePanelPlace } from "../design/PanelLayout";
 import { useEffect, useState } from "react";
 import { Scales } from "@phosphor-icons/react";
 import { Empty, Failed, Loading } from "../design/Widget";
@@ -70,12 +70,13 @@ export function BodyTrends({ account }: { account: string | null }) {
   const ranges = catalog.data?.ranges ?? [], range = ranges[Number(index)] ?? ranges[0];
   const place = usePanelPlace("Measurements", 12);
   if (place.hidden) return null;
-  return <section className={"jv-panel jv-hl-panel" + (place.moving ? " is-moving" : "")} data-hl-panel="Measurements" data-w={12} data-size={sizeOf(place.w)} style={place.style} aria-label="Measurements">
-    <header className="jv-panel__head">{place.grip}<h3>Measurements</h3><span className="jv-sub">every stored reading{range ? " · " + ranges.length + (ranges.length === 1 ? " series" : " series") : ""}</span><span className="jv-grow" />
-      {!!ranges.length && <select className="jv-select" aria-label="Metric and year" value={String(ranges.indexOf(range))} onChange={e => setIndex(e.target.value)}>{ranges.map((r, i) => <option key={r.metric_name + r.first_date} value={i}>{label(r.metric_name)} · {r.first_date.slice(0, 4)}</option>)}</select>}{place.tools}</header>
+  return <section className="jv-panel jv-hl-panel" data-layout-panel="Measurements" data-w={12} data-size={sizeOf(place.w)} style={place.style} aria-label="Measurements">
+    {place.handles}
+    <header className="jv-panel__head"><h3>Measurements</h3><span className="jv-sub">every stored reading{range ? " · " + ranges.length + (ranges.length === 1 ? " series" : " series") : ""}</span><span className="jv-grow" />
+      {!!ranges.length && <select className="jv-select" aria-label="Metric and year" value={String(ranges.indexOf(range))} onChange={e => setIndex(e.target.value)}>{ranges.map((r, i) => <option key={r.metric_name + r.first_date} value={i}>{label(r.metric_name)} · {r.first_date.slice(0, 4)}</option>)}</select>}</header>
     <div className="jv-panel__body">
       {range ? <Readings key={range.metric_name + range.first_date} range={range} /> : catalog.error ? <Failed what="the measurements" error={catalog.error} retry={catalog.refresh} />
         : catalog.loading ? <Loading shape="chart" bare /> : <Empty icon={<Scales aria-hidden="true" />} title="No measurements recorded" />}
-    </div>{place.corners}
+    </div>
   </section>;
 }

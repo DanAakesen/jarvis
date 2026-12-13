@@ -18,6 +18,8 @@ void app.whenReady().then(async()=>{
  sampleConversation.messages.unshift(...Array.from({length:12},(_,i)=>({id:String(i),historical:false,role:i%2?"assistant":"user",text:i%2?
  "The release notes are ready. I grouped the changes by feature so you can work through them in the walkthrough. The calendar and navigation updates are first.\\n\\n| Area | Change | Review |\\n| --- | --- | --- |\\n| Calendar | Drag to reschedule | Check the new date |\\n| Notes | Inline editing | Review a pinned note |":
  "Can you summarize the changes for the walkthrough?"})));
+ sampleConversation.messages[11].text+="\\n\\n[Report](https://one.example/report) and [Changelog](https://two.example/changes)";
+ sampleConversation.messages[11].toolCalls=[{id:"lookup",tool:"search_web",outcome:"ok"},{id:"open",tool:"browser_do",outcome:"ok",status:"opened_unverified"}];
  sampleConversation.messages[11].blocks=[{version:1,id:'5d0b2f9e-3c1a-4d57-8a5b-0f7f0b6a9c11',type:'view',
    title:'Release checks',source:{label:'Jarvis',issuedAt:new Date().toISOString()},summary:'Review progress.',
    data:{view:{version:1,renderer:'table',title:'Release checks',source:{id:'now',status:'complete'},
@@ -51,8 +53,8 @@ void app.whenReady().then(async()=>{
      return handled;
    };
    const button=document.querySelector('[data-message="11"] [aria-label="Copy reply"]');
-   button.scrollIntoView({block:"center"});
-   document.querySelector(".jv-chatscroll").scrollTop+=190;
+   const feed=document.querySelector(".jv-chatscroll");
+   feed.scrollTop+=button.getBoundingClientRect().top-feed.getBoundingClientRect().top-50;
    try{button.click();}finally{document.execCommand=original;}
    return text;
  });
@@ -65,6 +67,9 @@ void app.whenReady().then(async()=>{
    const feed=document.querySelector('.jv-chatscroll'),form=rect('.jv-dock'),page=rect('.full-chat-main'),log=rect('.jv-chatscroll');
    return {rows:feed.querySelectorAll('[data-message]').length,scroll:feed.scrollHeight>feed.clientHeight,page:Math.round(page.width),form:Math.round(form.width),gap:Math.round(page.right-log.right),overflow:feed.scrollWidth-feed.clientWidth,thread:Math.round(rect('.jv-thread').width),centre:Math.round(Math.abs((form.left+form.right)/2-(page.left+page.right)/2))};
  });
+ // The opening reveal scales the whole window. Measure the settled controls at each width.
+ for(let i=0;i<100&&await run(()=>!!document.querySelector(".jv-opening"));i++)await delay(60);
+ assert(await run(()=>!document.querySelector(".jv-opening")),"Opening screen did not finish");
  for(const width of [900,1600,1920]){
    win.setContentSize(width,920);await delay(600);
    const dims=await measure();console.log(width,dims);
@@ -78,8 +83,31 @@ void app.whenReady().then(async()=>{
  }
  // The thread has no scrollbar; it scrolls behind the dock.
  assert.equal(await run(()=>getComputedStyle(document.querySelector(".jv-chatscroll")).scrollbarWidth),"none");
- await click("Show side panel");await delay(600);
+ assert(await run(()=>!document.querySelector(".jv-thread .orb-canvas")));
+ const reply='[data-message="11"] ';
+ assert(await run(s=>{
+   const head=document.querySelector(s+".jv-reply-head"), steps=head.querySelector(".jv-toolsum");
+   if(steps.ariaExpanded!=="false"||!steps.textContent.includes("2 steps")||head.querySelector(".is-bad"))return false;
+   steps.click();return true;
+ },reply));
+ await delay(120);
+ assert(await run(s=>document.querySelector(s+".jv-tools .is-unverified").textContent.includes("verification unavailable"),reply));
+ for(const expected of ["Calendar","Notes","Calendar"]){
+   await run(s=>document.querySelector(s+'[aria-label="Sort by Area"]').click(),reply);
+   await delay(100);
+   assert.equal(await run(s=>document.querySelector(s+".jv-comparison tbody td").textContent,reply),expected);
+ }
+ await click("Compare sources");await delay(200);
+ assert(await run(()=>[...document.querySelectorAll(".jv-chat textarea")].some(t=>t.value.includes("Compare these sources"))));
+ await run(s=>document.querySelector(s+'[aria-label="Open comparison in panel"]').click(),reply);
+ await delay(500);
+ assert(await run(()=>document.querySelector("#chat-side-panel")?.textContent.includes("Drag to reschedule")));
+ await click("Close side panel");
+ for(let i=0;i<60&&await run(()=>!!document.querySelector("#chat-side-panel"));i++)await delay(50);
+ await click("Show side panel");
+ for(let i=0;i<60&&(await measure()).page>1400;i++)await delay(50);
+ await delay(400);
  const dims=await measure();console.log("split",dims);
- assert(dims.form<=600&&dims.centre<=1&&dims.overflow<=1&&dims.gap<=1);
+ assert(dims.page<1400&&dims.form<=600&&dims.centre<=1&&dims.overflow<=1&&dims.gap<=1);
  clearTimeout(deadline);win.destroy();app.exit(0);
 }).catch(error=>{console.error(error);app.exit(1)});

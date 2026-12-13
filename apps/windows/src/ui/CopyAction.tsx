@@ -1,5 +1,5 @@
-import {Check,Copy,WarningCircle} from "@phosphor-icons/react";
-import {useEffect,useState} from "react";
+import {Check,CircleNotch,Copy,WarningCircle} from "@phosphor-icons/react";
+import {useEffect,useRef,useState} from "react";
 import {IconButton} from "../design/Buttons";
 import "./copy-action.css";
 
@@ -18,19 +18,35 @@ export async function write(value:string){
   await navigator.clipboard.writeText(value);
 }
 
-export function CopyAction({label,value}:{label:string;value:()=>string}){
+export function CopyAction({label,value,disabled}:{label:string;value:(signal:AbortSignal)=>string|Promise<string>;disabled?:boolean}){
+  const pending=useRef<AbortController|null>(null);
+  const [busy,setBusy]=useState(false);
+  useEffect(()=>()=>pending.current?.abort(),[]);
   const [result,setResult]=useState("");
   useEffect(()=>{
     if(!result)return;
     const timer=setTimeout(()=>setResult(""),2400);
     return ()=>clearTimeout(timer);
   },[result]);
-  const Icon=result==="Copied"?Check:result?WarningCircle:Copy;
-  return <span className="copy-action" data-feedback={!!result}>
-    <IconButton label={"Copy "+label} title={result||"Copy "+label} onClick={async()=>{
-      try{await write(value());setResult("Copied");}
-      catch{setResult("Copy failed. Select the text and press Ctrl+C.");}
+  const Icon=busy?CircleNotch:result==="Copied"?Check:result?WarningCircle:Copy;
+  return <span className="copy-action" data-busy={busy} data-feedback={!!result}>
+    <IconButton label={"Copy "+label} disabled={disabled||busy} title={busy?"Copying…":result||"Copy "+label} onClick={async()=>{
+      if(pending.current)return;
+      const controller=pending.current=new AbortController();
+      try{
+        const data=value(controller.signal);
+        // Keep ordinary copies within the original click, even when a list can also need more pages.
+        if(typeof data==="string")await write(data);
+        else{
+          setBusy(true);
+          const text=await data;
+          if(controller.signal.aborted)return;
+          await write(text);
+        }
+        setResult("Copied");
+      }catch{setResult("Copy failed. Please try again.");}
+      finally{pending.current=null;setBusy(false);}
     }}><Icon size={16}/></IconButton>
-    <span className="sr-only" role="status">{result}</span>
+    <span className="sr-only" role="status">{busy?"Copying…":result}</span>
   </span>;
 }

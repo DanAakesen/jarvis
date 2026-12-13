@@ -1,10 +1,14 @@
+import { CopyAction } from "../ui/CopyAction";
+import { allTasks, copyIssues, copyTasks, IssueLabels, useFactoryBoard, useTaskLabels } from "../factory/FactoryIssues";
+import { usePageState, usePageTopic } from "../design/PageMemory";
+import { LayoutTools, PanelGrid, PanelSlot, usePageLayout, type PageLayout } from "../design/PanelLayout";
 import { Columns } from "../design/Columns";
 import type { FactoryLocation } from "./factory-navigation";
 import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { ArrowClockwise, ArrowUpRight, CaretLeft, GitBranch, GitPullRequest, Kanban, MagnifyingGlass, Plus, Warning, X } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
-import { columns, sampleBoard, sampleJobs, sampleProjects, sampleReleases, states, titleCase, validProjects, validReleases, validTasks } from "./factory-data";
-import type { Board, Project, Releases } from "./factory-data";
+import { columns, sampleJobs, sampleProjects, sampleReleases, states, titleCase, validProjects, validReleases, validTasks } from "./factory-data";
+import type { Project, Releases } from "./factory-data";
 import { tone } from "./FactoryDelivery";
 import { FactoryState, useFactoryRefresh } from "./FactoryReadStatus";
 import { FactoryCreate, FactoryDetail, stateName, stateTone } from "./FactoryTask";
@@ -40,10 +44,7 @@ function GitHubLink({ repo, kind, id, children }: { repo: string; kind: "issues"
 const Status = ({ state, live, children }: { state: string; live?: boolean; children: ReactNode }) => <span className={"jv-status jv-status--" + state + (live ? " jv-status--live" : "")}><i className="jv-led" />{children}</span>;
 
 function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
-  const valid = useCallback((board: Board) => board?.project?.id === project.id && Array.isArray(board.columns) && board.columns.every(c => Array.isArray(c.cards) && c.cards.every(card => card.issue?.title && Array.isArray(card.issue.blockedBy))), [project.id]);
-  const read = useWorkspaceRead(account, "factoryBoard", { project: project.id }, sampleBoard, valid);
-  useFactoryRefresh(read.refresh);
-  useTick(tick, read.refresh);
+  const read = useFactoryBoard(account, project.id, tick);
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [query, read.data]);
   const search = query.trim().toLowerCase(), board = read.data;
   if (!board) return <section className="jv-panel jv-fac-fill"><FactoryState read={read} what="the board" /></section>;
@@ -55,7 +56,8 @@ function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
       const all = board.columns.find(c => c.id === id)?.cards ?? [];
       const cards = all.filter(c => /^#\d+$/.test(search) ? search === "#" + c.issue.number : !search || c.issue.title.toLowerCase().includes(search) || String(c.issue.number) === search.replace(/^#/, ""));
       return <section className="jv-panel jv-kb__col" key={id} data-stage={id} aria-label={name}>
-        <header className="jv-panel__head"><h3>{name}</h3><span className="jv-count">{cards.length}</span></header>
+        <header className="jv-panel__head"><h3>{name}</h3><span className="jv-count">{cards.length}</span><span className="jv-grow" />
+          <CopyAction label={name + " issues"} disabled={!cards.length} value={() => copyIssues(cards.map(card => ({ card, lane: id })))} /></header>
         <div className="jv-kb__list jv-scroll">
           {cards.map(({ issue, pr, task }) => {
             const failing = tone(pr?.checks) === "critical";
@@ -66,7 +68,7 @@ function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
               {task?.activity && <small className={task.state === "Running" ? "jv-wait" : undefined}>{task.activity}</small>}
               {pr && <small><GitPullRequest size={12} aria-hidden="true" />{pr.draft ? "Draft " : ""}PR {pr.number}<span className="jv-grow" /><Status state={tone(pr.checks)}>{pr.checks}</Status></small>}
               {issue.blockedBy.length > 0 && <small className="is-bad"><Warning size={12} aria-hidden="true" />Blocked by {issue.blockedBy.map(n => "#" + n).join(", ")}</small>}
-              {issue.labels.length > 0 && <div className="jv-row jv-wrap">{issue.labels.map(label => <span className="jv-chip" key={label}>{label}</span>)}</div>}
+              {issue.labels.length > 0 && <IssueLabels labels={issue.labels} />}
             </article>;
           })}
           {!cards.length && <p className="jv-faint">{search ? "No matches" : "No issues"}</p>}
@@ -75,21 +77,29 @@ function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
 }
 
 function TaskList({ account, project, tick, onOpen }: ViewProps) {
-  const [offset, setOffset] = useState(0), [state, setState] = useState(""), [agent, setAgent] = useState("");
+  const [offset, setOffset] = usePageState("offset", 0), [state, setState] = usePageState("state", ""), [agent, setAgent] = usePageState("agent", "");
   const preview = useCallback(() => ({ ...sampleJobs(), offset, tasks: sampleJobs().tasks.filter(t => (!agent || agent === t.agent) && (!state || state === t.state)).slice(offset, offset + 50) }), [state, agent, offset]);
   const read = useWorkspaceRead(account, "factoryTasks", { projectId: project.id, offset: String(offset), limit: "50", state, agent }, preview, validTasks);
   useFactoryRefresh(read.refresh);
   useTick(tick, read.refresh);
   const tasks = read.data?.tasks;
+  const paged = offset > 0 || tasks?.length === 50;
+  const { labels, loading } = useTaskLabels(account, project.id, tasks, tick, paged);
+  const copy = (signal: AbortSignal) => {
+    if (!window.jarvisWindow || !paged) return copyTasks(tasks ?? [], labels);
+    return allTasks({ projectId: project.id, state, agent }, signal).then(rows => copyTasks(rows, labels));
+  };
   const chip = (current: string, value: string, name: string, set: (value: string) => void) => <button type="button" key={value} className="jv-chip" aria-pressed={current === value} onClick={() => { set(value); setOffset(0); }}>{name}</button>;
   return <section className="jv-panel jv-fac-fill" aria-label="Tasks">
     <div className="jv-filters"><span className="jv-sub">State</span><div className="jv-row jv-wrap" role="group" aria-label="State">{chip(state, "", "All states", setState)}{states.map(s => chip(state, s, stateName(s), setState))}</div>
-      <span className="jv-filters__sep" /><span className="jv-sub">Agent</span><div className="jv-row" role="group" aria-label="Agent">{chip(agent, "", "All agents", setAgent)}{["codex", "copilot"].map(a => chip(agent, a, a, setAgent))}</div></div>
+      <span className="jv-filters__sep" /><span className="jv-sub">Agent</span><div className="jv-row" role="group" aria-label="Agent">{chip(agent, "", "All agents", setAgent)}{["codex", "copilot"].map(a => chip(agent, a, a, setAgent))}</div>
+      <span className="jv-grow" /><CopyAction key={JSON.stringify([account, project.id, state, agent])} label="all matching Factory tasks" disabled={!tasks?.length || loading} value={copy} /></div>
     {!tasks ? <FactoryState read={read} what="the tasks" /> : <div className="jv-scroll">{read.error && <FactoryState read={read} what="the tasks" />}
-      {tasks.length ? <Columns id="factory.1"><table className="jv-table jv-tasktable"><thead><tr><th>Issue</th><th>Task</th><th>State</th><th>Agent</th><th>Activity</th><th>Branch</th><th className="is-num">Attempt</th><th>Pull request</th><th>Checks</th><th>Created</th></tr></thead>
+      {tasks.length ? <Columns id="factory.1"><table className="jv-table jv-tasktable"><thead><tr><th>Issue</th><th>Task</th><th>Labels</th><th>State</th><th>Agent</th><th>Activity</th><th>Branch</th><th className="is-num">Attempt</th><th>Pull request</th><th>Checks</th><th>Created</th></tr></thead>
         <tbody>{tasks.map(t => <tr key={t.id} onClick={() => onOpen(t.id)}>
           <td className="is-dim">{t.issueNumber ? "#" + t.issueNumber : "–"}</td>
           <td className="is-main"><button type="button" className="jv-link jv-trunc" title={t.title} onClick={event => { event.stopPropagation(); onOpen(t.id); }}>{t.title}</button></td>
+          <td>{!t.issueNumber ? "–" : loading && !labels(t) ? <span className="jv-faint">…</span> : <IssueLabels labels={labels(t)} compact />}</td>
           <td><Status state={stateTone(t.state)} live={t.state === "Running"}>{stateName(t.state)}</Status></td>
           <td className="jv-muted">{t.agent}</td>
           <td className="jv-tasktable__text" title={t.activity ?? undefined}>{t.activity ? <span className={t.state === "Running" ? "jv-wait" : undefined}>{t.activity}</span> : "–"}</td>
@@ -108,11 +118,11 @@ function TaskList({ account, project, tick, onOpen }: ViewProps) {
 const runTone = (run: { status: string; conclusion?: string }) => run.conclusion ? tone(run.conclusion) : run.status === "completed" ? "idle" : "accent";
 const releaseTone = (status: string) => tone(status) === "idle" ? "accent" : tone(status);
 
-function ReleaseView({ account, project, query, tick, onOpen }: ViewProps) {
+function ReleaseView({ layout, account, project, query, tick, onOpen }: ViewProps & { layout: PageLayout }) {
   const read = useWorkspaceRead(account, "factoryReleases", { projectId: project.id }, sampleReleases, validReleases);
   useFactoryRefresh(read.refresh);
   useTick(tick, read.refresh);
-  const [openRelease, setOpenRelease] = useState(""), [openCommit, setOpenCommit] = useState("");
+  const [openRelease, setOpenRelease] = usePageState("release", ""), [openCommit, setOpenCommit] = usePageState("commit", "");
   const v = read.data;
   if (!v) return <section className="jv-panel jv-fac-fill"><FactoryState read={read} what="the releases" /></section>;
   const search = query.trim().toLowerCase().replace(/^#/, "");
@@ -136,10 +146,10 @@ function ReleaseView({ account, project, query, tick, onOpen }: ViewProps) {
         {!built.length && <span className="jv-faint">None recorded.</span>}
       </div>}</div>;
   };
-  return <div className="jv-relview">{read.error && <FactoryState read={read} what="the releases" />}
-    <section className="jv-panel" aria-label="Releases"><header className="jv-panel__head"><h3>Releases</h3><span className="jv-sub">{releases.length} shown</span><span className="jv-grow" />{building > 0 && <Status state="accent" live>{building} in progress</Status>}</header>
-      <div className="jv-panel__body jv-scroll jv-rels">{releases.map(Release)}{!releases.length && <p className="jv-faint">{search ? "No release matches." : "No releases yet."}</p>}</div></section>
-    <section className="jv-panel" aria-label="Commits"><header className="jv-panel__head"><h3>Commits</h3><span className="jv-sub">{project.default_branch}{v.graph?.truncated ? " · showing the latest commits" : ""}</span></header>
+  return <PanelGrid layout={layout} className="jv-relview">{read.error && <FactoryState read={read} what="the releases" />}
+    <PanelSlot title="Releases" w={3}><section className="jv-panel" aria-label="Releases"><header className="jv-panel__head"><h3>Releases</h3><span className="jv-sub">{releases.length} shown</span><span className="jv-grow" />{building > 0 && <Status state="accent" live>{building} in progress</Status>}</header>
+      <div className="jv-panel__body jv-scroll jv-rels">{releases.map(Release)}{!releases.length && <p className="jv-faint">{search ? "No release matches." : "No releases yet."}</p>}</div></section></PanelSlot>
+    <PanelSlot title="Commits" w={5}><section className="jv-panel" aria-label="Commits"><header className="jv-panel__head"><h3>Commits</h3><span className="jv-sub">{project.default_branch}{v.graph?.truncated ? " · showing the latest commits" : ""}</span></header>
       <div className="jv-scroll jv-commits">{commits.map(c => {
         const on = v.workflowRuns.filter(w => w.headSha === c.sha), tones = on.map(runTone);
         const dot = tones.includes("critical") ? "critical" : tones.includes("accent") ? "accent" : tones.includes("positive") ? "positive" : "idle";
@@ -157,29 +167,31 @@ function ReleaseView({ account, project, query, tick, onOpen }: ViewProps) {
             {on.map(w => <p key={w.id}>{w.workflow} · {w.conclusion || w.status}</p>)}
           </div>}</div>;
       })}{!commits.length && <p className="jv-faint jv-fac-pad">{search ? "No commit matches." : "No commit history available."}</p>}</div>
-      <footer className="jv-panel__foot"><span>A release, pull request and run are shown on the commit they were built from.</span></footer></section>
+      <footer className="jv-panel__foot"><span>A release, pull request and run are shown on the commit they were built from.</span></footer></section></PanelSlot>
     <div className="jv-relview__side">
-      <section className="jv-panel" aria-label="Pull requests"><header className="jv-panel__head"><h3>Pull requests</h3><span className="jv-sub">{pulls.length} shown</span></header>
+      <PanelSlot title="Pull requests" w={4}><section className="jv-panel" aria-label="Pull requests"><header className="jv-panel__head"><h3>Pull requests</h3><span className="jv-sub">{pulls.length} shown</span></header>
         <div className="jv-scroll">{pulls.length ? <Columns id="factory.2"><table className="jv-table"><thead><tr><th>PR</th><th>Branch</th><th>State</th><th>Checks</th><th /></tr></thead>
           <tbody>{pulls.map(p => <tr key={p.id}><td><GitHubLink repo={project.repo} kind="pull" id={p.number}>#{p.number}</GitHubLink></td><td className="is-main jv-mono" title={p.branch}>{p.branch}</td><td className="jv-muted">{p.state}</td><td><Status state={tone(p.checks)}>{p.checks}</Status></td><td>{task(p.taskId)}</td></tr>)}</tbody></table></Columns>
-          : <p className="jv-faint jv-fac-pad">{search ? "No pull request matches." : "No pull requests."}</p>}</div></section>
-      <section className="jv-panel" aria-label="Workflow runs"><header className="jv-panel__head"><h3>Workflow runs</h3><span className="jv-sub">{runs.length} shown</span></header>
+          : <p className="jv-faint jv-fac-pad">{search ? "No pull request matches." : "No pull requests."}</p>}</div></section></PanelSlot>
+      <PanelSlot title="Workflow runs" w={4}><section className="jv-panel" aria-label="Workflow runs"><header className="jv-panel__head"><h3>Workflow runs</h3><span className="jv-sub">{runs.length} shown</span></header>
         <div className="jv-scroll">{runs.length ? <Columns id="factory.3"><table className="jv-table"><thead><tr><th>Workflow</th><th>Commit</th><th>Result</th><th className="is-num">Started</th><th className="is-num">Done</th><th /></tr></thead>
           <tbody>{runs.map(w => <tr key={w.id}><td className="is-main" title={w.workflow}>{w.workflow}</td><td className="jv-mono is-dim" title={w.headSha}>{w.headSha.slice(0, 7)}</td><td><Status state={runTone(w)}>{w.conclusion || w.status}</Status></td>
             <td className="is-num is-dim" title={full(w.startedAt)}>{when(w.startedAt)}</td><td className="is-num is-dim" title={full(w.completedAt)}>{when(w.completedAt)}</td>
             <td>{w.pullRequestNumber ? <GitHubLink repo={project.repo} kind="pull" id={w.pullRequestNumber} /> : null}{task(w.taskId)}</td></tr>)}</tbody></table></Columns>
-          : <p className="jv-faint jv-fac-pad">{search ? "No run matches." : "No runs yet."}</p>}</div></section>
+          : <p className="jv-faint jv-fac-pad">{search ? "No run matches." : "No runs yet."}</p>}</div></section></PanelSlot>
     </div>
-  </div>;
+  </PanelGrid>;
 }
 
 const finds: Record<View, string> = { Floor: "Find a task or #", Board: "Find an issue or #", Tasks: "", Releases: "Find a release, PR or commit", "Clean-up": "" };
 
 export function DesktopFactory({ account, incoming, consume }: { account: string | null; incoming?: FactoryLocation; consume?: (value: undefined) => void }) {
   const projects = useWorkspaceRead(account, "factoryProjects", {}, sampleProjects, validProjects);
-  const [selected, setSelected] = useState(""), [view, setView] = useState<View>("Floor"), [detail, setDetail] = useState(""), [creating, setCreating] = useState(false);
-  const [query, setQuery] = useState(""), [tick, setTick] = useState(0);
+  const [selected, setSelected] = usePageState("project", ""), [view, setView] = usePageState<View>("view", "Floor"), [detail, setDetail] = usePageState("task", ""), [creating, setCreating] = useState(false);
+  const [query, setQuery] = usePageState("query", ""), [tick, setTick] = useState(0);
   const project = projects.data?.find(p => p.id === selected) ?? projects.data?.[0];
+  const [floorTask, setFloorTask] = useState("");
+  usePageTopic([project?.repo, view, detail ? "Task " + detail : view === "Floor" ? floorTask : query].filter(Boolean).join(" · "));
   const [target, setTarget] = useState<FactoryLocation>();
   useLayoutEffect(() => {
     const open = (event: Event) => {
@@ -198,31 +210,34 @@ export function DesktopFactory({ account, incoming, consume }: { account: string
     setView("Tasks"); setDetail(incoming.taskId ?? ""); setQuery(""); consume?.(undefined);
   }, [incoming, projects.data, creating, consume]);
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [detail, view, creating, selected]);
+  const layout = usePageLayout("Factory", view);
+  const dashboard = view === "Floor" || view === "Releases";
   const inner = creating || !!detail, find = inner ? "" : finds[view];
   const shared = project && { account, project, query, tick, onOpen: setDetail };
-  return <div className="jv jv-page jv-factory-page" data-factory-project={project?.id} data-command={target?.commandId} data-creating={creating ? "yes" : undefined}>
+  return <div className="jv jv-page jv-factory-page" onKeyDown={layout.onKeyDown} data-factory-project={project?.id} data-command={target?.commandId} data-creating={creating ? "yes" : undefined}>
     <header className="jv-pagehead"><h1>Factory</h1>
       {project && <span className="jv-sub jv-fac-repo"><GitBranch size={14} aria-hidden="true" />{project.repo}</span>}
       <span className="jv-grow" />
-      {find && <label className="jv-field jv-fac-find"><MagnifyingGlass size={14} aria-hidden="true" /><input type="search" aria-label={find} placeholder={find} value={query} maxLength={200} onChange={e => setQuery(e.target.value)}
+      {find && !layout.editing && <label className="jv-field jv-fac-find"><MagnifyingGlass size={14} aria-hidden="true" /><input type="search" aria-label={find} placeholder={find} value={query} maxLength={200} onChange={e => setQuery(e.target.value)}
         onKeyDown={e => { if (e.key === "Escape" && query) { e.stopPropagation(); setQuery(""); } }} />
         {query && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Clear search" onClick={() => setQuery("")}><X size={12} aria-hidden="true" /></button>}</label>}
-      {project && !inner && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh Factory" title="Refresh" onClick={() => setTick(n => n + 1)}><ArrowClockwise size={16} aria-hidden="true" /></button>}
-      {project && !inner && <button type="button" className="jv-btn jv-btn--primary" onClick={() => setCreating(true)}><Plus size={14} weight="bold" aria-hidden="true" />New task</button>}
+      {project && !inner && !layout.editing && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh Factory" title="Refresh" onClick={() => setTick(n => n + 1)}><ArrowClockwise size={16} aria-hidden="true" /></button>}
+      {project && !inner && dashboard && <LayoutTools layout={layout} />}
+      {project && !inner && !layout.editing && <button type="button" className="jv-btn jv-btn--primary" onClick={() => setCreating(true)}><Plus size={14} weight="bold" aria-hidden="true" />New task</button>}
     </header>
     {!projects.data && <section className="jv-panel jv-fac-fill"><FactoryState read={projects} what="the Factory projects" /></section>}
     {projects.data && !project && <section className="jv-panel jv-fac-fill"><div className="jv-empty"><Kanban aria-hidden="true" /><strong>No projects available</strong><span>Factory projects show here once one is set up.</span></div></section>}
     {project && shared && <>
       <div className="jv-fac-bar">
         {inner ? <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => { setCreating(false); setDetail(""); }}><CaretLeft size={14} aria-hidden="true" />Back to {view.toLowerCase()}</button>
-          : <nav aria-label="Factory views" className="jv-seg">{views.map(v => <button type="button" key={v} aria-pressed={v === view} onClick={() => { setTarget(undefined); setView(v); setQuery(""); }}>{v}</button>)}</nav>}
+          : <nav aria-label="Factory views" className="jv-seg">{views.map(v => <button type="button" key={v} disabled={layout.editing && v !== "Floor" && v !== "Releases"} title={layout.editing && v !== "Floor" && v !== "Releases" ? "Save or cancel the layout first" : undefined} aria-pressed={v === view} onClick={() => { setTarget(undefined); setView(v); setQuery(""); }}>{v}</button>)}</nav>}
         {projects.data!.length > 1 && <><span className="jv-filters__sep" /><span className="jv-sub">Project</span><div className="jv-row" role="group" aria-label="Project">{projects.data!.map(p => <button type="button" key={p.id} className="jv-chip" aria-pressed={p.id === project.id}
           onClick={() => { setTarget(undefined); setSelected(p.id); setDetail(""); setCreating(false); setQuery(""); }}>{p.name}</button>)}</div></>}
       </div>
       {creating ? <div className="jv-fac-view"><FactoryCreate project={project} account={account} onPolicySaved={projects.refresh} onCreated={id => { setCreating(false); setDetail(id); }} /></div>
         : detail ? <div className="jv-fac-view"><FactoryDetail key={detail} id={detail} account={account} /></div>
-        : <div className="jv-fac-view" key={project.id + view}>{view === "Floor" ? <FloorView {...shared} onReleases={() => { setTarget(undefined); setView("Releases"); setQuery(""); }} />
-          : view === "Board" ? <BoardView key={target?.commandId} {...shared} /> : view === "Tasks" ? <TaskList {...shared} /> : view === "Clean-up" ? <CleanupView {...shared} /> : <ReleaseView {...shared} />}</div>}
+        : <div className="jv-fac-view" key={project.id + view}>{view === "Floor" ? <FloorView describe={setFloorTask} layout={layout} {...shared} onReleases={() => { setTarget(undefined); setView("Releases"); setQuery(""); }} />
+          : view === "Board" ? <BoardView key={target?.commandId} {...shared} /> : view === "Tasks" ? <TaskList {...shared} /> : view === "Clean-up" ? <CleanupView {...shared} /> : <ReleaseView layout={layout} {...shared} />}</div>}
     </>}
   </div>;
 }

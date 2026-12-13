@@ -22,6 +22,7 @@ namespace Jarvis.BrowserHost;
 //   out  {"type":"reply","id":n,"ok":true,"value"} or {"type":"reply","id":n,"ok":false,"error":"<code>"}
 //        {"type":"ready","version"} once WebView2 runs, or {"type":"fatal","reason":"webview2"} when it is missing
 //        {"type":"state","tab","url","title","back","forward","loading"}
+//        {"type":"icon","tab","png"}                        the current site's icon as base64 PNG, or empty
 //        {"type":"failed","tab"}                            the page could not be loaded
 //        {"type":"focus","tab","focused"} and {"type":"focus-out","tab"} (Tab key past the last element)
 //        {"type":"popup","tab","request","url","user"}      the page asked for a new window; answer adopt or refuse
@@ -327,6 +328,7 @@ sealed class Tab
 {
     readonly Host _host;
     bool _loading;
+    int _iconRevision;
     (ulong Id, TaskCompletionSource<bool> Done)? _expected;
 
     public string Id { get; }
@@ -381,7 +383,13 @@ sealed class Tab
         core.SourceChanged += (_, _) => Publish();
         core.HistoryChanged += (_, _) => Publish();
         core.DocumentTitleChanged += (_, _) => Publish();
-        core.ContentLoading += (_, _) => Publish();
+        core.ContentLoading += (_, _) =>
+        {
+            ++_iconRevision;
+            SendIcon("");
+            Publish();
+        };
+        core.FaviconChanged += async (_, _) => await UpdateIcon(core);
         core.NewWindowRequested += (_, e) => _host.OfferPopup(this, e);
         core.WindowCloseRequested += (_, _) => _host.Send(new JsonObject { ["type"] = "closing", ["tab"] = Id });
         core.PermissionRequested += (_, e) => { e.State = CoreWebView2PermissionState.Deny; e.Handled = true; };
@@ -412,6 +420,23 @@ sealed class Tab
             ["type"] = "state", ["tab"] = Id, ["url"] = core.Source, ["title"] = core.DocumentTitle,
             ["back"] = core.CanGoBack, ["forward"] = core.CanGoForward, ["loading"] = _loading,
         });
+    }
+
+    void SendIcon(string png) => _host.Send(new JsonObject { ["type"] = "icon", ["tab"] = Id, ["png"] = png });
+
+    // Reuse Edge's decoded icon. Never fetch a site's resources in the Jarvis renderer.
+    async Task UpdateIcon(CoreWebView2 core)
+    {
+        var revision = ++_iconRevision;
+        try
+        {
+            using var stream = await core.GetFaviconAsync(CoreWebView2FaviconImageFormat.Png);
+            if (stream is null || stream.Length is <= 0 or > 16384) return;
+            var bytes = new byte[stream.Length];
+            await stream.ReadExactlyAsync(bytes);
+            if (!Closed && revision == _iconRevision) SendIcon(Convert.ToBase64String(bytes));
+        }
+        catch (Exception) { /* A missing icon or a closed tab keeps the default globe. */ }
     }
 
     public Task<bool> Navigate(string url)

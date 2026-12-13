@@ -106,6 +106,10 @@ html[data-motion=reduced] .jv-panel { transition: none; }
 .jv-count { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--fill-selected); color: var(--ink-muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 
 .jv-chip { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 6px; border: 1px solid var(--line); border-radius: var(--jv-r-control); background: transparent; color: var(--ink-muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.jv-issue-labels { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); min-width: 0; max-width: 100%; vertical-align: middle; }
+.jv-issue-labels .jv-chip { min-width: 0; max-width: 100%; height: 18px; font-size: 11px; }
+.jv-issue-labels .jv-chip > span { overflow: hidden; text-overflow: ellipsis; }
+.jv-table .jv-issue-labels { flex-wrap: nowrap; max-width: 130px; }
 .jv-chip[aria-pressed="true"] { background: var(--accent-soft); border-color: transparent; color: var(--ink); }
 .jv-status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 500; color: var(--ink); white-space: nowrap; }
 .jv-status svg { width: 14px; height: 14px; color: var(--c, var(--ink-faint)); }
@@ -176,6 +180,11 @@ html[data-motion=reduced] .jv-live * { animation: none; opacity: 1; } html[data-
 /* A line is drawn from left to right. When the period or the type changes, a bar that stays moves to its new height in base time. */
 .jv-svg .jv-line { animation: jv-draw calc(var(--jv-slow) * 1.5) var(--jv-ease) both; }
 .jv-svg .jv-mark { transition: y var(--jv-base) var(--jv-ease), height var(--jv-base) var(--jv-ease), x var(--jv-base) var(--jv-ease), width var(--jv-base) var(--jv-ease); }
+/* Follow a value update without replaying the entrance. Pointer markers always track the pointer directly. */
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion=reduced]) .jv-svg :is(path.jv-stroke, .jv-stroke > path, .jv-flow__l) { transition: d var(--jv-base) var(--jv-ease), fill var(--jv-base), stroke var(--jv-base), opacity var(--jv-fast); }
+  html:not([data-motion=reduced]) .jv-svg circle:not(.jv-dot-mark) { transition: cx var(--jv-base) var(--jv-ease), cy var(--jv-base) var(--jv-ease), r var(--jv-base); }
+}
 @keyframes jv-rise { from { transform: scaleY(0); } } @keyframes jv-appear { from { opacity: 0; } } @keyframes jv-draw { from { clip-path: inset(-8px 100% -8px -8px); } to { clip-path: inset(-8px -8px -8px -8px); } }
 html[data-motion=reduced] .jv-svg :is(.jv-mark, .jv-stroke) { animation: none; transition: none; }
 @media (prefers-reduced-motion: reduce) { .jv-svg :is(.jv-mark, .jv-stroke) { animation: none; transition: none; } }
@@ -222,7 +231,9 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-kpi__label svg { width: 14px; height: 14px; color: var(--ink-faint); }
 .jv-kpi__value { display: flex; align-items: baseline; gap: var(--space-2); white-space: nowrap; }
 .jv-kpi__foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-top: 4px; color: var(--ink-faint); font-size: 12px; white-space: nowrap; }
-.jv-widget .jv-kpi { overflow: hidden; } .jv-menu[hidden] { display: none !important; }
+.jv-kpis .jv-kpi__foot > span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.jv-kpis .jv-kpi__label { white-space: normal; }
+.jv-kpis .jv-kpi, .jv-widget .jv-kpi { overflow: hidden; } .jv-menu[hidden] { display: none !important; }
 .jv-kpi__bar { height: 4px; margin: 5px 0 0; border-radius: 2px; background: var(--track); overflow: hidden; } .jv-kpi__bar i { display: block; width: 100%; transform: translateX(calc(var(--v) * 1% - 100%)); height: 100%; border-radius: 2px; background: var(--c, var(--data-1)); }
 /* A bar against a target says where the figure stands: green on target, amber close, red behind. Status colours, never chart colours. */
 .jv-kpi__bar.is-positive { --c: var(--positive); } .jv-kpi__bar.is-caution { --c: var(--caution); } .jv-kpi__bar.is-critical { --c: var(--critical); }
@@ -263,8 +274,54 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-toast { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 36px; padding: 2px 4px 2px var(--space-3); border-radius: var(--jv-r-control); background: var(--surface-raised); box-shadow: var(--shadow-float); font-size: 13px; }
 .jv-empty { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); padding: var(--space-7) var(--space-5); text-align: center; color: var(--ink-muted); } .jv-empty > svg { width: 24px; height: 24px; color: var(--ink-faint); }
 
-.jv-widgets { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--jv-gap); align-items: start; }
-.jv-widget { grid-column: span var(--w, 4); height: var(--h, auto); }
+/* A step is half the original track plus its gutter. Moving or resizing by two steps preserves
+   the same outer dimensions at any density. Shared by Home and every arranged dashboard. */
+.jv .jv-layout-grid {
+  --jv-cols: 24; --jv-rowh: calc((72px - var(--jv-gap)) / 2);
+  display: grid; position: relative; isolation: isolate; align-items: stretch; align-content: start;
+  grid-template-columns: repeat(var(--jv-cols), minmax(0, 1fr)); grid-template-rows: none;
+  grid-auto-rows: var(--jv-rowh); grid-auto-flow: row; gap: var(--jv-gap);
+}
+.jv-widget { grid-column: span var(--w); grid-row: span var(--rows); }
+.jv .jv-layout-grid.is-custom [data-layout-panel], .jv-widgets--free .jv-widget {
+  grid-column: var(--x) / span var(--w); grid-row: var(--y) / span var(--rows);
+}
+.jv-layout-grid.is-custom [data-layout-panel] > .jv-panel__body { overflow: auto; }
+.jv .jv-layout-grid.is-editing, .is-editing .jv-widgets { padding-bottom: calc(4 * (var(--jv-rowh) + var(--jv-gap))); }
+.jv-layout-grid.is-editing::before, .is-editing .jv-widgets::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; border-radius: var(--jv-r-tiny);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--ink) 7%, transparent) calc(100% - var(--jv-gap)), transparent calc(100% - var(--jv-gap))) 0 0 / calc((100% + var(--jv-gap)) / var(--jv-cols)) 100%;
+  mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap)));
+}
+.jv-panel-slot { display: contents; }
+.jv-layout-grid .jv-panel-slot { display: flex; position: relative; flex-direction: column; min-width: 0; min-height: 0; }
+.jv-layout-grid .jv-panel-slot > .jv-panel { flex: 1; min-height: 0; max-height: none; height: auto; }
+.jv-panel-tools { flex: none; display: flex; position: relative; align-items: center; justify-content: space-between; padding: 0 var(--space-4); height: var(--size-control-sm); border-radius: var(--jv-r-card) var(--jv-r-card) 0 0; background: var(--surface-sunken); }
+.jv-panel-tools .jv-widget__grip { color: var(--ink-muted); }
+.jv-panel-slot:has(> .jv-panel-tools) > .jv-panel { border-top-left-radius: 0; border-top-right-radius: 0; }
+.jv-layout-grid.is-editing [data-layout-panel] { outline: 1px dashed var(--line-strong); outline-offset: 2px; border-radius: var(--jv-r-card); }
+.jv-layout-grid.is-editing [data-layout-panel] > :is(.jv-panel__head, .jv-hl-head) { position: relative; gap: var(--space-2); }
+.jv-layout-grid.is-editing [data-layout-panel] > .jv-panel__head .jv-sub { display: none; }
+.jv-layout-grid:has(.is-moving) { user-select: none; }
+.jv-layout-grid .is-moving { opacity: .65; box-shadow: 0 0 0 2px var(--focus), var(--shadow-float); z-index: 3; user-select: none; }
+.jv-layout-grid .jv-widget__grip { left: 50%; display: grid; place-items: center; width: 32px; height: 22px; margin: -11px 0 0 -16px; padding: 0; border: 0; border-radius: var(--jv-r-tiny); background: none; touch-action: none; }
+.jv-layout-grid .jv-widget__grip:hover { background: var(--fill-control); color: var(--ink); }
+.jv-layout-grid .jv-widget__grip:active { cursor: grabbing; }
+.jv-layout-grid .jv-widget__size { padding: 0; border-top: 0; border-left: 0; background: none; touch-action: none; }
+.jv-layout-grid .jv-widget__size::before { content: ""; position: absolute; inset: -2px; }
+.jv-layout-grid .jv-widget__dim { display: inline-flex; }
+.jv-hint { white-space: nowrap; }
+.is-editing .jv-panel__head { flex-wrap: wrap; }
+/* Keep the grid still while arranging. Retain the animation name so saving does not replay the entrance. */
+.desktop-page-content .is-editing :is(.jv-panel, .jv-table tbody tr, .jv-note, .jv-task) { animation-duration: 0s; animation-delay: 0s; }
+@container (max-width: 1340px) { .jv-hint { display: none; } }
+/* Let the owner edit every column. In very narrow reading views stack panels in saved order. */
+@container (max-width: 760px) {
+  .jv .jv-layout-grid.is-custom:not(.is-editing) [data-layout-panel] { grid-column: 1 / -1; grid-row: span var(--rows); }
+}
+@container (max-width: 1080px) {
+  .is-editing > .jv-pagehead .jv-fresh { display: none; }
+}
 .jv-widget .jv-panel__head { position: relative; }
 .jv-widget h3 { padding: 2px 4px; margin: 0 -4px; border-radius: var(--jv-r-tiny); outline: 0; cursor: text; }
 .jv-widget h3[contenteditable="true"], .jv-widget h3.is-renaming { background: var(--fill-field); box-shadow: 0 0 0 1px var(--focus); }

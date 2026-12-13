@@ -141,7 +141,10 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
     if(event.type==="popup"){popup(h,event);return;}
     const id=event.tab,tab=typeof id==="string"?tabs.get(id):undefined;
     if(!tab||tab.host!==h)return;
-    if(event.type==="state"){
+    if(event.type==="icon"){
+      const png=event.png;
+      if(typeof png==="string"&&png.length<=21848&&(!png||/^iVBORw0KGgo[a-zA-Z0-9+/]*={0,2}$/.test(png)))send({id,favicon:png});
+    }else if(event.type==="state"){
       tab.url=typeof event.url==="string"?event.url.slice(0,8192):"";
       tab.title=typeof event.title==="string"?event.title.slice(0,1000):"";
       tab.back=event.back===true;tab.forward=event.forward===true;tab.loading=event.loading===true;
@@ -181,7 +184,19 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
       if(!allowed())throw Error("Open the full Jarvis window to browse.");
       if(tabs.size>=16&&!tabs.has(id))throw Error("Close a browser tab to open another.");
     }
-    return lanes(id,command.kind==="open",signal,replaced=>decide(command,signal,replaced));
+    return lanes(id,command.kind==="open",signal,async replaced=>{
+      // Send only a status for this pane. Never echo the instruction, input, or page data to the UI.
+      const result=decide(command,signal,replaced);
+      const tab=tabs.get(id);
+      if(!tab||command.grant&&command.grant!==tab.grant)return result;
+      const token=Symbol();
+      tab.operation=token;
+      send({id,operation:command.kind==="inspect"?"Reading":command.kind==="act"?"Interacting":"Opening"});
+      try{return await result;}
+      finally{
+        if(tabs.get(id)===tab&&tab.operation===token){tab.operation=null;send({id,operation:""});}
+      }
+    });
   }
   async function decide(command, signal, replaced) {
     const {tabId:id} = command;
