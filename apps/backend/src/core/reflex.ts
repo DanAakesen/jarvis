@@ -6,6 +6,7 @@ import { declaredEffectOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTo
 import { isWorkspaceFastPathOperation } from './workspace-commands.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
+import { explicitWebAddress } from './browser-agent.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -275,7 +276,7 @@ export function createJevReflexClassifier(
         },
         needs_confirmation: {
           type: 'noul',
-          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, and opening, selecting or resuming an item its screen lists are reversible UI state and need no confirmation.',
+          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, opening, selecting or resuming an item its screen lists, and opening a web address Dan wrote in a browser without doing anything on the page are reversible and need no confirmation.',
         },
       };
       if (context) {
@@ -653,12 +654,20 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
   }
   const origin = windowsTurn.getStore();
   const windows = origin !== undefined && origin.ownerId === request.principal?.objectId;
-  // On Windows the internal browser can only act without a url in a tab shared with this turn; anything else needs PI.
-  const browserTarget = !windows || request.sharedScreenContext?.windowsTab !== undefined;
+  // On Windows the internal browser can only act without a url in a tab shared with this turn. Without a shared tab
+  // the fast path may only open the one web address Dan wrote himself; anything else needs PI.
+  const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
+  const browserTarget = !windows || sharedTab;
+  const webAddress = windows && !sharedTab && !request.requireSharedScreenContext && browserGoal !== undefined
+    ? explicitWebAddress(browserGoal) : undefined;
   return createReflexTargets(
     request.server.jarvisTools.list(), taskIds, browserTarget ? browserGoal : undefined, workspace,
     requestedAppName(browserGoal),
-    windows ? { windows: true, health: request.server.jarvisTools.get('health_query')?.moduleId === 'health' } : undefined,
+    windows ? {
+      windows: true,
+      health: request.server.jarvisTools.get('health_query')?.moduleId === 'health',
+      ...(webAddress ? { webAddress, internalBrowser: origin?.surface !== 'widget' } : {}),
+    } : undefined,
   );
 }
 
@@ -670,6 +679,31 @@ export interface WindowsReflexOptions {
   readonly windows: true;
   /** Health is a page only when its module is enabled. */
   readonly health?: boolean;
+  /** The one web address Dan wrote in this message, on a turn with no shared tab (#2553). */
+  readonly webAddress?: string;
+  /** False on the compact widget, which has no internal browser pane: only Chrome can open the address there. */
+  readonly internalBrowser?: boolean;
+}
+
+/**
+ * Opening the web address Dan wrote, through the normal browser_do tool: in the internal browser (the Windows default)
+ * or in Chrome, which Decision may choose only when he asked for it. The goal is navigation only, so the tool opens the
+ * page and checks it without planning any further step.
+ */
+function createWebAddressTargets(tool: RegisteredTool, windows: WindowsReflexOptions): ReflexTarget[] {
+  const url = windows.webAddress;
+  if (!url) return [];
+  const goal = `Open ${url}`;
+  return [
+    ...(windows.internalBrowser ? [{
+      choice: 'open_web_address', tool, arguments: { goal, url },
+      description: `open the web address ${url} that Dan wrote, in the Jarvis internal browser (the default when he names no browser); nothing else is done on the page`,
+    }] : []),
+    {
+      choice: 'open_web_address_chrome', tool, arguments: { goal, url, surface: 'chrome' },
+      description: `open the web address ${url} that Dan wrote, in the external browser (Chrome) on the PC, only when he explicitly asks for Chrome or his own browser; nothing else is done on the page`,
+    },
+  ];
 }
 
 const windowsNavigationPages = ['home', 'factory', 'settings', 'usage', 'notes', 'knowledge', 'workspaces', 'status'] as const;
@@ -764,6 +798,10 @@ export function createReflexTargets(
       continue;
     }
     if (!tool.reflexSafe) continue;
+    if (tool.name === 'browser_do' && windows?.webAddress) {
+      targets.push(...createWebAddressTargets(tool, windows));
+      continue;
+    }
     const required = Array.isArray(tool.inputSchema.required) ? tool.inputSchema.required : [];
     if (tool.name === 'browser_do' && typeof browserGoal === 'string' &&
         browserGoal.trim().length > 0 && browserGoal.length <= 4_000) {

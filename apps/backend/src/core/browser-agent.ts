@@ -1089,6 +1089,23 @@ function isSingleUrlOrDomain(target: string): boolean {
 }
 
 /**
+ * The one web address Dan wrote out in a message (a full HTTP(S) URL or a bare domain such as youtube.com), as the URL
+ * the browser would open, or undefined when he wrote none or more than one. Only what he typed or said is used: a
+ * name without its domain ("YouTube") is never turned into an address. Whether he asked to open it is not decided here.
+ */
+export function explicitWebAddress(text: string): string | undefined {
+  if (text.length > 4_000) return undefined;
+  const found = new Set<string>();
+  for (const word of text.split(/\s+/u)) {
+    const token = word.replace(/^[("'`“‘<[]+/u, '').replace(/[)"'`”’>\],;:!?]+$/u, '').replace(/\.+$/u, '');
+    if (!token || !isSingleUrlOrDomain(token)) continue;
+    const url = safeUrl(/^https?:\/\//iu.test(token) ? token : `https://${token}`);
+    if (url) found.add(url);
+  }
+  return found.size === 1 ? [...found][0] : undefined;
+}
+
+/**
  * Strict allowlist for single-intent navigation goals: an English or Danish open/go-to/visit verb
  * followed by a single HTTP(S) URL or domain, optionally followed by one generic noun
  * (page/site/side/siden), and nothing after it. Anything else goes through the planner and verifier.

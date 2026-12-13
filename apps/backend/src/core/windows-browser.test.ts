@@ -9,9 +9,10 @@ import {
   isSafeKeySequence,
 } from './keyboard-actions.js';
 import { confirmToolCall } from './tool-calls.js';
-import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
-import { windowsTurn } from './windows-origin.js';
+import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { findChatReflexReplay, reflexTurnNote, registerChatReflex, runReflexTurn, startWindowsVoiceFastPath, windowsReflexBudgetMs, type ReflexClassifier } from './reflex.js';
 
 describe('Windows pane operations', () => {
   it('accepts one exact owner/session/tab acknowledgement and cancels abandoned operations', async () => {
@@ -1553,5 +1554,150 @@ describe('Windows pane operations', () => {
     });
     expect(decide).not.toHaveBeenCalled();
     expect(verify).not.toHaveBeenCalled();
+  });
+});
+
+describe('opening a web address Dan wrote, through the Windows Decision fast path with no shared tab', () => {
+  const owner = 'owner';
+  const desktop = { ownerId: owner, clientId: randomUUID(), surface: 'desktop' as const };
+
+  /** The real browser_do tool behind the real fast path, with a synthetic internal browser and Chrome. */
+  function fixture(receipts: { open?: (op: WindowsBrowserRequest) => unknown; inspect?: (op: WindowsBrowserRequest) => unknown } = {}) {
+    const page = (tabId: string, url: string) => ({ tabId, snapshotId: randomUUID(), title: 'Page', url,
+      elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] });
+    const panel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+      if (op.kind === 'open') return receipts.open ? receipts.open(op) : { tabId: op.tabId };
+      if (op.kind === 'inspect') return receipts.inspect ? receipts.inspect(op) : page(op.tabId, 'https://www.youtube.com/');
+      throw Error('No page action may run for a navigation-only open');
+    });
+    const chromeTab = { id: '7', title: 'YouTube', url: 'https://www.youtube.com/', focused: true };
+    const chrome = vi.fn(async (name: string, input: unknown) => {
+      if (name === 'pc_open') return { opened: true, input };
+      if (name === 'pc_browser_tabs') return { tabs: [chromeTab], nextOffset: null };
+      if (name === 'pc_browser_snapshot') return page(chromeTab.id, chromeTab.url);
+      throw Error(`Unexpected ${name}`);
+    });
+    const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
+    const agent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
+    const browserDo = { ...createBrowserAgentModule(agent).tools.find(({ name }) => name === 'browser_do')!, moduleId: 'browser-agent' } as RegisteredTool;
+    const rows: unknown[] = [];
+    const request = (route: '/chat' | '/voice/relay' = '/chat', shared?: { id: string; grant: string }) => ({
+      principal: { objectId: owner },
+      routeOptions: { url: route },
+      compileValidationSchema: () => () => true,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      ...(shared ? { requireSharedScreenContext: true, sharedScreenContext: { screenDescription: 'Shared tab', windowsTab: shared } } : {}),
+      server: {
+        ownerObjectId: owner,
+        workspaceCommands: { snapshot: () => undefined, requestWindowsBrowser: panel, execute: async () => undefined },
+        jarvisTools: {
+          list: () => [browserDo],
+          get: (name: string) => name === 'browser_do' ? browserDo : name.startsWith('pc_')
+            ? { execute: (input: unknown) => chrome(name, input) } : undefined,
+        },
+        toolCallStore: { record: async (row: unknown) => { rows.push(row); } },
+        jarvisActivityHub: { publish: () => undefined },
+        systemHealthDiagnostics: { record: () => undefined },
+      },
+    }) as unknown as FastifyRequest;
+    const offered: Array<Array<{ choice: string; arguments: Readonly<Record<string, unknown>> }>> = [];
+    /** Decision's stand-in: it records the choices it was given and picks one by name, or the main agent. */
+    const decision = (choice: string): ReflexClassifier => ({
+      classify: async (_text, targets) => {
+        offered.push(targets.map(({ choice: id, arguments: args }) => ({ choice: id, arguments: args })));
+        return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false,
+          target: targets.find(({ choice: id }) => id === choice) ?? null };
+      },
+    });
+    return { panel, chrome, decide, request, rows, offered, decision };
+  }
+
+  const chat = (request: FastifyRequest, classifier: ReflexClassifier, text: string, messageId: string, origin: WindowsTurnOrigin | undefined = desktop) =>
+    windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, messageId, new AbortController().signal, { source: 'chat', budgetMs: windowsReflexBudgetMs }));
+
+  it('opens it in a new internal browser tab from Chat with its receipt, tells PI, and never runs it again for the same message', async () => {
+    const { panel, chrome, decide, request, rows, offered, decision } = fixture();
+    const finish = registerChatReflex('9301');
+    const action = await chat(request(), decision('open_web_address'), 'Open youtube.com', '9301');
+    finish(action);
+    expect(offered[0]).toEqual([
+      { choice: 'open_web_address', arguments: { goal: 'Open https://youtube.com/', url: 'https://youtube.com/' } },
+      { choice: 'open_web_address_chrome', arguments: { goal: 'Open https://youtube.com/', url: 'https://youtube.com/', surface: 'chrome' } },
+    ]);
+    expect(action).toMatchObject({ tool: 'browser_do', outcome: 'ok',
+      result: { status: 'completed', navigated: true, acted: false, result: 'Opened https://www.youtube.com/ in the internal browser; nothing else was done.' } });
+    expect(panel.mock.calls.map(([, op]) => op.kind)).toEqual(['open', 'inspect']);
+    expect(panel.mock.calls[0]?.[1]).toMatchObject({ url: 'https://youtube.com/', create: true });
+    expect(decide).not.toHaveBeenCalled();
+    expect(chrome).not.toHaveBeenCalled();
+    expect(rows).toEqual([expect.objectContaining({ tool: 'browser_do', arguments: { redacted: true }, result: { redacted: true }, outcome: 'ok' })]);
+    expect(reflexTurnNote(action)).toMatch(/^\[Already acted on for this message by the fast decision path.*Opened https:\/\/www\.youtube\.com\//u);
+
+    // PI asking again for the same message, even with other arguments, gets the receipt; a read-only look still runs.
+    await expect(findChatReflexReplay('9301', 'browser_do', { goal: 'Open YouTube', url: 'https://www.youtube.com/' }))
+      .resolves.toMatchObject({ outcome: 'refused', result: { fastPath: { outcome: 'ok' } } });
+    await expect(findChatReflexReplay('9301', 'browser_do', { goal: 'Open https://youtube.com/', url: 'https://youtube.com/' }))
+      .resolves.toMatchObject({ outcome: 'ok' });
+    await expect(findChatReflexReplay('9301', 'browser_do', { goal: 'What is on the page?', mode: 'observe' })).resolves.toBeNull();
+    expect(panel).toHaveBeenCalledTimes(2);
+  });
+
+  it('opens it from Voice and in Chrome only when Decision picks the Chrome choice Dan asked for', async () => {
+    const { panel, chrome, request, offered, decision } = fixture();
+    const note = await startWindowsVoiceFastPath(request('/voice/relay'), decision('open_web_address_chrome'),
+      'Open https://www.youtube.com/ in Chrome', '9302', desktop, new AbortController().signal);
+    expect(offered[0]?.map(({ choice }) => choice)).toEqual(['open_web_address', 'open_web_address_chrome']);
+    expect(chrome.mock.calls[0]).toEqual(['pc_open', { target: 'url', value: 'https://www.youtube.com/' }]);
+    expect(panel).not.toHaveBeenCalled();
+    expect(note).toMatch(/^\[Already acted on.*Opened https:\/\/www\.youtube\.com\/ in the external browser/u);
+    await expect(findChatReflexReplay('9302', 'browser_do', { goal: 'Open YouTube in Chrome', url: 'https://youtube.com/', surface: 'chrome' }))
+      .resolves.toMatchObject({ outcome: 'refused' });
+  });
+
+  it('offers no web address open without exactly one address Dan wrote, off Windows, for another owner or with a shared tab, and only Chrome on the widget', async () => {
+    const { panel, chrome, request, offered, decision } = fixture();
+    const choices = () => offered.at(-1)!.filter(({ choice }) => choice.startsWith('open_web_address')).map(({ choice }) => choice);
+    for (const text of ['Open YouTube', 'Open youtube.com or vimeo.com', 'What time is it?']) {
+      await expect(chat(request(), decision('open_web_address'), text, '9303')).resolves.toBeNull();
+      expect(choices()).toEqual([]);
+    }
+    // iPhone and web turns keep the old Chrome path; another owner's origin is not this turn's Windows app.
+    await chat(request(), decision('open_web_address'), 'Open youtube.com', '9304', undefined);
+    expect(offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { goal: 'Open youtube.com' } }]);
+    await chat(request(), decision('open_web_address'), 'Open youtube.com', '9305', { ...desktop, ownerId: 'someone-else' });
+    expect(choices()).toEqual([]);
+    // A shared tab keeps the #2554 shared-tab route: no new tab is opened beside it.
+    const tabId = 'web-' + randomUUID();
+    await startWindowsVoiceFastPath(request('/voice/relay'), decision('main_agent'), 'Open youtube.com', '9306',
+      { ...desktop, surface: 'browser', tabId, grant: randomUUID() }, new AbortController().signal);
+    expect(offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { goal: 'Open youtube.com' } }]);
+    await chat(request('/chat', { id: tabId, grant: randomUUID() }), decision('main_agent'), 'Open youtube.com', '9307', { ...desktop, surface: 'browser', tabId });
+    expect(choices()).toEqual([]);
+    // The compact widget has no internal browser pane.
+    await expect(chat(request(), decision('open_web_address'), 'Open youtube.com', '9308', { ...desktop, surface: 'widget' })).resolves.toBeNull();
+    expect(choices()).toEqual(['open_web_address_chrome']);
+    expect(panel).not.toHaveBeenCalled();
+    expect(chrome).not.toHaveBeenCalled();
+  });
+
+  it('never reports success on a mismatched, missing or refused receipt, and keeps an acknowledged open when the read fails', async () => {
+    const cases: Array<[Parameters<typeof fixture>[0], RegExp]> = [
+      [{ open: () => ({ tabId: 'web-' + randomUUID() }) }, /reported navigation in a different tab/u],
+      [{ open: () => undefined }, /did not confirm navigation; the page may have loaded/u],
+      [{ open: () => { throw new ToolFailure('The tab closed before answering.', { outcomeUnknown: true }); } }, /tab closed before answering/u],
+      [{ inspect: () => { throw new ToolFailure('The internal browser tab did not return a readable page.'); } },
+        /^Opened https:\/\/youtube\.com\/ in the internal browser, but reading the page failed/u],
+    ];
+    for (const [receipts, message] of cases) {
+      const { decide, request, decision } = fixture(receipts);
+      const action = await chat(request(), decision('open_web_address'), 'Open youtube.com', '9309');
+      expect(action).toMatchObject({ outcome: 'error', result: { failure: expect.stringMatching(message), outcomeUnknown: true } });
+      expect(reflexTurnNote(action)).toMatch(/If the outcome is not confirmed, say so and check before retrying/u);
+      expect(decide).not.toHaveBeenCalled();
+    }
+    const refused = fixture({ open: () => { throw new ToolRefusal('Nothing was opened.'); } });
+    const action = await chat(refused.request(), refused.decision('open_web_address'), 'Open youtube.com', '9310');
+    expect(action).toMatchObject({ outcome: 'refused' });
+    expect(reflexTurnNote(action)).toMatch(/was refused.*Do not repeat the same browser work blindly/u);
   });
 });
