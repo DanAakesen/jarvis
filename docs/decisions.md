@@ -19,6 +19,111 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-12 · `search_web` is the only web lookup, with raised credit caps and one quick retry ([#2283](https://github.com/DanAakesen/jarvis/issues/2283))
+
+By owner decisions on [#2283](https://github.com/DanAakesen/jarvis/issues/2283), Jarvis's own web search (`search_web`) is the only way to the web, and pay-as-you-go after the 1,000 free monthly credits is accepted ([#2492](https://github.com/DanAakesen/jarvis/pull/2492)).
+
+- **Higher spending guard.** Jarvis's default spending caps rise to 2,000 provider credits per UTC month and 150 per UTC day (overridable by configuration).
+- **Bounded retry and conservative accounting.** `search_web` retries once immediately on network errors or 5xx responses only when at least 3 seconds remain of the 8-second Voice budget and the credit caps still allow a second attempt; 4xx refusals, malformed 200 bodies, timeouts and caller cancellations are never retried. One `dbo.web_search_calls` row is recorded per invocation, summing credits across attempts and counting 1 credit for any failed attempt whose provider billing cannot be ruled out so the guard never under-counts.
+
+### 2026-12-12 · Usage routes for the Azure bill and GitHub limits ([#2300](https://github.com/DanAakesen/jarvis/issues/2300))
+
+Adds `GET /usage/azure` and `GET /usage/github` backed by shared Cost Management and in-memory cache modules (`azure-cost.ts`, `usage-cache.ts`) with no new SQL table ([#2490](https://github.com/DanAakesen/jarvis/pull/2490)).
+
+- **In-memory cache and refresh bounds.** Azure answers cache for 1 hour (cost updates a few times a day and Cost Management throttles per scope) and GitHub answers for 15 minutes, with one refresh at a time per provider (25 s Azure / 15 s GitHub timeout), at most one retry every 5 minutes after a failure, stale-while-revalidate serving of expired answers and `refreshError` preserved alongside the last good answer on failure.
+- **Periods and currency.** Days follow calendar days in the owner's time zone (`JARVIS_GOOGLE_TIME_ZONE`, default `Europe/Copenhagen`); an Azure day is `complete` only before the current UTC date and on or before `billedThrough`. Previous periods span the exact same number of days immediately before the active period. Money is summed in millionths and returned to four decimals in Azure's billing currency with no currency conversion; mixed currencies or a mismatched budget currency are refused.
+- **GitHub plan-derived allowances.** GitHub allowances come from the account plan read in the existing 15-minute `GET /user` call against a checked-in allowance table rather than an owner-maintained list (optional env overrides remain unused by default). Ambiguous or unknown-plan limits are omitted, Actions allowances are tracked in USD compute ($12 Free, $18 Pro per month) alongside reported minutes before runner multipliers, and limits count against the UTC calendar month.
+
+### 2026-12-12 · Voice connection tool activity events for the orb's Acting state ([#2323](https://github.com/DanAakesen/jarvis/issues/2323))
+
+The Voice socket always sends `jarvis.voice.tool.started` and `jarvis.voice.tool.finished` without an opt-in handshake, because all four clients ignore unknown event types ([#2489](https://github.com/DanAakesen/jarvis/pull/2489)).
+
+- **Opaque privacy-safe payload.** Events carry only a server-generated opaque per-tool ID and the server's active `running` count, omitting tool names, kinds and arguments so clients show the orb's Acting state without exposing tool details.
+- **Finish boundary.** Finished events fire on the MCP tool-done signal, or approximate completion at the next reply text, turn boundary or stream end when a harness-internal call completes without an explicit done signal.
+
+### 2026-12-12 · PI rebuild round 1: what matters and follow-through ([#2481](https://github.com/DanAakesen/jarvis/issues/2481))
+
+On 12 December the owner committed to all five steps of [#2480](https://github.com/DanAakesen/jarvis/issues/2480) and held `#2464`/`#2479` so its reviewed reader becomes part of standing watches. Round 1 ships steps 1 and 2 ([#2482](https://github.com/DanAakesen/jarvis/pull/2482), [#2486](https://github.com/DanAakesen/jarvis/pull/2486), migration `0141`).
+
+- **No setup list or fixed taxonomy.** Jarvis derives what matters from the whole priorities note, linked notes and allowed evidence without requiring owner setup or fixed categories; owner corrections win and removals stick ([#2482](https://github.com/DanAakesen/jarvis/pull/2482)).
+- **Existing authority and spend limits.** Follow-through runs alongside the picture of what matters under existing authority, enabled sources, one PI agent, one queue, unchanged daily allowance and the 100 DKK monthly cap (warning at 15 DKK remaining) ([#2482](https://github.com/DanAakesen/jarvis/pull/2482), [#2486](https://github.com/DanAakesen/jarvis/pull/2486)).
+- **Complete each job and account per change.** A confirmed commitment produces the calendar entry, missing travel and one short report in the same look; a real obligation produces one Vault task even when reworded; doubt merits one question and no write. Each change's success is counted separately with bounded retries and recovery handles rather than inherited from the batch ([#2486](https://github.com/DanAakesen/jarvis/pull/2486)).
+
+### 2026-12-12 · Notes backend: folder attachments, index-computed tags and Git file dates ([#2299](https://github.com/DanAakesen/jarvis/issues/2299))
+
+Ships the non-rename Notes backend capabilities while keeping link-rewriting rename in its own pull request ([#2485](https://github.com/DanAakesen/jarvis/pull/2485)).
+
+- **Attachments as Git blobs beside the note.** Uploads accept PNG, JPEG, GIF, WebP and PDF verified by content sniffing (5 MiB upload limit, 10 MiB read limit, at most 20 files per folder), choose vault-unique names, verify embeds and serve reads by resolving the embed target from an existing note.
+- **No extra metadata store.** Tags are computed from existing indexed note text with dedicated fenced/inline code detection, and note dates come from Git commit history at the file path.
+
+### 2026-12-12 · Dictate capture route with durable intent and serialized Undo ([#2301](https://github.com/DanAakesen/jarvis/issues/2301))
+
+Adds `POST /capture` and `DELETE /capture/:undoId` (migration `0140`) so one spoken capture files a task, note or order without asking which ([#2484](https://github.com/DanAakesen/jarvis/pull/2484)).
+
+- **Safe fallback and note filing.** Captures fall back to a note under `Personal/Dictated/` (with list markers escaped) whenever the deciding model or task parser is missing, fails or reports confidence below `0.75`.
+- **Intent-first idempotency and Undo locking.** Exact intent (kind, target, content hash and a per-note capture token) is stored before the first Vault write so retries and Undo match strictly and the first result wins. Apply and undo serialize under SQL `sp_getapplock`, and once Undo starts, the capture is never re-applied or re-reported as saved.
+- **Retention and immediate orders.** Undo IDs remain valid for 24 hours and the owner text stored in the receipt is cleared within about 1 hour after filing. Orders start immediately as ordinary Chat turns and cannot be undone (no in-memory hold window).
+
+### 2026-12-12 · Scan meal estimate uses cheapest vision model and existing capture vocabulary ([#2302](https://github.com/DanAakesen/jarvis/issues/2302))
+
+Adds `POST /health/meals/estimate` without a SQL migration or per-session vision budget reservation ([#2483](https://github.com/DanAakesen/jarvis/pull/2483)).
+
+- **Model and spend accounting.** Estimates call the cheapest priced vision deployment (`gpt-6-luna` at low effort, falling back to the owner's configured vision model) and record spend under the vision role outside the Proactive budget.
+- **Existing storage vocabulary.** A confirmed photo estimate is stored with the existing `photo` + `estimate` capture fields rather than adding a schema enum; `photo_estimate` exists only as a write-side API label.
+
+### 2026-12-12 · Vault task lists renamed to `Personal tasks.md` and `Work tasks.md` ([#2475](https://github.com/DanAakesen/jarvis/issues/2475))
+
+Renames the two Vault task lists from `Personal/Task inbox.md` and `Work/Task inbox.md` to `Personal/Personal tasks.md` and `Work/Work tasks.md`, defined once in `apps/backend/src/vault/task-paths.ts` ([#2476](https://github.com/DanAakesen/jarvis/pull/2476)).
+
+- **Atomic sync-time migration instead of manual rename or SQL migration.** `VaultGithubClient.move()` adds an optional `expectedTargetSha` so merging into an existing target and deleting the legacy file happens in one optimistic-concurrency Git commit. Path-keyed persisted state (`dbo.notes_preferences` and `dbo.proactive_items.evidence_json`) updates in place with one-time crash-recovery reconciliation on startup sync; reminder and dedup tables were verified path-independent.
+
+### 2026-12-12 · `browser_do` three-state completion verification and navigation-only completion ([#2470](https://github.com/DanAakesen/jarvis/issues/2470))
+
+Fixes simple "open this" goals reaching the page and then failing after 20 steps ([#2474](https://github.com/DanAakesen/jarvis/pull/2474)).
+
+- **Three-state verification and deterministic navigation.** Completion verification returns `complete`, `not_complete` or `unavailable` (fixing the Foundry `max_completion_tokens` 400 and stopping retry loops on provider error). Allowlisted navigation-only goals complete deterministically once navigation commits with a non-empty matching same-tab snapshot and no sign-in, consent or error interstitial.
+- **Honest unverified status.** Opened-but-unverified runs return `{ status: 'unverified', verification: 'unavailable', acted: false }` and emit an additive optional `status: 'opened_unverified'` on `tool-call-finished` and `/conversation/history` `toolCalls` while keeping `outcome: 'ok'`.
+
+### 2026-12-12 · Factory task `issueLabels` cached in memory with three-state omission ([#2469](https://github.com/DanAakesen/jarvis/issues/2469))
+
+`GET /factory/tasks` returns linked GitHub issue labels by caching `issueLabels` in the existing `FactoryBoardCache` (60 s TTL, invalidated by webhooks and task actions) seeded from board loads with a batched GraphQL fallback (50 issues per query), avoiding a SQL column or migration ([#2472](https://github.com/DanAakesen/jarvis/pull/2472)). Unverified or failed reads omit `issueLabels` rather than fabricating `[]`, keeping a strict three-state contract (`string[]`, `[]` or omitted).
+
+### 2026-12-12 · X watch delivery, deploy handover, gap catch-up and per-event wake settlement ([#2462](https://github.com/DanAakesen/jarvis/issues/2462))
+
+Fixes missed and delayed watched-account X posts across four changes without adding a SQL migration or infrastructure change ([#2463](https://github.com/DanAakesen/jarvis/pull/2463), [#2467](https://github.com/DanAakesen/jarvis/pull/2467), [#2477](https://github.com/DanAakesen/jarvis/pull/2477), [#2478](https://github.com/DanAakesen/jarvis/pull/2478)).
+
+- **Per-event wake settlement and X prompt-wake budget.** `background_outreach:sent` settles only events cited by the message and preserves `held:<reason>` instead of flattening a batch; explicit per-event quiet reasons (`not_worth_message`, `text_unavailable`, `inbox_only`, `morning_check_in`, `action_only`) keep the last three neutral in `TrackRecord`, and scheduled looks also consume `takeLiveSourceContext`. Matched X watches stay background class with burst folding, exclude reset echoes and get 6 persisted prompt wakes per day (bypassing the daily spend hold while more than 6 daily turns remain, the 100 DKK monthly cap holds and more than 20 minutes remain before 07:00) ([#2463](https://github.com/DanAakesen/jarvis/pull/2463)).
+- **Stream shutdown, bounded gap catch-up and quoted posts.** The X Filtered Stream closes in Fastify `preClose`, persists its gap checkpoint (`x_watch.stream_checkpoint`) in internal settings, runs bounded gap catch-up (`>= 15 s` gap, `<= 4 h`, `<= 20` primary posts, `<= 25` queries of 10, no pagination, respecting the daily cap and surfacing `catchup_failed`/`catchup_truncated`), expands quoted posts (`referenced_tweets.id`) within existing wake size guards, and counts every returned search post and `includes.tweets` ID against daily reads and the cap ([#2467](https://github.com/DanAakesen/jarvis/pull/2467)).
+- **Exclusive deploy handover lease and backoff hardening.** One exclusive SQL lease in the checkpoint row coordinates deploys via a handover request (2 s/10 s poll, SQL write fencing, 30 s local watchdog against 40 s SQL expiry and `preClose` fallback), publishes stream status changes directly to the SQL source store, and reserves fast 5/10/20/40 s backoff for explicit `TooManyConnections` refusals without an exhausted rate-limit bucket while unknown or exhausted 429s keep conservative backoff across deploys ([#2477](https://github.com/DanAakesen/jarvis/pull/2477)). Follow-up hardening aborts catch-up and retains the gap if post-store retries exhaust (keeping billing-only receipts counted without blocking later delivery), caps provider waits and persisted retry deadlines at 15 minutes (`retry_capped`, except the UTC midnight daily cap), retries a thrown lease renewal once after 2 seconds, repeats yield requests during the first minute while blocking reclaim of an unexpired lease to cancel yield, and checks lease holder/expiry under lock on status merges ([#2478](https://github.com/DanAakesen/jarvis/pull/2478)).
+
+### 2026-12-12 · Non-generic iPhone page wrappers and Simulator view-type size guard ([#2454](https://github.com/DanAakesen/jarvis/issues/2454))
+
+Stops main-thread Swift type-resolution stack overflows on Notes, Proactive, Usage and Calendar event sheets ([#2465](https://github.com/DanAakesen/jarvis/pull/2465)).
+
+- **Erased shared wrappers and section boundaries.** Shared iPhone page wrappers (`JarvisPageChromeScaffold`, `JarvisPageScaffold`, `JarvisScrollPageScaffold`, the header modifier and `JarvisPushedPageChrome`) are non-generic and erase slot views; large bodies end sections with `jarvisTypeBoundary()` rather than wrapping individual list rows.
+- **CI proxy limits.** The Simulator view-type size guard enforces reflected type-name length `<= 8,000` and nesting depth `<= 90` as portable proxy limits; the 256 KB Simulator stack run is a sanity check only.
+
+### 2026-12-12 · iPhone build 180 feedback round: Health loading, navigation, 5-day Calendar and Home Screen widgets ([#2455](https://github.com/DanAakesen/jarvis/issues/2455))
+
+Addresses build 180 feedback across four changes ([#2457](https://github.com/DanAakesen/jarvis/pull/2457), [#2458](https://github.com/DanAakesen/jarvis/pull/2458), [#2466](https://github.com/DanAakesen/jarvis/pull/2466), [#2468](https://github.com/DanAakesen/jarvis/pull/2468)).
+
+- **Health first-load resilience and 13-week-first history.** Health reads that return no answer (cancelled or invalidated by an in-flight upload) stay loading and retry up to 3 times instead of failing as "Could not load"; Offline means unreachable after retries only (not timeouts, 503 or 429). Year-long Health histories load 13 weeks first and then the year (a failed year read keeps the 13-week snapshot as current and partial), and workouts split at 13 weeks plus the rest ([#2457](https://github.com/DanAakesen/jarvis/pull/2457)).
+- **Navigation chrome, More wheel and header status.** Navigation draws the single bottom fade (no separate backdrop strip and no footer fades) and floating surfaces floor at `0.92` opacity with Appearance floors; the More wheel opens on the middle of the whole list (Health) at vertical screen centre, marks the current page with a dot, and uses taller 64 pt rows with 34 pt titles and single-row Glow-tuned subtle light. Proactive, Status and Usage show their status in header `info:` ([#2458](https://github.com/DanAakesen/jarvis/pull/2458), [#2468](https://github.com/DanAakesen/jarvis/pull/2468)).
+- **5-day Calendar view.** Replaces the 7-day Week view with a 5-day view starting from the selected day (paging by 5 days), clips paging sideways only so views scroll behind the bottom backdrop, shows the all-day row only when needed and uses shared dense-grid exception roles (`event` 11 pt, `gridLabel` 10 pt) ([#2458](https://github.com/DanAakesen/jarvis/pull/2458), [#2468](https://github.com/DanAakesen/jarvis/pull/2468)).
+- **Shared Home Screen widget presentation.** `jarvisWidgetPresentation` renders full colour with background as designed, draws the agreed surface itself when the full-colour background is removed, and uses one accented group in dark-scheme light ink, a full-strength mark and opaque button labels on a translucent fill for tinted and clear modes. Upcoming (medium and large) fills free rows with coming days' tasks and drops flexible bands ([#2466](https://github.com/DanAakesen/jarvis/pull/2466)).
+
+### 2026-12-12 · Windows Calendar work-mirror switch and safe saved-theme merges ([#2443](https://github.com/DanAakesen/jarvis/issues/2443), [#2420](https://github.com/DanAakesen/jarvis/issues/2420))
+
+In the Windows app, "Add to work calendar" is a switch matching "All day" and follows the edited event directly (no Show as Free or series scope in the dialog, showing the server message on refusal), and saved-theme edits merge into the freshly read account list by ID rather than overwriting from a local copy ([#2461](https://github.com/DanAakesen/jarvis/pull/2461)).
+
+### 2026-12-12 · Morning `vault_search` validation and post-wake `pi_turn` delivery updates ([#2453](https://github.com/DanAakesen/jarvis/issues/2453))
+
+`vault_search` (`kind: 'tasks'`) runtime validation accepts optional `k` (`1..40`, default `40`) and `query` up to `maxQueryLength` (`500`) to match its `inputSchema` (fixing the morning "broader task check failed" error), and `PiStore.recordTurnDelivery` updates `dbo.pi_turn` (`push_count`, `activation_result`) by `activation_id` after post-wake deliveries (`runScheduledOnce`, `runTick`, `flushReadyActionReceipts`) without a SQL migration ([#2456](https://github.com/DanAakesen/jarvis/pull/2456)).
+
+### 2026-12-12 · No repeating tasks planned; repeats anchor to the set day ([#2298](https://github.com/DanAakesen/jarvis/issues/2298))
+
+By owner decision on 12 December, the owner has no repeating tasks and nothing more is built for them ([#2298](https://github.com/DanAakesen/jarvis/issues/2298) closed as not planned). The existing completion path in [#2425](https://github.com/DanAakesen/jarvis/pull/2425) stays as built; if a task ever repeats, it repeats on the day the owner set rather than on the day it was ticked off.
+
 ### 2026-12-12 · Area rounds, fast and full iPhone CI lanes, and TestFlight before merge ([#2471](https://github.com/DanAakesen/jarvis/issues/2471))
 
 Replaces slow per-fix iPhone PR gates with area rounds, a fast PR check lane and an on-demand/nightly full Simulator lane so macOS runners stay fast and device testing happens before merge.
@@ -134,7 +239,7 @@ After fixing the iPhone bottom navigation freeze (moving window safe-area reads 
 
 ### 2026-12-11 · Repeating tasks continue when ticked; calendar events switch between all-day and timed ([#2422](https://github.com/DanAakesen/jarvis/issues/2422))
 
-- **Repeating tasks.** Obsidian Tasks recurrence (`🔁`) runs in one backend completion path (`setTaskDone` and `task-recurrence.ts`), writing the next unticked occurrence directly above the completed line in a single vault commit, using `Europe/Copenhagen` as "today", returning an additive `nextTask` field and refusing unsupported repeat patterns (`400` / `ToolRefusal`) instead of silently dropping recurrence ([#2425](https://github.com/DanAakesen/jarvis/pull/2425)).
+- **Repeating tasks.** Obsidian Tasks recurrence (`🔁`) runs in one backend completion path (`setTaskDone` and `task-recurrence.ts`), writing the next unticked occurrence directly above the completed line in a single vault commit, advancing from the task's due or scheduled date by default (falling back to `Europe/Copenhagen` "today" only when no date is set or an explicit `when done` rule is present), returning an additive `nextTask` field and refusing unsupported repeat patterns (`400` / `ToolRefusal`) instead of silently dropping recurrence ([#2425](https://github.com/DanAakesen/jarvis/pull/2425)). On 12 December the owner decided nothing more is built for repeating tasks and that any repeat anchors to the set day ([details](#2026-12-12--no-repeating-tasks-planned-repeats-anchor-to-the-set-day-2298)).
 - **Calendar all-day ↔ timed.** Switching an event or series between all-day and timed explicitly clears the opposite Google Calendar start/end field (`date: null` or `dateTime: null, timeZone: null`) on `PATCH` and aligns `RRULE` `UNTIL`/`EXDATE`/`RDATE` formats across both `/calendar/events` routes and Chat calendar tools (`startDate`/`endDate` with exclusive end) ([#2425](https://github.com/DanAakesen/jarvis/pull/2425)).
 
 ### 2026-12-11 · Work calendar mirror invites the owner's work address ([#2410](https://github.com/DanAakesen/jarvis/issues/2410))
