@@ -20,18 +20,30 @@ export interface UsageCacheOptions {
   timeoutMs: number;
   /** Plain words shown when a refresh failed and there is no earlier answer. */
   unavailableReason: string;
+  /** Plain words shown instead when the provider refused with 429; defaults to `unavailableReason`. */
+  throttledReason?: string;
   now?: () => number;
-  onRefreshFailed?: ((key: string, error: unknown) => void) | undefined;
+  /** `served` says what the reader saw: the last good answer (`stale`) or an unavailable part (`none`). */
+  onRefreshFailed?: ((key: string, error: unknown, served: 'stale' | 'none') => void) | undefined;
 }
 
 interface Entry {
   good?: { value: object; at: number };
   notConnected?: { reason: string; at: number };
-  failure?: { at: number };
+  failure?: { at: number; until: number; throttled: boolean };
   refresh?: Promise<void> | undefined;
 }
 
 const maxEntries = 64;
+/** The longest a provider's own back-off may keep a part from refreshing. */
+const maxThrottleWaitMs = 60 * 60_000;
+
+/** A 429, and how long the provider asked us to wait when it said (`retryAfterMs` on the error). */
+function throttle(error: unknown): { retryAfterMs: number } | undefined {
+  if (error === null || typeof error !== 'object' || (error as { statusCode?: unknown }).statusCode !== 429) return undefined;
+  const wait = (error as { retryAfterMs?: unknown }).retryAfterMs;
+  return { retryAfterMs: typeof wait === 'number' && Number.isFinite(wait) && wait > 0 ? wait : 0 };
+}
 
 /**
  * In-memory answers for slow, rate-limited billing APIs. One refresh runs at a time per cache, each under a time
@@ -53,7 +65,7 @@ export function createUsageCache(options: UsageCacheOptions) {
     const limit = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(new Error('Usage refresh timed out'));
+        reject(Object.assign(new Error('Usage refresh timed out'), { name: 'TimeoutError' }));
       }, options.timeoutMs);
     });
     try {
@@ -67,8 +79,12 @@ export function createUsageCache(options: UsageCacheOptions) {
         delete entry.good;
         delete entry.failure;
       } else {
-        entry.failure = { at: now() };
-        if (!closed) options.onRefreshFailed?.(key, error);
+        // Wait at least the usual pause, and as long as the provider asked (up to an hour) after a 429.
+        const at = now();
+        const limited = throttle(error);
+        const wait = Math.max(options.retryAfterFailureMs, Math.min(maxThrottleWaitMs, limited?.retryAfterMs ?? 0));
+        entry.failure = { at, until: at + wait, throttled: limited !== undefined };
+        if (!closed) options.onRefreshFailed?.(key, error, entry.good ? 'stale' : 'none');
       }
     } finally {
       clearTimeout(timer);
@@ -85,19 +101,20 @@ export function createUsageCache(options: UsageCacheOptions) {
 
   function view<T extends object>(entry: Entry): UsagePart<T> {
     const at = now();
+    const failed = entry.failure?.throttled ? options.throttledReason ?? options.unavailableReason : options.unavailableReason;
     if (entry.good) {
       return {
         ...entry.good.value as T,
         status: 'ok',
         fetchedAt: new Date(entry.good.at).toISOString(),
         stale: at - entry.good.at >= options.ttlMs,
-        ...(entry.failure && entry.failure.at >= entry.good.at ? { refreshError: options.unavailableReason } : {}),
+        ...(entry.failure && entry.failure.at >= entry.good.at ? { refreshError: failed } : {}),
       };
     }
     if (entry.notConnected) {
       return { status: 'not_connected', reason: entry.notConnected.reason, checkedAt: new Date(entry.notConnected.at).toISOString() };
     }
-    return { status: 'unavailable', reason: options.unavailableReason, checkedAt: new Date(entry.failure?.at ?? at).toISOString() };
+    return { status: 'unavailable', reason: failed, checkedAt: new Date(entry.failure?.at ?? at).toISOString() };
   }
 
   return {
@@ -114,7 +131,7 @@ export function createUsageCache(options: UsageCacheOptions) {
       const at = now();
       const settled = entry.good?.at ?? entry.notConnected?.at;
       const current = settled !== undefined && at - settled < options.ttlMs;
-      const coolingDown = entry.failure !== undefined && at - entry.failure.at < options.retryAfterFailureMs;
+      const coolingDown = entry.failure !== undefined && at < entry.failure.until;
       if (!current && !coolingDown && !closed) startRefresh(key, entry, load);
       if (settled === undefined && entry.refresh) await entry.refresh;
       return view<T>(entry);

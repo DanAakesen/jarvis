@@ -1139,7 +1139,7 @@ describe('structured log export', () => {
     'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
     'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
     'google.calendar_batch_item_failed',
-    'telemetry.close_failed',
+    'telemetry.close_failed', 'usage.billing_refresh_failed',
   ])('exports %s with only bounded failure diagnostics', (event) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -1184,6 +1184,24 @@ describe('structured log export', () => {
       { ...base, msg: 'budget_alert.checked', outcome: 'below_threshold', attempts: 2 },
       { ...base, msg: 'budget_alert.checked' },
     ]);
+  });
+
+  it('says which Usage part and Azure step failed, and nothing private (#2546)', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    logger.warn({
+      kind: 'http', statusCode: 429, part: 'bill', period: '30d', reason: 'cost_query', served: 'none',
+      amount: 123, currency: 'XXX', scope: '/subscriptions/secret', message: 'secret',
+    }, 'usage.billing_refresh_failed');
+    logger.warn({ kind: 'internal', part: 'secret', period: 'secret', reason: 'cost_query: secret', served: 'secret' },
+      'usage.billing_refresh_failed');
+    const base = { level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'usage.billing_refresh_failed' };
+    expect(records.map(record => JSON.parse(record) as unknown)).toEqual([
+      { ...base, kind: 'http', statusCode: 429, part: 'bill', period: '30d', reason: 'cost_query', served: 'none' },
+      { ...base, kind: 'internal' },
+    ]);
+    expect(records.join('')).not.toMatch(/secret|123|XXX/u);
   });
 
   it.each(['http', 'auth', 'timeout', 'aborted', 'transport', 'protocol', 'internal'])(
