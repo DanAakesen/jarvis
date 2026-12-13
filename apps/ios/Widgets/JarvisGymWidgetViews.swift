@@ -120,7 +120,7 @@ struct JarvisGymMediumWidgetView: View {
         } else {
             Text(compositionMessage(language: language))
                 .font(JarvisWidgetType.text(12))
-                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .foregroundStyle(JarvisWidgetTone.ink)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
         }
     }
@@ -145,7 +145,7 @@ struct JarvisGymMediumWidgetView: View {
         return VStack(alignment: .leading, spacing: 2) {
             Text(name)
                 .font(JarvisWidgetType.text(11))
-                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .foregroundStyle(JarvisWidgetTone.ink)
                 .lineLimit(1)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(latest.map { $0.formatted(.number.precision(.fractionLength(1))) } ?? "\u{2013}")
@@ -155,11 +155,11 @@ struct JarvisGymMediumWidgetView: View {
                     .minimumScaleFactor(0.7)
                 Text(unit)
                     .font(JarvisWidgetType.text(11))
-                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+                    .foregroundStyle(JarvisWidgetTone.ink)
             }
             Text(change.map { deltaText($0, unit: unit) } ?? " ")
                 .font(JarvisWidgetType.text(11, .medium))
-                .foregroundStyle(improved == true ? JarvisWidgetTone.positive : JarvisWidgetTone.inkMuted)
+                .foregroundStyle(improved == true ? JarvisWidgetTone.positive : JarvisWidgetTone.ink)
                 .lineLimit(1)
             JarvisWidgetSparkline(values: points.map(\.value), color: JarvisWidgetTone.data1)
                 .padding(.top, 3)
@@ -196,7 +196,7 @@ struct JarvisGymLargeWidgetView: View {
                         .foregroundStyle(JarvisWidgetTone.ink)
                     Text("\(JarvisWidgetCopy.average.text(language: language)) \(JarvisWidgetCopy.steps.text(language: language).lowercased())")
                         .font(JarvisWidgetType.text(12))
-                        .foregroundStyle(JarvisWidgetTone.inkMuted)
+                        .foregroundStyle(JarvisWidgetTone.ink)
                 }
                 JarvisWidgetBarChart(
                     values: data.dailySteps,
@@ -227,7 +227,7 @@ struct JarvisGymLargeWidgetView: View {
             Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
             Text(copy.text(language: entry.language))
                 .font(JarvisWidgetType.text(12))
-                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .foregroundStyle(JarvisWidgetTone.ink)
             Text(value)
                 .font(JarvisWidgetType.text(17, .semibold))
                 .foregroundStyle(JarvisWidgetTone.ink)

@@ -90,4 +90,108 @@ final class HealthOverviewTests: XCTestCase {
         XCTAssertEqual(weeks.map(\.isOnTarget), [true, false])
         XCTAssertEqual(weeks.map(\.isCurrent), [false, true])
     }
+
+    func testAReadStillRunningOrCancelledOrDroppedIsLoadingAndOnlyAnUnreachableServerIsOffline() throws {
+        let stored = JarvisHealthStoredRead(items: [["day": .string("2026-01-05")]], hasMore: false, freshness: nil)
+        // No value and no error: the read was cancelled, or an upload invalidated its cache entry while it ran.
+        XCTAssertNil(JarvisHealthRead.answered(JarvisHealthAnswer(value: nil, error: nil), previous: nil))
+        XCTAssertNil(JarvisHealthRead.answered(JarvisHealthAnswer(value: nil, error: CancellationError()), previous: nil))
+        XCTAssertEqual(JarvisHealthRead.pending(previous: nil).state, .loading)
+        XCTAssertNil(JarvisHealthRead.pending(previous: nil).failure)
+
+        func failed(_ error: Error) throws -> JarvisHealthRead {
+            try XCTUnwrap(JarvisHealthRead.answered(JarvisHealthAnswer(value: nil, error: error), previous: nil))
+        }
+        XCTAssertEqual(try failed(JarvisClientError.networkFailure).state, .offline)
+        for slowOrBusy: JarvisClientError in [.timedOut, .serviceUnavailable, .rateLimited(retryAfter: nil)] {
+            XCTAssertEqual(try failed(slowOrBusy).state, .failed, "\(slowOrBusy) reached the server, so it is not offline")
+        }
+
+        // A cached value whose refresh failed stays on screen, marked stale, with the failure beside it.
+        let cached = try XCTUnwrap(JarvisHealthRead.answered(
+            JarvisHealthAnswer(value: stored, error: JarvisClientError.timedOut), previous: nil))
+        XCTAssertEqual(cached.state, .available)
+        XCTAssertTrue(cached.isStale)
+        XCTAssertEqual(cached.failure, .failed)
+    }
+
+    func testCachedRowsShowFirstAndAFailedRecentWorkoutPartNeverEmptiesTheWeek() throws {
+        let recentRow: [String: JSONValue] = ["workout_date": .string("2026-01-05")]
+        let olderRow: [String: JSONValue] = ["workout_date": .string("2025-06-02")]
+        // The cache paints at once; while this load runs the rows stay, waiting to be replaced, never failed.
+        let fromCache = try XCTUnwrap(JarvisHealthRead.answered(
+            JarvisHealthAnswer(value: JarvisHealthStoredRead(items: [olderRow, recentRow], hasMore: false, freshness: nil),
+                               error: nil),
+            previous: nil))
+        XCTAssertFalse(fromCache.awaitingRefresh)
+        let waiting = JarvisHealthRead.pending(previous: fromCache)
+        XCTAssertEqual(waiting.items, [olderRow, recentRow])
+        XCTAssertTrue(waiting.awaitingRefresh)
+        XCTAssertNil(waiting.failure)
+
+        let recentFailed = JarvisHealthRead(error: JarvisClientError.networkFailure, previous: nil)
+        let olderArrived = JarvisHealthRead(items: [olderRow])
+        let kept = JarvisHealthRead.joined(newest: recentFailed, older: olderArrived, previous: waiting)
+        XCTAssertEqual(kept.items, [olderRow, recentRow], "the rows on screen stay")
+        XCTAssertTrue(kept.isStale)
+        XCTAssertEqual(kept.failure, .offline)
+        let nothingShown = JarvisHealthRead.joined(newest: recentFailed, older: olderArrived)
+        XCTAssertTrue(nothingShown.items.isEmpty, "older rows alone would read as a week with zero sessions")
+        XCTAssertEqual(nothingShown.state, .offline)
+        // The cache holds only the older range: the recent part is still loading, so the older rows do not stand alone.
+        let recentLoading = JarvisHealthRead.joined(newest: .loading, older: olderArrived)
+        XCTAssertEqual(recentLoading.state, .loading)
+        XCTAssertTrue(recentLoading.items.isEmpty)
+        XCTAssertEqual(JarvisHealthRead.joined(newest: .loading, older: olderArrived, previous: waiting).items,
+                       [olderRow, recentRow], "the rows on screen stay while the recent part loads")
+
+        // The recent part arrives and the year fails: the recent rows are current and the read is partial, not stale.
+        let partial = JarvisHealthRead.joined(newest: JarvisHealthRead(items: [recentRow]),
+                                              older: JarvisHealthRead(error: JarvisClientError.timedOut, previous: nil))
+        XCTAssertEqual(partial.items, [recentRow])
+        XCTAssertEqual(partial.state, .available)
+        XCTAssertEqual(partial.failure, .failed)
+        XCTAssertFalse(partial.isStale)
+    }
+
+    func testMealEstimateReadsBothAnswersAndRefusesAnythingElse() throws {
+        let body = Data(#"{"status":"estimated","estimate":{"name":"Rice and beans","mealType":"lunch","energyKcal":640,"proteinGrams":24.5,"carbsGrams":82,"fatGrams":18,"fiberGrams":9,"confidence":"estimate","captureMethod":"photo_estimate"}}"#.utf8)
+        guard case .estimated(let estimate) = try JarvisMealEstimateOutcome.parse(body) else { return XCTFail("no estimate") }
+        XCTAssertEqual(estimate.name, "Rice and beans")
+        XCTAssertEqual(estimate.proteinGrams, 24.5)
+        XCTAssertEqual(try JarvisMealEstimateOutcome.parse(Data(#"{"status":"could_not_estimate"}"#.utf8)), .couldNotEstimate)
+        XCTAssertThrowsError(try JarvisMealEstimateOutcome.parse(Data(#"{"status":"estimated"}"#.utf8)))
+        XCTAssertEqual(JarvisMealEstimateFailure(JarvisClientError.rateLimited(retryAfter: nil)), .busy)
+        XCTAssertEqual(JarvisMealEstimateFailure(JarvisClientError.networkFailure), .offline)
+        XCTAssertEqual(JarvisMealEstimateFailure(JarvisClientError.timedOut), .timedOut)
+    }
+
+    func testCorrectedEstimateSavesAsAPhotoEstimateWithOneKey() throws {
+        let estimate = JarvisMealPhotoEstimate(name: " Rice and beans ", mealType: "lunch", energyKcal: 640, proteinGrams: 24.5,
+                                               carbsGrams: 82, fatGrams: 18, fiberGrams: 9)
+        let key = UUID()
+        var draft = JarvisMealEstimateDraft(estimate: estimate, takenAt: Date(timeIntervalSince1970: 1_800_000_000), idempotencyKey: key)
+        XCTAssertEqual(draft.protein, "24.5")
+        XCTAssertEqual(draft.energy, "640")
+        draft.set(.energy, "700,5")
+        draft.set(.fiber, "")
+        draft.mealType = "dinner"
+        let meal = try XCTUnwrap(draft.meal())
+        XCTAssertEqual(meal, draft.meal(), "a retry sends the identical body")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(meal)) as? [String: Any])
+        XCTAssertEqual(json["captureMethod"] as? String, "photo_estimate")
+        XCTAssertEqual(json["confidence"] as? String, "estimate")
+        XCTAssertEqual(json["name"] as? String, "Rice and beans")
+        XCTAssertEqual(json["mealType"] as? String, "dinner")
+        XCTAssertEqual(json["energyKcal"] as? Double, 700.5)
+        XCTAssertEqual(json["carbsGrams"] as? Double, 82)
+        XCTAssertNil(json["fiberGrams"], "a blank macro is unknown, not zero")
+        XCTAssertEqual((json["idempotencyKey"] as? String).flatMap(UUID.init(uuidString:)), key)
+        draft.set(.energy, "0")
+        XCTAssertEqual(draft.invalidFields, [.energy])
+        XCTAssertNil(draft.meal())
+        // A plain Log meal still sends only its own fields.
+        let plain = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(JarvisManualMeal(energyKcal: 500))) as? [String: Any])
+        XCTAssertEqual(Set(plain.keys), ["idempotencyKey", "occurredAt", "energyKcal"])
+    }
 }

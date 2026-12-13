@@ -12,7 +12,7 @@ import type { UsageStore } from '../../../core/usage.js';
 import { WorkspaceCommandBroker } from '../../../core/workspace-commands.js';
 import type { CredentialStatus, CredentialStatusStore } from '../../../credentials/credential-status.js';
 import type {
-  BackgroundJobStore, ResearchJobRetryInput, StoredBackgroundJobDetails,
+  BackgroundJobStore, StoredBackgroundJobDetails,
 } from '../../../database/background-job-store.js';
 import type { ConversationAttachmentStore } from '../../../database/conversation-attachment-store.js';
 import type { ConversationSummaryRecord, ConversationSummaryStore } from '../../../database/conversation-summary-store.js';
@@ -121,7 +121,6 @@ export function createUsageFake(): UsageStore {
     entry(minutesAgo(5), { metric: 'output_tokens', quantity: 2_100, costUsd: 0.025, costDkk: 0.17, role: 'chat', model: 'gpt-6.1-terra' }),
     entry(daysAgo(2), { source: 'voice', metric: 'minutes', quantity: 4.5, costUsd: 0.18, costDkk: 1.25, role: 'voice', model: 'gpt-live-1' }),
     entry(daysAgo(9), { quantity: 96_000, costUsd: 0.012, costDkk: 0.08, costStatus: 'unverified', role: 'embeddings', model: 'text-embedding-3-small' }),
-    entry(daysAgo(20), { source: 'codex', agent: 'codex', metric: 'turns', quantity: 14, role: 'research', costStatus: 'unverified' }),
     entry(daysAgo(60), { quantity: 41_000, costUsd: 0.1, costDkk: 0.7, role: 'chat', model: 'gpt-6-luna' }),
   ];
   return {
@@ -132,7 +131,7 @@ export function createUsageFake(): UsageStore {
       });
       return {
         entries: inRange, totalEntries: String(inRange.length), healthToolCounts: [], healthCostTotals: [], monthlyCostTotals: [],
-        toolCalls: [{ tool: 'research', count: '3', costStatus: 'unverified' }],
+        toolCalls: [{ tool: 'image_generation', count: '3', costStatus: 'unverified' }],
       };
     },
     async recordFoundryUsage() {},
@@ -150,23 +149,15 @@ export const seededJobIds = {
 export function createBackgroundJobFake(): BackgroundJobStore {
   const jobs = new Map<string, BackgroundJob>();
   const steps = new Map<string, BackgroundJobStep[]>();
-  const retry = new Map<string, ResearchJobRetryInput>();
-  const retried = new Set<string>();
   const dismissed = new Set<string>();
   const stepOf = (job: BackgroundJob): BackgroundJobStep => ({
     status: job.status, step: job.step, ...(job.detail ? { detail: job.detail } : {}), ...(job.viewId ? { viewId: job.viewId } : {}), updatedAt: job.updatedAt,
   });
   const sorted = () => [...jobs.values()].sort((left, right) => right.startedAt.localeCompare(left.startedAt));
   const store: BackgroundJobStore = {
-    async create(job, retryInput, retryOf) {
-      if (retryOf) {
-        if (!retry.has(retryOf) || retried.has(retryOf) || jobs.get(retryOf)?.status !== 'failed') return false;
-        retried.add(retryOf);
-      }
+    async create(job) {
       jobs.set(job.jobId, job);
       steps.set(job.jobId, [stepOf(job)]);
-      if (retryInput) retry.set(job.jobId, retryInput);
-      return true;
     },
     async update(job) {
       if (!jobs.has(job.jobId)) return null;
@@ -197,54 +188,52 @@ export function createBackgroundJobFake(): BackgroundJobStore {
     },
     async recentFailures(from, to) {
       const failed = sorted().filter((job) => job.status === 'failed' && Date.parse(job.updatedAt) >= from.getTime() && Date.parse(job.updatedAt) <= to.getTime());
-      return { count: failed.length, retryable: failed.some((job) => retry.has(job.jobId) && !retried.has(job.jobId)) };
+      return { count: failed.length };
     },
     async get(jobId): Promise<StoredBackgroundJobDetails | null> {
       const job = jobs.get(jobId.toLowerCase());
       if (!job) return null;
-      const retryInput = retry.get(job.jobId);
       const details: BackgroundJobDetails = {
         job, steps: steps.get(job.jobId)!.slice(-100),
         ...(job.status === 'failed' && job.detail ? { error: job.detail } : {}),
         ...(job.viewId ? { resultWindow: job.viewId } : {}),
-        retryable: job.kind === 'research' && job.status === 'failed' && retryInput !== undefined && !retried.has(job.jobId),
+        retryable: false,
       };
-      return { details, ...(retryInput ? { retryInput } : {}) };
+      return { details };
     },
     // Production marks jobs a restart interrupted; the fake world never restarts mid-job.
     async reconcileInterrupted() { return []; },
     async prune() {},
   };
-  const seed = (job: BackgroundJob, history: BackgroundJobStep[], retryInput?: ResearchJobRetryInput) => {
+  const seed = (job: BackgroundJob, history: BackgroundJobStep[]) => {
     jobs.set(job.jobId, job);
     steps.set(job.jobId, history);
-    if (retryInput) retry.set(job.jobId, retryInput);
   };
   const started = daysAgo(3);
   seed({
-    jobId: seededJobIds.done, kind: 'research', title: 'Ignite keynote research', status: 'done', step: 4, steps: 4,
-    detail: 'Report ready', viewId: 'research-ignite', startedAt: started, updatedAt: daysAgo(3),
+    jobId: seededJobIds.done, kind: 'html_app', title: 'Ignite keynote overview', status: 'done', step: 4, steps: 4,
+    detail: 'Report ready', viewId: 'html-ignite', startedAt: started, updatedAt: daysAgo(3),
   }, [
     { status: 'running', step: 0, updatedAt: started }, { status: 'running', step: 2, detail: 'Reading sources', updatedAt: started },
-    { status: 'done', step: 4, detail: 'Report ready', viewId: 'research-ignite', updatedAt: started },
+    { status: 'done', step: 4, detail: 'Report ready', viewId: 'html-ignite', updatedAt: started },
   ]);
   seed({
-    jobId: seededJobIds.failed, kind: 'research', title: 'Compare noise cancelling headphones', status: 'failed', step: 1, steps: 4,
-    detail: 'The research provider timed out', startedAt: daysAgo(2), updatedAt: daysAgo(2),
+    jobId: seededJobIds.failed, kind: 'html_app', title: 'Compare noise cancelling headphones', status: 'failed', step: 1, steps: 4,
+    detail: 'The provider timed out', startedAt: daysAgo(2), updatedAt: daysAgo(2),
   }, [
-    { status: 'running', step: 0, updatedAt: daysAgo(2) }, { status: 'failed', step: 1, detail: 'The research provider timed out', updatedAt: daysAgo(2) },
-  ], { topic: 'Best noise cancelling headphones for flights', depth: 'quick' });
+    { status: 'running', step: 0, updatedAt: daysAgo(2) }, { status: 'failed', step: 1, detail: 'The provider timed out', updatedAt: daysAgo(2) },
+  ]);
   return store;
 }
 
 /**
- * Running, cancellable jobs started through the registry, as the research and image tools start theirs. A job id is random, so the
+ * Running, cancellable jobs started through the registry, as the weather and image tools start theirs. A job id is random, so the
  * id of the one a case cancels by id is returned; the other cancellable job is found by words from its title, and the image job
  * stays running for the job list.
  */
 export async function startRunningJobs(app: Pick<FastifyInstance, 'backgroundJobs'>): Promise<{ readonly cancellableJobId: string }> {
-  const gardenPlan = await app.backgroundJobs.start('research', 'Garden plan research', 4, () => {}, 'Reading sources');
-  await app.backgroundJobs.start('research', 'Cheap flights to Lisbon', 4, () => {}, 'Comparing prices');
+  const gardenPlan = await app.backgroundJobs.start('image', 'Garden plan', 4, () => {}, 'Reading sources');
+  await app.backgroundJobs.start('html_app', 'Cheap flights to Lisbon', 4, () => {}, 'Comparing prices');
   const image = await app.backgroundJobs.start('image', 'Red bicycle illustration', 2, () => {}, 'Drawing');
   await image.progress(1, 'Drawing the frame');
   return { cancellableJobId: gardenPlan.jobId };
@@ -285,7 +274,7 @@ export function createSystemStatusFake(): SystemStatusReader {
 
 /** Every deploy smoke check answers healthy. */
 export const systemSmokeProbesFake = Object.fromEntries([
-  'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'pc_bridge', 'agent_contract', 'chat_canary', 'chat_identity',
+  'google', 'github_app', 'vault', 'foundry.embeddings', 'pc_bridge', 'agent_contract', 'chat_canary', 'chat_identity',
   'chat_capabilities', 'chat_github_read', 'chat_jobs', 'chat_navigation', 'chat_no_timestamp', 'chat_plain_approval',
 ].map((id) => [id, healthy])) as Record<string, SystemStatusProbe>;
 

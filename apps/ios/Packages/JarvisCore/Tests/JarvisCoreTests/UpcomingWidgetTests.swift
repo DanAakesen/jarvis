@@ -141,4 +141,17 @@ final class UpcomingWidgetTests: XCTestCase {
         XCTAssertEqual(text(120 * 60), "in 2 h")
         XCTAssertEqual(text(65 * 60), "in 1 h 5 min")
     }
+
+    /// #2455: a widget whose background the system removes draws the agreed surface itself, and a tinted or clear
+    /// rendering is tinted whether or not the background shows; only full colour with the background is drawn as is.
+    func testPresentationFollowsTheSystemRendering() {
+        let standard = JarvisWidgetPresentation(fullColor: true, showsContainerBackground: true)
+        let removed = JarvisWidgetPresentation(fullColor: true, showsContainerBackground: false)
+        XCTAssertEqual(standard, .standard)
+        XCTAssertEqual(removed, .backgroundRemoved)
+        XCTAssertEqual(JarvisWidgetPresentation(fullColor: false, showsContainerBackground: false), .tinted)
+        XCTAssertEqual(JarvisWidgetPresentation(fullColor: false, showsContainerBackground: true), .tinted)
+        XCTAssertEqual(JarvisWidgetPresentation.allCases.filter(\.drawsOwnSurface), [.backgroundRemoved])
+        XCTAssertEqual(JarvisWidgetPresentation.allCases.filter(\.isTinted), [.tinted])
+    }
 }

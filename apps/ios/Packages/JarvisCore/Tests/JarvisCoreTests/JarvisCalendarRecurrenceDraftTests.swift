@@ -159,4 +159,32 @@ final class JarvisCalendarRecurrenceDraftTests: XCTestCase {
         XCTAssertEqual(draft.payload(allDay: false, calendar: calendar),
                        ["RRULE:FREQ=DAILY;INTERVAL=2;UNTIL=20261102T090000-0800"])
     }
+
+    func testWorkCalendarSwitchIsHiddenLockedWhenFreeAndSentOnlyWhenChanged() {
+        let start = Date(timeIntervalSince1970: 1_797_238_800)
+        let end = start.addingTimeInterval(3_600)
+        // No field from the server: no switch, nothing sent.
+        let plain = CalendarEventDraft(JarvisTodayCalendarEntry(id: "e1", title: "Lunch", start: start, end: end))
+        XCTAssertEqual(JarvisWorkMirrorSwitch(draft: plain, base: plain, isPrimaryCalendar: true), .hidden)
+        XCTAssertNil(JarvisWorkMirrorSwitch.change(draft: plain, base: plain, isPrimaryCalendar: true))
+        // Busy: the event's own value, sent only once he changes it.
+        let base = CalendarEventDraft(JarvisTodayCalendarEntry(id: "e2", title: "Review", start: start, end: end,
+                                                               calendarId: "primary", transparency: "busy", workMirror: true))
+        var draft = base
+        XCTAssertEqual(JarvisWorkMirrorSwitch(draft: draft, base: base, isPrimaryCalendar: true), .editable(isOn: true))
+        XCTAssertNil(JarvisWorkMirrorSwitch.change(draft: draft, base: base, isPrimaryCalendar: true))
+        draft.workMirror = false
+        XCTAssertEqual(JarvisWorkMirrorSwitch.change(draft: draft, base: base, isPrimaryCalendar: true), false)
+        // Shown as free: off, not changeable, never sent.
+        draft.busy = false
+        XCTAssertEqual(JarvisWorkMirrorSwitch(draft: draft, base: base, isPrimaryCalendar: true), .lockedFree)
+        XCTAssertNil(JarvisWorkMirrorSwitch.change(draft: draft, base: base, isPrimaryCalendar: true))
+        // A new event on the main calendar goes to the work calendar unless he turns it off; elsewhere no switch.
+        var fresh = CalendarEventDraft(start: start)
+        fresh.workMirror = true
+        XCTAssertNil(JarvisWorkMirrorSwitch.change(draft: fresh, base: nil, isPrimaryCalendar: true))
+        fresh.workMirror = false
+        XCTAssertEqual(JarvisWorkMirrorSwitch.change(draft: fresh, base: nil, isPrimaryCalendar: true), false)
+        XCTAssertEqual(JarvisWorkMirrorSwitch(draft: fresh, base: nil, isPrimaryCalendar: false), .hidden)
+    }
 }

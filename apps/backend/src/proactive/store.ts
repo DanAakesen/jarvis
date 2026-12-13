@@ -7,6 +7,7 @@ import {
   type RunSummary, type SourceId, type SourceStatus, type SuggestionScope, type SuggestionScopePreference,
 } from './types.js';
 import { findingAllowed, itemAllowed } from './policy.js';
+import { wakeLogEntry, type WakeFacts, type WakeLogEntry } from './wake-log.js';
 import { createMemoryPriorityPolicyStore, type PriorityPolicyStore } from './events/priority/policy.js';
 
 export const DEFAULT_NEWS_FEEDS = [
@@ -99,12 +100,13 @@ export interface ProactiveSettingsStore {
   subscribePreferencesChanged(listener: () => void): () => void;
 }
 export interface ProactiveItemsStore {
-  list(state: 'new' | 'seen' | 'open' | 'earlier' | 'all' | 'fewer', limit: number, now: Date): Promise<Item[]>;
+  list(state: 'new' | 'seen' | 'open' | 'earlier' | 'all' | 'fewer' | 'asked_in_chat', limit: number, now: Date): Promise<Item[]>;
   get(id: string, markLoaded?: boolean): Promise<Item | undefined>;
   getMany(ids: readonly string[]): Promise<Pick<Item, 'id' | 'state'>[]>;
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
   upsertFinding(input: FindingInput, guard?: FindingWriteGuard): Promise<Item>;
   markTodoAdded(itemIds: readonly string[]): Promise<void>;
+  renameEvidenceTaskPaths?(moves: readonly { readonly from: string; readonly to: string }[]): Promise<number>;
 }
 export interface ProactiveRunsStore {
   claim(input: { trigger: RunSummary['trigger']; slot: string | null; now: Date }): Promise<{ run: RunSummary; generation: number } | null>;
@@ -118,7 +120,7 @@ export interface ProactiveRunsStore {
 }
 export interface ProactiveSourceStatusStore {
   list(): Promise<SourceStatus[]>;
-  upsert(status: SourceStatus): Promise<void>;
+  upsert(status: SourceStatus, xStreamHolder?: string): Promise<void>;
 }
 export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal';
 export interface ProactiveSpendStore {
@@ -126,6 +128,7 @@ export interface ProactiveSpendStore {
   record(input: {
     runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date;
     kind?: ProactiveSpendKind;
+    wake?: WakeFacts;
   }): Promise<void>;
   /** Everything spent in the month, whatever its kind. This is the figure the monthly cap is checked against. */
   monthTotal(month: string): Promise<number>;
@@ -138,6 +141,7 @@ export interface ProactiveSpendStore {
   dayTotals(month: string, dayStart: Date): Promise<{ readonly beforeDay: number; readonly day: number }>;
 }
 export interface ProactiveStore {
+  recentWakes(limit: number): Promise<WakeLogEntry[]>;
   settings: ProactiveSettingsStore;
   items: ProactiveItemsStore;
   runs: ProactiveRunsStore;
@@ -188,7 +192,9 @@ export function createMemoryProactiveStore(
     backgroundTurnsPerDay: Math.min(settings.backgroundTurnsPerDay, backgroundTurnAllowance.maximum),
   });
 
+  const wakes: WakeLogEntry[] = [];
   return {
+    async recentWakes(limit) { return wakes.slice(0, limit); },
     settings: {
       async read() {
         return clamped();
@@ -253,6 +259,7 @@ export function createMemoryProactiveStore(
       async list(state, limit, now) {
         const visible = [...items.values()].filter((item) => itemAllowed(settings, item)).filter((item) => {
           if (state === 'all') return true;
+          if (state === 'asked_in_chat') return item.conversationState === state;
           if (state === 'fewer') return item.fewerLikeThis === true;
           if (state === 'new' || state === 'seen') return item.state === state;
           const isOpen = item.state === 'new' || item.state === 'seen' ||
@@ -326,6 +333,7 @@ export function createMemoryProactiveStore(
           dueAt: input.dueAt,
           evidence: input.evidence.map((fact) => ({ ...fact })),
           state: existing ? (existing.state === 'dismissed' && changed ? 'new' : existing.state) : 'new',
+          ...(!changed && existing?.conversationState ? { conversationState: existing.conversationState } : {}),
           snoozedUntil: existing?.snoozedUntil ?? null,
           feedback: existing?.feedback ?? null,
           fewerLikeThis: existing?.fewerLikeThis ?? false,
@@ -359,6 +367,25 @@ export function createMemoryProactiveStore(
           const item = items.get(id.toLowerCase());
           if (item) items.set(id.toLowerCase(), { ...item, todoAdded: true });
         }
+      },
+      async renameEvidenceTaskPaths(moves) {
+        if (moves.length === 0) return 0;
+        const byFrom = new Map(moves.map(({ from, to }) => [from, to]));
+        let updated = 0;
+        for (const [id, item] of items) {
+          let changed = false;
+          const evidence = item.evidence.map((entry) => {
+            const nextPath = entry.task ? byFrom.get(entry.task.path) : undefined;
+            if (!nextPath || nextPath === entry.task?.path) return entry;
+            changed = true;
+            return { ...entry, task: { ...entry.task!, path: nextPath } };
+          });
+          if (changed) {
+            items.set(id, { ...item, evidence });
+            updated += 1;
+          }
+        }
+        return updated;
       },
     },
     runs: {
@@ -456,6 +483,10 @@ export function createMemoryProactiveStore(
     spend: {
       async record(input) {
         if (spend.some((entry) => entry.runId === input.runId)) return;
+        if (input.wake) wakes.unshift(wakeLogEntry({
+          id: input.runId, at: input.createdAt, facts: input.wake, source: null, scheduled: false,
+          eventCount: input.wake.eventCount ?? 0, events: [], messages: [], actions: [], turnOutcome: null, result: null,
+        }));
         spend.push({
           month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId, kind: input.kind ?? 'turn',
           createdAt: new Date(input.createdAt),

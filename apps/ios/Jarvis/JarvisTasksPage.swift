@@ -85,7 +85,9 @@ struct JarvisTasksPage: View {
 
     var body: some View {
         let sections = self.sections
-        // The plus and the toast have their own row under the list, so no row text ever runs beneath them.
+        // The plus and the toast float over the list, as on Notes: rows run on under them and under the floating bar
+        // with the page's bottom fade. The list's end leaves room for the plus, so the last row scrolls clear of it.
+        // (A row of their own under the list ended the scroll view at a hard edge high above the bar, build 188.)
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -96,7 +98,11 @@ struct JarvisTasksPage: View {
                         content(sections)
                     }
                     .padding(.horizontal, JarvisTaskMetrics.pageGutter)
+                    .padding(.bottom, showsFloating ? JarvisTaskMetrics.touch + JarvisTaskMetrics.inset * 2 : 0)
                     .environment(\.jarvisOpenSwipeRow, $openSwipe)
+                }
+                .overlay(alignment: .bottom) {
+                    if showsFloating { floating }
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable { await onRefresh() }
@@ -108,7 +114,6 @@ struct JarvisTasksPage: View {
                     if hasDraft { proxy.scrollTo(Self.newTaskAnchor, anchor: .top) }
                 }
             }
-            if showsFloating { floating }
             if draft != nil, composing {
                 JarvisTaskKeyboardBar(
                     draft: draftBinding, today: today, copy: copy, isSaving: isCreating,

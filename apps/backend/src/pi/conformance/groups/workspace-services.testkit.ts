@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { FoundryClientError, type CodexToolName, type CodexToolRequest, type RequestOptions, type CodexToolOptions, type InvocationAccepted, type InvocationSnapshot } from '../../../foundry/client.js';
-import type { WebResearchClient } from '../../../core/web-research.js';
+import type { CodexToolRequest, RequestOptions, InvocationAccepted, InvocationSnapshot } from '../../../foundry/client.js';
 import { type InMemoryImageArtifacts, tinyPng } from './workspace-stores.testkit.js';
 
 /**
- * Stand-ins for everything the workspace tools reach outside the process: Open-Meteo, the Codex runner for web research and image generation.
+ * Stand-ins for everything the workspace tools reach outside the process: Open-Meteo, the Codex runner for image generation.
  * None of them can open a socket. (Dan's open workspace tab is the core group's.)
  */
 
@@ -70,62 +69,6 @@ export function createOpenMeteoStub(): OpenMeteoStub {
     throw new TypeError(`The conformance suite has no network access to ${url.hostname}.`);
   };
   return { fetch: stub as typeof fetch, requests, blocked };
-}
-
-// ---- Foundry (web research and the HTML report writer) -----------------------------------------------------------------------
-
-/** A research topic or web query containing this text hits a runner outage, as a dropped connection would. */
-export const outageMarker = 'simulate a runner outage';
-
-export interface FoundryStub {
-  readonly client: WebResearchClient;
-  /** The invocations the runner accepted. */
-  readonly invocations: { readonly tool: CodexToolName; readonly query: string }[];
-}
-
-const referenceSources = [
-  { title: 'Example Foundation overview', url: 'https://example.org/overview' },
-  { title: 'Microsoft Learn reference', url: 'https://learn.microsoft.com/en-us/azure/ai-foundry/' },
-];
-
-function reportFor(request: string): { title: string; html: string; spokenSummary: string } {
-  const parsed = JSON.parse(request) as { topic: string; findings: { query: string; answer: string }[]; sources: { title: string; url: string }[] };
-  const title = `Report: ${parsed.topic.slice(0, 60).trim()}`;
-  const findings = parsed.findings.map((finding) => `<li>${escapeHtml(finding.answer)}</li>`).join('');
-  const sources = parsed.sources.map((source) => `<li><a href="${escapeHtml(source.url)}">${escapeHtml(source.title)}</a></li>`).join('');
-  return {
-    title,
-    html: htmlDocument(title, `<section><h2>Findings</h2><ul>${findings}</ul></section><section><h2>Sources</h2><ul>${sources}</ul></section>`),
-    spokenSummary: `The report on ${parsed.topic.slice(0, 120)} is ready with ${parsed.findings.length} findings and ${parsed.sources.length} cited sources.`,
-  };
-}
-
-/** A runner that finishes every invocation at once with a short cited answer, and drops the connection on an outage topic. */
-export function createFoundryStub(): FoundryStub {
-  const invocations: { tool: CodexToolName; query: string }[] = [];
-  const accepted = new Map<string, { accepted: InvocationAccepted; tool: CodexToolName; query: string }>();
-  const client = {
-    async startCodexTool(tool: CodexToolName, query: string, _model: string, options?: CodexToolOptions): Promise<InvocationAccepted> {
-      options?.signal?.throwIfAborted();
-      if (query.includes(outageMarker)) throw new FoundryClientError('transport', 'start codex tool');
-      const invocation: InvocationAccepted = { invocationId: randomUUID(), sessionId: randomUUID(), status: 'queued', agent: 'codex' };
-      accepted.set(invocation.invocationId, { accepted: invocation, tool, query });
-      invocations.push({ tool, query });
-      return invocation;
-    },
-    async status(invocationId: string, options?: { signal?: AbortSignal }): Promise<InvocationSnapshot> {
-      options?.signal?.throwIfAborted();
-      const known = accepted.get(invocationId);
-      if (!known) throw new FoundryClientError('http', 'read invocation', 404);
-      const result = known.tool === 'web_research'
-        ? { answer: `The main points about "${known.query.slice(0, 100)}" are summarised here with their sources.`, sources: referenceSources }
-        : reportFor(known.query);
-      return { ...known.accepted, status: 'completed', startedAt: Date.now(), finishedAt: Date.now(), events: [], result, error: null };
-    },
-    async cancel(invocationId: string) { return { invocationId, status: 'cancelled' as const }; },
-    async deleteSession() {},
-  };
-  return { client: client as unknown as WebResearchClient, invocations };
 }
 
 // ---- Subscription image runner -----------------------------------------------------------------------------------------------

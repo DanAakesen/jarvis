@@ -6,39 +6,6 @@ enum JarvisSettingsMetrics {
     static let iconSize: CGFloat = 18
 }
 
-/// The four app-icon themes. Blue is written as `blue`; a `violet` stored by older builds opens as Blue.
-enum JarvisIconTheme: String, CaseIterable {
-    case orange = "Orange", red = "Red", teal = "Teal", blue = "Blue"
-
-    var setting: String { rawValue.lowercased() }
-
-    init?(setting: String?) {
-        guard let normalized = JarvisThemeLibrary.normalizedIcon(setting),
-              let icon = Self.allCases.first(where: { $0.setting == normalized }) else { return nil }
-        self = icon
-    }
-    var iconName: String? { self == .orange ? nil : "Orb" + rawValue }
-    /// The design's theme swatch (`project/tokens.json`).
-    var primary: String {
-        switch self {
-        case .orange: "#" + JarvisPalette.defaultPrimaryHex
-        case .red: "#FF0000"
-        case .teal: "#14CBA5"
-        case .blue: "#4C8DF6"
-        }
-    }
-
-    init?(theme: JarvisThemeID) {
-        switch theme {
-        case .orange: self = .orange
-        case .red: self = .red
-        case .teal: self = .teal
-        case .blue: self = .blue
-        case .custom: return nil
-        }
-    }
-}
-
 func jarvisSettingsOptionTitle(_ value: String, language: JarvisAppLanguage) -> String {
     let key: JarvisSettingsLocalizationKey? = switch value {
     case "light": .light

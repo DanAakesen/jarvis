@@ -175,7 +175,8 @@ export function HomeView({ beside, account, appearance, library, chat, reduced, 
       </div>
       {!beside && <ChatComposer chat={chat} full reduced={reduced} composer={input}
         onSend={() => { if (reduced) { navigate("chat"); return; } setLeaving(true); window.setTimeout(() => navigate("chat"), 220); }}
-        onVoice={() => { navigate("chat"); chat.dispatch({ type: "voice", active: true }); if (!chat.busy) chat.dispatch({ type: "capture", input: "voice" }); }} />}
+        onVoice={() => { navigate("chat"); chat.dispatch({ type: "voice", active: true }); if (!chat.busy) chat.dispatch({ type: "capture", input: "voice" }); }}
+        onOpenVoice={() => navigate("chat")} />}
     </div>
   </HomeRefresh.Provider>;
 }

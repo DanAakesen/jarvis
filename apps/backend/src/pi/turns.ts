@@ -21,6 +21,21 @@ export type MessageNeed = (typeof messageNeeds)[number];
 
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
+  readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
+  readonly reviewWatches?: boolean;
+  readonly mailContext?: boolean;
+  taskConflicts?: Map<string, { source: string; complete: () => Promise<string> }>;
+  reconciledHandles?: Set<string>;
+  readonly watchChanges?: readonly import('../proactive/events/types.js').QueuedEvent[];
+  basis?: Map<string, import('./watch/picture.js').Basis>;
+  readChanges?: Map<string, string>;
+  stoppedChanges?: Set<string>;
+  /** An action or notice still due for a particular change. */
+  incomplete?: Set<string>;
+  reported?: Set<string>;
+  previouslyTold?: Set<string>;
+  uncertain?: Set<string>;
+  derived?: Set<string>;
   readonly runId: string;
   /** Chat messages sent to Dan in this run. */
   readonly sent: {
@@ -40,11 +55,15 @@ export interface PiBrainRun {
     readonly confirmation: string;
     readonly certainty: PiActionCertainty;
     readonly receiptPersisted?: boolean;
+    readonly eventRef?: string;
+    readonly jobKey?: string;
     /** Replay key for the call that opened this receipt, used to reconcile retries of an unconfirmed wake write. */
     readonly asked?: string;
   }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
+  /** Wake event IDs delivered to the owner's Inbox only without a Chat message (for example an Inbox-only X watch finding). */
+  inboxEventIds?: string[];
   /** Standing watches this run recorded a look at. */
   readonly looked: string[];
   /** Server-derived wake and fresh-state evidence the background tools may cite. */
@@ -116,6 +135,7 @@ export interface PiActionRun {
 export type PiReplayCheck = 'on' | 'no_id' | 'id_reused';
 
 export interface PiTurnGrant {
+  chatTravel?: import('../core/chat-travel.js').ChatTravel;
   readonly turn: string;
   readonly ownerObjectId: string;
   readonly sessionId: string;
@@ -166,8 +186,8 @@ export interface PiTurnGrant {
   readonly identities: { readonly asked: Map<string, string>; reused: boolean };
   /** Successful chat pushes from message_dan, recorded by the wake itself. */
   readonly pushes: { count: number };
-  /** MCP requests the model made in this turn, counted when a request ENTERS the server (results are written only after a tool returns). */
-  readonly requests: { count: number };
+  /** MCP requests entered and replies ready, including discovery, replays and refusals that produce no tool result. */
+  readonly requests: { count: number; completed: number };
 }
 
 export interface PiTurnRegistry {
@@ -208,7 +228,7 @@ export function createPiTurnRegistry(): PiTurnRegistry {
         ...input, turn, discovered: new Set(), results: [], receipts: [], remote: { unverified: 0 },
         azure: { catalogue: 'not_searched', attempts: 0, undiscoveredRefusals: 0 },
         actions: { count: 0 }, actionRuns: [], remoteTools: new Map(), identities: { asked: new Map(), reused: false },
-        pushes: { count: 0 }, requests: { count: 0 },
+        pushes: { count: 0 }, requests: { count: 0, completed: 0 },
       };
       grants.set(turn, grant);
       return grant;

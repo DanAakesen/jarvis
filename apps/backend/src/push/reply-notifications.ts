@@ -1,3 +1,4 @@
+import { notificationFields } from './notification-kind.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import { shouldRedact } from '../vault/index.js';
@@ -110,7 +111,9 @@ function proactiveAlert(text: string, context: Parameters<typeof fallbackProacti
   return { title: fallbackProactiveTitle(context), body: !body || shouldRedact(body) ? redactedReply : body };
 }
 
-function replyPayload(input: {
+type Presentation = Pick<ClaimedReplyNotificationDelivery, 'reminderActions' | 'factory' | 'morningCheckIn'>;
+
+function replyPayload(input: Presentation & {
   readonly sessionId: string;
   readonly messageId: string;
   readonly alert: { readonly title: string; readonly body: string };
@@ -120,8 +123,8 @@ function replyPayload(input: {
     aps: {
       alert: input.alert,
       category: replyCategory,
-      'thread-id': replyCategory,
-      sound: 'default',
+      ...notificationFields(input.factory ? 'factory' : input.morningCheckIn ? 'morning'
+        : input.proactive ? 'proactive' : 'reply', input.reminderActions),
     },
     kind: 'reply',
     // Lets the app show the banner of a message Jarvis started, while it is open on another screen.
@@ -131,7 +134,7 @@ function replyPayload(input: {
   }));
 }
 
-function boundedProactivePayload(input: {
+function boundedProactivePayload(input: Presentation & {
   readonly sessionId: string;
   readonly messageId: string;
   readonly alert: { readonly title: string; readonly body: string };
@@ -156,7 +159,7 @@ export function serializeReplyNotificationEvidence(
 }
 
 export function replyNotificationPayload(
-  input: Pick<ClaimedReplyNotificationDelivery, 'sessionId' | 'messageId'> & {
+  input: Pick<ClaimedReplyNotificationDelivery, 'sessionId' | 'messageId'> & Presentation & {
     readonly preview?: string;
     readonly text?: string;
     readonly proactiveText?: string | null;
@@ -166,7 +169,6 @@ export function replyNotificationPayload(
     readonly notificationBody?: string | null;
     readonly proactiveRunId?: string | null;
     readonly proactiveCategory?: string | null;
-    readonly morningCheckIn?: boolean;
   },
 ): Buffer {
   const preview = input.preview ?? safeReplyNotificationPreview(input.text ?? '');
@@ -175,8 +177,7 @@ export function replyNotificationPayload(
   }
   if (input.proactiveText) {
     return boundedProactivePayload({
-      sessionId: input.sessionId,
-      messageId: input.messageId,
+      ...input,
       alert: proactiveAlert(safeProactiveNotificationBody(input.notificationBody) ?? input.proactiveText, input),
     });
   }
@@ -186,7 +187,7 @@ export function replyNotificationPayload(
       ? safeReplyNotificationPreview(input.subscriptionSummary)
       : preview,
   };
-  return replyPayload({ sessionId: input.sessionId, messageId: input.messageId, alert });
+  return replyPayload({ ...input, alert });
 }
 
 /** The lock-screen alert a proactive message would get, built by the same payload code the worker uses. Only a rehearsal reads it. */

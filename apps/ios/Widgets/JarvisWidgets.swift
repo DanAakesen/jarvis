@@ -27,6 +27,9 @@ struct JarvisWidgets: WidgetBundle {
         JarvisLockFactoryWidget()
         JarvisLockTalkWidget()
         JarvisTalkControl()
+        JarvisDictateWidget()
+        JarvisLockDictateWidget()
+        JarvisDictateControl()
     }
 }
 

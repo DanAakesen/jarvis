@@ -169,6 +169,7 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
         let transparency: String?
         let reminders: JarvisCalendarReminders?
         let noteId: String?
+        let workMirror: Bool?
 
         func entry(timeZone: String?) -> JarvisTodayCalendarEntry? {
             let range: (Date, Date)?
@@ -197,7 +198,8 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
                 readOnly: readOnly,
                 transparency: transparency,
                 reminders: reminders,
-                noteId: noteId
+                noteId: noteId,
+                workMirror: workMirror
             )
         }
 
@@ -224,7 +226,7 @@ extension JarvisBackendCalendarSource {
                      calendar: Calendar, version: String?, location: String?, description: String?,
                      recurrence: [String]?, calendarId: String? = nil, reminders: JarvisCalendarReminders? = nil,
                      transparency: String? = nil, noteLink: JarvisCalendarNoteLink = .unchanged,
-                     following: Bool = false) async throws -> String? {
+                     workMirror: Bool? = nil, following: Bool = false) async throws -> String? {
         struct Fields: Encodable {
             let id: String?
             let subject, start, end: String
@@ -236,11 +238,12 @@ extension JarvisBackendCalendarSource {
             let reminders: JarvisCalendarReminders?
             let transparency: String?
             let noteLink: JarvisCalendarNoteLink
+            let workMirror: Bool?
             let scope: String?
 
             enum CodingKeys: String, CodingKey {
                 case id, subject, start, end, allDay, location, description, recurrence
-                case calendarId, reminders, transparency, noteId, scope
+                case calendarId, reminders, transparency, noteId, workMirror, scope
             }
 
             enum ReminderKeys: String, CodingKey { case useDefault, minutes }
@@ -257,6 +260,7 @@ extension JarvisBackendCalendarSource {
                 try container.encodeIfPresent(recurrence, forKey: .recurrence)
                 try container.encodeIfPresent(calendarId, forKey: .calendarId)
                 try container.encodeIfPresent(transparency, forKey: .transparency)
+                try container.encodeIfPresent(workMirror, forKey: .workMirror)
                 try container.encodeIfPresent(scope, forKey: .scope)
                 if let reminders {
                     var nested = container.nestedContainer(keyedBy: ReminderKeys.self, forKey: .reminders)
@@ -284,7 +288,7 @@ extension JarvisBackendCalendarSource {
                             location: location, description: description, recurrence: recurrence,
                             calendarId: calendarId?.isEmpty == false ? calendarId : nil,
                             reminders: reminders, transparency: transparency, noteLink: noteLink,
-                            scope: following && version != nil ? "following" : nil)
+                            workMirror: workMirror, scope: following && version != nil ? "following" : nil)
         let response: HTTPResponse
         do {
             response = try await client.performAuthenticatedRequest(

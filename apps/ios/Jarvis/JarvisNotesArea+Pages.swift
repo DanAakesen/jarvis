@@ -34,10 +34,11 @@ private enum JarvisNotesPageMetrics {
 extension JarvisNotesArea {
     @ViewBuilder
     var selectedContent: some View {
+        // Each page is its own type (#2454): as one type Notes overflowed the phone's stack when it opened.
         switch selectedTab {
-        case .notes: notesListPage
+        case .notes: notesListPage.jarvisTypeBoundary()
         case .tasks: tasksPage
-        case .graph: graphPage
+        case .graph: graphPage.jarvisTypeBoundary()
         }
     }
 

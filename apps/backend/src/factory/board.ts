@@ -15,6 +15,9 @@ const maxResponseBytes = 4 * 1024 * 1024;
 const maxPages = 10;
 const pageSize = 100;
 const maxConcurrentRequests = 8;
+const issueLabelsBatchSize = 50;
+const maxCachedIssueLabelsPerProject = 500;
+const maxGraphQlIssueNumber = 2_147_483_647;
 const boardColumns: readonly { id: FactoryBoardColumnId; label: string }[] = [
   { id: 'backlog', label: 'Backlog' },
   { id: 'needs_dan', label: 'Needs Dan' },
@@ -91,6 +94,11 @@ export interface FactoryBoardSource {
 
 export interface FactoryBoardReader {
   read(repository: string, token: string, closedSince: string): Promise<FactoryBoardSource>;
+  readIssueLabels?(
+    repository: string,
+    token: string,
+    numbers: readonly number[],
+  ): Promise<ReadonlyMap<number, readonly string[]>>;
   searchIssues?(repository: string, token: string, query: string, field?: 'title' | 'body'): Promise<{ numbers: number[]; incomplete: boolean }>;
   issuePullRequests?(repository: string, token: string, issue: number): Promise<number[]>;
   readPullRequest?(repository: string, token: string, number: number): Promise<WorkPullRequest>;
@@ -764,6 +772,79 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
       const stateReason = reason === 'completed' || reason === 'not_planned' || reason === 'reopened' ? reason : null;
       return { number, url: raw.html_url, state: raw.state, stateReason };
     },
+    async readIssueLabels(repository, token, numbers) {
+      if (!repositoryPattern.test(repository) || !token || token.length > 4096) {
+        throw new Error('GitHub issue labels request is invalid');
+      }
+      const uniqueNumbers = [...new Set(numbers.filter(
+        (number) => Number.isSafeInteger(number) && number >= 1 && number <= maxGraphQlIssueNumber,
+      ))];
+      const result = new Map<number, readonly string[]>();
+      if (uniqueNumbers.length === 0) return result;
+      const [owner, name] = repository.split('/');
+      const chunks: number[][] = [];
+      for (let index = 0; index < uniqueNumbers.length; index += issueLabelsBatchSize) {
+        chunks.push(uniqueNumbers.slice(index, index + issueLabelsBatchSize));
+      }
+      const settled = await Promise.allSettled(chunks.map(async (chunk) => {
+        const selections = chunk.map((number, index) =>
+          `i${index}:issue(number:${number}){number labels(first:100){nodes{name} pageInfo{hasNextPage}}}`).join(' ');
+        const response = await fetchImpl(`${githubApi}/graphql`, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `${['Bear', 'er'].join('')} ${token}`,
+            'X-GitHub-Api-Version': '2022-11-28',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            query: `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){${selections}}}`,
+            variables: { owner, name },
+          }),
+          signal: AbortSignal.timeout(10_000),
+          redirect: 'error',
+        });
+        const body = record(await readResponse(response));
+        if (!body) return;
+        const failedAliases = new Set<string>();
+        if (Array.isArray(body.errors)) {
+          for (const entry of body.errors) {
+            const path = record(entry)?.path;
+            if (Array.isArray(path) && path[0] === 'repository' && typeof path[1] === 'string') {
+              failedAliases.add(path[1]);
+            } else {
+              return;
+            }
+          }
+        }
+        const gqlRepo = record(record(body.data)?.repository);
+        if (!gqlRepo) return;
+        for (let index = 0; index < chunk.length; index += 1) {
+          const alias = `i${index}`;
+          if (failedAliases.has(alias)) continue;
+          const number = chunk[index]!;
+          const rawIssue = record(gqlRepo[alias]);
+          if (!rawIssue || rawIssue.number !== number) continue;
+          const labels = record(rawIssue.labels);
+          if (!labels || record(labels.pageInfo)?.hasNextPage !== false || !Array.isArray(labels.nodes)) continue;
+          const names: string[] = [];
+          let valid = true;
+          for (const node of labels.nodes) {
+            const labelName = record(node)?.name;
+            if (typeof labelName !== 'string' || labelName.length > 100) {
+              valid = false;
+              break;
+            }
+            names.push(labelName);
+          }
+          if (valid) result.set(number, names);
+        }
+      }));
+      if (settled.every((outcome) => outcome.status === 'rejected')) {
+        throw (settled[0] as PromiseRejectedResult).reason;
+      }
+      return result;
+    },
     async readBranch(repository, token, branch) {
       if (!branch || branch.length > 255 || /[\r\n\0\s]/u.test(branch)) throw new Error('Invalid branch');
       const encoded = branch.split('/').map(encodeURIComponent).join('/');
@@ -885,14 +966,117 @@ interface PendingFactoryBoard {
   promise: Promise<FactoryBoardCacheSnapshot>;
 }
 
+interface CachedFactoryIssueLabelEntry {
+  readonly labels: readonly string[];
+  readonly expiresAt: number;
+}
+
 export class FactoryBoardCache {
   private readonly entries = new Map<string, CachedFactoryBoard>();
   private readonly pending = new Map<string, PendingFactoryBoard>();
   private readonly sources = new Map<string, CachedFactoryBoardSourceEntry>();
   private readonly branches = new Map<string, CachedFactoryBranchesEntry>();
   private readonly pendingBranches = new Map<string, PendingFactoryBranches>();
+  private readonly issueLabels = new Map<string, Map<number, CachedFactoryIssueLabelEntry>>();
+  private readonly issueLabelGeneration = new Map<string, number>();
+  private readonly pendingIssueLabels = new Map<string, Map<number, Promise<readonly string[] | undefined>>>();
 
   constructor(private readonly now: () => number = Date.now, private readonly ttlMs = 60_000) {}
+
+  recordIssueLabels(
+    projectId: string,
+    entries: Iterable<readonly [number, readonly string[]]>,
+    expectedGeneration?: number,
+  ): void {
+    if (expectedGeneration !== undefined && (this.issueLabelGeneration.get(projectId) ?? 0) !== expectedGeneration) {
+      return;
+    }
+    const items = [...entries];
+    if (items.length === 0) return;
+    const expiresAt = this.now() + this.ttlMs;
+    const projectMap = this.issueLabels.get(projectId) ?? new Map<number, CachedFactoryIssueLabelEntry>();
+    this.issueLabels.delete(projectId);
+    this.issueLabels.set(projectId, projectMap);
+    for (const [number, labels] of items) {
+      if (!Number.isSafeInteger(number) || number < 1) continue;
+      projectMap.delete(number);
+      projectMap.set(number, { labels: [...labels], expiresAt });
+      if (projectMap.size > maxCachedIssueLabelsPerProject) {
+        const oldestIssue = projectMap.keys().next().value;
+        if (oldestIssue !== undefined) projectMap.delete(oldestIssue);
+      }
+    }
+    if (this.issueLabels.size > 32) {
+      const oldestProject = this.issueLabels.keys().next().value;
+      if (oldestProject !== undefined) this.issueLabels.delete(oldestProject);
+    }
+  }
+
+  async getIssueLabels(
+    projectId: string,
+    numbers: readonly number[],
+    load?: (missing: readonly number[]) => Promise<ReadonlyMap<number, readonly string[]>>,
+  ): Promise<ReadonlyMap<number, readonly string[]>> {
+    const uniqueNumbers = [...new Set(numbers.filter((number) => Number.isSafeInteger(number) && number >= 1))];
+    const result = new Map<number, readonly string[]>();
+    if (uniqueNumbers.length === 0) return result;
+    const now = this.now();
+    const projectCache = this.issueLabels.get(projectId);
+    const projectPending = this.pendingIssueLabels.get(projectId);
+    const waitEntries: [number, Promise<readonly string[] | undefined>][] = [];
+    const toFetch: number[] = [];
+
+    for (const number of uniqueNumbers) {
+      const cached = projectCache?.get(number);
+      if (cached && cached.expiresAt > now) {
+        projectCache!.delete(number);
+        projectCache!.set(number, cached);
+        result.set(number, cached.labels);
+        continue;
+      }
+      if (cached) projectCache?.delete(number);
+      const pending = projectPending?.get(number);
+      if (pending) waitEntries.push([number, pending]);
+      else toFetch.push(number);
+    }
+    if (projectCache && projectCache.size > 0 && result.size > 0) {
+      this.issueLabels.delete(projectId);
+      this.issueLabels.set(projectId, projectCache);
+    }
+
+    if (toFetch.length > 0 && load) {
+      const startGeneration = this.issueLabelGeneration.get(projectId) ?? 0;
+      let pendingMap = this.pendingIssueLabels.get(projectId);
+      if (!pendingMap) {
+        pendingMap = new Map<number, Promise<readonly string[] | undefined>>();
+        this.pendingIssueLabels.set(projectId, pendingMap);
+      }
+      const batchPromise = Promise.resolve().then(() => load(toFetch)).then((fetched) => {
+        if (fetched.size > 0) this.recordIssueLabels(projectId, fetched.entries(), startGeneration);
+        return fetched;
+      });
+      for (const number of toFetch) {
+        const currentPending = pendingMap;
+        const entryPromise = batchPromise.then((fetched) => fetched.get(number), () => undefined);
+        currentPending.set(number, entryPromise);
+        waitEntries.push([number, entryPromise]);
+        void entryPromise.finally(() => {
+          if (currentPending.get(number) === entryPromise) currentPending.delete(number);
+          if (currentPending.size === 0 && this.pendingIssueLabels.get(projectId) === currentPending) {
+            this.pendingIssueLabels.delete(projectId);
+          }
+        });
+      }
+    }
+
+    if (waitEntries.length > 0) {
+      const resolved = await Promise.all(waitEntries.map(async ([number, promise]) => [number, await promise] as const));
+      for (const [number, labels] of resolved) {
+        if (labels !== undefined) result.set(number, labels);
+      }
+    }
+    return result;
+  }
 
   recordSource(projectId: string, source: FactoryBoardSource): void {
     const now = this.now();
@@ -918,6 +1102,7 @@ export class FactoryBoardCache {
       evicted.expiresAt = Math.min(evicted.expiresAt, now);
       this.sources.delete(oldest);
     }
+    this.recordIssueLabels(projectId, source.issues.map((issue) => [issue.number, issue.labels] as const));
   }
 
   getCachedSource(
@@ -1090,6 +1275,12 @@ export class FactoryBoardCache {
       evicted.expiresAt = Math.min(evicted.expiresAt, now);
       this.entries.delete(oldest);
     }
+    if (!invalidated) {
+      this.recordIssueLabels(
+        projectId,
+        board.columns.flatMap((column) => column.cards.map((card) => [card.issue.number, card.issue.labels] as const)),
+      );
+    }
     return entry;
   }
 
@@ -1134,6 +1325,9 @@ export class FactoryBoardCache {
     }
     const pendingBranch = this.pendingBranches.get(projectId);
     if (pendingBranch) pendingBranch.dirty = true;
+    this.issueLabelGeneration.set(projectId, (this.issueLabelGeneration.get(projectId) ?? 0) + 1);
+    this.issueLabels.delete(projectId);
+    this.pendingIssueLabels.delete(projectId);
   }
 
   invalidateAll(): void {
@@ -1141,11 +1335,75 @@ export class FactoryBoardCache {
       ...this.entries.keys(),
       ...this.sources.keys(),
       ...this.branches.keys(),
+      ...this.issueLabels.keys(),
+      ...this.pendingIssueLabels.keys(),
+      ...this.issueLabelGeneration.keys(),
     ]);
     for (const projectId of projectIds) this.invalidate(projectId);
     for (const pending of this.pending.values()) pending.dirty = true;
     for (const pending of this.pendingBranches.values()) pending.dirty = true;
   }
+}
+
+export async function enrichTasksWithIssueLabels<T extends TaskRecord>(
+  app: Pick<FastifyInstance, 'projectStore' | 'githubAppTokenIssuer' | 'factoryBoardReader' | 'factoryBoardCache'>,
+  tasks: readonly T[],
+  log?: { warn: (obj: Record<string, unknown>, msg: string) => void },
+): Promise<T[]> {
+  const issuesByProject = new Map<string, Set<number>>();
+  for (const task of tasks) {
+    if (typeof task.issueNumber === 'number' && Number.isSafeInteger(task.issueNumber) && task.issueNumber >= 1) {
+      let set = issuesByProject.get(task.projectId);
+      if (!set) {
+        set = new Set<number>();
+        issuesByProject.set(task.projectId, set);
+      }
+      set.add(task.issueNumber);
+    }
+  }
+  if (issuesByProject.size === 0) return [...tasks];
+
+  let projectsPromise: Promise<ReadonlyMap<string, string>> | null = null;
+  const loadProjects = (): Promise<ReadonlyMap<string, string>> => {
+    projectsPromise ??= app.projectStore
+      ? app.projectStore.list().then((projects) => new Map(projects.map((project) => [project.id, project.repo])))
+      : Promise.resolve(new Map<string, string>());
+    return projectsPromise;
+  };
+
+  const canReadFromGitHub = Boolean(
+    app.projectStore && app.githubAppTokenIssuer && app.factoryBoardReader?.readIssueLabels,
+  );
+  const labelsByProject = new Map<string, ReadonlyMap<number, readonly string[]>>();
+
+  await Promise.allSettled([...issuesByProject.entries()].map(async ([projectId, numbers]) => {
+    const issueNumbers = [...numbers];
+    const loadMissing = canReadFromGitHub
+      ? async (missing: readonly number[]): Promise<ReadonlyMap<number, readonly string[]>> => {
+        try {
+          const repository = (await loadProjects()).get(projectId);
+          if (!repository) return new Map();
+          const token = await app.githubAppTokenIssuer!.issueForRepositoryRead(repository);
+          return await app.factoryBoardReader.readIssueLabels!(repository, token, missing);
+        } catch {
+          log?.warn({ projectId }, 'factory.task_issue_labels_unavailable');
+          return new Map();
+        }
+      }
+      : undefined;
+
+    const resolved = app.factoryBoardCache
+      ? await app.factoryBoardCache.getIssueLabels(projectId, issueNumbers, loadMissing)
+      : loadMissing ? await loadMissing(issueNumbers) : new Map<number, readonly string[]>();
+    if (resolved.size > 0) labelsByProject.set(projectId, resolved);
+  }));
+
+  return tasks.map((task) => {
+    if (typeof task.issueNumber !== 'number') return task;
+    const labels = labelsByProject.get(task.projectId)?.get(task.issueNumber);
+    if (labels === undefined) return task;
+    return { ...task, issueLabels: [...labels] };
+  });
 }
 
 export function linkedIssueNumbers(body: string | null, repository?: string): Set<number> {

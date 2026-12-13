@@ -47,10 +47,10 @@ type StreamStatus = Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
  * The poller's X row reports the filtered stream's live state, so the stored status PI reads matches the app. It never calls X:
  * posts arrive through the stream as events, and search_x makes its own reads.
  */
-export function createXStreamSource(status?: () => StreamStatus | undefined): ProactiveSource {
+export function createXStreamSource(status?: () => StreamStatus | undefined | Promise<StreamStatus | undefined>): ProactiveSource {
   return { id: 'x', label: 'X', async read({ now, settings }) {
     if (!settings.sources.x) return unavailable(now, 'disabled');
-    const live = status?.();
+    const live = await status?.();
     if (!live) return unavailable(now, 'no_provider');
     if (live.state === 'ok') return { source: 'x', state: 'ok', reason: null, observedAt: live.observedAt ?? now.toISOString(), facts: [] };
     return unavailable(now, live.state === 'not_run' ? 'not_connected' : live.reason ?? 'read_failed');

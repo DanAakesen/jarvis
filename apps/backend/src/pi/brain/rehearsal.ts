@@ -194,7 +194,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const slotStatus = async (): Promise<PiBackgroundSlotStatus> => {
     const status = await options.slotStatus(now());
     return options.freeTurn ? {
-      ...status, used: 0, remaining: status.allowed, lastAt: null, lastActivationType: null, nextAllowedAt: null,
+      ...status, used: 0, remaining: status.allowed, xWatchPromptUsed: 0, lastAt: null, lastActivationType: null, nextAllowedAt: null,
       day: status.day && { ...status.day, todayDkk: 0, spent: false },
     } : status;
   };
@@ -345,7 +345,6 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
     add(`- Stubbed, not run: ${tools('stubbed')}. Each told PI "Done.", so PI's later steps may differ from a real wake.`);
     add(`- Ran for real (read-only): ${tools('ran')}.`);
     add('- message_dan ran its checks and built its text but delivered nothing; its daily message limit and exact-repeat check were not applied.');
-    add("- The hosted agent's built-in tools ran in its own sandbox.");
   } else {
     add('- The wake was not run (add --wake), so no tool ran and no message_dan check was made.');
   }

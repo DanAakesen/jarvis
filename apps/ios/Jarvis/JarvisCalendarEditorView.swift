@@ -1,8 +1,8 @@
 import JarvisCore
 import SwiftUI
 
-/// The inline editor from ScreenPhoneCalendarEdit. In the Agenda it grows inside the list with every field; in Week
-/// and Month it is the short box at the event, with place, busy, notes and the note link behind one disclosure.
+/// The inline editor from ScreenPhoneCalendarEdit. In the Agenda it grows inside the list with every field; in the
+/// day view and Month it is the short box at the event, with place, busy, notes and the note link behind one disclosure.
 struct JarvisCalendarEditorBox: View {
     let session: JarvisCalendarEditSession
     let model: JarvisCalendarModel
@@ -38,9 +38,9 @@ struct JarvisCalendarEditorBox: View {
             if session.phase == .loading {
                 HStack { Spacer(); JarvisLoadingView(size: .inline); Spacer() }
             } else if session.readOnly {
-                readOnlyBody
+                readOnlyBody.jarvisTypeBoundary()
             } else {
-                editBody
+                editBody.jarvisTypeBoundary()
             }
         }
         .padding(theme.spacing.medium)
@@ -55,18 +55,6 @@ struct JarvisCalendarEditorBox: View {
                 session.update { $0.calendarId = info.id }
                 model.setNewEventCalendar(info)
             }
-        }
-        .confirmationDialog(deleteTitle, isPresented: $confirmsDelete, titleVisibility: .visible) {
-            Button(deleteTitle, role: .destructive) { Task { await session.delete() } }
-            Button("Cancel", role: .cancel) {}
-        }
-        .confirmationDialog(
-            "Discard the unsaved changes?", isPresented: $confirmsDiscardDraft, titleVisibility: .visible
-        ) {
-            Button("Discard changes", role: .destructive) { model.closeEditorDiscarding() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("The copy kept on this phone is deleted. The event in the calendar does not change.")
         }
     }
 
@@ -128,11 +116,12 @@ struct JarvisCalendarEditorBox: View {
             fieldsArea
             JarvisDivider()
             footer
+                .jarvisTypeBoundary()
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
         }
     }
 
-    /// The fields. With a `maxHeight` (the Week box) they scroll inside the box when they do not fit, and the
+    /// The fields. With a `maxHeight` (the day view's box) they scroll inside the box when they do not fit, and the
     /// footer stays below them.
     @ViewBuilder private var fieldsArea: some View {
         if let limit = fieldsLimit {
@@ -155,25 +144,32 @@ struct JarvisCalendarEditorBox: View {
         }
     }
 
+    /// Each group of rows is its own type (`jarvisTypeBoundary`, #2454): as one type the fields overflowed the phone's
+    /// main-thread stack when an event opened.
     private var fields: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            titleField
+            titleField.jarvisTypeBoundary()
             JarvisDivider()
-            if session.isInstance { applyTo }
-            whenRows
-            if session.showsRepeat { repeatRows } else { reminderRow }
-            calendarRow
+            if session.isInstance { applyTo.jarvisTypeBoundary() }
+            whenRows.jarvisTypeBoundary()
+            if session.showsRepeat { repeatRows.jarvisTypeBoundary() } else { reminderRow.jarvisTypeBoundary() }
+            calendarRow.jarvisTypeBoundary()
             if !isShort || showsMore {
-                placeField
-                busyRow
-                notesField
-                noteLink
+                Group {
+                    placeField
+                    busyRow
+                    workRow.jarvisTypeBoundary()
+                    notesField
+                    noteLink
+                }
+                .jarvisTypeBoundary()
             } else {
                 JarvisTextButton(title: "Place, notes and more", identifier: "calendar.editor.more") { showsMore = true }
             }
-            notices
+            notices.jarvisTypeBoundary()
         }
         .disabled(session.fieldsLocked)
+        .jarvisTypeBoundary()
     }
 
     private var titleField: some View {
@@ -550,6 +546,34 @@ struct JarvisCalendarEditorBox: View {
         }
     }
 
+    /// "Add to work calendar" (#2443), as on the desktop: shown only when the calendar says whether the event goes to
+    /// the work calendar, and off and locked, with one line why, while the event shows as free.
+    @ViewBuilder private var workRow: some View {
+        switch session.workMirrorSwitch {
+        case .hidden:
+            EmptyView()
+        case .lockedFree:
+            fieldRow("Work") {
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    Toggle("Add to work calendar", isOn: .constant(false))
+                        .toggleStyle(JarvisToggleStyle())
+                        .disabled(true)
+                        .accessibilityIdentifier("calendar.editor.work")
+                    Text(JarvisWorkMirrorSwitch.freeExplanation)
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        case .editable(let isOn):
+            fieldRow("Work") {
+                Toggle("Add to work calendar", isOn: Binding(get: { isOn }, set: { session.setWorkMirror($0) }))
+                    .toggleStyle(JarvisToggleStyle())
+                    .accessibilityIdentifier("calendar.editor.work")
+            }
+        }
+    }
+
     private var placeField: some View {
         fieldRow("Place") {
             TextField("Place", text: text(\.location), prompt: Text("Add a place").foregroundStyle(palette.inkFaint))
@@ -637,6 +661,11 @@ struct JarvisCalendarEditorBox: View {
                                      isDestructive: true, isCompact: true) {
                     if session.isRepeating { confirmsDelete = true } else { Task { await session.delete() } }
                 }
+                // On the button, so the choice opens by it rather than at the middle of the editor (build 188).
+                .confirmationDialog(deleteTitle, isPresented: $confirmsDelete, titleVisibility: .visible) {
+                    Button(deleteTitle, role: .destructive) { Task { await session.delete() } }
+                    Button("Cancel", role: .cancel) {}
+                }
             }
             if session.isSaving {
                 Text("Saving").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
@@ -645,6 +674,14 @@ struct JarvisCalendarEditorBox: View {
             if session.draftStored {
                 JarvisTextButton(title: "Discard changes", identifier: "calendar.editor.discardDraft") {
                     confirmsDiscardDraft = true
+                }
+                .confirmationDialog(
+                    "Discard the unsaved changes?", isPresented: $confirmsDiscardDraft, titleVisibility: .visible
+                ) {
+                    Button("Discard changes", role: .destructive) { model.closeEditorDiscarding() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("The copy kept on this phone is deleted. The event in the calendar does not change.")
                 }
                 JarvisTextButton(title: "Close", identifier: "calendar.editor.keep") {
                     model.closeEditorKeepingDraft()

@@ -6,11 +6,12 @@ import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
-import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons, wakeRefusals } from './pi/brain/outcomes.js';
+import { brainGatewayStages, brainLogReasons, brainTickOutcomes, isBrainFailureDetail, reflectionFailureReasons, vaultMapOutcomes, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
-import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
+import { tiboCheckpointCauses, tiboStreamStates } from './proactive/tibo-reset-stream.js';
 import { outreachRefusalCodes } from './proactive/events/event-queue.js';
+import { budgetCheckFailures, budgetCheckOutcomes } from './operations/budget-alert.js';
 
 // This is the external export boundary, replaced by an offline sink in tests.
 export interface TelemetrySink {
@@ -52,7 +53,7 @@ const failureEvents = new Set([
   'factory.issue_executor_handoff_failed', 'factory.release_data_read_failed', 'factory.release_graph_read_failed',
   'factory.task_submission_claim_failed', 'factory.linked_task_create_failed', 'factory.task_submission_result_failed',
   'factory.release_project_lookup_failed', 'folio.delete_failed', 'folio.open_failed',
-  'folio.research_result_open_failed', 'folio.job_result_open_failed', 'folio.search_failed',
+  'folio.job_result_open_failed', 'folio.search_failed',
   'activitykit.push_not_accepted', 'activitykit.push_unavailable', 'activitykit.snapshot_unavailable',
   'activitykit.push_retry_exhausted', 'activitykit.registration_unavailable',
   'approval_notification.push_not_accepted', 'approval_notification.push_unavailable',
@@ -69,7 +70,7 @@ const failureEvents = new Set([
   'models.deployment_request_failed', 'phone.call_answer_failed', 'phone.call_callback_processing_failed',
   'phone.call_cleanup_failed', 'phone.call_media_cleanup_failed', 'phone.call_shutdown_cleanup_failed',
   'phone.incoming_call_processing_failed', 'phone.status_unavailable', 'phone.transcript_persistence_failed',
-  'phone.voice_connection_failed', 'task_status_notification.failed', 'usage.codex_tool_counts_unavailable',
+  'phone.voice_connection_failed', 'task_status_notification.failed',
   'usage.embedding_tokens_unavailable', 'voice.memory_settings_unavailable',
   'voice.partial_reflex_failed', 'voice.personality_settings_unavailable',
   'voice.session_persistence_failed', 'voice.transcript_persistence_failed',
@@ -118,13 +119,13 @@ const events = new Set([
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
-  'pc_act.step',
+  'pc_act.step', 'browser_do.verification_failed',
   'reflex.decision',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
-  'vision.watch', 'visual.path',
+  'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'pi.turn', 'pi.budget_unreadable',
-  'pi.stream_failed', 'pi.stream_retry', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
+  'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
   'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
@@ -143,6 +144,7 @@ const events = new Set([
   'factory.board_phase', 'factory.board_read_timing', 'factory.board_invalidated',
   'system.smoke_check',
   'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing', 'proactive.tibo_stream',
+  'budget_alert.checked',
   'proactive.events', 'proactive.events_disabled', 'proactive.event_model_failed', 'proactive.event_producer',
   'proactive.event_source', 'proactive.repository_events_closed', 'pi.priority',
   'phone.call_callback_processed', 'phone.incoming_call_rejected', 'phone.session_started',
@@ -163,12 +165,15 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     'sessionStartType', 'part', 'provider', 'intent', 'confidence', 'command', 'action',
     'errorCode', 'errorType', 'param', 'state', 'rung', 'toolBudgetRung', 'probe', 'folder', 'fallbackReason',
     'event', 'code', 'server', 'tool', 'azureCatalogue', 'providerMessage',
-    'errorClass', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
+    'errorClass', 'surface', 'model', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
   ]);
-  return Object.fromEntries(Object.entries(safeFields(input)).filter(([key, value]) =>
+  return Object.fromEntries(Object.entries(safeFields(input, true)).filter(([key, value]) =>
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
     (typeof value === 'string' && categories.has(key))));
 }
+
+/** Tries one budget check run used (#2518); the monitor stops at four. */
+const budgetCheckAttempts = (value: unknown) => Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 10;
 
 // Apply an allowlist before either stdout or Application Insights sees a record.
 // Headers, bodies, URLs, query strings, arbitrary messages and errors are discarded.
@@ -240,6 +245,7 @@ const piStreamReasons = new Set([
 ]);
 const piClientToolOutcomes = new Set(['answered_default', 'answered_task_client_owned', 'approved']);
 /** The brain's own words for what a pass decided and why a sweep or wake ended: the only vocabularies `pi.brain_tick` and `pi.brain` may carry. */
+const piBrainStages = new Set<string>(brainGatewayStages);
 const piBrainTickOutcomes = new Set<string>(brainTickOutcomes);
 const piBrainReasons = new Set<string>(brainLogReasons);
 const piWakeRefusals = new Set<string>(Object.values(wakeRefusals));
@@ -254,6 +260,21 @@ const piTurnKinds = new Set<string>(allTurnKinds);
 /** What a proactive push alert was about; `proactive.alert` lists them, comma-separated. */
 const proactiveAlertClasses = new Set(['deadline_24h', 'calendar_clash', 'travel_disruption', 'insight']);
 const streamStates = new Set<string>(tiboStreamStates);
+const streamCheckpointCauses = new Set<string>(tiboCheckpointCauses);
+
+/**
+ * Which SQL Server error it was: its number, class, state and line, each a bounded integer, as `sqlErrorFields` reads them (#2527).
+ * Nothing else: never a string, so no message, SQL text, procedure name or parameter value.
+ */
+function sqlErrorLogFields(input: Record<string, unknown>): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  const limits = { sqlNumber: 2_147_483_647, sqlClass: 25, sqlState: 255, sqlLine: 1_000_000 } as const;
+  for (const [key, max] of Object.entries(limits)) {
+    const value = input[key];
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max) fields[key] = value;
+  }
+  return fields;
+}
 /** Who owned a harness call, and which rule decided: `native` calls ran inside the harness and were never answered. */
 const piHarnessCallClasses = new Set(['native', 'client_owned', 'unknown']);
 const piHarnessCallRules = new Set([
@@ -270,6 +291,14 @@ const piMcpChannels = new Set(['chat', 'voice', 'wake', 'smoke']);
 const piMcpProviders = new Set(['local', 'gh_', 'az_']);
 const piMcpReplayChecks = new Set(['on', 'no_id', 'id_reused']);
 const uuidShape = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
+/** Mirrors `browserVerificationFailureReasons` in `core/browser-agent.ts`. */
+const browserVerificationReasons = new Set([
+  'auth_unavailable', 'http_error', 'redirect', 'invalid_content_type',
+  'response_too_large', 'empty_response', 'invalid_json', 'invalid_shape',
+  'timeout', 'aborted', 'network_error',
+]);
+const browserSurfaces = new Set(['internal_browser', 'shared_internal_browser', 'chrome']);
+
 const piAzureCatalogueStates = new Set([
   'idle', 'ready', 'stale', 'starting', 'unreachable', 'empty', 'not_configured', 'not_searched',
 ]);
@@ -290,7 +319,7 @@ function safeBoardDuration(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 60_000;
 }
 
-function safeFields(input: Record<string, unknown>): Record<string, unknown> {
+function safeFields(input: Record<string, unknown>, historical = false): Record<string, unknown> {
   if (input.msg === 'reply_notification.delivery_outcome') {
     const fields: Record<string, unknown> = {};
     if (['accepted', 'retry', 'failed', 'expired', 'invalid_token'].includes(String(input.outcome))) {
@@ -520,7 +549,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       const value = input[key];
       if (typeof value === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/u.test(value)) fields[key] = value;
     }
-    return fields;
+    return { ...fields, ...sqlErrorLogFields(input) };
   }
   if (input.msg === 'image_generation.failed') {
     const fields: Record<string, unknown> = {};
@@ -597,11 +626,29 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
         input.durationMs >= 0 && input.durationMs <= 180_000) fields.durationMs = input.durationMs;
     return fields;
   }
+  if (input.msg === 'budget_alert.checked') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.outcome === 'string' && (budgetCheckOutcomes as readonly string[]).includes(input.outcome)) fields.outcome = input.outcome;
+    if (budgetCheckAttempts(input.attempts)) fields.attempts = input.attempts;
+    return fields;
+  }
   if (input.msg === 'proactive.billing') {
     return input.reason === 'daily_cost_retry' ? { reason: input.reason } : {};
   }
   if (input.msg === 'proactive.tibo_stream') {
-    return typeof input.state === 'string' && streamStates.has(input.state) ? { state: input.state } : {};
+    if (typeof input.state !== 'string' || !streamStates.has(input.state)) return {};
+    const fields: Record<string, unknown> = { state: input.state };
+    if (input.endpoint === 'stream' || input.endpoint === 'rules' || input.endpoint === 'recent') fields.endpoint = input.endpoint;
+    if (input.refusal === 'connection' || input.refusal === 'request' || input.refusal === 'unknown') fields.refusal = input.refusal;
+    if (input.state === 'checkpoint_error') {
+      if (typeof input.cause === 'string' && streamCheckpointCauses.has(input.cause)) fields.cause = input.cause;
+      Object.assign(fields, sqlErrorLogFields(input));
+    }
+    for (const key of ['httpStatus', 'limit', 'remaining', 'reset', 'retryAfterMs', 'delayMs', 'gapMs', 'queries', 'returned', 'processed', 'matched']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value;
+    }
+    return fields;
   }
   if (input.msg === 'proactive.reminder_tick' || input.msg === 'proactive.alert' || input.msg === 'proactive.events' ||
       input.msg === 'proactive.events_disabled' || input.msg === 'proactive.event_model_failed' ||
@@ -695,19 +742,30 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (count(input.messages, 20)) fields.messages = input.messages;
       if (count(input.memoriesSaved, 5)) fields.memoriesSaved = input.memoriesSaved;
       if (typeof input.profileChanged === 'boolean') fields.profileChanged = input.profileChanged;
+      if ((vaultMapOutcomes as ReadonlySet<unknown>).has(input.vaultMap)) fields.vaultMap = input.vaultMap;
     } else if (input.msg === 'pi.brain_state') {
       for (const key of ['enabled', 'paused']) if (typeof input[key] === 'boolean') fields[key] = input[key];
       if (input.reason === 'unreadable') fields.reason = input.reason;
     } else if (input.msg === 'pi.brain') {
       if (typeof input.reason === 'string' && piBrainReasons.has(input.reason)) fields.reason = input.reason;
       if (input.trigger === 'scheduled' || input.trigger === 'catchup' || input.trigger === 'manual') fields.trigger = input.trigger;
-      for (const key of ['events', 'sent', 'tools', 'pending', 'mail', 'needs']) if (count(input[key], 1_000_000)) fields[key] = input[key];
+      for (const key of ['events', 'sent', 'tools', 'pending', 'mail', 'needs', 'derived']) if (count(input[key], 1_000_000)) fields[key] = input[key];
       if (count(input.actions, 10_000)) fields.actions = input.actions;
       if (typeof input.notification === 'string' && piBrainNotificationStates.has(input.notification)) fields.notification = input.notification;
       if (amount(input.costDkk, 1_000)) fields.costDkk = input.costDkk;
       if (typeof input.holdCode === 'string' && piOutreachRefusalCodes.has(input.holdCode)) fields.holdCode = input.holdCode;
     } else {
       if (['ok', 'failed', 'cancelled', 'timeout'].includes(String(input.outcome))) fields.outcome = input.outcome;
+      // Wake diagnostics stay in telemetry. They never enter the historical logs tool.
+      if (!historical) {
+        if (typeof input.stage === 'string' && piBrainStages.has(input.stage)) fields.stage = input.stage;
+        if (isBrainFailureDetail(input.errorDetail)) fields.errorDetail = input.errorDetail;
+        for (const key of ['headersReceived', 'sawModelActivity', 'cancelConfirmed']) if (typeof input[key] === 'boolean') fields[key] = input[key];
+        if (count(input.firstEventMs, 3_600_000)) fields.firstEventMs = input.firstEventMs;
+        for (const key of ['mcpRequests', 'mcpCompleted']) if (count(input[key], 10_000)) fields[key] = input[key];
+        if (count(input.round, 8)) fields.round = input.round;
+        if (count(input.attempt, 3)) fields.attempt = input.attempt;
+      }
       for (const key of ['firstTextMs', 'totalMs']) if (amount(input[key], 3_600_000)) fields[key] = input[key];
       for (const key of ['inputTokens', 'cachedTokens', 'outputTokens']) if (count(input[key], 100_000_000)) fields[key] = input[key];
       for (const key of ['tools', 'staleSourceCount', 'actionCount', 'pushCount']) if (count(input[key], 10_000)) fields[key] = input[key];
@@ -739,7 +797,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (input.msg === 'pi.situation_stale_failed' && typeof input.activationId === 'string' && uuidShape.test(input.activationId)) {
       fields.activationId = input.activationId;
     }
-    if (input.msg === 'pi.watches' && input.reason === 'watch_index_refresh_failed') fields.reason = input.reason;
+    if (input.msg === 'pi.watches' && (input.reason === 'watch_index_refresh_failed' || input.reason === 'picture_unreadable')) fields.reason = input.reason;
     return fields;
   }
   if (input.msg === 'pi.unbacked_action_claim') {
@@ -810,6 +868,13 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     for (const key of ['truncated', 'duplicate', 'sameArgsRepeat']) if (typeof input[key] === 'boolean') fields[key] = input[key];
     return fields;
   }
+  if (input.msg === 'pi.stream_cancelled') {
+    const fields: Record<string, unknown> = {};
+    if (isBackendRequestId(input.reqId)) fields.reqId = input.reqId;
+    if (Number.isInteger(input.round) && Number(input.round) >= 1 && Number(input.round) <= 8) fields.round = input.round;
+    if (Number.isInteger(input.attempt) && Number(input.attempt) >= 1 && Number(input.attempt) <= 3) fields.attempt = input.attempt;
+    return fields;
+  }
   if (input.msg === 'pi.stream_failed' || input.msg === 'pi.stream_retry' ||
       input.msg === 'pi.mcp_list_failed' || input.msg === 'pi.mcp_call_failed' || input.msg === 'pi.smoke_failed') {
     // Fixed summaries, short labels and numbers only: never raw provider text.
@@ -856,6 +921,9 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (typeof input.kind === 'string' && errorKinds.has(input.kind)) fields.kind = input.kind;
     if (typeof input.statusCode === 'number' && Number.isInteger(input.statusCode) &&
         input.statusCode >= 100 && input.statusCode <= 599) fields.statusCode = input.statusCode;
+    if (input.msg === 'budget_alert.check_failed' && typeof input.reason === 'string' &&
+        (budgetCheckFailures as readonly string[]).includes(input.reason)) fields.reason = input.reason;
+    if (input.msg === 'budget_alert.check_failed' && budgetCheckAttempts(input.attempts)) fields.attempts = input.attempts;
     if (input.msg === 'request.failed' && typeof input.route === 'string' &&
         /^\/[\w/:-]{0,100}$/u.test(input.route)) fields.route = input.route;
     return fields;
@@ -944,6 +1012,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (typeof failed === 'number' && Number.isInteger(failed) && failed >= 0 && failed <= 50) fields.failed = failed;
   }
   if (input.msg === 'vault.write') {
+    if (input.reason === 'unmatched_legacy_task' || input.reason === 'notice_failed') fields.reason = input.reason;
     if (['ok', 'error', 'refused'].includes(String(input.outcome))) fields.outcome = input.outcome;
     fields.folder = ['People', 'Work', 'Personal', 'General'].includes(String(input.folder))
       ? input.folder : 'other';
@@ -963,6 +1032,14 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (['inbox_capture', 'inbox_items', 'inbox_close'].includes(String(input.tool))) fields.tool = input.tool;
     if (input.outcome === 'error') fields.outcome = input.outcome;
   }
+  if (input.msg === 'health.meal_estimate') {
+    // Outcome, deployment name and token counts: never the image, the model's answer or the estimated values.
+    if (['estimated', 'could_not_estimate', 'unavailable'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    if (typeof input.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(input.model)) fields.model = input.model;
+    for (const key of ['inputTokens', 'outputTokens']) {
+      if (Number.isSafeInteger(input[key]) && Number(input[key]) >= 0 && Number(input[key]) <= 10_000_000) fields[key] = input[key];
+    }
+  }
   if (input.msg === 'vision.watch') {
     if (input.source === 'screen' || input.source === 'camera') fields.source = input.source;
     for (const key of ['noteworthy', 'spoke']) {
@@ -979,6 +1056,28 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (['click', 'type', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
       .includes(String(input.action))) fields.action = input.action;
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
+  }
+  if (input.msg === 'browser_do.verification_failed') {
+    if (typeof input.reason === 'string' && browserVerificationReasons.has(input.reason)) fields.reason = input.reason;
+    if (Number.isInteger(input.statusCode) && Number(input.statusCode) >= 100 && Number(input.statusCode) <= 599) {
+      fields.statusCode = input.statusCode;
+    } else {
+      delete fields.statusCode;
+    }
+    if (typeof input.errorClass === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/u.test(input.errorClass)) {
+      fields.errorClass = input.errorClass;
+    }
+    if (typeof input.model === 'string' && /^[A-Za-z0-9._:-]{1,80}$/u.test(input.model)) {
+      fields.model = input.model;
+    }
+    if (typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) &&
+        input.durationMs >= 0 && input.durationMs <= 600_000) {
+      fields.durationMs = input.durationMs;
+    }
+    if (Number.isSafeInteger(input.step) && Number(input.step) >= 1 && Number(input.step) <= 20) {
+      fields.step = input.step;
+    }
+    if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
   }
   if (input.msg === 'pi.turn' || input.msg === 'voice.pi_turn') {
     if (input.channel === 'chat' || input.channel === 'voice') fields.channel = input.channel;

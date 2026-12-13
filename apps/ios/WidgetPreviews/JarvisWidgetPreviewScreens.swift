@@ -7,9 +7,10 @@ import WidgetKit
 /// captures can compare them with `ScreenPhoneWidgets`, `ScreenPhoneWidgetsMore` and `ScreenPhoneLiveActivities`.
 /// Real builds contain none of this. Launch arguments:
 /// - `--widgets-preview` opens the widgets; `--widgets-page=1…5` picks the page (small widgets, large Day, Health,
-///   Factory, Lock Screen and Control Centre).
+///   Factory, Lock Screen and Control Centre), and 6…11 the Home Screen families in full colour, with the background
+///   removed and tinted (see `JarvisWidgetPreviewCard` for what those stand-ins can and cannot show).
 /// - `--activities-preview` opens the activities; `--activities-page=1…2` picks Factory or Voice.
-/// The system's own tinted and clear renderings are not reproduced here.
+/// The system's own tinted and clear renderings are approximated, not reproduced.
 private func previewPage(_ name: String) -> Int {
     ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--\(name)=") }
         .flatMap { Int($0.dropFirst(name.count + 3)) } ?? 1
@@ -26,13 +27,72 @@ struct JarvisWidgetsPreviewScreen: View {
             case 3: pageHealth
             case 4: pageFactory
             case 5: pageLock
+            case 6...11: pagePresentation
             default: pageSmall
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(JarvisWidgetTone.palette.page)
+        .background(presentation == .standard ? JarvisWidgetTone.palette.page : wallpaper)
         .ignoresSafeArea()
         .environment(\.dynamicTypeSize, .large)
+    }
+
+    // MARK: Rendering modes (#2455)
+
+    /// Pages 6 to 11: each Home Screen family in each presentation. 6 and 7 full colour, 8 and 9 with the
+    /// background removed, 10 and 11 tinted; the even page has small and medium, the odd one large.
+    private var presentation: JarvisWidgetPresentation {
+        switch page {
+        case 8, 9: .backgroundRemoved
+        case 10, 11: .tinted
+        default: .standard
+        }
+    }
+
+    /// A flat mid-tone stand-in for a blurred wallpaper: the hardest backdrop for grey text on translucent glass.
+    private var wallpaper: Color { JarvisWidgetTone.palette.dark.lineStrong.color }
+
+    /// Upcoming on a quiet day: nothing left today and one task on a coming day (the case in #2455).
+    private var quietEntry: JarvisWidgetEntry {
+        let future = JarvisWidgetSamples.notes().futureTasks.map { Array($0.prefix(1)) }
+        let quiet = JarvisNotesWidgetData(
+            generatedAt: JarvisWidgetSamples.now, tasksToday: 0, tasks: [], notes: [], futureTasks: future
+        )
+        return JarvisWidgetSamples.entry(notes: .content(quiet, isStale: false))
+    }
+
+    private var caption: String {
+        switch presentation {
+        case .standard: "Full colour"
+        case .backgroundRemoved: "Background removed (StandBy, system glass)"
+        case .tinted: "Tinted or clear (system tint approximated)"
+        }
+    }
+
+    @ViewBuilder
+    private var pagePresentation: some View {
+        let mode = presentation
+        Text(caption)
+            .font(JarvisWidgetType.text(13, .semibold))
+            .foregroundStyle(mode == .standard ? JarvisWidgetTone.ink : JarvisIslandTone.ink)
+        if page.isMultiple(of: 2) {
+            HStack(spacing: 12) {
+                JarvisWidgetPreviewCard(family: .systemSmall, presentation: mode) { JarvisHomeSmallWidgetView(entry: entry) }
+                JarvisWidgetPreviewCard(family: .systemSmall, presentation: mode) {
+                    JarvisUpcomingWidgetView(entry: entry, family: .systemSmall)
+                }
+            }
+            JarvisWidgetPreviewCard(family: .systemMedium, presentation: mode) { JarvisGymMediumWidgetView(entry: entry) }
+            JarvisWidgetPreviewCard(family: .systemMedium, presentation: mode) { JarvisFactoryMediumWidgetView(entry: entry) }
+            JarvisWidgetPreviewCard(family: .systemMedium, presentation: mode) {
+                JarvisUpcomingWidgetView(entry: quietEntry, family: .systemMedium)
+            }
+        } else {
+            JarvisWidgetPreviewCard(family: .systemLarge, presentation: mode) { JarvisHomeLargeWidgetView(entry: entry) }
+            JarvisWidgetPreviewCard(family: .systemLarge, presentation: mode) {
+                JarvisUpcomingWidgetView(entry: quietEntry, family: .systemLarge)
+            }
+        }
     }
 
     private var pageSmall: some View {

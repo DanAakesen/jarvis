@@ -2,7 +2,7 @@ import { bindWindowsTurn, releaseWindowsTurn, type WindowsTurnOrigin } from '../
 import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from '../pi/errors.js';
-import type { PiGateway } from '../pi/gateway.js';
+import type { PiGateway, PiToolActivity } from '../pi/gateway.js';
 
 /** A voice turn that has run this long is stopped and said so; the gateway's own deadline is longer than anyone waits on a call. */
 export const PI_VOICE_TURN_DEADLINE_MS = 90_000;
@@ -29,6 +29,12 @@ export interface PiVoiceTurn {
   readonly startedAt: number;
 }
 
+/** A tool of a voice turn started or finished. `toolCallId` is minted here and only pairs the two: no name, arguments or results. */
+export interface PiVoiceToolActivity {
+  readonly state: 'started' | 'finished';
+  readonly toolCallId: string;
+}
+
 export interface PiVoiceTurnLog {
   readonly reqId: string;
   readonly outcome: 'ok' | 'failed' | 'timeout' | 'cancelled' | 'superseded';
@@ -46,6 +52,11 @@ export interface PiVoiceTurnsOptions {
   /** True while a PI turn is in flight, so the relay keeps the session open and shows that Jarvis is thinking. */
   readonly busy: (active: boolean) => void;
   readonly log: (turn: PiVoiceTurnLog) => void;
+  /**
+   * Told when a tool of a turn starts and finishes. Every start gets exactly one finish: from the gateway, or at the latest when
+   * the turn is cancelled, superseded, times out or ends. Called synchronously; it must not wait.
+   */
+  readonly tool?: (activity: PiVoiceToolActivity) => void;
   readonly deadlineMs?: number;
   readonly now?: () => number;
 }
@@ -75,6 +86,29 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     const deadlineAt = performance.now() + deadlineMs;
     const deadline = AbortSignal.timeout(deadlineMs);
     const signal = AbortSignal.any([options.signal, controller.signal, deadline]);
+    // Gateway id to the id Dan's app sees, for the calls of this turn that have started and not finished.
+    const openTools = new Map<string, string>();
+    let toolsClosed = false;
+    const finishTools = () => {
+      toolsClosed = true;
+      for (const toolCallId of openTools.values()) options.tool?.({ state: 'finished', toolCallId });
+      openTools.clear();
+    };
+    const onToolActivity = (activity: PiToolActivity) => {
+      if (activity.state === 'started') {
+        if (toolsClosed || signal.aborted || openTools.has(activity.id)) return;
+        const toolCallId = `tool_${randomUUID().replaceAll('-', '')}`;
+        openTools.set(activity.id, toolCallId);
+        options.tool?.({ state: 'started', toolCallId });
+        return;
+      }
+      const toolCallId = openTools.get(activity.id);
+      if (toolCallId === undefined) return;
+      openTools.delete(activity.id);
+      options.tool?.({ state: 'finished', toolCallId });
+    };
+    // An interruption, the deadline or the call ending stops the wait at once, not when the stream has unwound.
+    signal.addEventListener('abort', finishTools, { once: true });
     let outcome: PiVoiceTurnLog['outcome'];
     let firstTextMs: number | null = null;
     let acknowledged = false;
@@ -90,6 +124,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
         ...(turn.windowsOrigin?.grant ? { windowsVoiceTabShared: true } : {}),
         ...(turn.windowsOrigin ? { windowsSurface: turn.windowsOrigin.surface } : {}),
         ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
+        ...(options.tool ? { onToolActivity } : {}),
         onTurnDeadline(text) {
           if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
           timeoutSpoken = true;
@@ -123,6 +158,9 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
         outcome = deadline.aborted || gatewayFailure?.code === 'pi_timeout' ? 'timeout' : 'failed';
         reply = gatewayFailure?.spokenMessage ?? (outcome === 'timeout' ? failureCopy.took_too_long.voice : failureCopy.cut_off.voice);
       }
+    } finally {
+      signal.removeEventListener('abort', finishTools);
+      finishTools();
     }
     if (outcome === 'ok' && !reply) { outcome = 'failed'; reply = failureCopy.no_reply.voice; }
     // A cancelled or superseded turn says nothing: the session ended, or Dan has already moved on.

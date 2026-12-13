@@ -1,6 +1,6 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
-import { ToolFailure, ToolRefusal, createToolRegistry, type JarvisTool } from '../core/tool-registry.js';
+import { ToolFailure, ToolRefusal, createToolRegistry, isWakeTool, type JarvisTool } from '../core/tool-registry.js';
 import { capabilityIndex } from '../core/capability-index.js';
 import { VaultWriteConflictError, type VaultFile, type VaultTreeFile } from '../vault/github-client.js';
 import { createInboxIndex, type InboxIndexRow, type InboxIndexStore } from './item-index.js';
@@ -82,6 +82,15 @@ function fixture(options: { files?: Record<string, string>; messages?: Record<st
 }
 
 describe('inbox tools', () => {
+  it('does not let a wake capture or close an Inbox item', async () => {
+    const { tool, request, writes } = fixture();
+    expect(['inbox_capture', 'inbox_close', 'inbox_items', 'inbox_trail'].filter(isWakeTool)).toEqual(['inbox_items', 'inbox_trail']);
+    const wake = request({ agentPrincipal: { kind: 'jarvis-agent' }, jarvisPi: 'wake' });
+    await expect(tool('inbox_capture').execute({ title: 'Sample', note: 'Review' }, wake, signal)).rejects.toThrow(/background/iu);
+    await expect(tool('inbox_close').execute({ id: '11111111', reason: 'Done' }, wake, signal)).rejects.toThrow(/background/iu);
+    expect(writes).toEqual([]);
+  });
+
   it('captures an idea with the owner\'s words verbatim, and reports where it went', async () => {
     const { tool, request, files, indexStore } = fixture();
     const result = await tool('inbox_capture').execute({ title: 'Padel night before Christmas', note: 'What: team evening.' }, request(), signal) as
@@ -253,7 +262,7 @@ describe('inbox tools', () => {
     expect([...files.keys()].filter((path) => !path.startsWith('Inbox/Closed/'))).toEqual([]);
     await expect(close.execute({ id: '11111111', reason: 'again' }, request(), signal)).rejects.toThrow(/No live inbox item/u);
     await expect(close.execute({ id: '11111111', path: 'Inbox/a.md', reason: 'x' }, request(), signal)).rejects.toThrow(/invalid/u);
-    await expect(close.execute({ path: 'Personal/Task inbox.md', reason: 'x' }, request(), signal)).rejects.toThrow(/invalid/u);
+    await expect(close.execute({ path: 'Personal/Personal tasks.md', reason: 'x' }, request(), signal)).rejects.toThrow(/invalid/u);
   });
 
   it('issues, lists and revokes the write-only capture credential only on Dan\'s stored word, and shows the secret once', async () => {

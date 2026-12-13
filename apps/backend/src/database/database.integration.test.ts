@@ -400,6 +400,9 @@ describe('real SQL Server migration contract', () => {
       await store.renameLinkTargets!([{ from: 'Work/Beta/a.md', to: 'Work/Gamma/a.md' }, { from: 'Work/Beta/b.md', to: 'Work/Gamma/b.md' }], signal);
       const linkRows = await pool.request().query<{ target_path: string }>('SELECT target_path FROM dbo.vault_links ORDER BY target_path');
       expect(linkRows.recordset.map((row) => row.target_path)).toEqual(['Work/Betamax/a.md', 'Work/Gamma/a.md', 'Work/Gamma/b.md']);
+      // Tags read the indexed text in chunk order.
+      expect((await store.noteTexts!([legacyPath, 'Missing.md'], signal)).every(({ path }) => path === legacyPath)).toBe(true);
+      expect((await store.noteTexts!([legacyPath], signal)).length).toBeGreaterThan(0);
     } finally {
       await pool.request().batch('DROP TABLE IF EXISTS dbo.vault_notes, dbo.vault_links, dbo.vault_chunks;');
     }
@@ -705,8 +708,12 @@ describe('real SQL Server migration contract', () => {
       const instructionsMigration = '0105_proactive_brain_instructions.sql';
       await pool.request().batch(await readFile(new URL(`../../../../db/migrations/${instructionsMigration}`, import.meta.url), 'utf8'));
       await pool.request().batch(digestSchema);
+      // This ledger fixture skips the core tables. Migration 0130 needs the Chat message key for its foreign key.
+      await pool.request().batch('CREATE TABLE dbo.messages (id bigint NOT NULL PRIMARY KEY);');
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0130_pi_action_receipts.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0142_proactive_wake_log.sql', import.meta.url), 'utf8'));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -1294,7 +1301,10 @@ describe('real SQL Server migration contract', () => {
             sources: [{ id: 'travel', label: 'Travel', async read() {
               return { source: 'travel', state: 'ok', reason: null, observedAt: clock.toISOString(), facts: itineraryFacts };
             } }],
-            sink: { enqueue: async (event) => { queued.push(event); } },
+            sink: { enqueue: async (event) => {
+              if (event.kind === 'observation.baseline') await fullQueue.enqueue(event, clock);
+              else queued.push(event);
+            } },
             queue: fullQueue,
             now: () => clock,
             settings: async () => defaultProactiveSettings(),
@@ -1311,6 +1321,8 @@ describe('real SQL Server migration contract', () => {
           expect(afterFirst.facts).toEqual(fullState.facts);
           expect(afterFirst.sources.find(({ id }) => id === 'travel')).toMatchObject({ state: 'missing', observedAt: null });
           expect(await fullProactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'travel', state: 'ok' }));
+          expect(await fullQueue.hasSource('travel', 'observation.baseline')).toBe(firstCount === 0);
+          expect((await fullQueue.recovery(clock)).pending).toBe(0);
           expect(queued).toHaveLength(0);
 
           advance();
@@ -1934,8 +1946,11 @@ describe('real SQL Server migration contract', () => {
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        await rollback('0142', await readFile(new URL('../../../../db/migrations/down/0142_proactive_wake_log.sql', import.meta.url), 'utf8'));
         await rollback('0134', await readFile(new URL('../../../../db/migrations/down/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
         await rollback('0131', priorityDown);
+        await rollback('0130', await readFile(new URL('../../../../db/migrations/down/0130_pi_action_receipts.sql', import.meta.url), 'utf8'));
+        await pool.request().batch('DROP TABLE dbo.messages;');
         await rollback('0120', digestDown);
         await rollback('0105', await readFile(new URL(`../../../../db/migrations/down/${instructionsMigration}`, import.meta.url), 'utf8'));
         await rollback('0101', pendingAuthorityDown);

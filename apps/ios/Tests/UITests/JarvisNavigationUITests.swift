@@ -54,6 +54,21 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertEqual(app.state, .runningForeground, "The app stopped after opening Settings")
     }
 
+    /// Every catalogued view's body type stays well below the size that overflowed the iPhone main thread's 1 MB stack
+    /// (#2454: Notes, Proactive, Usage and an opened calendar event on iOS 27.3; the Simulator's 8 MB main thread never
+    /// shows it). The app's probe resolves each body type on a thread of its own, measures the stack it touched and
+    /// checks the type's size; the largest are printed for the log. Sections erased at `jarvisTypeBoundary` are
+    /// checked when `testEveryDestinationOpens` opens their page.
+    func testEveryViewTypeFitsTheMainThreadStack() {
+        app.launchArguments = ["--ui-test-view-types"]
+        app.launch()
+        let report = app.staticTexts["viewTypes.report"]
+        XCTAssertTrue(report.waitForExistence(timeout: 120), "The view type probe did not finish")
+        for line in report.label.split(separator: "\n") { print("[view-types] \(line)") }
+        XCTAssertEqual(app.staticTexts["viewTypes.failures"].label, "none",
+                       "These views' body types need too much stack to resolve on the phone's main thread")
+    }
+
     /// As on the owner's phone (#2435): the server's ETags and 304s, a Usage report at the 1,000-entry cap, a long
     /// Proactive log and 1,000 notes, with the cache on disk. Usage, Proactive and Notes open, and open once more
     /// after the app is started again with that cache. Each must answer within `answerLimit` of opening.
@@ -136,17 +151,17 @@ final class JarvisNavigationUITests: XCTestCase {
     }
 
     /// Pictures only, for the design review (#2436): Home, Chat, the open wheel with its light, a Settings subpage with
-    /// its floating back button, Role models, Calendar's week and Factory. Nothing is asserted beyond reaching each
-    /// page, and a picture the Simulator cannot take is an expected failure, never a failed gate.
+    /// its floating back button, Role models, Calendar's five days and Factory. Nothing is asserted beyond reaching
+    /// each page, and a picture the Simulator cannot take is an expected failure, never a failed gate.
     func testDesignPictures() {
-        launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture", "--screenshot-calendar-week"])
+        launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture", "--screenshot-calendar-days"])
         picture("design-home")
         tapIcon("chat")
         _ = screen(.chat).waitForExistence(timeout: 5)
         picture("design-chat")
         openFromWheel("navigation.calendar", picture: "design-wheel")
-        _ = element("calendar.week").waitForExistence(timeout: 10)
-        picture("design-calendar-week")
+        _ = element("calendar.days").waitForExistence(timeout: 10)
+        picture("design-calendar-days")
         openPickers()
         tapIcon("today")
         _ = screen(.today).waitForExistence(timeout: 5)
@@ -164,8 +179,8 @@ final class JarvisNavigationUITests: XCTestCase {
         picture("design-settings-back")
         // From a pushed Settings page, More and a wheel title still reach another page.
         openFromWheel("navigation.calendar", picture: nil)
-        _ = element("calendar.week").waitForExistence(timeout: 10)
-        if !element("calendar.week").exists { attachTree("settings-subpage-to-calendar") }
+        _ = element("calendar.days").waitForExistence(timeout: 10)
+        if !element("calendar.days").exists { attachTree("settings-subpage-to-calendar") }
         picture("design-settings-subpage-to-calendar")
         // Settings opens on its own first page again (the pushed page is gone), and Role models opens from Models.
         tapIcon("more")
@@ -196,6 +211,117 @@ final class JarvisNavigationUITests: XCTestCase {
         }
     }
 
+    /// Pictures for #2455 at the appearance extremes (`--appearance-material`): every setting at 0, every setting at
+    /// its top, the most see-through mix (Glass at its top, Frost, Gradient and Glow at 0), and last the primary set,
+    /// `device-profile-a`: a saved mix seen on a phone (dark, Glass 100, Frost 10, Gradient 7, Glow full, a custom card
+    /// glow, density cosy, corners 48, text one size above the default). For each, the dock over Home, the busy Health overview with its action bar,
+    /// tab bar and the dock floating over it, then the open More wheel over the same page with the light on its
+    /// selected title. Then, still in the primary set, the Calendar's day view, which must show five days from today
+    /// and move by five with a swipe. Synthetic fixture data only. `JARVIS_LEGIBILITY_PROFILES` (comma separated)
+    /// narrows the sets, for the second pass on a Pro Max.
+    func testLegibilityPictures() {
+        let profiles = ProcessInfo.processInfo.environment["JARVIS_LEGIBILITY_PROFILES"]?
+            .split(separator: ",").map(String.init) ?? ["lowest", "highest", "thinnest", "device-profile-a"]
+        for material in profiles {
+            app.terminate()
+            launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture",
+                    "--appearance-material=\(material)"]
+                   + (material == "device-profile-a" ? ["--appearance-audit=\(material)"] : []))
+            _ = waitUntil(timeout: 1) { false }
+            picture("legibility-\(material)-home-dock")
+            openFromWheel("navigation.health", picture: nil)
+            if !element("health.overview.logMeal").waitForExistence(timeout: 20) { attachTree("\(material)-no-health") }
+            _ = waitUntil(timeout: 2) { false }
+            picture("legibility-\(material)-health-bars")
+            tapIcon("more")
+            _ = moreSheet.waitForExistence(timeout: 5)
+            _ = waitUntil(timeout: 1) { false }
+            picture("legibility-\(material)-wheel")
+            tapIcon("more")
+            _ = waitUntil(timeout: 3) { !self.moreSheet.exists }
+        }
+        openFromWheel("navigation.calendar", picture: nil)
+        tapElement("calendar.mode.days")
+        guard element("calendar.days").waitForExistence(timeout: 10) else {
+            return XCTFail("The Calendar's day view did not open from its mode tab")
+        }
+        let heads = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.day.'"))
+        XCTAssertEqual(heads.count, 5, "The day view does not show five days")
+        // Every view tab is whole inside the bar's tabs, none cut at their end (#2455).
+        let tabs = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Calendar view'")).firstMatch
+        XCTAssertTrue(tabs.exists, "The Calendar's view tabs are missing")
+        for mode in ["agenda", "days", "month"] {
+            let tab = element("calendar.mode.\(mode)").frame
+            XCTAssertTrue(tabs.frame.insetBy(dx: -1, dy: -1).contains(tab),
+                          "The \(mode) tab is cut: \(tab) in \(tabs.frame)")
+        }
+        let first = heads.firstMatch.identifier
+        // The all-day row is there only while a day shown has an all-day event (#2455): one picture with and one
+        // without, paging on by five days until both were seen (the fixture has one every Sunday).
+        let allDay = app.descendants(matching: .any).matching(NSPredicate(format: "label ENDSWITH ', all day'"))
+        let bounds = app.frame
+        var seen: Set<Bool> = []
+        for swipe in 0..<4 {
+            let hasAllDay = allDay.count > 0
+            if hasAllDay {
+                // The row is as compact as its events: the hours start right below it.
+                let gap = element("calendar.days").frame.minY - allDay.firstMatch.frame.maxY
+                XCTAssertLessThan(gap, 24, "The all-day row takes \(gap) pt more than its events")
+            }
+            if seen.insert(hasAllDay).inserted {
+                picture("legibility-device-profile-a-calendar-days-\(hasAllDay ? "with" : "without")-all-day")
+            }
+            if seen.count == 2 { break }
+            // A sideways swipe across the hours moves the five days on by five.
+            let before = heads.firstMatch.identifier
+            point(bounds.maxX - 40, bounds.midY).press(forDuration: 0.05, thenDragTo: point(bounds.minX + 60, bounds.midY),
+                                                       withVelocity: XCUIGestureVelocity(900), thenHoldForDuration: 0.1)
+            XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier != before }, "Swipe \(swipe) did not move the days")
+            XCTAssertEqual(heads.count, 5, "The day view does not show five days after a swipe")
+        }
+        XCTAssertEqual(seen.count, 2, "The day view did not show days both with and without an all-day event")
+        // The bottom of each view: the last hours scroll clear of the bars, and the view runs on under them.
+        scrollToBottom("calendar.days")
+        picture("legibility-device-profile-a-calendar-days-bottom")
+        tapElement("calendar.today")
+        XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier == first }, "Today did not bring back today")
+        for mode in ["agenda", "month"] {
+            tapElement("calendar.mode.\(mode)")
+            _ = waitUntil(timeout: 2) { false }
+            scrollToBottom(nil)
+            picture("legibility-device-profile-a-calendar-\(mode)-bottom")
+        }
+        // More opens on the middle title, Health, whatever page is current, with the selection line at the vertical
+        // centre of the screen; the current page is marked (#2455).
+        tapIcon("more")
+        XCTAssertTrue(moreSheet.waitForExistence(timeout: 5), "More did not open from Calendar")
+        _ = waitUntil(timeout: 1) { false }
+        let middle = element("navigation.health")
+        XCTAssertEqual(middle.frame.midY, bounds.midY, accuracy: 4,
+                       "More did not open on its middle title at the centre of the screen: \(middle.frame) in \(bounds)")
+        XCTAssertTrue(element("navigation.calendar").label.hasSuffix("current page"), "The current page is not marked")
+        // The accent light stays inside its own row (#2455): where the row above begins, the strip behind the title
+        // is as dark as the same strip far from the light.
+        let shot = XCUIScreen.main.screenshot()
+        let edge = middle.frame.midY - 32 // half the wheel's 64 pt row pitch
+        let lit = meanLuma(at: CGRect(x: middle.frame.minX + 10, y: edge - 2, width: 160, height: 4), in: shot)
+        let plain = meanLuma(at: CGRect(x: bounds.maxX - 130, y: edge - 2, width: 100, height: 4), in: shot)
+        XCTAssertLessThan(abs(lit - plain), 0.04, "The accent light reaches the row above: \(lit) against \(plain)")
+        picture("legibility-device-profile-a-wheel-from-calendar")
+        tapIcon("more")
+        _ = waitUntil(timeout: 3) { !self.moreSheet.exists }
+    }
+
+    /// Swipes up a few times over a view (its element, or the middle of the screen) to reach its bottom.
+    private func scrollToBottom(_ identifier: String?) {
+        let target = identifier.map { element($0) }
+        for _ in 0..<4 {
+            if let target, target.exists { target.swipeUp(velocity: .fast) } else { app.swipeUp(velocity: .fast) }
+        }
+        _ = waitUntil(timeout: 1.5) { false }
+    }
+
     /// Opens More, optionally takes its picture, brings the title clear of the navigation and taps it.
     private func openFromWheel(_ identifier: String, picture name: String?) {
         tapIcon("more")
@@ -205,11 +331,11 @@ final class JarvisNavigationUITests: XCTestCase {
         tapElement(identifier)
     }
 
-    /// Opens a timed event of the week in its editor, then its date picker and its time picker, one picture each.
+    /// Opens a timed event of the day view in its editor, then its date picker and its time picker, one picture each.
     private func openPickers() {
         let events = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.week.event.'"))
-        guard events.firstMatch.waitForExistence(timeout: 5) else { return attachTree("no-week-event") }
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.event.'"))
+        guard events.firstMatch.waitForExistence(timeout: 5) else { return attachTree("no-day-view-event") }
         let timed = (0..<min(events.count, 12)).map { events.element(boundBy: $0) }
             .first { $0.frame.height > 30 && $0.isHittable } ?? events.firstMatch
         point(timed.frame.midX, timed.frame.minY + min(12, timed.frame.height / 2)).tap()
@@ -333,15 +459,24 @@ final class JarvisNavigationUITests: XCTestCase {
         record("more-scrolled", page: nil)
     }
 
-    /// Drags the open wheel up a row at a time, as a finger does, until the row is clear of the navigation. The wheel
-    /// is lazy and Settings is its last row, so it may not exist until the wheel has moved.
+    /// Drags the open wheel a row at a time, as a finger does, until the row sits inside the wheel (#2455: the wheel
+    /// is centred on the screen, so a row may be above it or below it). The wheel is lazy and Settings is its last
+    /// row, so it may not exist until the wheel has moved.
     private func revealInWheel(_ identifier: String) {
         let row = element(identifier)
-        let limit = (iconFrames["today"]?.minY ?? app.frame.maxY) - 32
-        let x = app.frame.minX + app.frame.width / 3
-        for _ in 0..<6 where !(row.exists && row.frame.midY < limit) {
-            point(x, limit - 120).press(forDuration: 0.05, thenDragTo: point(x, limit - 172),
-                                        withVelocity: XCUIGestureVelocity(300), thenHoldForDuration: 0.4)
+        let wheel = element("navigation.wheel")
+        // Without the wheel's own element, its place: about seven 64 pt rows around the middle of the screen.
+        let frame = wheel.waitForExistence(timeout: 3) ? wheel.frame
+            : CGRect(x: app.frame.minX + 28, y: app.frame.midY - 224, width: app.frame.width - 56, height: 448)
+        let x = frame.minX + frame.width / 3
+        let margin = frame.height * 0.2
+        for _ in 0..<6 {
+            let isAbove = row.exists && row.frame.midY < frame.minY + margin
+            guard !row.exists || isAbove || row.frame.midY > frame.maxY - margin else { return }
+            // Up brings later rows in; down brings earlier rows in.
+            let step: CGFloat = isAbove ? 64 : -64
+            point(x, frame.midY).press(forDuration: 0.05, thenDragTo: point(x, frame.midY + step),
+                                       withVelocity: XCUIGestureVelocity(300), thenHoldForDuration: 0.4)
         }
     }
 
@@ -435,7 +570,7 @@ final class JarvisNavigationUITests: XCTestCase {
         for problem in drawingProblems(in: shot, expected: expected, name: name) { XCTFail(problem) }
     }
 
-    /// What is drawn: the active icon is ink, the others faint ink (about 0.86 and 0.54 below the page behind). With
+    /// What is drawn: the active icon is ink, the others faint ink (about 0.86 and 0.54 from the page behind). With
     /// no expected icon (Settings), no icon may stand out.
     private func drawingProblems(in shot: XCUIScreenshot, expected: String?, name: String) -> [String] {
         let weights = icons.map { (id: $0, weight: inkContrast(at: iconFrames[$0] ?? .zero, in: shot)) }
@@ -449,22 +584,41 @@ final class JarvisNavigationUITests: XCTestCase {
         return top - low < Self.activeMargin ? [] : ["[\(name)] an icon is drawn active on a page without one (\(summary))"]
     }
 
-    /// How much darker the active icon's strokes are than an inactive icon's.
+    /// How much stronger the active icon's strokes stand from the page than an inactive icon's.
     private static let activeMargin = 0.15
 
-    /// How far the darkest strokes in the region fall below its median (the page behind): the stroke colour, not
-    /// how much the icon covers, so Home's filled door does not count as active.
+    /// How far the strongest strokes in the region stand from its median (the page behind): the darkest below it in
+    /// the light theme, the brightest above it in the dark theme. The stroke colour, not how much the icon covers,
+    /// so Home's filled door does not count as active.
+    /// The mean brightness of a region of a screenshot, 0 to 1.
+    private func meanLuma(at frame: CGRect, in shot: XCUIScreenshot) -> Double {
+        let luma = lumas(at: frame, in: shot)
+        return luma.isEmpty ? 0 : luma.reduce(0, +) / Double(luma.count)
+    }
+
     private func inkContrast(at frame: CGRect, in shot: XCUIScreenshot) -> Double {
-        guard !frame.isEmpty, let image = shot.image.cgImage else { return 0 }
+        var luma = lumas(at: frame, in: shot)
+        guard !luma.isEmpty else { return 0 }
+        luma.sort()
+        let strokes = max(1, luma.count / 200)
+        let darkest = luma.prefix(strokes).reduce(0, +) / Double(strokes)
+        let brightest = luma.suffix(strokes).reduce(0, +) / Double(strokes)
+        let median = luma[luma.count / 2]
+        return max(median - darkest, brightest - median)
+    }
+
+    /// The brightness of every pixel of a region of a screenshot, 0 to 1.
+    private func lumas(at frame: CGRect, in shot: XCUIScreenshot) -> [Double] {
+        guard !frame.isEmpty, let image = shot.image.cgImage else { return [] }
         let scale = CGFloat(image.width) / shot.image.size.width
         let rect = CGRect(x: frame.minX * scale, y: frame.minY * scale,
                           width: frame.width * scale, height: frame.height * scale).integral
-        guard let crop = image.cropping(to: rect) else { return 0 }
+        guard let crop = image.cropping(to: rect) else { return [] }
         let width = crop.width, height = crop.height
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard let context = CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 0 }
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
         context.draw(crop, in: CGRect(x: 0, y: 0, width: width, height: height))
         var luma = [Double]()
         luma.reserveCapacity(width * height)
@@ -472,10 +626,7 @@ final class JarvisNavigationUITests: XCTestCase {
             luma.append((0.2126 * Double(pixels[index]) + 0.7152 * Double(pixels[index + 1])
                 + 0.0722 * Double(pixels[index + 2])) / 255)
         }
-        guard !luma.isEmpty else { return 0 }
-        luma.sort()
-        let darkest = luma.prefix(max(1, luma.count / 200))
-        return luma[luma.count / 2] - darkest.reduce(0, +) / Double(darkest.count)
+        return luma
     }
 
     // MARK: Elements

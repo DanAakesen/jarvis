@@ -46,6 +46,12 @@ struct JarvisTodayScreen: View {
     var onOpenEvent: (JarvisTodayCalendarEntry) -> Void = { _ in }
     var onOpenTasks: () -> Void = {}
     var onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil
+    /// Dictate (#2301): one thing said, filed as a task, a note or an order. Owned by the root view.
+    let capture: JarvisDictateCapture
+    @ObservedObject var captureDictation: ChatDictation
+    /// Set by the Dictate widget or control; Home starts listening and clears it.
+    @Binding var startCapture: Bool
+    var onOpenChat: () -> Void = {}
 
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var listExpanded = false
@@ -130,7 +136,14 @@ struct JarvisTodayScreen: View {
         } message: {
             Text(taskCompletionError)
         }
-        .onDisappear { dictation.stop(); pinAction = nil; pendingPinDeletion = nil }
+        .onDisappear {
+            dictation.stop()
+            capture.cancel(dictation: captureDictation)
+            pinAction = nil
+            pendingPinDeletion = nil
+        }
+        .onAppear(perform: startRequestedCapture)
+        .onChange(of: startCapture) { _, _ in startRequestedCapture() }
         .task(id: JarvisSharedNotes.shared.current.pinnedNotePaths) {
             await model.refreshPinnedNotes()
         }
@@ -376,19 +389,20 @@ struct JarvisTodayScreen: View {
                         })
                         .disabled(deletingPin != nil || pinAction?.path == path)
                         .accessibilityIdentifier("today.pin." + path)
+                        // On the tile whose menu asked for it, so it opens there (build 188).
+                        .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
+                            get: { pendingPinDeletion?.path == path }, set: { if !$0 { pendingPinDeletion = nil } }
+                        ), titleVisibility: .visible, presenting: pendingPinDeletion) { note in
+                            Button(strings[.deleteNote], role: .destructive) { Task { await deletePin(note) } }
+                            Button(strings.cancel, role: .cancel) {}
+                        } message: { note in
+                            Text(JarvisNoteTitle.title(content: note.content, path: note.path) + "\n" + strings[.deleteNoteMessage])
+                        }
                     }
                 }
                 if let pinError {
                     Text(pinError).font(JarvisFont.font(size: 12)).foregroundStyle(design.palette.inkMuted)
                 }
-            }
-            .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
-                get: { pendingPinDeletion != nil }, set: { if !$0 { pendingPinDeletion = nil } }
-            ), titleVisibility: .visible, presenting: pendingPinDeletion) { note in
-                Button(strings[.deleteNote], role: .destructive) { Task { await deletePin(note) } }
-                Button(strings.cancel, role: .cancel) {}
-            } message: { note in
-                Text(JarvisNoteTitle.title(content: note.content, path: note.path) + "\n" + strings[.deleteNoteMessage])
             }
         }
     }
@@ -506,6 +520,20 @@ struct JarvisTodayScreen: View {
         JarvisChatLocalization.string(key, language: language)
     }
 
+    private func startCaptureNow() {
+        dictation.stop()
+        dictationFailed = false
+        composerFocused = false
+        capture.start(dictation: captureDictation, client: fixtureMode ? nil : dictationClient)
+    }
+
+    private func startRequestedCapture() {
+        guard startCapture else { return }
+        startCapture = false
+        guard !fixtureMode, voiceModel?.isMinimized != true else { return }
+        startCaptureNow()
+    }
+
     private func toggleDictation() {
         dictationFailed = false
         dictation.toggle(client: dictationClient) {
@@ -519,6 +547,8 @@ struct JarvisTodayScreen: View {
     /// dictation and the voice or send ring on the right. Sending moves to Chat. A minimised call takes its place.
     private var composer: some View {
         VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+            JarvisDictateStatus(capture: capture, dictation: captureDictation, client: dictationClient,
+                                onOpenChat: onOpenChat)
             if dictationFailed {
                 Text(chatCopy(.dictationUnavailable))
                     .font(JarvisFont.font(size: 12))
@@ -560,7 +590,7 @@ struct JarvisTodayScreen: View {
                         title: chatCopy(dictation.buttonTitle),
                         systemImage: dictation.buttonImage,
                         identifier: "today.dictate",
-                        isDisabled: fixtureMode || dictation.isTranscribing,
+                        isDisabled: fixtureMode || dictation.isTranscribing || capture.isBusy,
                         action: toggleDictation
                     )
                     JarvisComposerTrailingButton(
@@ -571,6 +601,14 @@ struct JarvisTodayScreen: View {
                             dictation.stop()
                             if canSend { sendDraft() } else { onVoice() }
                         }
+                    )
+                },
+                compactAccessory: {
+                    JarvisDictateButton(
+                        capture: capture,
+                        dictation: captureDictation,
+                        isDisabled: fixtureMode || dictation.isListening || dictation.isTranscribing,
+                        onStart: startCaptureNow
                     )
                 }
             )

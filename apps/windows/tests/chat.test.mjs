@@ -7,6 +7,8 @@ import {
   previewReply,
   chatTransition as step,
   visibleReplyRows,
+  voiceCaption,
+  callClock,
 } from "../shared/chat.mjs";
 
 test("progress moves a streamed prefix out of the reply without removing answer text or history", () => {
@@ -224,4 +226,14 @@ test("widget preview excludes replies already delivered by desktop after a resto
   const state={...initialChat,messages};
   assert.deepEqual(visibleReplyRows(state,new Set()),[]);
   assert.deepEqual(visibleReplyRows(state,new Set(["11"])).map(row=>row.id),["11"]);
+});
+
+test("a minimised call shows one caption line and its running time", () => {
+  const reply = { id: "r", role: "assistant", text: "Two things today.\n\nBook the van by 16:00." };
+  const call = { ...initialChat, voice: true, messages: [reply] };
+  assert.deepEqual(voiceCaption(call), { text: "Book the van by 16:00.", speaker: "assistant" });
+  assert.deepEqual(voiceCaption({ ...call, input: "voice", transcript: "What about tomorrow", speaker: "user" }), { text: "What about tomorrow", speaker: "user" });
+  assert.equal(voiceCaption({ ...call, input: "voice" }).text, "Speak when you’re ready.");
+  assert.equal(voiceCaption({ ...initialChat, voice: true, muted: true }).text, "Microphone muted");
+  assert.deepEqual([callClock(7_400), callClock(760_000), callClock(3_725_000), callClock(-5)], ["0:07", "12:40", "1:02:05", "0:00"]);
 });

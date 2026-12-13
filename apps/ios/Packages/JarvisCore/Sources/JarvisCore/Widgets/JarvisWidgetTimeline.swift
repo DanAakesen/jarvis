@@ -2,6 +2,8 @@ import Foundation
 
 public enum JarvisWidgetTopic: String, Sendable {
     case gym, factory, notes, home, agenda, voice, chat
+    /// Opens Home straight into Dictate (#2301): the Dictate widget and Control Centre control.
+    case dictate
 }
 
 /// The widgets, by identifier. The raw value is the WidgetKind `kind`: the first fourteen keep the names installed
@@ -26,6 +28,8 @@ public enum JarvisWidgetKind: String, CaseIterable, Sendable {
     case lockTasks = "jarvis.widget.lock.tasks"
     case lockFactory = "jarvis.widget.lock.factory"
     case lockTalk = "jarvis.widget.lock.talk"
+    case dictateSmall = "jarvis.widget.dictate.small"
+    case lockDictate = "jarvis.widget.lock.dictate"
 
     public var topic: JarvisWidgetTopic {
         switch self {
@@ -35,6 +39,7 @@ public enum JarvisWidgetKind: String, CaseIterable, Sendable {
         case .homeSmall, .homeMedium, .homeLarge: .home
         case .agendaSmall, .lockUpNext: .agenda
         case .lockTalk: .voice
+        case .dictateSmall, .lockDictate: .dictate
         }
     }
 }
@@ -53,7 +58,7 @@ public enum JarvisWidgetPolicy {
     public static func refreshInterval(_ topic: JarvisWidgetTopic) -> TimeInterval {
         switch topic {
         case .gym: 30 * 60
-        case .factory, .notes, .home, .agenda, .voice, .chat: 15 * 60
+        case .factory, .notes, .home, .agenda, .voice, .chat, .dictate: 15 * 60
         }
     }
 
@@ -239,6 +244,12 @@ public enum JarvisWidgetLink {
         case .agenda: return .calendar
         case .voice: return .voice
         case .chat: return .chat
+        case .dictate: return .today
         }
+    }
+
+    /// Whether the link should also start Dictate once Home is showing.
+    public static func startsDictate(_ url: URL) -> Bool {
+        url.scheme == scheme && url.host == JarvisWidgetTopic.dictate.rawValue
     }
 }

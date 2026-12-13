@@ -134,6 +134,7 @@ Every page of the desktop window is built from the Jarvis design system. They sh
 ## Chat and full view
 
 - Press Enter to send and Shift+Enter for a new line. During a turn, type to steer or use Stop.
+- During a voice call, Home and the folded Mini bar show the call controls in place of the composer. Open voice returns to the call. End restores typing. Opening Chat beside Home keeps a single conversation and hides the duplicate controls.
 - The shared composer matches iOS in both views: plus at the left, dictation and
   Voice at the right. Typing changes Voice to Send in the same slot; working shows Stop.
   Hover and focus animate the icons without adding background tiles.

@@ -53,17 +53,22 @@ it('queues only the metadata of an ordinary match and never bookmarks it or send
   await service({ ...notice, push: true }, signal);
   expect(create).not.toHaveBeenCalled();
   expect(push).not.toHaveBeenCalled();
-  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ kind: 'watch.matched', detail: {
-    postId: '12345', url: 'https://x.com/i/web/status/12345', watchIds: ['person', 'topic'], delivery: 'inbox',
-  } }));
-  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ detail: expect.objectContaining({ delivery: 'push' }) }));
+  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({
+    kind: 'watch.matched',
+    detail: { postId: '12345', url: 'https://x.com/i/web/status/12345', watchIds: ['person', 'topic'], delivery: 'inbox' },
+  }));
+  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({
+    detail: expect.objectContaining({ delivery: 'push' }),
+  }));
   // Posts of the same watches fold together in a busy day; another watch has its own group.
   await service({ ...notice, id: '12346', watchIds: ['topic', 'person'] }, signal);
   await service({ ...notice, id: '12347', watchIds: ['other'] }, signal);
-  const groups = (enqueue.mock.calls as unknown as [{ signals?: { group?: string } }][]).map(([event]) => event.signals?.group);
-  expect(groups[0]).toMatch(/^[0-9a-f]{32}$/u);
-  expect(groups.slice(1, 3)).toEqual([groups[0], groups[0]]);
-  expect(groups[3]).not.toBe(groups[0]);
+  const signals = (enqueue.mock.calls as unknown as [{ signals?: { group?: string; ownerDirect?: boolean; importance?: string } }][]).map(([event]) => event.signals);
+  expect(signals[0]?.group).toMatch(/^[0-9a-f]{32}$/u);
+  expect(signals[0]?.ownerDirect).toBeUndefined();
+  expect(signals[1]?.importance).toBeUndefined();
+  expect(signals.slice(1, 3).map(item => item?.group)).toEqual([signals[0]?.group, signals[0]?.group]);
+  expect(signals[3]?.group).not.toBe(signals[0]?.group);
   expect(JSON.stringify(enqueue.mock.calls)).not.toMatch(/copied words|Legacy full text/);
 });
 

@@ -18,6 +18,10 @@ export interface GoogleChangeSnapshot {
   fingerprint?: string;
   /** Calendar: last observed responseStatus of the owner's work mirror address (`needsAction`, `accepted`, `tentative`, `declined`). */
   mirrorResponse?: string;
+  /** Address digest for the last invitation observed, also retained while saving a manual opt-out. */
+  mirrorEmailHash?: string;
+  /** A guest was seen after Jarvis cleared its invitation. This is observation, never proof of who added it. */
+  mirrorSeenAfterClear?: boolean;
 }
 
 export interface GoogleChangeStore {

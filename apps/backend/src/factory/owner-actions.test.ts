@@ -1,7 +1,7 @@
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
-import { FactoryBoardCache } from './board.js';
+import { createGitHubFactoryBoardReader, FactoryBoardCache } from './board.js';
 import { FactoryBoardReadError } from './board-errors.js';
 import { sourceSummaryFromBoard } from './cleanup.js';
 import { factoryModule } from './index.js';
@@ -655,3 +655,229 @@ describe('Factory owner routes', () => {
     }
   });
 });
+
+describe('Factory task issueLabels enrichment', () => {
+  it('returns labels, verified [], and omitted unavailable states across GET /factory/tasks and GET /factory/tasks/:id while reusing the board cache and invalidating on updates', async () => {
+    let now = Date.parse('2026-06-01T12:00:00.000Z');
+    const factoryBoardCache = new FactoryBoardCache(() => now);
+    const tasks = [
+      {
+        id: '101', projectId: '2', issueNumber: 10, branch: 'jarvis/task-101',
+        state: 'Running', activity: null, createdAt: '2026-06-01T10:00:00Z', startedAt: '2026-06-01T10:00:00Z',
+      },
+      {
+        id: '102', projectId: '2', issueNumber: 11, branch: 'jarvis/task-102',
+        state: 'Done', activity: null, createdAt: '2026-05-25T10:00:00Z', startedAt: '2026-05-25T10:00:00Z',
+      },
+      {
+        id: '103', projectId: '2', issueNumber: 12, branch: 'jarvis/task-103',
+        state: 'Done', activity: null, createdAt: '2026-02-01T10:00:00Z', startedAt: '2026-02-01T10:00:00Z',
+      },
+      {
+        id: '104', projectId: '2', issueNumber: 13, branch: 'jarvis/task-104',
+        state: 'Done', activity: null, createdAt: '2026-01-15T10:00:00Z', startedAt: '2026-01-15T10:00:00Z',
+      },
+      {
+        id: '105', projectId: '2', issueNumber: 14, branch: 'jarvis/task-105',
+        state: 'Done', activity: null, createdAt: '2026-01-10T10:00:00Z', startedAt: '2026-01-10T10:00:00Z',
+      },
+      {
+        id: '106', projectId: '2', issueNumber: null, branch: 'jarvis/task-106',
+        state: 'Done', activity: null, createdAt: '2026-01-05T10:00:00Z', startedAt: '2026-01-05T10:00:00Z',
+      },
+    ];
+    let olderLabels = new Map<number, readonly string[]>([
+      [12, ['area:windows', 'done']],
+      [13, []],
+      // #14 intentionally absent (missing/deleted issue)
+    ]);
+    const readIssueLabels = vi.fn(async (_repo: string, _token: string, numbers: readonly number[]) => {
+      const resolved = new Map<number, readonly string[]>();
+      for (const number of numbers) {
+        const labels = olderLabels.get(number);
+        if (labels !== undefined) resolved.set(number, labels);
+      }
+      return resolved;
+    });
+
+    const app = Fastify();
+    Object.assign(app, {
+      taskStore: {
+        list: vi.fn(async () => tasks),
+        get: vi.fn(async (id: string) => {
+          const found = tasks.find((entry) => entry.id === id);
+          return found ? { ...found, events: [], usage: [] } : null;
+        }),
+      },
+      projectStore: {
+        list: vi.fn(async () => [{ id: '2', name: 'App', repo: 'acme/app', default_branch: 'main', active: true }]),
+      },
+      githubAppTokenIssuer: {
+        issue: vi.fn(async () => 'default-token'),
+        issueForRepositoryRead: vi.fn(async () => 'read-token'),
+      },
+      factoryBoardCache,
+      factoryBoardReader: {
+        read: vi.fn(),
+        readIssueLabels,
+      },
+    });
+    await factoryModule.registerRoutes!(app);
+    await app.ready();
+
+    try {
+      // Seed the board cache with an open issue (#10) and a <=14-day closed issue (#11).
+      factoryBoardCache.recordSource('2', {
+        issues: [
+          {
+            number: 10, url: 'https://github.com/acme/app/issues/10', title: 'Open issue',
+            taskCode: null, labels: ['bug', 'Copilot'], worker: 'Copilot', state: 'open',
+            updatedAt: '2026-06-01T10:00:00.000Z', closedAt: null, blockedBy: [], blockedByCount: 0, body: null,
+          },
+          {
+            number: 11, url: 'https://github.com/acme/app/issues/11', title: 'Recent closed issue',
+            taskCode: null, labels: [], worker: null, state: 'closed',
+            updatedAt: '2026-05-25T10:00:00.000Z', closedAt: '2026-05-25T10:00:00.000Z',
+            blockedBy: [], blockedByCount: 0, body: null,
+          },
+        ],
+        pullRequests: [],
+      });
+
+      const listRes = await app.inject({ method: 'GET', url: '/factory/tasks?projectId=2' });
+      expect(listRes.statusCode).toBe(200);
+      const listBody = listRes.json() as { tasks: Array<Record<string, unknown>> };
+      const byId = new Map(listBody.tasks.map((entry) => [entry.id as string, entry]));
+
+      // Reused #10 and #11 from the board cache; fetched only the older/uncached issues in one batched call.
+      expect(readIssueLabels).toHaveBeenCalledTimes(1);
+      expect(readIssueLabels).toHaveBeenCalledWith('acme/app', 'read-token', [12, 13, 14]);
+      expect(byId.get('101')?.issueLabels).toEqual(['bug', 'Copilot']);
+      expect(byId.get('102')?.issueLabels).toEqual([]);
+      expect(byId.get('103')?.issueLabels).toEqual(['area:windows', 'done']);
+      expect(byId.get('104')?.issueLabels).toEqual([]);
+      expect('issueLabels' in byId.get('105')!).toBe(false);
+      expect('issueLabels' in byId.get('106')!).toBe(false);
+
+      // Detail routes hit the warm cache with zero extra GitHub calls.
+      const [detailWithLabels, detailEmpty, detailNoIssue] = await Promise.all([
+        app.inject({ method: 'GET', url: '/factory/tasks/103' }),
+        app.inject({ method: 'GET', url: '/factory/tasks/104' }),
+        app.inject({ method: 'GET', url: '/factory/tasks/106' }),
+      ]);
+      expect(detailWithLabels.statusCode).toBe(200);
+      expect(detailWithLabels.json().issueLabels).toEqual(['area:windows', 'done']);
+      expect(detailEmpty.statusCode).toBe(200);
+      expect(detailEmpty.json().issueLabels).toEqual([]);
+      expect(detailNoIssue.statusCode).toBe(200);
+      expect('issueLabels' in detailNoIssue.json()).toBe(false);
+      expect(readIssueLabels).toHaveBeenCalledTimes(1);
+
+      // Cache invalidation (as triggered by GitHub issues webhooks) forces a fresh read.
+      olderLabels = new Map([[12, ['area:windows', 'verified']]]);
+      factoryBoardCache.invalidate('2');
+      const refreshed = await app.inject({ method: 'GET', url: '/factory/tasks/103' });
+      expect(refreshed.statusCode).toBe(200);
+      expect(refreshed.json().issueLabels).toEqual(['area:windows', 'verified']);
+      expect(readIssueLabels).toHaveBeenCalledTimes(2);
+
+      // Expiry after the 60 s TTL also reloads without waiting for a webhook.
+      now += 61_000;
+      olderLabels = new Map([[12, ['after-ttl']]]);
+      const expired = await app.inject({ method: 'GET', url: '/factory/tasks/103' });
+      expect(expired.statusCode).toBe(200);
+      expect(expired.json().issueLabels).toEqual(['after-ttl']);
+      expect(readIssueLabels).toHaveBeenCalledTimes(3);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('omits issueLabels instead of returning [] when GitHub label reads fail', async () => {
+    const app = Fastify();
+    const task = {
+      id: '25', projectId: '2', issueNumber: 42, branch: 'jarvis/task-25',
+      state: 'Done', activity: null, createdAt: '2026-01-01T00:00:00Z', startedAt: '2026-01-01T00:00:00Z',
+    };
+    Object.assign(app, {
+      taskStore: {
+        list: vi.fn(async () => [task]),
+        get: vi.fn(async () => ({ ...task, events: [], usage: [] })),
+      },
+      projectStore: {
+        list: vi.fn(async () => [{ id: '2', name: 'App', repo: 'acme/app', default_branch: 'main', active: true }]),
+      },
+      githubAppTokenIssuer: {
+        issue: vi.fn(async () => 'default-token'),
+        issueForRepositoryRead: vi.fn(async () => 'read-token'),
+      },
+      factoryBoardCache: new FactoryBoardCache(),
+      factoryBoardReader: {
+        read: vi.fn(),
+        readIssueLabels: vi.fn(async () => {
+          throw new Error('GitHub 502');
+        }),
+      },
+    });
+    await factoryModule.registerRoutes!(app);
+    await app.ready();
+
+    try {
+      const listRes = await app.inject({ method: 'GET', url: '/factory/tasks?projectId=2' });
+      expect(listRes.statusCode).toBe(200);
+      expect('issueLabels' in listRes.json().tasks[0]).toBe(false);
+
+      const detailRes = await app.inject({ method: 'GET', url: '/factory/tasks/25' });
+      expect(detailRes.statusCode).toBe(200);
+      expect('issueLabels' in detailRes.json()).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('batches issue label reads in one GraphQL call and strictly omits missing, truncated, or errored issues', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({
+      data: {
+        repository: {
+          i0: {
+            number: 10,
+            labels: { nodes: [{ name: 'bug' }, { name: 'area:backend' }], pageInfo: { hasNextPage: false } },
+          },
+          i1: {
+            number: 11,
+            labels: { nodes: [], pageInfo: { hasNextPage: false } },
+          },
+          i2: null,
+          i3: {
+            number: 13,
+            labels: { nodes: [{ name: 'partial' }], pageInfo: { hasNextPage: true } },
+          },
+        },
+      },
+      errors: [
+        { type: 'NOT_FOUND', path: ['repository', 'i2'], message: 'Could not resolve to an Issue' },
+      ],
+    }));
+    const reader = createGitHubFactoryBoardReader(fetchMock as unknown as typeof fetch);
+
+    const labels = await reader.readIssueLabels!('acme/app', 'read-token', [10, 11, 12, 13, 10]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(labels.get(10)).toEqual(['bug', 'area:backend']);
+    expect(labels.get(11)).toEqual([]);
+    expect(labels.has(12)).toBe(false);
+    expect(labels.has(13)).toBe(false);
+
+    // Top-level GraphQL error without an alias path omits every issue in the batch.
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      data: { repository: { i0: { number: 10, labels: { nodes: [], pageInfo: { hasNextPage: false } } } } },
+      errors: [{ message: 'API rate limit exceeded' }],
+    }));
+    const rateLimited = await reader.readIssueLabels!('acme/app', 'read-token', [10]);
+    expect(rateLimited.size).toBe(0);
+
+    // HTTP failure rejects so callers treat labels as unavailable (never []).
+    fetchMock.mockResolvedValueOnce(jsonResponse({ message: 'Bad Gateway' }, 502));
+    await expect(reader.readIssueLabels!('acme/app', 'read-token', [10])).rejects.toThrow();
+  });
+});
+

@@ -166,7 +166,7 @@ struct JarvisSettingsAppearancePage: View {
     private var themePanel: some View {
         JarvisSettingsGroupPanel(title: "") {
             JarvisSettingsRow(title: JarvisSettingsCopy.theme,
-                              isUnsaved: isUnsaved("accent", "accent-secondary", "app-icon", "theme-id", "themes"),
+                              isUnsaved: isUnsaved("accent", "accent-secondary", "theme-id", "themes"),
                               showsDivider: false) {
                 JarvisThemePicker(
                     swatches: swatches,
@@ -371,7 +371,6 @@ struct JarvisSettingsAppearancePage: View {
             fields["accent"] = .string(pair.primary)
             fields["accent-secondary"] = .string(pair.secondary)
         }
-        fields["app-icon"] = .string(JarvisThemeID.orange.rawValue)
         return fields
     }
 
@@ -388,7 +387,7 @@ struct JarvisSettingsAppearancePage: View {
 
     // MARK: Themes
 
-    /// The look a saved theme keeps besides its two colours: glow, finish, corners, background and the app icon.
+    /// The look a saved theme keeps besides its two colours: glow, finish, corners and background.
     private var currentLook: [String: JarvisSettingsValue] {
         var values: [String: JarvisSettingsValue] = [:]
         for key in ["card-glow", "card-glow-color", "gradient", "frost", "glass", "glow", "radius", "background"] {
@@ -432,9 +431,6 @@ struct JarvisSettingsAppearancePage: View {
         var values = currentLook
         values["accent"] = .string(primary)
         values["accent-secondary"] = .string(secondary)
-        let icon = current.builtIn.flatMap(JarvisThemeLibrary.iconSetting)
-            ?? JarvisThemeLibrary.normalizedIcon(value("app-icon")?.stringValue) ?? JarvisThemeID.orange.rawValue
-        values["app-icon"] = .string(icon)
         let id = current.id ?? JarvisThemeLibrary.newID(existing: themes)
         let saved = JarvisSavedTheme(id: id, name: current.name, values: values)
         guard let list = JarvisThemeLibrary.saving(saved, in: themes),

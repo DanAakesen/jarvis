@@ -28,6 +28,7 @@ struct JarvisNotePageView: View {
     enum PageSheet: Identifiable {
         case tools, move, properties, attach
         case linkPicker(embed: Bool)
+        case tag(String)
 
         var id: String {
             switch self {
@@ -36,6 +37,7 @@ struct JarvisNotePageView: View {
             case .properties: "properties"
             case .attach: "attach"
             case let .linkPicker(embed): embed ? "embed" : "link"
+            case let .tag(name): "tag-" + name
             }
         }
     }
@@ -272,18 +274,6 @@ struct JarvisNotePageView: View {
             JarvisDraftStore.shared.claim(.note, key: draftKey)
         }
         .sheet(item: $sheet) { presented in sheetContent(presented) }
-        .confirmationDialog(copy.discardChangesTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
-            Button(copy.discardChanges, role: .destructive) { discardChanges() }
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text(copy.discardChangesMessage)
-        }
-        .confirmationDialog(copy[.deleteNoteTitle], isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button(copy[.deleteNote], role: .destructive) { Task { await deleteNote() } }
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text("\(noteTitle)\n\(copy[.deleteNoteMessage])")
-        }
         .sheet(item: $conflict) { latest in
             JarvisNoteConflictSheet(
                 copy: copy, draft: draftContent, latest: latest,
@@ -453,6 +443,20 @@ struct JarvisNotePageView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(copy[.more])
         .accessibilityIdentifier("note.more")
+        // On the menu in the bar at the bottom, so its choices open by it. On the whole page they could open at the
+        // top of the screen (build 188).
+        .confirmationDialog(copy.discardChangesTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button(copy.discardChanges, role: .destructive) { discardChanges() }
+            Button(copy.cancel, role: .cancel) {}
+        } message: {
+            Text(copy.discardChangesMessage)
+        }
+        .confirmationDialog(copy[.deleteNoteTitle], isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button(copy[.deleteNote], role: .destructive) { Task { await deleteNote() } }
+            Button(copy.cancel, role: .cancel) {}
+        } message: {
+            Text("\(noteTitle)\n\(copy[.deleteNoteMessage])")
+        }
     }
 
     @ViewBuilder
@@ -535,9 +539,17 @@ struct JarvisNotePageView: View {
                 onClose: { sheet = nil }
             )
         case .properties:
-            JarvisNotePropertiesSheet(copy: copy, info: propertiesInfo, onClose: { sheet = nil })
+            JarvisNotePropertiesSheet(copy: copy, info: propertiesInfo, onTag: { sheet = .tag($0) }, onClose: { sheet = nil })
+        case let .tag(name):
+            JarvisNoteTagsSheet(client: client, copy: copy, initialTag: name, onOpen: { path in
+                sheet = nil
+                onOpen(path)
+            }, onClose: { sheet = nil })
         case .attach:
-            JarvisNoteAttachSheet(copy: copy, onClose: { sheet = nil })
+            JarvisNoteAttachSheet(
+                client: client, copy: copy, notePath: baseline?.path, content: bodyText,
+                onInsert: { insertAtCursor($0) }, onClose: { sheet = nil }
+            )
         case let .linkPicker(embed):
             JarvisNoteLinkPickerSheet(
                 copy: copy, graph: graph, embed: embed, excluding: baseline?.path,

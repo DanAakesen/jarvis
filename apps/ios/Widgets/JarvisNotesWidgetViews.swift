@@ -40,14 +40,14 @@ struct JarvisUpcomingWidgetView: View {
             if let data, !data.tasks.isEmpty {
                 ForEach(data.tasks.prefix(rowLimit)) { task in row(task, future: false) }
             } else {
-                Spacer(minLength: 0)
                 Text(JarvisWidgetCopy.upToDate.text(language: language))
                     .font(JarvisWidgetType.text(14, .semibold))
                     .foregroundStyle(JarvisWidgetTone.ink)
             }
-            if family != .systemSmall, let next = data?.futureTasks?.first {
+            // Coming days fill the rows today leaves free, so a quiet day reads as a list, not one row in empty space.
+            if family != .systemSmall, let future = data?.futureTasks, !future.isEmpty {
                 JarvisWidgetDivider()
-                row(next, future: true)
+                ForEach(future.prefix(futureLimit(today: data?.tasks.count ?? 0))) { task in row(task, future: true) }
             }
             Spacer(minLength: 0)
             if family == .systemSmall, let data {
@@ -58,6 +58,11 @@ struct JarvisUpcomingWidgetView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    /// At least the next one; more when today shows fewer than the widget's rows.
+    private func futureLimit(today: Int) -> Int {
+        max(1, rowLimit - min(today, rowLimit))
     }
 
     private func row(_ task: JarvisNotesWidgetData.Task, future: Bool) -> some View {

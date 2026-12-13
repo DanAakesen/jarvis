@@ -1,3 +1,4 @@
+import { changeBasis, isWatchChange } from './watch/picture.js';
 import { createHash } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import {
@@ -7,6 +8,7 @@ import {
 import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
+import { isBrainFailureDetail, type BrainGatewayStage } from './brain/outcomes.js';
 import { ESTIMATED_PROMPT_TOKENS, piCostDkk, type PiUsage } from './pricing.js';
 import { windowsPresentation } from '../core/windows-origin.js';
 import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, personalContextNote, voiceChannelNote } from './prompt.js';
@@ -30,14 +32,15 @@ export interface PiRuntimeTurnEvidence {
 
 export type PiEvent =
   | { readonly kind: 'delta'; readonly text: string }
-  | { readonly kind: 'tool'; readonly server: string }
+  /** A call began. An MCP call carries its item `id` when the provider gave one, so its `tool_done` can be paired. */
+  | { readonly kind: 'tool'; readonly server: string; readonly id?: string }
   /** An MCP call finished. `failed` is the harness's own report, for servers whose results we do not record ourselves. */
-  | { readonly kind: 'tool_done'; readonly server: string; readonly name: string; readonly failed: boolean; readonly code?: string; readonly status?: number }
+  | { readonly kind: 'tool_done'; readonly server: string; readonly name: string; readonly failed: boolean; readonly code?: string; readonly status?: number; readonly id?: string }
   /** The harness listed a server's tools at the start of a response: the proof that a server is attached and reachable. */
   | { readonly kind: 'tools_listed'; readonly server: string; readonly tools: number; readonly failed: boolean; readonly code?: string; readonly status?: number }
   /** A follow-up request is about to answer the harness's client-side items; `answered` counts every item answered so far in the turn. */
   | { readonly kind: 'round_start'; readonly round: number; readonly answered: number }
-  /** The harness ran this many calls itself in a response (a sub-agent `task`, shell, file tools); nothing was answered for them. */
+  /** Calls already answered by the harness. PI normally has its built-ins disabled. */
   | { readonly kind: 'round_calls'; readonly native: number }
   /** One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these. */
   | { readonly kind: 'round_done'; readonly usage: PiUsage }
@@ -152,14 +155,30 @@ export interface PiBrainRunResult {
   readonly error?: PiGatewayError | undefined;
 }
 
+/**
+ * A tool call of a turn began or ended, for a caller that shows it (the voice orb's acting state). `id` is opaque and only pairs
+ * the two: no tool name, arguments or results. Every `started` gets one `finished`: an MCP call's own done event, else the next
+ * reply text, the next round or the end of the stream, whichever comes first.
+ */
+export interface PiToolActivity {
+  readonly state: 'started' | 'finished';
+  readonly id: string;
+}
+
 interface PiTurnInput extends ConversationAgentInput {
   /** Deliver the timeout sentence at the deadline, before the stream finishes its cancellation. */
   readonly onTurnDeadline?: (spokenMessage: string) => void;
+  /** Told when a tool call starts and ends; it must not throw or wait, and it never changes the turn. */
+  readonly onToolActivity?: (activity: PiToolActivity) => void;
   /** Monotonic deadline when the channel has a shorter wait than the gateway. */
   readonly deadlineAt?: number;
 }
 
 export interface BrainWakeInput {
+  readonly reviewWatches?: boolean;
+  readonly mailContext?: boolean;
+  readonly startJob?: PiBrainRun['startJob'];
+  readonly changes?: readonly import('../proactive/events/types.js').QueuedEvent[];
   readonly runId: string;
   readonly body: string;
   readonly activationType?: PiActivationType;
@@ -437,8 +456,20 @@ function streamError(payload: Record<string, unknown>, type: string) {
 
 type StreamFailureFields = { event?: string; code?: string; status?: number; providerMessage?: string; retryAfterMs?: number };
 
+// The last response attempt, with activity accumulated over the whole wake. Never used to decide retries or spend.
+interface BrainTrace {
+  stage: BrainGatewayStage;
+  round: number;
+  attempt: number;
+  headersReceived: boolean;
+  firstEventMs: number | null;
+  sawModelActivity: boolean;
+  cancellation?: Promise<boolean>;
+}
+
 /** What one attempt at a reply stream has seen so far: it explains a failure and decides whether a retry could repeat anything. */
 interface StreamPhase {
+  readonly trace?: BrainTrace | undefined;
   readonly requestId?: string | undefined;
   readonly round: number;
   readonly attempt: number;
@@ -465,6 +496,7 @@ interface StreamPhase {
 }
 
 interface ResponseTurn {
+  readonly trace?: BrainTrace | undefined;
   readonly requestId?: string | undefined;
   readonly grant: PiTurnGrant;
   readonly deadlineAt: number;
@@ -473,8 +505,8 @@ interface ResponseTurn {
   phase?: StreamPhase | undefined;
 }
 
-const responseTurn = (grant: PiTurnGrant, deadlineAt: number, requestId?: string): ResponseTurn =>
-  ({ grant, deadlineAt, requestId, retriesLeft: maxResponseRetries, unverifiedWork: false });
+const responseTurn = (grant: PiTurnGrant, deadlineAt: number, requestId?: string, trace?: BrainTrace): ResponseTurn =>
+  ({ grant, deadlineAt, requestId, trace, retriesLeft: maxResponseRetries, unverifiedWork: false });
 
 function actionUnverified(turn: ResponseTurn): boolean {
   const { grant, phase } = turn;
@@ -515,8 +547,8 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
   });
 }
 
-/** Inspect only a small error body; a slow error server must not spend the turn's retry budget sending diagnostics. */
-async function readRateLimitError(response: Response, signal: AbortSignal): Promise<unknown> {
+/** Bound the time and size of optional error and cancellation diagnostics. */
+async function readDiagnosticBody(response: Response, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
   const reader = response.body?.getReader();
   if (!reader) return undefined;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
@@ -528,12 +560,12 @@ async function readRateLimitError(response: Response, signal: AbortSignal): Prom
       const chunk = await untilAborted(() => reader.read(), deadline);
       if (chunk.done) {
         const value: unknown = JSON.parse(text + decoder.decode());
-        return isObject(value) ? value.error ?? value : undefined;
+        return isObject(value) ? value : undefined;
       }
       size += chunk.value.length;
       if (size <= 8192) text += decoder.decode(chunk.value, { stream: true });
     }
-  } catch { /* Error diagnostics are optional; headers still carry the retry hint. */ }
+  } catch { /* No usable diagnostics. */ }
   finally { void reader.cancel().catch(() => {}); }
   return undefined;
 }
@@ -561,7 +593,9 @@ function isQuietEvent(type: string, payload: Record<string, unknown>): boolean {
 export function createPiGateway(options: PiGatewayOptions): PiGateway {
   const fetcher = options.fetcher ?? fetch;
   const now = options.now ?? (() => new Date());
-  const log = options.log ?? (() => {});
+  const log = (event: string, fields: Record<string, unknown>) => {
+    try { options.log?.(event, fields); } catch { /* Diagnostics cannot fail a turn. */ }
+  };
   const turnTimeoutMs = options.turnTimeoutMs ?? 180_000;
   const connectTimeoutMs = options.connectTimeoutMs ?? 60_000;
   const warmFreshMs = options.warmFreshMs ?? 4 * 60_000;
@@ -637,6 +671,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const requestSignal = AbortSignal.any([signal, connecting.signal]);
     try {
       if (stream) stream.requestSent = true;
+      if (stream?.trace) stream.trace.stage = 'response_headers';
       const response = await fetcher(`${base}${path}${path.includes('?') ? '&' : '?'}api-version=v1`, {
         method, redirect: 'error', signal: requestSignal,
         headers: {
@@ -649,10 +684,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         void response.body?.cancel().catch(() => {});
         signal.throwIfAborted();
       }
+      if (stream?.trace) {
+        stream.trace.headersReceived = true;
+        stream.trace.stage = 'response_body';
+      }
       if (!response.ok) {
         if (stream) stream.rejected = response.status >= 400 && response.status < 500 && response.status !== 408;
         if (stream && response.status === 429) {
-          const error = await readRateLimitError(response, requestSignal);
+          const diagnostic = await readDiagnosticBody(response, requestSignal);
+          const error = diagnostic?.error ?? diagnostic;
           logStreamFailure('http_rate_limited', stream, { status: 429, code: 'http_429', ...rateLimitDetails(error, now(), response.headers) });
         } else void response.body?.cancel().catch(() => {});
         throw httpFailure(response.status);
@@ -667,12 +707,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     }
   }
 
-  async function createConversation(signal: AbortSignal): Promise<string> {
+  async function createConversation(signal: AbortSignal, requestId?: string): Promise<string> {
     const response = await call('POST', '/conversations', {}, signal);
     const payload: unknown = await response.json().catch(() => null);
     const id = isObject(payload) ? payload.id : undefined;
     if (typeof id !== 'string' || id.length === 0 || id.length > 512) {
-      log('pi.stream_failed', { reason: 'no_conversation', previousCancelled: previousCancelled() });
+      logStreamFailure('no_conversation', null, requestId ? { reqId: requestId } : {});
       throw new PiGatewayError('pi_failed', 'no_conversation', { detail: 'no_conversation' });
     }
     return id;
@@ -713,10 +753,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     lastTurnEnd?.outcome === 'cancelled' && performance.now() - lastTurnEnd.at < previousCancelledWindowMs;
 
   /** One line for each way a PI turn fails, with a distinct reason and how far the attempt had got. Never text, arguments or tokens. */
-  function logStreamFailure(reason: string, phase: StreamPhase | null, extra: StreamFailureFields = {}): void {
+  function logStreamFailure(reason: string, phase: StreamPhase | null, extra: StreamFailureFields & { reqId?: string } = {}): void {
     if (phase) { phase.failure = reason; phase.failureFields = extra; }
     log('pi.stream_failed', {
-      reason, ...extra, ...(phase ? { round: phase.round, attempt: phase.attempt, ...phaseFields(phase) } : { previousCancelled: previousCancelled() }),
+      reason, ...extra, ...(phase?.trace && extra.code && !isBrainFailureDetail(extra.code) ? { code: 'other' } : {}),
+      ...(phase ? { round: phase.round, attempt: phase.attempt, ...phaseFields(phase) } : { previousCancelled: previousCancelled() }),
     });
   }
 
@@ -860,6 +901,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           if (!isObject(payload)) { markUnverifiedOutput(); continue; }
           const type = typeof payload.type === 'string' ? payload.type : frame.event;
           phase.firstEventMs ??= Math.round(performance.now() - phase.startedAt);
+          if (phase.trace) {
+            phase.trace.stage = 'stream';
+            phase.trace.firstEventMs = phase.firstEventMs;
+            if (type.startsWith('response.reasoning') || (isObject(payload.item) && payload.item.type === 'reasoning')) {
+              phase.trace.sawModelActivity = true;
+            }
+          }
           remember(phase.eventTypes, harnessLabel(type));
           if (!isQuietEvent(type, payload)) phase.sawOutput = true;
           if (type === 'response.created' && isObject(payload.response) && typeof payload.response.id === 'string') {
@@ -894,7 +942,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               phase.sawTool = true;
               slotFor(payload.item.id, payload.output_index);
               laterOutput();
-              yield { kind: 'tool', server: label(payload.item.server_label) };
+              const id = plainId(payload.item.id);
+              yield { kind: 'tool', server: label(payload.item.server_label), ...(id ? { id } : {}) };
             } else if (typeof itemType === 'string' && callItemTypes.has(itemType)) {
               phase.sawHarnessCall = true;
               phase.sawTool = true;
@@ -920,7 +969,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             } else if (item.type === 'mcp_call') {
               noteMcp(item, true);
               laterOutput(slotFor(item.id, payload.output_index));
-              yield { kind: 'tool_done', server: label(item.server_label), name: label(item.name), failed: item.error !== undefined && item.error !== null, ...itemFailure(item) };
+              const id = plainId(item.id);
+              yield { kind: 'tool_done', server: label(item.server_label), name: label(item.name), failed: item.error !== undefined && item.error !== null, ...itemFailure(item), ...(id ? { id } : {}) };
             } else if (item.type === 'mcp_list_tools') {
               laterOutput(slotFor(item.id, payload.output_index));
               yield {
@@ -961,6 +1011,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             if (Array.isArray(output)) for (const item of output) {
               if (isObject(item) && item.type === 'mcp_list_tools') continue;
               phase.sawOutput = true;
+              if (phase.trace && isObject(item) && (item.type === 'message' || item.type === 'reasoning' || item.type === 'mcp_call')) {
+                phase.trace.sawModelActivity = true;
+              }
               if (isObject(item) && item.type === 'mcp_call') {
                 noteMcp(item, item.status === 'completed' || item.output != null);
               } else if (!isObject(item) || (item.type !== 'message' && item.type !== 'reasoning')) {
@@ -990,7 +1043,14 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           const cancelDeadline = AbortSignal.timeout(5_000);
           try {
             const response = await untilAborted(() => call('POST', path, {}, cancelDeadline), cancelDeadline);
-            void response.body?.cancel().catch(() => {});
+            // A 2xx alone can describe a response that already finished. Only the diagnostic line waits for the body.
+            if (phase.trace) {
+              phase.trace.cancellation = readDiagnosticBody(response, cancelDeadline).then(body => {
+                if (body?.status !== 'cancelled') return false;
+                log('pi.stream_cancelled', { reqId: phase.requestId, round: phase.round, attempt: phase.attempt });
+                return true;
+              }).catch(() => false);
+            } else void response.body?.cancel().catch(() => {});
           } catch { logStreamFailure('cancel_request_failed', phase); }
         }
       }
@@ -1021,8 +1081,16 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const baseline = grant ? toolProgress(grant) : 0;
     const sendsApproval = input.some(item => isObject(item) && item.type === 'mcp_approval_response');
     for (let attempt = 1; ; attempt += 1) {
+      const trace = turn?.trace;
+      if (trace) {
+        trace.stage = 'credentials';
+        trace.round = round;
+        trace.attempt = attempt;
+        trace.headersReceived = false;
+        trace.firstEventMs = null;
+      }
       const phase: StreamPhase = {
-        requestId: turn?.requestId, round, attempt, startedAt: performance.now(), firstEventMs: null, sawText: false, sawTool: false, sawOutput: false,
+        trace, requestId: turn?.requestId, round, attempt, startedAt: performance.now(), firstEventMs: null, sawText: false, sawTool: false, sawOutput: false,
         responseId: null, requestSent: false, rejected: false, sendsApproval, unverifiedWork: false, sawHarnessCall: false,
         pendingDoorCalls: new Set(), failure: null, failureFields: {}, eventTypes: [], itemTypes: [], unknownItemTypes: new Set(),
       };
@@ -1048,6 +1116,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         }
         const delayMs = Math.max(streamRetryDelayMs * 2 ** (attempt - 1), phase.failureFields.retryAfterMs ?? 0);
         if (limited && delayMs >= turn.deadlineAt - performance.now()) throw failure();
+        if (trace) trace.stage = 'retry_wait';
         await pause(delayMs, signal);
         signal.throwIfAborted();
         if (toolProgress(grant) !== baseline || performance.now() >= turn.deadlineAt) throw failure();
@@ -1058,9 +1127,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   }
 
   /**
-   * Sends one message and streams the reply. The harness runs most of its own calls itself (a sub-agent `task`, shell and file
-   * tools): they stream, finish and are never answered here. Only a call its response ends with, unanswered, is client-owned
-   * (see `classifyHarnessCall`). Those are answered and the same turn goes on: one follow-up request on the same conversation
+   * Sends one message and streams the reply. Only calls still unanswered at the end of the response are client-owned
+   * (see `classifyHarnessCall`). One follow-up request on the same conversation
    * carries a `function_call_output` per function call and an `mcp_approval_response` per approval request, for at most
    * `maxTurnRounds` rounds. A call id is settled once per turn, so a replayed call is never run or answered twice.
    * Callers see one stream and one `done` with the summed usage, so the turn is billed once; `round_done` reports each
@@ -1108,6 +1176,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         yield { kind: 'done', usage: { ...total }, responseId: phase.responseId, ...(round > 1 ? { rounds: round, answered } : {}) };
         return;
       }
+      if (turn?.trace) turn.trace.stage = 'client_calls';
       yield { kind: 'round_done', usage };
       const unanswerable = owned.find(entry => callKey(entry.item) === undefined);
       if (unanswerable || overflow || owned.length > maxClientItemsPerRound) {
@@ -1135,6 +1204,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       answered += replies.length;
       next = replies;
+      if (turn?.trace) turn.trace.stage = 'continuation';
       yield { kind: 'round_start', round: round + 1, answered };
     }
   }
@@ -1330,6 +1400,16 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let contextAttached = false;
     let contextResent = false;
     let conversationPrefix: string | undefined;
+    // Tool calls the caller was told started and not yet that they finished, by opaque id.
+    const openTools = new Set<string>();
+    let unnamedTools = 0;
+    const toolActivity = (activity: PiToolActivity) => {
+      try { input.onToolActivity?.(activity); } catch { /* Showing a tool never changes the turn. */ }
+    };
+    const finishTools = () => {
+      for (const id of openTools) toolActivity({ state: 'finished', id });
+      openTools.clear();
+    };
     try {
       const conversationId = await ensureConversation(deadline);
       const readMemory = options.memoryContext;
@@ -1380,6 +1460,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         spend.note(event);
         // The model has the message once the provider answers, so the overview is not sent again on the next turn.
         if (overviewSent) { noteSent = overviewSent; overviewSent = undefined; }
+        // Reply text, a new round or the end means every call before it has returned, whether or not its own done event came.
+        if (event.kind === 'delta' || event.kind === 'round_start' || event.kind === 'done') finishTools();
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
           sawText = true;
@@ -1391,12 +1473,20 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             elapsedMs: Math.round(performance.now() - started),
           });
         } else if (event.kind === 'tool_done') {
+          if (event.id !== undefined && openTools.delete(`item:${event.id}`)) toolActivity({ state: 'finished', id: `item:${event.id}` });
           if (event.failed && event.server !== PI_MCP_SERVER_LABEL) log('pi.mcp_call_failed', {
             server: event.server, tool: event.name, ...(event.code ? { code: event.code } : {}), ...(event.status ? { status: event.status } : {}),
             elapsedMs: Math.round(performance.now() - started),
           });
         } else if (event.kind === 'tool') {
           sawTool = true;
+          if (input.onToolActivity) {
+            const id = event.id === undefined ? `call:${unnamedTools += 1}` : `item:${event.id}`;
+            if (!openTools.has(id)) {
+              openTools.add(id);
+              toolActivity({ state: 'started', id });
+            }
+          }
           // Text before a tool call is a progress note; very long text stays in the answer.
           if (segment.trim() && Array.from(segment).length <= 500) {
             yield { type: boundaries === 0 ? 'acknowledgment' : 'commentary', text: segment };
@@ -1437,6 +1527,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       throw outcome === 'failed' && error instanceof PiGatewayError ? withRecordedOutcome(error, turn) : error;
     } finally {
       stopWatchingDeadline();
+      finishTools();
       outcome ??= timedOut() ? 'timeout' : deadline.aborted ? 'cancelled' : 'failed';
       lastTurnEnd = { outcome, at: performance.now() };
       if (grant) options.registry.close(grant.turn);
@@ -1509,6 +1600,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const run: PiBrainRun = {
+      reviewWatches: input.reviewWatches === true,
+      mailContext: input.mailContext === true,
+      startJob: input.startJob,
+      watchChanges: input.changes?.filter(isWatchChange) ?? [],
+      basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
       runId: input.runId,
       sent: [],
       actions: [],
@@ -1527,9 +1623,18 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const spend = createSpendTracker();
     let text = '';
     let failure: PiGatewayError | undefined;
+    const trace: BrainTrace = {
+      stage: 'conversation', round: 0, attempt: 0, headersReceived: false, firstEventMs: null, sawModelActivity: false,
+    };
+    // A reply can arrive while we cancel the response or delete its conversation. Count it only if ready at the stop.
+    let requests: PiTurnGrant['requests'] | undefined;
+    const snapshotRequests = () => { if (grant) requests = { ...grant.requests }; };
+    deadline.addEventListener('abort', snapshotRequests, { once: true });
     try {
-      conversationId = await createConversation(deadline);
+      conversationId = await createConversation(deadline, input.runId);
+      trace.stage = 'context';
       const context = await options.context(deadline);
+      trace.stage = 'activation';
       const activation = await options.activations.begin({
         id: input.runId,
         type: input.activationType ?? 'event',
@@ -1543,26 +1648,35 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         signal: deadline,
       });
       grant = activation.grant;
+      trace.stage = 'prepare';
       const overview = overviewFor(conversationId);
       const message = formatTurn({
         context: [context, activation.context].filter(Boolean).join('\n\n'),
         turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.body,
         ...(overview ? { notes: [overview.text] } : {}),
       });
-      for await (const event of respond(conversationId, message, deadline, responseTurn(grant, started + timeoutMs), input.authorizeContinuation)) {
+      const turn = responseTurn(grant, started + timeoutMs, grant.activation?.id ?? input.runId, trace);
+      for await (const event of respond(conversationId, message, deadline, turn, input.authorizeContinuation)) {
         spend.note(event);
+        if (event.kind === 'tool' || event.kind === 'tool_done' || event.kind === 'delta' || event.kind === 'done') trace.sawModelActivity = true;
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
           text += event.text;
         } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; }
       }
+      trace.stage = 'complete';
       outcome = 'ok';
     } catch (error) {
       outcome = signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
       failure = error instanceof PiGatewayError ? error
         : deadline.aborted && !signal.aborted ? new PiGatewayError('pi_timeout', 'took_too_long', { cause: error, detail: 'brain_deadline' })
-        : (logStreamFailure('brain_wake_failed', null), new PiGatewayError('pi_failed', 'cut_off', { cause: error, detail: 'brain_wake_failed' }));
+        : new PiGatewayError('pi_failed', 'cut_off', { cause: error, detail: 'brain_wake_failed' });
+      if (failure.detail === 'brain_wake_failed') {
+        logStreamFailure('brain_wake_failed', null, { reqId: grant?.activation?.id ?? input.runId });
+      }
     } finally {
+      deadline.removeEventListener('abort', snapshotRequests);
+      requests ??= grant ? { ...grant.requests } : undefined;
       totalMs = Math.round(performance.now() - started);
       if (grant) options.registry.close(grant.turn);
       if (conversationId) await cleanupScratchConversation(conversationId, 'brain');
@@ -1594,7 +1708,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           : 'failed',
       } : {}),
     }, billed, `pi:brain:${input.runId}`);
-    log('pi.brain_run', {
+    const fields = {
+      stage: trace.stage, round: trace.round, attempt: trace.attempt, headersReceived: trace.headersReceived,
+      ...(trace.firstEventMs !== null ? { firstEventMs: trace.firstEventMs } : {}),
+      sawModelActivity: trace.sawModelActivity || (requests?.count ?? 0) > 0,
+      mcpRequests: requests?.count ?? 0, mcpCompleted: requests?.completed ?? 0,
+      ...(failure ? { errorDetail: isBrainFailureDetail(failure.detail) ? failure.detail : 'other' } : {}),
       outcome, firstTextMs, totalMs, ...(billed ?? {}), estimated: usage === undefined && billed !== undefined,
       costDkk, tools: toolResults.length, activationId: grant?.activation?.id ?? input.runId,
       activationType: grant?.activation?.type ?? input.activationType ?? 'event',
@@ -1606,7 +1725,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       ...(grant?.brain?.holdCode ? { holdCode: grant.brain.holdCode } : {}),
       ...(grant?.brain?.refusalCodes?.length ? { refusalCodes: grant.brain.refusalCodes.join(',') } : {}),
       ...(rehearsal ? { rehearsal: true } : {}),
-    });
+    };
+    const report = (cancelConfirmed: boolean) => log('pi.brain_run', { ...fields, cancelConfirmed });
+    if (trace.cancellation) void trace.cancellation.then(report);
+    else report(false);
     if (!rehearsal) reportRuntime('chat', outcome, 'brain');
     return {
       ok: outcome === 'ok', text: text.trim(), usage: billed ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk,

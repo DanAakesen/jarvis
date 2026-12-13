@@ -115,9 +115,26 @@ struct JarvisComposerPlusMenu: View {
         showsChevron: Bool = false,
         isDisabled: Bool = false,
         action: @escaping () -> Void
-    ) -> some View {
+    ) -> JarvisPlusMenuRow {
+        JarvisPlusMenuRow(title: title, systemImage: systemImage, identifier: identifier, showsChevron: showsChevron,
+                          isDisabled: isDisabled, action: action)
+    }
+}
+
+/// One row of the plus menu, its own view so the menu's type stays small (#2454).
+struct JarvisPlusMenuRow: View {
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    let title: String
+    let systemImage: String
+    let identifier: String
+    let showsChevron: Bool
+    let isDisabled: Bool
+    let action: () -> Void
+
+    var body: some View {
         let palette = design.palette
-        return Button(action: action) {
+        Button(action: action) {
             HStack(spacing: JarvisPlusMenuMetrics.rowGap) {
                 JarvisIcon(systemName: systemImage)
                     .font(JarvisFont.font(size: JarvisPlusMenuMetrics.font, weight: .regular))

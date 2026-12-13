@@ -29,11 +29,12 @@ struct JarvisActivitySheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                header
+                header.jarvisTypeBoundary()
                 ScrollView {
+                    // Each part is its own type (#2454).
                     VStack(alignment: .leading, spacing: theme.spacing.medium) {
-                        tabBar
-                        content
+                        tabBar.jarvisTypeBoundary()
+                        content.jarvisTypeBoundary()
                     }
                     .padding(.horizontal, theme.spacing.large)
                     .padding(.bottom, theme.spacing.large)
@@ -149,9 +150,9 @@ struct JarvisActivitySheet: View {
                     .accessibilityAddTraits(.updatesFrequently)
             }
             switch tab {
-            case .needsYou: needsYouContent(presentation)
-            case .running: runningContent(presentation)
-            case .updates: updatesContent(presentation)
+            case .needsYou: needsYouContent(presentation).jarvisTypeBoundary()
+            case .running: runningContent(presentation).jarvisTypeBoundary()
+            case .updates: updatesContent(presentation).jarvisTypeBoundary()
             }
         }
     }

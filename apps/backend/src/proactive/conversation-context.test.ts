@@ -9,7 +9,7 @@ describe('proactive conversation context', () => {
     const context = createProactiveConversationContext(
       owner,
       { async get() { return undefined; } },
-      { async read() { return undefined; }, async select() {} },
+      { async read() { return undefined; }, async select() { return true; } },
       {
         async latestProactiveMessage() {
           return {
@@ -47,7 +47,7 @@ describe('proactive conversation context', () => {
     const context = createProactiveConversationContext(
       owner,
       { async get() { return undefined; } },
-      { async read() { return undefined; }, async select() {} },
+      { async read() { return undefined; }, async select() { return true; } },
       { async latestProactiveMessage() { return undefined; } },
       () => now,
     );

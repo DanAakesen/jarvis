@@ -3,7 +3,8 @@ import SwiftUI
 import WidgetKit
 
 /// The Home Screen and Lock Screen widgets. The Notes, Home and Up next widgets have no buttons of their own beyond
-/// the Home widget's Talk and Chat, and open the matching page when tapped. Each refreshes on the
+/// the Home widget's Talk and Chat, and open the matching page when tapped. Dictate is only a button: it opens Home
+/// already listening. Each refreshes on the
 /// scheduled timeline from `JarvisHomeWidgetProvider`; nothing animates, so Reduce Motion needs no special case.
 private func homeWidget<Content: View>(
     _ kind: JarvisWidgetKind,
@@ -14,6 +15,7 @@ private func homeWidget<Content: View>(
     StaticConfiguration(kind: kind.rawValue, provider: JarvisHomeWidgetProvider(topic: kind.topic)) { entry in
         view(entry)
             .modifier(JarvisWidgetContentInset(family: family))
+            .jarvisWidgetPresentation()
             .jarvisSharedThemeProfile()
             .widgetURL(JarvisWidgetLink.url(for: kind.topic))
     }
@@ -144,6 +146,18 @@ struct JarvisNotesMediumWidget: Widget {
 struct JarvisNotesLargeWidget: Widget {
     var body: some WidgetConfiguration {
         homeWidget(.notesLarge, name: .upcoming, family: .systemLarge) { JarvisUpcomingWidgetView(entry: $0, family: .systemLarge) }
+    }
+}
+
+struct JarvisLockDictateWidget: Widget {
+    var body: some WidgetConfiguration {
+        lockWidget(.lockDictate, name: .dictate, families: [.accessoryCircular]) { _ in JarvisLockDictateWidgetView() }
+    }
+}
+
+struct JarvisDictateWidget: Widget {
+    var body: some WidgetConfiguration {
+        homeWidget(.dictateSmall, name: .dictate, family: .systemSmall) { _ in JarvisDictateWidgetView() }
     }
 }
 

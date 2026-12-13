@@ -198,43 +198,15 @@ struct JarvisHealthTrainingTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.large) {
-            logButtons
-                .confirmationDialog(
-                    "Discard this entry?", isPresented: Binding(
-                        get: { state.confirmingPending != nil }, set: { if !$0 { state.confirmingPending = nil } }
-                    ), titleVisibility: .visible, presenting: state.confirmingPending
-                ) { entry in
-                    Button("Discard entry", role: .destructive) { actions.discardPending(entry.id) }
-                    Button("Cancel", role: .cancel) {}
-                } message: { entry in
-                    Text("\(pendingTitle(entry)). It was never sent, so it is gone for good.")
-                }
-            pendingPanel
-            againstTarget
-            trainingTime
-            sessionsPanel
-                .confirmationDialog(
-                    "Delete this workout?", isPresented: Binding(
-                        get: { state.confirmingWorkout != nil }, set: { if !$0 { state.confirmingWorkout = nil } }
-                    ), titleVisibility: .visible, presenting: state.confirmingWorkout
-                ) { workout in
-                    Button("Delete workout", role: .destructive) { actions.deleteWorkout(workout.id) }
-                    Button("Cancel", role: .cancel) {}
-                } message: { workout in
-                    Text("\(workout.muscleGroups.map(\.title).joined(separator: ", ")). This cannot be undone.")
-                }
-            strength
-            recordsPanel
-                .confirmationDialog(
-                    "Delete this lift?", isPresented: Binding(
-                        get: { state.confirmingLift != nil }, set: { if !$0 { state.confirmingLift = nil } }
-                    ), titleVisibility: .visible, presenting: state.confirmingLift
-                ) { lift in
-                    Button("Delete lift", role: .destructive) { actions.deleteLift(lift) }
-                    Button("Cancel", role: .cancel) {}
-                } message: { lift in
-                    Text("\(lift.value.exerciseName), \(format.number(lift.value.weightKg, fraction: 1)) kg × \(lift.value.reps) × \(lift.value.sets). This cannot be undone.")
-                }
+            // Each section is its own type (#2454).
+            // Each confirmation sits on the row whose button asked for it, so it opens by that button (build 188).
+            logButtons.jarvisTypeBoundary()
+            pendingPanel.jarvisTypeBoundary()
+            againstTarget.jarvisTypeBoundary()
+            trainingTime.jarvisTypeBoundary()
+            sessionsPanel.jarvisTypeBoundary()
+            strength.jarvisTypeBoundary()
+            recordsPanel.jarvisTypeBoundary()
         }
         .onChange(of: records.map(\.entry.id)) { _, _ in openSwipe?.wrappedValue = nil }
         .onChange(of: sessions.map(\.id)) { _, _ in openSwipe?.wrappedValue = nil }
@@ -289,6 +261,16 @@ struct JarvisHealthTrainingTab: View {
                     title: "Discard", identifier: "health.pending.discard." + entry.id.uuidString, isCompact: true,
                     action: { state.confirmingPending = entry }
                 )
+                .confirmationDialog(
+                    "Discard this entry?", isPresented: Binding(
+                        get: { state.confirmingPending?.id == entry.id }, set: { if !$0 { state.confirmingPending = nil } }
+                    ), titleVisibility: .visible
+                ) {
+                    Button("Discard entry", role: .destructive) { actions.discardPending(entry.id) }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("\(pendingTitle(entry)). It was never sent, so it is gone for good.")
+                }
             }
         }
         .padding(.vertical, theme.spacing.small)
@@ -526,6 +508,17 @@ struct JarvisHealthTrainingTab: View {
                 ]
             } ?? [], isEnabled: !isBusy)
             .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
+            .confirmationDialog(
+                "Delete this workout?", isPresented: Binding(
+                    get: { editable != nil && state.confirmingWorkout?.id == editable?.id },
+                    set: { if !$0 { state.confirmingWorkout = nil } }
+                ), titleVisibility: .visible, presenting: state.confirmingWorkout
+            ) { workout in
+                Button("Delete workout", role: .destructive) { actions.deleteWorkout(workout.id) }
+                Button("Cancel", role: .cancel) {}
+            } message: { workout in
+                Text("\(workout.muscleGroups.map(\.title).joined(separator: ", ")). This cannot be undone.")
+            }
             if isOpen { sessionDetail(session) }
         }
     }
@@ -683,6 +676,17 @@ struct JarvisHealthTrainingTab: View {
             } else {
                 content.frame(minHeight: theme.size.touchTarget)
             }
+        }
+        .confirmationDialog(
+            "Delete this lift?", isPresented: Binding(
+                get: { editable != nil && state.confirmingLift?.id == editable?.id },
+                set: { if !$0 { state.confirmingLift = nil } }
+            ), titleVisibility: .visible, presenting: state.confirmingLift
+        ) { lift in
+            Button("Delete lift", role: .destructive) { actions.deleteLift(lift) }
+            Button("Cancel", role: .cancel) {}
+        } message: { lift in
+            Text("\(lift.value.exerciseName), \(format.number(lift.value.weightKg, fraction: 1)) kg × \(lift.value.reps) × \(lift.value.sets). This cannot be undone.")
         }
     }
 }

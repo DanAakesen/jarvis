@@ -139,6 +139,7 @@ function pushStateNote(state: BrainPushState): string | undefined {
  * an inbox item's trail. Each proves it runs inside a live wake; none can be used from chat or voice.
  */
 export function createBrainTools(options: {
+  readonly picture?: import('../watch/picture.js').WatchPicture | undefined;
   readonly registry: PiTurnRegistry;
   readonly comms: BrainComms;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'sources'>;
@@ -158,7 +159,7 @@ export function createBrainTools(options: {
       `Send the useful findings from this review, grouping related changes. Explain what you established, why it matters and what Dan can do, in his language (at most ${MAX_BRAIN_MESSAGE_CHARACTERS} characters). Check prior outreach for duplicates.`,
       'Give the phone notification a concise, specific title that fits the situation (for example, “Calendar change” or “Travel delay”). Keep the complete useful update in text; the notification shows that body. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
       'Name the one category and Personal/Work/unknown suggestion scope, and list every Proactive source used (GitHub and Worker evidence use factory). The server enforces the current Proactive categories, scope and source switches before delivery; declare Travel as a related category when the message contains travel or booking context.',
-      'For wake evidence, pass the IDs printed next to the events in eventIds; on an event wake with a single event the server cites it for you. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
+      'For wake evidence, pass the IDs printed next to the events in eventIds, even for just one event. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
       'When the message asks something of Dan, set needs to decision, action, or unsure (you did not act because you were not sure); any other value counts as not set.',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
     ].join(' '),
@@ -229,7 +230,7 @@ export function createBrainTools(options: {
         brain.holdCode = code;
         brain.heldEventIds = concerned;
         for (const id of concerned) {
-          if (isCorrectableHold(outreachRefusalReason(code))) (brain.heldEvents ??= {})[id] = code;
+          if (isCorrectableHold(outreachRefusalReason(code)) || outreachRefusalReason(code) === 'message_limit') (brain.heldEvents ??= {})[id] = code;
           else delete brain.heldEvents?.[id];
         }
         const seen = (brain.refusalCodes ??= []);
@@ -258,10 +259,21 @@ export function createBrainTools(options: {
       const submittedEvidence = isRecord(input) && Array.isArray(input.evidence)
         ? input.evidence
         : [];
-      const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? input.eventIds : [];
+      const followUpIds = isRecord(input) && Array.isArray(input.followUpIds)
+        ? input.followUpIds.filter((value): value is string => typeof value === 'string')
+        : [];
+      const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? [...input.eventIds] : [];
       // Only recorded on the run, for counting; it changes no check and no delivery. Unknown or empty counts as not given.
       const needs = isRecord(input) && (messageNeeds as readonly unknown[]).includes(input.needs) ? input.needs as MessageNeed : undefined;
       const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
+      // Supply a missing citation only for a single ordinary event with its one matching declared source.
+      // Never infer an outside read, a scheduled finding, or attribution for a different record.
+      if (!eventIds.length && !submittedEvidence.length && !followUpIds.length && wakeEventIds.size === 1 && evidenceSources.length === 1 &&
+          !brain.watchChanges?.length && grant.activation?.type !== 'scheduled' && !pendingActions.length) {
+        const [only] = wakeEventIds;
+        const offered = brain.evidence?.filter(entry => entry.origin === 'event' && entry.ref === only);
+        if (offered?.length === 1 && offered[0]!.source === evidenceSources[0] && offered[0]!.source !== 'x') eventIds.push(only);
+      }
       // A refusal of the named IDs themselves still holds the wake's events among them.
       concerned = [...new Set(eventIds.filter((id): id is string => typeof id === 'string' && wakeEventIds.has(id)))];
       if (eventIds.length > MAX_WAKE_EVENTS || new Set(eventIds).size !== eventIds.length) {
@@ -275,15 +287,9 @@ export function createBrainTools(options: {
         }
         citedEvents.push(...refs);
       }
-      // An event wake with one event is about that event, so the server cites it itself when the model did not (#2263). It is the
-      // server's own tuple, never one the model wrote; one that fails a guard below is left out rather than refused, as the model
-      // did not cite it. A scheduled look takes events along, so there the model still names what its message is about, and an X
-      // watch match keeps its own delivery choice, so it is cited only by name.
-      const autoCited: readonly unknown[] = grant.activation?.type !== 'scheduled' && wakeEventIds.size === 1 && eventIds.length === 0
-        ? (brain.evidence ?? []).filter(entry => entry.origin === 'event' && entry.xDelivery === undefined) : [];
       const claims = (entry: PiProactiveEvidence, value: unknown) => isRecord(value) && [value.ref, value.identity].some(name =>
         typeof name === 'string' && (name === entry.ref || name === entry.identity || entry.names?.includes(name) === true));
-      concerned = [...new Set([...citedEvents, ...autoCited as PiProactiveEvidence[],
+      concerned = [...new Set([...citedEvents,
         ...(brain.evidence ?? []).filter(entry => entry.origin === 'event' && submittedEvidence.some(value => claims(entry, value))),
       ].flatMap(entry => entry.ref ?? []))];
       const evidenceRefusal = (value: unknown): readonly [OutreachRefusalCode, string] | undefined => {
@@ -314,15 +320,12 @@ export function createBrainTools(options: {
         return undefined;
       };
       const evidence: PiProactiveEvidence[] = [];
-      const serverCited = new Set<PiProactiveEvidence>();
-      for (const value of [...submittedEvidence, ...citedEvents, ...autoCited]) {
+      for (const value of [...submittedEvidence, ...citedEvents]) {
         const refusal = evidenceRefusal(value);
-        if (refusal && autoCited.includes(value)) continue;
         if (refusal) return refuse(...refusal);
         const { source, ref, identity, label, observedAt, verifiedAt } = value as PiProactiveEvidence;
         const entry: PiProactiveEvidence = { source, ref, identity, label: label.trim(), observedAt, verifiedAt };
         evidence.push(entry);
-        if (autoCited.includes(value)) serverCited.add(entry);
       }
       // The message's sources are what it cites: a source of a cited tuple is added, and a declared source nothing cites (the model
       // read the calendar to say an entry is missing) is dropped with a note, rather than refusing the message (#2263). The owner's
@@ -335,9 +338,6 @@ export function createBrainTools(options: {
         addedSources.length ? `Added ${addedSources.join(', ')} to evidenceSources from the cited evidence.` : '',
         droppedSources.length ? `Left ${droppedSources.join(', ')} out of evidenceSources: nothing cited comes from it.` : '',
       ].filter(Boolean).join(' ') };
-      const followUpIds = isRecord(input) && Array.isArray(input.followUpIds)
-        ? input.followUpIds.filter((value): value is string => typeof value === 'string')
-        : [];
       if (!category || !findingCategories.includes(category) || !suggestionScope ||
           !['personal', 'work', 'unknown'].includes(suggestionScope) ||
           evidenceSources.length === 0 || relatedCategories.length > 4 ||
@@ -414,8 +414,6 @@ export function createBrainTools(options: {
         });
         const canonicalEvidence = evidence.flatMap((claimed): Omit<PiProactiveEvidence, 'names'>[] => {
           const known = findEvidence(authoritativeEvidence, claimed);
-          // The server's own citation of the waking event is left out when its source was switched off since; the model's is refused.
-          if (!known && serverCited.has(claimed)) return [];
           if (!known) {
             // Evidence the server did offer, but verified before its source was switched off, is not a made-up tuple.
             return findEvidence(offeredEvidence, claimed)
@@ -432,6 +430,14 @@ export function createBrainTools(options: {
           other.verifiedAt === entry.verifiedAt && other.observedAt === entry.observedAt) === index);
         if (canonicalEvidence.length === 0) {
           return refuse('no_evidence', `A proactive message needs exact evidence: cite the waking event in eventIds, or a tuple copied from a read result. ${correctAndRetry}`);
+        }
+        for (const event of brain.watchChanges ?? []) {
+          const cited = canonicalEvidence.some(e => e.origin === 'event' && e.ref === event.id);
+          if (!cited) continue;
+          const link = brain.readChanges?.get(event.id);
+          if (!link || !text.includes(link)) return refuse('no_evidence', 'Read watch_list with eventIds first and include its exact source link.');
+          if (options.picture && !(await options.picture.active(signal)).some(f => f.id === event.detail.watchId))
+            return refuse('source_off_since', 'The watch has stopped.');
         }
         const declaredSources = [...new Set(canonicalEvidence.map(({ source }) => source as SourceId))];
         if (canonicalEvidence.some(entry => entry.xDelivery === 'inbox_only')) {
@@ -483,13 +489,27 @@ export function createBrainTools(options: {
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
           const item = await options.deliverXFinding(watches, notificationTitle?.trim() || 'X watch update', text.trim(), signal);
           if (!brain.wrote.includes(item.path)) brain.wrote.push(item.path);
-          if (item.inboxOnly) return { delivery: 'inbox', path: item.path, pushed: false, ...sourceNote };
+          if (item.inboxOnly) {
+            const refs = watches
+              .filter(entry => entry.origin === 'event' && typeof entry.ref === 'string')
+              .map(entry => entry.ref!);
+            if (refs.length) brain.inboxEventIds = [...new Set([...(brain.inboxEventIds ?? []), ...refs])];
+            return { delivery: 'inbox', path: item.path, pushed: false, ...sourceNote };
+          }
           deliveryRun = { ...brain, runId: 'x-watch-finding:' + item.id };
           body = item.text;
           deliveryTitle = item.title;
         } else {
-          let activePending = pendingActions;
-          if (pendingActions.length) {
+          // A doubt concerns one revision. Do not mix it with unrelated action receipts.
+          if (needs === 'unsure') {
+            for (const entry of canonicalEvidence) {
+              const basis = entry.ref ? brain.basis?.get(entry.ref) : undefined;
+              const identity = basis?.identity ?? entry.identity ?? entry.ref;
+              if (identity) (brain.uncertain ??= new Set()).add(entry.source + ':' + identity);
+            }
+          }
+          let activePending = needs === 'unsure' ? [] : pendingActions;
+          if (activePending.length) {
             const failedTools = [...new Set(pendingActions.filter(a => a.certainty === 'failed').map(a => a.tool))];
             const prior = failedTools.length && options.actionReceipts?.latestDelivered
               ? await options.actionReceipts.latestDelivered(grant.ownerObjectId, failedTools).catch(() => undefined)
@@ -570,6 +590,9 @@ export function createBrainTools(options: {
             ...(coveredActions.length ? { actionReceiptIds: coveredActions.map(action => action.id) } : {}),
           },
         }, deliveryRun, signal);
+        if (sent.delivery === 'existing') {
+          for (const id of concerned) (brain.previouslyTold ??= new Set()).add(id);
+        }
         const pushNote = pushStateNote(sent.delivery);
         return {
           sent: true,

@@ -2,6 +2,7 @@ import { createServer, request, type Server } from 'node:http';
 import { Writable } from 'node:stream';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createRemoteJWKSet, exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
+import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
@@ -112,7 +113,7 @@ describe('Entra bearer authentication at the server boundary', () => {
     const forbidden = await app.inject({ url: '/protected', headers: { authorization } });
 
     expect(accepted.statusCode).toBe(200);
-    expect(accepted.json().entries).toHaveLength(15);
+    expect(accepted.json().entries).toHaveLength(systemSmokeCheckIds.length);
     expect(accepted.json().entries.map(({ id }: { id: string }) => id)).toEqual(
       expect.arrayContaining([
         'chat_identity',

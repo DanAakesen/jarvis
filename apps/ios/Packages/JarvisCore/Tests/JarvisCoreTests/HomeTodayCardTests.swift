@@ -20,7 +20,7 @@ final class HomeTodayCardTests: XCTestCase {
     private func task(_ id: String, _ day: String?, _ time: String? = nil,
                       priority: VaultTask.Priority = .normal, done: Bool = false) -> VaultTask {
         VaultTask(id: id, text: id, done: done, dueDate: day, dueTime: time, dueAt: nil, priority: priority,
-                  path: "Personal/Tasks.md", line: 1, heading: nil, version: "1")
+                  path: "Personal/Personal tasks.md", line: 1, heading: nil, version: "1")
     }
 
     func testNextUpShowsRunningEventCountsDownAndIgnoresAllDayEvents() {

@@ -171,6 +171,8 @@ export interface VaultIndexStore {
   /** Points the stored link targets of other notes at the moved notes' new paths, so links keep resolving after a folder rename. */
   renameLinkTargets?(moves: readonly { readonly from: string; readonly to: string }[], signal: AbortSignal): Promise<void>;
   graphFiles(signal: AbortSignal, paths?: readonly string[]): Promise<VaultGraphFile[]>;
+  /** The indexed body text of the given notes, chunk by chunk in order, for the tag index. */
+  noteTexts?(paths: readonly string[], signal: AbortSignal): Promise<{ readonly path: string; readonly content: string }[]>;
   /** Bounded metadata-only inventory for generated navigation context. */
   mapFiles?(limit: number, signal: AbortSignal): Promise<VaultGraphFile[]>;
   graphData(
@@ -1086,6 +1088,19 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
           SELECT 1 FROM dbo.vault_links AS existing
           WHERE existing.source_path_hash = link.source_path_hash AND existing.target_path = move.to_path
         );`));
+    },
+
+    async noteTexts(paths, signal) {
+      ensureInitialized();
+      if (paths.length === 0) return [];
+      const request = databaseReadRequest(pool)
+        .input('hashes', sql.NVarChar(sql.MAX), JSON.stringify(paths.map((path) => pathHash(path).toString('hex'))));
+      const result = await execute(request, signal, () => request.query<{ path: string; content: string }>(
+        `SELECT chunk.path, chunk.content
+          FROM dbo.vault_chunks AS chunk
+          WHERE chunk.path_hash IN (SELECT CONVERT(binary(32), value, 2) FROM OPENJSON(@hashes))
+          ORDER BY chunk.path, chunk.chunk_index;`));
+      return result.recordset.map(({ path, content }) => ({ path, content }));
     },
 
     async graphFiles(signal, paths) {

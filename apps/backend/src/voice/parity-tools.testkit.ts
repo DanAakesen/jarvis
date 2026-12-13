@@ -27,7 +27,7 @@ function createFakeVault(today: string): { vault: FakeVault; client: unknown; in
   const files: FakeVault['files'] = new Map();
   const writes: FakeVault['writes'] = [];
   const put = (path: string, content: string) => { const sha = shaOf(content); files.set(path, { content, sha }); return sha; };
-  put('Personal/Task inbox.md', `# Task inbox\n\n- [ ] Pay rent 📅 ${today}\n`);
+  put('Personal/Personal tasks.md', `# Personal tasks\n\n- [ ] Pay rent 📅 ${today}\n`);
   put('Personal/Ideas.md', '# Ideas\n\nA reading list for the winter.\n');
   const client = {
     async read(path: string) { const file = files.get(path); return file ? { path, sha: file.sha, content: file.content } : null; },
@@ -38,7 +38,7 @@ function createFakeVault(today: string): { vault: FakeVault; client: unknown; in
     },
     async tree() { return [...files].map(([path, file]) => ({ path, sha: file.sha, size: Buffer.byteLength(file.content) })); },
   };
-  const hits = (terms: readonly string[], limit: number) => [...files].filter(([path]) => !path.endsWith('Task inbox.md'))
+  const hits = (terms: readonly string[], limit: number) => [...files].filter(([path]) => !path.endsWith('Personal tasks.md'))
     .filter(([, file]) => terms.some(term => file.content.toLowerCase().includes(term.toLowerCase())))
     .slice(0, limit).map(([path, file]) => ({ path, heading: path.replace(/\.md$/u, ''), content: file.content, score: 1 }));
   const indexStore = {

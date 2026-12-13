@@ -1,16 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as pauseFor } from 'node:timers/promises';
 import type { ConversationStore } from '../../core/conversation-store.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { copenhagenDayStart } from '../../proactive/time.js';
 import { shouldRedact } from '../../vault/index.js';
 import type { MessageNeed, PiBrainRun } from '../turns.js';
 import type { PiActionCertainty } from '../../database/pi-action-receipts.js';
+import { isTransientSqlTransactionError } from '../../database/sql-error.js';
 import { boundedConfirmation } from '../action-outcome.js';
 import { safeProactiveNotificationBody, safeProactiveNotificationTitle } from '../../push/reply-notifications.js';
 
 /** An exact guard on how often the brain may speak on its own. Receipts of durable actions are not counted: they are mandatory. */
 export const MAX_BRAIN_MESSAGES_PER_DAY = 8;
 export const MAX_BRAIN_MESSAGE_CHARACTERS = 1_500;
+/** Runs of the message transaction for one send when SQL Server rolls it back for a passing reason (#2527). */
+export const MESSAGE_SAVE_ATTEMPTS = 3;
+const MESSAGE_SAVE_PAUSE_MS = [100, 400] as const;
 
 export class BrainCommsRefusal extends Error {
   /** `duplicate`: Dan already has exactly this today. Anything else is a refusal that may pass later. */
@@ -36,6 +41,8 @@ export interface BrainCommsOptions {
   /** Tells an open app to refresh its chat history. */
   readonly announce: () => void;
   readonly now: () => Date;
+  /** The wait between two runs of the message transaction. Tests pass an immediate one. */
+  readonly pause?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
 const hash = (text: string) => createHash('sha256').update(text.trim().replace(/\s+/gu, ' ').toLowerCase()).digest('hex');
@@ -131,6 +138,8 @@ function storeRefusal(error: unknown): BrainCommsRefusal | undefined {
 }
 
 export interface BrainCommsSend {
+  /** A check-in with receipts and its plain fallback share the same atomic delivery key. */
+  readonly checkInText?: string;
   readonly text: string;
   readonly notificationTitle?: string;
   /** The lock-screen body. Without it a push shows the message text itself; a receipt always sets a generic one. */
@@ -144,6 +153,8 @@ export interface BrainCommsSend {
   readonly actionClaimToken?: string;
   /** A durable-action receipt is mandatory and idempotent per wake, so it is not blocked by the digest quota or counted in it. */
   readonly actionReceipt?: boolean;
+  /** A server notice keyed by the resume event. It still counts toward the daily limit. */
+  readonly unfinishedAction?: boolean;
   /** The message is always stored. `push: false` sends no push; otherwise the push is queued at once, at any hour. */
   readonly delivery?: { readonly push: boolean };
   /** What the message asks of Dan, recorded on the run so a wake's messages can be counted by it (#2412). */
@@ -171,15 +182,29 @@ export function createBrainComms(options: BrainCommsOptions) {
     if (shouldRedact(text)) throw new BrainCommsRefusal('Secrets and credentials are never sent. Nothing was sent.');
     // Owner subscriptions have stable event IDs. A replay or updated wording must reuse the receipt.
     const subscription = /^(?:azure-cost:\d{4}-\d{2}-\d{2}|tibo-reset:[1-9]\d{0,19})$/u.test(run.runId);
+    const legacyNotice = /^legacy-tasks:(?:Personal|Work)$/u.test(run.runId);
     const watchFinding = /^x-watch-finding:[0-9a-f]{32}$/u.test(run.runId);
     // A receipt message is identified by its run and exact action set: a retry reuses it, a later group of the same run is a new message.
     const actionSet = [...new Set((input.actionIds ?? []).map(id => id.toLowerCase()))].sort().join(',');
-    const textHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : text);
+    const messageHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : input.checkInText?.trim() ?? text);
     const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
       ...entry,
       origin: entry.origin ?? 'event',
       materialHash: entry.materialHash ?? null,
     }));
+    // Use the ordinary atomic run/hash receipt. A paraphrase next week still refers to the same uncertainty.
+    const subjects = evidence.map(entry => {
+      const basis = entry.ref ? run.basis?.get(entry.ref) : undefined;
+      return [entry.source, basis?.identity ?? entry.identity ?? entry.ref,
+        basis?.version ?? entry.materialHash ?? entry.ref] as const;
+    });
+    const main = subjects.find(([source]) => source === 'mail') ?? subjects[0];
+    const doubt = input.needs === 'unsure' && main?.[1] && !watchFinding && !input.actionIds?.length
+      ? createHash('sha256').update(JSON.stringify(['unsure', ...main])).digest('hex') : undefined;
+    // pi_message.run_id is char(36). A watch finding's run name is 48 characters, so it is stored in a 36-character form that keeps the
+    // whole finding id (#2527); its text hash still comes from the full name.
+    const runId = doubt ? 'doubt:' + doubt.slice(0, 30) : watchFinding ? 'xwf:' + run.runId.slice('x-watch-finding:'.length) : run.runId;
+    const textHash = input.unfinishedAction ? hash('unfinished:' + run.runId) : doubt ?? messageHash;
     if (!options.conversations.addProactiveMessage) {
       throw new BrainCommsRefusal('The chat continuation ledger is unavailable, so nothing was sent.');
     }
@@ -210,15 +235,16 @@ export function createBrainComms(options: BrainCommsOptions) {
         ...(notificationBody === undefined ? {} : { notificationBody }),
       };
     {
-      const atomic = await options.conversations.addProactiveMessage({
+      type Save = NonNullable<BrainCommsOptions['conversations']['addProactiveMessage']>;
+      const pause = options.pause ?? ((ms: number, wait: AbortSignal) => pauseFor(ms, undefined, { signal: wait }));
+      const saveInput = {
         signal,
         sessionId: session.id,
         text,
         model: 'pi',
         language: session.language,
         ownerObjectId: options.ownerObjectId,
-        runId: run.runId,
-        textHash,
+        runId, textHash,
         evidence,
         followUpIds: input.followUpIds ?? [],
         ...(input.actionIds?.length ? {
@@ -237,8 +263,22 @@ export function createBrainComms(options: BrainCommsOptions) {
         ...(input.actionReceipt ? { actionReceipt: true } : {}),
         at,
         dayStart: copenhagenDayStart(at),
-        maxMessages: subscription || input.actionReceipt ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
-      }).catch((error: unknown) => { throw storeRefusal(error) ?? error; });
+        maxMessages: subscription || legacyNotice || input.actionReceipt ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
+      } satisfies Parameters<Save>[0];
+      // The store runs the whole message transaction and rolls it back on any error, so running it again is a fresh attempt. Its first
+      // read finds the run and text hash receipt of an attempt that did commit, so a retry never stores the message twice.
+      let atomic: Awaited<ReturnType<Save>>;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          atomic = await options.conversations.addProactiveMessage(saveInput);
+          break;
+        } catch (error) {
+          const refusal = storeRefusal(error);
+          if (refusal) throw refusal;
+          if (attempt >= MESSAGE_SAVE_ATTEMPTS || signal.aborted || !isTransientSqlTransactionError(error)) throw error;
+          await pause(MESSAGE_SAVE_PAUSE_MS[attempt - 1] ?? MESSAGE_SAVE_PAUSE_MS.at(-1)!, signal);
+        }
+      }
       if (atomic.status === 'daily_limit') {
         throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`, 'daily_limit');
       }

@@ -36,7 +36,7 @@ export function createFakeBrowserPlanner(): BrowserJevPlanner {
 
 export const fakeBrowserTextModel: BrowserTextModel = {
   async generateText() { return 'conformance text'; },
-  async verifyCompletion() { return true; },
+  async verifyCompletion() { return { status: 'complete' }; },
 };
 
 /**

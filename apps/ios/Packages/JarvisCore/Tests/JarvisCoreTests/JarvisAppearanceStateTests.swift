@@ -62,7 +62,7 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertEqual(fields["gradient"], .integer(30))
         let blue = try XCTUnwrap(JarvisThemeLibrary.selectionFields("blue", themes: []))
         XCTAssertEqual(blue, ["theme-id": .string("blue"), "accent": .string("#629DFD"),
-                              "accent-secondary": .string("#FFB45C"), "app-icon": .string("blue")])
+                              "accent-secondary": .string("#FFB45C")])
         XCTAssertNil(JarvisThemeLibrary.selectionFields("missing", themes: themes))
     }
 
@@ -79,11 +79,13 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertEqual(JarvisThemeLibrary.selectionFields("red", themes: original)?["accent"], .string("#F66E5D"))
     }
 
-    func testVioletReadsAsBlueAndBlueIsWritten() throws {
-        XCTAssertEqual(JarvisThemeLibrary.normalizedIcon("violet"), "blue")
-        XCTAssertEqual(JarvisThemeLibrary.iconSetting(.blue), "blue")
+    func testSavedThemeIconIsKeptButNeverApplied() throws {
+        // One app icon: a theme saved by an older build keeps its `app-icon` in the list, and selecting it writes none.
         let themes = JarvisThemeLibrary.themes(.array([theme("theme-1", accent: "#334455", extra: ["app-icon": .string("violet")])]))
-        XCTAssertEqual(JarvisThemeLibrary.selectionFields("theme-1", themes: themes)?["app-icon"], .string("blue"))
+        XCTAssertEqual(themes.first?.values["app-icon"], .string("violet"))
+        let fields = try XCTUnwrap(JarvisThemeLibrary.selectionFields("theme-1", themes: themes))
+        XCTAssertNil(fields["app-icon"])
+        XCTAssertEqual(fields["accent"], .string("#334455"))
         for (key, value): (String, JarvisSettingsValue) in [
             ("app-icon", .string("blue")), ("density", .string("spacious")), ("glow", .number(0.4)),
             ("background", .string("daylight-studio")), ("theme-id", .string("orange")), ("theme-id", .null),
@@ -144,5 +146,31 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertTrue(JarvisSettingsClientError.httpStatus(422).isRefusal)
         XCTAssertFalse(JarvisSettingsClientError.httpStatus(503).isRefusal)
         XCTAssertFalse(JarvisSettingsClientError.offline.isRefusal)
+    }
+
+    /// #2455: Glass and Glow tune what floats over the page (the bottom backdrop, the bars, the More wheel and its
+    /// light), but never below a legibility floor, whatever the saved value.
+    func testGlassAndGlowTuneFloatingLayersOnlyAboveTheirFloors() {
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: 0.48, floor: 0.8), 0.88, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: 1, floor: 0.8), 0.8, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: 0, floor: 0.8), 1, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: .nan, floor: 0.8), 0.88, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.glowLevel(0, floor: 0.6), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.glowLevel(-2, floor: 0.6), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.glowLevel(1, floor: 0.6), 1, accuracy: 0.0001)
+    }
+
+    /// Only the Calendar grid's roles go under the 12 pt floor, and they keep their order (#2455).
+    func testOnlyTheCalendarGridIsUnderTheReadableFloor() {
+        let watch: Set<JarvisDesignTokens.TypeRole> = [.watchNum, .watchTitle, .watchBody, .watchCaption, .watchSmall]
+        for role in JarvisDesignTokens.TypeRole.allCases where !watch.contains(role) {
+            let size = JarvisDesignTokens.typeStyle(role).size
+            if JarvisDesignTokens.denseGridRoles.contains(role) {
+                XCTAssertLessThan(size, JarvisDesignTokens.minimumReadableSize, "\(role)")
+            } else {
+                XCTAssertGreaterThanOrEqual(size, JarvisDesignTokens.minimumReadableSize, "\(role)")
+            }
+        }
+        XCTAssertGreaterThan(JarvisDesignTokens.typeStyle(.event).size, JarvisDesignTokens.typeStyle(.gridLabel).size)
     }
 }

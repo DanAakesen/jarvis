@@ -166,6 +166,8 @@ describe('Personal Memory', () => {
     }, ownerRequest('42'), AbortSignal.timeout(1_000));
 
     expect(result).toMatchObject({ id: '1', changed: true });
+    expect(tool(module, 'memory_remember').receipt!.changed(result as Record<string, unknown>, {}))
+      .toBe('I saved the memory "preference" to your Personal Memory.');
     expect(fixture.writes[0]).toMatchObject({ source: { kind: 'conversation', messageId: '42' } });
     expect(automatic).not.toHaveBeenCalled();
   });

@@ -1,3 +1,4 @@
+import { picturePath } from './watch/picture.js';
 import type { FastifyRequest } from 'fastify';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { isPiDispatch } from '../core/pi-authority.js';
@@ -57,7 +58,7 @@ export function createPiAreaTools(area: Pick<PiAreaStore, 'list' | 'read'>, owne
         }
         try {
           const files = await area.list(value.area as typeof PI_AREAS[number], signal, { closed: value.closed === true });
-          const ordered = [...files].sort((a, b) => b.path.localeCompare(a.path));
+          const ordered = files.filter(f => f.path !== picturePath).sort((a, b) => b.path.localeCompare(a.path));
           const offset = typeof value.offset === 'number' ? value.offset : 0;
           const limit = typeof value.limit === 'number' ? value.limit : defaultPageSize;
           const paths = ordered.slice(offset, offset + limit).map(({ path }) => path);
@@ -90,7 +91,7 @@ export function createPiAreaTools(area: Pick<PiAreaStore, 'list' | 'read'>, owne
       execute: async (value: unknown, request: FastifyRequest, signal: AbortSignal) => {
         authorize(request, ownerObjectId);
         if (!isRecord(value) || Object.keys(value).some(key => key !== 'path' && key !== 'offset' && key !== 'limit') ||
-            typeof value.path !== 'string' || !isPiPath(value.path) || value.path === MANAGED_VAULT_MAP_PATH ||
+            typeof value.path !== 'string' || !isPiPath(value.path) || value.path.toLowerCase() === picturePath.toLowerCase() || value.path === MANAGED_VAULT_MAP_PATH ||
             (value.offset !== undefined && (!Number.isInteger(value.offset) || Number(value.offset) < 0 || Number(value.offset) > 256_000)) ||
             (value.limit !== undefined && (!Number.isInteger(value.limit) || Number(value.limit) < 1 || Number(value.limit) > maxReadPageCharacters))) {
           throw new ToolRefusal('Supply an exact PI record path from pi_notes_list.');

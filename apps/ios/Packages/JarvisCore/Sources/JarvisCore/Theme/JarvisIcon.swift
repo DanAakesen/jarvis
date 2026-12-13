@@ -54,6 +54,7 @@ public enum JarvisIconName: String, Sendable, CaseIterable {
     case squareGrid2x2 = "square.grid.2x2"
     case wifiSlash = "wifi.slash"
     case waveform
+    case waveformBadgePlus = "waveform.badge.plus"
     case xmark
     case xmarkOctagonFill = "xmark.octagon.fill"
     case clock

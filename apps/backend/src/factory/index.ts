@@ -49,7 +49,7 @@ import {
   startIssueTask,
   validateIssueDraft,
 } from './issues.js';
-import { registerFactoryBoardRoute } from './board.js';
+import { enrichTasksWithIssueLabels, registerFactoryBoardRoute } from './board.js';
 import { registerFactoryCleanupRoute } from './cleanup.js';
 
 const maxSqlBigInt = 9_223_372_036_854_775_807n;
@@ -369,7 +369,8 @@ export const factoryModule: BackendModule = {
         limit: query.limit ?? 50,
         offset: query.offset ?? 0,
       };
-      return sendBounded(reply, { tasks: await store.list(filters), limit: filters.limit, offset: filters.offset });
+      const tasks = await enrichTasksWithIssueLabels(app, await store.list(filters), request.log);
+      return sendBounded(reply, { tasks, limit: filters.limit, offset: filters.offset });
     });
 
     app.get<{ Params: { id: string }; Querystring: TaskDetailQuery }>('/factory/tasks/:id', {
@@ -390,7 +391,8 @@ export const factoryModule: BackendModule = {
       if (!isSqlBigInt(request.params.id)) return reply.code(400).send({ error: 'Invalid task ID' });
       const detail = await store.get(request.params.id, request.query.eventLimit ?? 100, request.query.eventOffset ?? 0);
       if (!detail) return reply.code(404).send({ error: 'Task not found' });
-      return sendBounded(reply, detail);
+      const [enriched] = await enrichTasksWithIssueLabels(app, [detail], request.log);
+      return sendBounded(reply, enriched ?? detail);
     });
 
     app.get<{ Params: { id: string } }>('/factory/tasks/:id/status', {

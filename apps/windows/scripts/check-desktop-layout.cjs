@@ -13,7 +13,10 @@ void app.whenReady().then(async()=>{
  const win=new BrowserWindow({width:1280,height:840,useContentSize:true,show:false,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true}});
  const wc=win.webContents;
  wc.setFrameRate(30);
- await win.loadFile(join(__dirname,`../release/Jarvis-win32-${require('./windows-arch.cjs')()}/resources/app.asar/dist/index.html`));
+ // Use a fresh renderer build when testing changes without creating an installer.
+ const bundle=process.argv.includes("--dist") ? join(__dirname,"../dist") :
+   join(__dirname,`../release/Jarvis-win32-${require('./windows-arch.cjs')()}/resources/app.asar/dist`);
+ await win.loadFile(join(bundle,"index.html"));
  async function run(fn,arg){
    try{return await wc.executeJavaScript('('+fn.toString()+')('+JSON.stringify(arg)+')');}
    catch(error){throw new Error('Renderer check failed in '+fn,{cause:error});}

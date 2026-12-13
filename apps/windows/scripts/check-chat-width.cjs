@@ -19,7 +19,7 @@ void app.whenReady().then(async()=>{
  "The release notes are ready. I grouped the changes by feature so you can work through them in the walkthrough. The calendar and navigation updates are first.\\n\\n| Area | Change | Review |\\n| --- | --- | --- |\\n| Calendar | Drag to reschedule | Check the new date |\\n| Notes | Inline editing | Review a pinned note |":
  "Can you summarize the changes for the walkthrough?"})));
  sampleConversation.messages[11].text+="\\n\\n[Report](https://one.example/report) and [Changelog](https://two.example/changes)";
- sampleConversation.messages[11].toolCalls=[{id:"lookup",tool:"search_web",outcome:"ok"},{id:"open",tool:"browser_do",outcome:"error",status:"opened_unverified"}];
+ sampleConversation.messages[11].toolCalls=[{id:"lookup",tool:"search_web",outcome:"ok"},{id:"open",tool:"browser_do",outcome:"ok",status:"opened_unverified"}];
  sampleConversation.messages[11].blocks=[{version:1,id:'5d0b2f9e-3c1a-4d57-8a5b-0f7f0b6a9c11',type:'view',
    title:'Release checks',source:{label:'Jarvis',issuedAt:new Date().toISOString()},summary:'Review progress.',
    data:{view:{version:1,renderer:'table',title:'Release checks',source:{id:'now',status:'complete'},

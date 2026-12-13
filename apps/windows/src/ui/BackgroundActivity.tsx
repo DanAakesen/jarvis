@@ -55,8 +55,7 @@ export function Suggestions({account,create,discuss}:{account:string|null;create
     if(busy)return;
     setBusy(true);setError("");
     try{
-      const until=new Date();until.setDate(until.getDate()+1);until.setHours(9,0,0,0);
-      await api?.workspace("findingFeedback",{id,action,...(action==="snooze"?{snoozeUntil:until.toISOString()}:{})});
+      await api?.workspace("findingFeedback",{id,action,...(action==="snooze"?{preset:"tomorrow"}:{})});
       report.refresh();
     }catch(e){setError(e instanceof Error?e.message:"Could not update this suggestion.");}
     finally{setBusy(false);}

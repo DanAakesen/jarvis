@@ -4,6 +4,9 @@ import SwiftUI
 import WidgetKit
 
 /// Colours for widget content. They come from the shared design palette, so a widget follows the theme chosen in the app.
+/// Home Screen widget text is drawn in `ink` only: the muted and faint inks read as grey on the widget surface and on
+/// the system glass of a tinted or clear Home Screen (build 188). Hierarchy is size and weight; colour stays for the
+/// accent, the status and the up and down deltas.
 /// The palette is read from the App Group each time, so a Live Activity that stays on screen picks up a new theme.
 enum JarvisWidgetTone {
     private final class Cache: @unchecked Sendable {
@@ -89,18 +92,34 @@ enum JarvisWidgetType {
     }
 }
 
+extension EnvironmentValues {
+    /// How the system shows the Home Screen widget around this view; set once by the shared widget treatment.
+    /// Live Activities and Lock Screen widgets never set it and stay `.standard`.
+    @Entry var jarvisWidgetPresentation: JarvisWidgetPresentation = .standard
+}
+
 /// The Jarvis mark, drawn from the approved logo. The image set switches with the appearance.
+/// The filament is thin and mostly translucent, which reads as a glow on the agreed surface but nearly vanishes when
+/// the system tints the widget. Tinted, the mark takes the accent from its own outline and is laid three times over,
+/// so the same drawing shows at the strength of the text.
 struct JarvisWidgetMark: View {
     var size: CGFloat
+    @Environment(\.jarvisWidgetPresentation) private var presentation
 
     var body: some View {
-        Image("JarvisMark")
-            .resizable()
-            .widgetAccentedRenderingMode(.accentedDesaturated)
-            .scaledToFit()
-            .frame(width: size, height: size)
-            .widgetAccentable()
-            .accessibilityHidden(true)
+        ZStack {
+            ForEach(0..<(presentation.isTinted ? 3 : 1), id: \.self) { _ in
+                Image("JarvisMark")
+                    .resizable()
+                    .widgetAccentedRenderingMode(
+                        presentation.isTinted ? WidgetAccentedRenderingMode.accented : .accentedDesaturated
+                    )
+                    .scaledToFit()
+            }
+        }
+        .frame(width: size, height: size)
+        .widgetAccentable()
+        .accessibilityHidden(true)
     }
 }
 
@@ -126,7 +145,7 @@ struct JarvisWidgetHeader: View {
             JarvisWidgetMark(size: 15)
             Text(title)
                 .font(JarvisWidgetType.text(11.5, .semibold))
-                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .foregroundStyle(JarvisWidgetTone.ink)
                 .lineLimit(1)
                 .padding(.leading, 5)
             Spacer(minLength: 6)
@@ -134,7 +153,7 @@ struct JarvisWidgetHeader: View {
                 // The line on the right is the news; it always shows in full and the title gives way.
                 trailing
                     .font(JarvisWidgetType.text(11.5))
-                    .foregroundStyle(trailingIsAccent ? JarvisWidgetTone.accent : JarvisWidgetTone.inkFaint)
+                    .foregroundStyle(trailingIsAccent ? JarvisWidgetTone.accent : JarvisWidgetTone.ink)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
@@ -158,7 +177,7 @@ struct JarvisWidgetFooter: View {
     var body: some View {
         Text(text)
             .font(JarvisWidgetType.text(11.5))
-            .foregroundStyle(JarvisWidgetTone.inkFaint)
+            .foregroundStyle(JarvisWidgetTone.ink)
             .lineLimit(1)
             .minimumScaleFactor(0.85)
     }
@@ -177,7 +196,7 @@ struct JarvisWidgetEventRow: View {
             Text(time)
                 .font(JarvisWidgetType.text(12))
                 .monospacedDigit()
-                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .foregroundStyle(JarvisWidgetTone.ink)
                 .frame(width: 36, alignment: .leading)
             Capsule().fill(JarvisWidgetTone.calendar(slot: slot)).frame(width: 3, height: 14)
                 .accessibilityHidden(true)
@@ -211,7 +230,7 @@ struct JarvisWidgetTaskRow: View {
                 Text(trailing)
                     .font(JarvisWidgetType.text(11))
                     .monospacedDigit()
-                    .foregroundStyle(late ? JarvisWidgetTone.critical : JarvisWidgetTone.inkFaint)
+                    .foregroundStyle(late ? JarvisWidgetTone.critical : JarvisWidgetTone.ink)
                     .lineLimit(1)
             }
         }
@@ -224,17 +243,37 @@ struct JarvisWidgetPill: View {
     let icon: JarvisIconName?
     let title: String?
     var isPrimary = false
+    @Environment(\.jarvisWidgetPresentation) private var presentation
 
     var body: some View {
+        let tone = JarvisWidgetControlTone(isPrimary: isPrimary, presentation: presentation)
         HStack(spacing: 6) {
             if let icon { JarvisIcon(icon).font(JarvisWidgetType.text(14, .semibold)) }
             if let title { Text(title).font(JarvisWidgetType.text(13.5, .semibold)) }
         }
-        .foregroundStyle(isPrimary ? JarvisWidgetTone.onAccent : JarvisWidgetTone.ink)
+        .foregroundStyle(tone.label)
         .frame(maxWidth: title == nil ? 38 : .infinity)
         .frame(height: 34)
-        .background(isPrimary ? JarvisWidgetTone.accent : JarvisWidgetTone.fillControl, in: Capsule())
+        .background(tone.fill, in: Capsule())
         .widgetAccentable(isPrimary)
+    }
+}
+
+/// The label and fill of a widget control. In full colour: the label on the accent, or ink on the quiet control fill.
+/// Tinted, the system draws a control's fill and label in one tint, so a solid fill would hide the label: the label
+/// stays opaque ink and the fill becomes a translucent ink, stronger for the main action.
+struct JarvisWidgetControlTone {
+    let label: Color
+    let fill: Color
+
+    init(isPrimary: Bool, presentation: JarvisWidgetPresentation) {
+        if presentation.isTinted {
+            label = JarvisWidgetTone.ink
+            fill = JarvisWidgetTone.ink.opacity(isPrimary ? 0.3 : 0.16)
+        } else {
+            label = isPrimary ? JarvisWidgetTone.onAccent : JarvisWidgetTone.ink
+            fill = isPrimary ? JarvisWidgetTone.accent : JarvisWidgetTone.fillControl
+        }
     }
 }
 
@@ -243,13 +282,15 @@ struct JarvisWidgetRoundIcon: View {
     let icon: JarvisIconName
     var isPrimary = false
     var size: CGFloat = 30
+    @Environment(\.jarvisWidgetPresentation) private var presentation
 
     var body: some View {
+        let tone = JarvisWidgetControlTone(isPrimary: isPrimary, presentation: presentation)
         JarvisIcon(icon)
             .font(JarvisWidgetType.text(size * 0.42, .semibold))
-            .foregroundStyle(isPrimary ? JarvisWidgetTone.onAccent : JarvisWidgetTone.ink)
+            .foregroundStyle(tone.label)
             .frame(width: size, height: size)
-            .background(isPrimary ? JarvisWidgetTone.accent : JarvisWidgetTone.fillControl, in: Circle())
+            .background(tone.fill, in: Circle())
             .widgetAccentable(isPrimary)
     }
 }
@@ -300,13 +341,14 @@ struct JarvisWidgetSparkline: View {
     }
 }
 
-/// The widget's own deep link: a button that opens one app page and does nothing else.
+/// The widget's own deep link: a target that opens one app page and does nothing else. A `Link`, as Apple documents
+/// for several targets in a small or larger widget; the app gets the URL in `onOpenURL` like the widget's own tap.
+/// (A `Button` with `OpenURLIntent` did nothing on a device, build 188: that intent opens only universal links.)
 struct JarvisWidgetOpenButton<Label: View>: View {
     let topic: JarvisWidgetTopic
     @ViewBuilder let label: Label
 
     var body: some View {
-        Button(intent: OpenURLIntent(JarvisWidgetLink.url(for: topic))) { label }
-            .buttonStyle(.plain)
+        Link(destination: JarvisWidgetLink.url(for: topic)) { label }
     }
 }

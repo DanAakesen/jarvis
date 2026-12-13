@@ -88,6 +88,7 @@ interface ToolCallRow {
   outcome: 'ok' | 'refused' | 'error';
   task_id: string | null;
   artifact_id: string | null;
+  status: string | null;
 }
 
 function sessionFromRow(row: SessionRow): ConversationSession {
@@ -504,6 +505,9 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       if (Array.isArray(input.evidence) && input.evidence.some(entry => entry.label.length > 400)) {
         throw new TypeError('Invalid proactive evidence label');
       }
+      // pi_message.run_id is char(36). SQL Server refuses a longer parameter as a malformed request, which says nothing about the
+      // cause (#2527), so the store names it before any SQL runs.
+      if (input.runId.length < 1 || input.runId.length > 36) throw new TypeError('Invalid proactive run id');
       const delivery = input.replyNotification;
       if (delivery &&
           (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
@@ -545,6 +549,15 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
           WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id IS NULL
             AND (@claim IS NULL OR receipt.lease_owner = @claim);
+          -- No credit for an intent, a partial journey, a different change in this wake or a rolled-back message.
+          UPDATE e SET processed_at = SYSUTCDATETIME(), claimed_until = NULL, batch_id = TRY_CONVERT(uniqueidentifier, @run),
+            outcome = CASE WHEN JSON_VALUE(CASE WHEN ISJSON(e.detail_json) = 1 THEN e.detail_json ELSE N'{}' END, '$.digest') = N'true'
+              THEN N'digest sent outreach' ELSE N'background_outreach:sent' END
+          FROM dbo.pi_action_receipts AS receipt
+          INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
+          INNER JOIN dbo.proactive_events AS e ON e.owner_object_id = receipt.owner_object_id AND e.id = receipt.source_event_id
+          WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id = @message
+            AND receipt.certainty = 'confirmed' AND (e.processed_at IS NULL OR e.outcome = N'report pending');
           -- A recovery write must end with every id inside this message: newly covered, or covered by an earlier write of the same message.
           IF @claim IS NOT NULL AND @expected <> (
             SELECT COUNT(*) FROM dbo.pi_action_receipts AS receipt
@@ -574,7 +587,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           WHERE receipt.owner_object_id = @owner
             AND receipt.run_id = @run AND receipt.text_hash = @hash;
 
-          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%' AND action_receipt = 0 THEN 1 END) AS sent_today,
+          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%'
+            AND run_id NOT LIKE N'legacy-tasks:%' AND action_receipt = 0 THEN 1 END) AS sent_today,
             MAX(CASE WHEN text_hash = @hash THEN 1 ELSE 0 END) AS duplicate_today
           FROM dbo.pi_message
           WHERE owner_object_id = @owner AND at >= @dayStart;
@@ -917,7 +931,11 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             CONVERT(varchar(20), tc.task_id) AS task_id,
             CASE WHEN tc.tool = N'image_generation' AND tc.outcome = N'ok'
               THEN TRY_CONVERT(varchar(36), TRY_CONVERT(uniqueidentifier, JSON_VALUE(tc.result, '$.artifactId')))
-              ELSE NULL END AS artifact_id
+              ELSE NULL END AS artifact_id,
+            CASE WHEN tc.tool IN (N'browser_do', N'browser_do_shared') AND tc.outcome = N'ok'
+              AND JSON_VALUE(tc.result, '$.status') = N'opened_unverified'
+              THEN N'opened_unverified'
+              ELSE NULL END AS status
           FROM dbo.tool_calls AS tc
           INNER JOIN @history AS h ON h.id = tc.message_id
           ORDER BY tc.message_id, tc.id;
@@ -952,6 +970,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           outcome: call.outcome,
           taskId: call.task_id,
           ...(artifactId === undefined ? {} : { artifactId }),
+          ...(call.status === 'opened_unverified' ? { status: 'opened_unverified' as const } : {}),
         });
         callsByMessage.set(call.message_id, calls);
       }

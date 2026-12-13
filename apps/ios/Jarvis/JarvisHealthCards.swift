@@ -427,7 +427,7 @@ struct JarvisHealthCards<Lifts: View>: View {
     }
 }
 
-private struct JarvisMealCamera: UIViewControllerRepresentable {
+struct JarvisMealCamera: UIViewControllerRepresentable {
     let captured: (Data?) -> Void
     let failed: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }

@@ -133,10 +133,13 @@ struct JarvisChatScreen: View {
         JarvisChatLocalization.string(key, language: appLanguage)
     }
 
+    /// The conversation, the composer and the page chrome are separate types (#2454): one type for all of Chat came
+    /// close to the size that overflowed the phone's main-thread stack on other pages.
     private var layout: some View {
         conversation
+        .jarvisTypeBoundary()
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            composer
+            composer.jarvisTypeBoundary()
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -202,6 +205,7 @@ struct JarvisChatScreen: View {
 
     private var attachmentPickers: some View {
         layout
+        .jarvisTypeBoundary()
         .fileImporter(
             isPresented: $fileImporterPresented,
             allowedContentTypes: [.item],
@@ -376,6 +380,9 @@ struct JarvisChatScreen: View {
                                 completedTools(row.unansweredTools, messageID: "unanswered-\(row.id)")
                             }
                         }
+                        // The messages are their own type (#2454): inside the transcript's type they made the
+                        // conversation too large to build safely on the phone. Erased once, as a list, never per row.
+                        .jarvisTypeBoundary()
                         if model.isSending || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
                             JarvisThemeVStack(alignment: .leading, spacing: .small) {
                                 if model.isSending, let startedAt = model.turnStartedAt {
@@ -403,6 +410,7 @@ struct JarvisChatScreen: View {
                                     .accessibilityIdentifier("chat.tools.live")
                                 }
                             }
+                            .jarvisTypeBoundary()
                         }
                     }
                     .jarvisPadding(.horizontal, .large)

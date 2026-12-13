@@ -3,11 +3,10 @@ import {
   isBackgroundJob,
   isBackgroundJobDetails,
   isBackgroundJobStep,
-  researchDepths,
+  backgroundJobKinds,
   type BackgroundJob,
   type BackgroundJobDetails,
   type BackgroundJobStep,
-  type ResearchDepth,
 } from '@jarvis/contracts';
 
 const retentionDays = 30;
@@ -26,8 +25,6 @@ interface BackgroundJobRow {
   updated_at: Date | string;
   result_workspace_item_id?: string | null;
   result_delivery_status?: BackgroundJob['resultDelivery'] | null;
-  retry_input?: string | null;
-  retry_job_id?: string | null;
 }
 
 interface BackgroundJobStepRow {
@@ -38,22 +35,16 @@ interface BackgroundJobStepRow {
   updated_at: Date | string;
 }
 
-export interface ResearchJobRetryInput {
-  topic: string;
-  depth: ResearchDepth;
-}
-
 export interface StoredBackgroundJobDetails {
   details: BackgroundJobDetails;
-  retryInput?: ResearchJobRetryInput;
 }
 
 export interface BackgroundJobStore {
   listVisible?(ownerObjectId: string): Promise<BackgroundJob[]>;
   listDismissed?(ownerObjectId: string): Promise<string[]>;
   dismiss?(ownerObjectId: string, jobIds?: readonly string[], skipRunning?: boolean): Promise<BackgroundJobDismissalResult>;
-  recentFailures?(from: Date, to: Date, signal: AbortSignal): Promise<{ count: number; retryable: boolean }>;
-  create(job: BackgroundJob, retryInput?: ResearchJobRetryInput, retryOf?: string): Promise<boolean>;
+  recentFailures?(from: Date, to: Date, signal: AbortSignal): Promise<{ count: number }>;
+  create(job: BackgroundJob): Promise<void>;
   update(job: BackgroundJob): Promise<BackgroundJob | null>;
   updateResultDelivery(jobId: string, resultDelivery: NonNullable<BackgroundJob['resultDelivery']>): Promise<BackgroundJob | null>;
   list(): Promise<BackgroundJob[]>;
@@ -70,7 +61,7 @@ export interface BackgroundJobDismissalResult {
 function mapJob(row: BackgroundJobRow): BackgroundJob {
   const hasResultId = row.result_workspace_item_id != null;
   const hasResultDelivery = row.result_delivery_status != null;
-  if (hasResultId !== hasResultDelivery) throw new Error('Stored research result reference is incomplete');
+  if (hasResultId !== hasResultDelivery) throw new Error('Stored job result reference is incomplete');
   const resultFields = row.result_workspace_item_id != null && row.result_delivery_status != null
     ? { resultId: row.result_workspace_item_id, resultDelivery: row.result_delivery_status }
     : {};
@@ -91,7 +82,7 @@ function mapJob(row: BackgroundJobRow): BackgroundJob {
   return job;
 }
 
-function addJobInputs(request: sql.Request, job: BackgroundJob, retryInput?: ResearchJobRetryInput): sql.Request {
+function addJobInputs(request: sql.Request, job: BackgroundJob): sql.Request {
   return request
     .input('jobId', sql.NVarChar(36), job.jobId.toLowerCase())
     .input('kind', sql.NVarChar(16), job.kind)
@@ -104,23 +95,7 @@ function addJobInputs(request: sql.Request, job: BackgroundJob, retryInput?: Res
     .input('resultWorkspaceItemId', sql.NVarChar(80), job.resultId ?? null)
     .input('resultDeliveryStatus', sql.NVarChar(16), job.resultDelivery ?? null)
     .input('startedAt', sql.DateTime2(7), new Date(job.startedAt))
-    .input('updatedAt', sql.DateTime2(7), new Date(job.updatedAt))
-    .input('retryInput', sql.NVarChar(sql.MAX), retryInput ? JSON.stringify(retryInput) : null);
-}
-
-function parseRetryInput(value: string | null | undefined): ResearchJobRetryInput | undefined {
-  if (!value) return undefined;
-  try {
-    const input: unknown = JSON.parse(value);
-    if (typeof input !== 'object' || input === null || Array.isArray(input)) return undefined;
-    const record = input as Record<string, unknown>;
-    if (Object.keys(record).some((key) => !['topic', 'depth'].includes(key)) ||
-        typeof record.topic !== 'string' || !record.topic.trim() || record.topic.length > 2_000 ||
-        typeof record.depth !== 'string' || !researchDepths.includes(record.depth as ResearchDepth)) return undefined;
-    return { topic: record.topic, depth: record.depth as ResearchDepth };
-  } catch {
-    return undefined;
-  }
+    .input('updatedAt', sql.DateTime2(7), new Date(job.updatedAt));
 }
 
 function mapStep(row: BackgroundJobStepRow): BackgroundJobStep {
@@ -235,47 +210,19 @@ export function createBackgroundJobStore(pool: sql.ConnectionPool): BackgroundJo
         throw error;
       }
     },
-    async create(job, retryInput, retryOf) {
-      if (!isBackgroundJob(job)) throw new TypeError('Invalid background job');
-      if (retryOf && (!retryInput || job.kind !== 'research')) {
-        throw new TypeError('A retry needs its saved research input');
-      }
-      if (retryInput && (job.kind !== 'research' || !retryInput.topic.trim() ||
-          retryInput.topic.length > 2_000 || !researchDepths.includes(retryInput.depth))) {
-        throw new TypeError('Invalid research retry input');
-      }
+    async create(job) {
+      if (!isBackgroundJob(job) || !backgroundJobKinds.some(kind => kind === job.kind)) throw new TypeError('Invalid background job');
       await pruneJobs(pool);
       const transaction = new sql.Transaction(pool);
       await transaction.begin();
       try {
-        let persistedRetryInput = retryInput;
-        if (retryOf) {
-          if (retryOf.toLowerCase() === job.jobId.toLowerCase()) throw new TypeError('A research job cannot retry itself');
-          const { recordset } = await new sql.Request(transaction)
-            .input('retryOf', sql.NVarChar(36), retryOf.toLowerCase())
-            .input('retryJobId', sql.NVarChar(36), job.jobId.toLowerCase())
-            .query<{ retry_input: string }>(`DECLARE @updated TABLE (job_id nvarchar(36) COLLATE Latin1_General_100_BIN2 NOT NULL);
-              UPDATE dbo.background_jobs SET retry_job_id = @retryJobId
-                OUTPUT INSERTED.job_id INTO @updated
-                WHERE job_id = @retryOf AND kind = N'research' AND status = N'failed'
-                  AND retry_input IS NOT NULL AND retry_job_id IS NULL;
-              SELECT job.retry_input FROM dbo.background_jobs AS job
-                INNER JOIN @updated AS updated ON updated.job_id = job.job_id;`);
-          const storedRetryInput = recordset[0] ? parseRetryInput(recordset[0].retry_input) : undefined;
-          if (recordset.length !== 1 || !storedRetryInput) {
-            await transaction.rollback();
-            return false;
-          }
-          persistedRetryInput = storedRetryInput;
-        }
-        await addJobInputs(new sql.Request(transaction), job, persistedRetryInput).query(`INSERT dbo.background_jobs
+        await addJobInputs(new sql.Request(transaction), job).query(`INSERT dbo.background_jobs
           (job_id, kind, title, status, step, steps, detail, view_id, result_workspace_item_id, result_delivery_status,
-            started_at, updated_at, retry_input)
+            started_at, updated_at)
           VALUES (@jobId, @kind, @title, @status, @step, @steps, @detail, @viewId, @resultWorkspaceItemId,
-            @resultDeliveryStatus, @startedAt, @updatedAt, @retryInput);`);
+            @resultDeliveryStatus, @startedAt, @updatedAt);`);
         await insertStep(transaction, job);
         await transaction.commit();
-        return true;
       } catch (error) {
         await transaction.rollback();
         throw error;
@@ -306,7 +253,7 @@ export function createBackgroundJobStore(pool: sql.ConnectionPool): BackgroundJo
     },
     async updateResultDelivery(jobId, resultDelivery) {
       if (!uuidPattern.test(jobId) || !['pending', 'unknown', 'failed', 'delivered'].includes(resultDelivery)) {
-        throw new TypeError('Invalid research result delivery update');
+        throw new TypeError('Invalid job result delivery update');
       }
       const { recordset } = await pool.request()
         .input('jobId', sql.NVarChar(36), jobId.toLowerCase())
@@ -329,15 +276,13 @@ export function createBackgroundJobStore(pool: sql.ConnectionPool): BackgroundJo
       const cancel = () => request.cancel();
       signal.addEventListener('abort', cancel, { once: true });
       try {
-        const { recordset } = await request.query<{ count: number; retryable: number }>(`SELECT
-          COUNT(*) AS count,
-          COALESCE(MAX(CASE WHEN kind = N'research' AND retry_input IS NOT NULL
-            AND retry_job_id IS NULL THEN 1 ELSE 0 END), 0) AS retryable
+        const { recordset } = await request.query<{ count: number }>(`SELECT
+          COUNT(*) AS count
           FROM dbo.background_jobs WHERE status = N'failed'
             AND updated_at >= @from AND updated_at <= @to
             AND started_at >= DATEADD(day, -${retentionDays}, @to);`);
         signal.throwIfAborted();
-        return { count: Math.min(1_000, recordset[0]?.count ?? 0), retryable: recordset[0]?.retryable === 1 };
+        return { count: Math.min(1_000, recordset[0]?.count ?? 0) };
       } finally { signal.removeEventListener('abort', cancel); }
     },
     async list() {
@@ -353,7 +298,7 @@ export function createBackgroundJobStore(pool: sql.ConnectionPool): BackgroundJo
       const { recordset } = await pool.request()
         .input('jobId', sql.NVarChar(36), jobId.toLowerCase())
         .query<BackgroundJobRow>(`SELECT job_id, kind, title, status, step, steps, detail, view_id,
-          result_workspace_item_id, result_delivery_status, started_at, updated_at, retry_input, retry_job_id
+          result_workspace_item_id, result_delivery_status, started_at, updated_at
           FROM dbo.background_jobs WHERE job_id = @jobId
             AND started_at >= DATEADD(day, -${retentionDays}, SYSUTCDATETIME());`);
       const row = recordset[0];
@@ -364,17 +309,15 @@ export function createBackgroundJobStore(pool: sql.ConnectionPool): BackgroundJo
         .query<BackgroundJobStepRow>(`SELECT TOP (100) status, step, detail, view_id, updated_at
           FROM dbo.background_job_steps WHERE job_id = @jobId ORDER BY id DESC;`);
       const steps = stepRows.reverse().map(mapStep);
-      const retryInput = parseRetryInput(row.retry_input);
       const details: BackgroundJobDetails = {
         job,
         steps,
         ...(job.status === 'failed' && job.detail ? { error: job.detail } : {}),
         ...(job.viewId ? { resultWindow: job.viewId } : {}),
-        retryable: job.kind === 'research' && job.status === 'failed' &&
-          retryInput !== undefined && row.retry_job_id == null,
+        retryable: false,
       };
       if (!isBackgroundJobDetails(details)) throw new Error('Stored background job details are invalid');
-      return { details, ...(retryInput ? { retryInput } : {}) };
+      return { details };
     },
     async reconcileInterrupted() {
       await pruneJobs(pool);

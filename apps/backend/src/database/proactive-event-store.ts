@@ -11,7 +11,10 @@ import {
   type EventBatchReserveResult,
   type EventQueueStore,
 } from '../proactive/events/event-queue.js';
-import { compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, OWNER_EVENT_SQL_PREDICATE, type QueuedEvent } from '../proactive/events/types.js';
+import {
+  compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, OWNER_EVENT_SQL_PREDICATE, PROMPT_X_WATCH_EVENT_SQL_PREDICATE,
+  type QueuedEvent,
+} from '../proactive/events/types.js';
 import { MAX_HALF_LIVES } from '../proactive/events/priority/scoring.js';
 import {
   priorityReasonCodes,
@@ -57,7 +60,7 @@ function date(value: Date | string): Date {
 const PRIORITY_COLUMN_LIST = [
   'id', 'source', 'kind', 'dedupe_key', 'summary', 'detail_json', 'occurred_at', 'received_at', 'attempts',
   'identity_key', 'material_hash', 'not_before_at', 'signal_owner_direct', 'signal_subject_at', 'signal_importance',
-  'signal_group', 'priority_score', 'priority_reasons', 'priority_policy_version', 'priority_method', 'priority_scored_at',
+  'signal_group', 'priority_context', 'priority_score', 'priority_reasons', 'priority_policy_version', 'priority_method', 'priority_scored_at',
   'burst_count', 'priority_protected', 'outcome',
 ] as const;
 const PRIORITY_OUTPUT_COLUMNS = PRIORITY_COLUMN_LIST.map((name) => `inserted.${name}`).join(', ');
@@ -67,6 +70,7 @@ interface PriorityEventRow extends EventRow {
   signal_subject_at: Date | string | null;
   signal_importance: EventImportance | null;
   signal_group: string | null;
+  priority_context: string | null;
   priority_score: number | null;
   priority_reasons: string | null;
   priority_policy_version: number | null;
@@ -82,12 +86,14 @@ function reasonsOf(stored: string | null): PriorityReason[] {
 }
 
 function priorityOf(row: {
+  priority_context?: string | null;
   priority_score: number | null; priority_reasons: string | null; priority_policy_version: number | null;
   priority_method: ScoreMethod | null; priority_scored_at: Date | string | null;
 }): EventPriority | undefined {
   if (row.priority_score === null || row.priority_policy_version === null || row.priority_method === null ||
       row.priority_scored_at === null) return undefined;
   return {
+    ...(row.priority_context ? { contextHash: row.priority_context } : {}),
     score: row.priority_score, reasons: reasonsOf(row.priority_reasons), policyVersion: row.priority_policy_version,
     method: row.priority_method, scoredAt: date(row.priority_scored_at),
   };
@@ -703,17 +709,19 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
     },
 
     async settle(settlements, now) {
-      for (const { id, outcome, batchId, reopenable, collapsedInto, collapsedCount } of settlements) {
+      for (const { id, outcome, batchId, noticeWakeId, reopenable, collapsedInto, collapsedCount } of settlements) {
         const { rowsAffected } = await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id)
           .input('now', sql.DateTime2, now)
           .input('outcome', sql.NVarChar(400), outcome.slice(0, 400))
           .input('batch', sql.UniqueIdentifier, batchId ?? null)
+          .input('noticeWake', sql.UniqueIdentifier, noticeWakeId ?? null)
           .input('reopenable', sql.Bit, reopenable === true)
           .input('collapsedInto', sql.UniqueIdentifier, collapsedInto ?? null)
           .query(`UPDATE dbo.proactive_events SET processed_at = @now, claimed_until = NULL,
-              outcome = @outcome, batch_id = @batch, reopenable = @reopenable, collapsed_into = @collapsedInto
+              outcome = @outcome, batch_id = @batch, reopenable = @reopenable, collapsed_into = @collapsedInto,
+              notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL;`);
         if (!collapsedInto || (rowsAffected[0] ?? 0) === 0) continue;
         await pool.request()
@@ -760,7 +768,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         const group = groups.get(key) ?? { at: priority.scoredAt, items: [] };
         group.items.push({
           id, score: Math.min(100, Math.max(0, Math.round(priority.score))), reasons: priority.reasons.join(','),
-          version: priority.policyVersion, method: priority.method,
+          version: priority.policyVersion, method: priority.method, picture: priority.contextHash,
         });
         groups.set(key, group);
       }
@@ -770,11 +778,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('at', sql.DateTime2, at)
           .input('scores', sql.NVarChar(sql.MAX), JSON.stringify(items))
           .query(`UPDATE e SET priority_score = s.score, priority_reasons = s.reasons,
-              priority_policy_version = s.version, priority_method = s.method, priority_scored_at = @at
+              priority_context = s.picture, priority_policy_version = s.version, priority_method = s.method, priority_scored_at = @at
             FROM dbo.proactive_events AS e
             INNER JOIN OPENJSON(@scores) WITH (
               id uniqueidentifier '$.id', score int '$.score', reasons varchar(120) '$.reasons',
-              version int '$.version', method varchar(8) '$.method'
+              version int '$.version', method varchar(8) '$.method', picture char(64) '$.picture'
             ) AS s ON s.id = e.id
             WHERE e.owner_object_id = @owner AND e.processed_at IS NULL;`);
       }
@@ -874,15 +882,16 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }));
     },
 
-    async retryLater(ids, retryAt, reason, held) {
+    async retryLater(ids, retryAt, reason, held, noticeWakeId) {
       for (const id of ids) {
         await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id)
           .input('retryAt', sql.DateTime2, retryAt).input('deferred', sql.Bit, reason === 'deferred')
           .input('held', sql.NVarChar(400), held?.slice(0, 400) ?? null)
+          .input('noticeWake', sql.UniqueIdentifier, noticeWakeId ?? null)
           .query(`UPDATE dbo.proactive_events SET attempts = CASE WHEN @deferred=1 AND claimed_until IS NOT NULL AND attempts>0 THEN attempts-1 ELSE attempts END,
-            claimed_until = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome)
+            claimed_until = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome), notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL;`);
       }
     },
@@ -951,6 +960,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
           .input('allowedTurns', sql.Int, allowedTurns)
           .input('allowanceSpent', sql.Bit, allowanceSpent)
+          .input('xWatchPromptWake', sql.Bit, input.xWatchPromptWake === true)
+          .input('xWatchPromptLimit', sql.Int, input.xWatchPromptLimit ?? null)
+          .input('xWatchTurnReserve', sql.Int, input.xWatchTurnReserve ?? 0)
           .input('paused', sql.Bit, settings.paused)
           .input('policyMatches', sql.Bit, policyMatches)
           .input('policyRevision', sql.Char(64), input.expectedPolicyRevision)
@@ -974,6 +986,21 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SELECT COUNT(*) FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
                 WHERE owner_object_id = @owner AND created_at >= @dayStart
             );
+            DECLARE @xWatchUsed int = CASE WHEN @xWatchPromptWake = 1 AND @xWatchPromptLimit IS NOT NULL THEN (
+              SELECT COUNT(DISTINCT b.id)
+                FROM dbo.proactive_event_batches AS b WITH (UPDLOCK, HOLDLOCK)
+                WHERE b.owner_object_id = @owner
+                  AND b.created_at >= @dayStart
+                  AND b.activation_type = 'event'
+                  AND EXISTS (
+                    SELECT 1 FROM dbo.proactive_events
+                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM dbo.proactive_events
+                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+                  )
+            ) ELSE 0 END;
             DECLARE @lastAt datetime2(7);
             DECLARE @lastType varchar(10);
             SELECT TOP (1) @lastAt = created_at, @lastType = activation_type
@@ -1043,6 +1070,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SET @reason = 'budget_exhausted';
             ELSE IF @allowanceSpent = 1
               SET @reason = 'daily_budget';
+            ELSE IF @xWatchPromptWake = 1 AND (
+              @allowedTurns - @used <= @xWatchTurnReserve
+              OR (@xWatchPromptLimit IS NOT NULL AND @xWatchUsed >= @xWatchPromptLimit)
+            )
+              SET @reason = 'daily_budget';
             ELSE
             BEGIN
               INSERT dbo.proactive_event_batches (
@@ -1083,6 +1115,26 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('since', sql.DateTime2, since)
         .query<{ count: number }>(`SELECT COUNT(*) AS count FROM dbo.proactive_event_batches
           WHERE owner_object_id = @owner AND created_at >= @since;`);
+      return recordset[0]?.count ?? 0;
+    },
+
+    async xWatchPromptBatchesSince(since) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('since', sql.DateTime2, since)
+        .query<{ count: number }>(`SELECT COUNT(DISTINCT b.id) AS count
+          FROM dbo.proactive_event_batches AS b
+          WHERE b.owner_object_id = @owner
+            AND b.created_at >= @since
+            AND b.activation_type = 'event'
+            AND EXISTS (
+              SELECT 1 FROM dbo.proactive_events
+                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM dbo.proactive_events
+                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+            );`);
       return recordset[0]?.count ?? 0;
     },
 
@@ -1129,11 +1181,13 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       return recordset[0]?.count ?? 0;
     },
 
-    async hasSource(source) {
+    async hasSource(source, kind) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
         .input('source', sql.NVarChar(64), source)
-        .query(`SELECT TOP (1) 1 AS found FROM dbo.proactive_events WHERE owner_object_id = @owner AND source = @source;`);
+        .input('kind', sql.NVarChar(96), kind ?? null)
+        .query(`SELECT TOP (1) 1 AS found FROM dbo.proactive_events
+          WHERE owner_object_id = @owner AND source = @source AND (@kind IS NULL OR kind = @kind);`);
       return recordset.length > 0;
     },
 
@@ -1144,7 +1198,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND processed_at IS NOT NULL AND batch_id IS NOT NULL
             AND (outcome IN (N'digest sent outreach', N'digest chose silence', N'digest outreach held')
-              OR outcome LIKE N'digest outreach held:%')
+              OR outcome LIKE N'digest outreach held:%' OR outcome LIKE N'digest chose silence:%')
           ORDER BY processed_at DESC, id DESC;`);
       const result = recordset[0];
       return result ? digestDecision(date(result.processed_at), result.outcome) : null;
@@ -1157,7 +1211,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND processed_at IS NOT NULL AND batch_id IS NOT NULL
             AND outcome LIKE N'background[_]outreach:%'
-          ORDER BY processed_at DESC, id DESC;`);
+          ORDER BY processed_at DESC,
+            CASE WHEN outcome = N'background_outreach:sent' THEN 0
+                 WHEN outcome LIKE N'background[_]outreach:held:%' THEN 1
+                 ELSE 2 END ASC,
+            id DESC;`);
       const result = recordset[0];
       return result ? backgroundOutreachDecision(date(result.processed_at), result.outcome) : null;
     },

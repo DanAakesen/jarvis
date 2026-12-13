@@ -39,6 +39,7 @@ export interface EventConsumer {
 }
 
 export interface EventPathOptions {
+  pollWatches?: ((sink: ProactiveEventSink, signal: AbortSignal) => Promise<void>) | undefined;
   /** The old one-shot pipeline (switched off in production, deleted with #1887). */
   enabled: boolean;
   /** The PI brain reads the queue instead. It cannot run together with the old pipeline: two readers would split the events. */
@@ -156,7 +157,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
     ...(pipeline.enabled ? { allowed: () => pipeline.enabled!(AbortSignal.timeout(5_000)).catch(() => false) } : {}),
   }) : undefined;
   const poller = createSourceChangePoller({
-    sources: options.sources,
+    sources: options.sources, pollWatches: options.pollWatches,
     sink, queue, now: options.now,
     settings: () => options.store.settings.read(),
     ...(options.googleApiClient && options.pool ? {

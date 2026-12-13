@@ -297,6 +297,21 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       };
     });
 
+    app.get('/proactive/wakes', async (request, reply) => {
+      if (!owner(request, reply)) return;
+      reply.header('Cache-Control', 'private, no-store');
+      const query = request.query as Record<string, unknown>;
+      const limit = query.limit ?? '20';
+      if (Object.keys(query).some(key => key !== 'limit') || typeof limit !== 'string' || !/^(?:[1-9]|[1-4]\d|50)$/u.test(limit)) {
+        return reply.code(400).send({ error: 'invalid_request' });
+      }
+      try {
+        return { wakes: await options.store.recentWakes(Number(limit)) };
+      } catch {
+        return reply.code(503).send({ error: 'wake_log_unavailable' });
+      }
+    });
+
     app.get('/proactive/runs', async (request, reply) => {
       if (!owner(request, reply)) return;
       const query = request.query as Record<string, unknown>;
@@ -461,7 +476,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       const limitValue = query.limit ?? '50';
       const limit = typeof limitValue === 'number' ? limitValue
         : typeof limitValue === 'string' && /^\d+$/u.test(limitValue) ? Number(limitValue) : Number.NaN;
-      if ((state !== 'open' && state !== 'all' && state !== 'earlier') || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      if ((state !== 'open' && state !== 'all' && state !== 'earlier' && state !== 'asked_in_chat') || !Number.isInteger(limit) || limit < 1 || limit > 100) {
         return reply.code(400).send({ error: 'invalid_request' });
       }
       const items: Item[] = await options.store.items.list(state, limit, options.now());

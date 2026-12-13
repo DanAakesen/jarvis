@@ -1,3 +1,7 @@
+import { jobFor, jobQueue, reconcileJob } from '../pi/brain/job.js';
+import { withWakeReadEvidence } from '../pi/brain/read-evidence.js';
+import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
+import type { PiBrainRun } from '../pi/turns.js';
 import { createHmac } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
@@ -53,6 +57,7 @@ async function fixture(
   seed?: (vault: ReturnType<typeof createMemoryVault>) => void,
   embedder?: MemoryEmbedder,
   sourceText = 'Save a note about the pergola.',
+  wasWakeTaskAdded?: (key: string, digest?: string) => Promise<boolean>,
 ) {
   const vault = createMemoryVault();
   vault.seed('Personal/Garden plan.md', gardenPlan);
@@ -80,6 +85,7 @@ async function fixture(
   const onIndexChange = vi.fn(async () => {});
   const module = createVaultModule({
     onPreferenceChange,
+    ...(wasWakeTaskAdded ? { wasWakeTaskAdded } : {}),
     onIndexChange,
     client: vault, indexStore: index,
     ...(embedder ? { embedder } : {}),
@@ -102,7 +108,7 @@ describe('natural-language Vault export intent', () => {
     }
     const taskEdit = buildVaultExportApprovalPrompt({
       intent: 'vault_task_edit_request',
-      summary: '{"destinationPath":"Personal/Task inbox.md","taskLine":4,"currentTaskText":"Call the dentist"}',
+      summary: '{"destinationPath":"Personal/Personal tasks.md","taskLine":4,"currentTaskText":"Call the dentist"}',
       reply: 'Rename the dentist task.',
     });
     expect(taskEdit.system).toContain('file path, line and current text');
@@ -340,17 +346,17 @@ describe('natural-language Vault export intent', () => {
 
     await expect(call('vault_task_create', {
       text: 'Ring til tandlægen', ownerMessageId: '42',
-    }, wakeRequest)).resolves.toMatchObject({ text: 'Ring til tandlægen', path: 'Personal/Task inbox.md' });
+    }, wakeRequest)).resolves.toMatchObject({ text: 'Ring til tandlægen', path: 'Personal/Personal tasks.md' });
 
     expect(model).toHaveBeenCalledOnce();
-    expect(vault.files.get('Personal/Task inbox.md')).toContain('Ring til tandlægen');
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Ring til tandlægen');
   });
 
   it('accepts a natural English request to add a task', async () => {
     const ownerText = 'Could you add a task to call the dentist on Tuesday?';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
       expect(prompt.user).toContain(ownerText);
-      expect(prompt.user).toContain('"destinationPath":"Personal/Task inbox.md"');
+      expect(prompt.user).toContain('"destinationPath":"Personal/Personal tasks.md"');
       expect(prompt.user).toContain('"text":"Call the dentist"');
       return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
     });
@@ -358,11 +364,11 @@ describe('natural-language Vault export intent', () => {
     const authorizedRequest = requestForOwnerText(ownerText, model);
 
     await expect(call('vault_task_create', { text: 'Call the dentist' }, authorizedRequest))
-      .resolves.toMatchObject({ text: 'Call the dentist', path: 'Personal/Task inbox.md', confirmation: 'Added task: Call the dentist.' });
+      .resolves.toMatchObject({ text: 'Call the dentist', path: 'Personal/Personal tasks.md', confirmation: 'Added task: Call the dentist.' });
     await expect(call('vault_task_create', { text: 'Call the dentist' }, authorizedRequest))
       .resolves.toMatchObject({ commit: null, confirmation: 'Already in the tasks, nothing added: Call the dentist.' });
     expect(model).toHaveBeenCalledOnce();
-    expect(vault.files.get('Personal/Task inbox.md')).toContain('Call the dentist');
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Call the dentist');
   });
 
   it('accepts a clear undated actionable intention as an ordinary task', async () => {
@@ -377,9 +383,9 @@ describe('natural-language Vault export intent', () => {
     const { call, vault } = await fixture(undefined, undefined, ownerText);
 
     await expect(call('vault_task_create', { text: 'Arrange my annual eye exam' }, requestForOwnerText(ownerText, model)))
-      .resolves.toMatchObject({ text: 'Arrange my annual eye exam', path: 'Personal/Task inbox.md', dueDate: null });
-    expect(vault.files.get('Personal/Task inbox.md')).toContain('Arrange my annual eye exam');
-    expect(vault.files.get('Personal/Task inbox.md')).not.toContain('📅');
+      .resolves.toMatchObject({ text: 'Arrange my annual eye exam', path: 'Personal/Personal tasks.md', dueDate: null });
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Arrange my annual eye exam');
+    expect(vault.files.get('Personal/Personal tasks.md')).not.toContain('📅');
   });
 
   it('does not save a conversational observation as a task when intent is unclear', async () => {
@@ -394,7 +400,7 @@ describe('natural-language Vault export intent', () => {
     await expect(call('vault_task_create', { text: 'Plan another cabin trip' }, requestForOwnerText(ownerText, model)))
       .rejects.toThrow(/does not request this Vault destination/u);
     expect(write).not.toHaveBeenCalled();
-    expect(vault.files.has('Personal/Task inbox.md')).toBe(false);
+    expect(vault.files.has('Personal/Personal tasks.md')).toBe(false);
   });
 
   it('uses only bounded same-session history to resolve a referenced Vault export', async () => {
@@ -414,27 +420,125 @@ describe('natural-language Vault export intent', () => {
 
     await expect(call('vault_task_create', { text: 'Water the plants' }, authorizedRequest))
       .resolves.toMatchObject({ text: 'Water the plants' });
-    expect(vault.files.get('Personal/Task inbox.md')).toContain('Water the plants');
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Water the plants');
   });
 
   it('binds a task edit to the exact existing task and proposed field changes', async () => {
     const ownerText = 'Rename the dentist task to Call the clinic.';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
-      expect(prompt.user).toContain('"destinationPath":"Personal/Task inbox.md"');
+      expect(prompt.user).toContain('"destinationPath":"Personal/Personal tasks.md"');
       expect(prompt.user).toContain('"taskLine":3');
       expect(prompt.user).toContain('"currentTaskText":"Call the dentist"');
       expect(prompt.user).toContain('"text":"Call the clinic"');
       expect(prompt.system).toContain('identified task, destination');
       return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
     });
-    const { call, vault } = await fixture(files => files.seed('Personal/Task inbox.md', '# Inbox\n\n- [ ] Call the dentist\n- [ ] Renew the library books\n'), undefined, ownerText);
+    const { call, vault } = await fixture(files => files.seed('Personal/Personal tasks.md', '# Personal tasks\n\n- [ ] Call the dentist\n- [ ] Renew the library books\n'), undefined, ownerText);
     const version = taskLineVersion('- [ ] Call the dentist');
 
     await expect(call('vault_task_edit', {
-      path: 'Personal/Task inbox.md', line: 3, text: 'Call the dentist', version, newText: 'Call the clinic',
+      path: 'Personal/Personal tasks.md', line: 3, text: 'Call the dentist', version, newText: 'Call the clinic',
     }, requestForOwnerText(ownerText, model))).resolves.toMatchObject({ text: 'Call the clinic' });
 
-    expect(vault.files.get('Personal/Task inbox.md')).toContain('- [ ] Call the clinic');
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('- [ ] Call the clinic');
+  });
+
+  it('binds reworded task writes to the original thread and keeps only a reference for recovery', async () => {
+    const { call, write } = await fixture();
+    const at = new Date('2026-11-27T09:00:00Z');
+    const queue = createMemoryEventQueueStore();
+    const prepare = jobQueue(queue, () => at);
+    const runs = new Map<string, PiBrainRun>();
+    const add = async (id: string, text: string, item = 1, messageId = id) => {
+      const run: PiBrainRun = runs.get(id) ?? { runId: id, sent: [], wrote: [], looked: [] };
+      const args = { text, item, sourceRef: 'gmail-message:' + messageId };
+      if (!runs.has(id)) expect(typeof jobFor(run, 'vault_task_create', args)).toBe('string');
+      runs.set(id, run);
+      withWakeReadEvidence(run, 'mail_search', { messages: [{ id: messageId, threadId: 'source-1', receivedDateTime: at.toISOString() }] }, at);
+      const job = jobFor(run, 'vault_task_create', args);
+      if (!job || typeof job === 'string') throw new Error('Missing source');
+      const finish = await prepare(job);
+      try {
+        const result = await call('vault_task_create', args, { ...request, jarvisPi: 'wake',
+          headers: { 'x-jarvis-brain': id, 'x-jarvis-task-key': job.key.slice(0, 36) } } as unknown as FastifyRequest);
+        return { result, finish: () => reconcileJob(run, job, finish, 'ok', result as Record<string, unknown>) };
+      } catch (error) {
+        await reconcileJob(run, job, finish, 'refused', { refused: (error as Error).message });
+        throw error;
+      }
+    };
+    const due = new Date(at.getTime() + 16 * 60_000);
+    const first = await add('first', 'Return the sample');
+    expect(first.result).toMatchObject({ commit: expect.any(String) });
+    const pending = await queue.peekDue(due, 2);
+    expect(pending).toHaveLength(1);
+    expect(JSON.stringify(pending)).not.toContain('Return the sample');
+    await expect(add('second', 'Send the sample back')).rejects.toThrow(/same obligation/u);
+    expect(await queue.peekDue(due, 2)).toHaveLength(1);
+    // Compare against the actual saved wording before reconciling an equivalent request.
+    const retry = await add('second', 'Return the sample');
+    expect(retry.result).toMatchObject({ commit: null });
+    await retry.finish();
+    expect(await queue.peekDue(due, 2)).toEqual([]);
+    expect(write).toHaveBeenCalledOnce();
+    await expect(add('third', 'Complete the survey')).rejects.toThrow(/next unused item/u);
+    expect(await queue.peekDue(due, 2)).toHaveLength(1);
+    // Resolving the collision from another message in the same thread must retire both handles.
+    const separate = await add('third', 'Complete the survey', 2, 'fourth');
+    expect(separate.result).toMatchObject({ commit: expect.any(String) });
+    await separate.finish();
+    expect(await queue.peekDue(due, 2)).toEqual([]);
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps task completion and scheduling in owner turns even with an exact task version', async () => {
+    const row = '- [ ] Check the sample';
+    const path = 'Personal/Personal tasks.md';
+    const { call, write } = await fixture(files => files.seed(path, row + '\n'));
+    const wake = { ...request, jarvisPi: 'wake', headers: { 'x-jarvis-brain': 'wake' } } as unknown as FastifyRequest;
+    const task = { path, line: 1, text: 'Check the sample', version: taskLineVersion(row) };
+    await expect(call('vault_task_edit', { ...task, newText: task.text, due: '2026-11-30' }, wake)).rejects.toThrow(/background/iu);
+    await expect(call('vault_task_complete', { ...task, done: true }, wake)).rejects.toThrow(/background/iu);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('recognises the pre-source-key task even after completion and an open unmarked task', async () => {
+    const path = 'Personal/Personal tasks.md';
+    const { call, write, vault } = await fixture();
+    const wake = (key?: string) => ({ ...request, jarvisPi: 'wake', headers: { 'x-jarvis-brain': 'wake',
+      ...(key ? { 'x-jarvis-task-key': key } : {}) } }) as unknown as FastifyRequest;
+    const task = { text: 'Check the sample' };
+    await call('vault_task_create', task, wake());
+    vault.seed(path, vault.files.get(path)!.replace('[ ]', '[x]') + '\n- [ ] Return the sample\n');
+    await expect(call('vault_task_create', task, wake('b'.repeat(36)))).resolves.toMatchObject({ commit: null, done: true });
+    await expect(call('vault_task_create', { text: 'Return the sample' }, wake('c'.repeat(36)))).resolves.toMatchObject({ commit: null });
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it('respects a deleted source item while allowing identical wording on another deadline', async () => {
+    const path = 'Personal/Personal tasks.md';
+    const run: PiBrainRun = { runId: 'wake', sent: [], wrote: [], looked: [] };
+    const at = new Date('2026-11-27T09:00:00Z');
+    withWakeReadEvidence(run, 'mail_search', { messages: [{ id: 'm', threadId: 't', receivedDateTime: at.toISOString() }] }, at);
+    let confirmed: { key: string; taskDigest?: string } | undefined;
+    const { call, vault } = await fixture(files => files.seed(path, '- [ ] Check sample 📅 2026-11-27\n'),
+      undefined, undefined, async (key, digest) => Boolean(confirmed && (confirmed.key === key || (digest && confirmed.taskDigest === digest))));
+    const add = async (item: number, due: string) => {
+      const args = { text: item === 1 ? 'Check sample' : 'Check   sample', due, item, sourceRef: 'gmail-message:m' };
+      const job = jobFor(run, 'vault_task_create', args);
+      if (!job || typeof job === 'string') throw new Error('Missing source');
+      const result = await call('vault_task_create', args, { ...request, jarvisPi: 'wake', headers: {
+        'x-jarvis-brain': 'wake', 'x-jarvis-task-key': job.key, 'x-jarvis-task-digest': job.taskDigest,
+      } } as unknown as FastifyRequest);
+      confirmed = job;
+      return result;
+    };
+    await expect(add(1, '2026-11-30')).resolves.toMatchObject({ commit: expect.any(String), dueDate: '2026-11-30' });
+    vault.seed(path, '# Tasks\n');
+    await expect(add(1, '2026-11-30')).rejects.toThrow(/leave it removed/iu);
+    await expect(add(2, '2026-11-30')).rejects.toThrow(/leave it removed/iu);
+    expect(vault.files.get(path)).toBe('# Tasks\n');
+    await expect(add(2, '2026-12-01')).resolves.toMatchObject({ commit: expect.any(String) });
   });
 
   it('lets a wake add its own task once, without an owner request or a reminder time, and only as a new task', async () => {
@@ -445,12 +549,12 @@ describe('natural-language Vault export intent', () => {
     await expect(call('vault_task_create', { ...task, time: '09:00', remindAtDue: true }, wake('first-wake')))
       .rejects.toThrow('A background task cannot set an exact-time reminder. Nothing was written.');
     await expect(call('vault_task_create', task, wake('first-wake')))
-      .resolves.toMatchObject({ text: 'Pay the invented invoice', path: 'Personal/Task inbox.md', commit: expect.any(String), confirmation: 'Added task: Pay the invented invoice.' });
+      .resolves.toMatchObject({ text: 'Pay the invented invoice', path: 'Personal/Personal tasks.md', commit: expect.any(String), confirmation: 'Added task: Pay the invented invoice.' });
     // A later wake with the same wording finds the first task, whatever note it writes.
     await expect(call('vault_task_create', { ...task, notes: 'Reworded note from a later mail.' }, wake('later-wake')))
       .resolves.toMatchObject({ commit: null, confirmation: 'Already in the tasks, nothing added: Pay the invented invoice.' });
     expect(write).toHaveBeenCalledOnce();
-    expect(vault.files.get('Personal/Task inbox.md')?.match(/Pay the invented invoice/gu)).toHaveLength(1);
+    expect(vault.files.get('Personal/Personal tasks.md')?.match(/Pay the invented invoice/gu)).toHaveLength(1);
   });
 });
 

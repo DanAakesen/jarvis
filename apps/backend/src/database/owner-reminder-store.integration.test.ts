@@ -13,6 +13,7 @@ import { createNativeProactiveDelivery } from '../proactive/native-delivery.js';
 import { createApprovalNotificationSender, type ApprovalNotificationSender } from '../push/approval-notifications.js';
 import { createSystemPushSender, type AutomaticReminderOccurrence } from '../proactive/push-delivery.js';
 import { createPushStore } from './push-store.js';
+import { createReminderActions } from './reminder-actions.js';
 import { createOwnerReminderStore } from './owner-reminder-store.js';
 
 const configuration = loadDatabaseConfig();
@@ -72,6 +73,61 @@ async function register(owner: string, tokenByte: string) {
 }
 
 describe('durable owner reminder outbox', () => {
+  async function repeatingReminder() {
+    const owner = randomUUID();
+    const store = createOwnerReminderStore(pool, owner);
+    const actions = createReminderActions(pool, owner);
+    const first = new Date('2026-11-20T08:00:00Z');
+    const { schedule } = await store.create({
+      idempotencyKey: 'a'.repeat(64), taskIdentity: 'b'.repeat(64), taskTitle: 'Review draft',
+      fireAt: first, localTime: '09:00', anchorDate: '2026-11-20', cadence: 'daily', untilTaskDone: false,
+    }, first);
+    async function deliver(at: Date) {
+      const [claim] = await store.claimDue(at, 1, 120_000);
+      const itemId = randomUUID();
+      const next = new Date(at.getTime() + 86_400_000);
+      const id = await actions.prepare(schedule.id, itemId, 'c'.repeat(64), at);
+      expect(await store.finishClaim(schedule.id, claim!.claimToken!, {
+        state: 'scheduled', itemId, lastFireAt: at, lastDelivery: 'provider_accepted', fireAt: next,
+      })).toBe(true);
+      return { id: id!, next };
+    }
+    return { store, actions, first, deliver, schedule };
+  }
+
+  it('reports the earlier repeat instead of inserting a snooze after it', async () => {
+    const { store, actions, first, deliver } = await repeatingReminder();
+    let at = first;
+    for (const delay of [30_000, 86_400_000]) {
+      const { id, next } = await deliver(at);
+      const requested = new Date(next.getTime() + delay);
+      expect(await actions.claim(id, 'moved', requested)).toEqual({ fireAt: next });
+      expect(await actions.read(id)).toMatchObject({ outcome: 'moved', fireAt: next });
+      expect(await store.list(20)).toHaveLength(1);
+      at = next;
+    }
+  });
+
+  it('fences old occurrences, lets one answer win and reuses an overlapping repeat', async () => {
+    const { store, actions, first, deliver, schedule } = await repeatingReminder();
+    const previous = await deliver(first);
+    const current = await deliver(previous.next);
+    expect(await actions.read(previous.id)).toMatchObject({ outcome: 'changed' });
+    expect(await actions.claim(previous.id, 'completing', null)).toBeUndefined();
+    expect(await actions.read(current.id)).toMatchObject({ outcome: null });
+    const results = await Promise.all([actions.claim(current.id, 'moved', current.next),
+      actions.claim(current.id, 'moved', current.next)]);
+    expect(results.filter(Boolean)).toEqual([{ fireAt: current.next }]);
+    expect(await actions.read(current.id)).toMatchObject({ outcome: 'moved', fireAt: current.next });
+    expect(await store.list(20)).toHaveLength(1);
+    const later = await deliver(current.next);
+    const fireAt = new Date(current.next.getTime() + 3_600_000);
+    expect(await actions.claim(later.id, 'moved', fireAt)).toEqual({ fireAt });
+    expect(await store.list(20)).toHaveLength(2);
+    expect(await store.cancel(schedule.id)).toBe(true);
+    expect((await store.list(20)).map(row => row.state)).toEqual(['cancelled', 'cancelled']);
+  });
+
   it('restarts automatic reminder batches with durable per-occurrence device receipts and stable APNs collapse IDs', async () => {
     const owner = randomUUID();
     const now = new Date();
