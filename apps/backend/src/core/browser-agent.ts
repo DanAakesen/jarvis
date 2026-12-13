@@ -1059,6 +1059,8 @@ type BrowserRunPhase = 'starting' | 'opening' | 'listing_tabs' | 'reading' | 'de
 
 interface BrowserRunProgress {
   navigatedUrl?: string;
+  /** The internal browser tab whose open receipt named it, so a later read failure cannot hide the open. */
+  navigatedTabId?: string;
   initialSnapshot?: BrowserSnapshot;
   phase: BrowserRunPhase;
   inFlight?: 'open' | 'act' | undefined;
@@ -1229,14 +1231,21 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
           const opened = await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url, create: creating }, signal);
           if (progress) progress.inFlight = undefined;
           if (!isRecord(opened) || opened.tabId !== tabId) {
-            throw new ToolFailure(
-              'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
-              { outcomeUnknown: true },
-            );
+            // A receipt that names another tab is not proof that the requested tab opened; neither is a bare one.
+            const mismatched = isRecord(opened) && typeof opened.tabId === 'string';
+            request.log.warn({ receipt: mismatched ? 'mismatched' : 'unconfirmed', surface: origin.grant ? 'shared_internal_browser' : 'internal_browser' },
+              'browser_do.open_receipt');
+            throw new ToolFailure(mismatched
+              ? 'The internal browser reported navigation in a different tab than the one requested, so the requested page is not confirmed open. Check the tabs before repeating it.'
+              : 'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
+            { outcomeUnknown: true });
           }
           if (creating) panel!.createdTabId = tabId;
           panel!.navigated = true;
-          if (progress) progress.navigatedUrl = url;
+          if (progress) {
+            progress.navigatedUrl = url;
+            progress.navigatedTabId = tabId;
+          }
         }
         if (progress) progress.phase = 'reading';
         const page = await snapshot(tabId, signal);
@@ -1525,6 +1534,9 @@ function validateSharedTask(input: SharedBrowserTaskInput): void {
   }
 }
 
+/** Decision gave no usable next step. After a confirmed open this does not undo the open. */
+class BrowserDecisionUnavailable extends ToolRefusal {}
+
 function operationLabel(decision: BrowserDecision): string {
   switch (decision.operation) {
     case 'scroll_up': return 'scroll up';
@@ -1647,12 +1659,12 @@ export function createBrowserAgent(
       }, signal);
       if (isJevFailure(result)) {
         logJevFailure(request, reflexSourceForRequest(request), jevStartedAt, result.failure, result.provider);
-        throw new ToolRefusal('The decision provider could not return a valid browser decision. Please try again.');
+        throw new BrowserDecisionUnavailable('The decision provider could not return a valid browser decision. Please try again.');
       }
       const decision = result;
       if (!decision || !validProbability(decision.confidence) ||
           decision.confidence < jevChoiceConfidenceThreshold) {
-        throw new ToolRefusal('The decision provider is not confident enough to choose the next browser action. Please clarify the goal or ask Jarvis to continue.');
+        throw new BrowserDecisionUnavailable('The decision provider is not confident enough to choose the next browser action. Please clarify the goal or ask Jarvis to continue.');
       }
       if (decision.operation === 'blocked') {
         throw new ToolRefusal('BLOCKED: This browser action is unsafe or unclear. Please tell Jarvis what to do next.');
@@ -2098,6 +2110,37 @@ export function createBrowserAgent(
       }
       throw new ToolRefusal(`The browser task in ${target.phrase} stopped after ${stepLimit} steps without verified completion.`);
     } catch (error) {
+      // An open the browser acknowledged stays reported as opened, unverified, when the first read or decision then fails.
+      const tabId = progress.navigatedTabId ?? tab?.id;
+      const reason = !progress.navigatedUrl || runState.acted || !tabId || signal.aborted || deadline.aborted
+        ? undefined
+        : progress.phase === 'reading' && error instanceof ToolFailure && !error.outcomeUnknown
+          ? 'first_read_failed'
+          : progress.phase === 'deciding' && error instanceof BrowserDecisionUnavailable ? 'decision_unavailable' : undefined;
+      if (reason) {
+        const displayUrl = cleanObservedText(redactObservedUrl(progress.navigatedUrl!), 160);
+        const rest = isNavigationOnlyGoal(input.goal) ? '' : ' The rest of the request was not done.';
+        const message = cleanObservedText(`Opened ${displayUrl} in ${target.phrase}, but ${reason === 'first_read_failed'
+          ? 'reading the page failed' : 'the next step could not be decided'}, so the page was not checked; nothing was clicked or changed.${rest} Check the page before repeating.`, 490);
+        request.log.warn({
+          reason,
+          surface: panelTask.getStore() ? (windowsTurn.getStore()?.grant ? 'shared_internal_browser' : 'internal_browser') : 'chrome',
+        }, 'browser_do.opened_unverified');
+        last = { ...last, action: 'open', detail: message };
+        if (created.value) {
+          await publishProgress(request, viewId, { ...last, final: true }, AbortSignal.timeout(1_000), created).catch(() => {});
+        }
+        return {
+          status: 'unverified',
+          verification: 'unavailable',
+          acted: false,
+          navigated: true,
+          browser: target.label,
+          tabId,
+          steps: Math.max(1, last.step),
+          result: message,
+        };
+      }
       const partial = postSideEffectMessage(error);
       const inFlightAbort = !partial
         && !(error instanceof ToolFailure && error.outcomeUnknown)

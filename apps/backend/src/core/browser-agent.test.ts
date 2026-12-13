@@ -62,6 +62,45 @@ describe('a browser task that cannot start says why and what to do', () => {
   });
 });
 
+describe('an open the browser acknowledged is kept when the first read or decision then fails', () => {
+  const owner = '11111111-2222-4333-8444-555555555555';
+  const idle: BrowserJevPlanner = { decide: async () => null };
+  const text: BrowserTextModel = { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) };
+  const url = 'https://example.org/';
+  const tab = { id: 'tab_1', title: 'Example', url, focused: true };
+
+  function run(snapshotResult: unknown, goal: string) {
+    const warnings: unknown[] = [];
+    const tools: Record<string, unknown> = {
+      pc_open: { opened: true }, pc_browser_tabs: { tabs: [tab], nextOffset: null }, pc_browser_snapshot: snapshotResult,
+    };
+    const request = {
+      log: { info: () => undefined, warn: (fields: unknown) => warnings.push(fields) }, agentPrincipal: null, principal: { objectId: owner },
+      server: { ownerObjectId: owner, workspaceCommands: {}, jarvisTools: { get: (name: string) => ({ execute: async () => tools[name] }) } },
+    } as unknown as FastifyRequest;
+    return { warnings, result: createBrowserAgent(idle, text).runTask({ goal, url }, request, live()) };
+  }
+
+  it('the first page read fails: opened, unverified, nothing clicked, with a content-free reason', async () => {
+    const { result, warnings } = run({ broken: true }, 'Open example.org');
+    await expect(result).resolves.toMatchObject({
+      status: 'unverified', verification: 'unavailable', acted: false, navigated: true, tabId: 'tab_1',
+      result: expect.stringMatching(/^Opened https:\/\/example\.org\/ .*reading the page failed.*nothing was clicked or changed\. Check the page before repeating\.$/u),
+    });
+    expect(warnings).toContainEqual({ reason: 'first_read_failed', surface: 'chrome' });
+  });
+
+  it('Decision gives no next step after the open: still opened, never reported as refused, and the rest is said to be undone', async () => {
+    const page = { ...snapshot, tabId: 'tab_1', url, title: 'Example', elements: [] };
+    const { result, warnings } = run(page, 'Open example.org and click Docs');
+    await expect(result).resolves.toMatchObject({
+      status: 'unverified', acted: false, navigated: true,
+      result: expect.stringContaining('the next step could not be decided, so the page was not checked; nothing was clicked or changed. The rest of the request was not done.'),
+    });
+    expect(warnings).toContainEqual({ reason: 'decision_unavailable', surface: 'chrome' });
+  });
+});
+
 describe('createFoundryBrowserTextModel returns three-state verification and uses max_completion_tokens', () => {
   const endpoint = 'https://example.services.ai.azure.com/api/projects/demo';
   const auth = async () => 'fake-token';

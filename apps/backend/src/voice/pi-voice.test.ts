@@ -50,6 +50,18 @@ describe('PI voice turns', () => {
     expect(JSON.stringify(inputs)).not.toContain(grant);
     expect(windowsOriginForMessage('owner', turn.messageId)).toBeUndefined();
   });
+  it('starts PI only after the Windows fast path settles and tells it what was already done, so nothing opens twice', async () => {
+    const inputs: ConversationAgentInput[] = [];
+    let settle!: (note: string | undefined) => void;
+    const fastPath = new Promise<string | undefined>((resolve) => { settle = resolve; });
+    const { turns, settled } = setup({ async *stream(input) { inputs.push(input); yield 'Opened it.'; } });
+    turns.start({ ...turn, fastPath });
+    await settled();
+    expect(inputs).toEqual([]);
+    settle('[Already acted on for this message by the fast decision path, before this turn: done.]');
+    await settled();
+    expect(inputs[0]).toMatchObject({ fastPathNote: expect.stringContaining('Already acted on') });
+  });
   it('sends the utterance to the PI agent as a voice turn and speaks its answer', async () => {
     const inputs: ConversationAgentInput[] = [];
     const agent: PiVoiceAgent = { async *stream(input) { inputs.push(input); yield 'Two meetings today.'; } };

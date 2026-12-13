@@ -227,3 +227,82 @@ describe('precise iPhone location replies', () => {
     broker.dispose();
   });
 });
+
+describe('context-aware control of the focused Windows screen', () => {
+  const owner = 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef';
+  const controlContext = {
+    revision: 'r-2', surface: 'tasks',
+    targets: [{ ref: 't1', label: 'Pay rent', actions: ['open', 'select'] as const }],
+    recent: [{ ref: 'n1', label: 'Edited note: Trip plan', actions: ['resume'] as const }],
+  };
+  const control = (revision: string, ref: string, action: 'open' | 'select' | 'resume') =>
+    ({ commandId: randomUUID(), operation: 'control', revision, ref, action }) as const;
+
+  function screen() {
+    const received: { commandId: string }[] = [];
+    const broker = new WorkspaceCommandBroker();
+    const tab = broker.connect(owner, (...[, data]) => { received.push((data as { command: { commandId: string } }).command); return true; });
+    broker.updateSnapshot(owner, tab.sessionId, {
+      windows: [], contextPanelOpen: false, device: { kind: 'desktop' }, controlContext,
+    });
+    return { broker, tab, received };
+  }
+
+  it('never sends a stale revision or an item and action the screen did not advertise, and says nothing was opened', async () => {
+    const { broker, received } = screen();
+    for (const command of [control('r-1', 't1', 'open'), control('r-2', 't9', 'open'), control('r-2', 'n1', 'open')]) {
+      await expect(broker.execute(owner, command, new AbortController().signal)).rejects.toThrow(/nothing was opened or selected/u);
+    }
+    expect(received).toEqual([]);
+    expect(isWorkspaceReflexOperation(control('r-2', 't1', 'open'))).toBe(true);
+  });
+
+  it('sends an advertised pair and reports it applied only on the tab’s acknowledgement', async () => {
+    const { broker, tab, received } = screen();
+    const command = control('r-2', 'n1', 'resume');
+    const pending = broker.execute(owner, command, new AbortController().signal);
+    expect(received).toEqual([expect.objectContaining({ operation: 'control', revision: 'r-2', ref: 'n1', action: 'resume' })]);
+    broker.acknowledge(owner, tab.sessionId, command.commandId, false, 'stale revision', 'refused');
+    await expect(pending).rejects.toThrow('stale revision');
+  });
+});
+
+describe('the Decision fast path on a Windows turn', () => {
+  it('offers app pages and each advertised item and action only on Windows, and tells PI only about actions that ran', async () => {
+    const { createWorkspaceReflexTargets, reflexTurnNote } = await import('./reflex.js');
+    const tool = { name: 'workspace_command' } as Parameters<typeof createWorkspaceReflexTargets>[0];
+    const snapshot = {
+      windows: [], contextPanelOpen: false,
+      controlContext: { revision: 'r-2', surface: 'tasks', targets: [
+        { ref: 't1', label: 'Pay rent', actions: ['open'] }, { ref: 't2', label: 'Work', actions: ['select'] },
+      ], recent: [{ ref: 'n1', label: 'Edited note: Trip plan', actions: ['resume'] }] },
+    } as const;
+    const operations = (windows?: { windows: true }) =>
+      createWorkspaceReflexTargets(tool, snapshot, windows).map(({ arguments: { commandId: _, ...rest } }) => rest);
+    expect(operations()).not.toContainEqual(expect.objectContaining({ operation: 'control' }));
+    expect(operations()).not.toContainEqual(expect.objectContaining({ operation: 'navigate' }));
+    const windows = operations({ windows: true });
+    expect(windows.filter(({ operation }) => operation === 'control')).toEqual([
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'open' },
+      { operation: 'control', revision: 'r-2', ref: 't2', action: 'select' },
+      { operation: 'control', revision: 'r-2', ref: 'n1', action: 'resume' },
+    ]);
+    // Tasks draws its scope choices before its rows: ordinals count only the entries offering the same action.
+    const mixed = { ...snapshot, controlContext: { ...snapshot.controlContext, targets: [
+      { ref: 's1', label: 'Personal', actions: ['select'] }, { ref: 's2', label: 'Work', actions: ['select'] },
+      { ref: 'r1', label: 'Pay rent', actions: ['open'] }, { ref: 'r2', label: 'Book dentist', actions: ['open'] },
+    ] } } as const;
+    const described = createWorkspaceReflexTargets(tool, mixed, { windows: true })
+      .filter(({ arguments: { operation } }) => operation === 'control')
+      .map(({ arguments: { ref }, description }) => [ref, description]);
+    expect(described).toContainEqual(['r2', expect.stringContaining('visible item 2 of the 2 visible items that can be opened')]);
+    expect(described).toContainEqual(['s2', expect.stringContaining('visible item 2 of the 2 visible items that can be selected')]);
+    expect(described).toContainEqual(['n1', expect.stringContaining('recent item 1 of the 1 recent items that can be resumed, most recent first')]);
+    expect(windows).toContainEqual({ operation: 'navigate', page: 'notes' });
+    expect(windows).not.toContainEqual({ operation: 'navigate', page: 'health' });
+    const ran = { tool: 'workspace_command', arguments: {}, result: {}, note: 'Reflex already did open "Pay rent" (ok): Done.' };
+    expect(reflexTurnNote({ ...ran, outcome: 'refused' })).toBeUndefined();
+    expect(reflexTurnNote(null)).toBeUndefined();
+    expect(reflexTurnNote({ ...ran, outcome: 'ok' })).toMatch(/Reflex already did open "Pay rent".*Do not repeat it/u);
+  });
+});

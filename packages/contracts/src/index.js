@@ -679,10 +679,55 @@ function isWorkspaceDevice(value) {
     (value.label === undefined || boundedString(value.label, 60, 1));
 }
 
+export const workspaceControlActions = Object.freeze(['open', 'select', 'resume']);
+const workspaceControlTokenPattern = /^[A-Za-z0-9_-]{1,64}$/;
+const workspaceControlSurfacePattern = /^[a-z][a-z0-9-]{0,39}$/;
+
+function isWorkspaceControlEntries(value, max) {
+  if (!Array.isArray(value) || value.length > max) return false;
+  const refs = new Set();
+  return value.every((entry) => {
+    if (!isObject(entry) || !Object.keys(entry).every((key) => ['ref', 'label', 'actions'].includes(key)) ||
+      typeof entry.ref !== 'string' || !workspaceControlTokenPattern.test(entry.ref) || refs.has(entry.ref) ||
+      !boundedString(entry.label, 120, 1) || hasControlCharacters(entry.label) || !entry.label.trim() ||
+      !Array.isArray(entry.actions) || entry.actions.length < 1 || entry.actions.length > workspaceControlActions.length ||
+      new Set(entry.actions).size !== entry.actions.length ||
+      !entry.actions.every((action) => workspaceControlActions.includes(action))) return false;
+    refs.add(entry.ref);
+    return true;
+  });
+}
+
+/**
+ * What the focused Windows surface offers for context-aware control: visible targets in display order and recent
+ * items, most recent first. Refs are opaque, per client and valid for this revision only.
+ */
+export function isWorkspaceControlContext(value) {
+  return isObject(value) &&
+    Object.keys(value).every((key) => ['revision', 'surface', 'targets', 'recent'].includes(key)) &&
+    typeof value.revision === 'string' && workspaceControlTokenPattern.test(value.revision) &&
+    typeof value.surface === 'string' && workspaceControlSurfacePattern.test(value.surface) &&
+    isWorkspaceControlEntries(value.targets, 40) &&
+    isWorkspaceControlEntries(value.recent, 10);
+}
+
+const workspaceControlEntrySchema = object({
+  ref: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$', maxLength: 64 },
+  label: string(120, 1),
+  actions: { type: 'array', minItems: 1, maxItems: 3, uniqueItems: true, items: { type: 'string', enum: [...workspaceControlActions] } },
+}, ['ref', 'label', 'actions']);
+export const workspaceControlContextSchema = Object.freeze(object({
+  revision: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$', maxLength: 64 },
+  surface: { type: 'string', pattern: '^[a-z][a-z0-9-]{0,39}$', maxLength: 40 },
+  targets: array(workspaceControlEntrySchema, 40),
+  recent: array(workspaceControlEntrySchema, 10),
+}, ['revision', 'surface', 'targets', 'recent']));
+
 export function isWorkspaceSnapshot(value) {
   return isObject(value) &&
-    Object.keys(value).every((key) => ['windows', 'contextPanelOpen', 'frame', 'view', 'device'].includes(key)) &&
+    Object.keys(value).every((key) => ['windows', 'contextPanelOpen', 'frame', 'view', 'device', 'controlContext'].includes(key)) &&
     (value.device === undefined || isWorkspaceDevice(value.device)) &&
+    (value.controlContext === undefined || isWorkspaceControlContext(value.controlContext)) &&
     Array.isArray(value.windows) && value.windows.length <= 32 &&
     value.windows.every((window) => isObject(window) &&
       Object.keys(window).every((key) =>
@@ -709,7 +754,7 @@ export const workspaceCommandSchema = Object.freeze({
   properties: {
     commandId: workspaceCommandId,
     target: { enum: workspaceCommandTargets },
-    operation: { type: 'string', enum: ['create', 'update', 'show', 'close', 'minimise', 'restore', 'focus', 'move', 'resize', 'layout', 'context-panel', 'navigate', 'conversation', 'session', 'voice-window', 'place', 'arrange', 'minimise-all', 'restore-all', 'close-all', 'pin', 'unpin'] },
+    operation: { type: 'string', enum: ['create', 'update', 'show', 'close', 'minimise', 'restore', 'focus', 'move', 'resize', 'layout', 'context-panel', 'navigate', 'conversation', 'session', 'voice-window', 'place', 'arrange', 'minimise-all', 'restore-all', 'close-all', 'pin', 'unpin', 'control'] },
     page: { type: 'string', enum: [...workspaceNavigationPages] },
     section: { type: 'string', enum: [...workspaceSettingsSections] },
     taskId: { type: 'string', pattern: '^[1-9][0-9]{0,18}$', maxLength: 19 },
@@ -724,8 +769,10 @@ export const workspaceCommandSchema = Object.freeze({
     width: { type: 'number', minimum: 0.32, maximum: 0.92 },
     height: { type: 'number', minimum: 0.34, maximum: 0.92 },
     arrangement: { enum: ['tiled', 'layered'] },
-    action: { enum: ['open', 'close', 'toggle', 'show', 'hide', 'voice', 'camera', 'previous', 'next'] },
+    action: { enum: ['open', 'close', 'toggle', 'show', 'hide', 'voice', 'camera', 'previous', 'next', 'select', 'resume'] },
     value: { type: 'string', enum: ['end', 'front', 'rear', 'off'] },
+    revision: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$', maxLength: 64 },
+    ref: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$', maxLength: 64 },
   },
   required: ['commandId', 'operation'],
   additionalProperties: false,
@@ -1168,6 +1215,11 @@ export function isWorkspaceCommand(value, options = {}) {
     case 'voice-window':
       return hasOnly('action') && (value.target === undefined || value.target === 'phone') &&
         ['previous', 'next', 'close'].includes(value.action);
+    case 'control':
+      return hasOnly('revision', 'ref', 'action') &&
+        typeof value.revision === 'string' && workspaceControlTokenPattern.test(value.revision) &&
+        typeof value.ref === 'string' && workspaceControlTokenPattern.test(value.ref) &&
+        workspaceControlActions.includes(value.action);
     case 'conversation':
       return hasOnly('action') && ['show', 'hide'].includes(value.action);
     case 'session':
@@ -1255,9 +1307,11 @@ const workspaceOperationShapes = Object.freeze({
   'close-all': operationShape([]),
   pin: operationShape(['viewId']),
   unpin: operationShape(['viewId']),
+  control: operationShape(['revision', 'ref', 'action']),
 });
 const workspaceActionValues = Object.freeze({
   'voice-window': ['previous', 'next', 'close'], conversation: ['show', 'hide'], session: ['voice', 'camera'], 'context-panel': ['open', 'close', 'toggle'],
+  control: workspaceControlActions,
 });
 const workspaceSessionValues = Object.freeze({ voice: ['end'], camera: ['front', 'rear', 'off'] });
 const generatedViewKeys = Object.freeze(['version', 'title', 'renderer', 'source', 'data', 'actions']);
@@ -1353,6 +1407,10 @@ function workspaceFieldProblem(command, key) {
         ? `must leave room for ${key === 'x' ? 'width' : 'height'} (${key} plus ${key === 'x' ? 'width' : 'height'} must not exceed 1)`
         : undefined;
     }
+    case 'revision':
+    case 'ref':
+      return typeof value === 'string' && workspaceControlTokenPattern.test(value)
+        ? undefined : 'must be the exact value from the current controlContext (1-64 letters, digits, _ or -)';
     case 'action': {
       const actions = workspaceActionValues[command.operation];
       return actions.includes(value) ? undefined : `must be ${listText(actions)}`;

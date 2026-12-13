@@ -16,6 +16,7 @@ import {
   type WorkspaceCommand,
   type WorkspaceSnapshot,
   type GeneratedView,
+  workspaceControlContextSchema,
 } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import { archiveVoiceWindow, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
@@ -406,6 +407,17 @@ export class WorkspaceCommandBroker {
       throw new ToolRefusal(`No ${target} workspace is connected. Connected devices: ${kinds.join(', ')}.`);
     }
 
+    if (command.operation === 'control') {
+      // Only what the receiving screen advertised in its current revision; the client checks the revision again.
+      const context = recipients.length === 1 ? recipients[0]!.snapshot?.controlContext : undefined;
+      if (!context || context.revision !== command.revision) {
+        throw new ToolRefusal('The screen changed since it was read, so nothing was opened or selected. Read the current screen before choosing again.');
+      }
+      if (![...context.targets, ...context.recent].some(({ ref, actions }) => ref === command.ref && actions.includes(command.action))) {
+        throw new ToolRefusal('The screen does not offer that item and action, so nothing was opened or selected.');
+      }
+    }
+
     let pending = 0;
     for (const record of ownerRecords.values()) if (record.state === 'pending') pending += 1;
     if (pending >= maxPendingCommands) throw new ToolRefusal('The workspace command queue is full. Try again shortly.');
@@ -640,6 +652,7 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
           },
           frame: htmlArtifactFrameSchema,
           view: workspaceViewSchema,
+          controlContext: workspaceControlContextSchema,
         },
         required: ['sessionId', 'windows', 'contextPanelOpen'], additionalProperties: false,
       },
@@ -724,6 +737,8 @@ export function isWorkspaceReflexOperation(args: Readonly<Record<string, unknown
     args.operation === 'conversation' && ['show', 'hide'].includes(String(args.action)) ||
     args.operation === 'session' && ['voice', 'camera'].includes(String(args.action)) ||
     args.operation === 'layout' ||
+    // Moving the owner's own app to a page or an item its screen advertised is reversible UI state (#2553).
+    args.operation === 'navigate' || args.operation === 'control' ||
     args.operation === 'context-panel' && (args.action === 'close' ||
       args.action === 'open' && args.view === undefined);
 }
@@ -759,7 +774,7 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
     'Target defaults to active (latest snapshot, otherwise first connected tab). desktop or phone selects the latest of that kind; all broadcasts. ' +
     'iPhone Voice: voice-window previous, next or close acts on the selected result without ending the call. Set action, omit viewId. ' +
     'For window requests, act by intent rather than coordinates: resolve names and "that one" from snapshot titles and front, then use their viewIds. Place a window in a named region; arrange with auto ("tidy up"), side-by-side (left to right; "X right, Y left" uses viewIds [Y, X]), grid, or cascade ("stack"; viewIds are front-to-back, first frontmost—put the desired top window first). On phones, geometry requests focus the named window. Minimise, restore or close everything with minimise-all, restore-all or close-all. Pin or unpin on request; report it applied only when the result confirms storage succeeded, otherwise relay the result. ' +
-    'Show or hide Dan’s conversation transcript, navigate his visible shell page (home, factory board or task/issue, settings section, usage, notes, knowledge, Workspaces (legacy page key "folio"), status, or Health when both module and client are enabled; legacy page "daily" is an alias), create, update, show, close, minimise, restore, focus, move, resize, or arrange a temporary workspace view, or change its context panel. Use operation session to change the current session, not saved defaults: action voice with value end, or action camera with value front, rear or off. The page applies session changes; the backend never requests browser permissions. For video, applied confirms capture started, not frame delivery; only claim receiving sampled updates after delivery is confirmed. If the page refuses for missing camera or microphone permission, relay its reason and tell Dan to grant permission in the browser. For readable summaries or dates, reuse the matching existing window or create a text view: {"version":1,"title":"Summary","renderer":"text","source":{"id":"now","status":"complete"},"data":{"format":"plain","content":"Actual returned summary"}}. To show a set of results such as bookings, emails or events, create a clean list view, one item per result with only what Dan needs, never raw JSON or full message bodies: {"commandId":"hotels-1","operation":"create","viewId":"hotels-found","view":{"version":1,"title":"Hotels found","renderer":"list","source":{"id":"now","status":"complete"},"data":{"items":[{"title":"Hotel Alpha","description":"Booked 12 Nov, 3 nights"}]}}}; create and update both need viewId and view, and view is a JSON object, never a string of JSON. A create command takes only those (plus commandId and target), so position a new view with a separate place, arrange, move or resize command. When a command is refused, the reason names the field to fix: correct it and retry once, and say a view was or was not shown only as the result reports. For chart or timeline requests, create a view with renderer chart or timeline; chart data uses kind line, bar or area and 1–5 named series of x/y points, up to 1,000 points total. Timeline views use data.events in the given order; each event needs a title and at or label (or both), with optional description. Use label (1–40 characters) for seasons or periods such as "2009/10"; use at (RFC 3339 date-time or YYYY-MM-DD) for precise dates. Use an HTML view for richer visuals. Supply a unique commandId. Navigation section is settings-only; taskId and positive integer issueNumber are factory-only. Success requires a tab to acknowledge applying the command; relay its refusal reason.',
+    'Show or hide Dan’s conversation transcript, navigate his visible shell page (home, factory board or task/issue, settings section, usage, notes, knowledge, Workspaces (legacy page key "folio"), status, or Health when both module and client are enabled; legacy page "daily" is an alias), create, update, show, close, minimise, restore, focus, move, resize, or arrange a temporary workspace view, or change its context panel. Use operation session to change the current session, not saved defaults: action voice with value end, or action camera with value front, rear or off. The page applies session changes; the backend never requests browser permissions. For video, applied confirms capture started, not frame delivery; only claim receiving sampled updates after delivery is confirmed. If the page refuses for missing camera or microphone permission, relay its reason and tell Dan to grant permission in the browser. For readable summaries or dates, reuse the matching existing window or create a text view: {"version":1,"title":"Summary","renderer":"text","source":{"id":"now","status":"complete"},"data":{"format":"plain","content":"Actual returned summary"}}. To show a set of results such as bookings, emails or events, create a clean list view, one item per result with only what Dan needs, never raw JSON or full message bodies: {"commandId":"hotels-1","operation":"create","viewId":"hotels-found","view":{"version":1,"title":"Hotels found","renderer":"list","source":{"id":"now","status":"complete"},"data":{"items":[{"title":"Hotel Alpha","description":"Booked 12 Nov, 3 nights"}]}}}; create and update both need viewId and view, and view is a JSON object, never a string of JSON. A create command takes only those (plus commandId and target), so position a new view with a separate place, arrange, move or resize command. When a command is refused, the reason names the field to fix: correct it and retry once, and say a view was or was not shown only as the result reports. For chart or timeline requests, create a view with renderer chart or timeline; chart data uses kind line, bar or area and 1–5 named series of x/y points, up to 1,000 points total. Timeline views use data.events in the given order; each event needs a title and at or label (or both), with optional description. Use label (1–40 characters) for seasons or periods such as "2009/10"; use at (RFC 3339 date-time or YYYY-MM-DD) for precise dates. Use an HTML view for richer visuals. Supply a unique commandId. Navigation section is settings-only; taskId and positive integer issueNumber are factory-only. Operation control (revision, ref, action) acts only on an item the focused Windows screen advertised in that exact revision; never invent or reuse a ref. Success requires a tab to acknowledge applying the command; relay its refusal reason.',
   inputSchema: workspaceCommandSchema,
   sensitive: true,
   explainInvalidInput: explainWorkspaceCommand,
@@ -779,7 +794,7 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
       }
       if (typeof input !== 'object' || input === null ||
           !isWorkspaceReflexOperation(input as Record<string, unknown>)) {
-        throw new ToolRefusal('A browser session can only control existing windows, the conversation, the session and the layout. Creating, updating or navigating views is done by Jarvis. Nothing was changed or shown.');
+        throw new ToolRefusal('A browser session can only control existing windows, pages, advertised screen items, the conversation, the session and the layout. Creating or updating views is done by Jarvis. Nothing was changed or shown.');
       }
     }
     const guidance = appleMapsGuidance(input);
@@ -823,6 +838,7 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
       return { type: 'generated-view', view: input.view, ...(delivery ? { confirmation: chatDeliveryReceipts[delivery] } : {}) };
     }
     if (input.operation === 'navigate') return { applied: true, ...input };
+    if (input.operation === 'control') return { applied: true, commandId: input.commandId, operation: input.operation, action: input.action };
     if (input.operation === 'conversation' || input.operation === 'session') return { applied: true, ...input };
     return { applied: true, commandId: input.commandId, operation: input.operation };
   },

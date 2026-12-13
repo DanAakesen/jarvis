@@ -22,6 +22,7 @@ test('the schema the model reads offers only actions and values that some comman
       { operation: 'conversation', action: name },
       { operation: 'voice-window', action: name },
       { operation: 'context-panel', action: name },
+      { operation: 'control', revision: 'r1', ref: 'a', action: name },
       ...value.enum.map((given) => ({ operation: 'session', action: name, value: given })),
     ];
     assert.ok(commands.some(accepted), `the schema offers action ${name}, but no command accepts it`);
@@ -58,4 +59,45 @@ test('the supported session commands have no problems', () => {
     assert.equal(isWorkspaceCommand(command), true);
     assert.deepEqual(workspaceCommandProblems(command), []);
   }
+});
+
+test('a control context is optional, bounded and lists only open, select or resume per advertised ref', () => {
+  const base = { windows: [], contextPanelOpen: false, device: { kind: 'desktop' } };
+  const context = {
+    revision: 'r-7', surface: 'tasks',
+    targets: [{ ref: 't1', label: 'Pay rent', actions: ['open', 'select'] }, { ref: 't2', label: 'Work', actions: ['select'] }],
+    recent: [{ ref: 'n1', label: 'Edited note: Trip plan', actions: ['resume'] }],
+  };
+  assert.ok(isWorkspaceSnapshot(base));
+  assert.ok(isWorkspaceSnapshot({ ...base, controlContext: context }));
+  assert.ok(isWorkspaceSnapshot({ ...base, controlContext: { ...context, targets: [], recent: [] } }));
+  const invalid = [
+    { ...context, revision: 'r 7' },
+    { ...context, surface: 'Tasks' },
+    { ...context, recent: undefined },
+    { ...context, extra: true },
+    { ...context, targets: [{ ref: 't1', label: 'Pay rent', actions: ['delete'] }] },
+    { ...context, targets: [{ ref: 't1', label: 'Pay rent', actions: [] }] },
+    { ...context, targets: [{ ref: 't1', label: 'Pay rent', actions: ['open', 'open'] }] },
+    { ...context, targets: [{ ref: 't1', label: ' ', actions: ['open'] }] },
+    { ...context, targets: [{ ref: 't1', label: 'a\u0007b', actions: ['open'] }] },
+    { ...context, targets: [{ ref: 't1', label: 'A', actions: ['open'], body: 'x' }] },
+    { ...context, targets: [{ ref: 't1', label: 'A', actions: ['open'] }, { ref: 't1', label: 'B', actions: ['open'] }] },
+    { ...context, targets: Array.from({ length: 41 }, (_, index) => ({ ref: `t${index}`, label: 'A', actions: ['open'] })) },
+    { ...context, recent: Array.from({ length: 11 }, (_, index) => ({ ref: `n${index}`, label: 'A', actions: ['resume'] })) },
+  ];
+  for (const controlContext of invalid) assert.equal(isWorkspaceSnapshot({ ...base, controlContext }), false);
+});
+
+test('a control command carries exactly a revision, a ref and a supported action', () => {
+  const command = { commandId: 'c1', operation: 'control', revision: 'r-7', ref: 't1', action: 'open' };
+  for (const action of ['open', 'select', 'resume']) {
+    assert.ok(isWorkspaceCommand({ ...command, action }));
+    assert.deepEqual(workspaceCommandProblems({ ...command, action }), []);
+  }
+  assert.ok(isWorkspaceCommand({ ...command, target: 'desktop' }));
+  assert.equal(isWorkspaceCommand({ ...command, action: 'close' }), false);
+  assert.equal(isWorkspaceCommand({ ...command, ref: undefined }), false);
+  assert.equal(isWorkspaceCommand({ ...command, viewId: 'v1' }), false);
+  assert.match(workspaceCommandProblems({ ...command, revision: 'bad revision' })[0].problem, /current controlContext/);
 });
