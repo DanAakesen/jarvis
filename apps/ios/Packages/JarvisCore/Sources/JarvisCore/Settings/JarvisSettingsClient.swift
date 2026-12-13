@@ -413,7 +413,7 @@ public struct JarvisSettingsClient: Sendable {
 
     /// The server initializes each legacy field only if no device has saved it yet.
     public func initializeAppearance(_ values: [String: JarvisSettingsValue]) async throws -> JarvisSettingsResponse {
-        let keys: Set<String> = ["app-icon", "opening-screen", "background-motion"]
+        let keys: Set<String> = ["opening-screen", "background-motion"]
         guard !values.isEmpty, Set(values.keys).isSubset(of: keys) else {
             throw JarvisSettingsClientError.invalidRequest
         }

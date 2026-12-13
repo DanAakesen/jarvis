@@ -83,6 +83,9 @@ extension JarvisNotesArea {
                 JarvisChip(title: copy.allNotes, isOn: selectedFolder.isEmpty, identifier: "notes.chip.all") {
                     selectedFolder = ""
                 }
+                if client != nil {
+                    JarvisChip(title: "Tags", systemImage: "tag", identifier: "notes.chip.tags") { sheet = .tags }
+                }
                 ForEach(folderNames, id: \.name) { folder in
                     JarvisChip(title: folder.name, systemImage: "folder", isOn: selectedFolder == folder.name,
                                identifier: "notes.chip." + folder.name) {

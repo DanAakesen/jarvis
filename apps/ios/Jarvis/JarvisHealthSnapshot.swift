@@ -25,6 +25,8 @@ struct JarvisHealthSnapshot {
     var mealsFailed = false
     /// The kcal of the meal just saved, shown until the next load.
     var mealReceipt: Double?
+    /// The open Scan meal, owned by the Health area so a tab switch keeps it; nil where scanning is not offered.
+    var mealScan: JarvisMealScan?
     var syncState: JarvisHealthSyncState?
     var scaleRefreshFailed = false
     var liftWriteFailed = false
@@ -64,6 +66,8 @@ struct JarvisHealthActions {
     var retryLifts: () -> Void = {}
     var loadAllBody: () async -> Void = {}
     var photo: ((Data) -> Void)?
+    /// A meal was saved outside the Log meal sheet (Scan meal): show its receipt and read today again.
+    var mealSaved: (JarvisManualMeal) async -> Void = { _ in }
 }
 
 /// A saved workout the person can change. The id is the server's own, never derived from what is shown.

@@ -195,9 +195,12 @@ struct JarvisNoteEditorSheet: View {
         }
         .jarvisPageBackground()
         .interactiveDismissDisabled(isDirty || saving)
-        .confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
-            Button(copy.discard, role: .destructive) { dismiss() }
-            Button(copy[.keepEditing], role: .cancel) {}
+        // Cancel sits at the top of the sheet; the choice opens at the bottom edge, within reach (build 188).
+        .jarvisBottomChoice { anchor in
+            anchor.confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
+                Button(copy.discard, role: .destructive) { dismiss() }
+                Button(copy[.keepEditing], role: .cancel) {}
+            }
         }
         .sheet(isPresented: $folderPickerPresented) {
             JarvisFolderChooserSheet(
@@ -555,18 +558,6 @@ struct JarvisNoteConflictSheet: View {
         .jarvisSheetChrome(detents: reviewing ? [.large] : [.medium, .large], dragIndicator: .visible)
         .interactiveDismissDisabled()
         .accessibilityIdentifier("editor.conflict")
-        .confirmationDialog(copy[.overwriteTitle], isPresented: $confirmOverwrite, titleVisibility: .visible) {
-            Button(copy[.useMyDraft], role: .destructive, action: onSaveOverLatest)
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text(copy[.overwriteBody])
-        }
-        .confirmationDialog(copy[.useLatest], isPresented: $confirmUseLatest, titleVisibility: .visible) {
-            Button(copy[.useLatest], role: .destructive, action: onUseLatest)
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text(copy[.discardTitle])
-        }
     }
 
     private var summary: some View {
@@ -640,11 +631,24 @@ struct JarvisNoteConflictSheet: View {
             .font(JarvisFont.font(.caption))
             .foregroundStyle(JarvisTextTone.secondary.style)
         JarvisThemeHStack(spacing: .medium) {
+            // Each choice sits on its button, so it opens by the button that was pressed (build 188).
             JarvisLabelledButton(title: copy[.useLatest], identifier: "editor.conflict.useLatest", isFullWidth: true) {
                 confirmUseLatest = true
             }
+            .confirmationDialog(copy[.useLatest], isPresented: $confirmUseLatest, titleVisibility: .visible) {
+                Button(copy[.useLatest], role: .destructive, action: onUseLatest)
+                Button(copy.cancel, role: .cancel) {}
+            } message: {
+                Text(copy[.discardTitle])
+            }
             JarvisLabelledButton(title: copy[.useMyDraft], identifier: "editor.conflict.useDraft", isFullWidth: true, isEmphasised: true) {
                 confirmOverwrite = true
+            }
+            .confirmationDialog(copy[.overwriteTitle], isPresented: $confirmOverwrite, titleVisibility: .visible) {
+                Button(copy[.useMyDraft], role: .destructive, action: onSaveOverLatest)
+                Button(copy.cancel, role: .cancel) {}
+            } message: {
+                Text(copy[.overwriteBody])
             }
         }
         JarvisLabelledButton(title: copy.back, identifier: "editor.conflict.back", isFullWidth: true) { reviewing = false }

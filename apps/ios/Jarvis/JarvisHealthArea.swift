@@ -156,6 +156,7 @@ struct JarvisHealthArea: View {
     @State private var refreshVersion = 0
     @State private var pendingMeal: JarvisManualMeal?
     @State private var mealSheetPresented = false
+    @State private var mealScan = JarvisMealScan()
     @State private var mealReceipt: Double?
     @State private var todayMeals: [JarvisMealLogPage.Meal] = []
     @State private var mealsLoading = true
@@ -383,6 +384,7 @@ struct JarvisHealthArea: View {
         value.mealsLoading = mealsLoading
         value.mealsFailed = mealsFailed
         value.mealReceipt = mealReceipt
+        value.mealScan = client == nil ? nil : mealScan
         value.syncState = healthSyncState
         value.scaleRefreshFailed = scaleRefreshFailed
         value.liftWriteFailed = liftWriteFailed
@@ -405,6 +407,12 @@ struct JarvisHealthArea: View {
             if client == nil { onRetryConfiguration() } else { refreshVersion += 1 }
         }
         value.logMeal = { if client != nil { mealSheetPresented = true } }
+        value.mealSaved = { meal in
+            mealReceipt = meal.energyKcal
+            await JarvisAppCache.invalidateAll(.health)
+            await loadDashboard(force: true)
+            await loadTodayMeals()
+        }
         value.logLift = { if gymModel != nil { newLiftPresented = true } }
         value.logWorkout = { if gymModel != nil { newWorkoutPresented = true } }
         value.editLift = { editedLift = $0 }

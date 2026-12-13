@@ -48,6 +48,9 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
     public var busy: Bool
     public var reminders: JarvisCalendarReminders
     public var noteId: String?
+    /// "Add to work calendar" (#2443). Nil when the server did not say (no work mirror set up, or an event that can
+    /// never be mirrored): the switch is then not shown and nothing is sent.
+    public var workMirror: Bool?
     public var hasVersion: Bool { version?.isEmpty == false }
 
     public init(_ event: JarvisTodayCalendarEntry) {
@@ -67,6 +70,7 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
         busy = event.transparency != "free"
         reminders = event.reminders ?? JarvisCalendarReminders()
         noteId = event.noteId
+        workMirror = event.workMirror
     }
 
     public init(start: Date) {
@@ -86,6 +90,7 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
         busy = true
         reminders = JarvisCalendarReminders()
         noteId = nil
+        workMirror = nil
     }
 
     public static func newIdentifier() -> String {
@@ -119,6 +124,46 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
     }
 }
 
+/// The "Add to work calendar" switch (#2443), with the desktop app's rules: not shown when the server did not give
+/// the field (or the event moved to another calendar), off and not changeable while the event shows as free, and
+/// otherwise the event's own value.
+public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
+    case hidden
+    case lockedFree
+    case editable(isOn: Bool)
+
+    /// The one line under the switch while it is locked.
+    public static let freeExplanation = "An event shown as free is not added to the work calendar."
+
+    /// `isPrimaryCalendar` says whether the draft's calendar is the main one, the only calendar that is mirrored.
+    public init(draft: CalendarEventDraft, base: CalendarEventDraft?, isPrimaryCalendar: Bool) {
+        guard let isOn = draft.workMirror else {
+            self = .hidden
+            return
+        }
+        if let base, !draft.isNew {
+            guard base.calendarId == draft.calendarId else {
+                self = .hidden
+                return
+            }
+        } else if !isPrimaryCalendar {
+            self = .hidden
+            return
+        }
+        self = draft.busy ? .editable(isOn: isOn) : .lockedFree
+    }
+
+    /// The `workMirror` value to send: only when the owner changed the switch, and never while it is hidden or
+    /// locked. A new event on the main calendar goes to the work calendar unless he turns it off.
+    public static func change(draft: CalendarEventDraft, base: CalendarEventDraft?, isPrimaryCalendar: Bool) -> Bool? {
+        guard case .editable(let isOn) = Self(draft: draft, base: base, isPrimaryCalendar: isPrimaryCalendar) else {
+            return nil
+        }
+        let original = draft.isNew ? true : base?.workMirror
+        return isOn != original ? isOn : nil
+    }
+}
+
 /// One open event. Changes to an existing single event are saved a moment after they are made, and a pending one is
 /// flushed when the editor closes. A new event and a "this and later" change are never sent without the owner's Done:
 /// closing any other way leaves them unsent, and the model asks Save, Discard or Keep editing before it replaces
@@ -129,6 +174,9 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
     public let calendar: Calendar
     public let readOnly: Bool
     public let calendarName: String?
+    /// The id of the owner's main calendar, when the calendar list is loaded. Only the main calendar is mirrored to
+    /// the work calendar, so a new event elsewhere shows no work switch.
+    public var primaryCalendarID: String?
 
     public var occurrence: CalendarEventDraft
     public private(set) var series = CalendarEventDraft(start: Date())
@@ -442,6 +490,21 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
     /// the fields wait. Other saves are repeated until nothing is left, so typing stays open for them.
     public var fieldsLocked: Bool { isSaving && scope == .following }
 
+    func isPrimaryCalendar(_ calendarId: String?) -> Bool {
+        guard let calendarId, !calendarId.isEmpty, calendarId != "primary" else { return true }
+        return calendarId.lowercased() == primaryCalendarID?.lowercased()
+    }
+
+    /// The "Add to work calendar" switch for the open draft.
+    public var workMirrorSwitch: JarvisWorkMirrorSwitch {
+        JarvisWorkMirrorSwitch(draft: active, base: baseline, isPrimaryCalendar: isPrimaryCalendar(active.calendarId))
+    }
+
+    public func setWorkMirror(_ isOn: Bool) {
+        guard case .editable = workMirrorSwitch else { return }
+        update { $0.workMirror = isOn }
+    }
+
     public func update(_ change: (inout CalendarEventDraft) -> Void) {
         guard !readOnly, !fieldsLocked else { return }
         if scope == .all { change(&series) } else { change(&occurrence) }
@@ -573,6 +636,8 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
         let originalReminders = base?.reminders ?? JarvisCalendarReminders()
         let reminders = draft.reminders != originalReminders ? draft.reminders : nil
         let transparency = draft.busy != (base?.busy ?? true) ? (draft.busy ? "busy" : "free") : nil
+        let workMirror = JarvisWorkMirrorSwitch.change(draft: draft, base: base,
+                                                       isPrimaryCalendar: isPrimaryCalendar(draft.calendarId))
         // Place and notes follow the same rule: the calendar keeps its own copy unless the owner changed it.
         let location = draft.location != (base?.location ?? "") ? draft.location : nil
         let notes = draft.description != (base?.description ?? "") ? draft.description : nil
@@ -581,7 +646,7 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
                 id: draft.id, title: draft.title, start: draft.start, end: draft.end, allDay: draft.allDay,
                 calendar: calendar, version: draft.isNew ? nil : draft.version, location: location,
                 description: notes, recurrence: recurrence, calendarId: draft.calendarId,
-                reminders: reminders, transparency: transparency, noteLink: link,
+                reminders: reminders, transparency: transparency, noteLink: link, workMirror: workMirror,
                 following: savedScope == .following
             )
             if savedScope == .following {
@@ -660,6 +725,12 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
         saved.isNew = false
         if let latest = try? await source.event(id: sent.id, calendarId: sent.calendarId) {
             saved.version = latest.etag
+            // The calendar's own answer for the work calendar (it may follow from busy or free), unless the owner
+            // has moved the switch again meanwhile.
+            saved.workMirror = latest.workMirror
+            if active.workMirror == sent.workMirror {
+                if savedScope == .all { series.workMirror = latest.workMirror } else { occurrence.workMirror = latest.workMirror }
+            }
             if usesRule, repeatRule == rule {
                 repeatRule = JarvisCalendarRecurrenceDraft(rules: latest.recurrence ?? [], anchor: latest.start,
                                                            calendar: repeatCalendar)
@@ -719,6 +790,7 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
         if mine.busy != base.busy { merged.busy = mine.busy }
         if mine.reminders != base.reminders { merged.reminders = mine.reminders }
         if mine.noteId != base.noteId { merged.noteId = mine.noteId }
+        if mine.workMirror != base.workMirror, merged.workMirror != nil { merged.workMirror = mine.workMirror }
         if scope == .all {
             series = merged
             seriesBase = latest

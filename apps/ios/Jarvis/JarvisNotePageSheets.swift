@@ -3,7 +3,7 @@ import JarvisCore
 import SwiftUI
 
 /// A sheet's title row: the heading and the close button.
-private struct JarvisNoteSheetHeader: View {
+struct JarvisNoteSheetHeader: View {
     let title: String
     let closeTitle: String
     let onClose: () -> Void
@@ -96,18 +96,22 @@ struct JarvisNoteMoveSheet: View {
 struct JarvisNotePropertiesInfo {
     let folder: String
     let file: String?
+    /// Nil when the vault does not know when the note was made: the row is left out, never guessed.
+    let created: String?
     let edited: String?
     let size: String
+    let tags: [String]
     let linksTo: [String]
     let linkedFrom: [String]
     let graphKnown: Bool
 }
 
-/// Properties: what the note is made of. What the vault does not give the app yet (when the note was created, its
-/// tags) says so instead of showing a guess.
+/// Properties: what the note is made of. Nothing is edited here. A tag opens the notes that carry it. When the vault
+/// does not know when the note was made, there is no Created row rather than a guess.
 struct JarvisNotePropertiesSheet: View {
     let copy: JarvisNotesCopy
     let info: JarvisNotePropertiesInfo
+    var onTag: (String) -> Void = { _ in }
     let onClose: () -> Void
     @Environment(\.jarvisDesign) private var design
 
@@ -120,13 +124,15 @@ struct JarvisNotePropertiesSheet: View {
                     JarvisDivider()
                     line("File", info.file ?? copy.untitled)
                     JarvisDivider()
-                    line("Created", nil)
-                    JarvisDivider()
+                    if let created = info.created {
+                        line("Created", created)
+                        JarvisDivider()
+                    }
                     line("Edited", info.edited)
                     JarvisDivider()
                     line("Size", info.size)
                     JarvisDivider()
-                    line("Tags", nil)
+                    tagsLine
                     JarvisDivider()
                     line("Links to", links(info.linksTo))
                     JarvisDivider()
@@ -138,6 +144,30 @@ struct JarvisNotePropertiesSheet: View {
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("note.properties.sheet")
+    }
+
+    @ViewBuilder
+    private var tagsLine: some View {
+        if info.tags.isEmpty {
+            line("Tags", "None")
+        } else {
+            HStack(alignment: .center, spacing: NoteSpace.s3) {
+                Text("Tags").font(JarvisFont.font(size: 13)).foregroundStyle(design.palette.inkMuted)
+                Spacer(minLength: NoteSpace.s2)
+                ScrollView(.horizontal) {
+                    HStack(spacing: NoteSpace.s2) {
+                        ForEach(info.tags, id: \.self) { tag in
+                            JarvisChip(title: "#" + tag, isLarge: false, identifier: "note.properties.tag." + tag) {
+                                onTag(tag)
+                            }
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .defaultScrollAnchor(.trailing)
+            }
+            .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s2)
+        }
     }
 
     private func links(_ titles: [String]) -> String? {
@@ -156,49 +186,6 @@ struct JarvisNotePropertiesSheet: View {
         }
         .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// Attach: the four ways the design offers, shown as they are until the vault can store a file from the app. Nothing
-/// is attached and nothing is faked.
-struct JarvisNoteAttachSheet: View {
-    let copy: JarvisNotesCopy
-    let onClose: () -> Void
-    @Environment(\.jarvisDesign) private var design
-
-    var body: some View {
-        let palette = design.palette
-        VStack(alignment: .leading, spacing: 12) {
-            JarvisNoteSheetHeader(title: "Attach", closeTitle: copy.done, onClose: onClose)
-            JarvisStatusBanner(
-                systemImage: "paperclip", title: copy.attachUnavailableTitle, message: copy.attachUnavailableMessage
-            )
-            JarvisPanel(isFlush: true) {
-                ForEach(Array(options.enumerated()), id: \.offset) { index, option in
-                    HStack(spacing: 10) {
-                        Image(systemName: option.image)
-                            .font(JarvisFont.font(size: 15, weight: .regular)).foregroundStyle(palette.inkFaint)
-                            .accessibilityHidden(true)
-                        Text(option.title).font(JarvisFont.font(size: 14)).foregroundStyle(palette.inkFaint)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityHint(copy.notUnavailable)
-                    if index < options.count - 1 { JarvisDivider() }
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(NoteSpace.s4)
-        .jarvisAmbientBackground()
-        .jarvisSheetChrome(detents: [.medium], dragIndicator: .visible)
-        .accessibilityIdentifier("note.attach.sheet")
-    }
-
-    private var options: [(title: String, image: String)] {
-        [("Photo library", "photo.on.rectangle"), ("Take a photo", "camera"),
-         ("Scan a document", "doc.viewfinder"), ("Choose a file", "folder")]
     }
 }
 
@@ -270,5 +257,138 @@ struct JarvisNoteLinkPickerSheet: View {
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("note.link.sheet")
+    }
+}
+
+/// Tags: the vault's tags with how many notes carry each, most used first. Choosing one lists the notes with that tag
+/// (or one nested below it); a note opens. Read-only: tags are written in the note itself.
+struct JarvisNoteTagsSheet: View {
+    let client: JarvisNotesClient
+    let copy: JarvisNotesCopy
+    var initialTag: String?
+    let onOpen: (String) -> Void
+    let onClose: () -> Void
+    @Environment(\.jarvisDesign) private var design
+    @State private var tags: VaultNoteTagList?
+    @State private var selected: String?
+    @State private var notes: [VaultNoteSummary]?
+    @State private var failure: String?
+    @State private var attempt = 0
+
+    init(client: JarvisNotesClient, copy: JarvisNotesCopy, initialTag: String? = nil,
+         onOpen: @escaping (String) -> Void, onClose: @escaping () -> Void) {
+        self.client = client
+        self.copy = copy
+        self.initialTag = initialTag
+        self.onOpen = onOpen
+        self.onClose = onClose
+        _selected = State(initialValue: initialTag)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: NoteSpace.s3) {
+            JarvisNoteSheetHeader(title: selected.map { "#" + $0 } ?? "Tags", closeTitle: copy.done, onClose: onClose)
+            if selected != nil, initialTag == nil {
+                JarvisLabelledButton(title: "All tags", systemImage: "chevron.left", identifier: "notes.tags.back",
+                                     isCompact: true, role: .ghost) {
+                    selected = nil
+                    notes = nil
+                    failure = nil
+                }
+            }
+            ScrollView { content }
+        }
+        .padding(NoteSpace.s4)
+        .jarvisAmbientBackground()
+        .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
+        .accessibilityIdentifier("notes.tags.sheet")
+        .task(id: "\(selected ?? "")|\(attempt)") { await load() }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if let failure {
+            VStack(alignment: .leading, spacing: NoteSpace.s3) {
+                Text(failure).jarvisType(.body).foregroundStyle(design.palette.critical)
+                JarvisLabelledButton(title: "Try again", systemImage: "arrow.clockwise", identifier: "notes.tags.retry") {
+                    attempt += 1
+                }
+            }
+        } else if let selected {
+            if let notes {
+                if notes.isEmpty {
+                    Text("No notes carry #\(selected).").jarvisType(.body).foregroundStyle(design.palette.inkMuted)
+                } else {
+                    JarvisPanel(isFlush: true) {
+                        ForEach(Array(notes.enumerated()), id: \.element.id) { index, note in
+                            noteRow(note)
+                            if index < notes.count - 1 { JarvisDivider() }
+                        }
+                    }
+                }
+            } else {
+                JarvisProgressIndicator(controlSize: .small)
+            }
+        } else if let tags {
+            if tags.tags.isEmpty {
+                Text("No tags in the vault yet.").jarvisType(.body).foregroundStyle(design.palette.inkMuted)
+            } else {
+                JarvisPanel(isFlush: true) {
+                    ForEach(Array(tags.tags.enumerated()), id: \.element.id) { index, tag in
+                        tagRow(tag)
+                        if index < tags.tags.count - 1 { JarvisDivider() }
+                    }
+                }
+                if tags.truncated {
+                    Text("Only the most used tags are shown.").jarvisType(.caption).foregroundStyle(design.palette.inkFaint)
+                }
+            }
+        } else {
+            JarvisProgressIndicator(controlSize: .small)
+        }
+    }
+
+    private func tagRow(_ tag: VaultNoteTag) -> some View {
+        JarvisRowButton(identifier: "notes.tags." + tag.name, action: { selected = tag.name }) {
+            HStack(spacing: NoteSpace.s3) {
+                Text("#" + tag.name).jarvisType(.body).foregroundStyle(design.palette.ink)
+                Spacer(minLength: NoteSpace.s2)
+                Text(tag.count == 1 ? "1 note" : "\(tag.count) notes")
+                    .jarvisType(.caption).foregroundStyle(design.palette.inkFaint)
+            }
+            .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
+        }
+    }
+
+    private func noteRow(_ note: VaultNoteSummary) -> some View {
+        JarvisRowButton(identifier: "notes.tags.note." + note.path, action: { onOpen(note.path) }) {
+            HStack(spacing: NoteSpace.s3) {
+                Text(note.title).jarvisType(.body).foregroundStyle(design.palette.ink).lineLimit(1)
+                Spacer(minLength: NoteSpace.s2)
+                Text(note.folder).jarvisType(.caption).foregroundStyle(design.palette.inkFaint)
+            }
+            .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
+        }
+    }
+
+    private func load() async {
+        failure = nil
+        do {
+            if let selected {
+                notes = nil
+                let page = try await client.notes(recentFirst: true, tag: selected)
+                guard !Task.isCancelled, self.selected == selected else { return }
+                notes = page.notes
+            } else if tags == nil {
+                let list = try await client.tags()
+                guard !Task.isCancelled else { return }
+                tags = list
+            }
+        } catch is CancellationError {
+        } catch JarvisClientError.serviceUnavailable {
+            failure = "Tags are not ready yet. Try again in a moment."
+        } catch {
+            failure = copy.message(for: error)
+        }
     }
 }

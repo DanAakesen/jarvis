@@ -29,7 +29,7 @@ struct JarvisFactoryStatusWidgetView: View {
                             .accessibilityHidden(true)
                         Text(title(status).text(language: language))
                             .font(JarvisWidgetType.text(12))
-                            .foregroundStyle(JarvisWidgetTone.inkMuted)
+                            .foregroundStyle(JarvisWidgetTone.ink)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         Spacer(minLength: 2)
@@ -101,7 +101,7 @@ private struct JarvisFactoryTaskRow: View {
                     .lineLimit(1)
                 Text(stateLine)
                     .font(JarvisWidgetType.text(11))
-                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+                    .foregroundStyle(JarvisWidgetTone.ink)
                     .lineLimit(1)
             }
             .privacySensitive()
@@ -152,7 +152,7 @@ struct JarvisFactoryMediumWidgetView: View {
                     Spacer(minLength: 0)
                     Text(JarvisWidgetCopy.noTasks.text(language: language))
                         .font(JarvisWidgetType.text(12))
-                        .foregroundStyle(JarvisWidgetTone.inkMuted)
+                        .foregroundStyle(JarvisWidgetTone.ink)
                 } else {
                     ViewThatFits(in: .vertical) {
                         taskList(data, limit: 3).fixedSize(horizontal: false, vertical: true)
@@ -197,7 +197,7 @@ struct JarvisFactoryLargeWidgetView: View {
                 if data.tasks.isEmpty {
                     Text(JarvisWidgetCopy.noTasks.text(language: language))
                         .font(JarvisWidgetType.text(12))
-                        .foregroundStyle(JarvisWidgetTone.inkMuted)
+                        .foregroundStyle(JarvisWidgetTone.ink)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

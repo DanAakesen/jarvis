@@ -252,6 +252,10 @@ private final class JarvisGateModel: ObservableObject {
         JarvisApprovalNotificationCoordinator.shared.tapHandler = { [weak self] target, receivedAt in
             self?.receive(target, at: receivedAt)
         }
+        // A Control Centre control opens the app through an intent, not a URL; its link takes the same way in.
+        JarvisWidgetLinkInbox.shared.handler = { [weak self] url in
+            self?.receive(url)
+        }
     }
 
     private func linkAccessMayHaveChanged() {
@@ -426,6 +430,7 @@ private final class JarvisGateModel: ObservableObject {
             if !Self.isNavigationFixture {
                 CarScheduleActivityAttributes.clearActivities(expiredOnly: true)
                 Task { await JarvisWatchBridge.shared.refreshDictationCredential() }
+                JarvisNativeAppearance.shared.restorePrimaryIconIfNeeded()
             }
             let requiresLock = policy.shouldLock(lastBackgroundedAt: backgroundedAt, now: Date())
             backgroundedAt = nil
