@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-13 · Save setup reminders in Notes and explain Azure billing failures ([#2546](https://github.com/DanAakesen/jarvis/issues/2546))
+
+The Notes editor checked the whole document on every save. An ordinary reference to an app password could block an unrelated edit or a photo link. [#2547](https://github.com/DanAakesen/jarvis/pull/2547) (`4fd7b087c`) allows two forms in owner-created and edited notes. One is a setup reminder with an optional short purpose. The other is a labelled list of instructions that mentions an app password alongside plain words or a file path in backticks. The rest of the note still goes through the credential check. A nearby bare value or a grouped code can cancel the exception, including when Markdown hides the groups. Prose and filenames can still be ambiguous. Agent writes, Memory, Dictate, paths and commit messages keep their existing checks.
+
+The Azure Usage failure event used to lose its diagnostic fields. The backend now records the failed billing step and a limited set of error fields without returning Azure data in logs. A rate limit pauses refreshes of the affected cache entry for five minutes to an hour. Bill and Budget can recover separately and keep the last good figures with their age. The original cause still needs evidence from a real failure.
+
 ### 2026-12-13 · Chat can use the address on the iPhone map card ([#2525](https://github.com/DanAakesen/jarvis/issues/2525))
 
 The iPhone could show a destination while Jarvis could not confirm its address. [#2548](https://github.com/DanAakesen/jarvis/pull/2548) (`669e66027`) gives PI the numbered names and street addresses from that lookup only when its Apple Maps card accompanies the Chat reply. The handoff adds no storage. The existing card expires within five minutes. Coordinates and images stay out of the result, and the audit record stays redacted. A reply can repeat an address in saved conversation history. The [existing question about Apple Maps terms](#2026-12-09--routes-and-place-searches-work-without-the-iphone-from-apple-maps-on-the-server) remains open.
