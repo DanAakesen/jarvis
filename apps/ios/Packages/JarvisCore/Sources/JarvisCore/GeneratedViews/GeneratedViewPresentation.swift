@@ -149,20 +149,31 @@ extension GeneratedView {
         return listItems >= 2
     }
 
-    /// Two or more result rows, with nothing between them but short headings, and no more headings than rows.
+    /// Result rows with nothing between them but short headings, and no more headings than rows: two or more rows, or
+    /// one timed row under its heading (the next event, a single all-day event, one free slot). One `label: value` row
+    /// alone stays prose.
     private static func isResultRows(_ lines: [String]) -> Bool {
         var rows = 0
+        var timedRows = 0
         var headings = 0
         for line in lines {
             if isResultRow(line) {
                 rows += 1
+                if isTimedRow(line) { timedRows += 1 }
             } else if line.count <= 60, line.last.map({ !".!?…".contains($0) }) ?? false {
                 headings += 1
             } else {
                 return false
             }
         }
-        return rows >= 2 && headings <= rows
+        guard headings <= rows else { return false }
+        return rows >= 2 || (timedRows == 1 && headings == 1)
+    }
+
+    /// The agenda's `09:00–10:00 · Standup` and `All day · Holiday`, and a free slot led by its date and time.
+    private static func isTimedRow(_ line: String) -> Bool {
+        line.contains(" · ")
+            || (line.first?.isNumber == true && line.range(of: #"\d{1,2}:\d{2}"#, options: .regularExpression) != nil)
     }
 
     private static func isResultRow(_ line: String) -> Bool {

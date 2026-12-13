@@ -54,6 +54,9 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
             text(["I checked the forecast for you.", "It stays mild and dry through the evening,",
                   "with a light wind after dark."]),
             text(["No events in this period."]),
+            // One generic `label: value` row, under a heading or not, is a sentence, not a result.
+            text(["Weather", "Today: mild and dry, with a light wind after dark."]),
+            text(["Currently: mild and dry."]),
             text(["**Mild** and dry.", "", "- Light wind."], markdown: true),
         ]
         for data in prose { XCTAssertEqual(try create("text", data), refusal, "\(data)") }
@@ -62,6 +65,10 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
             // The calendar agenda: day headings over time-led and ` · ` rows.
             try create("text", text(["Monday 15 December", "09:00–10:00 · Standup", "12:00–13:00 · Lunch (Cafe)",
                                      "", "Tuesday 16 December", "All day · Holiday"])),
+            // One calendar result under its heading: the next event, a single all-day event, one free slot.
+            try create("text", text(["Monday 15 December", "09:00–10:00 · Standup"])),
+            try create("text", text(["Tuesday 16 December", "All day · Holiday"])),
+            try create("text", text(["Free 30-minute slots:", "15 December 2026 at 10:00 to 15 December 2026 at 10:30"])),
             // Free time: a lead-in over date-led rows.
             try create("text", text(["Free 30-minute slots:", "15 December 2026 at 10:00 to 15 December 2026 at 10:30",
                                      "15 December 2026 at 14:00 to 15 December 2026 at 14:30"])),
