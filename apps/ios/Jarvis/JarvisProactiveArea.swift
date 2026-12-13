@@ -17,6 +17,7 @@ struct JarvisProactiveArea: View {
     let client: JarvisProactiveClient?
     let notesClient: JarvisNotesClient?
     let settingsClient: JarvisSettingsClient?
+    let settingsModel: JarvisProactiveSettingsModel
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
     /// Turns a finding into a task through the Notes client; the backend has no proactive route for it.
@@ -64,7 +65,6 @@ struct JarvisProactiveArea: View {
     @State private var togglingPause = false
     @State private var isRefreshing = false
     @State private var reloadToken = 0
-    @State private var settingsReloadToken = 0
     @State private var wakesToken = 0
     @State private var showsXWatches = false
 
@@ -120,15 +120,9 @@ struct JarvisProactiveArea: View {
                         if selectedTab == .settings {
                             // Settings stays accessible even when Log/Checks are loading, empty, failed or off.
                             JarvisProactiveSettingsTabView(
-                                client: client,
+                                model: settingsModel,
                                 language: language,
-                                readOnly: false,
-                                reloadToken: settingsReloadToken,
-                                onOpenXWatches: { showsXWatches = true },
-                                onSettingsChanged: {
-                                    Task { await refreshAfterSettingsChange() }
-                                },
-                                onFailure: { _ in }
+                                onOpenXWatches: { showsXWatches = true }
                             )
                             .accessibilityElement(children: .contain)
                             .accessibilityIdentifier("proactive.settings.tab")
@@ -184,12 +178,31 @@ struct JarvisProactiveArea: View {
                 .jarvisDockClearance()
         }
         .onAppear {
+            bindSettingsModelCallbacks()
             #if DEBUG && targetEnvironment(simulator)
             let arguments = ProcessInfo.processInfo.arguments
             if arguments.contains("--ui-test-navigation"), arguments.contains("--screenshot-x-watches") {
                 showsXWatches = true
             }
             #endif
+        }
+        .onDisappear {
+            settingsModel.setCallbacks(
+                onSettingsApplied: { settings in
+                    JarvisDeviceLocation.shared.setLocationSourceEnabled(
+                        settings.sources.first { $0.id == .location }?.enabled ?? false
+                    )
+                },
+                onSettingsChanged: {
+                    await JarvisAppCache.invalidate(.proactive, scope: "status")
+                },
+                onFailure: { error in
+                    if JarvisProactiveSettingsModel.accessFailure(for: error) == .signInRequired {
+                        NotificationCenter.default.post(name: .jarvisSignInRequired, object: nil)
+                    }
+                }
+            )
+            settingsModel.flush()
         }
         .task(id: PollKey(active: scenePhase == .active, token: reloadToken)) {
             await poll()
@@ -369,7 +382,7 @@ struct JarvisProactiveArea: View {
                             systemImage: isActive ? "pause" : "play",
                             identifier: "proactive.pauseResume",
                             isBusy: togglingPause,
-                            isDisabled: togglingPause
+                            isDisabled: togglingPause || settingsModel.readOnly
                         ) {
                             Task { await togglePause(currentlyActive: isActive, status: status) }
                         }
@@ -849,12 +862,38 @@ struct JarvisProactiveArea: View {
         }
     }
 
+    private func bindSettingsModelCallbacks() {
+        settingsModel.setCallbacks(
+            onSettingsApplied: { settings in
+                JarvisDeviceLocation.shared.setLocationSourceEnabled(
+                    settings.sources.first { $0.id == .location }?.enabled ?? false
+                )
+            },
+            onSettingsChanged: {
+                await refreshAfterSettingsChange()
+            },
+            onFailure: { error in
+                handleSettingsFailure(error)
+            }
+        )
+    }
+
+    private func handleSettingsFailure(_ error: Error) {
+        let failure = JarvisInsightsFailure(error)
+        if let access = JarvisProactiveSettingsModel.accessFailure(for: error) {
+            statusRefreshFailure = failure
+            if access == .signInRequired {
+                NotificationCenter.default.post(name: .jarvisSignInRequired, object: nil)
+            }
+        }
+    }
+
     private func handleRefreshTap() async {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
         if selectedTab == .settings {
-            settingsReloadToken += 1
+            await settingsModel.load(force: true)
         }
         await refreshAll()
     }
@@ -918,6 +957,7 @@ struct JarvisProactiveArea: View {
             case .refreshing:
                 break
             case .failed(let error, let cached):
+                settingsModel.noteExternalAccessError(error)
                 let failure = JarvisInsightsFailure(error)
                 if let cached {
                     status = .loaded(cached)
@@ -1023,10 +1063,11 @@ struct JarvisProactiveArea: View {
     }
 
     private func togglePause(currentlyActive: Bool, status: JarvisProactiveStatus) async {
-        guard let client, !togglingPause else { return }
+        guard let client, !togglingPause, !settingsModel.readOnly else { return }
         togglingPause = true
         actionFailure = nil
         defer { togglingPause = false }
+        await settingsModel.settle()
         do {
             if currentlyActive {
                 let current = try await client.settings()
@@ -1043,8 +1084,10 @@ struct JarvisProactiveArea: View {
             }
             await JarvisAppCache.invalidate(.proactive, scope: "status")
             await loadAll(client, force: true)
-            settingsReloadToken += 1
+            await settingsModel.load(force: true)
         } catch {
+            settingsModel.noteExternalAccessError(error)
+            handleSettingsFailure(error)
             actionFailure = currentlyActive ? text(.proactivePauseFailed) : text(.proactiveResumeFailed)
         }
     }

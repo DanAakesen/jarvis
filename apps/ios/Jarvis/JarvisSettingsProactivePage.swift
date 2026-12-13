@@ -3,43 +3,26 @@ import SwiftUI
 
 /// Proactive settings embedded in the Proactive screen's Settings tab: the single home on iPhone for all
 /// proactive options (wake switch, People and topics on X, sources, background location, categories, budget
-/// and daily turns, news feeds, scope and review routine). Opening the tab never writes any setting; only
-/// explicit user edits commit after a short pause or on leaving.
+/// and daily turns, news feeds, scope and review routine). Opening the tab never writes any setting; edits
+/// live in the parent-owned `JarvisProactiveSettingsModel` so asynchronous saves and late edits survive tab
+/// switches and leaving/reopening Proactive.
 struct JarvisProactiveSettingsTabView: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
-    let client: JarvisProactiveClient?
+    let model: JarvisProactiveSettingsModel
     let language: JarvisAppLanguage
-    var readOnly = false
-    var reloadToken = 0
     var onOpenXWatches: () -> Void = {}
-    var onSettingsChanged: () -> Void = {}
-    var onFailure: (Error) -> Void = { _ in }
 
-    private enum Load: Equatable { case loading, loaded, failed(JarvisInsightsFailure) }
-
-    @State private var load: Load = .loading
-    @State private var editor: JarvisProactiveSettingsEditor?
-    @State private var status: JarvisProactiveStatus?
-    @State private var background: PiBrainStatus?
-    @State private var wakeSaving = false
-    @State private var wakeFailed = false
-    @State private var checking = false
-    @State private var checkFailed = false
-    @State private var savedAt: Date?
-    @State private var debounce: Task<Void, Never>?
-    @State private var committing = false
     @State private var newFeed = ""
-    @State private var textFocused = false
 
     private func text(_ key: JarvisInsightsLocalizationKey) -> String { jarvisInsightsText(key, language) }
 
-    private var draft: JarvisProactiveSettingsDraft? { editor?.draft }
-    private var canEdit: Bool { editor != nil && !readOnly }
+    private var editor: JarvisProactiveSettingsEditor? { model.editor }
+    private var draft: JarvisProactiveSettingsDraft? { model.draft }
+    private var canEdit: Bool { model.canEdit }
 
     private func isUnsaved<V: Equatable>(_ keyPath: KeyPath<JarvisProactiveSettingsDraft, V>) -> Bool {
-        guard let editor else { return false }
-        return editor.draft[keyPath: keyPath] != JarvisProactiveSettingsDraft(editor.saved)[keyPath: keyPath]
+        model.isUnsaved(keyPath)
     }
 
     var body: some View {
@@ -59,9 +42,8 @@ struct JarvisProactiveSettingsTabView: View {
                 loadPanel.jarvisTypeBoundary()
             }
         }
-        .task(id: reloadToken) { await loadAll() }
-        .onDisappear { commit() }
-        .onChange(of: editor?.draft) { _, _ in scheduleCommit() }
+        .task { await model.load(force: false) }
+        .onDisappear { model.flush() }
         .jarvisMotion(.fast, value: editor?.state)
     }
 
@@ -85,7 +67,7 @@ struct JarvisProactiveSettingsTabView: View {
         let locationSourceEnabled = editor?.saved.sources.first { $0.id == .location }?.enabled ?? false
         return JarvisSettingsGroupPanel(
             title: text(.proactiveSourceLocation),
-            note: "Used by Proactive checks. Requires the Location source to be on."
+            note: text(.proactiveLocationNote)
         ) {
             JarvisBackgroundLocationControl(
                 language: language,
@@ -100,24 +82,32 @@ struct JarvisProactiveSettingsTabView: View {
     @ViewBuilder private var statusLine: some View {
         let palette = design.palette
         HStack(spacing: theme.spacing.small) {
-            switch editor?.state {
-            case .saving:
-                JarvisStatusMark(kind: .running, title: JarvisSettingsCopy.saving)
-            case .failed(let failure):
-                JarvisStatusMark(kind: .critical, title: failureText(failure))
-                if editor?.canRetry == true {
-                    Button(JarvisSettingsCopy.retry) { commit() }
-                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                }
-            default:
-                if editor?.isDirty == true {
-                    JarvisSettingsDot()
-                    Text(JarvisSettingsCopy.notSaved).foregroundStyle(palette.inkMuted)
-                } else if let savedAt {
-                    JarvisStatusMark(kind: .positive,
-                                     title: "\(JarvisSettingsCopy.savedChange) \(savedAt.formatted(date: .omitted, time: .shortened))")
-                } else if editor != nil {
-                    JarvisStatusMark(kind: .neutral, title: JarvisSettingsCopy.synced)
+            if let accessFailure = model.accessFailure {
+                JarvisStatusMark(kind: .critical, title: accessFailureText(accessFailure))
+            } else if model.readOnly {
+                JarvisStatusMark(kind: .neutral, title: JarvisSettingsLocalization.string(.readOnly, language: language))
+            } else {
+                switch editor?.state {
+                case .saving:
+                    JarvisStatusMark(kind: .running, title: JarvisSettingsCopy.saving)
+                case .failed(let failure):
+                    JarvisStatusMark(kind: .critical, title: failureText(failure))
+                    if editor?.canRetry == true {
+                        Button(JarvisSettingsCopy.retry) { model.retry() }
+                            .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                    }
+                default:
+                    if editor?.isDirty == true {
+                        JarvisSettingsDot()
+                        Text(JarvisSettingsCopy.notSaved).foregroundStyle(palette.inkMuted)
+                    } else if let savedAt = model.savedAt {
+                        JarvisStatusMark(
+                            kind: .positive,
+                            title: "\(JarvisSettingsCopy.savedChange) \(savedAt.formatted(date: .omitted, time: .shortened))"
+                        )
+                    } else if editor != nil {
+                        JarvisStatusMark(kind: .neutral, title: JarvisSettingsCopy.synced)
+                    }
                 }
             }
             Spacer(minLength: 0)
@@ -125,6 +115,15 @@ struct JarvisProactiveSettingsTabView: View {
         .font(JarvisFont.font(size: 12))
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    private func accessFailureText(_ failure: JarvisProactiveSettingsModel.AccessFailure) -> String {
+        switch failure {
+        case .signInRequired:
+            return editor == nil ? text(.signInNeeded) : text(.editorSaveSignIn)
+        case .forbidden:
+            return JarvisSettingsLocalization.string(.notOwner, language: language)
+        }
     }
 
     private func failureText(_ failure: JarvisInsightsFailure) -> String {
@@ -138,11 +137,17 @@ struct JarvisProactiveSettingsTabView: View {
 
     @ViewBuilder private var loadPanel: some View {
         JarvisPanel(isFlush: true) {
-            switch load {
+            switch model.loadState {
             case .failed(let failure):
-                JarvisSettingsNavRow(title: text(failure.localizationKey), value: JarvisSettingsCopy.retry,
-                                     showsChevron: false, showsDivider: false, identifier: "settings.proactive.retry") {
-                    Task { await loadAll() }
+                let message = model.accessFailure.map(accessFailureText) ?? text(failure.localizationKey)
+                JarvisSettingsNavRow(
+                    title: message,
+                    value: JarvisSettingsCopy.retry,
+                    showsChevron: false,
+                    showsDivider: false,
+                    identifier: "settings.proactive.retry"
+                ) {
+                    Task { await model.load(force: true) }
                 }
             default:
                 JarvisLoadingView(title: JarvisSettingsCopy.loading, size: .inline).jarvisPadding(.large)
@@ -154,27 +159,33 @@ struct JarvisProactiveSettingsTabView: View {
 
     @ViewBuilder private var wakePanel: some View {
         JarvisSettingsGroupPanel(title: "", note: statusNote) {
-            if let background, background.available {
+            if let background = model.background, background.available {
                 JarvisSettingsSwitchRow(
-                    title: "Proactive suggestions", note: "Let Jarvis look at your day and bring up what matters.",
-                    isOn: Binding(get: { self.background?.allowsProactiveWakes == true }, set: { setWake($0) }),
-                    isDisabled: readOnly || wakeSaving, showsDivider: false, identifier: "settings.proactive.enabled"
+                    title: "Proactive suggestions",
+                    note: "Let Jarvis look at your day and bring up what matters.",
+                    isOn: Binding(
+                        get: { model.background?.allowsProactiveWakes == true },
+                        set: { model.setWake($0) }
+                    ),
+                    isDisabled: model.readOnly || model.wakeSaving,
+                    showsDivider: false,
+                    identifier: "settings.proactive.enabled"
                 )
-                if wakeFailed {
+                if model.wakeFailed {
                     Text(JarvisSettingsLocalization.string(.proactiveSaveFailed, language: language))
                         .font(JarvisFont.font(size: 12))
                         .foregroundStyle(design.palette.critical)
                         .jarvisPadding(.large)
                 }
-                if let status {
-                    JarvisSettingsRow(title: "Check now", note: checkFailed ? text(.editorSaveFailed) : nil) {
-                        Button(text(.proactiveCheckNow)) { checkNow() }
+                if let status = model.status {
+                    JarvisSettingsRow(title: "Check now", note: model.checkFailed ? text(.editorSaveFailed) : nil) {
+                        Button(text(.proactiveCheckNow)) { model.checkNow() }
                             .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
-                            .disabled(readOnly || checking || !JarvisProactiveLogic.canCheckNow(status))
+                            .disabled(model.readOnly || model.checking || !JarvisProactiveLogic.canCheckNow(status))
                             .accessibilityIdentifier("settings.proactive.checkNow")
                     }
                 }
-            } else if case .loading = load {
+            } else if case .loading = model.loadState {
                 JarvisLoadingView(title: JarvisSettingsCopy.loading, size: .inline).jarvisPadding(.large)
             } else {
                 Text(JarvisSettingsCopy.unavailable)
@@ -186,7 +197,7 @@ struct JarvisProactiveSettingsTabView: View {
     }
 
     private var statusNote: String? {
-        guard let status else { return nil }
+        guard let status = model.status else { return nil }
         switch JarvisProactiveLogic.statusLine(status) {
         case .checking: return "Checking now."
         case .off: return "Off."
@@ -225,7 +236,7 @@ struct JarvisProactiveSettingsTabView: View {
     }
 
     private var sourceProblems: [JarvisProactiveSourceStatus] {
-        (status?.sources ?? []).filter { $0.enabled && $0.state != "ok" && $0.reason != nil }
+        (model.status?.sources ?? []).filter { $0.enabled && $0.state != "ok" && $0.reason != nil }
     }
 
     private var categoriesPanel: some View {
@@ -251,23 +262,27 @@ struct JarvisProactiveSettingsTabView: View {
                 range: Double(JarvisProactiveLimits.budgetRange.lowerBound)...Double(JarvisProactiveLimits.budgetRange.upperBound),
                 step: 10, isUnsaved: isUnsaved(\.budgetText), isDisabled: !canEdit, showsDivider: false,
                 identifier: "settings.proactive.budget"
-            ) { editor?.draft.budgetText = String(Int($0.rounded())) }
+            ) { value in
+                model.edit { $0.budgetText = String(Int(value.rounded())) }
+            }
             JarvisSettingsStepperRow(
                 title: text(.editorBackgroundTurns), value: draft?.backgroundTurnsPerDay ?? 12,
                 range: JarvisProactiveLimits.backgroundTurnsRange,
                 isUnsaved: isUnsaved(\.backgroundTurnsPerDay), isDisabled: !canEdit,
                 identifier: "settings.proactive.backgroundTurns"
-            ) { editor?.draft.backgroundTurnsPerDay = $0 }
+            ) { value in
+                model.edit { $0.backgroundTurnsPerDay = value }
+            }
         }
     }
 
     private var budgetNote: String? {
         var parts: [String] = []
-        if let budget = status?.budget {
+        if let budget = model.status?.budget {
             parts.append(JarvisInsightsLocalization.format(.proactiveBudgetSpend, language: language,
                 budget.estimatedSpendDkk.formatted() + " DKK", budget.monthlyLimitDkk.formatted() + " DKK"))
         }
-        if let today = background?.today ?? status?.background?.today {
+        if let today = model.background?.today ?? model.status?.background?.today {
             parts.append(JarvisInsightsLocalization.format(.proactiveTurnsToday, language: language,
                 today.usedTurns, today.allowedTurns))
         }
@@ -321,7 +336,9 @@ struct JarvisProactiveSettingsTabView: View {
                 selection: draft?.scope.rawValue ?? "all", isUnsaved: isUnsaved(\.scope), isDisabled: !canEdit,
                 showsDivider: false, identifier: "settings.proactive.scope"
             ) { value in
-                if let scope = JarvisProactiveScope(rawValue: value) { editor?.draft.scope = scope }
+                if let scope = JarvisProactiveScope(rawValue: value) {
+                    model.edit { $0.scope = scope }
+                }
             }
         }
     }
@@ -336,9 +353,9 @@ struct JarvisProactiveSettingsTabView: View {
                         ? text(JarvisProactiveIssue.invalidBrainInstructions.localizationKey) : nil,
                     isUnsaved: isUnsaved(\.brainInstructions), isDisabled: !canEdit, showsDivider: false,
                     identifier: "settings.proactive.brainInstructions",
-                    onChange: { editor?.draft.brainInstructions = $0 },
-                    onCommit: { commit() },
-                    onFocusChange: { textFocused = $0 }
+                    onChange: { value in model.edit { $0.brainInstructions = value } },
+                    onCommit: { model.flush() },
+                    onFocusChange: { model.setTextFocused($0) }
                 )
             }
         }
@@ -347,140 +364,34 @@ struct JarvisProactiveSettingsTabView: View {
     // MARK: Editing
 
     private func toggleSource(_ id: JarvisProactiveSourceID) {
-        guard let index = editor?.draft.sources.firstIndex(where: { $0.id == id }) else { return }
-        editor?.draft.sources[index].enabled.toggle()
+        model.edit { draft in
+            guard let index = draft.sources.firstIndex(where: { $0.id == id }) else { return }
+            draft.sources[index].enabled.toggle()
+        }
     }
 
     private func toggleCategory(_ id: JarvisProactiveCategory) {
-        guard let index = editor?.draft.categories.firstIndex(where: { $0.id == id }) else { return }
-        editor?.draft.categories[index].enabled.toggle()
+        model.edit { draft in
+            guard let index = draft.categories.firstIndex(where: { $0.id == id }) else { return }
+            draft.categories[index].enabled.toggle()
+        }
     }
 
     private func addFeed() {
         let value = newFeed.trimmingCharacters(in: .whitespaces)
-        guard !value.isEmpty, var current = editor?.draft else { return }
-        current.feedsText = (current.feeds + [value]).joined(separator: "\n")
-        editor?.draft = current
+        guard !value.isEmpty else { return }
+        model.edit { draft in
+            draft.feedsText = (draft.feeds + [value]).joined(separator: "\n")
+        }
         newFeed = ""
     }
 
     private func removeFeed(at index: Int) {
-        guard var current = editor?.draft else { return }
-        var feeds = current.feeds
-        guard feeds.indices.contains(index) else { return }
-        feeds.remove(at: index)
-        current.feedsText = feeds.joined(separator: "\n")
-        editor?.draft = current
-    }
-
-    // MARK: Loading and saving
-
-    private func loadAll() async {
-        guard let client else {
-            load = .failed(.notConfigured)
-            return
-        }
-        if editor == nil { load = .loading }
-        async let latestStatus = try? client.status()
-        async let latestBackground = try? client.backgroundStatus()
-        do {
-            let settings = try await client.settings()
-            if Task.isCancelled { return }
-            JarvisDeviceLocation.shared.setLocationSourceEnabled(settings.sources.first { $0.id == .location }?.enabled ?? false)
-            if var current = editor, current.isDirty {
-                current.rebase(onto: settings)
-                editor = current
-            } else {
-                editor = JarvisProactiveSettingsEditor(settings: settings)
-            }
-            load = .loaded
-        } catch {
-            if Task.isCancelled { return }
-            if editor == nil {
-                load = .failed(JarvisInsightsFailure(error))
-            }
-            onFailure(error)
-        }
-        status = await latestStatus
-        background = await latestBackground
-    }
-
-    private func scheduleCommit() {
-        debounce?.cancel()
-        // Typed text is saved when the field is left, not on a pause in the middle of a word.
-        guard editor?.canConfirm == true, !textFocused else { return }
-        debounce = Task {
-            try? await Task.sleep(for: .milliseconds(800))
-            if !Task.isCancelled { commit() }
-        }
-    }
-
-    private func commit() {
-        debounce?.cancel()
-        guard !readOnly, !committing, let client, var current = editor, let patch = current.beginSave() else { return }
-        editor = current
-        committing = true
-        Task { await perform(patch, client: client) }
-    }
-
-    private func perform(_ patch: JarvisProactiveSettingsPatch, client: JarvisProactiveClient) async {
-        defer { committing = false }
-        do {
-            let settings = try await client.updateSettings(patch)
-            JarvisDeviceLocation.shared.setLocationSourceEnabled(settings.sources.first { $0.id == .location }?.enabled ?? false)
-            editor?.saveSucceeded(settings)
-            savedAt = Date()
-            status = try? await client.status()
-            onSettingsChanged()
-        } catch {
-            onFailure(error)
-            if JarvisInsightsFailure(error) == .conflict, let latest = try? await client.settings() {
-                editor?.rebase(onto: latest)
-            }
-            editor?.saveFailed(error)
-        }
-        if editor?.canConfirm == true, editor?.state != .failed(.conflict) { scheduleCommit() }
-    }
-
-    private func setWake(_ enabled: Bool) {
-        guard let client, !readOnly, !wakeSaving else { return }
-        wakeSaving = true
-        wakeFailed = false
-        Task {
-            defer { wakeSaving = false }
-            do {
-                background = try await client.setBackgroundEnabled(enabled)
-                status = try? await client.status()
-                onSettingsChanged()
-            } catch {
-                onFailure(error)
-                // A response can fail after the server saved, so read back before showing a failure.
-                if let latest = try? await client.backgroundStatus() {
-                    background = latest
-                    if latest.available, latest.enabled == enabled, latest.allowsProactiveWakes == enabled {
-                        onSettingsChanged()
-                        return
-                    }
-                }
-                wakeFailed = true
-            }
-        }
-    }
-
-    private func checkNow() {
-        guard let client, !readOnly, !checking else { return }
-        checking = true
-        checkFailed = false
-        Task {
-            defer { checking = false }
-            do {
-                try await client.checkNow()
-                status = try? await client.status()
-                onSettingsChanged()
-            } catch {
-                checkFailed = true
-                onFailure(error)
-            }
+        model.edit { draft in
+            var feeds = draft.feeds
+            guard feeds.indices.contains(index) else { return }
+            feeds.remove(at: index)
+            draft.feedsText = feeds.joined(separator: "\n")
         }
     }
 }

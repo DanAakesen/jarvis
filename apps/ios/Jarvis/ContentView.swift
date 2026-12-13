@@ -43,6 +43,9 @@ struct ContentView: View {
     @State private var usageClient: JarvisUsageClient?
     @State private var statusClient: JarvisStatusClient?
     @State private var proactiveClient: JarvisProactiveClient?
+    /// Proactive settings live above the Proactive page so asynchronous saves and late edits survive
+    /// switching between Log/Checks/Settings or leaving and returning to Proactive.
+    @State private var proactiveSettingsModel: JarvisProactiveSettingsModel
     @State private var factoryClient: JarvisFactoryClient?
     private let factoryScreenshot: JarvisFactoryScreenshotConfiguration?
     private let factoryFixtureMode: Bool
@@ -171,9 +174,11 @@ struct ContentView: View {
                 : try? JarvisHealthLiftFixture.makeClient(empty: healthState == "empty"))
             : Self.makeHealthClient(fixtureMode: fixtureMode))
         let insightsClient = fixtureMode || navigationFixtureMode ? JarvisInsightsFixture.makeClient() : Self.makeInsightsClient()
+        let initialProactiveClient = insightsClient.map { JarvisProactiveClient(client: $0) }
         _usageClient = State(initialValue: insightsClient.map { JarvisUsageClient(client: $0) })
         _statusClient = State(initialValue: insightsClient.map { JarvisStatusClient(client: $0) })
-        _proactiveClient = State(initialValue: insightsClient.map { JarvisProactiveClient(client: $0) })
+        _proactiveClient = State(initialValue: initialProactiveClient)
+        _proactiveSettingsModel = State(initialValue: Self.makeProactiveSettingsModel(client: initialProactiveClient))
         let opensProactiveSettings = arguments.contains("--screenshot-settings-state=proactive")
             || arguments.contains("--screenshot-settings-state=location")
             || arguments.contains("--screenshot-proactive-settings")
@@ -320,6 +325,7 @@ struct ContentView: View {
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
                         workspaceRuntime.resetSession()
+                        proactiveSettingsModel.resetSession()
                         await voiceModel.end(returnToChat: false)
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
@@ -450,6 +456,7 @@ struct ContentView: View {
                 if phase == .active {
                     returnToChatAfterVoiceIfNeeded()
                 } else {
+                    proactiveSettingsModel.flush()
                     var transaction = Transaction()
                     transaction.disablesAnimations = true
                     withTransaction(transaction) { navigation.closeSidebar() }
@@ -598,6 +605,7 @@ struct ContentView: View {
                 client: proactiveClient,
                 notesClient: notesClient,
                 settingsClient: settingsClient,
+                settingsModel: proactiveSettingsModel,
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
                 addTask: { item in try await addProactiveTask(item) },
@@ -844,11 +852,32 @@ struct ContentView: View {
         try? JarvisComposition.makeClient(accessTokenProvider: JarvisUnavailableAccessTokenProvider())
     }
 
+    private static func makeProactiveSettingsModel(client: JarvisProactiveClient?) -> JarvisProactiveSettingsModel {
+        JarvisProactiveSettingsModel(
+            client: client,
+            onSettingsApplied: { settings in
+                JarvisDeviceLocation.shared.setLocationSourceEnabled(
+                    settings.sources.first { $0.id == .location }?.enabled ?? false
+                )
+            },
+            onSettingsChanged: {
+                await JarvisAppCache.invalidate(.proactive, scope: "status")
+            },
+            onFailure: { error in
+                if JarvisProactiveSettingsModel.accessFailure(for: error) == .signInRequired {
+                    NotificationCenter.default.post(name: .jarvisSignInRequired, object: nil)
+                }
+            }
+        )
+    }
+
     private func remakeInsightsClients() {
         let client = fixtureMode || navigationFixtureMode ? JarvisInsightsFixture.makeClient() : Self.makeInsightsClient()
+        let nextProactive = client.map { JarvisProactiveClient(client: $0) }
         usageClient = client.map { JarvisUsageClient(client: $0) }
         statusClient = client.map { JarvisStatusClient(client: $0) }
-        proactiveClient = client.map { JarvisProactiveClient(client: $0) }
+        proactiveClient = nextProactive
+        proactiveSettingsModel.bind(client: nextProactive)
     }
 
     /// "Add to tasks" on a suggestion creates a personal task through the Notes client; the fixtures accept it as is.

@@ -248,6 +248,7 @@ public enum JarvisInsightsLocalizationKey: String, CaseIterable, Sendable {
     case proactiveBackgroundLocationPermissionStatus = "insights.proactiveBackgroundLocationPermissionStatus"
     case proactiveBackgroundLocationSourceOffStatus = "insights.proactiveBackgroundLocationSourceOffStatus"
     case proactiveOpenLocationSettings = "insights.proactiveOpenLocationSettings"
+    case proactiveLocationNote = "insights.proactiveLocationNote"
     case proactiveReasonTodoMissing = "insights.proactiveReasonTodoMissing"
     case proactiveReasonTodoAmbiguous = "insights.proactiveReasonTodoAmbiguous"
     case proactiveReasonNoProvider = "insights.proactiveReasonNoProvider"

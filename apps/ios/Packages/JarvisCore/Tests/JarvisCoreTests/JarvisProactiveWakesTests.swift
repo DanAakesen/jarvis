@@ -61,4 +61,381 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertFalse(editor.isDirty)
         XCTAssertNil(editor.beginSave())
     }
+
+    func testEditorSaveSucceededRebasesOnlyEditsAfterSentSnapshot() throws {
+        let rev1 = String(repeating: "1", count: 64)
+        let rev2 = String(repeating: "2", count: 64)
+        let initial = makeConfig(revision: rev1, enabledSources: [])
+        var editor = JarvisProactiveSettingsEditor(settings: initial)
+
+        // Toggle A (x = true) and start save #1.
+        setSource(&editor.draft, .x, enabled: true)
+        let firstPatch = try XCTUnwrap(editor.beginSave())
+        XCTAssertEqual(firstPatch.expectedRevision, rev1)
+        XCTAssertEqual(firstPatch.sources?.first { $0.id == .x }?.enabled, true)
+
+        // While save #1 is in flight, flip A back to false and turn B (news) on.
+        setSource(&editor.draft, .x, enabled: false)
+        setSource(&editor.draft, .news, enabled: true)
+
+        // Server responds to save #1 with A = true, B = false at rev2.
+        let afterFirst = makeConfig(revision: rev2, enabledSources: [.x])
+        editor.saveSucceeded(afterFirst)
+
+        XCTAssertEqual(editor.saved.revision, rev2)
+        XCTAssertEqual(editor.state, .idle)
+        XCTAssertTrue(editor.isDirty)
+        XCTAssertEqual(editor.draft.sources.first { $0.id == .x }?.enabled, false)
+        XCTAssertEqual(editor.draft.sources.first { $0.id == .news }?.enabled, true)
+
+        let secondPatch = try XCTUnwrap(editor.beginSave())
+        XCTAssertEqual(secondPatch.expectedRevision, rev2)
+        XCTAssertEqual(secondPatch.sources?.first { $0.id == .x }?.enabled, false)
+        XCTAssertEqual(secondPatch.sources?.first { $0.id == .news }?.enabled, true)
+    }
+
+    @MainActor
+    func testLateEditDuringInFlightSaveSurvivesFlushAndDrainsWithNewRevision() async throws {
+        let rev1 = String(repeating: "a", count: 64)
+        let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in }
+        )
+
+        await model.load()
+        XCTAssertEqual(model.editor?.saved.revision, rev1)
+        let initialCount = await server.patches.count
+        XCTAssertEqual(initialCount, 0)
+
+        await server.hold()
+        // Toggle A (x) and start save #1.
+        model.edit { setProactiveSource(&$0, .x, enabled: true) }
+        model.flush()
+        await server.waitForSave(1)
+
+        // While save #1 is in flight, toggle B (news) and leave Proactive (flush).
+        model.edit { setProactiveSource(&$0, .news, enabled: true) }
+        model.flush()
+
+        // Immediately reopening Proactive > Settings must show the live local edits, not stale rev1.
+        await model.load(force: false)
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .x }?.enabled, true)
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .news }?.enabled, true)
+        XCTAssertTrue(model.isSaving)
+
+        await server.release()
+        await model.settle()
+
+        let patches = await server.patches
+        XCTAssertEqual(patches.count, 2)
+        XCTAssertEqual(patches[0].expectedRevision, rev1)
+        XCTAssertEqual(patches[0].sources?.map { "\($0.id.rawValue)=\($0.enabled)" }, ["x=true"])
+        let rev2 = await server.revisionHistory[1]
+        let rev3 = await server.revisionHistory[2]
+        XCTAssertEqual(patches[1].expectedRevision, rev2)
+        XCTAssertEqual(patches[1].sources?.map { "\($0.id.rawValue)=\($0.enabled)" }, ["news=true"])
+
+        XCTAssertEqual(model.editor?.saved.revision, rev3)
+        XCTAssertEqual(model.editor?.state, .saved)
+        XCTAssertEqual(model.editor?.isDirty, false)
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .x }?.enabled, true)
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .news }?.enabled, true)
+    }
+
+    @MainActor
+    func testStaleReloadStartedBeforeSaveIsDiscarded() async {
+        let rev1 = String(repeating: "a", count: 64)
+        let staleConfig = makeConfig(revision: rev1, enabledSources: [])
+        let server = FakeProactiveSettingsServer(config: staleConfig)
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in }
+        )
+
+        await model.load()
+        let staleTicket = model.beginRead()
+
+        model.edit { setProactiveSource(&$0, .x, enabled: true) }
+        model.flush()
+        await model.settle()
+
+        let latestRevision = model.editor?.saved.revision
+        XCTAssertNotEqual(latestRevision, rev1)
+
+        // Late read from before the save must be rejected.
+        let accepted = model.receiveSettings(staleConfig, since: staleTicket)
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(model.editor?.saved.revision, latestRevision)
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .x }?.enabled, true)
+    }
+
+    @MainActor
+    func testRejectedSaveDoesNotRetryInfinitelyAndRecoversOnExplicitRetry() async {
+        let rev1 = String(repeating: "a", count: 64)
+        let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+        var failures: [Error] = []
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in },
+            onFailure: { failures.append($0) }
+        )
+
+        await model.load()
+        await server.failNextSave(JarvisClientError.httpStatus(400))
+
+        model.edit { setProactiveSource(&$0, .x, enabled: true) }
+        model.flush()
+        await model.settle()
+
+        var patchCount = await server.patches.count
+        XCTAssertEqual(patchCount, 1, "Rejected save must not auto-retry")
+        XCTAssertEqual(model.editor?.state, .failed(.failed))
+        XCTAssertEqual(model.editor?.canRetry, true)
+        XCTAssertEqual(failures.count, 1)
+
+        // Leaving/switching tabs must not retry a rejected save.
+        model.flush()
+        await model.settle()
+        patchCount = await server.patches.count
+        XCTAssertEqual(patchCount, 1)
+
+        // Explicit user retry sends once and succeeds.
+        model.retry()
+        await model.settle()
+        patchCount = await server.patches.count
+        XCTAssertEqual(patchCount, 2)
+        XCTAssertEqual(model.editor?.state, .saved)
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .x }?.enabled, true)
+    }
+
+    @MainActor
+    func testConflictRebasesOntoLatestRevisionAndRetriesOnceOnExplicitAction() async {
+        let rev1 = String(repeating: "a", count: 64)
+        let revOther = String(repeating: "c", count: 64)
+        let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in }
+        )
+
+        await model.load()
+        // Another device updated monthly budget to 80 at revOther.
+        await server.setServerConfig(makeConfig(revision: revOther, monthlyBudgetDkk: 80, enabledSources: []))
+
+        model.edit { setProactiveSource(&$0, .x, enabled: true) }
+        model.flush()
+        await model.settle()
+
+        var patches = await server.patches
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertEqual(model.editor?.state, .failed(.conflict))
+        XCTAssertEqual(model.editor?.saved.revision, revOther)
+        XCTAssertEqual(model.draft?.budget, 80)
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .x }?.enabled, true)
+
+        model.retry()
+        await model.settle()
+        patches = await server.patches
+        XCTAssertEqual(patches.count, 2)
+        XCTAssertEqual(patches[1].expectedRevision, revOther)
+        XCTAssertNil(patches[1].monthlyBudgetDkk)
+        XCTAssertEqual(patches[1].sources?.first { $0.id == .x }?.enabled, true)
+        XCTAssertEqual(model.editor?.state, .saved)
+    }
+
+    @MainActor
+    func testForbiddenAndSignInErrorsLockReadOnlyAndSurfaceWithoutSwallowing() async {
+        let rev1 = String(repeating: "a", count: 64)
+        let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+        var captured: [Error] = []
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in },
+            onFailure: { captured.append($0) }
+        )
+
+        await model.load()
+        await server.failNextSave(JarvisClientError.notOwner)
+        model.edit { setProactiveSource(&$0, .x, enabled: true) }
+        model.flush()
+        await model.settle()
+
+        XCTAssertTrue(model.readOnly)
+        XCTAssertEqual(model.accessFailure, .forbidden)
+        XCTAssertFalse(model.canEdit)
+        XCTAssertEqual(captured.count, 1)
+
+        // Further edits and retries are blocked while read-only.
+        model.edit { setProactiveSource(&$0, .news, enabled: true) }
+        model.retry()
+        await model.settle()
+        let patchCount = await server.patches.count
+        XCTAssertEqual(patchCount, 1)
+
+        // Sign-in required on initial load surfaces cleanly without hiding X path.
+        var signInErrors: [Error] = []
+        let signInModel = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { throw JarvisClientError.signInRequired },
+            saveSettings: { _ in throw JarvisClientError.signInRequired },
+            sleep: { _ in },
+            onFailure: { signInErrors.append($0) }
+        )
+        await signInModel.load()
+        XCTAssertTrue(signInModel.readOnly)
+        XCTAssertEqual(signInModel.accessFailure, .signInRequired)
+        XCTAssertEqual(signInModel.loadState, .failed(.signInRequired))
+        XCTAssertEqual(signInErrors.count, 1)
+    }
+
+    @MainActor
+    func testOpeningAndLeavingWithoutEditsNeverWrites() async {
+        let rev1 = String(repeating: "a", count: 64)
+        let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in }
+        )
+
+        await model.load()
+        model.flush()
+        await model.settle()
+
+        let patches = await server.patches
+        XCTAssertTrue(patches.isEmpty)
+        XCTAssertEqual(model.editor?.state, .idle)
+    }
+
+    private func makeConfig(
+        revision: String,
+        monthlyBudgetDkk: Int = 50,
+        enabledSources: Set<JarvisProactiveSourceID>
+    ) -> JarvisProactiveConfig {
+        JarvisProactiveConfig(
+            paused: false,
+            monthlyBudgetDkk: monthlyBudgetDkk,
+            backgroundTurnsPerDay: 12,
+            sources: JarvisProactiveSourceID.allCases.map {
+                JarvisProactiveToggle(id: $0, enabled: enabledSources.contains($0))
+            },
+            newsFeeds: [],
+            brainInstructions: nil,
+            revision: revision
+        )
+    }
+
+    private func setSource(_ draft: inout JarvisProactiveSettingsDraft, _ id: JarvisProactiveSourceID, enabled: Bool) {
+        setProactiveSource(&draft, id, enabled: enabled)
+    }
+}
+
+private func setProactiveSource(
+    _ draft: inout JarvisProactiveSettingsDraft,
+    _ id: JarvisProactiveSourceID,
+    enabled: Bool
+) {
+    if let index = draft.sources.firstIndex(where: { $0.id == id }) {
+        draft.sources[index].enabled = enabled
+    }
+}
+
+private actor FakeProactiveSettingsServer {
+    private var config: JarvisProactiveConfig
+    private(set) var patches: [JarvisProactiveSettingsPatch] = []
+    private(set) var revisionHistory: [String]
+    private var holding = false
+    private var nextSaveFailure: (any Error)?
+    private var gates: [CheckedContinuation<Void, Never>] = []
+    private var arrivals: [CheckedContinuation<Void, Never>] = []
+
+    init(config: JarvisProactiveConfig) {
+        self.config = config
+        self.revisionHistory = [config.revision]
+    }
+
+    func hold() { holding = true }
+
+    func failNextSave(_ error: any Error) { nextSaveFailure = error }
+
+    func setServerConfig(_ updated: JarvisProactiveConfig) {
+        config = updated
+        revisionHistory.append(updated.revision)
+    }
+
+    func release() {
+        holding = false
+        gates.forEach { $0.resume() }
+        gates = []
+    }
+
+    func waitForSave(_ count: Int) async {
+        while patches.count < count {
+            await withCheckedContinuation { arrivals.append($0) }
+        }
+    }
+
+    func load() async throws -> JarvisProactiveConfig {
+        config
+    }
+
+    func save(_ patch: JarvisProactiveSettingsPatch) async throws -> JarvisProactiveConfig {
+        patches.append(patch)
+        arrivals.forEach { $0.resume() }
+        arrivals = []
+        if holding {
+            await withCheckedContinuation { gates.append($0) }
+            try Task.checkCancellation()
+        }
+        if let failure = nextSaveFailure {
+            nextSaveFailure = nil
+            throw failure
+        }
+        if patch.expectedRevision != config.revision {
+            throw JarvisClientError.httpStatus(409)
+        }
+        var nextSources = config.sources
+        if let patchedSources = patch.sources {
+            for toggle in patchedSources {
+                if let index = nextSources.firstIndex(where: { $0.id == toggle.id }) {
+                    nextSources[index].enabled = toggle.enabled
+                }
+            }
+        }
+        var nextCategories = config.categories
+        if let patchedCategories = patch.categories {
+            for toggle in patchedCategories {
+                if let index = nextCategories.firstIndex(where: { $0.id == toggle.id }) {
+                    nextCategories[index].enabled = toggle.enabled
+                }
+            }
+        }
+        let hex = String(revisionHistory.count + 1, radix: 16)
+        let nextRev = String(repeating: "0", count: max(0, 64 - hex.count)) + hex
+        config = JarvisProactiveConfig(
+            paused: patch.paused ?? config.paused,
+            monthlyBudgetDkk: patch.monthlyBudgetDkk ?? config.monthlyBudgetDkk,
+            backgroundTurnsPerDay: patch.backgroundTurnsPerDay ?? config.backgroundTurnsPerDay,
+            sources: nextSources,
+            categories: nextCategories,
+            suggestionScope: patch.suggestionScope ?? config.suggestionScope,
+            newsFeeds: patch.newsFeeds ?? config.newsFeeds,
+            brainInstructions: patch.brainInstructions ?? config.brainInstructions,
+            revision: nextRev
+        )
+        revisionHistory.append(nextRev)
+        return config
+    }
 }
