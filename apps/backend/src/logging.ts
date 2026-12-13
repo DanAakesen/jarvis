@@ -646,10 +646,10 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       Object.assign(fields, sqlErrorLogFields(input));
     }
     // Counts only (#2527): `stream_counts` and `closed` say what one connection received, line by line, never which post or rule,
-    // and which validated field a rejected post failed, by its fixed count name only.
+    // which validated field a rejected post failed, by its fixed count name only, and how many posts fell back to ordinary text.
     for (const key of ['httpStatus', 'limit', 'remaining', 'reset', 'retryAfterMs', 'delayMs', 'gapMs', 'queries', 'returned', 'processed', 'matched',
       'rejected', 'dropped', 'openMs', 'keepalives', 'lines', 'unreadable', 'ignored', 'unknownRules', 'unmatched', 'duplicates', 'eligible', 'filtered',
-      ...tiboRejectionKeys]) {
+      'noteFallback', ...tiboRejectionKeys]) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value;
     }

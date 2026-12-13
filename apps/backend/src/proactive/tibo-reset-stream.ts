@@ -58,16 +58,28 @@ const rulesSchema = z.object({
   errors: z.array(z.unknown()).optional(),
 });
 const postIdShape = /^[1-9]\d{0,19}$/u;
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+/**
+ * A post's text for PI (#2527): the full text of a long post when X sent a usable `note_tweet.text`, otherwise the post's own
+ * validated `text`. `note_tweet` is optional, so a malformed one (not an object, or its `text` missing, not a string or blank)
+ * never rejects the post; it falls back to the ordinary text, which X always sends for a long post too, and is counted as
+ * `noteFallback`. The required fields stay strict.
+ */
+function withPostText<T extends { text: string; note_tweet?: unknown }>(post: T): Omit<T, 'note_tweet'> & { text: string; noteFallback: boolean } {
+  const { note_tweet: note, ...rest } = post;
+  const long = isRecord(note) && typeof note.text === 'string' && note.text.trim() ? note.text : undefined;
+  return { ...rest, text: long ?? post.text, noteFallback: note !== undefined && long === undefined };
+}
 const streamTweetSchema = z.object({
   id: z.string().regex(postIdShape), author_id: z.string(), text: z.string(), created_at: z.iso.datetime({ offset: true }),
-  note_tweet: z.object({ text: z.string() }).optional(),
+  note_tweet: z.unknown().optional(),
   referenced_tweets: z.array(z.object({ type: z.string(), id: z.string().optional() })).optional(),
-});
+}).transform(withPostText);
 const includedTweetSchema = z.object({
   id: z.string().regex(postIdShape),
   text: z.string(),
-  note_tweet: z.object({ text: z.string() }).optional(),
-});
+  note_tweet: z.unknown().optional(),
+}).transform(withPostText);
 // Expansions are read entry by entry (readExpansions), so a malformed included post never discards the valid primary post.
 const postSchema = z.object({
   data: streamTweetSchema,
@@ -82,7 +94,7 @@ const postSchema = z.object({
  */
 const rejectionFields = {
   id: 'Id', author_id: 'AuthorId', text: 'Text', created_at: 'CreatedAt',
-  note_tweet: 'NoteTweet', referenced_tweets: 'ReferencedTweets', matching_rules: 'MatchingRules',
+  referenced_tweets: 'ReferencedTweets', matching_rules: 'MatchingRules',
 } as const;
 const rejectionKinds = ['Missing', 'Type', 'Form'] as const;
 type RejectionKey = 'rejectedDataType' | 'rejectedOther' |
@@ -91,7 +103,6 @@ export const tiboRejectionKeys: readonly RejectionKey[] = [
   'rejectedDataType', 'rejectedOther',
   ...Object.values(rejectionFields).flatMap(field => rejectionKinds.map(kind => `rejected${field}${kind}` as const)),
 ];
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 function rejectionReasons(event: Record<string, unknown>, issues: readonly z.core.$ZodIssue[]): Set<RejectionKey> {
   const reasons = new Set<RejectionKey>();
@@ -102,8 +113,7 @@ function rejectionReasons(event: Record<string, unknown>, issues: readonly z.cor
     if (typeof field !== 'string' || !Object.hasOwn(rejectionFields, field)) { reasons.add('rejectedOther'); continue; }
     const name = rejectionFields[field as keyof typeof rejectionFields];
     const value = field === 'matching_rules' ? event.matching_rules : data[field];
-    const rightType = field === 'note_tweet' ? isRecord(value)
-      : field === 'referenced_tweets' || field === 'matching_rules' ? Array.isArray(value) : typeof value === 'string';
+    const rightType = field === 'referenced_tweets' || field === 'matching_rules' ? Array.isArray(value) : typeof value === 'string';
     reasons.add(`rejected${name}${value === undefined ? 'Missing' : rightType ? 'Form' : 'Type'}`);
   }
   return reasons;
@@ -237,6 +247,8 @@ interface StreamCounts {
   filtered: number;
   /** Malformed included posts dropped from otherwise valid posts. */
   dropped: number;
+  /** Valid posts, primary or included, whose malformed optional long text fell back to their ordinary text. */
+  noteFallback: number;
 }
 
 class StreamError extends Error {
@@ -370,8 +382,10 @@ interface Expansions {
   readonly suspectIds: ReadonlySet<string>;
   /** Malformed entries dropped (an unreadable `includes` or `includes.tweets` counts as one). */
   readonly dropped: number;
+  /** Valid entries whose malformed long text fell back to their ordinary text. */
+  readonly noteFallback: number;
 }
-const noExpansions: Expansions = { valid: [], billedIds: [], suspectIds: new Set(), dropped: 0 };
+const noExpansions: Expansions = { valid: [], billedIds: [], suspectIds: new Set(), dropped: 0, noteFallback: 0 };
 
 function readExpansions(includes: unknown): Expansions {
   if (includes === undefined) return noExpansions;
@@ -383,18 +397,20 @@ function readExpansions(includes: unknown): Expansions {
   const billedIds: string[] = [];
   const suspectIds = new Set<string>();
   let dropped = 0;
+  let noteFallback = 0;
   for (const entry of tweets) {
     const parsed = includedTweetSchema.safeParse(entry);
     if (parsed.success) {
       valid.push(parsed.data);
       billedIds.push(parsed.data.id);
+      if (parsed.data.noteFallback) noteFallback += 1;
       continue;
     }
     dropped += 1;
     const id: unknown = typeof entry === 'object' && entry !== null ? (entry as { id?: unknown }).id : undefined;
     if (typeof id === 'string' && postIdShape.test(id)) { billedIds.push(id); suspectIds.add(id); }
   }
-  return { valid, billedIds, suspectIds, dropped };
+  return { valid, billedIds, suspectIds, dropped, noteFallback };
 }
 
 function extractQuotedPost(
@@ -405,7 +421,7 @@ function extractQuotedPost(
   if (!quotedRef?.id || !expansions.valid.length || expansions.suspectIds.has(quotedRef.id)) return undefined;
   const match = expansions.valid.find(tweet => tweet.id === quotedRef.id);
   if (!match) return undefined;
-  const text = (match.note_tweet?.text ?? match.text).trim();
+  const text = match.text.trim();
   return text ? { id: match.id, text } : undefined;
 }
 
@@ -430,7 +446,7 @@ async function deliverWatchPost(
 ): Promise<Delivery> {
   const watchIds = [...new Set(candidates.flatMap(rule => rule.criteria.map(item => item.watch.id)))];
   if (!watchIds.length) return 'unmatched';
-  const liveText = data.note_tweet?.text ?? data.text;
+  const liveText = data.text;
   const quoted = extractQuotedPost(data.referenced_tweets, expansions);
   const receivedAt = now();
   const personOnly = candidates.every(rule => rule.criteria.every(item => item.mode === 'person'));
@@ -500,6 +516,7 @@ async function runGapCatchup(
   let matched = 0;
   let rejected = 0;
   let dropped = 0;
+  let noteFallback = 0;
   let failure: StreamFields | undefined;
   // Recent search lags the live stream. Keep reading live while the last second of the gap indexes.
   const endTime = new Date(Math.ceil(connectedAt.getTime() / 1000) * 1000);
@@ -551,7 +568,11 @@ async function runGapCatchup(
     const rejectedIds: string[] = [];
     for (const entry of parsed.data ?? []) {
       const row = streamTweetSchema.safeParse(entry);
-      if (row.success) { rows.push(row.data); continue; }
+      if (row.success) {
+        rows.push(row.data);
+        if (row.data.noteFallback) noteFallback += 1;
+        continue;
+      }
       rejected += 1;
       const id: unknown = typeof entry === 'object' && entry !== null ? (entry as { id?: unknown }).id : undefined;
       if (typeof id === 'string' && postIdShape.test(id)) rejectedIds.push(id);
@@ -559,6 +580,7 @@ async function runGapCatchup(
     returned += parsed.data?.length ?? 0;
     const included = readExpansions(parsed.includes);
     dropped += included.dropped;
+    noteFallback += included.noteFallback;
     if (parsed.meta?.next_token) truncated = true;
     const allPageIds = [...new Set([...rows.map(row => row.id), ...rejectedIds, ...included.billedIds])];
     if (!allPageIds.length) continue;
@@ -631,7 +653,8 @@ async function runGapCatchup(
     if (hitDailyCap || aborted || failed) break;
   }
 
-  const counts = { queries, returned, processed: processedPosts, matched, ...(rejected ? { rejected } : {}), ...(dropped ? { dropped } : {}) };
+  const counts = { queries, returned, processed: processedPosts, matched, ...(rejected ? { rejected } : {}), ...(dropped ? { dropped } : {}),
+    ...(noteFallback ? { noteFallback } : {}) };
   if (hitDailyCap) {
     options.log('catchup_cap', counts);
     if (truncated) options.log('catchup_truncated');
@@ -732,7 +755,7 @@ async function readStream(
     connection.addEventListener('abort', cancel, { once: true });
     const counts: StreamCounts = {
       openMs: 0, keepalives: 0, lines: 0, unreadable: 0, ignored: 0, rejected: 0, unknownRules: 0,
-      unmatched: 0, duplicates: 0, eligible: 0, filtered: 0, dropped: 0,
+      unmatched: 0, duplicates: 0, eligible: 0, filtered: 0, dropped: 0, noteFallback: 0,
     };
     // Only the rejection reasons seen on this connection, so a quiet connection logs none of them.
     const reasons: Partial<Record<RejectionKey, number>> = {};
@@ -790,12 +813,14 @@ async function readStream(
             continue;
           }
           const { data, includes, matching_rules } = parsed.data;
+          if (data.noteFallback) counts.noteFallback += 1;
           const candidates = matching_rules.flatMap(match => rules.get(match.id) ?? []);
           if (!candidates.length) { counts.unmatched += 1; continue; }
           if (seenInCatchup.has(data.id)) { counts.duplicates += 1; continue; }
           if (catchupActive) seenOnStream.add(data.id);
           const expansions = readExpansions(includes);
           counts.dropped += expansions.dropped;
+          counts.noteFallback += expansions.noteFallback;
           const outcome = await deliverWatchPost(options, data, expansions, candidates, daily, signal, shutdown, now);
           counts[outcome] += 1;
         }

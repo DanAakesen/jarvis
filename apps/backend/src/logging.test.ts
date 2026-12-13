@@ -664,7 +664,7 @@ describe('structured log export', () => {
     ['proactive.tibo_stream', { state: 'checkpoint_error', cause: 'database', sqlNumber: 1205, sqlClass: 13, sqlState: 51, sqlLine: 1 }],
     ['proactive.tibo_stream', {
       state: 'stream_counts', openMs: 1_800_000, keepalives: 90, lines: 3, unreadable: 0, ignored: 0, rejected: 1, unknownRules: 0,
-      unmatched: 0, duplicates: 0, eligible: 1, filtered: 1, dropped: 1, rejectedCreatedAtForm: 1, rejectedMatchingRulesForm: 1,
+      unmatched: 0, duplicates: 0, eligible: 1, filtered: 1, dropped: 1, noteFallback: 1, rejectedCreatedAtForm: 1, rejectedMatchingRulesForm: 1,
     }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
