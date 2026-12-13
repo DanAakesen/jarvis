@@ -19,6 +19,21 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-13 · Windows minimised voice call takes the composer's place ([#2335](https://github.com/DanAakesen/jarvis/issues/2335))
+
+Completes the Windows part of [#2335](https://github.com/DanAakesen/jarvis/issues/2335) so a running voice call replaces the shared composer with a voice bar instead of leaving a text field beside it ([#2509](https://github.com/DanAakesen/jarvis/pull/2509)).
+
+- **Minimised means away from the voice screen.** On Windows, a minimised call is one running on Home or with the widget folded to its Mini bar; no separate minimise button is added because the approved Windows voice design has none.
+- **Shared ring button.** The Mini bar's trailing button uses the same outlined accent ring as the dock composer so every Windows composer matches.
+
+### 2026-12-13 · Rename a note within its folder and keep every link to it ([#2299](https://github.com/DanAakesen/jarvis/issues/2299))
+
+Adds `PATCH /notes/note` to rename a Markdown note within its folder and update self-links, backlinks and canonical links in the managed Vault map in one non-forced Git commit ([#2500](https://github.com/DanAakesen/jarvis/pull/2500)), completing the server parts of [#2299](https://github.com/DanAakesen/jarvis/issues/2299).
+
+- **Splice path ranges only.** Uses the already-locked `micromark` parser and helpers to rewrite only concrete link destination ranges on checked Git bytes without regenerating Markdown, keeping raw HTML, code, YAML, formatting and line endings intact, reparsing every edited file to confirm link integrity and refusing ambiguous, frontmatter, label or canvas-breaking edits.
+- **Same-folder, unique-name scope.** Shares the Vault link resolver across graph, rename and attachments, requires unique old and new basenames across folders and keeps renames in one folder so attachments, relative links and task scope stay stable; open and completed task identities and automatic reminder keys are verified so no reminder breaks.
+- **Single Git publish and locked SQL recovery.** Reads visible Markdown and canvas blobs directly from Git rather than trusting truncated index links, publishes one non-forced ref update carrying the original creation date, and records a single recovery journal entry under the owner preferences row lock (`renameRecovery`: `finishing` or `needs_review`). Recovery fast-forwards for 24 hours, verifies published vs. rejected commits by Git ancestry in read-only mode afterwards and moves pins, visits and proactive evidence in one SQL transaction.
+
 ### 2026-12-12 · `search_web` is the only web lookup, with raised credit caps and one quick retry ([#2283](https://github.com/DanAakesen/jarvis/issues/2283))
 
 By owner decisions on [#2283](https://github.com/DanAakesen/jarvis/issues/2283), Jarvis's own web search (`search_web`) is the only way to the web, and pay-as-you-go after the 1,000 free monthly credits is accepted ([#2492](https://github.com/DanAakesen/jarvis/pull/2492)).
