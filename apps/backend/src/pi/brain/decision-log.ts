@@ -1,3 +1,4 @@
+import { wakeDecisions } from './wake.js';
 import { dayKey, localTimeLabel } from '../../proactive/time.js';
 import type { QueuedEvent } from '../../proactive/events/types.js';
 import { shouldRedact } from '../../vault/index.js';
@@ -35,7 +36,14 @@ export function renderDecision(record: DecisionRecord): string {
     `${name} ${ok}${other > 0 ? ` ok, ${other} not ok` : ''}`).join(', ');
   const told = result.run.sent.length === 0 ? 'nothing' : result.run.sent.map(({ text }) =>
     shouldRedact(text) ? '(withheld: it looked like a credential)' : `"${text.trim()}"`).join('\n');
-  const statement = result.text.trim();
+  const actions = result.run.actions ?? [];
+  const delivered = new Set([...(result.run.reported ?? []), ...result.run.sent.flatMap(message => message.actionIds ?? [])]);
+  const pending = actions.filter(action => !delivered.has(action.id)).length;
+  const confirmed = actions.filter(action => action.certainty === 'confirmed' || action.certainty === 'reported').length;
+  // Don't persist free-form closing text from a wake that saw a transient post.
+  const statement = events.some(e => e.source === 'x')
+    ? JSON.stringify(Object.fromEntries([...wakeDecisions(result.text).quiet].filter(([id]) => events.some(e => e.id === id))))
+    : result.text.trim();
   const statementText = shouldRedact(statement) ? '(withheld: it looked like a credential)' : statement || '(no statement)';
   const header = `## ${localTimeLabel(record.at)} · run ${record.runId} · ${result.ok ? 'done' : `failed (${record.errorMessage ?? result.outcome})`}`;
   return [
@@ -51,6 +59,10 @@ export function renderDecision(record: DecisionRecord): string {
     ...result.run.sent.flatMap(message => message.eventRefs?.length
       ? [`Chat message ${message.messageId} cites: ${message.eventRefs.join(', ')}.`]
       : []),
+    ...result.run.sent.flatMap(message => message.needs ? [`Chat message ${message.messageId} needs Dan: ${message.needs}.`] : []),
+    ...(actions.length ? [pending || actions.length !== confirmed
+      ? 'Confirmed changes: ' + confirmed + '. Other outcomes: ' + (actions.length - confirmed) + '. Reports pending: ' + pending + '.'
+      : 'Changed: ' + confirmed + ' (told by receipt).'] : []),
     ...(result.run.sent.length === 0 && result.run.outreachHeld
       ? [`Delivery held: ${result.run.outreachHeld}${result.run.holdCode ? ` (${result.run.holdCode})` : ''}.`] : []),
     ...(result.run.refusalCodes?.length ? [`Delivery refusals in order: ${result.run.refusalCodes.join(', ')}.`] : []),

@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { ownerSessionAuditReasons } from './auth/session/audit.js';
+import { browserVerificationFailureReasons } from './core/browser-agent.js';
 import {
   createLogger, createTelemetry, errorClassName, isRegisteredLogEvent, safeErrorFields, safeHistoricalLogFields,
 } from './logging.js';
@@ -284,6 +285,40 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
+  it('exports only content-free browser verification failure diagnostics and accepts every browserVerificationFailureReason', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    for (const reason of browserVerificationFailureReasons) {
+      logger.warn({
+        surface: 'internal_browser',
+        model: 'gpt-6.1-terra',
+        reason,
+        statusCode: 400,
+        errorClass: 'TimeoutError',
+        url: 'https://private.example/secret?token=abc',
+        title: 'Private Page',
+        goal: 'Private Goal',
+        body: 'Private provider error body',
+      }, 'browser_do.verification_failed');
+    }
+    logger.warn({ surface: 'private', model: 'bad model name', reason: 'private', statusCode: 99, errorClass: 'bad class!' }, 'browser_do.verification_failed');
+    const parsed = records.map((r) => JSON.parse(r) as Record<string, unknown>);
+    expect(parsed.slice(0, browserVerificationFailureReasons.length).map((r) => r.reason)).toEqual([...browserVerificationFailureReasons]);
+    expect(parsed[0]).toMatchObject({
+      msg: 'browser_do.verification_failed',
+      surface: 'internal_browser',
+      model: 'gpt-6.1-terra',
+      statusCode: 400,
+      errorClass: 'TimeoutError',
+    });
+    expect(parsed.at(-1)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'browser_do.verification_failed',
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret|token/iu);
+  });
+
   it.each([
     { event: 'image_generation.failed', fields: { reason: 'provider_http_error', status: 429 } },
   ])('exports only safe generation diagnostics for $event', ({ event, fields }) => {
@@ -422,6 +457,23 @@ describe('structured log export', () => {
     expect(JSON.parse(records[1]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'weather.phase' });
     expect(JSON.parse(records[2]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'weather.phase', phase: 'home_location', outcome: 'ok' });
     expect(records.join('')).not.toContain('private');
+  });
+
+  it('exports only surface and noteAppended on pi.unbacked_action_claim', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    logger.warn({ surface: 'message_dan', noteAppended: false, text: 'private message', tool: 'private' }, 'pi.unbacked_action_claim');
+    logger.warn({ surface: 'private', noteAppended: 'yes' }, 'pi.unbacked_action_claim');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.unbacked_action_claim',
+      surface: 'message_dan', noteAppended: false,
+    });
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.unbacked_action_claim',
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
   it('exports only the bounded fields of a pi.mcp_tool and never arguments, results or the turn reference', () => {
@@ -574,7 +626,9 @@ describe('structured log export', () => {
     ['pi.priority', { reason: 'scorer_failed', failure: 'unavailable' }],
     ['pi.priority', { policyVersion: 3, waiting: 12, closed: 4, collapsed: 2, model: 6, fallback: 0, deferred: 0 }],
     ['proactive.tibo_stream', { state: 'credits_required' }],
-    ['proactive.tibo_stream', { state: 'connected' }],
+    ['proactive.tibo_stream', { state: 'connected', gapMs: 18004 }],
+    ['proactive.tibo_stream', { state: 'rate_limited', refusal: 'request', httpStatus: 429, remaining: 0, reset: 12345 }],
+    ['proactive.tibo_stream', { state: 'catchup_completed', queries: 3, returned: 2, processed: 1, matched: 1 }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -1178,6 +1232,15 @@ describe('structured log export', () => {
     }));
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
+  });
+
+  it('logs a meal estimate as outcome, model and tokens only', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    const fields = { outcome: 'estimated', model: 'gpt-6-luna', inputTokens: 900, outputTokens: 120 };
+    logger.info({ ...fields, image: 'private-image', name: 'private-meal', energyKcal: 640 }, 'health.meal_estimate');
+    expect(JSON.parse(records[0]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'health.meal_estimate', ...fields });
   });
 
   it('exports watch metadata without images, summaries, comments, or watch instructions', () => {

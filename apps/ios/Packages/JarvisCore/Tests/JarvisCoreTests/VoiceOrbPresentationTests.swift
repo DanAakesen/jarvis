@@ -42,6 +42,40 @@ final class VoiceOrbPresentationTests: XCTestCase {
         XCTAssertEqual(small.windowTop, 250)
     }
 
+    func testTheStageFillsTheHeightDownToTheControls() {
+        let tall = 700.0, widest = 361.0
+        let off = VoiceStageLayout.fitting(hasWindow: false, captionsVisible: false,
+                                           availableHeight: tall, maximumOrbDiameter: widest)
+        XCTAssertEqual(off.orbDiameter, widest)
+        // Orb and state line sit in the middle of the free height, with the same gap above and below.
+        let end = off.orbTopMargin + off.orbDiameter + VoiceStageLayout.columnGap + VoiceStageLayout.stateHeight
+        XCTAssertEqual(tall - end, off.orbTopMargin - VoiceStageLayout.make(hasWindow: false, captionsVisible: false).orbTopMargin,
+                       accuracy: 0.001)
+        let small = VoiceStageLayout.fitting(hasWindow: true, captionsVisible: false,
+                                             availableHeight: tall, maximumOrbDiameter: widest)
+        XCTAssertEqual(small.windowTop + small.windowHeight, tall + VoiceStageLayout.columnTopInset, accuracy: 0.001)
+        let behind = VoiceStageLayout.fitting(hasWindow: true, captionsVisible: true,
+                                              availableHeight: tall, maximumOrbDiameter: widest)
+        XCTAssertGreaterThan(behind.windowHeight, VoiceStageLayout.standardWindowHeight)
+        XCTAssertLessThanOrEqual(behind.orbDiameter, widest)
+        // The captions below the window never start above its bottom edge.
+        let columnTop = behind.orbDiameter + behind.orbBottomMargin + VoiceStageLayout.columnGap
+            + VoiceStageLayout.stateHeight + VoiceStageLayout.columnGap + VoiceStageLayout.columnTopInset
+        XCTAssertGreaterThanOrEqual(columnTop, behind.windowTop + behind.windowHeight)
+    }
+
+    func testAPhoneAsShortAsTheDesignKeepsTheDesignSizes() {
+        for captions in [true, false] {
+            for window in [true, false] {
+                XCTAssertEqual(
+                    VoiceStageLayout.fitting(hasWindow: window, captionsVisible: captions,
+                                             availableHeight: 400, maximumOrbDiameter: 361),
+                    VoiceStageLayout.make(hasWindow: window, captionsVisible: captions)
+                )
+            }
+        }
+    }
+
     func testReconnectCountsAreCappedAtThePolicyMaximum() {
         XCTAssertEqual(VoiceOrbPresentation.reconnectAttempt(.reconnecting(attempt: 2))?.attempt, 2)
         XCTAssertEqual(VoiceOrbPresentation.reconnectAttempt(.reconnecting(attempt: 2))?.maximum, 8)

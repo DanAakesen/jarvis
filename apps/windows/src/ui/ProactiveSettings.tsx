@@ -1,9 +1,11 @@
+import { Loading } from "../design/Loading";
 import { backgroundTurnAllowance } from "@jarvis/contracts";
 import { useEffect, useState, type FormEvent } from "react";
 import { ArrowClockwise, Check, GearSix, WarningCircle } from "@phosphor-icons/react";
 import { count, Pane, Range, rangeText, Row, Section, Toggle } from "../settings/parts";
 import { useWorkspaceRead } from "./useWorkspaceRead";
 import "../design/settings.css";
+import { standing, standingWord } from "../design/standing.mjs";
 
 type Switch = {id:string; enabled:boolean};
 type Preferences = {
@@ -60,7 +62,7 @@ function InboxSection({account}:{account:string|null}){
       <button type="button" className="jv-btn jv-btn--sm" disabled={page.loading} onClick={refresh}>Refresh</button>
     </div>
     <div className="jv-setlist">
-      {page.loading&&!page.data&&<Row plain label={<span role="status">Loading Inbox…</span>}/>}
+      {page.loading&&!page.data&&<Loading rows={3}/>}
       {page.error&&<Row plain label={<span role="alert">Inbox could not be loaded.</span>}><button type="button" className="jv-btn jv-btn--sm" onClick={refresh}>Retry</button></Row>}
       {page.data?.items.length===0&&!page.error&&<Row plain label="No open Inbox items in this scope."/>}
       {page.data?.items.map(item=><Row plain key={item.id} label={item.title}
@@ -107,6 +109,7 @@ function StatusBlock({account,paused,live,page:whole=false}:{account:string|null
   const outreachLabel=outreach?.outcome==="sent"?"Sent an update"
     :outreach?.outcome==="quiet"?"Chose silence"
     :outreach?.outcome==="held"?`Delivery held. ${outreach.reason??"The update could not be sent."}`:null;
+  const spent=live&&live.budget.monthlyLimitDkk>0?standing(live.budget.estimatedSpendDkk,live.budget.monthlyLimitDkk,{lower:true}):null;
   return <section className="jv-setlist jv-proactive" aria-label="Proactive status">
     <div className="jv-proactive__top">
       {live?<span className={"jv-status"+(live.paused||live.quietNow?"":" jv-status--positive")}><i className="jv-dot"/>{live.paused?"Paused":live.quietNow?"Quiet hours":"Active"}</span>
@@ -120,14 +123,15 @@ function StatusBlock({account,paused,live,page:whole=false}:{account:string|null
       {digest&&digestLabel&&<div><dt>Last digest</dt><dd className="num-sm">{when(digest.at)}</dd><dd>{digestLabel}</dd></div>}
       {outreach&&outreachLabel&&<div><dt>Latest proactive outreach</dt><dd className="num-sm">{when(outreach.at)}</dd><dd>{outreachLabel}</dd></div>}
       {reflection&&<div><dt>{reflection.profileChanged?"About me updated":"Profile reviewed"}</dt><dd className="num-sm">{when(reflection.at)}</dd></div>}
-      <div><dt>Estimated this month</dt><dd className="num-sm">{live.budget.estimatedSpendDkk.toFixed(2)} <span className="jv-unit">/ {live.budget.monthlyLimitDkk} DKK</span></dd></div>
+      <div className="jv-proactive__budget"><dt>Estimated this month</dt><dd className="num-sm">{live.budget.estimatedSpendDkk.toFixed(2)} <span className="jv-unit">/ {live.budget.monthlyLimitDkk} DKK</span></dd>
+        {live.budget.monthlyLimitDkk>0&&<dd><div className={"jv-kpi__bar"+(spent?" is-"+spent:"")} role="img" aria-label={Math.round(live.budget.estimatedSpendDkk/live.budget.monthlyLimitDkk*100)+"% of the monthly limit"+(spent?", "+standingWord(spent,true):"")}><i style={{"--v":Math.min(100,live.budget.estimatedSpendDkk/live.budget.monthlyLimitDkk*100)} as React.CSSProperties}/></div></dd>}</div>
     </dl>}
     {(notice||page.error)&&<p className="jv-proactive__note" role="status">{page.error||notice}</p>}
     {open&&<div className="jv-proactive__runs">
       {page.data?.runs.map(r=><Row plain key={r.id} label={new Date(r.startedAt).toLocaleString()} help={outreachReason(r.reason)??r.findingCount+" findings"}>
         <span className="jv-status">{r.status==="done"?"Completed":label(r.status)}</span>
       </Row>)}
-      {!page.data?.runs.length&&<Row plain label={page.loading?"Loading checks…":"No checks yet."}/>}
+      {!page.data?.runs.length&&(page.loading?<Loading rows={3}/>:<Row plain label="No checks yet."/>)}
     </div>}
   </section>;
 }
@@ -163,9 +167,9 @@ export function ProactiveSettings({account}:{account:string|null}) {
     status.refresh();
   };
   const idle=<span className="jv-sub">Proactive settings are saved together with Save changes.</span>;
-  if(!base||remote.loading)return <Pane footer={idle}><div className="jv-empty" role="status">
-    {remote.error?<><WarningCircle className="is-critical"/><strong>Proactive settings could not be loaded</strong>{remote.error}
-      <button type="button" className="jv-btn" onClick={refresh}>Retry</button></>:<span className="jv-wait">Loading proactive settings…</span>}</div></Pane>;
+  if(!base||remote.loading)return <Pane footer={idle}>
+    {remote.error?<div className="jv-empty" role="alert"><WarningCircle className="is-critical"/><strong>Could not load the proactive settings</strong>{remote.error}
+      <button type="button" className="jv-btn" onClick={refresh}>Retry</button></div>:<Loading shape="form" rows={6} bare/>}</Pane>;
   const values={...base,...changes}, live=status.data;
   const change=(patch:Partial<Preferences>)=>setChanges(previous=>({...previous,...patch}));
   const changed=Object.keys(changes), dirty=changed.length>0;

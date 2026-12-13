@@ -89,18 +89,34 @@ enum JarvisWidgetType {
     }
 }
 
+extension EnvironmentValues {
+    /// How the system shows the Home Screen widget around this view; set once by the shared widget treatment.
+    /// Live Activities and Lock Screen widgets never set it and stay `.standard`.
+    @Entry var jarvisWidgetPresentation: JarvisWidgetPresentation = .standard
+}
+
 /// The Jarvis mark, drawn from the approved logo. The image set switches with the appearance.
+/// The filament is thin and mostly translucent, which reads as a glow on the agreed surface but nearly vanishes when
+/// the system tints the widget. Tinted, the mark takes the accent from its own outline and is laid three times over,
+/// so the same drawing shows at the strength of the text.
 struct JarvisWidgetMark: View {
     var size: CGFloat
+    @Environment(\.jarvisWidgetPresentation) private var presentation
 
     var body: some View {
-        Image("JarvisMark")
-            .resizable()
-            .widgetAccentedRenderingMode(.accentedDesaturated)
-            .scaledToFit()
-            .frame(width: size, height: size)
-            .widgetAccentable()
-            .accessibilityHidden(true)
+        ZStack {
+            ForEach(0..<(presentation.isTinted ? 3 : 1), id: \.self) { _ in
+                Image("JarvisMark")
+                    .resizable()
+                    .widgetAccentedRenderingMode(
+                        presentation.isTinted ? WidgetAccentedRenderingMode.accented : .accentedDesaturated
+                    )
+                    .scaledToFit()
+            }
+        }
+        .frame(width: size, height: size)
+        .widgetAccentable()
+        .accessibilityHidden(true)
     }
 }
 
@@ -224,17 +240,37 @@ struct JarvisWidgetPill: View {
     let icon: JarvisIconName?
     let title: String?
     var isPrimary = false
+    @Environment(\.jarvisWidgetPresentation) private var presentation
 
     var body: some View {
+        let tone = JarvisWidgetControlTone(isPrimary: isPrimary, presentation: presentation)
         HStack(spacing: 6) {
             if let icon { JarvisIcon(icon).font(JarvisWidgetType.text(14, .semibold)) }
             if let title { Text(title).font(JarvisWidgetType.text(13.5, .semibold)) }
         }
-        .foregroundStyle(isPrimary ? JarvisWidgetTone.onAccent : JarvisWidgetTone.ink)
+        .foregroundStyle(tone.label)
         .frame(maxWidth: title == nil ? 38 : .infinity)
         .frame(height: 34)
-        .background(isPrimary ? JarvisWidgetTone.accent : JarvisWidgetTone.fillControl, in: Capsule())
+        .background(tone.fill, in: Capsule())
         .widgetAccentable(isPrimary)
+    }
+}
+
+/// The label and fill of a widget control. In full colour: the label on the accent, or ink on the quiet control fill.
+/// Tinted, the system draws a control's fill and label in one tint, so a solid fill would hide the label: the label
+/// stays opaque ink and the fill becomes a translucent ink, stronger for the main action.
+struct JarvisWidgetControlTone {
+    let label: Color
+    let fill: Color
+
+    init(isPrimary: Bool, presentation: JarvisWidgetPresentation) {
+        if presentation.isTinted {
+            label = JarvisWidgetTone.ink
+            fill = JarvisWidgetTone.ink.opacity(isPrimary ? 0.3 : 0.16)
+        } else {
+            label = isPrimary ? JarvisWidgetTone.onAccent : JarvisWidgetTone.ink
+            fill = isPrimary ? JarvisWidgetTone.accent : JarvisWidgetTone.fillControl
+        }
     }
 }
 
@@ -243,13 +279,15 @@ struct JarvisWidgetRoundIcon: View {
     let icon: JarvisIconName
     var isPrimary = false
     var size: CGFloat = 30
+    @Environment(\.jarvisWidgetPresentation) private var presentation
 
     var body: some View {
+        let tone = JarvisWidgetControlTone(isPrimary: isPrimary, presentation: presentation)
         JarvisIcon(icon)
             .font(JarvisWidgetType.text(size * 0.42, .semibold))
-            .foregroundStyle(isPrimary ? JarvisWidgetTone.onAccent : JarvisWidgetTone.ink)
+            .foregroundStyle(tone.label)
             .frame(width: size, height: size)
-            .background(isPrimary ? JarvisWidgetTone.accent : JarvisWidgetTone.fillControl, in: Circle())
+            .background(tone.fill, in: Circle())
             .widgetAccentable(isPrimary)
     }
 }

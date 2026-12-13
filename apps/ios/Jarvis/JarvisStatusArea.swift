@@ -47,12 +47,12 @@ struct JarvisStatusArea: View {
     var body: some View {
         JarvisPageChromeScaffold(
             header: {
+                // The status is passive information beside the title (`info`), never an action in a bottom bar (#2455).
                 JarvisPageHeader(
                     title: JarvisDestination.status.localizedTitle(language: language),
-                    language: language
-                ) {
-                    headerFreshness
-                }
+                    language: language,
+                    info: { headerFreshness }
+                )
             },
             content: {
                 ScrollView {
@@ -68,16 +68,18 @@ struct JarvisStatusArea: View {
                             }
                             .accessibilityIdentifier("status.unconfigured")
                         } else if isInitialLoading {
-                            loadingSkeleton
+                            loadingSkeleton.jarvisTypeBoundary()
                         } else if let snapshot = state.snapshot {
-                            topBanners(snapshot)
+                            // Each section is its own type (#2454): as one type this page was larger than the ones that
+                            // overflowed the phone's main-thread stack.
+                            topBanners(snapshot).jarvisTypeBoundary()
                             switch tab {
                             case .services:
-                                servicesBody(snapshot)
+                                servicesBody(snapshot).jarvisTypeBoundary()
                             case .vaultMirror:
-                                vaultMirrorBody(snapshot)
+                                vaultMirrorBody(snapshot).jarvisTypeBoundary()
                             case .smoke:
-                                smokeBody(snapshot)
+                                smokeBody(snapshot).jarvisTypeBoundary()
                             }
                         } else if let failure = state.failure {
                             JarvisPanel {

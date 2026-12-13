@@ -1,3 +1,4 @@
+import { Loading } from "../design/Loading";
 import { useCallback,useLayoutEffect,useRef,useState,useSyncExternalStore } from "react";
 import { ArrowsClockwise, Check, WarningCircle } from "@phosphor-icons/react";
 import { Pane, rangeText, Row, Section } from "../settings/parts";
@@ -24,8 +25,8 @@ export function HealthTargets({account,training,draft}:{account:string|null;trai
   useLayoutEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
   const report=saved??read.data;
   if(!report)return <Pane footer={<span className="jv-sub">Targets are saved together with Save targets.</span>}>
-    <div className="jv-empty" role="status">{read.error?<><WarningCircle className="is-critical"/><strong>Targets could not be loaded</strong>{read.error}
-      <button type="button" className="jv-btn" onClick={read.refresh}>Retry</button></>:<span className="jv-wait">Loading targets…</span>}</div></Pane>;
+    {read.error?<div className="jv-empty" role="alert"><WarningCircle className="is-critical"/><strong>Could not load the targets</strong>{read.error}
+      <button type="button" className="jv-btn" onClick={read.refresh}>Retry</button></div>:<Loading shape="form" rows={6} bare/>}</Pane>;
   const changed=Object.keys(edits);
   const conflicts=(snapshot:Target)=>changed.filter(k=>edits[k].base!==snapshot.targets[k]&&value(edits[k].text)!==snapshot.targets[k]);
   const unresolved=conflicts(report);

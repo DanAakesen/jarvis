@@ -53,7 +53,7 @@ export type OrbFrame = {
 
 /** A painter for one canvas. Call `paint` once per frame with the seconds since the last one. */
 export function createOrbPainter(ctx: CanvasRenderingContext2D) {
-  var q = null, W = { listen: 0, think: 0, act: 0, speak: 0, err: 0, conn: 0, recon: 0 }, lvl = 0, t = 0, T = 0, drawn = 0, i;
+  var q = null, W = { listen: 0, think: 0, act: 0, speak: 0, err: 0, conn: 0, recon: 0 }, lvl = 0, t = 0, T = 0, L = 0, drawn = 0, i;
   return function paint(frame: OrbFrame, elapsed: number) {
       var dt = Math.min(.05, elapsed), st = frame.state === 'tool' ? 'acting' : frame.state, goalS = S[st] || S.idle, k, j;
       var ms = frame.still ? 0 : 1, col = { ink: frame.colours.ink, acc: frame.colours.accent, cau: frame.colours.caution, cri: frame.colours.critical };
@@ -67,6 +67,9 @@ export function createOrbPainter(ctx: CanvasRenderingContext2D) {
       var target = 0, voiced = st === 'speaking' || st === 'listening';
       if (frame.level === undefined) { var v = Math.sin(t * 4.6) * Math.sin(t * 1.7 + 1) + .3 * Math.sin(t * 8.3) + .25; target = voiced ? Math.max(.04, Math.min(1, v * .9 + .3)) : 0; } else target = frame.level || 0;
       lvl = ms === 0 ? (voiced ? .62 : 0) : follow(lvl, target, dt, 12, 5); if (frame.mic === false && st === 'listening') lvl = 0;
+      // The phase of the listening shimmer grows by the time step at the speed the level gives. Multiplying the whole elapsed
+      // time by the level made every change of level jump the phase, more the longer the orb had run.
+      if (ms === 0 || snap && !drawn) L = t * (2.2 + lvl * 2.5); else L += dt * (2.2 + lvl * 2.5);
       var w = frame.size, h = frame.size;
       ctx.clearRect(0, 0, w, h);
       var dark = col.ink[0] * .3 + col.ink[1] * .59 + col.ink[2] * .11 > 128;
@@ -100,7 +103,7 @@ export function createOrbPainter(ctx: CanvasRenderingContext2D) {
         if (W.speak > .01 && p.band > 0) { var wj = (p.r * 50 | 0) % 3; r *= 1 + W.speak * lvl * (p.band === 3 ? .035 : .11) * Math.sin(a * (5 + wj * 2) + t * (wj % 2 ? 3.1 : -2.6) + wj) * Math.sin(a * 2 + t); }
         if (q.turb > .01) r *= 1 + q.turb * .09 * Math.sin(t * 2.6 * p.b + p.ph * 5);
         al = p.b * q.alpha * aS;
-        if (W.listen > .01 && p.band > 0) { var lw2 = .5 + .5 * Math.sin(p.r * 13 + t * (2.2 + lvl * 2.5)); al *= 1 - W.listen * .55 + W.listen * (.35 + lvl * 1.5) * lw2 * lw2 * lw2; }
+        if (W.listen > .01 && p.band > 0) { var lw2 = .5 + .5 * Math.sin(p.r * 13 + L); al *= 1 - W.listen * .55 + W.listen * (.35 + lvl * 1.5) * lw2 * lw2 * lw2; }
         if (W.recon > .01) al *= 1 - W.recon * .85 * (Math.sin(t * 5 + p.g * 1.7) > 0 ? 1 : 0);
         if (W.err > .01) al *= 1 - W.err * (p.g % 3 ? .7 : 0) - W.err * (((a % 6.2832) + 6.2832) % 6.2832 < 1.5 ? .9 : 0);
         if (W.conn > .01) { var d = ((a - t * 2.2) % 6.2832 + 6.2832) % 6.2832; al *= 1 - W.conn * .75 * Math.min(1, d / 4.2); }

@@ -1,4 +1,4 @@
-import { queryAzureActualCost } from '../proactive/daily-cost.js';
+import { queryAzureActualCost } from './azure-cost.js';
 import type { ActivityAlert } from '../alerts.js';
 import type { AlertActivityStore } from '../database/alert-store.js';
 

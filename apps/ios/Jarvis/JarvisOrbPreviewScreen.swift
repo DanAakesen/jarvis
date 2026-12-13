@@ -45,7 +45,7 @@ struct JarvisOrbPreviewScreen: View {
             JarvisFilamentOrb(state: state, audioLevel: level, isMicMuted: isMicMuted)
                 .frame(width: side, height: side)
             Text(verbatim: isMicMuted ? "\(state.rawValue) · muted" : state.rawValue)
-                .font(.footnote)
+                .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(faint)
                 .accessibilityIdentifier("orb-preview-state")
         }

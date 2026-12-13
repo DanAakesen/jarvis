@@ -42,26 +42,21 @@ struct JarvisHealthGoalsSettingsView: View {
             field(.goalCarbs, text: $carbs, id: "health.goal.carbs")
             field(.goalFat, text: $fat, id: "health.goal.fat")
         }
-        .navigationTitle(copy(.healthGoalsRow))
-        .navigationBarTitleDisplayMode(.inline)
+        .jarvisPushedPage(title: copy(.healthGoalsRow)) {
+            JarvisSheetConfirmButton(
+                title: copy(.save),
+                isDisabled: edited == nil || edited == original
+            ) {
+                edited?.save()
+                dismiss()
+            }
+        }
         .onAppear {
             original = JarvisHealthGoals.load()
             sleep = Self.text(original.sleepHours)
             kcal = Self.text(original.kcal)
             carbs = Self.text(original.carbsGrams)
             fat = Self.text(original.fatGrams)
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                JarvisSheetConfirmButton(
-                    title: copy(.save),
-                    isDisabled: edited == nil || edited == original
-                ) {
-                    edited?.save()
-                    dismiss()
-                }
-            }
-            .sharedBackgroundVisibility(.hidden)
         }
     }
 

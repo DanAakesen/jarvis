@@ -4,9 +4,16 @@ import { GoogleOAuthError, type GoogleTokenProvider } from './oauth.js';
 const ORIGINS = {
   calendar: { origin: 'https://www.googleapis.com', prefix: '/calendar/v3' },
   gmail: { origin: 'https://gmail.googleapis.com', prefix: '/gmail/v1' },
+  drive: { origin: 'https://www.googleapis.com', prefix: '/drive/v3' },
 } as const;
+/** Drive's upload endpoint: only `uploadFile` uses it, and the upload session it opens must stay on it. */
+const DRIVE_UPLOAD = { origin: 'https://www.googleapis.com', prefix: '/upload/drive/v3' } as const;
 const REQUEST_TIMEOUT_MS = 20_000;
+/** A download or upload of a whole file may take longer than an API call. */
+const TRANSFER_TIMEOUT_MS = 120_000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+/** The largest JSON answer a caller may ask for (a Gmail attachment arrives as base64 inside JSON). */
+const MAX_REQUESTED_RESPONSE_BYTES = 200 * 1024 * 1024;
 
 export type GoogleApi = keyof typeof ORIGINS;
 
@@ -15,6 +22,8 @@ export interface GoogleApiRequest {
   readonly method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   readonly body?: unknown;
   readonly signal: AbortSignal;
+  /** A larger JSON answer than the default 1 MiB, for a call that returns a file's content as base64. */
+  readonly maxResponseBytes?: number;
 }
 
 export interface GoogleReadSession {
@@ -27,12 +36,25 @@ export interface GoogleReadSession {
 export interface GoogleApiClient {
   openReadSession?(api: GoogleApi, signal: AbortSignal): Promise<GoogleReadSession>;
   request(api: GoogleApi, path: string, options: GoogleApiRequest): Promise<Record<string, unknown>>;
+  /** A file's bytes (a media download or an export), at most `maxBytes`; a larger file fails with reason `too-large`. */
+  download?(api: GoogleApi, path: string, options: { readonly signal: AbortSignal; readonly maxBytes: number }): Promise<Buffer>;
+  /** Creates one Drive file with a resumable upload (metadata first, then the bytes) and returns the new file's fields. */
+  uploadFile?(
+    query: string, metadata: Record<string, unknown>, content: { readonly bytes: Buffer; readonly contentType: string }, signal: AbortSignal,
+  ): Promise<Record<string, unknown>>;
 }
+
+/**
+ * Why Google refused, when it said so: the stored sign-in lacks the scope (`insufficient-scope`), the API is not enabled in the
+ * Google Cloud project (`api-disabled`), or a download was larger than the caller allowed (`too-large`).
+ */
+export type GoogleApiErrorReason = 'insufficient-scope' | 'api-disabled' | 'too-large';
 
 export class GoogleApiError extends Error {
   constructor(
     readonly kind: 'throttled' | 'unavailable' | 'forbidden' | 'not-found' | 'rejected' | 'uncertain' | 'credentials-expired',
     readonly statusCode?: number,
+    readonly reason?: GoogleApiErrorReason,
   ) {
     super('Google API request failed');
     this.name = 'GoogleApiError';
@@ -44,29 +66,45 @@ export interface GoogleApiClientOptions {
   readonly fetch?: typeof fetch;
 }
 
-async function readJson(response: Response): Promise<Record<string, unknown>> {
+/** The whole body, at most `maxBytes`; a longer body fails with `tooLarge`. */
+async function readBytes(response: Response, maxBytes: number, tooLarge: () => GoogleApiError): Promise<Buffer> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw tooLarge();
+  }
   const reader = response.body?.getReader();
   if (!reader) throw new GoogleApiError('unavailable');
-  const decoder = new TextDecoder();
-  let text = '';
+  const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_RESPONSE_BYTES) {
+      if (size > maxBytes) {
         await reader.cancel();
-        throw new GoogleApiError('unavailable');
+        throw tooLarge();
       }
-      text += decoder.decode(value, { stream: true });
+      chunks.push(value);
     }
-    text += decoder.decode();
   } catch (error) {
     if (error instanceof GoogleApiError) throw error;
     throw new GoogleApiError('unavailable');
   } finally {
     reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJson(response: Response, maxBytes = MAX_RESPONSE_BYTES): Promise<Record<string, unknown>> {
+  let text: string;
+  try {
+    // Over the limit stays `unavailable` for every caller, and says why, so a caller that set the limit can answer it as a size refusal.
+    text = new TextDecoder('utf-8', { fatal: false }).decode(await readBytes(response, maxBytes, () => new GoogleApiError('unavailable', undefined, 'too-large')));
+  } catch (error) {
+    if (error instanceof GoogleApiError) throw error;
+    throw new GoogleApiError('unavailable');
   }
   let payload: unknown;
   try { payload = JSON.parse(text); } catch { throw new GoogleApiError('unavailable'); }
@@ -76,10 +114,24 @@ async function readJson(response: Response): Promise<Record<string, unknown>> {
   return payload as Record<string, unknown>;
 }
 
-function requestError(statusCode: number, write: boolean): GoogleApiError {
+/**
+ * Reads why a 403 happened from Google's answer: the RFC 6750 challenge, or the error reason in a small body. Nothing of the body is
+ * kept or logged; only the reason is.
+ */
+async function forbiddenReason(response: Response): Promise<GoogleApiErrorReason | undefined> {
+  if (/insufficient_scope/iu.test(response.headers.get('www-authenticate') ?? '')) return 'insufficient-scope';
+  let text: string;
+  try { text = new TextDecoder().decode(await readBytes(response, 16_384, () => new GoogleApiError('unavailable'))); }
+  catch { return undefined; }
+  if (/ACCESS_TOKEN_SCOPE_INSUFFICIENT|"insufficientPermissions"/u.test(text)) return 'insufficient-scope';
+  if (/SERVICE_DISABLED|"accessNotConfigured"/u.test(text)) return 'api-disabled';
+  return undefined;
+}
+
+function requestError(statusCode: number, write: boolean, reason?: GoogleApiErrorReason): GoogleApiError {
   if (write && statusCode >= 500) return new GoogleApiError('uncertain', statusCode);
   if (statusCode === 401) return new GoogleApiError('credentials-expired', statusCode);
-  if (statusCode === 403) return new GoogleApiError('forbidden', statusCode);
+  if (statusCode === 403) return new GoogleApiError('forbidden', statusCode, reason);
   if (statusCode === 404) return new GoogleApiError('not-found', statusCode);
   if (statusCode === 429) return new GoogleApiError('throttled', statusCode);
   if (statusCode >= 500) return new GoogleApiError('unavailable', statusCode);
@@ -105,17 +157,32 @@ export function createGoogleApiClient({
     return token;
   }
 
-  async function request(api: GoogleApi, path: string, options: GoogleApiRequest, boundToken?: string): Promise<Record<string, unknown>> {
-    if (!Object.hasOwn(ORIGINS, api) || typeof path !== 'string' || !path.startsWith('/') ||
-        path.startsWith('//') || /[\r\n]/u.test(path)) {
+  function apiUrl(apiRoot: { readonly origin: string; readonly prefix: string }, path: string): URL {
+    if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || /[\r\n]/u.test(path)) {
       throw new GoogleApiError('rejected');
     }
-    const apiRoot = ORIGINS[api];
     const url = new URL(`${apiRoot.prefix}${path}`, apiRoot.origin);
     if (url.origin !== apiRoot.origin || !url.pathname.startsWith(`${apiRoot.prefix}/`)) {
       throw new GoogleApiError('rejected');
     }
-    const signal = AbortSignal.any([options.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
+    return url;
+  }
+
+  /** A failed answer as an error, with the 403 reason read first. The body is always released. */
+  async function failedResponse(response: Response, write: boolean): Promise<GoogleApiError> {
+    const reason = response.status === 403 ? await forbiddenReason(response) : undefined;
+    await response.body?.cancel().catch(() => undefined);
+    return requestError(response.status, write, reason);
+  }
+
+  async function request(api: GoogleApi, path: string, options: GoogleApiRequest, boundToken?: string): Promise<Record<string, unknown>> {
+    if (!Object.hasOwn(ORIGINS, api)) throw new GoogleApiError('rejected');
+    const url = apiUrl(ORIGINS[api], path);
+    const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+    if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1 || maxResponseBytes > MAX_REQUESTED_RESPONSE_BYTES) {
+      throw new GoogleApiError('rejected');
+    }
+    const signal = AbortSignal.any([options.signal, AbortSignal.timeout(maxResponseBytes > MAX_RESPONSE_BYTES ? TRANSFER_TIMEOUT_MS : REQUEST_TIMEOUT_MS)]);
     signal.throwIfAborted();
     const token = boundToken ?? await accessToken(signal);
     const method = options.method ?? 'GET';
@@ -137,16 +204,13 @@ export function createGoogleApiClient({
     } catch {
       throw new GoogleApiError(write ? 'uncertain' : 'unavailable');
     }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw requestError(response.status, write);
-    }
+    if (!response.ok) throw await failedResponse(response, write);
     if (response.status === 204) {
       await response.body?.cancel().catch(() => undefined);
       return {};
     }
     try {
-      return await readJson(response);
+      return await readJson(response, maxResponseBytes);
     } catch (error) {
       if (write) throw new GoogleApiError('uncertain', response.status);
       throw error;
@@ -155,6 +219,68 @@ export function createGoogleApiClient({
 
   return {
     request: (api, path, options) => request(api, path, options),
+    async download(api, path, { signal: callerSignal, maxBytes }) {
+      if (!Object.hasOwn(ORIGINS, api) || !Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new GoogleApiError('rejected');
+      const url = apiUrl(ORIGINS[api], path);
+      const signal = AbortSignal.any([callerSignal, AbortSignal.timeout(TRANSFER_TIMEOUT_MS)]);
+      signal.throwIfAborted();
+      const token = await accessToken(signal);
+      let response: Response;
+      try {
+        response = await fetcher(url, { method: 'GET', headers: { Authorization: 'Bearer ' + token, Accept: '*/*' }, redirect: 'error', signal });
+      } catch {
+        throw new GoogleApiError('unavailable');
+      }
+      if (!response.ok) throw await failedResponse(response, false);
+      return readBytes(response, maxBytes, () => new GoogleApiError('rejected', undefined, 'too-large'));
+    },
+    async uploadFile(query, metadata, content, callerSignal) {
+      // The session is opened on the upload endpoint; Google answers with the session's address, which must stay on it.
+      const url = apiUrl(DRIVE_UPLOAD, `/files?${new URLSearchParams({ uploadType: 'resumable' })}${query ? `&${query}` : ''}`);
+      if (!/^[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+$/u.test(content.contentType)) throw new GoogleApiError('rejected');
+      const signal = AbortSignal.any([callerSignal, AbortSignal.timeout(TRANSFER_TIMEOUT_MS)]);
+      signal.throwIfAborted();
+      const token = await accessToken(signal);
+      let opened: Response;
+      try {
+        opened = await fetcher(url, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer ' + token,
+            'Content-Type': 'application/json; charset=UTF-8',
+            'X-Upload-Content-Type': content.contentType,
+            'X-Upload-Content-Length': String(content.bytes.byteLength),
+          },
+          body: JSON.stringify(metadata),
+          redirect: 'error',
+          signal,
+        });
+      } catch {
+        // Opening a session creates no file, so a lost answer here changed nothing.
+        throw new GoogleApiError('unavailable');
+      }
+      if (!opened.ok) throw await failedResponse(opened, false);
+      await opened.body?.cancel().catch(() => undefined);
+      let session: URL;
+      try { session = new URL(opened.headers.get('location') ?? ''); }
+      catch { throw new GoogleApiError('unavailable'); }
+      if (session.origin !== DRIVE_UPLOAD.origin || session.pathname !== `${DRIVE_UPLOAD.prefix}/files`) throw new GoogleApiError('unavailable');
+      let response: Response;
+      try {
+        response = await fetcher(session, {
+          method: 'PUT',
+          headers: { Authorization: 'Bearer ' + token, 'Content-Type': content.contentType },
+          body: new Uint8Array(content.bytes.buffer, content.bytes.byteOffset, content.bytes.byteLength),
+          redirect: 'error',
+          signal,
+        });
+      } catch {
+        throw new GoogleApiError('uncertain');
+      }
+      if (!response.ok) throw await failedResponse(response, true);
+      try { return await readJson(response); }
+      catch { throw new GoogleApiError('uncertain', response.status); }
+    },
     async openReadSession(api, signal) {
       const token = await accessToken(signal);
       const grantKey = tokens.grantKeyFor?.(token);

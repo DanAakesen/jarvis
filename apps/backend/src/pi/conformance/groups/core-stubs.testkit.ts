@@ -2,7 +2,6 @@ import type {
   BackgroundJob, BackgroundJobDetails, BackgroundJobStep, ModelDeployment, UsageEntry, WorkspaceSnapshot,
 } from '@jarvis/contracts';
 import type { FastifyInstance } from 'fastify';
-import { defaultAwayModeState, setPresenceMode, updatePresenceMode, type AwayModeState, type AwayModeStore } from '../../../core/away-mode.js';
 import type { ConversationStore } from '../../../core/conversation-store.js';
 import { fallbackModelCatalogue, type ModelCatalogueReader } from '../../../core/model-catalog.js';
 import { createModelDeploymentWorkflow, type ModelDeploymentClient, type ModelDeploymentWorkflow } from '../../../core/model-deployments.js';
@@ -26,7 +25,7 @@ import type { NotesFolderOrder, NotesFolderOrderStore } from '../../../vault/fol
 import type { ConformanceContext } from '../types.testkit.js';
 
 /**
- * In-memory stand-ins for everything the core group's tools read and write: settings, usage, jobs, presence, the Now feed, the
+ * In-memory stand-ins for everything the core group's tools read and write: settings, usage, jobs, the Now feed, the
  * model catalogue and deployments, credential status, attachments, the logs query and a fake browser tab. They behave
  * like the production stores with healthy dependencies and keep the state a tool changes, so a later call sees it.
  */
@@ -108,24 +107,6 @@ export function createOwnerInteractionsFake(owner: string): OwnerInteractionServ
     onWebNotification: async (kind, text) => { notifications.push({ kind, text }); },
   });
   return Object.assign(service, { notifications });
-}
-
-// ---- Presence ---------------------------------------------------------------------------------------------------------------
-
-export function createAwayModeFake(): AwayModeStore {
-  let state: AwayModeState = { ...defaultAwayModeState };
-  return {
-    async read() { return { ...state }; },
-    async set(mode, source = 'manual', at = new Date()) {
-      const update = updatePresenceMode(state, mode, source, at);
-      state = update.state;
-      return { ...state, ...(update.ignored ? { ignored: update.ignored } : {}) };
-    },
-    async markPresent(at = new Date()) {
-      state = setPresenceMode(state, 'present', 'manual', at);
-      return { ...state };
-    },
-  };
 }
 
 // ---- Usage ------------------------------------------------------------------------------------------------------------------

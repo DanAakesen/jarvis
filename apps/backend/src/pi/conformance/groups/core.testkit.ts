@@ -14,7 +14,7 @@ import { createNotesFolderOrderModule } from '../../../vault/folder-order.js';
 import type { SystemStatusProbe } from '../../../system-status.js';
 import type { GroupFactory, ToolCase } from '../types.testkit.js';
 import {
-  attachmentIds, attachmentVisionFake, createAttachmentsFake, createAwayModeFake, createBackgroundJobFake, createCodexRenewalFake,
+  attachmentIds, attachmentVisionFake, createAttachmentsFake, createBackgroundJobFake, createCodexRenewalFake,
   createContainerAppScalerFake, createConversationSummaryFake, createCredentialStatusFake, createLogAnalyticsFetch, createModelCatalogueFake,
   createModelDeploymentFake, createNotesFolderOrderFake, createNowFeedFake, createOwnerInteractionsFake, createPhoneSessionFake,
   createSettingsFake, createSystemStatusFake, createTaskStatusNotificationFake, createUsageFake, createWebhookDeliveryFake,
@@ -42,7 +42,7 @@ const expectList = (result: unknown, key: string) => {
 };
 
 /**
- * Settings, status, jobs, usage, workspace commands, theme, presence, conversation search and attachments, and the
+ * Settings, status, jobs, usage, workspace commands, theme, conversation search and attachments, and the
  * backend log reader and sleep switch, plus the route-only recipes compatibility, phone status, GitHub webhook and folder order modules.
  * Every store is in memory; Dan's browser tab is a fake tab that acknowledges every workspace command.
  */
@@ -272,7 +272,6 @@ export const coreGroup: GroupFactory = (context) => {
       usageStore: createUsageFake(),
       backgroundJobStore: createBackgroundJobFake(),
       nowFeedStore: createNowFeedFake(),
-      awayModeStore: createAwayModeFake(),
       conversationAttachments: createAttachmentsFake(),
       conversationSummaryStore: createConversationSummaryFake(),
       attachmentVision: attachmentVisionFake,

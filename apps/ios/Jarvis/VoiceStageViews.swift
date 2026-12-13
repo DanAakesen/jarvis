@@ -98,7 +98,8 @@ struct VoiceStateLine: View {
         }
         .font(JarvisFont.font(size: VoiceDesign.stateFontSize))
         .lineLimit(1)
-        .frame(height: VoiceDesign.stateHeight)
+        // At least the drawn height; larger text makes the line taller instead of spilling onto the captions.
+        .frame(minHeight: VoiceDesign.stateHeight)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.updatesFrequently)
     }
@@ -195,7 +196,8 @@ struct VoiceRoundButton: View {
     }
 }
 
-/// The End pill: a cross and the word, in the same surface as the round buttons.
+/// The End pill: a cross and the word, in the same surface as the round buttons. When the row inside the page margin
+/// has no room for the word (very large text), the pill keeps the cross alone; its label stays "End".
 struct VoiceEndButton: View {
     let title: String
     var isEnabled = true
@@ -205,9 +207,12 @@ struct VoiceEndButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: VoiceDesign.endGap) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: VoiceDesign.endGap) {
+                    JarvisIcon(.xmark)
+                    Text(title).lineLimit(1)
+                }
                 JarvisIcon(.xmark)
-                Text(title)
             }
             .font(JarvisFont.font(size: VoiceDesign.endFontSize, weight: .medium))
             .foregroundStyle(design.palette.ink)

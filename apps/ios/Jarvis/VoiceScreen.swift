@@ -36,17 +36,27 @@ struct VoiceScreenView: View {
     @State private var windowPresent = false
     @State private var showsPlus = false
     @State private var hasEntered = false
+    /// The control row's measured block (its gap above, the row and its margin to the bottom safe area), so the
+    /// stage, captions included, ends above it at any text size (#2436).
+    @State private var controlsBlock: CGFloat?
 
     var body: some View {
         GeometryReader { geometry in
             let insets = geometry.safeAreaInsets
             let size = geometry.size
-            let layout = stageLayout
+            let layout = stageLayout(size: size, insets: insets)
             ZStack(alignment: .top) {
-                column(layout: layout, size: size)
-                windowLayer(layout: layout, size: size, insets: insets)
-                videoWindowLayer(layout: layout)
-                controlsLayer(insets: insets)
+                // The control row is the stage's floating footer (`jarvisPageFooter`, the bottom inset pages use
+                // for floating controls): the orb, captions and windows lay out in the height above it.
+                ZStack(alignment: .top) {
+                    column(layout: layout, size: size)
+                    windowLayer(layout: layout, size: size, insets: insets)
+                    videoWindowLayer(layout: layout)
+                }
+                .jarvisPageFooter {
+                    controlsLayer(insets: insets)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsBlock = $0 }
+                }
                 if showsPlus {
                     plusLayer
                         .transition(plusTransition)
@@ -68,7 +78,7 @@ struct VoiceScreenView: View {
             .frame(width: size.width, height: size.height)
             .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsPlus)
             .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
-            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.photoIsReady)
+            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.sharedPhoto != nil)
         }
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
@@ -152,9 +162,14 @@ struct VoiceScreenView: View {
         model.isCaptionsEnabled && !isError && !expandedWindow
     }
 
-    private var stageLayout: VoiceStageLayout {
-        .make(hasWindow: windowPresent || showsVideoWindow || photoWindowData != nil,
-              captionsVisible: model.isCaptionsEnabled)
+    /// The stage uses the height down to the controls, so a tall phone shows no empty band above them.
+    private func stageLayout(size: CGSize, insets: EdgeInsets) -> VoiceStageLayout {
+        .fitting(
+            hasWindow: windowPresent || showsVideoWindow || photoWindowData != nil,
+            captionsVisible: model.isCaptionsEnabled,
+            availableHeight: Double(size.height - controlsTopClearance(insets: insets) - VoiceDesign.columnTopInset),
+            maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset)
+        )
     }
 
     // MARK: Video
@@ -178,7 +193,7 @@ struct VoiceScreenView: View {
 
     /// A picture taken in the camera screen takes the window slot while nothing else needs it.
     private var photoWindowData: Data? {
-        showsVideoWindow ? nil : model.photoForNextTurn
+        showsVideoWindow ? nil : model.sharedPhoto
     }
 
     private var videoTransition: AnyTransition {
@@ -214,7 +229,7 @@ struct VoiceScreenView: View {
                     )
                 case .none, .small:
                     if let photo = photoWindowData {
-                        VoicePhotoWindow(photo: photo, onRemove: { model.discardPhoto() })
+                        VoicePhotoWindow(photo: photo, isSent: model.photoIsSent, onClose: { model.closePhoto() })
                     }
                 }
             }
@@ -318,33 +333,37 @@ struct VoiceScreenView: View {
                 .jarvisAnimation(VoiceDesign.stageAnimation, value: layout)
                 .jarvisAnimation(VoiceDesign.entranceAnimation, value: hasEntered)
 
-            VoiceStateLine(
-                text: stateText,
-                detail: stateDetail,
-                sharing: model.isScreenSharing ? voice(.sharingScreen) : nil,
-                cameraNote: model.isCameraEnabled || model.isCameraStarting
-                    ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
-                tone: stateTone,
-                isWaiting: !fixtureMode && model.voiceState == .thinking,
-                live: isError ? nil : JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
-                                                               isMuted: model.isMuted),
-                isAnimated: !fixtureMode
-            )
-            .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
-            .contentShape(Rectangle())
-            .gesture(minimizeGesture)
-            .modifier(VoiceMinimizeAction(
-                isEnabled: model.isSessionActive && !model.showsConnectionRecovery,
-                action: minimizeVoice
-            ))
+            // The state line, captions and any message keep the standard gap, so a large caption never touches the
+            // state line (#2449).
+            VStack(spacing: theme.spacing.medium) {
+                VoiceStateLine(
+                    text: stateText,
+                    detail: stateDetail,
+                    sharing: model.isScreenSharing ? voice(.sharingScreen) : nil,
+                    cameraNote: model.isCameraEnabled || model.isCameraStarting
+                        ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
+                    tone: stateTone,
+                    isWaiting: !fixtureMode && model.voiceState == .thinking,
+                    live: isError ? nil : JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
+                                                                   isMuted: model.isMuted),
+                    isAnimated: !fixtureMode
+                )
+                .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
+                .contentShape(Rectangle())
+                .gesture(minimizeGesture)
+                .modifier(VoiceMinimizeAction(
+                    isEnabled: model.isSessionActive && !model.showsConnectionRecovery,
+                    action: minimizeVoice
+                ))
 
-            if showsCaptionsArea {
-                VoiceCaptionsView(model: model)
-                    .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
-                    .transition(.opacity)
+                if showsCaptionsArea {
+                    VoiceCaptionsView(model: model)
+                        .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
+                        .transition(.opacity)
+                }
+
+                message
             }
-
-            message
         }
         .padding(.top, VoiceDesign.columnTopInset)
         .padding(.horizontal, VoiceDesign.columnSideInset)
@@ -414,9 +433,11 @@ struct VoiceScreenView: View {
         }
     }
 
-    /// From the bottom of the safe area to the top of the control row, plus the gap above it.
+    /// From the bottom of the safe area to the top of the control row, plus the gap above it: the measured footer
+    /// once it is laid out, its drawn size before.
     private func controlsTopClearance(insets: EdgeInsets) -> CGFloat {
-        max(0, VoiceDesign.controlBottom - insets.bottom) + VoiceDesign.controlSize + VoiceDesign.controlGap
+        controlsBlock
+            ?? max(0, VoiceDesign.controlBottom - insets.bottom) + VoiceDesign.controlSize + VoiceDesign.controlGap
     }
 
     private func controlsLayer(insets: EdgeInsets) -> some View {
@@ -452,8 +473,11 @@ struct VoiceScreenView: View {
 
             VoiceEndButton(title: voice(.end), isEnabled: model.canEnd, action: endVoice)
         }
+        .padding(.top, VoiceDesign.controlGap)
         .padding(.bottom, max(0, VoiceDesign.controlBottom - insets.bottom))
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        // The page margin at the sides, so CC and End never reach the screen edges at large text (#2449).
+        .padding(.horizontal, theme.spacing.large)
+        .frame(maxWidth: .infinity)
         .allowsHitTesting(!fixtureMode)
         .offset(y: hasEntered ? 0 : VoiceDesign.controlsRise)
         .opacity(hasEntered ? 1 : 0)
@@ -617,6 +641,7 @@ struct VoiceMiniBar: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     let model: VoiceScreenModel
     var announcesStatus = false
@@ -678,7 +703,7 @@ struct VoiceMiniBar: View {
 
     private var controls: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: VoiceDesign.miniRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(VoiceDesign.miniRadius), style: .continuous)
         return HStack(spacing: VoiceDesign.miniGap) {
             Button(action: onRestore) {
                 HStack(spacing: VoiceDesign.miniGap) {

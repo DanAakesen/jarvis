@@ -40,7 +40,7 @@ function setup(channel: 'chat' | 'voice' = 'chat', model?: ApprovalModelPort) {
     change: { operation: 'log_estimate', food: { mealName: 'Pasta', energyKcal } },
   }, request, signal);
   const confirm = (request: FastifyRequest) => review.execute({ change: { operation: 'confirm_estimate' } }, request, signal);
-  return { turn, assistant, exact, estimate, confirm, changes, advance: (ms: number) => { clock += ms; } };
+  return { turn, assistant, exact, estimate, confirm, changes, nutrition, advance: (ms: number) => { clock += ms; } };
 }
 
 describe('owner food logging', () => {
@@ -176,11 +176,30 @@ describe('owner food logging', () => {
     const { turn, estimate, confirm, changes } = setup('chat', model);
     await estimate(turn('Log my pasta'), 600);
     const correction = turn('No');
-    expect(await confirm(correction)).toMatchObject({ status: 'declined', intakeLogged: false });
+    expect(await confirm(correction)).toMatchObject({
+      status: 'declined',
+      intakeLogged: false,
+      presentation: 'Meal not logged. The estimate was declined.',
+    });
     await expect(confirm(turn('OK'))).rejects.toThrow();
     await estimate(turn('Actually I ate half'), 300);
     expect(changes.publish).not.toHaveBeenCalled();
     expect(await confirm(turn('ja'))).toMatchObject({ record: { energy_kcal: 300 } });
     expect(changes.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports stale instead of declined when an approved estimate is no longer pending', async () => {
+    const model = vi.fn<ApprovalModelPort>().mockResolvedValue('{"verdict":"approve","confidence":0.99}');
+    const { turn, estimate, confirm, nutrition } = setup('chat', model);
+    await estimate(turn('Log my pasta'), 600);
+    const originalResolve = nutrition.resolveEstimate.bind(nutrition);
+    nutrition.resolveEstimate = async () => null;
+    expect(await confirm(turn('OK'))).toMatchObject({
+      status: 'stale',
+      intakeLogged: false,
+      reason: 'The food estimate is no longer pending.',
+      presentation: 'Meal not logged. That food estimate is no longer pending.',
+    });
+    nutrition.resolveEstimate = originalResolve;
   });
 });

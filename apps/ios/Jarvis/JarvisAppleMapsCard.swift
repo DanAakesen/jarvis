@@ -27,18 +27,18 @@ struct JarvisAppleMapsCard: View {
                         }
                     }
                 }
-                if let reason = result.reason { Text(reason).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
+                if let reason = result.reason { Text(reason).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
                 if result.places.isEmpty, let request = card.request {
                     refreshButton(title: "Search again", request: request)
                 }
             } else if let request = card.request {
-                Text(request.query).font(.body)
+                Text(request.query).font(JarvisFont.font(.body))
                 refreshButton(title: "Look up in Apple Maps", request: request)
             } else {
                 Text("This place selection expired. Ask for a fresh search.")
             }
             if handoffFailed {
-                Text("Apple Maps couldn't open directions.").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                Text("Apple Maps couldn't open directions.").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .privacySensitive()
@@ -73,7 +73,7 @@ struct JarvisAppleMapsCard: View {
                         let leave = arrival.addingTimeInterval(-seconds - Double(result.bufferMinutes ?? 0) * 60)
                         Text("Leave by \(leave.formatted(date: .abbreviated, time: .shortened))")
                         if let buffer = result.bufferMinutes, buffer > 0 {
-                            Text("Includes a \(buffer) min buffer").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                            Text("Includes a \(buffer) min buffer").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
                 }
@@ -99,7 +99,7 @@ struct JarvisAppleMapsCard: View {
     @ViewBuilder private func estimateTime(_ place: AppleMapsPlace, _ result: AppleMapsResult) -> some View {
         if place.travelMinutes != nil, let observed = AppleMapsResult.date(result.observedAt) {
             Text("Estimated at \(observed.formatted(date: .omitted, time: .shortened))")
-                .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
         }
     }
 
@@ -120,25 +120,25 @@ struct JarvisAppleMapsCard: View {
         let active = disclosure != false
         return JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             HStack(alignment: .firstTextBaseline) {
-                Text(title).font(.headline)
+                Text(title).font(JarvisFont.font(.heading))
                     .foregroundStyle(active ? JarvisPalette.shared.primaryColor : Color.primary)
                 Spacer(minLength: theme.spacing.xSmall)
                 if let meters = place.distanceMeters, meters.isFinite, meters >= 0 {
                     let distance = meters < 1000 ? "\(meters.formatted(.number.precision(.fractionLength(0)))) m"
                         : "\((meters / 1000).formatted(.number.precision(.fractionLength(0...1)))) km"
-                    Text(distance).font(.subheadline.weight(.semibold))
+                    Text(distance).font(JarvisFont.font(.subheading))
                         .foregroundStyle(JarvisPalette.shared.primaryColor)
                         .accessibilityLabel("Route distance \(distance)")
                 }
                 if let disclosure {
                     JarvisIcon(disclosure ? .chevronUp : .chevronDown)
-                        .font(.caption).foregroundStyle(active ? JarvisPalette.shared.primaryColor : Color.secondary).accessibilityHidden(true)
+                        .font(JarvisFont.font(.caption)).foregroundStyle(active ? JarvisPalette.shared.primaryColor : Color.secondary).accessibilityHidden(true)
                 }
             }
-            if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style) }
+            if !subtitle.isEmpty { Text(subtitle).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
             if place.distanceMeters.map({ $0.isFinite && $0 >= 0 }) != true,
                let direct = place.straightLineDistanceText {
-                Text(direct).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                Text(direct).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .accessibilityElement(children: .combine)

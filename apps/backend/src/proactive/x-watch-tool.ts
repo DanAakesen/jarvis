@@ -14,6 +14,7 @@ export const proactiveXWatchTool: JarvisTool = {
   name: 'proactive_x_watch',
   description,
   sensitive: true,
+  wakeRefusal: (input) => (input?.operation === 'list' ? undefined : 'People and topics on X can only be added in a Chat or Voice turn. Nothing was changed.'),
   inputSchema: {
     type: 'object',
     properties: {

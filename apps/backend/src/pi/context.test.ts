@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { builtInModeInstructions } from '../core/presence-instructions.js';
-import { defaultSettings } from '../core/settings.js';
+import { builtInModeInstructions, defaultSettings } from '../core/settings.js';
 import { buildPiContext, buildPiEnvironment, readFusedRecallContext } from './context.js';
 
 const sub = '11111111-2222-4333-8444-555555555555';

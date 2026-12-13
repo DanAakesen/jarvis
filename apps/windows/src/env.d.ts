@@ -1,4 +1,6 @@
-type AppearanceValue = string | number | boolean | null;
+type AppearanceTheme = { id:string; name:string; values:Record<string, string | number | boolean | null> };
+/** A value of the Appearance profile. The saved themes (`themes`) are the one list. */
+type AppearanceValue = string | number | boolean | null | AppearanceTheme[];
 type AppearanceValues = Record<string, AppearanceValue>;
 type AppearanceSchema = {type:string | string[]; enum?:string[]; minimum?:number; maximum?:number; pattern?:string};
 type AppearanceProfile = { appearance:AppearanceValues; effective:AppearanceValues; options:{

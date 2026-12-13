@@ -1,7 +1,9 @@
 from types import SimpleNamespace
 
-from jarvis_tools import BackendTool, ToolExecutionMetadata, _execution_metadata
-from model_client import chat_model_tools
+import pytest
+
+from jarvis_tools import BackendTool, ToolExecutionMetadata, _execution_metadata, _model_settings
+from model_client import chat_model_tools, personalize_instructions
 from tool_lookup import LOOKUP_TOOLS, resolve_lookup_calls
 
 
@@ -65,3 +67,26 @@ def test_stream_failure_code_reports_only_known_content_free_codes() -> None:
     error = SimpleNamespace(type="error", error=unknown)
     assert stream_failure_code(error) == "other"
     assert stream_failure_code(SimpleNamespace(type="response.incomplete")) == "other"
+
+
+def test_agent_settings_accepts_response_style_without_presence_fields() -> None:
+    payload = {
+        "model": "gpt-6-luna",
+        "reasoningEffort": "none",
+        "personality": {"responseStyle": "balanced"},
+        "identity": {"description": "Warm and direct."},
+    }
+    settings = _model_settings(payload)
+    assert settings.response_style == "balanced"
+    prompt = personalize_instructions("Channel guidance.", settings, language="en")
+    assert "Warm and direct." in prompt
+    assert "current mode" not in prompt.lower()
+
+    with pytest.raises(ValueError):
+        _model_settings({
+            **payload,
+            "personality": {
+                "responseStyle": "balanced",
+                "modeInstructions": {"present": "", "away": "", "on_the_move": ""},
+            },
+        })

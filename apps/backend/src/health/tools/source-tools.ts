@@ -463,17 +463,27 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       'Read source-compatible health summary or historical health. Set operation to get_health_summary or get_health_history. Each history call reads one window of at most 93 dates/100 rows per category. For wider periods or more rows, replay coverage.continuation with the original explicit startDate/endDate until exhausted or the assistant tool/time budget is reached. Null category cursors mean exhausted, not restart. Fetch subsequent pages when the answer requires them; otherwise disclose actual loaded windows/records and remaining limits. A first page is not the full year/history; failed, interrupted or budget-limited traversal is partial. Source completeness stays unknown even after retained exhaustion.',
       [{ operation: 'get_health_summary', tool: healthSummaryTool },
         { operation: 'get_health_history', tool: healthHistoryTool }]),
-    grouped('health_nutrition_history',
-      'Read canonical named-meal history, analyze nutrition totals/trends, calculate known calorie balance, or set one meal preference. Use operation get_nutrition_history, analyze_nutrition, get_calorie_balance, or set_meal_preference. History reads one bounded window/page per call; replay coverage.continuation with the original explicit startDate/endDate when the requested answer needs more. Never call a first page the full year/history. Disclose actual loaded windows/records and remaining limits; stop at the assistant tool/time budget and label failed, interrupted or budget-limited traversal partial. Retained exhaustion is not source completeness, which stays unknown. To edit or remove a logged meal, find the live row here, then pass its idempotency_key and revision to health_food_review correct or delete. Health nutrient observations are not named meals; unknown values remain null.',
-      [{ operation: 'get_nutrition_history', tool: nutritionHistoryTool },
-        { operation: 'analyze_nutrition', tool: nutritionAnalyzeTool },
-        { operation: 'get_calorie_balance', tool: calorieBalanceTool },
-        { operation: 'set_meal_preference', tool: mealPreferenceTool }]),
-    grouped('health_coach_status',
-      'Read conversational Status, read or update the saved coach profile, or mark/clear recovery dates. Use get_coach_status, get_coach_profile, update_coach_profile, or set_recovery_period. Execute requested writes directly; no fixed Status renderer, commitments, defaults or measured-data changes.',
-      [{ operation: 'get_coach_status', tool: coachStatusTool },
-        { operation: 'get_coach_profile', tool: coachProfileTool, injected: { operation: 'read' }, exclude: ['patch'] },
-        { operation: 'update_coach_profile', tool: coachProfileTool, required: ['patch'], injected: { operation: 'update' } },
-        { operation: 'set_recovery_period', tool: recoveryTool }]),
+    {
+      ...grouped('health_nutrition_history',
+        'Read canonical named-meal history, analyze nutrition totals/trends, calculate known calorie balance, or set one meal preference. Use operation get_nutrition_history, analyze_nutrition, get_calorie_balance, or set_meal_preference. History reads one bounded window/page per call; replay coverage.continuation with the original explicit startDate/endDate when the requested answer needs more. Never call a first page the full year/history. Disclose actual loaded windows/records and remaining limits; stop at the assistant tool/time budget and label failed, interrupted or budget-limited traversal partial. Retained exhaustion is not source completeness, which stays unknown. To edit or remove a logged meal, find the live row here, then pass its idempotency_key and revision to health_food_review correct or delete. Health nutrient observations are not named meals; unknown values remain null.',
+        [{ operation: 'get_nutrition_history', tool: nutritionHistoryTool },
+          { operation: 'analyze_nutrition', tool: nutritionAnalyzeTool },
+          { operation: 'get_calorie_balance', tool: calorieBalanceTool },
+          { operation: 'set_meal_preference', tool: mealPreferenceTool }]),
+      wakeRefusal: (input) => (input?.operation === 'set_meal_preference'
+        ? 'Meal preferences can only be changed when Dan asks directly in Chat. Nothing was changed.'
+        : undefined),
+    },
+    {
+      ...grouped('health_coach_status',
+        'Read conversational Status, read or update the saved coach profile, or mark/clear recovery dates. Use get_coach_status, get_coach_profile, update_coach_profile, or set_recovery_period. Execute requested writes directly; no fixed Status renderer, commitments, defaults or measured-data changes.',
+        [{ operation: 'get_coach_status', tool: coachStatusTool },
+          { operation: 'get_coach_profile', tool: coachProfileTool, injected: { operation: 'read' }, exclude: ['patch'] },
+          { operation: 'update_coach_profile', tool: coachProfileTool, required: ['patch'], injected: { operation: 'update' } },
+          { operation: 'set_recovery_period', tool: recoveryTool }]),
+      wakeRefusal: (input) => (input?.operation === 'get_coach_status' || input?.operation === 'get_coach_profile'
+        ? undefined
+        : 'Coach profile and recovery dates can only be changed when Dan asks directly in Chat. Nothing was changed.'),
+    },
   ];
 }

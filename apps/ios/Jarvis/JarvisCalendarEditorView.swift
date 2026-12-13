@@ -1,8 +1,8 @@
 import JarvisCore
 import SwiftUI
 
-/// The inline editor from ScreenPhoneCalendarEdit. In the Agenda it grows inside the list with every field; in Week
-/// and Month it is the short box at the event, with place, busy, notes and the note link behind one disclosure.
+/// The inline editor from ScreenPhoneCalendarEdit. In the Agenda it grows inside the list with every field; in the
+/// day view and Month it is the short box at the event, with place, busy, notes and the note link behind one disclosure.
 struct JarvisCalendarEditorBox: View {
     let session: JarvisCalendarEditSession
     let model: JarvisCalendarModel
@@ -15,8 +15,11 @@ struct JarvisCalendarEditorBox: View {
     @State private var showsMore = false
     @State private var showsCalendarPicker = false
     @State private var confirmsDelete = false
+    @State private var confirmsDiscardDraft = false
     @State private var fieldsHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
+    /// Fits the longest field label ("Calendar", "Show as") at the reading size, growing with Dynamic Type.
+    @ScaledMetric(relativeTo: .caption) private var labelWidth = JarvisCalendarMetrics.fieldLabelWidth
 
     private static let reminderPresets = [0, 5, 10, 30, 60, 1_440, 10_080]
     private static let weekdays: [(number: Int, letter: String, name: String)] = [
@@ -35,9 +38,9 @@ struct JarvisCalendarEditorBox: View {
             if session.phase == .loading {
                 HStack { Spacer(); JarvisLoadingView(size: .inline); Spacer() }
             } else if session.readOnly {
-                readOnlyBody
+                readOnlyBody.jarvisTypeBoundary()
             } else {
-                editBody
+                editBody.jarvisTypeBoundary()
             }
         }
         .padding(theme.spacing.medium)
@@ -56,6 +59,14 @@ struct JarvisCalendarEditorBox: View {
         .confirmationDialog(deleteTitle, isPresented: $confirmsDelete, titleVisibility: .visible) {
             Button(deleteTitle, role: .destructive) { Task { await session.delete() } }
             Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "Discard the unsaved changes?", isPresented: $confirmsDiscardDraft, titleVisibility: .visible
+        ) {
+            Button("Discard changes", role: .destructive) { model.closeEditorDiscarding() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The copy kept on this phone is deleted. The event in the calendar does not change.")
         }
     }
 
@@ -117,11 +128,12 @@ struct JarvisCalendarEditorBox: View {
             fieldsArea
             JarvisDivider()
             footer
+                .jarvisTypeBoundary()
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
         }
     }
 
-    /// The fields. With a `maxHeight` (the Week box) they scroll inside the box when they do not fit, and the
+    /// The fields. With a `maxHeight` (the day view's box) they scroll inside the box when they do not fit, and the
     /// footer stays below them.
     @ViewBuilder private var fieldsArea: some View {
         if let limit = fieldsLimit {
@@ -144,25 +156,31 @@ struct JarvisCalendarEditorBox: View {
         }
     }
 
+    /// Each group of rows is its own type (`jarvisTypeBoundary`, #2454): as one type the fields overflowed the phone's
+    /// main-thread stack when an event opened.
     private var fields: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            titleField
+            titleField.jarvisTypeBoundary()
             JarvisDivider()
-            if session.isInstance { applyTo }
-            whenRows
-            if session.showsRepeat { repeatRows } else { reminderRow }
-            calendarRow
+            if session.isInstance { applyTo.jarvisTypeBoundary() }
+            whenRows.jarvisTypeBoundary()
+            if session.showsRepeat { repeatRows.jarvisTypeBoundary() } else { reminderRow.jarvisTypeBoundary() }
+            calendarRow.jarvisTypeBoundary()
             if !isShort || showsMore {
-                placeField
-                busyRow
-                notesField
-                noteLink
+                Group {
+                    placeField
+                    busyRow
+                    notesField
+                    noteLink
+                }
+                .jarvisTypeBoundary()
             } else {
                 JarvisTextButton(title: "Place, notes and more", identifier: "calendar.editor.more") { showsMore = true }
             }
-            notices
+            notices.jarvisTypeBoundary()
         }
         .disabled(session.fieldsLocked)
+        .jarvisTypeBoundary()
     }
 
     private var titleField: some View {
@@ -184,7 +202,8 @@ struct JarvisCalendarEditorBox: View {
             Text(label)
                 .font(JarvisFont.font(size: 12))
                 .foregroundStyle(palette.inkMuted)
-                .frame(width: JarvisCalendarMetrics.fieldLabelWidth, height: JarvisCalendarMetrics.fieldRowHeight, alignment: .leading)
+                .lineLimit(1)
+                .frame(width: labelWidth, height: JarvisCalendarMetrics.fieldRowHeight, alignment: .leading)
             content()
             Spacer(minLength: 0)
         }
@@ -287,32 +306,44 @@ struct JarvisCalendarEditorBox: View {
         case (.monthly, _): "Monthly"
         default: "Yearly"
         }
+        // The repeat summary is never cut short: when it and the reminder do not fit on one row, the reminder takes
+        // its own row (#2436).
         return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            fieldRow("Repeat") {
-                Menu {
-                    repeatOption("Never", .never)
-                    repeatOption("Daily", .daily)
-                    repeatOption("Weekly", .weekly)
-                    repeatOption("Monthly", .monthly)
-                    repeatOption("Yearly", .yearly)
-                    Button("Custom") {
-                        if rule.choice == .never {
-                            session.updateRepeat { rule, start, calendar in rule.choose(.weekly, anchor: start, calendar: calendar) }
-                        }
-                        session.customRepeatOpen = true
-                    }
-                    .accessibilityIdentifier("calendar.editor.repeat.custom")
-                } label: {
-                    JarvisCalendarChipLabel(title: summary, systemImage: "repeat", trailingImage: "chevron.down",
-                                            isOn: rule.choice != .never)
+            ViewThatFits(in: .horizontal) {
+                fieldRow("Repeat") {
+                    repeatMenu(summary: summary, rule: rule)
+                    Spacer(minLength: theme.spacing.small)
+                    reminderMenu
                 }
-                .menuIndicator(.hidden)
-                .accessibilityIdentifier("calendar.editor.repeat.menu")
-                Spacer(minLength: 0)
-                reminderMenu
+                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                    fieldRow("Repeat") { repeatMenu(summary: summary, rule: rule) }
+                    fieldRow("Remind") { reminderMenu }
+                }
             }
             if custom { repeatBox }
         }
+    }
+
+    private func repeatMenu(summary: String, rule: JarvisCalendarRecurrenceDraft) -> some View {
+        Menu {
+            repeatOption("Never", .never)
+            repeatOption("Daily", .daily)
+            repeatOption("Weekly", .weekly)
+            repeatOption("Monthly", .monthly)
+            repeatOption("Yearly", .yearly)
+            Button("Custom") {
+                if rule.choice == .never {
+                    session.updateRepeat { rule, start, calendar in rule.choose(.weekly, anchor: start, calendar: calendar) }
+                }
+                session.customRepeatOpen = true
+            }
+            .accessibilityIdentifier("calendar.editor.repeat.custom")
+        } label: {
+            JarvisCalendarChipLabel(title: summary, systemImage: "repeat", trailingImage: "chevron.down",
+                                    isOn: rule.choice != .never)
+        }
+        .menuIndicator(.hidden)
+        .accessibilityIdentifier("calendar.editor.repeat.menu")
     }
 
     private func repeatOption(_ title: String, _ choice: JarvisCalendarRecurrenceDraft.Choice) -> some View {
@@ -483,13 +514,19 @@ struct JarvisCalendarEditorBox: View {
         if session.isNew && writable.count > 1 {
             fieldRow("Calendar") {
                 if writable.count <= 3 {
-                    ForEach(writable) { info in
-                        JarvisCalendarChip(title: info.name, isOn: session.active.calendarId == info.id,
-                                           identifier: "calendar.editor.calendar.\(info.id)") {
-                            session.update { $0.calendarId = info.id }
-                            model.setNewEventCalendar(info)
+                    // Whole names in a row that scrolls sideways, never pills cut off at the card's edge.
+                    ScrollView(.horizontal) {
+                        HStack(spacing: theme.spacing.xSmall) {
+                            ForEach(writable) { info in
+                                JarvisCalendarChip(title: info.name, isOn: session.active.calendarId == info.id,
+                                                   identifier: "calendar.editor.calendar.\(info.id)") {
+                                    session.update { $0.calendarId = info.id }
+                                    model.setNewEventCalendar(info)
+                                }
+                            }
                         }
                     }
+                    .scrollIndicators(.hidden)
                 } else {
                     JarvisCalendarChip(title: writable.first { $0.id == session.active.calendarId }?.name ?? "Choose",
                                        systemImage: "chevron.up.chevron.down", isOn: true,
@@ -571,9 +608,19 @@ struct JarvisCalendarEditorBox: View {
         }
         if let failure = session.failure {
             JarvisFailureNotice(
-                title: failure, message: session.phase == .failed ? nil : "The change is kept here until it is sent.",
+                title: failure, message: session.phase == .failed || !session.draftStored ? nil : "Kept on this phone until it is sent.",
                 actionTitle: "Retry"
             ) { Task { if session.phase == .failed { await session.load() } else { await session.save() } } }
+        }
+        if session.deletedOnServer {
+            JarvisStatusBanner(
+                systemImage: "trash", title: "This event was deleted in the calendar",
+                message: "Your changes are kept on this phone. Discard them, or create the event again yourself.",
+                isBad: true
+            )
+        }
+        if session.draftStored, session.failure == nil, session.conflict == nil, !session.deletedOnServer {
+            JarvisInlineTag(title: "Kept on this phone, waiting to be sent", isAccent: true)
         }
         if let latest = session.conflict {
             VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
@@ -602,10 +649,17 @@ struct JarvisCalendarEditorBox: View {
                 Text("Saving").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
             }
             Spacer()
-            if session.isNew || session.needsDone || session.failure != nil || session.refusal != nil
+            if session.draftStored {
+                JarvisTextButton(title: "Discard changes", identifier: "calendar.editor.discardDraft") {
+                    confirmsDiscardDraft = true
+                }
+                JarvisTextButton(title: "Close", identifier: "calendar.editor.keep") {
+                    model.closeEditorKeepingDraft()
+                }
+            } else if session.isNew || session.needsDone || session.failure != nil || session.refusal != nil
                 || session.invalid != nil || session.scopeNotice != nil {
                 JarvisTextButton(title: "Close without saving", identifier: "calendar.editor.discard") {
-                    model.discardEditor()
+                    model.closeEditorDiscarding()
                 }
             }
             JarvisLabelledButton(title: "Done", identifier: "calendar.editor.done", isBusy: session.isSaving,

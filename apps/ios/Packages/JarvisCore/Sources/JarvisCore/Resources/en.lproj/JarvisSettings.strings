@@ -42,7 +42,6 @@
 "settings.requestFailed" = "The request could not be completed.";
 "settings.approvalPending" = "Waiting for approval in Teams.";
 "settings.noCredentials" = "No credentials";
-"settings.noRoutines" = "No routines";
 "settings.noMemories" = "No memories";
 "settings.loadMore" = "Load more";
 "settings.showMore" = "Show more";
@@ -57,7 +56,6 @@
 "settings.row.research" = "Research";
 "settings.row.proactive" = "Proactive suggestions";
 "settings.row.notifications" = "Notifications";
-"settings.row.routines" = "Routines";
 "settings.row.memory" = "Memory";
 "settings.row.jarvisModel" = "Jarvis model";
 "settings.row.decisions" = "Decisions provider";
@@ -167,7 +165,6 @@
 "settings.memory.edit" = "Edit memory";
 "settings.memory.text" = "Memory";
 "settings.memory.search" = "Search memories";
-"settings.routineDeleteConfirm" = "Delete this routine?";
 "settings.memoryDeleteConfirm" = "Delete this memory?";
 "settings.newValue" = "New value";
 "settings.role.chat" = "Chat";
@@ -188,8 +185,6 @@
 "settings.instructionsRow" = "Instructions";
 "settings.generalInstructions" = "General style instructions";
 "settings.presentInstructions" = "Present · extra instructions";
-"settings.awayInstructions" = "Away · extra instructions";
-"settings.onTheMoveInstructions" = "On the move · extra instructions";
 "settings.homeBriefInstruction" = "Home brief instructions";
 "settings.homeBriefLines" = "Maximum visible lines (1–6)";
 "settings.cardGlow" = "Card glow";

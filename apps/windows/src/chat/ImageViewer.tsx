@@ -1,6 +1,6 @@
 import {useLayoutEffect,useRef,useState} from "react";
 import {ArrowsOutSimple,Minus,Plus,X} from "@phosphor-icons/react";
-import {Button, IconButton} from "../ui/Controls";
+import {Button, IconButton} from "../design/Buttons";
 import "./image-viewer.css";
 
 export function ImageViewer({url,title,loaded,fail}:{url:string;title:string;loaded:()=>void;fail:()=>void}) {

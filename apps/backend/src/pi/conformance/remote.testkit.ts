@@ -62,7 +62,7 @@ export const stubGithubTools: readonly StubRemoteTool[] = [
 ];
 
 export const stubAzureTools: readonly StubRemoteTool[] = [
-  tool('group_list', 'List all resource groups in a subscription.', { subscription: { type: 'string' } }, []),
+  tool('group_list', 'List all resource groups in a subscription.', { subscription: { type: 'string' } }, [], true),
   tool('group_resource_list', 'List all resources in a resource group.', { subscription: { type: 'string' }, 'resource-group': { type: 'string' } }, ['resource-group']),
   tool('subscription_list', 'List all Azure subscriptions available to the signed-in account.', {}, []),
   tool('containerapps_list', 'List the Azure Container Apps in a subscription or resource group.', { subscription: { type: 'string' }, 'resource-group': { type: 'string' } }, []),

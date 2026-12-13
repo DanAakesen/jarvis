@@ -33,7 +33,7 @@ function GoalField({goal}:{goal:Goal}){
   }
   // The unit is also on the label as data, so Settings can show it outside the field.
   return <label className="chart-goal" data-unit={spec[goal].unit}><span>{goal} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
-    <input aria-label={goal+" goal"} className="ui-field" inputMode="decimal" value={text}
+    <input aria-label={goal+" goal"} inputMode="decimal" value={text}
       aria-invalid={!!error} onChange={e=>{setText(e.target.value);setError("");}} onBlur={save}
       onKeyDown={e=>{
         if(e.key==="Enter"){e.preventDefault();save();}

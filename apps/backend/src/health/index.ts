@@ -66,7 +66,7 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
         }
         if (nutritionTargets) await app.register(nutritionTargetsRoutes(nutritionTargets, nutritionSuggestions));
         if (trainingTargets) await app.register(trainingTargetsRoutes(trainingTargets));
-        if (internalNutrition) await app.register(manualMealRoutes(internalNutrition));
+        if (internalNutrition) await app.register(manualMealRoutes(internalNutrition, data.mealPhotoEstimate));
         if (data.lifts) await app.register(liftRoutes(data.lifts, data.healthTextModel));
         if (data.workouts) await app.register(workoutRoutes(data.workouts));
         if (data.importGymNotes) await app.register(trainingImportRoutes(data.importGymNotes));

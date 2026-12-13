@@ -7,40 +7,53 @@ struct JarvisApp: App {
 
     var body: some Scene {
         WindowGroup {
-            #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("--component-gallery") {
-                JarvisComponentGallery()
-                    .jarvisDesignRoot()
-                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
-            } else if ProcessInfo.processInfo.arguments.contains("--orb-preview") {
-                JarvisOrbPreviewScreen()
-            } else if ProcessInfo.processInfo.arguments.contains("--graph-preview") {
-                JarvisNotesGraphPreviewScreen()
-                    .jarvisDesignRoot()
-                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
-            } else if ProcessInfo.processInfo.arguments.contains("--widgets-preview") {
-                JarvisWidgetsPreviewScreen()
-            } else if ProcessInfo.processInfo.arguments.contains("--activities-preview") {
-                JarvisActivitiesPreviewScreen()
-            } else if ProcessInfo.processInfo.arguments.contains("--health-preview") {
-                JarvisHealthCardPreviewScreen()
-                    .jarvisDesignRoot()
-                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+            #if targetEnvironment(simulator)
+            if JarvisViewTypeProbe.isRequested {
+                JarvisViewTypeProbeView()
             } else {
-                #if targetEnvironment(simulator)
-                if ProcessInfo.processInfo.arguments.contains("--widget-layout-gallery") {
-                    JarvisWidgetLayoutGallery()
-                } else {
-                    appRoot
-                }
-                #else
+                windowContent
+            }
+            #else
+            windowContent
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private var windowContent: some View {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--component-gallery") {
+            JarvisComponentGallery()
+                .jarvisDesignRoot()
+                .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+        } else if ProcessInfo.processInfo.arguments.contains("--orb-preview") {
+            JarvisOrbPreviewScreen()
+        } else if ProcessInfo.processInfo.arguments.contains("--graph-preview") {
+            JarvisNotesGraphPreviewScreen()
+                .jarvisDesignRoot()
+                .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+        } else if ProcessInfo.processInfo.arguments.contains("--widgets-preview") {
+            JarvisWidgetsPreviewScreen()
+        } else if ProcessInfo.processInfo.arguments.contains("--activities-preview") {
+            JarvisActivitiesPreviewScreen()
+        } else if ProcessInfo.processInfo.arguments.contains("--health-preview") {
+            JarvisHealthCardPreviewScreen()
+                .jarvisDesignRoot()
+                .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+        } else {
+            #if targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("--widget-layout-gallery") {
+                JarvisWidgetLayoutGallery()
+            } else {
                 appRoot
-                #endif
             }
             #else
             appRoot
             #endif
         }
+        #else
+        appRoot
+        #endif
     }
 
     @ViewBuilder
@@ -63,7 +76,6 @@ struct JarvisApp: App {
                 .environment(\.jarvisThemeProfile, appearance.profile)
                 .environment(\.colorScheme, appearance.colorScheme)
                 .environment(\.dynamicTypeSize, appearance.dynamicTypeSize)
-                .environment(\.jarvisReduceTransparencyPreview, appearance.reduceTransparency)
         } else {
             root.environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
         }
@@ -79,11 +91,14 @@ private enum JarvisAppearanceAudit: String {
     case lightCompact = "light-compact"
     case darkSpacious = "dark-spacious"
     case darkComposer = "dark-composer-radius"
+    /// The density, corners and text size (one step above the default) of a saved appearance seen on a phone
+    /// (#2455); its material settings come with `--appearance-material=device-profile-a`.
+    case deviceProfileA = "device-profile-a"
 
     static var launchArgument: Self? {
         let arguments = ProcessInfo.processInfo.arguments
         let prefix = "--appearance-audit="
-        guard arguments.contains("--ui-test-navigation"),
+        guard arguments.contains("--ui-test-navigation") || arguments.contains("--screenshot-health-fixture"),
               let value = arguments.first(where: { $0.hasPrefix(prefix) }) else { return nil }
         return Self(rawValue: String(value.dropFirst(prefix.count)))
     }
@@ -93,11 +108,18 @@ private enum JarvisAppearanceAudit: String {
         case .lightCompact: .init(density: .compact, radius: 0, motionScale: 0)
         case .darkSpacious: .init(density: .spacious, radius: 24, motionScale: 0)
         case .darkComposer: .init(radius: 8, motionScale: 0)
+        case .deviceProfileA: .init(density: .cosy, radius: 48, motionScale: 1)
         }
     }
 
     var colorScheme: ColorScheme { self == .lightCompact ? .light : .dark }
-    var dynamicTypeSize: DynamicTypeSize { self == .lightCompact ? .accessibility3 : .large }
+    var dynamicTypeSize: DynamicTypeSize {
+        switch self {
+        case .lightCompact: .accessibility3
+        case .deviceProfileA: .xLarge
+        case .darkSpacious, .darkComposer: .large
+        }
+    }
     var reduceTransparency: Bool { self == .lightCompact }
 }
 #endif

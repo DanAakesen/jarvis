@@ -1,13 +1,13 @@
 import Foundation
 
 /// A value-only editor for Google Calendar recurrence rules. Provider rules are preserved until the user edits them.
-public struct JarvisCalendarRecurrenceDraft: Equatable, Sendable {
-    public enum Choice: String, CaseIterable, Identifiable, Sendable {
+public struct JarvisCalendarRecurrenceDraft: Equatable, Sendable, Codable {
+    public enum Choice: String, CaseIterable, Identifiable, Sendable, Codable {
         case never, daily, weekly, monthly, yearly, other
         public var id: String { rawValue }
     }
 
-    public enum End: String, CaseIterable, Identifiable, Sendable {
+    public enum End: String, CaseIterable, Identifiable, Sendable, Codable {
         case never, onDate, afterCount, other
         public var id: String { rawValue }
     }

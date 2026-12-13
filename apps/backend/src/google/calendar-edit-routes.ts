@@ -1,6 +1,26 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
+import { safeErrorFields } from '../logging.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import { calendarIdPattern, endSeries, eventsPath, laterRecurrence, readSplit, SeriesRefusal } from './calendar-series.js';
+import {
+  canMirrorExistingEvent,
+  canMirrorNewEvent,
+  hasMirrorAttendee,
+  isOwnerOrganised,
+  isPrimaryCalendar,
+  isWorkMirrorEligibleEvent,
+  isWorkMirrorOptedOut,
+  mirrorVisibilityField,
+  readWorkMirrorSettingsSafe,
+  withMirrorAttendee,
+  withoutMirrorAttendee,
+  withSendUpdates,
+  withWorkMirrorExtendedProperty,
+  WORK_MIRROR_FREE_REFUSAL,
+  WORK_MIRROR_INELIGIBLE_REFUSAL,
+  WORK_MIRROR_OPT_OUT_VALUE,
+  type PrimaryCalendarResolver,
+} from './calendar-mirror.js';
+import { alignRecurrenceKind, calendarIdPattern, endSeries, eventsPath, laterRecurrence, readSplit, SeriesRefusal } from './calendar-series.js';
 
 interface Reminders { useDefault?: boolean; minutes?: number[] }
 
@@ -14,6 +34,8 @@ interface Appointment {
   recurrence?: string[];
   reminders?: Reminders;
   transparency?: 'busy' | 'free';
+  /** False keeps the event out of the work calendar; true opts back in when busy. */
+  workMirror?: boolean;
   /** A Jarvis note this event is tied to; null removes the link. */
   noteId?: string | null;
 }
@@ -40,6 +62,7 @@ const fields = {
     },
   },
   transparency: { enum: ['busy', 'free'] },
+  workMirror: { type: 'boolean' },
 };
 const noteId = { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,128}$' };
 const params = {
@@ -101,7 +124,23 @@ function mutationError(error: unknown, reply: FastifyReply) {
 }
 
 /** Direct owner gestures edit the same Google resource as the conversational Calendar tools. */
-export function registerCalendarEdits(app: FastifyInstance, google: GoogleApiClient, defaultTimeZone: string) {
+export function registerCalendarEdits(
+  app: FastifyInstance,
+  google: GoogleApiClient,
+  defaultTimeZone: string,
+  now: () => Date = () => new Date(),
+  primaryCalendar?: PrimaryCalendarResolver,
+) {
+  const readMirror = (request: { log?: { warn?: (obj: unknown, msg: string) => void } }) =>
+    readWorkMirrorSettingsSafe(
+      app.settingsStore,
+      (error) => request.log?.warn?.(safeErrorFields(error), 'calendar.work_mirror_settings_read_failed'),
+    );
+  const resolvePrimary = async (calendarId: string | undefined, needed: boolean): Promise<string | undefined> => {
+    if (!needed || calendarId === undefined || calendarId === 'primary') return undefined;
+    return primaryCalendar?.resolve();
+  };
+
   app.post<{ Body: Appointment & { id: string; calendarId?: string } }>('/calendar/events', {
     schema: { body: {
       type: 'object', additionalProperties: false, required: ['subject', 'start', 'end', 'allDay', 'id'],
@@ -111,8 +150,36 @@ export function registerCalendarEdits(app: FastifyInstance, google: GoogleApiCli
     const body = eventBody(request.body, defaultTimeZone);
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
     try {
-      await google.request('calendar', eventsPath(request.body.calendarId), {
-        method: 'POST', body: { ...body, id: request.body.id }, signal: AbortSignal.timeout(20_000),
+      const mirror = await readMirror(request);
+      const primaryCalendarId = await resolvePrimary(
+        request.body.calendarId,
+        Boolean(mirror.email || request.body.workMirror !== undefined),
+      );
+      const primary = isPrimaryCalendar(request.body.calendarId, primaryCalendarId);
+      if (request.body.workMirror !== undefined && !primary) {
+        return reply.code(400).send({ error: WORK_MIRROR_INELIGIBLE_REFUSAL });
+      }
+      if (request.body.workMirror === true && request.body.transparency === 'free') {
+        return reply.code(400).send({ error: WORK_MIRROR_FREE_REFUSAL });
+      }
+      if (primary && request.body.workMirror === false) {
+        body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE);
+      }
+      const mirrorEmail = mirror.email;
+      const shouldMirror = Boolean(
+        mirrorEmail && primary && request.body.workMirror !== false &&
+        canMirrorNewEvent(body, now(), defaultTimeZone, request.body.calendarId, primaryCalendarId),
+      );
+      const writeBody = shouldMirror
+        ? {
+          ...body,
+          id: request.body.id,
+          attendees: withMirrorAttendee(body.attendees, mirrorEmail!),
+          ...mirrorVisibilityField(body, mirror.privateVisibility),
+        }
+        : { ...body, id: request.body.id };
+      await google.request('calendar', withSendUpdates(eventsPath(request.body.calendarId), shouldMirror ? 'all' : undefined), {
+        method: 'POST', body: writeBody, signal: AbortSignal.timeout(20_000),
       });
       app.nowEventHub.publish({ type: 'refresh' });
       return reply.code(201).send({ id: request.body.id });
@@ -142,17 +209,41 @@ export function registerCalendarEdits(app: FastifyInstance, google: GoogleApiCli
     const collection = eventsPath(request.body.calendarId);
     const ifMatch = String(request.headers['if-match']);
     try {
+      const mirrorSettings = await readMirror(request);
+      const primaryCalendarId = await resolvePrimary(
+        request.body.calendarId,
+        Boolean(mirrorSettings.email || mirrorSettings.guardEmails.length > 0 || request.body.workMirror !== undefined),
+      );
+      const primary = isPrimaryCalendar(request.body.calendarId, primaryCalendarId);
+      const mirror = primary ? mirrorSettings : undefined;
+      const mirrorEmail = mirror?.email;
       if (request.body.scope === 'following') {
         const signal = AbortSignal.timeout(30_000);
-        const split = await readSplit(google, request.body.calendarId ?? 'primary', request.params.id, ifMatch, signal);
+        const split = await readSplit(google, request.body.calendarId ?? 'primary', request.params.id, ifMatch, signal, mirror?.guardEmails);
+        const splitEligible = isWorkMirrorEligibleEvent(split.master, { calendarId: request.body.calendarId, primaryCalendarId });
+        if (request.body.workMirror !== undefined && !splitEligible) {
+          return reply.code(400).send({ error: WORK_MIRROR_INELIGIBLE_REFUSAL });
+        }
+        const effectiveFree = request.body.transparency !== undefined
+          ? request.body.transparency === 'free'
+          : split.instance.transparency === 'transparent';
+        if (request.body.workMirror === true && effectiveFree) {
+          return reply.code(400).send({ error: WORK_MIRROR_FREE_REFUSAL });
+        }
         const zone = (split.master.start as { timeZone?: unknown } | undefined)?.timeZone;
         const timeZone = typeof zone === 'string' && zone !== 'UTC' ? zone : defaultTimeZone;
+        const wasAllDay = typeof (split.master.start as { date?: unknown } | undefined)?.date === 'string';
         if (!request.body.allDay) {
           body.start = { ...(body.start as object), timeZone };
           body.end = { ...(body.end as object), timeZone };
         }
-        const later = request.body.recurrence !== undefined ? request.body.recurrence
+        const rawLater = request.body.recurrence !== undefined ? request.body.recurrence
           : [...laterRecurrence(split.recurrence, split.splitDay, split.remainingCount), ...split.deleted];
+        const masterTimedStart = typeof (split.master.start as { dateTime?: unknown } | undefined)?.dateTime === 'string'
+          ? (split.master.start as { dateTime: string }).dateTime : undefined;
+        const later = request.body.recurrence === undefined && rawLater.length && wasAllDay !== request.body.allDay
+          ? alignRecurrenceKind(rawLater, request.body.allDay, timeZone, request.body.allDay ? masterTimedStart : request.body.start)
+          : rawLater;
         if (later.length) body.recurrence = later; else delete body.recurrence;
         const note = (split.instance.extendedProperties as { private?: Record<string, unknown> } | undefined)?.private?.[noteProperty];
         for (const [key, value] of Object.entries({
@@ -160,35 +251,120 @@ export function registerCalendarEdits(app: FastifyInstance, google: GoogleApiCli
           transparency: split.instance.transparency,
           extendedProperties: typeof note === 'string' && request.body.noteId !== null ? { private: { [noteProperty]: note } } : undefined,
         })) if (body[key] === undefined && value !== undefined) body[key] = value;
+        const inheritedOptOut = isWorkMirrorOptedOut(split.instance) ||
+          (isWorkMirrorOptedOut(split.master) && !hasMirrorAttendee(split.instance, mirrorEmail));
+        const optOutNewSeries = request.body.workMirror === false ||
+          (request.body.workMirror !== true && inheritedOptOut);
+        if (splitEligible && optOutNewSeries) {
+          body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE);
+        }
+        const shouldMirrorNew = Boolean(
+          mirrorEmail && splitEligible && !optOutNewSeries &&
+          canMirrorNewEvent(body, now(), timeZone, request.body.calendarId, primaryCalendarId),
+        );
+        if (shouldMirrorNew) {
+          body.attendees = withMirrorAttendee(body.attendees, mirrorEmail!);
+          const visibility = split.instance.visibility ?? split.master.visibility;
+          Object.assign(body, mirrorVisibilityField({ visibility }, mirror!.privateVisibility));
+        }
         // The new series goes in first under a fixed id: if closing the old one fails, a retry finds it and finishes the job.
         try {
-          await google.request('calendar', collection, { method: 'POST', body: { ...body, id: split.newId }, signal });
+          await google.request('calendar', withSendUpdates(collection, shouldMirrorNew ? 'all' : undefined), {
+            method: 'POST', body: { ...body, id: split.newId }, signal,
+          });
         } catch (error) {
           if (!(error instanceof GoogleApiError) || error.statusCode !== 409) throw error;
         }
-        await endSeries(google, request.body.calendarId ?? 'primary', split, signal);
+        const endOptions = mirrorEmail &&
+          (hasMirrorAttendee(split.master, mirrorEmail) || hasMirrorAttendee(split.instance, mirrorEmail))
+          ? { sendUpdates: 'all' as const } : undefined;
+        await endSeries(google, request.body.calendarId ?? 'primary', split, signal, endOptions);
         app.nowEventHub.publish({ type: 'refresh' });
         return reply.code(200).send({ id: split.newId });
       }
       if (request.body.recurrence?.length === 0) body.recurrence = [];
       const existing = await google.request('calendar', collection + '/' + request.params.id, { signal: AbortSignal.timeout(20_000) });
+      const eligible = isWorkMirrorEligibleEvent(existing, { calendarId: request.body.calendarId, primaryCalendarId });
+      if (request.body.workMirror !== undefined && !eligible) {
+        return reply.code(400).send({ error: WORK_MIRROR_INELIGIBLE_REFUSAL });
+      }
+      const effectiveFree = request.body.transparency !== undefined
+        ? request.body.transparency === 'free'
+        : existing.transparency === 'transparent';
+      if (request.body.workMirror === true && effectiveFree) {
+        return reply.code(400).send({ error: WORK_MIRROR_FREE_REFUSAL });
+      }
       if (request.body.recurrence !== undefined) {
         if (typeof existing.recurringEventId === 'string') {
           return reply.code(400).send({ error: 'Repeat settings can only be changed for the whole series.' });
         }
       }
-      if (!request.body.allDay) {
-        const zone = typeof existing.start === 'object' && existing.start !== null
-          ? (existing.start as Record<string, unknown>).timeZone : undefined;
+      const existingStart = typeof existing.start === 'object' && existing.start !== null
+        ? existing.start as Record<string, unknown> : undefined;
+      const wasAllDay = typeof existingStart?.date === 'string';
+      const kindChanged = wasAllDay !== request.body.allDay;
+      const existingZone = typeof existingStart?.timeZone === 'string' && existingStart.timeZone !== 'UTC'
+        ? existingStart.timeZone : defaultTimeZone;
+      let resolvedZone = existingZone;
+      if (request.body.allDay) {
+        if (kindChanged) {
+          // Google Calendar PATCH merges start/end with the existing event; null clears the opposite kind only when switching.
+          body.start = { date: request.body.start, dateTime: null, timeZone: null };
+          body.end = { date: request.body.end, dateTime: null, timeZone: null };
+        }
+      } else {
+        const zone = existingStart?.timeZone;
         const existingRecurrence = Array.isArray(existing.recurrence) && existing.recurrence.length > 0;
         const startingSeries = request.body.recurrence !== undefined && request.body.recurrence.length > 0 && !existingRecurrence;
         const rebaseLegacyTimeZone = startingSeries && (typeof zone !== 'string' || zone === 'UTC');
-        const start = body.start as Record<string, unknown>;
-        const end = body.end as Record<string, unknown>;
-        body.start = { ...start, timeZone: rebaseLegacyTimeZone ? defaultTimeZone : typeof zone === 'string' ? zone : defaultTimeZone };
-        body.end = { ...end, timeZone: rebaseLegacyTimeZone ? defaultTimeZone : typeof zone === 'string' ? zone : defaultTimeZone };
+        resolvedZone = rebaseLegacyTimeZone ? defaultTimeZone : typeof zone === 'string' ? zone : defaultTimeZone;
+        if (kindChanged) {
+          body.start = { date: null, dateTime: request.body.start, timeZone: resolvedZone };
+          body.end = { date: null, dateTime: request.body.end, timeZone: resolvedZone };
+        } else {
+          body.start = { ...(body.start as Record<string, unknown>), timeZone: resolvedZone };
+          body.end = { ...(body.end as Record<string, unknown>), timeZone: resolvedZone };
+        }
       }
-      await google.request('calendar', collection + '/' + request.params.id, {
+      if (request.body.recurrence === undefined && kindChanged && Array.isArray(existing.recurrence)) {
+        const existingRecurrence = existing.recurrence.filter((line): line is string => typeof line === 'string');
+        if (existingRecurrence.length) {
+          const existingTimedStart = typeof existingStart?.dateTime === 'string' ? existingStart.dateTime : undefined;
+          body.recurrence = alignRecurrenceKind(
+            existingRecurrence,
+            request.body.allDay,
+            request.body.allDay ? existingZone : resolvedZone,
+            request.body.allDay ? existingTimedStart : request.body.start,
+          );
+        }
+      }
+      const wasOptedOut = isWorkMirrorOptedOut(existing);
+      const optedOut = request.body.workMirror === false || (request.body.workMirror !== true && wasOptedOut);
+      if (eligible && request.body.workMirror === false) {
+        body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE);
+      } else if (eligible && request.body.workMirror === true && wasOptedOut) {
+        body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, null);
+      }
+      let sendUpdates: 'all' | undefined;
+      if (mirrorEmail) {
+        const alreadyMirrored = hasMirrorAttendee(existing, mirrorEmail);
+        if ((effectiveFree || optedOut) && alreadyMirrored && isOwnerOrganised(existing)) {
+          body.attendees = withoutMirrorAttendee(existing.attendees, mirrorEmail);
+          sendUpdates = 'all';
+        } else if (!alreadyMirrored && !optedOut && canMirrorExistingEvent(
+          { ...existing, ...body, extendedProperties: undefined },
+          now(),
+          defaultTimeZone,
+          { calendarId: request.body.calendarId, primaryCalendarId, allowOccurrence: request.body.workMirror === true },
+        )) {
+          body.attendees = withMirrorAttendee(existing.attendees, mirrorEmail);
+          Object.assign(body, mirrorVisibilityField(existing, mirror!.privateVisibility));
+          sendUpdates = 'all';
+        } else if (alreadyMirrored && !effectiveFree && !optedOut) {
+          sendUpdates = 'all';
+        }
+      }
+      await google.request('calendar', withSendUpdates(collection + '/' + request.params.id, sendUpdates), {
         method: 'PATCH', body, ifMatch, signal: AbortSignal.timeout(20_000),
       });
       app.nowEventHub.publish({ type: 'refresh' });
@@ -204,11 +380,29 @@ export function registerCalendarEdits(app: FastifyInstance, google: GoogleApiCli
   }, async (request, reply) => {
     try {
       const signal = AbortSignal.timeout(30_000);
+      const mirrorSettings = await readMirror(request);
+      const primaryCalendarId = await resolvePrimary(
+        request.query.calendarId,
+        Boolean(mirrorSettings.email || mirrorSettings.guardEmails.length > 0),
+      );
+      const primary = isPrimaryCalendar(request.query.calendarId, primaryCalendarId);
+      const mirror = primary ? mirrorSettings : undefined;
+      const mirrorEmail = mirror?.email;
       if (request.query.scope === 'following') {
-        const split = await readSplit(google, request.query.calendarId ?? 'primary', request.params.id, String(request.headers['if-match']), signal);
-        await endSeries(google, request.query.calendarId ?? 'primary', split, signal);
+        const split = await readSplit(
+          google, request.query.calendarId ?? 'primary', request.params.id, String(request.headers['if-match']), signal, mirror?.guardEmails,
+        );
+        const endOptions = mirrorEmail &&
+          (hasMirrorAttendee(split.master, mirrorEmail) || hasMirrorAttendee(split.instance, mirrorEmail))
+          ? { sendUpdates: 'all' as const } : undefined;
+        await endSeries(google, request.query.calendarId ?? 'primary', split, signal, endOptions);
       } else {
-        await google.request('calendar', eventsPath(request.query.calendarId) + '/' + request.params.id, {
+        let sendUpdates: 'all' | undefined;
+        if (mirrorEmail) {
+          const existing = await google.request('calendar', eventsPath(request.query.calendarId) + '/' + request.params.id, { signal });
+          if (hasMirrorAttendee(existing, mirrorEmail)) sendUpdates = 'all';
+        }
+        await google.request('calendar', withSendUpdates(eventsPath(request.query.calendarId) + '/' + request.params.id, sendUpdates), {
           method: 'DELETE', ifMatch: String(request.headers['if-match']), signal,
         });
       }

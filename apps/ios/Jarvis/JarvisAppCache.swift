@@ -11,8 +11,10 @@ extension Notification.Name {
 enum JarvisAppCache {
     static let shared: JarvisCache = {
         #if DEBUG
-        // Deterministic UI fixtures must not inherit cached responses from another test's process.
-        if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") {
+        // Deterministic UI fixtures must not inherit cached responses from another test's process. A test of the
+        // device's own state (`--ui-test-device-data`) keeps the cache on disk, as the app does on the phone.
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--ui-test-navigation"), !arguments.contains("--ui-test-device-data") {
             return JarvisCache(storage: JarvisInMemoryCacheStorage())
         }
         #endif
@@ -22,15 +24,32 @@ enum JarvisAppCache {
     }()
     private static let owner = "owner"
 
-    /// Binds the cache to the signed-in owner before the first read or write.
+    /// Binds the cache and the draft store to the signed-in owner before the first read or write.
     static func bindIfNeeded() async {
         let account = await shared.currentAccount
         if account == nil { await shared.bind(account: owner) }
+        bindDrafts()
     }
 
-    /// Sign-out and account change: remove every cached entry.
+    /// The draft store follows the cache's account: sign-out unbinds it (the drafts stay on disk), and the next
+    /// sign-in of the same account finds them again.
+    private static func bindDrafts() {
+        #if DEBUG
+        // Deterministic UI fixtures start with an empty Drafts folder, so a draft left by an earlier run cannot cover a control.
+        if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") {
+            if JarvisDraftStore.shared.currentAccount == nil {
+                JarvisDraftStore.shared.bind(account: "ui-test-" + UUID().uuidString)
+            }
+            return
+        }
+        #endif
+        JarvisDraftStore.shared.bind(account: owner)
+    }
+
+    /// Sign-out and account change: remove every cached entry. Drafts are not cached data and are kept.
     static func clear() async {
         await shared.clear()
+        JarvisDraftStore.shared.bind(account: nil)
     }
 
     /// A repository over the app cache for one kind of data. Pages read through it and never call the network

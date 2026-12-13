@@ -47,6 +47,8 @@ export interface ClaimedReplyNotificationDelivery {
   readonly attemptCount: number;
 }
 
+export type ReplyNotificationMessageState = 'sent' | 'queued' | 'refused' | 'failed' | 'no_devices';
+
 export interface ReplyNotificationDiagnostics {
   readonly pending: number;
   readonly accepted: number;
@@ -94,6 +96,7 @@ export interface ReplyNotificationStore {
     statusCode: number | null,
   ): Promise<void>;
   diagnostics(owner: string, signal?: AbortSignal): Promise<ReplyNotificationDiagnostics>;
+  messageDeliveryState?(owner: string, messageId: string, signal?: AbortSignal): Promise<ReplyNotificationMessageState>;
 }
 
 interface ClaimedDeliveryRow {
@@ -670,6 +673,48 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
         suppressed: row?.suppressed ?? 0,
         lastFailureAt: row?.last_failure_at ? row.last_failure_at.toISOString() : null,
       };
+    },
+
+    async messageDeliveryState(owner, messageId, signal) {
+      if (!validId(messageId)) return 'no_devices';
+      signal?.throwIfAborted();
+      const request = pool.request()
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('messageId', sql.BigInt, BigInt(messageId));
+      const cancel = () => { request.cancel(); };
+      signal?.addEventListener('abort', cancel, { once: true });
+      let recordset: Array<{
+        total: number;
+        accepted: number;
+        pending: number;
+        suppressed: number;
+        failed: number;
+      }>;
+      try {
+        recordset = (await request.query<{
+          total: number;
+          accepted: number;
+          pending: number;
+          suppressed: number;
+          failed: number;
+        }>(`SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN state = N'accepted' THEN 1 ELSE 0 END) AS accepted,
+            SUM(CASE WHEN state IN (N'pending', N'sending') THEN 1 ELSE 0 END) AS pending,
+            SUM(CASE WHEN state = N'suppressed' THEN 1 ELSE 0 END) AS suppressed,
+            SUM(CASE WHEN state IN (N'failed', N'expired', N'invalid_token') THEN 1 ELSE 0 END) AS failed
+          FROM dbo.reply_notification_deliveries
+          WHERE owner_object_id = @owner AND message_id = @messageId;`)).recordset;
+        signal?.throwIfAborted();
+      } finally {
+        signal?.removeEventListener('abort', cancel);
+      }
+      const row = recordset[0];
+      if (!row || Number(row.total) === 0) return 'no_devices';
+      if (Number(row.accepted) > 0) return 'sent';
+      if (Number(row.pending) > 0) return 'queued';
+      if (Number(row.suppressed) > 0 && Number(row.failed) === 0) return 'refused';
+      return 'failed';
     },
   };
 }

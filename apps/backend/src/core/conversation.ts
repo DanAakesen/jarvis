@@ -262,6 +262,7 @@ const historySchema = {
           model: { type: ['string', 'null'] },
           replyToTurnId: idSchema,
           reminderItemId: { type: 'string', format: 'uuid' },
+          pushDelivery: { type: 'string', enum: ['abandoned'] },
           interrupted: { type: 'boolean' },
           voiceMinutes: { type: ['number', 'null'], minimum: 0 },
           metadata: {
@@ -281,6 +282,7 @@ const historySchema = {
                 tool: { type: 'string' },
                 outcome: { type: 'string', enum: ['ok', 'refused', 'error'] },
                 taskId: { type: ['string', 'null'] },
+                status: { type: 'string', enum: ['opened_unverified'] },
               },
               required: ['id', 'tool', 'outcome', 'taskId'],
               additionalProperties: false,

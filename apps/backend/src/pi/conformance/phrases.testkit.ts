@@ -51,6 +51,10 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'mail', en: 'reply to the email from Anna', da: 'svar på mailen fra Anna', tools: ['mail_draft_reply'] },
   { intent: 'mail', en: 'send an email to Anna', da: 'send en mail til Anna', tools: ['mail_send'] },
   { intent: 'mail', en: 'show my email drafts', da: 'vis mine mailudkast', tools: ['mail_list_drafts'] },
+  // Google Drive
+  { intent: 'drive', en: 'find my insurance policy in Google Drive', da: 'find min forsikringspolice i Google Drev', tools: ['drive_search'] },
+  { intent: 'drive', en: 'what does the contract in my Drive say about notice', da: 'hvad står der i kontrakten i mit Drev om opsigelse', tools: ['drive_read', 'drive_search'] },
+  { intent: 'drive', en: 'save the attachment from the mail to Drive', da: 'gem vedhæftningen fra mailen i Drev', tools: ['drive_save_attachment'] },
   // Tasks
   { intent: 'tasks', en: 'add a task to buy milk', da: 'tilføj en opgave om at købe mælk', tools: ['vault_task_create'] },
   { intent: 'tasks', en: 'I need to arrange a padel game sometime', da: 'jeg skal arrangere en padelkamp en dag', tools: ['vault_task_create'] },

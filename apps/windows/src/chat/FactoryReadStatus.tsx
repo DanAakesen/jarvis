@@ -1,18 +1,19 @@
 import { useEffect, useRef } from "react";
 import { WarningCircle } from "@phosphor-icons/react";
-import { Button } from "../ui/Controls";
+import { Button } from "../design/Buttons";
+import { Loading, type LoadShape } from "../design/Loading";
 
 export function FactoryReadStatus({read}:{read:{loading:boolean;data?:unknown;error?:string;refresh:()=>void}}) {
-  if(read.error)return <div role="alert" className="factory-status">{read.error} <Button variant="quiet" onClick={read.refresh}>Try again</Button></div>;
-  if(read.loading&&!read.data)return <p role="status">Loading…</p>;
+  if(read.error)return <div role="alert" className="factory-status">{read.error} <Button variant="quiet" onClick={read.refresh}>Retry</Button></div>;
+  if(read.loading&&!read.data)return <Loading shape="chart"/>;
   return null;
 }
-/** The same two states for a read inside a Factory panel of the design system: waiting text, or the error with a way to retry. */
-export function FactoryState({read,what}:{read:{loading:boolean;data?:unknown;error?:string;refresh:()=>void};what:string}) {
+/** The same two states for a read inside a Factory panel of the design system: the outline of what is coming, or the error with a way to retry. */
+export function FactoryState({read,what,shape="rows",rows=4}:{read:{loading:boolean;data?:unknown;error?:string;refresh:()=>void};what:string;shape?:LoadShape;rows?:number}) {
   if(read.error&&!read.data)return <div className="jv-empty" role="alert"><WarningCircle className="is-critical" aria-hidden="true"/><strong>Could not load {what}</strong><span>{read.error}</span>
-    <button type="button" className="jv-btn jv-btn--sm" onClick={read.refresh}>Try again</button></div>;
-  if(read.error)return <p className="jv-fac-note is-bad" role="alert">{read.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={read.refresh}>Try again</button></p>;
-  if(read.loading&&!read.data)return <p className="jv-fac-note" role="status"><span className="jv-wait">Loading {what}…</span></p>;
+    <button type="button" className="jv-btn jv-btn--sm" onClick={read.refresh}>Retry</button></div>;
+  if(read.error)return <p className="jv-fac-note is-bad" role="alert">{read.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={read.refresh}>Retry</button></p>;
+  if(read.loading&&!read.data)return <Loading shape={shape} rows={rows}/>;
   return null;
 }
 export function useFactoryRefresh(refresh:()=>void) {

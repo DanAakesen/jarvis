@@ -73,7 +73,7 @@ it('imports legacy identities and exact Unicode content once, atomically, withou
   await expect(storage.cutover.activate([], operationalDocumentManifestHash([]), signal)).rejects.toThrow(/another manifest/);
   expect(await storage.pi.tree(signal)).toHaveLength(1);
   await expect(storage.pi.write('PI/Notes/Vault map.md', 'test', '', undefined, signal)).rejects.toThrow(/Invalid/);
-  await expect(storage.inbox.read('Work/Task inbox.md', signal)).rejects.toThrow(/Invalid/);
+  await expect(storage.inbox.read('Work/Work tasks.md', signal)).rejects.toThrow(/Invalid/);
 });
 
 it('keeps owner isolation, exact-version concurrency, scope and retried capture under normal entry points', async () => {
@@ -104,8 +104,8 @@ it('imports from a pinned source to SQL and keeps the owner task lists in Obsidi
   const sourceFiles = [
     { path: 'PI/Notes/Example.md', content: '# Example private working note\r\n' },
     { path: 'Inbox/2025-01-03 Captured.md', content: '# Older loose end\n' },
-    { path: 'Personal/Task inbox.md', content: '# Personal tasks\n' },
-    { path: 'Work/Task inbox.md', content: '# Work tasks\n' },
+    { path: 'Personal/Personal tasks.md', content: '# Personal tasks\n' },
+    { path: 'Work/Work tasks.md', content: '# Work tasks\n' },
     { path: 'PI/Notes/Vault map.md', content: '# Document navigation\n' },
   ].map(item => ({ ...item, sha: blobSha(item.content) }));
   const blobs = new Map(sourceFiles.slice(0, 2).map(item => [item.sha, item.content]));

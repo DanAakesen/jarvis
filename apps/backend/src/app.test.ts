@@ -7,7 +7,6 @@ import { loadConfig } from './config.js';
 import type { ConversationStore } from './core/conversation-store.js';
 import { coreModule } from './core/index.js';
 import { createRecipeModule } from './core/recipe-management.js';
-import { createAwayModeStore } from './database/away-mode-store.js';
 import { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
 import { createLogger } from './logging.js';
 import { createSystemStatusReader } from './system-status.js';
@@ -422,19 +421,23 @@ describe('Fastify backend', () => {
     expect((await app.inject({ method: 'DELETE', url: '/recipes/not-a-valid-id', headers })).statusCode).toBe(400);
     expect((await app.inject({ method: 'GET', url: '/routines' })).statusCode).toBe(401);
   });
-  it('retires presence tools and routes while keeping fixed-present reads and awayMode false', async () => {
+  it('retires presence tools, routes, agent presence fields, and Away notify fallback while keeping compatibility values', async () => {
     const toolNames = coreModule.tools.map((tool) => tool.name);
     expect(toolNames).not.toContain('set_presence_mode');
     expect(toolNames).not.toContain('set_away_mode');
 
-    // Unconnected pool proves read() never queries, deletes, or rewrites dbo.settings.
-    const pool = new sql.ConnectionPool({ server: 'fixture.invalid', database: 'fixture' });
-    const awayModeStore = createAwayModeStore(pool);
-    expect(await awayModeStore.read()).toEqual({ mode: 'present', source: 'manual', changedAt: null });
-
+    const notify = vi.fn(async () => {});
     const { app } = fixture({
       modules: [coreModule],
-      awayModeStore,
+      auth: async (token) => token === 'agent.b.c'
+        ? { kind: 'jarvis-agent', objectId: 'agent-1', tenantId: config.auth.tenantId }
+        : { objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Dan Aakesen' },
+      settingsStore: { read: async () => ({}), write: async () => {} },
+      ownerInteractions: {
+        notify,
+        requestConfirmation: vi.fn(async () => {}),
+        pendingBrowserConfirmations: () => [],
+      } as unknown as BuildAppOptions['ownerInteractions'],
       nowFeedStore: {
         read: async () => ({ running: [], items: [], updatedAt: '2026-10-15T12:00:00.000Z' }),
         dismiss: async () => false,
@@ -456,5 +459,35 @@ describe('Fastify backend', () => {
     const nowResponse = await app.inject({ method: 'GET', url: '/now', headers });
     expect(nowResponse.statusCode).toBe(200);
     expect(nowResponse.json().awayMode).toBe(false);
+
+    const ownerSettings = await app.inject({ method: 'GET', url: '/settings', headers });
+    expect(ownerSettings.statusCode).toBe(200);
+    expect(ownerSettings.json().settings.personality.modeInstructions).toMatchObject({
+      present: expect.any(String),
+      away: expect.any(String),
+      on_the_move: expect.any(String),
+    });
+
+    const agentSettings = await app.inject({ method: 'GET', url: '/agent/settings', headers: { authorization: 'Bearer agent.b.c' } });
+    expect(agentSettings.statusCode).toBe(200);
+    const agentBody = agentSettings.json();
+    expect(agentBody).not.toHaveProperty('awayMode');
+    expect(agentBody).not.toHaveProperty('mode');
+    expect(agentBody).not.toHaveProperty('changedAt');
+    expect(agentBody.personality).toEqual({ responseStyle: 'concise' });
+
+    const nowEvents: unknown[] = [];
+    const unsubscribe = app.nowEventHub.subscribe((event) => { nowEvents.push(event); });
+    app.eventHub.publish({
+      id: '1',
+      taskId: 'task-1',
+      type: 'state_changed',
+      at: '2026-10-15T12:01:00.000Z',
+      payload: { from: 'Running', to: 'NeedsAttention' },
+    });
+    unsubscribe();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(nowEvents).toContainEqual({ type: 'refresh' });
+    expect(notify).not.toHaveBeenCalled();
   });
 });

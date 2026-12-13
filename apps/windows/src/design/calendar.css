@@ -31,7 +31,7 @@
 .jv-cal__scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
 .jv-cal__top, .jv-cal { display: grid; grid-template-columns: 52px repeat(var(--n), minmax(0, 1fr)); }
 .jv-cal__top { position: sticky; top: 0; z-index: 4; background: var(--surface); border-bottom: 1px solid var(--line-strong); }
-.jv-cal__tz { align-self: end; padding: 0 8px 8px 0; text-align: right; font-size: 10px; color: var(--ink-faint); }
+.jv-cal__tz { align-self: end; padding: 0 8px 8px 0; text-align: right; font-size: 11px; color: var(--ink-faint); }
 .jv-cal__dh { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding: 8px 8px 6px; border: 0; border-left: 1px solid var(--line); background: transparent; color: var(--ink-muted); font-size: 11.5px; text-align: left; white-space: nowrap; overflow: hidden; }
 .jv-cal__dh:hover { background: var(--fill-control); }
 .jv-cal__dh b { min-width: 26px; padding: 0 5px; border-radius: 13px; font-size: 17px; line-height: 22px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; text-align: center; }
@@ -40,26 +40,40 @@
 .jv-cal__dh.is-today b { background: var(--accent); color: var(--on-accent); }
 .jv-cal__dh[aria-pressed="true"]:not(.is-today) b { box-shadow: inset 0 0 0 1.5px var(--accent); }
 .jv-cal__dh[data-drop] { background: var(--accent-soft); }
-.jv-cal__adl { align-self: center; padding-right: 8px; text-align: right; font-size: 10px; color: var(--ink-faint); }
+.jv-cal__adl { align-self: center; padding-right: 8px; text-align: right; font-size: 11px; color: var(--ink-faint); }
 .jv-cal__ad { grid-column: 2 / -1; display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); grid-auto-flow: dense; gap: 2px 0; min-height: 26px; padding: 3px 0; border-top: 1px solid var(--line); }
-.jv-adbar { display: flex; align-items: center; gap: 4px; min-width: 0; height: 20px; margin: 0 3px; padding: 0 7px; border: 0; border-radius: 4px; background: color-mix(in srgb, var(--k) 26%, var(--surface)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--k) 55%, transparent); color: var(--ink); font-size: 11.5px; font-weight: 500; text-align: left; white-space: nowrap; }
+.jv-adbar { display: flex; align-items: center; gap: 4px; min-width: 0; height: 20px; margin: 0 3px; padding: 0 7px; border: 0; border-radius: calc(4px * var(--jv-radius, 1)); background: color-mix(in srgb, var(--k) 26%, var(--surface)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--k) 55%, transparent); color: var(--ink); font-size: 11.5px; font-weight: 500; text-align: left; white-space: nowrap; }
 .jv-adbar span { overflow: hidden; text-overflow: ellipsis; } .jv-adbar svg { flex: none; }
 .jv-adbar.is-task { background: none; box-shadow: inset 0 0 0 1px var(--line-strong); color: var(--ink-muted); } .jv-adbar.is-task:hover { color: var(--ink); background: var(--fill-control); }
 .jv-adbar.is-sel { box-shadow: 0 0 0 1.5px var(--ink); }
 .jv-cal { --hrs: 24; position: relative; height: calc(var(--hour) * 24); }
 .jv-cal__hours, .jv-cal__day { position: relative; min-height: 0; }
 .jv-cal__hours span { position: absolute; right: 8px; top: calc(var(--s) / var(--hrs) * 100%); transform: translateY(-50%); font-size: 10.5px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
-.jv-cal__hours em { position: absolute; z-index: 1; right: 4px; top: calc(var(--s) / var(--hrs) * 100%); transform: translateY(-50%); padding: 0 4px; border-radius: 3px; background: var(--critical); color: var(--surface); font-size: 10px; font-style: normal; font-weight: 600; line-height: 16px; font-variant-numeric: tabular-nums; }
+.jv-cal__hours em { position: absolute; z-index: 1; right: 4px; top: calc(var(--s) / var(--hrs) * 100%); transform: translateY(-50%); padding: 0 4px; border-radius: 3px; background: var(--critical); color: var(--surface); font-size: 11px; font-style: normal; font-weight: 600; line-height: 16px; font-variant-numeric: tabular-nums; }
 .jv-cal__day { border-left: 1px solid var(--line); background: linear-gradient(var(--grid) 1px, transparent 1px) 0 -1px / 100% calc(100% / var(--hrs)); }
 .jv-cal__day.is-today { background-color: color-mix(in srgb, var(--accent) 5%, transparent); }
-.jv-cal__day[data-drop] { background-color: var(--accent-soft); }
+.jv-cal__day[data-drop] { background-color: color-mix(in srgb, var(--accent) 7%, transparent); }
+/* An event held over the hour grid: the slot it would take, with its times, and the event itself faded where it still is. */
+:is(.jv-ev, .jv-adbar, .jv-mev).is-dragging { opacity: .32; }
+/* Moving an event on the hour grid: it rides over the others at its new time, and a dashed outline with its old time
+   stays where it came from. */
+.jv-ev.is-moving { z-index: 8; pointer-events: none; background: color-mix(in srgb, var(--accent) 30%, var(--surface-raised)); box-shadow: inset 0 0 0 1.5px var(--accent), 0 10px 24px -10px #000000b3; transition: top calc(.09s * var(--jv-motion, 1)) var(--jv-ease, ease-out); }
+.jv-ev.is-moving { height: max(calc(var(--d) / var(--hrs) * 100% - 2px), 36px); justify-content: flex-start; }
+.jv-ev.is-moving small { display: block; color: var(--accent-ink); font-weight: 700; font-variant-numeric: tabular-nums; }
+.jv-ev.is-origin { z-index: 0; pointer-events: none; background: transparent; box-shadow: none; border: 1.5px dashed color-mix(in srgb, var(--accent) 70%, transparent); }
+.jv-ev.is-origin small { color: var(--ink-faint); }
+.jv-cal__day.is-moving, .jv-cal__day.is-moving .jv-ev { cursor: grabbing; }
+html[data-motion=reduced] .jv-ev.is-moving { transition: none; }
+.jv-calalert { flex: none; display: flex; align-items: center; gap: var(--space-2); margin: 0 0 var(--jv-gap); padding: 8px 8px 8px 12px; border-radius: var(--jv-r-control); background: color-mix(in srgb, var(--critical) 10%, var(--surface-raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--critical) 50%, transparent); font-size: 13px; animation: jv-pop var(--jv-base) var(--jv-ease); }
+.jv-calalert > svg { flex: none; color: var(--critical); } .jv-calalert > span { flex: 1; min-width: 0; overflow-wrap: anywhere; } .jv-calalert b { font-weight: 600; }
 .jv-cal__day u { position: absolute; z-index: 3; left: 0; right: 0; top: calc(var(--s) / var(--hrs) * 100%); height: 1.5px; background: var(--critical); pointer-events: none; }
 .jv-cal__day u::before { content: ""; position: absolute; left: -4px; top: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--critical); }
-.jv-ev { position: absolute; z-index: 1; top: calc(var(--s) / var(--hrs) * 100% + 1px); height: max(calc(var(--d) / var(--hrs) * 100% - 2px), 18px); left: calc(var(--c, 0) / var(--n, 1) * (100% - 6px) + 2px); width: calc((100% - 6px) / var(--n, 1) - 2px); display: flex; flex-direction: column; align-items: stretch; padding: 3px 6px; border: 0; border-radius: 5px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--k) 55%, transparent); background: color-mix(in srgb, var(--k) 24%, var(--surface)); color: var(--ink); font-size: 12px; line-height: 15px; text-align: left; overflow: hidden; white-space: nowrap; }
+.jv-ev { position: absolute; z-index: 1; top: calc(var(--s) / var(--hrs) * 100% + 1px); height: max(calc(var(--d) / var(--hrs) * 100% - 2px), 18px); left: calc(var(--c, 0) / var(--n, 1) * (100% - 6px) + 2px); width: calc((100% - 6px) / var(--n, 1) - 2px); display: flex; flex-direction: column; align-items: stretch; padding: 3px 6px; border: 0; border-radius: calc(5px * var(--jv-radius, 1)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--k) 55%, transparent); background: color-mix(in srgb, var(--k) 24%, var(--surface)); color: var(--ink); font-size: 12px; line-height: 15px; text-align: left; overflow: hidden; white-space: nowrap; }
 .jv-ev span { font-weight: 600; overflow: hidden; text-overflow: ellipsis; } .jv-ev small { font-size: 10.5px; color: var(--ink-muted); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
 .jv-ev:hover { background: color-mix(in srgb, var(--k) 32%, var(--surface)); } .jv-ev[draggable="true"], .jv-adbar[draggable="true"], .jv-mev[draggable="true"], .jv-dayrow[draggable="true"] { cursor: grab; }
 .jv-ev.is-short { flex-direction: row; align-items: center; gap: 6px; padding-top: 0; padding-bottom: 0; } .jv-ev.is-short small { display: none; }
-.jv-ev.is-past { opacity: .5; } .jv-ev.is-sel { z-index: 2; opacity: 1; box-shadow: 0 0 0 1.5px var(--ink), 0 6px 18px -8px var(--k); }
+/* An event that is over steps back but stays readable: a paler block and quieter words, not a faded one. */
+.jv-ev.is-past { background: color-mix(in srgb, var(--k) 10%, var(--surface)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--k) 32%, transparent); color: var(--ink-muted); } .jv-ev.is-sel { z-index: 2; opacity: 1; box-shadow: 0 0 0 1.5px var(--ink), 0 6px 18px -8px var(--k); }
 .jv-ev.is-tk { background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-strong); gap: 5px; } .jv-ev.is-tk:hover { background: var(--surface-raised); } .jv-ev.is-tk svg { flex: none; color: var(--ink-muted); } .jv-ev.is-tk span { font-weight: 500; }
 .jv-cal--day .jv-ev { padding: 5px 10px; font-size: 13px; line-height: 17px; } .jv-cal--day .jv-ev small { font-size: 11.5px; }
 .jv-cal--day .jv-ev.is-short { padding-top: 0; padding-bottom: 0; } .jv-cal--day .jv-ev.is-short small { display: inline; }
@@ -67,7 +81,7 @@
 /* Month */
 .jv-mgrid { flex: 1; min-height: 0; display: grid; grid-template-columns: 30px repeat(7, minmax(0, 1fr)); grid-template-rows: auto repeat(var(--weeks), minmax(0, 1fr)); }
 .jv-mgrid > b { padding: 8px 8px 6px; border-left: 1px solid var(--line); font-size: 11.5px; font-weight: 500; color: var(--ink-muted); }
-.jv-mgrid__wk { padding-top: 7px; text-align: center; font-size: 10px; color: var(--ink-faint); border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.jv-mgrid__wk { padding-top: 7px; text-align: center; font-size: 11px; color: var(--ink-faint); border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .jv-mcell { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 4px 0; border-left: 1px solid var(--line); border-top: 1px solid var(--line); overflow: hidden; cursor: default; }
 .jv-mcell:hover { background: var(--fill-control); }
 .jv-mcell > em { align-self: flex-start; margin: 0 6px 1px; min-width: 22px; height: 20px; padding: 0 5px; border-radius: 10px; font-style: normal; font-size: 12px; line-height: 20px; font-weight: 500; text-align: center; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -75,12 +89,12 @@
 .jv-mcell.is-today > em { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 .jv-mcell[aria-pressed="true"], .jv-mcell[data-drop] { box-shadow: inset 0 0 0 1.5px var(--accent); } .jv-mcell[data-drop] { background: var(--accent-soft); }
 .jv-mcell:focus-visible { outline-offset: -2px; }
-.jv-mev { flex: none; display: flex; align-items: center; gap: 5px; height: 18px; margin: 0 5px; padding: 0 4px; border: 0; border-radius: 4px; background: transparent; color: var(--ink); font-size: 11.5px; line-height: 18px; text-align: left; white-space: nowrap; overflow: hidden; }
+.jv-mev { flex: none; display: flex; align-items: center; gap: 5px; height: 18px; margin: 0 5px; padding: 0 4px; border: 0; border-radius: calc(4px * var(--jv-radius, 1)); background: transparent; color: var(--ink); font-size: 11.5px; line-height: 18px; text-align: left; white-space: nowrap; overflow: hidden; }
 button.jv-mev:hover { background: var(--fill-selected); }
 .jv-mev > i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--k); } .jv-mev time { color: var(--ink-muted); font-variant-numeric: tabular-nums; font-size: 10.5px; } .jv-mev span { overflow: hidden; text-overflow: ellipsis; }
 .jv-mev.is-bar { margin: 0; padding: 0 8px; border-radius: 0; background: color-mix(in srgb, var(--k) 28%, var(--surface)); font-weight: 500; }
 .jv-mev.is-bar.is-s { margin-left: 4px; border-radius: 4px 0 0 4px; } .jv-mev.is-bar.is-e { margin-right: 4px; border-radius: 0 4px 4px 0; } .jv-mev.is-bar.is-s.is-e { border-radius: 4px; }
-.jv-mev.is-past { opacity: .5; } .jv-mev.is-sel { opacity: 1; box-shadow: inset 0 0 0 1.5px var(--ink); }
+.jv-mev.is-past { color: var(--ink-muted); } .jv-mev.is-past > i { opacity: .5; } .jv-mev.is-bar.is-past { background: color-mix(in srgb, var(--k) 12%, var(--surface)); } .jv-mev.is-sel { opacity: 1; box-shadow: inset 0 0 0 1.5px var(--ink); }
 .jv-mev.is-more { color: var(--ink-muted); font-size: 11px; } .jv-mev.is-more svg { flex: none; }
 
 /* Agenda and the day list */
@@ -90,7 +104,7 @@ button.jv-agl:hover { background: var(--fill-control); }
 .jv-agl time { font-size: 12px; color: var(--ink-muted); font-variant-numeric: tabular-nums; } .jv-agl b { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 .jv-agl b svg { flex: none; color: var(--ink-muted); } .jv-agl small { font-size: 12px; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; } .jv-agl small:last-child { text-align: right; font-variant-numeric: tabular-nums; }
 .jv-agl--head { position: sticky; top: 0; z-index: 2; height: 28px; background: var(--surface); color: var(--ink-faint); font-size: 12px; font-weight: 500; } .jv-agl--head span:last-child { text-align: right; }
-.jv-agl.is-sel, .jv-dayrow.is-sel { background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); } .jv-agl.is-past { opacity: .55; } .jv-agl.is-sel { opacity: 1; }
+.jv-agl.is-sel, .jv-dayrow.is-sel { background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); } .jv-agl.is-past { opacity: .72; } .jv-agl.is-sel { opacity: 1; }
 .jv-aghead { display: flex; align-items: center; gap: var(--space-2); min-height: 26px; padding: 0 var(--jv-pad); border-bottom: 1px solid var(--line); background: var(--fill-control); color: var(--ink-muted); font-size: 12px; font-weight: 600; white-space: nowrap; }
 .jv-aghead > span:last-child:not(.jv-count) { font-weight: 400; color: var(--ink-faint); }
 .jv-dayrow { display: flex; align-items: flex-start; gap: var(--space-3); width: 100%; padding: 7px var(--jv-pad); border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--ink); text-align: left; min-width: 0; }
@@ -111,6 +125,7 @@ button.jv-agl:hover { background: var(--fill-control); }
 .jv-evform > label { font-size: 12px; color: var(--ink-muted); }
 .jv-evform .jv-row { flex-wrap: wrap; gap: 6px; min-width: 0; } .jv-evform .jv-field { flex: none; } .jv-evform .jv-field input:focus-visible { outline: 0; }
 .jv-evform__allday { display: inline-flex; align-items: center; gap: var(--space-2); margin-left: auto; white-space: nowrap; }
+.jv-evform__work { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--ink); }
 .jv-evform .jv-field.jv-evform__wide { flex: 1; min-width: 0; } .jv-evform .jv-field > svg { flex: none; color: var(--ink-faint); }
 .jv-evform input[type=date], .jv-evform input[type=time] { width: auto; font-variant-numeric: tabular-nums; }
 .jv-evform .jv-select { height: var(--size-control); font-size: 13px; color: var(--ink); } .jv-evform .jv-select option { background: var(--surface-raised); color: var(--ink); }
@@ -137,5 +152,7 @@ html[data-transparency=solid] .jv-evdialog { background: var(--surface-raised); 
 .jv-cal__new { position: absolute; z-index: 4; left: 2px; right: 4px; top: calc(var(--s) / var(--hrs) * 100%); height: calc(var(--d) / var(--hrs) * 100%); padding: 2px 6px; border-radius: var(--jv-r-tiny); background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); color: var(--ink); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; overflow: hidden; pointer-events: none; }
 .jv-cal__day { touch-action: pan-y; user-select: none; }
 /* The top and bottom edge of an event on the hour grid: drag to change when it starts or ends. */
-.jv-ev__edge { position: absolute; left: 0; right: 0; height: 6px; cursor: ns-resize; touch-action: none; } .jv-ev__edge--a { top: 0; } .jv-ev__edge--b { bottom: 0; }
+.jv-ev__edge { position: absolute; left: 0; right: 0; height: 8px; cursor: ns-resize; touch-action: none; } .jv-ev__edge--a { top: -2px; } .jv-ev__edge--b { bottom: -2px; }
+/* A short bar in the middle of each edge shows on hover that the edge can be pulled. */
+.jv-ev__edge::after { content: ""; position: absolute; left: 50%; top: 3px; width: 18px; height: 2px; margin-left: -9px; border-radius: 1px; background: var(--ink); opacity: 0; transition: opacity var(--jv-fast, .12s); } .jv-ev:hover .jv-ev__edge::after, .jv-ev.is-sizing .jv-ev__edge::after { opacity: .55; }
 .jv-ev.is-sizing { z-index: 5; box-shadow: inset 0 0 0 1px var(--accent); }

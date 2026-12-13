@@ -10,19 +10,21 @@ import type { WorkspaceDisplay } from "./useWorkspaceDisplay";
 import { DesktopNavigation, navigationLabel, type Destination, type DesktopPage, type Section } from "./DesktopNavigation";
 import type { AppearanceController } from "../ui/useAppearance";
 import type { PreviewChat } from "./usePreviewChat";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { enterInOrder } from "../design/enter";
 import { motion } from "motion/react";
 import { SidebarSimple, ArrowUpRight } from "@phosphor-icons/react";
 import { DesktopCommands } from "./DesktopCommands";
 import "@fontsource-variable/geist";
 import "../design/tokens.css";
 import "../design/components.css";
+import "../design/polish.css";
 import "./desktop-heading.css";
 import "../design/shell.css";
 import { WindowTitleBar } from "./WindowTitleBar";
+import { JarvisOrb } from "../orb/JarvisOrb";
 import { rememberWindow, windowMemory } from "../ui/window-memory";
-import { useDesignTheme } from "../design/useDesignTheme";
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 import type { Library } from "../library/useLibrary";
 
 const ChatSidePanel=lazy(()=>import("./ChatSidePanel").then(m=>({default:m.ChatSidePanel})));
@@ -39,6 +41,11 @@ const DesktopCalendar=lazy(()=>import("./DesktopCalendar").then(m=>({default:m.D
 const AppearanceView=lazy(()=>import("../ui/AppearanceView").then(m=>({default:m.AppearanceView})));
 const HomeView=lazy(()=>import("../home/HomeView").then(m=>({default:m.HomeView})));
 const SearchView=lazy(()=>import("../search/SearchView").then(m=>({default:m.SearchView})));
+
+// Whether the opening screen has had its turn since the app started, and the choice in Appearance as last seen.
+let opened = false;
+const openingKey = "jarvis.windows.opening-screen.v1";
+const openingWanted = () => { try { return localStorage.getItem(openingKey) !== "false"; } catch { return true; } };
 
 export default function FullChatApp({
   section,
@@ -63,8 +70,23 @@ export default function FullChatApp({
   onReturn: () => void;
   children: ReactNode;
 }) {
-  // The frame and every rebuilt page follow the design theme nearest to the accent chosen in Appearance.
-  useDesignTheme();
+  // The opening screen: the orb alone for a moment before the first page, once for each start of the app. The choice in
+  // Appearance is remembered on this PC (off too when Motion is Reduced), because the account has not answered yet when the app starts.
+  const chosen=appearance.profile?.effective["opening-screen"];
+  const wanted=typeof chosen==="boolean"?chosen&&appearance.profile?.effective.motion!=="reduced":undefined;
+  useEffect(()=>{if(typeof wanted==="boolean")try{localStorage.setItem(openingKey,String(wanted));}catch{/* The opening screen then shows until the account answers. */}},[wanted]);
+  // Its beats: 0 the orb arrives and gathers, 1 it works, 2 it grows and dissolves while the app comes into focus behind it, 3 over.
+  const [beat,setBeat]=useState(()=>!opened&&!reduced&&openingWanted()?0:3);
+  useEffect(()=>{
+    opened=true;
+    if(beat===3)return;
+    const timers=[[1,1150],[2,2500],[3,3900]].map(([next,after])=>window.setTimeout(()=>setBeat(next!),after));
+    return ()=>timers.forEach(timer=>window.clearTimeout(timer));
+  },[]);
+  // The panels of a page arrive in reading order (design/enter.ts).
+  const pageRef=useRef<HTMLDivElement>(null);
+  useLayoutEffect(()=>pageRef.current&&!reduced?enterInOrder(pageRef.current):undefined,[desktopPage??section,reduced]);
+  const hello=useState(()=>{const hour=new Date().getHours();return hour<5?"Good night":hour<12?"Good morning":hour<18?"Good afternoon":"Good evening";})[0];
   const [healthRoute,setHealthRoute]=useState<HealthRoute>();
   useEffect(()=>{if(desktopPage!=="health")setHealthRoute(undefined);},[desktopPage]);
   const [maximized, setMaximizedState] = useState(false);
@@ -87,12 +109,13 @@ export default function FullChatApp({
     library.tasks.open(id);
     setRecord({kind:"Task",task:{id},open:()=>openDestination("tasks")});
   }
-  function createRecord(kind:"notes"|"tasks",date?:string){
+  // `scope` is the list the task is made from, when the place it was made shows one; otherwise the Tasks page's own.
+  function createRecord(kind:"notes"|"tasks",date?:string,scope?:"All"|"Work"|"Personal"){
     if(kind==="notes"){
       library.newNote();
       setRecord({kind:"Note",note:{id:library.notes.selected()!},open:()=>openDestination("notes")});
     }else{
-      library.suggestTask("",date??null,library.scope);
+      library.suggestTask("",date??null,scope&&scope!=="All"?scope:library.scope);
       setRecord({kind:"Task",task:{id:library.tasks.selected()!},open:()=>openDestination("tasks")});
     }
   }
@@ -136,7 +159,7 @@ export default function FullChatApp({
       case "status": return <DesktopStatus account={account}/>;
       case "proactive": return <DesktopProactive key={account??"preview"} account={account} openSettings={()=>openDestination("settings")}/>;
       case "calendar": return <DesktopCalendar account={account} library={library} openTask={inspectTask} createTask={date=>createRecord("tasks",date)}/>;
-      case "home": return <HomeView key={account??"preview"} account={account} library={library} chat={chat} reduced={reduced} 
+      case "home": return <HomeView key={account??"preview"} account={account} appearance={appearance} library={library} chat={chat} reduced={reduced} 
         records={{inspectNote,inspectTask,createRecord}} navigate={id=>{if(id==="chat")workspace.setPanel(false);openDestination(id);}}
         openHealth={route=>{setHealthRoute(route);openDestination("health");}}
         openFactory={location=>{if(location)attention.setFactory(location);openDestination("factory");}}/>;
@@ -146,11 +169,11 @@ export default function FullChatApp({
   }
   return (
     <motion.section
-      className={`full-chat-app ${maximized ? "is-maximized" : ""}`}
+      className={`full-chat-app ${maximized ? "is-maximized" : ""}${beat<2?" is-opening":beat===2?" is-revealing":""}`}
       data-interactive
       aria-label="Jarvis desktop"
       data-reduced={reduced}
-      initial={appearance.profile?.effective["opening-screen"]===false?false:{ opacity: 0.78 }}
+      initial={{ opacity: 0.78 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0, scale: reduced ? 1 : 0.98 }}
       transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
@@ -173,10 +196,10 @@ export default function FullChatApp({
             <h1>{navigationLabel(desktopPage??section)}</h1>
             {headingActions}
           </header>}
-          <motion.div key={desktopPage??section} className="desktop-page-content" data-destination={desktopPage??section}
-            initial={reduced?false:{opacity:0.76,y:5}} animate={{opacity:1,y:0}}
-            transition={{duration:reduced?0:.19,ease:[.16,1,.3,1]}}>
-            <Suspense fallback={<div className="desktop-loading" role="status">Opening {navigationLabel(desktopPage??section)}…</div>}>{pageContent()}</Suspense>
+          <motion.div key={desktopPage??section} ref={pageRef} className="desktop-page-content" data-destination={desktopPage??section}
+            initial={reduced?false:{opacity:0,y:8}} animate={{opacity:1,y:0}}
+            transition={{duration:reduced?0:.28,ease:[.16,1,.3,1]}}>
+            <Suspense fallback={null}>{pageContent()}</Suspense>
           </motion.div>
         </main>
         {record&&host&&desktopPage&&["calendar","home","health"].includes(desktopPage)&&<Suspense fallback={null}>
@@ -189,6 +212,11 @@ export default function FullChatApp({
         </OpenPanelLink.Provider>
         </div>
       </div>
+      {beat<3&&<div className={"jv jv-opening"+(beat===2?" is-leaving":"")} aria-hidden="true">
+        <span className="jv-opening__orb"><JarvisOrb reduced={false} activity={beat===0?"connecting":beat===1?"thinking":"idle"}/></span>
+        <b>{[..."Jarvis"].map((letter,i)=><i key={i} style={{animationDelay:.55+i*.07+"s"}}>{letter}</i>)}</b>
+        <small>{hello}</small>
+      </div>}
     </motion.section>
   );
 }

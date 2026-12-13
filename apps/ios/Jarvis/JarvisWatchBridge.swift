@@ -121,8 +121,11 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     private var paletteContext: [String: String] {
         let palette = JarvisPalette.shared
         let finish = JarvisMaterialPreferences.shared.current
-        return ["primary": palette.primaryHex, "secondary": palette.secondaryHex,
-                "cardGlow": finish.glow.rawValue, "customGlow": finish.customHex]
+        // The selected theme's pair, and which theme it is, so the Watch draws the same theme.
+        var colors = ["primary": palette.primaryHex, "secondary": palette.secondaryHex,
+                      "cardGlow": finish.glow.rawValue, "customGlow": finish.customHex]
+        if let theme = palette.theme { colors["theme"] = theme.rawValue }
+        return colors
     }
 
     /// Latest-only delivery also reaches the paired Watch after it comes back in range.

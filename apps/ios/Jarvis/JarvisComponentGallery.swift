@@ -99,7 +99,6 @@ struct JarvisComponentGallery: View {
             )
         }
         .environment(\.colorScheme, previewColorScheme ?? systemColorScheme)
-        .environment(\.jarvisReduceTransparencyPreview, previewReduceTransparency ?? false)
         .environment(\.dynamicTypeSize, previewDynamicTypeSize ?? systemDynamicTypeSize)
         .environment(\.jarvisThemeProfile, themeProfile)
         .environmentObject(JarvisNavigationModel())
@@ -129,7 +128,7 @@ struct JarvisComponentGallery: View {
                 ForEach(states, id: \.0) { name, activity in
                     VStack(spacing: 6) {
                         JarvisOrb(activity: activity, size: 96)
-                        Text(name).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                        Text(name).font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
             }
@@ -261,9 +260,9 @@ struct JarvisComponentGallery: View {
                     Button("Reset profile") { themeProfile = .init() }
                         .accessibilityIdentifier("gallery.themeProfile.reset")
                     JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                        Text("Sample surface").font(.headline)
+                        Text("Sample surface").font(JarvisFont.font(.heading))
                         Text("Spacing, surface radius and optional motion follow the selected profile.")
-                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                            .font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                         JarvisStatusPill(title: "Profile preview", systemImage: "slider.horizontal.3",
                                          identifier: "gallery.themeProfile.status")
                     }
@@ -348,7 +347,7 @@ struct JarvisComponentGallery: View {
                 ForEach(0..<2, id: \.self) { index in
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text("Row \(index + 1)").accessibilityIdentifier("gallery.row.\(index).title")
-                        Text("Supporting line").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                        Text("Supporting line").font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                             .accessibilityIdentifier("gallery.row.\(index).detail")
                     }
                     .jarvisListRow(separator: index == 0)
@@ -366,7 +365,7 @@ struct JarvisComponentGallery: View {
             JarvisScrollPageScaffold(title: "Scroll page", language: .en, actions: {
                 JarvisSheetCloseButton(title: "Close") { containerPreview = nil }
             }) {
-                JarvisPageHeroCard(title: "Notes") { Text("Saved items").font(.body) }
+                JarvisPageHeroCard(title: "Notes") { Text("Saved items").font(JarvisFont.font(.body)) }
                     .jarvisPadding(.horizontal, .large)
             }
         } else {
@@ -420,7 +419,7 @@ struct JarvisDesignGallery: View {
     @State private var filter = "All"
     @State private var composer = ""
     @State private var search = "leg"
-    @State private var theme = JarvisThemeID.orange
+    @State private var theme = "orange"
 
     var body: some View {
         NavigationStack {
@@ -555,7 +554,8 @@ struct JarvisDesignGallery: View {
                                 selection: $tab)
         }
         JarvisPanel(title: "Theme") {
-            JarvisThemePicker(selection: theme, onSelect: { theme = $0 }, onCustom: { theme = .custom })
+            JarvisThemePicker(swatches: JarvisThemeSwatch.builtIn + [JarvisThemeSwatch(id: "theme-1", title: "Night shift", hex: "#E0B341")],
+                              selection: theme, onSelect: { theme = $0 }, onAdd: {})
             JarvisAppearanceRow(title: "Glass", note: "How much the page shows through floating surfaces") {
                 JarvisSlider(title: "Glass", value: $slider)
             }
@@ -611,6 +611,22 @@ struct JarvisDesignGallery: View {
                 JarvisLegendItem(id: "fat", title: "Fat", value: "31%", color: design.palette.data2),
                 JarvisLegendItem(id: "protein", title: "Protein", value: "17%", color: design.palette.data3),
             ])
+        }
+        JarvisPanel(title: "Week forms") {
+            JarvisStatusTag(tone: .warn, title: "Sample behind")
+            JarvisProgressTrack(fraction: 0.47, leadingLabel: "start", trailingLabel: "goal", middleLabel: "halfway",
+                                summary: "Sample track, about half way")
+            JarvisSessionStrip(days: ["M", "T", "W", "T", "F", "S", "S"].enumerated().map { index, label -> JarvisSessionStrip.Day in
+                JarvisSessionStrip.Day(
+                    id: "\(index)", label: label, isToday: index == 4,
+                    blocks: index % 2 == 0 ? [JarvisSessionStrip.Block(id: "b\(index)", title: "Gym", color: design.palette.accent)] : []
+                )
+            }, summary: "Sample week of sessions")
+            HStack(spacing: 12) {
+                JarvisRing(progress: 0.6, value: "820", caption: "left", diameter: 96, summary: "Sample ring")
+                JarvisDotWeek(values: [6.5, 7.1, nil, 7.8, 6.9, nil, nil], labels: ["M", "T", "W", "T", "F", "S", "S"],
+                              todayIndex: 4, target: 7.5, targetLabel: "target", summary: "Sample nights")
+            }
         }
         JarvisPanel(title: "Sleep by hour") {
             JarvisHeatmap(rows: Self.sleepGrid, rowLabels: ["Mon", "Tue", "Wed", "Thu"],

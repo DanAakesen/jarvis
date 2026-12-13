@@ -113,27 +113,6 @@ final class JarvisTodayModel: ObservableObject {
 
     // MARK: Derived
 
-    func greeting(language: JarvisAppLanguage) -> JarvisTodayGreeting {
-        if let fixture = dependencies.fixture { return fixture.brief().greeting }
-        if let value = brief.value,
-           JarvisHealthLogic.day(value.generatedAt) == JarvisHealthPeriod.make(.today, now: now).startDate {
-            if brief.failure != nil, value.state == "generated" {
-                return .brief(text: JarvisTodayLocalization.string(.briefStale, language: language) + value.text,
-                    highlights: value.highlights ?? [])
-            }
-            return value.greeting
-        }
-        if brief.isLoading {
-            return .brief(text: JarvisTodayLocalization.string(.briefLoading, language: language), highlights: [])
-        }
-        return .brief(text: JarvisTodayLocalization.string(.briefUnavailable, language: language), highlights: [])
-    }
-
-    var briefMaxVisibleLines: Int {
-        if let fixture = dependencies.fixture { return fixture.maxBriefLines }
-        return brief.value?.maxVisibleLines ?? 3
-    }
-
     func refreshBrief(force: Bool = false) async {
         if let fixture = dependencies.fixture {
             brief = JarvisTodaySection(value: fixture.brief(), isLoading: false)
@@ -308,7 +287,7 @@ final class JarvisTodayModel: ObservableObject {
             return
         }
         let now = self.now
-        let result: Result<JarvisHomeSleep, JarvisTodayFailure> = await fetch {
+        let result: Result<JarvisHomeSleep, JarvisTodayFailure>? = await fetch {
             let period = JarvisHealthPeriod.make(.sevenDays, now: now, timeZone: self.timeCalendar.timeZone)
             let query = try JarvisHealthQuery(source: .sleep, period: period, limit: 50)
             let nights = JarvisHealthSleepNight.nights(from: try await client.query(query).items)
@@ -330,7 +309,7 @@ final class JarvisTodayModel: ObservableObject {
             case .notModified: break
             }
         } catch {
-            energy = Self.merged(energy, .failure(Self.failure(for: error)))
+            energy = Self.merged(energy, Self.result(for: error))
         }
     }
 
@@ -383,7 +362,7 @@ final class JarvisTodayModel: ObservableObject {
             case .refreshing:
                 break
             case .failed(let error, _):
-                self[keyPath: section] = Self.merged(self[keyPath: section], .failure(Self.failure(for: error)))
+                self[keyPath: section] = Self.merged(self[keyPath: section], Self.result(for: error))
             }
         }
     }
@@ -426,18 +405,27 @@ final class JarvisTodayModel: ObservableObject {
         workouts = Self.merged(workouts, result)
     }
 
-    private func fetch<Value>(_ operation: () async throws -> Value) async -> Result<Value, JarvisTodayFailure> {
+    /// One read's outcome, or nil when it was cancelled: a cancelled read is not an answer and changes nothing.
+    private func fetch<Value>(_ operation: () async throws -> Value) async -> Result<Value, JarvisTodayFailure>? {
         do {
             return .success(try await operation())
         } catch {
-            return .failure(Self.failure(for: error))
+            return Self.result(for: error)
         }
+    }
+
+    /// The failure an error means, or nil when the read was cancelled (a newer read, a page that closed). Home and
+    /// Health share these sections, so a cancelled read must never leave a failure on them.
+    private static func result<Value>(for error: Error) -> Result<Value, JarvisTodayFailure>? {
+        if error is CancellationError || Task.isCancelled { return nil }
+        return .failure(failure(for: error))
     }
 
     private static func merged<Value: Equatable>(
         _ section: JarvisTodaySection<Value>,
-        _ result: Result<Value, JarvisTodayFailure>
+        _ result: Result<Value, JarvisTodayFailure>?
     ) -> JarvisTodaySection<Value> {
+        guard let result else { return section }
         switch result {
         case .success(let value):
             return JarvisTodaySection(value: value, isLoading: false, failure: nil)

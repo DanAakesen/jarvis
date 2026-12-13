@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
 import { Crosshair, Minus, Plus } from "@phosphor-icons/react";
-import { IconButton } from "../ui/Controls";
+import { IconButton } from "../design/Buttons";
 import type { Graph } from "./DesktopGraph";
 
 type Note = Graph["nodes"][number];

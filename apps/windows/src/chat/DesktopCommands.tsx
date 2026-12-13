@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
 import { ArrowLeft, ArrowRight, SidebarSimple, CheckCircle, Globe, MagnifyingGlass, NotePencil, Palette, Plus } from "@phosphor-icons/react";
-import { IconButton } from "../ui/Controls";
+import { IconButton } from "../design/Buttons";
 import { formatDate, type Library } from "../library/useLibrary";
 import { destinations, type Destination } from "./DesktopNavigation";
 

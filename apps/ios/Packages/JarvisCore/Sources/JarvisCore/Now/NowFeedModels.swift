@@ -138,7 +138,6 @@ public struct JarvisNowFeed: Codable, Equatable, Sendable {
     public let running: [NowFeedRunningTask]
     public let items: [NowFeedActivityItem]
     public let updatedAt: String
-    public let awayMode: Bool
     public let confirmations: [PendingConfirmation]
 }
 

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
+import { hasNonMirrorGuests, withSendUpdates, type MirrorEmails } from './calendar-mirror.js';
 
 type Json = Record<string, unknown>;
 
@@ -50,6 +51,107 @@ export function laterRecurrence(recurrence: readonly string[], splitDay: string,
   });
 }
 
+function localWallClock(dateTime: string, timeZone: string): string {
+  const parsed = new Date(dateTime);
+  if (!Number.isFinite(parsed.getTime())) return '000000';
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(parsed).map(({ type, value }) => [type, value]));
+  return `${parts.hour ?? '00'}${parts.minute ?? '00'}${parts.second ?? '00'}`;
+}
+
+function localPartsInZone(utcDate: Date, timeZone: string): { date: string; clock: string } {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(utcDate).map(({ type, value }) => [type, value]));
+  return {
+    date: `${parts.year}${parts.month}${parts.day}`,
+    clock: `${parts.hour ?? '00'}${parts.minute ?? '00'}${parts.second ?? '00'}`,
+  };
+}
+
+function previousCompactDate(compactDate: string): string {
+  const year = Number(compactDate.slice(0, 4));
+  const month = Number(compactDate.slice(4, 6));
+  const day = Number(compactDate.slice(6, 8));
+  return new Date(Date.UTC(year, month - 1, day - 1)).toISOString().slice(0, 10).replaceAll('-', '');
+}
+
+function parseCompactUtc(compact: string): Date | undefined {
+  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/u.exec(compact);
+  if (!match) return undefined;
+  const date = new Date(Date.UTC(
+    Number(match[1]), Number(match[2]) - 1, Number(match[3]),
+    Number(match[4]), Number(match[5]), Number(match[6]),
+  ));
+  return Number.isFinite(date.getTime()) ? date : undefined;
+}
+
+function endOfLocalDayUtcCompact(compactDate: string, timeZone: string): string {
+  const year = Number(compactDate.slice(0, 4));
+  const month = Number(compactDate.slice(4, 6));
+  const day = Number(compactDate.slice(6, 8));
+  const target = Date.UTC(year, month - 1, day + 1);
+  let candidate = target;
+  const format = new Intl.DateTimeFormat('en-GB', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  });
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const parts = Object.fromEntries(format.formatToParts(new Date(candidate)).map(({ type, value }) => [type, value]));
+    const represented = Date.UTC(
+      Number(parts.year), Number(parts.month) - 1, Number(parts.day),
+      Number(parts.hour), Number(parts.minute), Number(parts.second),
+    );
+    const adjustment = target - represented;
+    candidate += adjustment;
+    if (adjustment === 0) break;
+  }
+  return new Date(candidate - 1000).toISOString().replace(/[-:]|\.\d{3}/gu, '');
+}
+
+/** Converts RRULE UNTIL and EXDATE/RDATE value kinds through the event's time zone when switching between all-day and timed. */
+export function alignRecurrenceKind(
+  recurrence: readonly string[],
+  allDay: boolean,
+  timeZone: string,
+  timedStartDateTime?: string,
+): string[] {
+  const startClock = timedStartDateTime ? localWallClock(timedStartDateTime, timeZone) : undefined;
+  const clock = startClock ?? '000000';
+  return recurrence.map((line) => {
+    if (line.startsWith('RRULE:')) {
+      if (allDay) {
+        return line.replace(/(^|;)UNTIL=(\d{8}T\d{6}Z?)(?=$|;)/u, (_match, prefix: string, value: string) => {
+          const utc = parseCompactUtc(value);
+          const { date, clock: untilClock } = utc
+            ? localPartsInZone(utc, timeZone)
+            : { date: value.slice(0, 8), clock: value.slice(9, 15) };
+          const adjustedDate = startClock !== undefined && untilClock < startClock ? previousCompactDate(date) : date;
+          return `${prefix}UNTIL=${adjustedDate}`;
+        });
+      }
+      return line.replace(/(^|;)UNTIL=(\d{8})(?=$|;)/u, (_match, prefix: string, compactDate: string) =>
+        `${prefix}UNTIL=${endOfLocalDayUtcCompact(compactDate, timeZone)}`);
+    }
+    const dates = /^(EXDATE|RDATE)([^:]*):(.*)$/u.exec(line);
+    if (!dates) return line;
+    const values = dates[3]!.split(',').map((value) => value.trim()).filter(Boolean);
+    if (values.length === 0) return line;
+    if (allDay) {
+      const days = values.map((value) => {
+        const utc = parseCompactUtc(value);
+        return utc ? localPartsInZone(utc, timeZone).date : value.slice(0, 8);
+      });
+      return `${dates[1]};VALUE=DATE:${days.join(',')}`;
+    }
+    if (!timedStartDateTime || values.every((value) => value.includes('T'))) return line;
+    const converted = values.map((value) => (value.includes('T') ? value : `${value.slice(0, 8)}T${clock}`));
+    return `${dates[1]};TZID=${timeZone}:${converted.join(',')}`;
+  });
+}
+
 export interface SeriesSplit {
   readonly instance: Json;
   readonly master: Json;
@@ -68,6 +170,7 @@ export interface SeriesSplit {
 /** Reads the occurrence and its series and checks the occurrence still has the version the owner saw. */
 export async function readSplit(
   google: GoogleApiClient, calendarId: string, id: string, ifMatch: string, signal: AbortSignal,
+  mirrorEmails?: MirrorEmails,
 ): Promise<SeriesSplit> {
   const path = eventsPath(calendarId);
   const instance = await google.request('calendar', `${path}/${encodeURIComponent(id)}`, { signal });
@@ -78,8 +181,9 @@ export async function readSplit(
   const master = await google.request('calendar', `${path}/${encodeURIComponent(instance.recurringEventId)}`, { signal });
   const recurrence = Array.isArray(master.recurrence) ? master.recurrence.filter((line): line is string => typeof line === 'string') : [];
   if (!recurrence.length) throw new SeriesRefusal('Calendar has no repeat rule for this series. Refresh and try again.');
-  const guests = (event: Json) => Array.isArray(event.attendees) && event.attendees.some((guest) => record(guest)?.self !== true);
-  if (guests(master) || guests(instance)) throw new SeriesRefusal('Splitting a repeating event that has guests is not supported yet.');
+  if (hasNonMirrorGuests(master, mirrorEmails) || hasNonMirrorGuests(instance, mirrorEmails)) {
+    throw new SeriesRefusal('Splitting a repeating event that has guests is not supported yet.');
+  }
   const split = instantOf(original);
   const day = (typeof original!.date === 'string' ? original!.date : String(original!.dateTime).slice(0, 10)).replaceAll('-', '');
   // Google keeps a deleted or moved single occurrence as an exception event of the series, not as a date on the master.
@@ -115,8 +219,14 @@ export async function readSplit(
 }
 
 /** Closes the old series just before the occurrence, or deletes it when that occurrence was its first. */
-export async function endSeries(google: GoogleApiClient, calendarId: string, split: SeriesSplit, signal: AbortSignal): Promise<void> {
-  const path = `${eventsPath(calendarId)}/${encodeURIComponent(String(split.master.id))}`;
+export async function endSeries(
+  google: GoogleApiClient,
+  calendarId: string,
+  split: SeriesSplit,
+  signal: AbortSignal,
+  options?: { sendUpdates?: 'all' | 'none' },
+): Promise<void> {
+  const path = withSendUpdates(`${eventsPath(calendarId)}/${encodeURIComponent(String(split.master.id))}`, options?.sendUpdates);
   const ifMatch = typeof split.master.etag === 'string' ? split.master.etag : undefined;
   if (split.first) {
     await google.request('calendar', path, { method: 'DELETE', ...(ifMatch ? { ifMatch } : {}), signal });

@@ -22,7 +22,7 @@ private struct JarvisSuccessFeedbackModifier: ViewModifier {
             .overlay(alignment: .top) {
                 if let confirmation {
                     Label(confirmation.message, systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.medium))
+                        .font(JarvisFont.font(.bodySmall, weight: .medium))
                         .foregroundStyle(JarvisTextTone.primary.style)
                         .padding(.horizontal, JarvisSuccessFeedbackMetrics.contentInset)
                         .jarvisPadding(.vertical, .medium)

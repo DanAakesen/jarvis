@@ -8,10 +8,11 @@ import {
 import { Camera, X, Image, File } from "@phosphor-icons/react";
 import { ComposerBar } from "./ComposerBar";
 import { ComposerDock } from "./ComposerDock";
+import { VoiceBar } from "./VoiceBar";
 import { useVisualFeed } from "./useVisualFeed";
 import { CameraCapture } from "./CameraCapture";
 import { fileTypes, photoTypes } from "../../shared/attachments.mjs";
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 import type { PreviewChat } from "./usePreviewChat";
 
 // The behaviour of every composer: the draft, dictation, attachments, visual input, send, steer and stop.
@@ -23,6 +24,7 @@ export function ChatComposer({
   composer,
   onVoice,
   onSend,
+  onOpenVoice,
   bar,
 }: {
   chat: PreviewChat;
@@ -31,6 +33,8 @@ export function ChatComposer({
   composer: RefObject<HTMLTextAreaElement | null>;
   onVoice: () => void;
   onSend?: () => void;
+  /** Shows the voice screen of the running call. Without it the bar of a minimised call cannot open voice. */
+  onOpenVoice?: () => void;
   /** The ask field of the widget's mini bar: one line, no attachments. */
   bar?: boolean;
 }) {
@@ -113,6 +117,15 @@ export function ChatComposer({
         {chat.retrySync&&<Button type="button" variant="quiet" onClick={chat.retrySync}>Reconnect</Button>}
       </div>}
   </>;
+  // A call away from its voice screen takes the composer's place until it ends: no typing during a call (#2335).
+  // Ending it from the bar gives the keyboard back to the composer that returns.
+  const ended=useRef(false);
+  useEffect(()=>{
+    if(state.voice||!ended.current)return;
+    ended.current=false;
+    composer.current?.focus({preventScroll:true});
+  },[state.voice,composer]);
+  if(state.voice)return <VoiceBar chat={chat} compact={bar} onOpen={onOpenVoice} onEnd={()=>{ended.current=true;dispatch({type:"voice",active:false});}}/>;
   if(camera)return <CameraCapture onClose={()=>setCamera(false)} onPhoto={file=>chat.attachments.add([file])}/>;
   if(bar)return <ComposerBar bind={element=>{composer.current=element;}} text={text} busy={busy} live={chat.live} dictating={dictating} slot={slot} sendLabel={sendLabel}
     send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}

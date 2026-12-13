@@ -2,7 +2,7 @@ import {useContext,useEffect,useRef,useState} from "react";
 import {ArrowUpRight,Car,MagnifyingGlass,PersonSimpleWalk} from "@phosphor-icons/react";
 import type {AppleMapsViewData} from "@jarvis/contracts";
 import {useMapDraft} from "../ui/MapDrafts";
-import {Button} from "../ui/Controls";
+import {Button} from "../design/Buttons";
 import {OpenPanelLink} from "../ui/OpenPanelLink";
 import {mapLink} from "../../shared/map-link.mjs";
 import "./map-result.css";
@@ -97,13 +97,13 @@ export function MapResult({data:{request:r,lookupId}}:{data:AppleMapsViewData}){
     </div>
     {!r&&<small>Paste the Apple Maps link from your iPhone to open the same place.</small>}
     {(r?.nearest||r?.nearby)&&<small>Use your location to search nearby. Maps may rank by relevance.</small>}
-    <label>{route?"From":"Near"}<input className="ui-field" aria-label="Map origin" maxLength={300}
+    <label>{route?"From":"Near"}<span className="jv-field"><input aria-label="Map origin" maxLength={300}
       placeholder={route?"Starting address":"City or area (optional)"} required={route}
-      value={origin} onChange={e=>edit({origin:e.target.value})}/></label>
+      value={origin} onChange={e=>edit({origin:e.target.value})}/></span></label>
     {window.jarvisWindow&&<Button variant="quiet" disabled={locating} onClick={()=>void locate()}>{locating?"Locating…":"Use my location"}</Button>}
     {fix?.point===origin&&<small>Windows estimate{fix.accuracy!=null?" · ±"+fix.accuracy+" m":""}. Opening Maps shares these coordinates.</small>}
-    <label>{route?"To":"Find"}<input className="ui-field" aria-label="Map destination" maxLength={2048}
-      placeholder="Place, address or Apple Maps link" required value={query} onChange={e=>edit({query:e.target.value})}/></label>
+    <label>{route?"To":"Find"}<span className="jv-field"><input aria-label="Map destination" maxLength={2048}
+      placeholder="Place, address or Apple Maps link" required value={query} onChange={e=>edit({query:e.target.value})}/></span></label>
     {!url&&/^https?:/i.test(query)&&<small>Use Search with a shared Apple Maps link, or enter an address for directions.</small>}
     {(r?.arriveBy||!!r?.bufferMinutes)&&<small>
       {r.arriveBy&&"Arrive by "+new Date(r.arriveBy).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"})+". "}

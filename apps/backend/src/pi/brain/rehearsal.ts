@@ -194,7 +194,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const slotStatus = async (): Promise<PiBackgroundSlotStatus> => {
     const status = await options.slotStatus(now());
     return options.freeTurn ? {
-      ...status, used: 0, remaining: status.allowed, lastAt: null, lastActivationType: null, nextAllowedAt: null,
+      ...status, used: 0, remaining: status.allowed, xWatchPromptUsed: 0, lastAt: null, lastActivationType: null, nextAllowedAt: null,
       day: status.day && { ...status.day, todayDkk: 0, spent: false },
     } : status;
   };
@@ -220,9 +220,19 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const decisions: DecisionRecord[] = [];
   const decisionLog: DecisionLog = { async write(record) { decisions.push(record); } };
 
+  // Rehearsal only reads from piStore: never expose write methods like recordTurnDelivery to createBrain.
+  const piStore: BrainOptions['piStore'] = {
+    readBrainSwitch: (owner, signal) => options.piStore.readBrainSwitch(owner, signal),
+    latestProactiveMessageFeedback: (owner, signal) => options.piStore.latestProactiveMessageFeedback(owner, signal),
+    ...(options.piStore.recentMorningCheckIns
+      ? { recentMorningCheckIns: (owner, before, signal) => options.piStore.recentMorningCheckIns!(owner, before, signal) } : {}),
+    ...(options.piStore.recentOutreach
+      ? { recentOutreach: (owner, before, signal) => options.piStore.recentOutreach!(owner, before, signal) } : {}),
+  };
+
   const brain = createBrain({
     ...options.context,
-    queue, gateway, proactive, piStore: options.piStore, comms, decisionLog,
+    queue, gateway, proactive, piStore, comms, decisionLog,
     owner: options.owner, timeZone: options.timeZone, now,
     slots: {
       status: slotStatus,

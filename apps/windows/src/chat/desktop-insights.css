@@ -9,7 +9,7 @@
 .chart-goal-bar>div {height:3px;margin-top:6px;background:var(--control-line);border-radius:4px;overflow:hidden;}
 .chart-goal-bar i {display:block;height:100%;background:var(--amber);transition:width .3s ease-out;}
 @media(prefers-reduced-motion:reduce){.chart-goal-bar i{transition:none;}}
-.insight-controls>.ui-icon:last-child { margin-left:auto; }
+.insight-controls>.jv-icon-btn:last-child { margin-left:auto; }
 .insight-card { min-width:0; border:1px solid var(--control-line); border-radius:16px; background:var(--surface-card,var(--surface)); padding:clamp(16px,2vw,26px); }
 .insight-card h2 { font-size:16px; font-weight:600; margin:0 0 12px; }
 .insight-card p,.insight-card small { color:var(--muted); font-size:13px; }

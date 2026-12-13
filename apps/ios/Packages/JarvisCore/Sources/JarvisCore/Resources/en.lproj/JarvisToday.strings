@@ -1,14 +1,11 @@
-"today.greeting.morning" = "Morning Dan.";
-"today.greeting.afternoon" = "Afternoon Dan.";
-"today.greeting.evening" = "Evening Sir.";
-"today.greeting.nextEvent" = "Next is {%@} at {%@}.";
-"today.greeting.taskOne" = "You have {1 task} due today.";
-"today.greeting.tasks" = "You have {%ld tasks} due today.";
-"today.greeting.clear" = "Your {day is clear}.";
-"today.greeting.steps" = "You have taken {%@ steps} today.";
-"today.greeting.workoutOne" = "You logged {1 workout} this week.";
-"today.greeting.workouts" = "You logged {%ld workouts} this week.";
 "today.nextUp" = "Next up";
+"today.inTime" = "in %@";
+"today.nowUntil" = "Now, until %@";
+"today.nothingNext" = "Nothing more on the calendar today or tomorrow.";
+"today.moreItems" = "%ld more";
+"today.openTasks" = "Opens Tasks";
+"today.openTask" = "Opens the task";
+"today.highPriority" = "High priority";
 "today.upcoming" = "Upcoming";
 "today.calendarEvent" = "Calendar event";
 "today.tomorrow" = "Tomorrow";
@@ -104,13 +101,10 @@
 "today.noStages" = "No stages recorded";
 "today.notAvailable" = "Not available";
 "today.couldNotLoadNamed" = "Could not load %@";
-"today.nothingToday.message" = "Events with a time appear on the day line.";
 "today.nothingDue.message" = "Tasks with a due date show up here.";
 "today.calendarFailed" = "Calendar events could not be loaded.";
 "today.tasksFailed" = "Tasks could not be loaded.";
 "today.openCalendar" = "Open Calendar";
-"today.dayLine" = "Day line";
-"today.nothingScheduled" = "Nothing scheduled.";
 "today.tileOffline" = "Offline";
 "today.lift.benchPress" = "Bench press";
 "today.lift.squat" = "Squat";
@@ -130,7 +124,4 @@
 "today.activityPartial" = "Partial activity data; shown totals are a minimum.";
 "today.activityStale" = "Showing older activity readings.";
 
-"today.briefUnavailable" = "Your brief is unavailable. Refresh to try again.";
 
-"today.briefStale" = "Earlier brief: ";
-"today.briefLoading" = "Preparing your brief…";

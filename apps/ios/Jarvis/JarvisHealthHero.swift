@@ -124,8 +124,8 @@ struct JarvisHealthHeroStat: View {
 
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-            Text(value).font(.title.weight(.bold)).foregroundStyle(tint).minimumScaleFactor(0.7).lineLimit(1)
-            Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+            Text(value).jarvisType(.numXL).foregroundStyle(tint).minimumScaleFactor(0.7).lineLimit(1)
+            Text(title).jarvisType(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -163,10 +163,10 @@ struct JarvisHealthBarChart: View {
                 HStack(alignment: .top) {
                     (
                         Text(values.headline(selected: selected).map(format) ?? "—")
-                            .font(prominentHeadline ? .title2.bold() : .headline)
+                            .font(JarvisFont.font(prominentHeadline ? .title : .heading))
                             .foregroundColor(prominentHeadline ? JarvisPalette.shared.primaryColor : .primary)
                         + Text(" \(unit) · \(caption)")
-                            .font(.caption)
+                            .font(JarvisFont.font(.caption))
                             .foregroundColor(.secondary)
                     )
                     .fixedSize(horizontal: false, vertical: true)
@@ -174,7 +174,7 @@ struct JarvisHealthBarChart: View {
                     Spacer(minLength: 0)
                     if let target = values.target {
                         Text("\(copy.text(.targetLabel)) \(format(target))")
-                            .font(.caption.weight(.medium))
+                            .jarvisType(.caption)
                             .foregroundStyle(JarvisPalette.shared.primaryColor)
                             .padding(.horizontal, JarvisHealthHeroMetrics.healthMenuSpacing + 2)
                             .jarvisPadding(.vertical, .xSmall)
@@ -193,7 +193,7 @@ struct JarvisHealthBarChart: View {
                     .frame(maxWidth: .infinity, minHeight: JarvisHealthMetrics.chartHeight)
             } else {
                 Text(copy.text(.empty))
-                    .font(.subheadline)
+                    .jarvisType(.bodySmall)
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .frame(maxWidth: .infinity, minHeight: JarvisHealthMetrics.chartHeight)
                     .accessibilityIdentifier("\(identifier).empty")

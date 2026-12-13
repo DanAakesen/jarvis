@@ -1,3 +1,4 @@
+import { Loading } from "../design/Loading";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, CheckCircle, FileText, MagnifyingGlass, Minus, NotePencil, PencilSimple, Plus, WarningCircle, X } from "@phosphor-icons/react";
 import { GraphCloud, type GraphCloudHandle } from "./GraphCloud";
@@ -7,6 +8,8 @@ import { SearchPane, type Detail } from "../chat/SearchPane";
 import type { PaneSize } from "../chat/PaneResizer";
 import { formatDate, type Library, type Note, type Task } from "../library/useLibrary";
 import { useNoteSearch } from "../library/useNoteSearch";
+import { keepEditing } from "../library/NotesDesktop";
+import { NoteContextMenu, useNoteMenu } from "../library/NoteMenu";
 import { MarkdownText } from "../ui/MarkdownText";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { openMarkdown } from "../../shared/vault-note.mjs";
@@ -66,10 +69,11 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
 
   // The same matching as before the redesign: the vault index for notes when online, plain text for the rest.
   const indexed = useNoteSearch(account, query, library.revision);
+  const menu = useNoteMenu();
   const terms = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const has = (...fields: string[]) => { const all = fields.join(" ").toLocaleLowerCase(); return terms.every(term => all.includes(term)); };
   const inFolder = (path: string) => !folder || path === folder || path.startsWith(folder + "/");
-  const found: Note[] = !query ? [] : library.remote && indexed.connected ? indexed.rows : library.notes.items.filter(note => has(note.title, note.folder, note.body));
+  const found: Note[] = !query ? [] : library.remote && indexed.connected ? menu.visible(indexed.rows, library.notes.items) : library.notes.items.filter(note => has(note.title, note.folder, note.body));
   const notes = showNotes ? found.filter(note => inFolder(note.folder)) : [];
   const tasks = query && showTasks ? library.tasks.items.filter(task => (!folder || inFolder(task.noteId.split("/").slice(0, -1).join("/")) || library.taskScope(task) === folder) && has(task.title, task.due, task.priority, library.taskScope(task))) : [];
   const pending = !!query && showNotes && indexed.pending;
@@ -139,9 +143,16 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
     ...notes.map(note => ({ id: brain?.byPath.get(note.id) ?? note.id, note, task: undefined as Task | undefined })),
     ...tasks.map(task => ({ id: "task:" + task.id, note: undefined as Note | undefined, task })),
   ].filter(row => shown(row.id)) : [];
-  const results: ReactNode = !query ? <p className="jv-sub jv-graph__hint">Type under the graph to search, or click a point.</p>
+  // Before anything is typed the side shows the first notes of the vault, so there is somewhere to start from.
+  const starts = query || !cloud ? [] : library.notes.rows.map(note => ({ id: brain?.byPath.get(note.id) ?? note.id, note })).filter(row => shown(row.id)).slice(0, 8);
+  const results: ReactNode = !query ? <>
+      <p className="jv-sub jv-graph__hint">Type under the graph to search, or click a point.</p>
+      {starts.length > 0 && <div role="group" aria-label="Jump back in"><div className="jv-ghead">Jump back in</div>
+        {starts.map(({ id, note }) => <button type="button" key={id} className={"jv-res" + (selected === id ? " is-selected" : "")} onClick={() => choose(id)} onDoubleClick={() => openNote(note)} {...menu.bind(note)}>
+          <FileText aria-hidden="true" /><span><b>{note.title || "Untitled note"}</b><small>{note.folder || "Vault"}</small></span></button>)}</div>}
+    </>
     : indexed.error ? <p className="jv-sub jv-graph__hint" role="alert">{indexed.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={indexed.retry}>Retry search</button></p>
-    : pending ? <p className="jv-sub jv-graph__hint" role="status"><span className="jv-wait">Searching…</span></p>
+    : pending ? <Loading rows={4} />
     : !rows.length ? <p className="jv-sub jv-graph__hint">Nothing matches.</p>
     : cloud!.data.groups.map((group, k) => {
       const mine = rows.filter(row => (cloud!.group.get(row.id) ?? cloud!.data.groups.length - 1) === k);
@@ -149,7 +160,7 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
       return <div key={group.name}>
         <div className="jv-ghead"><i className="jv-key" style={{ "--c": "rgb(" + group.rgb.join(",") + ")", borderRadius: "50%" } as React.CSSProperties} />{group.name}<span className="jv-count">{mine.length}</span></div>
         {mine.slice(0, limit).map(({ id, note, task }) => note
-          ? <button type="button" key={id} className={"jv-res" + (selected === id ? " is-selected" : "")} onClick={() => choose(id)} onDoubleClick={() => openNote(note)}>
+          ? <button type="button" key={id} className={"jv-res" + (selected === id ? " is-selected" : "")} onClick={() => choose(id)} onDoubleClick={() => openNote(note)} {...menu.bind(note)}>
             <FileText aria-hidden="true" /><span><b><Marked text={note.title} terms={terms} /></b><small>{note.folder || "Vault"}{note.body ? <> · <Marked text={snippet(note.body, terms)} terms={terms} /></> : null}</small></span></button>
           : <button type="button" key={id} className={"jv-res" + (selected === id ? " is-selected" : "") + (task!.done ? " is-done" : "")} onClick={() => choose(id)} onDoubleClick={() => openTask(task!)}>
             <CheckCircle aria-hidden="true" /><span><b><Marked text={plain(task!.title)} terms={terms} /></b><small>{taskLine(task!)}</small></span></button>)}
@@ -177,7 +188,7 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Close preview" title="Close preview" onClick={() => setSelected("")}><X size={14} aria-hidden="true" /></button></header>
     <div className="jv-panel__body"><article className="jv-doc">
       <h1><Marked text={chosenNote.title} terms={terms} /></h1>
-      {body ? <MarkdownText source={body.length > 1600 ? body.slice(0, 1600) + "…" : body} /> : wanted && texts[wanted] === undefined ? <p className="jv-faint jv-wait" role="status">Loading the note…</p> : <p className="jv-faint">Open the note to read it.</p>}
+      {body ? <MarkdownText source={body.length > 1600 ? body.slice(0, 1600) + "…" : body} /> : wanted && texts[wanted] === undefined ? <Loading shape="text" rows={5} bare /> : <p className="jv-faint">Open the note to read it.</p>}
       {noteTasks.length > 0 && <><h2>Tasks</h2>{noteTasks.map(task => <div className="jv-doc__task" key={task.id}>
         <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} aria-label={(task.done ? "Reopen " : "Complete ") + plain(task.title)} onClick={() => library.toggleTask(task.id)}><Check weight="bold" aria-hidden="true" /></button>
         <span><Marked text={plain(task.title)} terms={terms} /></span><span className="jv-task__meta">{task.due ? formatDate(task.due) : ""}</span></div>)}</>}
@@ -191,14 +202,14 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
   return <div className="jv jv-search-page jv-graph-page">
     <header className="jv-pagehead"><h1>Search</h1>
       {brain ? <span className={"jv-fresh" + (read.error ? " is-stale" : "")} title={read.error || undefined}>{stamp ? "Vault indexed " + stamp + " · " : ""}{brain.counts.notes} notes · {brain.counts.tasks} tasks · {brain.counts.links} links</span>
-        : read.error ? <span className="jv-fresh is-failed">Vault not loaded</span> : <span className="jv-wait">Loading the vault…</span>}
+        : read.error ? <span className="jv-fresh is-failed">Vault not loaded</span> : null}
     </header>
     <div className="jv-graph" style={{ "--side": side + "px" } as React.CSSProperties}>
       <section className="jv-graph__stage" aria-label="Graph of the vault: notes and tasks by folder">
         {cloud && cloud.data.nodes.length > 0 && <GraphCloud ref={canvas} data={cloud.data} matches={matchIds} hidden={hiddenGroups} selected={selected} still={reduced} label={label}
           onPick={id => { if (id) setSelected(id); }} />}
         {!cloud && <div className="jv-brain__state">{read.error ? <div className="jv-empty"><WarningCircle className="is-critical" aria-hidden="true" /><strong>The vault could not be loaded</strong><span>{read.error}</span>
-          <button type="button" className="jv-btn jv-btn--sm" onClick={read.refresh}>Try again</button></div> : <span className="jv-wait" role="status">Loading the vault…</span>}</div>}
+          <button type="button" className="jv-btn jv-btn--sm" onClick={read.refresh}>Retry</button></div> : <Loading shape="graph" />}</div>}
         {cloud && !cloud.data.nodes.length && <div className="jv-brain__state"><div className="jv-empty"><NotePencil aria-hidden="true" /><strong>The vault is empty</strong><span>Notes and their tasks appear here once there are some.</span></div></div>}
         {cloud && cloud.data.nodes.length > 0 && <span className="jv-row jv-graph__zoom">
           <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Zoom out" title="Zoom out" onClick={() => canvas.current?.zoomBy(1 / 1.4)}><Minus size={14} aria-hidden="true" /></button>
@@ -234,5 +245,7 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
     {host && detail && <SearchPane library={library} origin="Search" source={id => editNote({ id, folder: id.split("/").slice(0, -1).join("/") }, detail.kind === "Task" ? detail : undefined)}
       pane={pane ?? { width, setWidth }} reduced={reduced} host={host} detail={detail}
       back={() => setDetail(detail.kind === "Note" ? detail.parent : undefined)} close={() => setDetail(undefined)}>{null}</SearchPane>}
+    <NoteContextMenu menu={menu} library={library} onEdit={note => { keepEditing(); openNote(note); }}
+      onDeleted={note => { if (selected === (brain?.byPath.get(note.id) ?? note.id)) setSelected(""); if (detail?.kind === "Note" && detail.note.id === note.id) setDetail(undefined); read.refresh(); }} />
   </div>;
 }

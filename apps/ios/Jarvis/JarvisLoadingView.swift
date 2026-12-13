@@ -28,7 +28,7 @@ struct JarvisLoadingView: View {
             }
             if let title {
                 Text(title)
-                    .font(.footnote)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }

@@ -14,7 +14,7 @@ const sha = (digit: string) => digit.repeat(40);
 describe('vault index synchronization', () => {
   it('retires operational index copies without reading them again or waking PI', async () => {
     const retired = ['PI/Log/Decisions.md', 'Inbox/Example.md', 'PI/Watches/Closed/Example.md'];
-    const retained = ['Personal/Task inbox.md', 'Work/Task inbox.md', 'PI/Notes/Vault map.md', 'PI/Notes/PrivateFolder/Document.md'];
+    const retained = ['Personal/Personal tasks.md', 'Work/Work tasks.md', 'PI/Notes/Vault map.md', 'PI/Notes/PrivateFolder/Document.md'];
     const paths = [...retired, ...retained];
     const client = {
       tree: async () => paths.map(path => ({ path, sha: sha('b') })),

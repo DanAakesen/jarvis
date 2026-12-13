@@ -225,5 +225,26 @@ export function describePiActionReceiptContract(
       expect((await t.deliver(t.conversations, { runId: randomUUID(), maxMessages: 1 })).status).toBe('stored');
       expect((await t.deliver(t.conversations, { runId: randomUUID(), maxMessages: 1 })).status).toBe('daily_limit');
     });
+
+    it('reports latest delivered receipts with createdAt and detects recent delivered successes', async () => {
+      const t = await start();
+      const before = new Date(Date.now() - minutes(5));
+      const future = new Date(Date.now() + minutes(5));
+      expect(await t.receipts.hasRecentSucceeded?.(t.owner, before)).toBe(false);
+
+      const runId = randomUUID();
+      const item = t.action(runId, 'recent');
+      await t.receipts.record(item);
+      // Undelivered receipts do not count as delivered.
+      expect(await t.receipts.hasRecentSucceeded?.(t.owner, before)).toBe(false);
+
+      await t.deliver(t.conversations, { runId, actionReceipts: { actionIds: [item.id] } });
+      const latest = await t.receipts.latestDelivered?.(t.owner, [item.tool]);
+      const delivered = latest?.get(item.tool);
+      expect(delivered).toMatchObject({ certainty: 'confirmed', confirmation: item.confirmation });
+      expect(delivered?.createdAt).toBeInstanceOf(Date);
+      expect(await t.receipts.hasRecentSucceeded?.(t.owner, before)).toBe(true);
+      expect(await t.receipts.hasRecentSucceeded?.(t.owner, future)).toBe(false);
+    });
   });
 }

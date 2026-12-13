@@ -1,6 +1,6 @@
 import {Check,Copy,WarningCircle} from "@phosphor-icons/react";
 import {useEffect,useState} from "react";
-import {IconButton} from "./Controls";
+import {IconButton} from "../design/Buttons";
 import "./copy-action.css";
 
 // A user-initiated copy event requires no persistent clipboard permission.

@@ -9,8 +9,6 @@ import { registerOwnerService } from "./owner-service.mjs";
 import {
   app,
   BrowserWindow, Tray,
-  WebContentsView,
-  session,
   ipcMain,
   screen,
   shell,
@@ -27,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import { basename, dirname, resolve } from "node:path";
 import { validWidgetSize } from "../shared/resize.mjs";
 import { newerRelease } from "./update-check.mjs";
+import { registerAppZoom } from "./app-zoom.mjs";
 import { createPcHost } from "./pc-host.mjs";
 import { spawn } from "node:child_process";
 import {
@@ -244,7 +243,9 @@ else {
         if (!owns(event) || !fullApp) throw Error("Open desktop Chat to see bookmarks.");
         return readDanBookmarks();
       });
-      const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,profile:()=>ownerService.browserKey(),ipcMain,WebContentsView,session});
+      const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,profile:()=>ownerService.browserKey(),ipcMain,userData,
+        scale:()=>screen.getDisplayMatching(win.getBounds()).scaleFactor});
+      app.on("will-quit",()=>browserPanel.shutdown());
       const artifacts=createArtifactStore();
       protocol.handle("jarvis-artifact",request=>artifacts.serve(request));
       // The app is the PC host: it acts on the PC for Jarvis, in place of the old PC bridge.
@@ -259,6 +260,7 @@ else {
       );
       if (process.platform === "win32")
         installTitlebarDoubleClick(win, () => fullApp, windowChrome);
+      const appZoom = registerAppZoom({ contents: win.webContents, file: resolve(userData, "window-zoom.json"), desktop: () => fullApp });
       ipcMain.handle("widget:placement", (event) =>
         owns(event) ? placement : null,
       );
@@ -278,6 +280,7 @@ else {
         );
         setInteractive(true);
         win.setAlwaysOnTop(!value);
+        appZoom.apply();
         place();
         win.focus();
         return value;
@@ -305,7 +308,7 @@ else {
       let updateOffered = !!newerRelease(executableDir);
       setInterval(() => {
         const next = !!newerRelease(executableDir);
-        if (next !== updateOffered && !win.isDestroyed()) { updateOffered = next; win.webContents.send("app:update", next); }
+        if (next !== updateOffered && win && !win.isDestroyed()) { updateOffered = next; win.webContents.send("app:update", next); }
       }, 10000).unref();
       ipcMain.handle("app:update-state", event => owns(event) && updateOffered);
       ipcMain.handle("app:update-apply", event => {
@@ -314,7 +317,8 @@ else {
         const start = () => spawn(privateLauncher, [], { detached: true, stdio: "ignore" }).unref();
         app.once("will-quit", start);
         app.quit();
-        setTimeout(() => { app.off("will-quit", start); if (!win.isDestroyed()) win.webContents.send("app:update", true); }, 4000);
+        // Only a window that is still there means the quit was called off. When it is gone, Jarvis is on its way out: the restart stays, and the timer must not hold the quit up.
+        setTimeout(() => { if (win && !win.isDestroyed()) { app.off("will-quit", start); win.webContents.send("app:update", true); } }, 4000).unref();
         return true;
       });
       ipcMain.handle("app:window-action", (event, action) => {
@@ -545,6 +549,7 @@ else {
         await win.loadFile(resolve(root, "dist/index.html"), {
           query: { native: "1" },
         });
+      appZoom.apply();
       win.showInactive();
       globalShortcut.register("CommandOrControl+Alt+J", () => {
         setInteractive(true);

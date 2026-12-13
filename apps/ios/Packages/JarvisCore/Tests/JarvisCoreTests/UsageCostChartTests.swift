@@ -216,4 +216,30 @@ final class UsageCostChartTests: XCTestCase {
         XCTAssertNil(summary.totalCost(in: .usd))
         XCTAssertEqual(summary.totalCost(in: .dkk), 9)
     }
+
+    /// A phone's month holds about 1000 entries (the server's cap). The page asks for every day's breakdown on each
+    /// redraw; that used to parse each date again for each day and froze the app for many seconds (#2435).
+    func testAFullMonthOfEntriesSplitsIntoDaysQuickly() {
+        let entries = (0..<1_000).map { index in
+            JarvisUsageEntry(agent: "jarvis", source: index.isMultiple(of: 2) ? "jarvis_model" : "voice",
+                metric: index.isMultiple(of: 3) ? "output_tokens" : "input_tokens", quantity: 10,
+                costDkk: 0.5, model: "model-\(index % 4)",
+                at: String(format: "2026-11-%02dT%02d:%02d:00.000Z", index % 30 + 1, index % 24, index % 60))
+        }
+        let report = JarvisUsageReport(period: "current_month", from: "2026-11-01T00:00:00Z",
+            to: "2026-11-30T23:59:00Z", entries: entries, totalEntries: "1000")
+        let started = Date()
+        let summary = JarvisUsageSummary(report: report, period: .currentMonth)
+        let days = summary.sourceBuckets(currency: .dkk)
+        let tokens = summary.tokenBuckets
+        let perDay = summary.buckets.map { summary.modelRows(in: $0).count + summary.topTasks(in: $0).count }
+        let seconds = Date().timeIntervalSince(started)
+
+        XCTAssertEqual(days.count, 30)
+        XCTAssertEqual(days.reduce(0) { $0 + $1.total }, 500, accuracy: 0.001)
+        XCTAssertEqual(tokens.reduce(0) { $0 + $1.totalTokens }, 10_000)
+        XCTAssertEqual(summary.entries(in: summary.buckets[0]).count, 34)
+        XCTAssertEqual(perDay.count, 30)
+        XCTAssertLessThan(seconds, 2, "a month of usage took \(seconds) s to split into days")
+    }
 }

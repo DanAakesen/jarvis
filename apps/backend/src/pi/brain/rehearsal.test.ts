@@ -304,15 +304,17 @@ describe('PI rehearsal', () => {
       ['calendar_add_travel_buffer', travel, 'stubbed'],
       ['vault_task_create', task, 'stubbed'],
     ]);
-    // The would-be calendar changes are told as real ones are: in the wake's one message, recorded as covering them, so the end of
+    // The would-be changes are told as real ones are: in the wake's one message, recorded as covering them, so the end of
     // the wake does not tell them again.
     expect(run.actions?.map(({ confirmation }) => confirmation)).toEqual([
-      'I added "Invented stay" to your calendar.', 'I added "Travel to Invented stay (estimate)" to your calendar.',
+      'I added "Invented stay" to your calendar.',
+      'I added "Travel to Invented stay (estimate)" to your calendar.',
+      'I added the task "Pay the invented invoice".',
     ]);
     const told = await door.tool('call_tool', { turn: grant.turn, name: 'message_dan', arguments: message(deployEvidence) });
     expect(told).toMatchObject({ outcome: 'ok' });
     expect(run.rehearsal?.messages.map(({ text }) => text)).toEqual([
-      'The deploy failed.\n\nWhat I changed on my own:\n• I added "Invented stay" to your calendar.\n• I added "Travel to Invented stay (estimate)" to your calendar.',
+      'The deploy failed.\n\nWhat I changed on my own:\n• I added "Invented stay" to your calendar.\n• I added "Travel to Invented stay (estimate)" to your calendar.\n• I added the task "Pay the invented invoice".',
     ]);
     expect(run.sent[0]?.actionIds).toEqual(run.actions?.map(({ id }) => id));
   });
@@ -369,6 +371,13 @@ function createDoor() {
       intent: () => 'add to your calendar',
       changed: (result: Record<string, unknown>, input: Record<string, unknown>) =>
         result.status === 'completed' ? `I added "${String(input.subject ?? input.summary)}" to your calendar.` : undefined,
+    } } : name === 'create_issue' ? { receipt: {
+      intent: () => 'create a GitHub issue',
+      changed: (result: Record<string, unknown>) => result.ok === true ? 'I created a GitHub issue.' : undefined,
+    } } : name === 'vault_task_create' ? { receipt: {
+      intent: () => 'create a task',
+      changed: (result: Record<string, unknown>, input: Record<string, unknown>) =>
+        result.status === 'completed' || result.ok === true ? `I added the task "${String(input.text ?? input.title ?? 'task')}".` : undefined,
     } } : {}),
     ...(name === 'calendar_add_travel_buffer' ? { wakeRefusal: (input: Record<string, unknown>) => /unknown/u.test(String(input.from)) ? 'Name both ends.' : undefined } : {}),
     execute: async () => { calls.push(name); return { ok: true }; },

@@ -30,6 +30,7 @@ import type { WorkoutEntriesAccess } from './gym/workouts-store.js';
 import { SqlDeviceSyncStore, type DeviceSyncAccess } from './sync/device-sync-store.js';
 import { runGymNoteImport, type ReadOnlyGymVault } from './gym/gym-import.js';
 import type { GymNoteImportRunner } from './routes/training-import.js';
+import type { EstimateMealPhoto } from './nutrition/photo-estimate.js';
 import { name as healthName } from './health/value.js';
 export { projectNutritionRecord, healthResultByteLimit } from './records.js';
 
@@ -312,6 +313,8 @@ export interface HealthData {
   mealLog?: ReadMealLog;
   dashboardHistory?: (request: FastifyRequest, kind: Parameters<HealthReadModel['dashboardHistory']>[0], signal: AbortSignal) => Promise<unknown>;
   healthTextModel?: ApprovalModelPort;
+  /** Scan meal: one photo in, a structured estimate out. Nothing is stored. */
+  mealPhotoEstimate?: EstimateMealPhoto;
   query: Pick<HealthQueryService, 'query'>;
   changes: HealthChanges;
   trainingTargets?: TrainingTargetsAccess;

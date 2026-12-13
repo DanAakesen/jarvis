@@ -179,6 +179,10 @@ enum WatchDashboardFormatting {
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.date(from: String(value.prefix(10)))
     }
+    /// "Dec 11" for a `yyyy-MM-dd` day; any other text is shown unchanged.
+    static func dayLabel(_ value: String) -> String {
+        day(value)?.formatted(.dateTime.month(.abbreviated).day()) ?? value
+    }
     static func percentage(_ value: Double) -> String {
         value.formatted(.number.precision(.fractionLength(1))) + "%"
     }

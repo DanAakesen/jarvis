@@ -61,8 +61,49 @@ public struct VoiceStageLayout: Equatable, Sendable {
 
     public static let columnTopInset = 30.0
     public static let columnGap = 6.0
+    public static let stateHeight = 20.0
     public static let captionsHeight = 132.0
     public static let standardWindowHeight = 358.0
+
+    /// The design sizes stretched to the phone, so the height left between the column and the controls is used
+    /// instead of an empty band. `availableHeight` runs from the top of the column to the top of the controls and
+    /// `maximumOrbDiameter` is the widest the orb may get. The captions are flexible, so they take whatever the
+    /// orb and the window leave. A phone no taller than the design gets the design sizes.
+    public static func fitting(
+        hasWindow: Bool,
+        captionsVisible: Bool,
+        availableHeight: Double,
+        maximumOrbDiameter: Double
+    ) -> VoiceStageLayout {
+        var layout = make(hasWindow: hasWindow, captionsVisible: captionsVisible)
+        let orbBlock = layout.orbTopMargin + layout.orbDiameter + layout.orbBottomMargin
+        let column = orbBlock + columnGap + stateHeight
+        let baseDiameter = layout.orbDiameter
+        func grown(_ extra: Double) -> Double {
+            max(0, min(extra, maximumOrbDiameter - baseDiameter))
+        }
+        switch (captionsVisible, hasWindow) {
+        case (true, false):
+            let extra = max(0, availableHeight - column - columnGap - captionsHeight)
+            layout.orbDiameter += grown(extra / 2)
+        case (true, true):
+            // The window grows with the orb under it, so the captions still start right below the window.
+            let shift = max(0, availableHeight - column - columnGap - captionsHeight) / 2
+            let growth = grown(shift)
+            layout.orbDiameter += growth
+            layout.orbBottomMargin += shift - growth
+            layout.windowHeight += shift
+        case (false, false):
+            let extra = max(0, availableHeight - column)
+            let growth = grown(extra)
+            layout.orbDiameter += growth
+            layout.orbTopMargin += (extra - growth) / 2
+        case (false, true):
+            let bottom = layout.windowTop + layout.windowHeight
+            layout.windowHeight += max(0, availableHeight + columnTopInset - bottom)
+        }
+        return layout
+    }
 
     /// Captions on: the orb is 320 pt; a window covers it and the orb dims to 16 % with a 1.5 pt blur while it keeps
     /// moving. Captions off: the orb grows to 340 pt; with a window it moves up and shrinks to 216 pt, undimmed, and

@@ -32,8 +32,7 @@ def deploy_parts(path: str) -> set[str]:
     if path.startswith(("apps/ios/", "apps/windows/")):
         return set()
     # These Markdown/JSON files really enter the backend image.
-    if path in {"docs/features.md", "agents/jarvis/presence-instructions.json",
-                "agents/jarvis/identity-contract.json"}:
+    if path in {"docs/features.md", "agents/jarvis/identity-contract.json"}:
         return {"backend"} | ({"agent"} if path.startswith("agents/") else set())
     # The backend Dockerfile copies this one PI skill into the image.
     if path == "agents/pi/skills/jarvis-brain/SKILL.md":

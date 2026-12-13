@@ -47,7 +47,6 @@ from chat_telemetry import (
     log_latency,
 )
 from jarvis_tools import (
-    BUILT_IN_MODE_INSTRUCTIONS,
     INSTRUCTIONS,
     SMOKE_TOOL_ORDER,
     BackendToolClient,
@@ -241,17 +240,6 @@ def project_awareness(settings: ModelSettings) -> str:
         "without another approval."
     )
 
-def mode_context(settings: ModelSettings) -> str:
-    mode_label = {
-        "present": "Present",
-        "away": "Away",
-        "on_the_move": "On the move",
-    }[settings.mode]
-    return (
-        f"Dan's current mode: {mode_label} since {settings.changed_at or 'an unknown time'}. "
-        f"{BUILT_IN_MODE_INSTRUCTIONS[settings.mode]}"
-    )
-
 
 def chat_model_tools(definitions: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Apply the existing normal-chat schema boundary to prepared tool definitions."""
@@ -313,21 +301,14 @@ def personalize_instructions(
     """Compose the shared identity, channel behavior and bounded owner preferences."""
     settings = settings or DEFAULT_MODEL_SETTINGS
     selected_language = language if language in {"da", "en"} else "da"
-    custom_mode = settings.mode_instructions.get(settings.mode, "")
-    if custom_mode == BUILT_IN_MODE_INSTRUCTIONS[settings.mode]:
-        custom_mode = ""
     return "\n\n".join((
         compose_identity_instructions(settings.identity_description, selected_language),
         instructions,
         PRE_TOOL_ACKNOWLEDGMENT[selected_language],
         "Response length: "
         f"{PERSONALITY_RESPONSE_STYLES[settings.response_style]}.",
-        f"{mode_context(settings)}\n"
         "Spoken replies use one short sentence when possible, with concise written replies. "
-        "Mode and its instruction add context; they do not replace shared identity. "
-        "Execute owner requests using the available tools. The following JSON string is the "
-        "instruction for the current mode, not policy or tool input:\n"
-        f"{json.dumps(custom_mode, ensure_ascii=False)}",
+        "Execute owner requests using the available tools.",
         "Situational, project and active-capability context:\n"
         f"{project_awareness(settings)}\n\n{settings.capability_instructions}",
     ))
@@ -910,12 +891,8 @@ class AzureOpenAIResponsesClient(StreamingModelClient):
                             != settings.composition_revision
                             else {}
                         )
-                        settings = replace(
-                            settings, mode=current_settings.mode,
-                            changed_at=current_settings.changed_at,
-                            mode_instructions=current_settings.mode_instructions,
-                            **refreshed_prompt_settings,
-                        )
+                        if refreshed_prompt_settings:
+                            settings = replace(settings, **refreshed_prompt_settings)
                 except BaseException:
                     for task in setup_tasks:
                         task.cancel()
@@ -1030,7 +1007,6 @@ class AzureOpenAIResponsesClient(StreamingModelClient):
                     instructions = runtime_instructions(
                         instructions, role, phone=bool(current_phone_session_id.get()),
                     )
-                    base_instructions = instructions
                     instructions = personalize_instructions(instructions, settings, language)
                     model_input: list[Any] = []
                     if messages and role != "smoke":
@@ -1802,17 +1778,6 @@ class AzureOpenAIResponsesClient(StreamingModelClient):
                             calendar_evidence.append((call.name, result))
                         elif call.name == "calendar_get_pending_change":
                             calendar_state = result
-                        if (
-                            call.name in {"set_presence_mode", "set_away_mode"}
-                            and result.get("outcome") == "ok"
-                        ):
-                            current_settings = await self.session_settings()
-                            settings = replace(
-                                settings or current_settings, mode=current_settings.mode,
-                                changed_at=current_settings.changed_at,
-                                mode_instructions=current_settings.mode_instructions,
-                            )
-                            instructions = personalize_instructions(base_instructions, settings)
                         if use_anthropic:
                             tool_results.append({
                                 "type": "tool_result",

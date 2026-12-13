@@ -14,9 +14,38 @@
 @media (max-height: 560px) { .jv-rail__item { height: 30px; } .jv-rail__sep { margin: 3px 0; } }
 
 /* The page colour and the slow dot grid behind every page. Background motion in Appearance turns the grid off. */
-.jv-window-backdrop { position: absolute; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; background: var(--page); }
+.jv-window-backdrop { position: absolute; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; background: radial-gradient(120% 95% at 50% 0%, transparent 42%, var(--jv-vignette, transparent) 100%), var(--page); }
 .jv-window-backdrop::before { content: ""; position: absolute; inset: -24px; opacity: calc(.11 * var(--jv-bgmotion)); background: radial-gradient(circle, var(--ink) .8px, transparent 1.3px) 0 0 / 24px 24px; animation: jv-drift calc(60s / max(var(--jv-motion), .01)) linear infinite; }
 @keyframes jv-drift { to { transform: translate(24px, 24px); } }
+html[data-motion=calm] .jv-window-backdrop::before { animation: none; }
+/* The opening screen (Appearance, once for each start of the app). The orb arrives out of a blur, a light gathers behind it
+   and two rings leave it; the name is set letter by letter with a greeting under it. Then the orb grows and dissolves
+   slowly while the app behind it comes into focus, and the panels of the first page arrive as they always do. */
+.jv-opening { position: absolute; inset: 0; z-index: 60; display: grid; place-content: center; justify-items: center; gap: var(--space-3); background: var(--page); pointer-events: none; transition: opacity 1.3s cubic-bezier(.4, 0, .2, 1); }
+.jv-opening::before { content: ""; position: absolute; left: 50%; top: 45%; width: 82vmin; height: 82vmin; translate: -50% -50%; border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--accent) calc(var(--jv-glowness) * 20%), transparent), color-mix(in srgb, var(--accent-2) calc(var(--jv-glowness) * 5%), transparent) 42%, transparent 64%); animation: jv-opening-light 2.6s ease-in-out both; }
+.jv-opening__orb { position: relative; display: block; width: 156px; height: 156px; margin-bottom: var(--space-3); animation: jv-opening-orb 1.2s cubic-bezier(.16, 1, .3, 1) both; transition: transform 1.4s cubic-bezier(.4, 0, .2, 1), opacity 1.2s ease-in, filter 1.4s ease-in; }
+.jv-opening__orb :is(.orb-canvas, canvas) { display: block; width: 100%; height: 100%; }
+.jv-opening__orb::before, .jv-opening__orb::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; border: 1px solid color-mix(in srgb, var(--accent) 75%, transparent); opacity: 0; animation: jv-opening-ring 1.9s cubic-bezier(.2, .6, .3, 1) .85s; }
+.jv-opening__orb::after { border-color: color-mix(in srgb, var(--accent-2) 60%, transparent); animation-delay: 1.35s; }
+.jv-opening b { display: flex; font-size: 26px; line-height: 32px; font-weight: 600; transition: opacity .6s ease-in, transform .8s ease-in; }
+.jv-opening b i { font-style: normal; animation: jv-opening-letter .7s cubic-bezier(.16, 1, .3, 1) both; }
+.jv-opening small { color: var(--ink-muted); font-size: 13px; animation: jv-opening-name .8s var(--jv-ease) 1.15s both; transition: opacity .5s ease-in; }
+@keyframes jv-opening-light { 0% { opacity: 0; scale: .4; } 45% { opacity: 1; scale: 1; } 72% { opacity: .78; scale: 1.06; } 100% { opacity: 1; scale: 1.14; } }
+@keyframes jv-opening-orb { from { opacity: 0; transform: scale(.42) rotate(-40deg); filter: blur(16px); } }
+@keyframes jv-opening-ring { 0% { opacity: .75; transform: scale(.82); } 100% { opacity: 0; transform: scale(2.7); } }
+@keyframes jv-opening-letter { from { opacity: 0; transform: translateY(12px); filter: blur(6px); } }
+@keyframes jv-opening-name { from { opacity: 0; transform: translateY(8px); } }
+.jv-opening.is-leaving { opacity: 0; }
+.jv-opening.is-leaving .jv-opening__orb { transform: scale(1.9); opacity: 0; filter: blur(10px); }
+.jv-opening.is-leaving b { opacity: 0; transform: translateY(-10px) scale(1.04); } .jv-opening.is-leaving small { opacity: 0; }
+/* The app behind it: held back while the orb has the stage, then it comes forward into focus. */
+.full-chat-app.is-opening > :not(.jv-opening, .jv-window-backdrop) { opacity: 0; }
+.full-chat-app.is-revealing > :not(.jv-opening, .jv-window-backdrop) { animation: jv-app-in 1.3s cubic-bezier(.16, 1, .3, 1) both; }
+@keyframes jv-app-in { from { opacity: 0; transform: scale(.965); filter: blur(14px); } }
+.full-chat-app.is-opening .desktop-page-content :is(.jv-panel, .jv-task, .jv-note, .jv-res, .jv-table tbody tr) { animation-play-state: paused; }
+/* Background in Appearance. Living aurora is the page above with the drifting colour of polish.css. Daylight studio is
+   an even backdrop: no colour and no darkened corners, only a soft light from the top. */
+html[data-background=daylight-studio] .jv-window-backdrop { background: radial-gradient(110% 70% at 50% 0%, color-mix(in srgb, var(--ink) 7%, transparent), transparent 70%), var(--page); }
 html[data-motion=reduced] .jv-window-backdrop::before { animation: none; }
 @media (prefers-reduced-motion: reduce) { .jv-window-backdrop::before { animation: none; } }
 
@@ -66,5 +95,13 @@ html[data-transparency=solid] dialog.jv-palette { background: var(--surface-rais
 .jv-rail--wide { width: 176px; align-items: stretch; padding: var(--space-2); }
 .jv-rail--wide .jv-rail__item { display: flex; align-items: center; justify-content: flex-start; gap: 10px; width: auto; height: 32px; padding: 0 10px; font-size: 13px; text-align: left; white-space: nowrap; }
 .jv-rail--wide .jv-rail__item[aria-current="page"] { font-weight: 600; } .jv-rail--wide .jv-rail__sep { width: auto; margin: 6px 4px; }
-.jv-proactive-page__body { display: flex; flex-direction: column; gap: var(--space-5); width: 100%; max-width: 960px; margin: 0 auto; }
-.jv-proactive-page__body h4 { margin: 0 0 var(--space-2); font-size: 13px; } .jv-proactive-page .jv-proactive__runs { max-height: none; }
+/* The Proactive page: the checks and the Inbox side by side, each on a panel; one below the other in a narrow window. */
+.jv-proactive-page__body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: var(--space-5); width: 100%; max-width: 1320px; margin: 0 auto; padding: 2px 2px var(--space-5); }
+.jv-proactive-page__body > .jv-setalert { grid-column: 1 / -1; }
+.jv-proactive-page .jv-setlist { border-radius: var(--jv-r-card); background: linear-gradient(180deg, var(--jv-sheen), transparent 96px), var(--surface); box-shadow: inset 0 0 0 1px var(--line), var(--jv-depth-1); }
+.jv-proactive-page .jv-proactive { padding: var(--space-4); gap: var(--space-4); } .jv-proactive-page .jv-proactive__facts dd.num-sm { font-size: 18px; line-height: 24px; }
+.jv-proactive-page .jv-proactive__runs { margin: 0 calc(var(--space-4) * -1) calc(var(--space-4) * -1); }
+@container (max-width: 980px) { .jv-proactive-page__body { grid-template-columns: minmax(0, 1fr); } }
+.jv-proactive__budget { min-width: 160px; }
+.jv-proactive-page__body h4 { display: flex; align-items: center; min-height: 28px; margin: 0 0 var(--space-2); font-size: 13px; line-height: 18px; color: var(--ink); }
+.jv-proactive-page__body .jv-setsec { gap: 0; } .jv-proactive-page__body .jv-setsec > .jv-row { min-height: 28px; margin-bottom: var(--space-2); } .jv-proactive-page__body .jv-setsec > .jv-row h4 { margin: 0; } .jv-proactive-page .jv-proactive__runs { max-height: none; }

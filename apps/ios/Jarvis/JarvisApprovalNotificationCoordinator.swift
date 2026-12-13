@@ -253,6 +253,7 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         let category = content.categoryIdentifier
         let replyTarget = JarvisReplyNotificationTarget(userInfo: content.userInfo)
         let proactiveItemID = content.userInfo["proactiveItemID"] as? String
+        let calendarEventTarget = JarvisCalendarEventTarget(userInfo: content.userInfo)
         let confirmationID = content.userInfo["confirmationID"] as? String
         Task { @MainActor in
             defer { completionHandler() }
@@ -260,6 +261,12 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
                category == Self.replyCategoryID,
                let target = replyTarget {
                 tapped(.reply(target))
+                return
+            }
+            if actionID == UNNotificationDefaultActionIdentifier,
+               category == Self.proactiveCategoryID,
+               let calendarEventTarget {
+                tapped(.calendarEvent(calendarEventTarget))
                 return
             }
             if actionID == UNNotificationDefaultActionIdentifier,

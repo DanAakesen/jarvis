@@ -336,6 +336,7 @@ export function createInboxModule(options: {
         additionalProperties: false,
       },
       execution: { defaultEffect: 'action', operation: { field: 'operation', effects: { get: 'read', set: 'action', reset: 'action' } } },
+      wakeRefusal: (input) => (input?.operation === 'get' ? undefined : 'Inbox nudge style can only be changed when Dan asks directly in Chat or Voice. Nothing was changed.'),
       sensitive: true,
       denyOnPhone: true,
       validateInput: (value: unknown) => isRecord(value) && onlyKeys(value, ['operation', 'text']) &&

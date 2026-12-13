@@ -1,3 +1,4 @@
+import { Loading } from "../design/Loading";
 import { useEffect, useRef, useState } from "react";
 import { ArrowBendDownRight, MagnifyingGlass, X } from "@phosphor-icons/react";
 import type { ConversationSearchHit } from "@jarvis/contracts";
@@ -42,7 +43,7 @@ export function ChatSearch({ chat, account, jump }: { chat: PreviewChat; account
       </div>
       <div className="jv-chatsearch__rows">
         {error ? <p role="alert">{error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={retry}>Retry</button></p>
-          : !report ? <p role="status"><span className="jv-wait">Searching the conversation…</span></p>
+          : !report ? <Loading rows={3} bare />
           : !report.results.length ? <p>No matching messages.</p>
           : report.results.slice(0, limit).map(hit => {
             const Icon = sourceIcons[hit.source] ?? sourceIcons.chat, loaded = chat.state.messages.some((message: { id: string }) => message.id === hit.messageId);

@@ -251,17 +251,66 @@ extension View {
         modifier(JarvisWidgetStaleAppearance(isStale: isStale))
     }
 
-    /// One shared widget surface: the system background in full colour, removed by Liquid Glass and tinted modes.
+    /// One shared widget surface, given to the system as the container background. When the system removes it, the
+    /// shared treatment (`jarvisWidgetPresentation`) brings the surface back or tints the widget.
     func jarvisWidgetSurface() -> some View {
         containerBackground(for: .widget) { JarvisWidgetTone.raised }
+    }
+
+    /// The one place that decides how every Home Screen widget looks in each system rendering (#2455). Apply it
+    /// outside the content inset so the surface it may draw fills the whole widget. `override` is for the debug
+    /// previews, which run in the app where the system values are always full colour with a background.
+    func jarvisWidgetPresentation(_ override: JarvisWidgetPresentation? = nil) -> some View {
+        modifier(JarvisWidgetPresentationStyle(override: override))
+    }
+}
+
+/// - Full colour with the container background: drawn as designed.
+/// - Full colour without it (StandBy, a Home Screen style that puts its own glass behind widgets): the agreed surface
+///   is drawn behind the content in the widget's own shape, so the text hierarchy keeps the contrast it was built
+///   for instead of sitting on a translucent grey.
+/// - Tinted, clear, accented or vibrant: the system recolours everything and draws no surface of ours. The colours
+///   resolve in the dark scheme (light ink, so nothing depends on dark text) and the whole widget is one accented
+///   group, so the system shows primary text, values and the mark at full strength rather than in its dimmed default
+///   group. Hierarchy stays in size and weight; the mark is drawn at full strength (`JarvisWidgetMark`), and a control
+///   keeps its label opaque on a translucent fill (`JarvisWidgetControlTone`), since one tint would hide it.
+private struct JarvisWidgetPresentationStyle: ViewModifier {
+    @Environment(\.widgetRenderingMode) private var renderingMode
+    @Environment(\.showsWidgetContainerBackground) private var showsBackground
+    let override: JarvisWidgetPresentation?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let presentation = override ?? JarvisWidgetPresentation(
+            fullColor: renderingMode == .fullColor, showsContainerBackground: showsBackground
+        )
+        switch presentation {
+        case .standard:
+            content.environment(\.jarvisWidgetPresentation, presentation)
+        case .backgroundRemoved:
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background { ContainerRelativeShape().fill(JarvisWidgetTone.raised) }
+                .environment(\.jarvisWidgetPresentation, presentation)
+        case .tinted:
+            content
+                .widgetAccentable()
+                .environment(\.colorScheme, .dark)
+                .environment(\.jarvisWidgetPresentation, presentation)
+        }
     }
 }
 
 #if DEBUG
 /// Debug builds only: a widget's size, inset and surface drawn inside the app, for the simulator captures that cannot
-/// reach the Home Screen. `family` sets the system's own inset (13 on small, 14 on the others).
+/// reach the Home Screen. `family` sets the system's own inset (13 on small, 14 on the others). `presentation` runs
+/// the shared treatment as if the system had removed the background or tinted the widget; the app cannot get the
+/// system's own rendering, so a removed background shows a translucent stand-in for the system glass behind it, and
+/// tinted shows every element in the light ink by its own opacity, which is how the system's tint treats one accent
+/// group. Neither is the system's exact picture.
 struct JarvisWidgetPreviewCard<Content: View>: View {
     let family: WidgetFamily
+    var presentation: JarvisWidgetPresentation = .standard
     @ViewBuilder let content: Content
 
     private var size: CGSize {
@@ -272,12 +321,31 @@ struct JarvisWidgetPreviewCard<Content: View>: View {
         }
     }
 
-    var body: some View {
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 22, style: .continuous) }
+
+    private var widget: some View {
         content
             .padding(family == .systemSmall ? 13 : 14)
             .frame(width: size.width, height: size.height)
-            .background(JarvisWidgetTone.raised, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .allowsHitTesting(false)
+            .jarvisWidgetPresentation(presentation)
+            .frame(width: size.width, height: size.height)
+    }
+
+    var body: some View {
+        Group {
+            switch presentation {
+            case .standard:
+                widget.background(JarvisWidgetTone.raised, in: shape)
+            case .backgroundRemoved:
+                widget.clipShape(shape).background(JarvisIslandTone.ink.opacity(0.16), in: shape)
+            case .tinted:
+                Rectangle().fill(JarvisIslandTone.ink)
+                    .frame(width: size.width, height: size.height)
+                    .mask { widget }
+                    .background(JarvisIslandTone.ink.opacity(0.16), in: shape)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 

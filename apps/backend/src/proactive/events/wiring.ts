@@ -39,6 +39,7 @@ export interface EventConsumer {
 }
 
 export interface EventPathOptions {
+  pollWatches?: ((sink: ProactiveEventSink, signal: AbortSignal) => Promise<void>) | undefined;
   /** The old one-shot pipeline (switched off in production, deleted with #1887). */
   enabled: boolean;
   /** The PI brain reads the queue instead. It cannot run together with the old pipeline: two readers would split the events. */
@@ -46,6 +47,7 @@ export interface EventPathOptions {
   ownerObjectId: string;
   googleApiClient?: GoogleApiClient | undefined;
   settingsStore?: SettingsStore | undefined;
+  timeZone?: string | undefined;
   pool?: sql.ConnectionPool | undefined;
   store: ProactiveStore;
   sources: readonly ProactiveSource[];
@@ -155,12 +157,14 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
     ...(pipeline.enabled ? { allowed: () => pipeline.enabled!(AbortSignal.timeout(5_000)).catch(() => false) } : {}),
   }) : undefined;
   const poller = createSourceChangePoller({
-    sources: options.sources,
+    sources: options.sources, pollWatches: options.pollWatches,
     sink, queue, now: options.now,
     settings: () => options.store.settings.read(),
     ...(options.googleApiClient && options.pool ? {
       googleChanges: createGoogleChanges({ google: options.googleApiClient, store: createGoogleChangeStore(options.pool, options.ownerObjectId),
-        sink, now: options.now, warn: (source, reason) => options.logger?.warn({ source, reason }, 'proactive.event_source') }),
+        sink, now: options.now, warn: (source, reason) => options.logger?.warn({ source, reason }, 'proactive.event_source'),
+        ...(options.settingsStore ? { settingsStore: options.settingsStore } : {}),
+        ...(options.timeZone ? { timeZone: options.timeZone } : {}) }),
       googleSourceStatuses: () => options.store.sources.list(),
     } : {}),
     ...(options.situation ? {

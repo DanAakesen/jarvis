@@ -21,6 +21,10 @@ enum JarvisHealthLayout {
     static let numberColumnWidth: CGFloat = 52
     static let bodyChartHeight: CGFloat = 112
     static let heartChartHeight: CGFloat = 96
+    /// The Overview's weight line, its week of nights and its energy ring.
+    static let overviewLineHeight: CGFloat = 124
+    static let overviewDotsHeight: CGFloat = 70
+    static let overviewRingDiameter: CGFloat = 118
 }
 
 enum JarvisHealthTab: String, CaseIterable, Identifiable {
@@ -40,45 +44,74 @@ enum JarvisHealthTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// How far back the Body tab looks. The other tabs have fixed windows that match their cards.
+/// How far back a Health tab looks: the period menu in the floating bar. Every period is whole weeks ending today, so
+/// no week is cut in half and every tab covers the same days (`JarvisHealthWindow`). Every tab but Overview follows
+/// it; All (the whole stored history) exists only on Body, the one tab with a server route for it.
 enum JarvisHealthSpan: String, CaseIterable, Identifiable {
-    case day, week, month, all
+    case week, month, threeMonths, year, all
 
     var id: String { rawValue }
 
+    /// The menu's name for the period.
     var title: String {
         switch self {
-        case .day: "Day"
-        case .week: "Week"
-        case .month: "Month"
+        case .week: "7 days"
+        case .month: "4 weeks"
+        case .threeMonths: "13 weeks"
+        case .year: "52 weeks"
         case .all: "All"
         }
     }
 
-    /// nil for all.
-    var days: Int? {
+    /// The period as a panel subtitle says it.
+    var periodTitle: String {
+        self == .all ? "All readings" : "Last \(title)"
+    }
+
+    /// Whole weeks back from today, today included; nil for all.
+    var weeks: Int? {
         switch self {
-        case .day: 1
-        case .week: 7
-        case .month: 30
+        case .week: 1
+        case .month: 4
+        case .threeMonths: 13
+        case .year: 52
         case .all: nil
         }
     }
+
+    /// The bars a period chart draws: one a day up to 4 weeks, one a week beyond.
+    var grain: JarvisHealthBuckets.Grain {
+        switch self {
+        case .week, .month: .day
+        case .threeMonths, .year, .all: .week
+        }
+    }
+
+    /// The periods a tab offers; the Overview has none, since it is always the calendar week.
+    static func options(for tab: JarvisHealthTab) -> [Self] {
+        switch tab {
+        case .overview: []
+        case .body: allCases
+        case .training, .steps, .sleep, .nutrition: [.week, .month, .threeMonths, .year]
+        }
+    }
+
+    /// The period a tab shows for this choice: a choice the tab does not offer falls back to its longest one.
+    func resolved(for tab: JarvisHealthTab) -> Self {
+        let options = Self.options(for: tab)
+        return options.contains(self) ? self : options.last ?? self
+    }
 }
 
-/// Number, hour and day text for the Health cards, formatted for the app language.
+/// Number, hour and day text for the Health cards, formatted for the app language. The day formatter is built once
+/// per language and shared, so making a format in a view body costs nothing.
 struct JarvisHealthFormat {
     let language: JarvisAppLanguage
     private let dayFormatter: DateFormatter
 
     init(language: JarvisAppLanguage) {
         self.language = language
-        let formatter = DateFormatter()
-        formatter.locale = language.locale
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.setLocalizedDateFormatFromTemplate("d MMM")
-        dayFormatter = formatter
+        dayFormatter = JarvisHealthFormatters.day(for: language)
     }
 
     func number(_ value: Double, fraction: Int = 0) -> String {
@@ -117,7 +150,35 @@ struct JarvisHealthFormat {
         return JarvisHealthDays.weekday(day).map { letters[$0] } ?? ""
     }
 
+    /// The weekday's full name, for VoiceOver and the week heading.
+    func weekdayName(_ day: String) -> String {
+        guard let date = JarvisHealthDays.date(day) else { return day }
+        var style = Date.FormatStyle(locale: language.locale, calendar: Calendar(identifier: .gregorian),
+                                     timeZone: TimeZone(secondsFromGMT: 0) ?? .current)
+        style = style.weekday(.wide)
+        return date.formatted(style)
+    }
+
     func clock(_ date: Date) -> String {
         date.formatted(.dateTime.hour().minute().locale(language.locale))
+    }
+}
+
+/// The Health day formatters, one per language, built on first use.
+private enum JarvisHealthFormatters {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var days: [JarvisAppLanguage: DateFormatter] = [:]
+
+    static func day(for language: JarvisAppLanguage) -> DateFormatter {
+        lock.lock()
+        defer { lock.unlock() }
+        if let formatter = days[language] { return formatter }
+        let formatter = DateFormatter()
+        formatter.locale = language.locale
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.setLocalizedDateFormatFromTemplate("d MMM")
+        days[language] = formatter
+        return formatter
     }
 }

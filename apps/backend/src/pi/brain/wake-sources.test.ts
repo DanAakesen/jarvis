@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readLooseEnds, readWakeSources } from './wake-sources.js';
-import { createXSource, searchRecentX } from '../../proactive/sources/x.js';
+import { createXStreamSource, searchRecentX } from '../../proactive/sources/x.js';
 import { defaultProactiveSettings } from '../../proactive/store.js';
 import { contextOnlyReason } from '../../proactive/events/types.js';
 import { createTodosSource } from '../../proactive/sources/todos.js';
@@ -37,10 +37,17 @@ describe('sources on an admitted review', () => {
     expect(denied).toMatchObject({ state: 'unavailable', reason: 'credits_exhausted' });
     expect(record).toHaveBeenCalledTimes(1);
   });
-  it('reads the current priorities without searching X or resurfacing legacy post copies', async () => {
+  it('reports the X stream state, reads the current priorities without searching X and drops legacy post copies', async () => {
     const ctx = context();
-    const source = createXSource('test-token', { read: async path => file(path, 'query: handoffs') },
-      vi.fn(() => { throw Error('unexpected network request'); }));
+    let live: { state: 'ok' | 'unavailable' | 'not_run'; reason: string | null; observedAt: string | null } | undefined;
+    const source = createXStreamSource(() => live);
+    // The poller's X row reports the stream's own state and never calls X.
+    expect(await source.read(ctx)).toMatchObject({ state: 'unavailable', reason: 'no_provider', facts: [] });
+    live = { state: 'unavailable', reason: 'daily_cap_reached', observedAt: ctx.now.toISOString() };
+    expect(await source.read(ctx)).toMatchObject({ state: 'unavailable', reason: 'daily_cap_reached' });
+    live = { state: 'ok', reason: null, observedAt: '2026-11-27T08:00:00.000Z' };
+    expect(await source.read(ctx)).toMatchObject({ state: 'ok', observedAt: '2026-11-27T08:00:00.000Z', facts: [] });
+    expect(await source.read({ ...ctx, settings: { ...ctx.settings, sources: { ...ctx.settings.sources, x: false } } })).toMatchObject({ reason: 'disabled' });
     const read = vi.spyOn(source, 'read');
     let revision = 'old';
     const vault = { read: async (path: string) => file(path, 'Other priority. '.repeat(160) + revision) };
@@ -119,37 +126,6 @@ describe('sources on an admitted review', () => {
     expect(result.join(' ')).toContain('"startsAt":"2026-11-27T10:00:00.000Z","endsAt":"2026-11-27T11:00:00.000Z","allDay":false');
   });
 
-  it('sends only the explicit search, shares concurrent reads and never searches on polling or when disabled', async () => {
-    const query = '(from:Example OR "product news") -is:retweet';
-    const vault = { read: async (path: string) => file(path, 'Private unrelated text\nquery: ' + query) };
-    const fetcher = vi.fn(async (url: URL | RequestInfo) => {
-      expect(String(url)).toContain('https://api.x.com/2/tweets/search/recent?');
-      return Response.json({
-        meta: { result_count: 1 }, data: [{ id: '123', text: 'A release', created_at: '2026-11-26T10:00Z' }],
-      });
-    });
-    const source = createXSource('test-token', vault, fetcher);
-    const ctx = context();
-    expect((await source.read({ ...ctx, admittedWake: false })).facts).toEqual([]);
-    expect(fetcher).not.toHaveBeenCalled();
-    const [one, two] = await Promise.all([source.read(ctx), source.read(ctx)]);
-    expect(one.facts[0]?.ref).toBe('x:post:123');
-    expect(two).toEqual(one);
-    expect((await source.read({ ...ctx, admittedWake: false })).facts).toEqual(one.facts);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect((fetcher.mock.calls[0]![0] as URL).searchParams.get('query')).toBe(query);
-    ctx.settings.sources.x = false;
-    expect((await source.read(ctx)).facts).toEqual([]);
-    expect(await readWakeSources([source], { ...ctx, admittedWake: false })).toEqual([]);
-  });
-
-  it('returns the provider failure and reuses it during the cooldown', async () => {
-    const fetcher = vi.fn(async () => new Response(null, { status: 429 }));
-    const source = createXSource('test-token', { read: async path => file(path, 'query: football') }, fetcher);
-    const ctx = context();
-    for (let i = 0; i < 2; i++) expect((await source.read(ctx)).reason).toBe('rate_limited');
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
   it('carries the whole-days calendar with PI\'s travel marked, and the mail that mentions those days, however old, in every wake', async () => {
     // Forms with the year or the month's name, a Danish-only month, an English ordinal with "of", and a range by proximity.
     expect(dateForms('2026-05-10')).toEqual(expect.arrayContaining(['2026-05-10', '10.5.2026', '10.05.26', '5/10/2026', '10 maj', 'may 10', '10th of may']));
@@ -243,5 +219,40 @@ describe('sources on an admitted review', () => {
     lists.length = 0;
     expect((await readWakeSources([], ctx, undefined, undefined, google())).join(' ')).not.toContain('Coming up in mail');
     expect(lists).toHaveLength(0);
+  });
+
+  it('lists the mail since the previous look for a scheduled look only, bounded, and says when Gmail cannot be read (#2412)', async () => {
+    const asked: string[] = [];
+    const google = (fail?: 'list' | 'reads'): GoogleApiClient => ({
+      async request(api, path) {
+        if (api === 'calendar') return { items: [] };
+        const url = new URL(path, 'https://gmail.test');
+        const q = url.searchParams.get('q') ?? '';
+        if (url.pathname === '/users/me/messages' && !q.includes('after:')) return { messages: [] };
+        if (url.pathname === '/users/me/messages') {
+          asked.push(q);
+          if (fail === 'list') throw new GoogleApiError('forbidden', 403);
+          return { messages: [{ id: 'q1' }, { id: 'q2' }], nextPageToken: 'more' };
+        }
+        if (fail === 'reads') throw new GoogleApiError('unavailable', 503);
+        const id = url.pathname.split('/').at(-1)!;
+        return { id, internalDate: String(Date.UTC(2026, 10, 27, 6)), snippet: 'never shown',
+          payload: { headers: [{ name: 'From', value: 'Invented Shop <news@example.test>' }, { name: 'Subject', value: id === 'q2' ? 'Your one-time password is 123456' : 'Invented offer' }] } };
+      },
+    });
+    const ctx = { ...context(), mailSince: new Date('2026-11-26T17:00Z') };
+    const section = (await readWakeSources([], ctx, undefined, undefined, google())).join('\n').split('\n').find(line => line.startsWith('Mail since the previous look'))!;
+    expect(asked).toEqual([`in:inbox -category:promotions -category:social after:${Date.parse('2026-11-26T17:00Z') / 1_000}`]);
+    expect(JSON.parse(/: (\[.*?\])/u.exec(section)![1]!)).toEqual([{ from: 'Invented Shop', subject: 'Invented offer', arrived: '2026-11-27T06:00:00.000Z' }]);
+    expect(section).toContain('More arrived than the 20 shown. 1 message is left out because it carries a credential marker.');
+    expect(section).not.toContain('never shown');
+    // A failed list or failed reads are said, not hidden; without mailSince (an event wake) or with Mail off, Gmail is not asked.
+    expect((await readWakeSources([], ctx, undefined, undefined, google('list'))).join('\n')).toContain('Mail since the previous look is unavailable (not_authorised)');
+    expect((await readWakeSources([], ctx, undefined, undefined, google('reads'))).join('\n')).toContain('Mail since the previous look is unavailable (read_failed)');
+    asked.length = 0;
+    await readWakeSources([], context(), undefined, undefined, google());
+    ctx.settings.sources.mail = false;
+    await readWakeSources([], ctx, undefined, undefined, google());
+    expect(asked).toEqual([]);
   });
 });

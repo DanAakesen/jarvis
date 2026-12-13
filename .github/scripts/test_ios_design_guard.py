@@ -147,6 +147,30 @@ class DesignGuardTests(unittest.TestCase):
             file.write_text('withAnimation(.default) { value.toggle() }\n', encoding="utf-8")
             self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["withAnimationCall"], 1)
 
+    def test_system_text_styles_are_banned_on_every_iphone_screen(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            screens = root / "apps/ios/Jarvis"
+            screens.mkdir(parents=True)
+            (screens / "Feature.swift").write_text(
+                "Text(a).font(.caption)\nText(b).font(.footnote.weight(.semibold))\n"
+                "Text(c).font(flag ? .body : .headline)\nvar titleFont: Font = .subheadline\n"
+                "Text(d).font(.system(.caption2, design: .monospaced))\n"
+                "Text(e).font(JarvisFont.font(.caption))\nText(f).jarvisType(.caption)\n"
+                "@ScaledMetric(relativeTo: .caption) var lane = 12\n",
+                encoding="utf-8",
+            )
+            (screens / "JarvisHealthCards.swift").write_text("Text(a).font(.caption)\n", encoding="utf-8")
+            counts = guard.scan(root)
+            self.assertEqual(counts["apps/ios/Jarvis/Feature.swift"]["systemTextStyle"], 5)
+            self.assertEqual(counts["apps/ios/Jarvis/JarvisHealthCards.swift"]["systemTextStyle"], 1)
+
+    def test_system_text_style_guard_is_zero_in_the_repository(self):
+        counts = guard.scan(guard.ROOT)
+        self.assertEqual(
+            {file: rules["systemTextStyle"] for file, rules in counts.items() if rules.get("systemTextStyle")}, {}
+        )
+
     def test_retired_page_metrics_vocabulary_stays_deleted(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

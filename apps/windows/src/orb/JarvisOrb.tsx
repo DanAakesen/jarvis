@@ -4,10 +4,10 @@ import type { JarvisOrbState } from "./orb-state";
 
 type Rgb = [number, number, number];
 
-/** A theme colour as numbers. The browser resolves the token, whatever notation the theme wrote it in. */
-function themeColour(host: HTMLElement, probe: CanvasRenderingContext2D, token: string, fallback: string): Rgb {
+/** A theme colour as numbers. The browser resolves the token, whatever notation the theme wrote it in. `outside` names the token to use where the orb is not inside a design-system page (the voice stage): there the accent chosen in Appearance. */
+function themeColour(host: HTMLElement, probe: CanvasRenderingContext2D, token: string, fallback: string, outside?: string): Rgb {
   const sample = document.createElement("span");
-  sample.style.cssText = `display:none;color:var(${token},${fallback})`;
+  sample.style.cssText = `display:none;color:var(${token},${outside ? `var(${outside},${fallback})` : fallback})`;
   host.append(sample);
   const colour = getComputedStyle(sample).color;
   sample.remove();
@@ -42,7 +42,7 @@ export function JarvisOrb({ reduced, activity = "idle", levels }: {
       if (!reduced && size < 72 && now - last < 30) { request = requestAnimationFrame(frame); return; }
       if (!colours || now - coloursAt > 500) {
         coloursAt = now;
-        colours = { ink: themeColour(parent, probe, "--ink", "#f2f0ec"), accent: themeColour(parent, probe, "--accent", "#f5b461"), caution: themeColour(parent, probe, "--caution", "#e0a03a"), critical: themeColour(parent, probe, "--critical", "#e5484d") };
+        colours = { ink: themeColour(parent, probe, "--ink", "#f2f0ec"), accent: themeColour(parent, probe, "--accent", "#f5b461", "--amber"), caution: themeColour(parent, probe, "--caution", "#e0a03a"), critical: themeColour(parent, probe, "--critical", "#e5484d") };
       }
       const scale = Math.min(2, devicePixelRatio || 1), pixels = Math.round(size * scale);
       if (canvas.width !== pixels) { canvas.width = canvas.height = pixels; }

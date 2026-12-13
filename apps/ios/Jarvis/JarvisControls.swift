@@ -4,9 +4,11 @@ import SwiftUI
 import UIKit
 
 enum JarvisControlMetrics {
-    /// The hit target of an icon or menu button (44 pt); the visible button is `iconButtonVisible` (32 pt).
+    /// The hit target of an icon or menu button (44 pt); the visible button is `iconButtonVisible` (40 pt) with a
+    /// 20 pt glyph (#2436). Every icon button, the floating plus and Search in the header share these.
     static let iconButtonDiameter: CGFloat = 44
-    static let iconButtonVisible = CGFloat(JarvisDesignTokens.Size.control)
+    static let iconButtonVisible = CGFloat(JarvisDesignTokens.Size.iconButton)
+    static let iconButtonGlyph = CGFloat(JarvisDesignTokens.Size.iconButtonGlyph)
     static let controlHeight = CGFloat(JarvisDesignTokens.Size.control)
     static let controlSmallHeight = CGFloat(JarvisDesignTokens.Size.controlSmall)
     static let hairline: CGFloat = 1
@@ -14,6 +16,14 @@ enum JarvisControlMetrics {
     static var controlInk: Color { JarvisDesignPalette.current.inkMuted }
     static let photoRemoveDiameter: CGFloat = 20
     static let photoRemoveGlyphSize: CGFloat = 10
+    /// The tint of a floating control's own surface (the floating bar, a floating button, the search bar) and its
+    /// floor under the Glass setting (#2455). The page is not dimmed behind floating controls, so text behind them
+    /// must never compete with their own content at any setting.
+    static let barSurface = 0.94
+    static let barSurfaceFloor = 0.92
+    /// The floor of the Home and Chat composer's surface (designed at 0.72), as high as a floating bar's for the
+    /// same reason.
+    static let composerSurfaceFloor = 0.92
     static let voiceOrbStrokeWidth: CGFloat = 1.5
     static let labelledHorizontalPadding = CGFloat(JarvisDesignTokens.Space.s3)
     static let labelledVerticalPadding: CGFloat = 6
@@ -27,6 +37,20 @@ enum JarvisControlMetrics {
     static let selectionResponseDuration: TimeInterval = 0.28
     static let selectionBounce: Double = 0.18
     static let gateOrbSize: CGFloat = 250
+}
+
+private struct JarvisInsideFloatingSurfaceKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// Set by a floating surface (the floating bar) for the controls inside it: the surface is the one fill and the
+    /// one border, so an icon or menu button in it draws only its glyph (#2436: the back button drew a second box
+    /// inside the bar's capsule).
+    var jarvisInsideFloatingSurface: Bool {
+        get { self[JarvisInsideFloatingSurfaceKey.self] }
+        set { self[JarvisInsideFloatingSurfaceKey.self] = newValue }
+    }
 }
 
 /// The shared control layer. Screens use these instead of building their own button chrome. The finish is the
@@ -48,9 +72,7 @@ struct JarvisGlassBackground: ViewModifier {
         if let customShape { return customShape }
         if isCircle { return AnyShape(Circle()) }
         if let cornerRadius {
-            let baseline = JarvisSwiftUITheme.baseline.radius.surface
-            let scale = baseline > 0 ? theme.radius.surface / baseline : 1
-            return AnyShape(RoundedRectangle(cornerRadius: cornerRadius * scale, style: .continuous))
+            return AnyShape(RoundedRectangle(cornerRadius: theme.radius.scaled(cornerRadius), style: .continuous))
         }
         return AnyShape(Capsule())
     }
@@ -99,9 +121,9 @@ extension View {
     }
 }
 
-/// The dock surface (`.jv-float.jv-dock`): the frost blur behind, surface-raised mixed with the page by Glass,
-/// line-strong, radius card and the float shadow. Its corners are circular so the composer's lights run exactly on
-/// its edge. The lights show focus; when they cannot move (Reduce Motion) the caller asks for the plain focus border.
+/// The dock surface (`.jv-float.jv-dock`): the frost blur behind, surface-raised mixed with the page by Glass but
+/// never under `composerSurfaceFloor` (#2455), line-strong, radius card and the float shadow. Its corners are
+/// circular so the composer's lights run exactly on its edge. The lights show focus; when they cannot move (Reduce Motion) the caller asks for the plain focus border.
 struct JarvisDockSurface: ViewModifier {
     var isFocused = false
     @Environment(\.jarvisDesign) private var design
@@ -112,8 +134,11 @@ struct JarvisDockSurface: ViewModifier {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .circular)
         content.background {
-            shape.fill(.ultraThinMaterial)
-                .overlay { shape.fill(palette.surfaceRaised.opacity(1 - design.glass * 0.58)) }
+            JarvisFrostFill(shape: shape)
+                .overlay {
+                    shape.fill(palette.surfaceRaised.opacity(
+                        design.legibleOpacity(0.72, floor: JarvisControlMetrics.composerSurfaceFloor)))
+                }
                 .overlay {
                     shape.strokeBorder(isFocused ? palette.focus : palette.lineStrong,
                                        lineWidth: JarvisControlMetrics.hairline)
@@ -544,7 +569,7 @@ struct JarvisComposerTrailingButton: View {
                         .keyframeAnimator(initialValue: Burst(), trigger: sends) { ring, burst in
                             ring.scaleEffect(burst.scale).opacity(burst.opacity)
                         } keyframes: { _ in
-                            let duration = 0.6 * max(0.05, theme.motion.scale)
+                            let duration = 0.6 * max(0.05, JarvisDesignTokens.Motion.durationFactor(scale: theme.motion.scale))
                             KeyframeTrack(\.scale) {
                                 MoveKeyframe(1)
                                 CubicKeyframe(1.7, duration: duration)
@@ -657,13 +682,17 @@ struct JarvisIconButton: View {
     var showsBackground = true
     /// The accent-filled variant (`.jv-icon-btn--primary`), for the one main action such as Send.
     var isPrimary = false
+    /// The accent-soft variant: Search in the Home and Chat headers.
+    var isAccent = false
+    /// A button that floats on its own above the page (the floating plus): the float shadow under its surface.
+    var isFloating = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             if isCompact {
                 JarvisIcon(systemName: systemImage ?? JarvisIconName.xmark.rawValue)
-                    .font(JarvisFont.font(size: JarvisControlMetrics.photoRemoveGlyphSize, weight: .medium))
+                    .font(JarvisFont.glyph(size: JarvisControlMetrics.photoRemoveGlyphSize, weight: .medium))
                     .foregroundStyle(tint ?? JarvisControlMetrics.controlInk)
                     .opacity(isDisabled ? 0.4 : 1)
                     .frame(width: JarvisControlMetrics.photoRemoveDiameter, height: JarvisControlMetrics.photoRemoveDiameter)
@@ -691,7 +720,7 @@ struct JarvisIconButton: View {
         JarvisControlGlyph(
             systemImage: systemImage, text: text, badge: badge, isBusy: isBusy,
             isDisabled: isDisabled, isSelected: isSelected, tint: tint, showsBackground: showsBackground,
-            isPrimary: isPrimary
+            isPrimary: isPrimary, isAccent: isAccent, isFloating: isFloating
         )
     }
 }
@@ -703,15 +732,16 @@ struct JarvisCheckMark: View {
     var tint: Color?
     var size: CGFloat = 16
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(4), style: .continuous)
         ZStack {
             if isChecked {
                 shape.fill(tint ?? palette.accent)
                 Image(systemName: "checkmark")
-                    .font(JarvisFont.font(size: size * 0.62, weight: .semibold))
+                    .font(JarvisFont.glyph(size: size * 0.62, weight: .semibold))
                     .foregroundStyle(palette.onAccent)
             } else {
                 shape.strokeBorder(tint ?? palette.lineStrong, lineWidth: 1.5)
@@ -950,14 +980,23 @@ struct JarvisLabelledButton: View {
 /// A shared navigation row with a full accessible touch target.
 struct JarvisRowButton<Content: View>: View {
     let identifier: String
+    /// A compact row (tool activity) keeps its own height in the layout; its tap area still reaches the touch target
+    /// above and below it.
+    var isCompact = false
     let action: () -> Void
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         Button(action: action) {
-            content()
-                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
-                .contentShape(Rectangle())
+            if isCompact {
+                content()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle().inset(by: -JarvisSwiftUITheme.baseline.spacing.small))
+            } else {
+                content()
+                    .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(identifier)
@@ -1358,11 +1397,11 @@ struct JarvisStatusPill: View {
 
     var body: some View {
         Label(title, systemImage: systemImage)
-            .font(JarvisFont.font(size: 12, weight: .medium))
+            .jarvisType(.tag)
             .foregroundStyle(JarvisDesignPalette.current.ink)
             .lineLimit(1)
-            .padding(.horizontal, 6)
-            .frame(minHeight: 22)
+            .padding(.horizontal, 8)
+            .frame(minHeight: 26)
             .jarvisGlassSurface(cornerRadius: theme.radius.control, tint: .clear)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(accessibilityTitle ?? title)
@@ -1444,6 +1483,8 @@ struct JarvisShutterButton: View {
 private struct JarvisControlGlyph: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisInsideFloatingSurface) private var isInsideFloatingSurface
+    @Environment(\.colorScheme) private var colorScheme
     var systemImage: String?
     var text: String?
     let badge: Int
@@ -1453,10 +1494,13 @@ private struct JarvisControlGlyph: View {
     var tint: Color?
     var showsBackground = true
     var isPrimary = false
+    var isAccent = false
+    var isFloating = false
 
     private var color: Color {
         let palette = design.palette
-        let base = isPrimary ? palette.onAccent : tint ?? (isSelected ? palette.accentInk : palette.inkMuted)
+        let base = isPrimary ? palette.onAccent
+            : tint ?? (isSelected || isAccent ? palette.accentInk : palette.inkMuted)
         return base.opacity(isDisabled ? 0.45 : 1)
     }
 
@@ -1477,7 +1521,8 @@ private struct JarvisControlGlyph: View {
             } else if let systemImage {
                 Image(systemName: systemImage)
                     .symbolVariant(badge > 0 ? .fill : .none)
-                    .font(JarvisFont.font(size: CGFloat(JarvisDesignTokens.Size.icon), weight: .medium))
+                    .font(JarvisFont.font(size: JarvisControlMetrics.iconButtonGlyph,
+                                          weight: isPrimary ? .semibold : .medium))
                     .foregroundStyle(color)
             }
         }
@@ -1485,11 +1530,17 @@ private struct JarvisControlGlyph: View {
         .frame(width: growsWithText ? nil : JarvisControlMetrics.iconButtonVisible, height: JarvisControlMetrics.iconButtonVisible)
         .frame(minWidth: JarvisControlMetrics.iconButtonVisible)
         .background {
-            if isPrimary {
+            // A button floating on its own above the page is round; one in the page keeps the control corner.
+            if isPrimary, isFloating {
+                Circle().fill(palette.accent).shadow(color: floatShadow, radius: 12, y: 8)
+            } else if isPrimary {
                 shape.fill(palette.accent)
-            } else if isSelected {
+            } else if isFloating {
+                // The floating bar's surface: the one fill and the one border.
+                JarvisFloatingSurface(shape: Circle())
+            } else if isSelected || isAccent {
                 shape.fill(palette.accentSoft)
-            } else if showsBackground {
+            } else if showsBackground, !isInsideFloatingSurface {
                 shape.fill(palette.fillControl)
                     .overlay { shape.strokeBorder(palette.line, lineWidth: JarvisControlMetrics.hairline) }
             }
@@ -1510,6 +1561,45 @@ private struct JarvisControlGlyph: View {
         .frame(width: growsWithText ? nil : JarvisControlMetrics.iconButtonDiameter, height: JarvisControlMetrics.iconButtonDiameter)
         .frame(minWidth: JarvisControlMetrics.iconButtonDiameter)
         .contentShape(Rectangle())
+    }
+
+    private var floatShadow: Color { .black.opacity(colorScheme == .dark ? 0.55 : 0.18) }
+}
+
+/// The surface of a control that floats above the page (the floating bar, a lone floating button, the search bar):
+/// Frost blur, the raised surface at the Glass setting but never under `JarvisControlMetrics.barSurfaceFloor` (#2455),
+/// one strong hairline and the float shadow. Solid with Reduce Transparency. One fill and one border; controls inside
+/// it draw no surface of their own (`jarvisInsideFloatingSurface`).
+struct JarvisFloatingSurface<S: InsettableShape>: View {
+    let shape: S
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.jarvisFloatingBarOpaque) private var isOpaqueBar
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let palette = design.palette
+        let isOpaque = isOpaqueBar || reduceTransparency
+        let tint = design.legibleOpacity(JarvisControlMetrics.barSurface, floor: JarvisControlMetrics.barSurfaceFloor)
+        ZStack {
+            if isOpaque { shape.fill(palette.surfaceRaised) } else { JarvisFrostFill(shape: shape) }
+        }
+        .overlay { shape.fill(isOpaque ? Color.clear : palette.surfaceRaised.opacity(tint)) }
+        .overlay { shape.strokeBorder(palette.lineStrong, lineWidth: JarvisControlMetrics.hairline) }
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.75 : 0.18), radius: 14, y: 14)
+    }
+}
+
+private struct JarvisFloatingBarOpaqueKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// A page whose rows scroll under its floating bar and search field sets this so the surface is solid and
+    /// nothing behind it can be read. The default keeps the blurred surface.
+    var jarvisFloatingBarOpaque: Bool {
+        get { self[JarvisFloatingBarOpaqueKey.self] }
+        set { self[JarvisFloatingBarOpaqueKey.self] = newValue }
     }
 }
 

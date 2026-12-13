@@ -1,3 +1,4 @@
+import { Columns } from "../design/Columns";
 import type { FactoryLocation } from "./factory-navigation";
 import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { ArrowClockwise, ArrowUpRight, CaretLeft, GitBranch, GitPullRequest, Kanban, MagnifyingGlass, Plus, Warning, X } from "@phosphor-icons/react";
@@ -8,9 +9,10 @@ import { tone } from "./FactoryDelivery";
 import { FactoryState, useFactoryRefresh } from "./FactoryReadStatus";
 import { FactoryCreate, FactoryDetail, stateName, stateTone } from "./FactoryTask";
 import { FloorView } from "../factory/FloorView";
+import { CleanupView } from "../factory/CleanupView";
 import "../design/factory.css";
 
-const views = ["Floor", "Board", "Tasks", "Releases"] as const;
+const views = ["Floor", "Board", "Tasks", "Releases", "Clean-up"] as const;
 type View = typeof views[number];
 type ViewProps = { account: string | null; project: Project; query: string; tick: number; onOpen: (id: string) => void };
 const sameDay = (a: Date, b: Date) => a.toDateString() === b.toDateString();
@@ -84,7 +86,7 @@ function TaskList({ account, project, tick, onOpen }: ViewProps) {
     <div className="jv-filters"><span className="jv-sub">State</span><div className="jv-row jv-wrap" role="group" aria-label="State">{chip(state, "", "All states", setState)}{states.map(s => chip(state, s, stateName(s), setState))}</div>
       <span className="jv-filters__sep" /><span className="jv-sub">Agent</span><div className="jv-row" role="group" aria-label="Agent">{chip(agent, "", "All agents", setAgent)}{["codex", "copilot"].map(a => chip(agent, a, a, setAgent))}</div></div>
     {!tasks ? <FactoryState read={read} what="the tasks" /> : <div className="jv-scroll">{read.error && <FactoryState read={read} what="the tasks" />}
-      {tasks.length ? <table className="jv-table jv-tasktable"><thead><tr><th>Issue</th><th>Task</th><th>State</th><th>Agent</th><th>Activity</th><th>Branch</th><th className="is-num">Attempt</th><th>Pull request</th><th>Checks</th><th>Created</th></tr></thead>
+      {tasks.length ? <Columns id="factory.1"><table className="jv-table jv-tasktable"><thead><tr><th>Issue</th><th>Task</th><th>State</th><th>Agent</th><th>Activity</th><th>Branch</th><th className="is-num">Attempt</th><th>Pull request</th><th>Checks</th><th>Created</th></tr></thead>
         <tbody>{tasks.map(t => <tr key={t.id} onClick={() => onOpen(t.id)}>
           <td className="is-dim">{t.issueNumber ? "#" + t.issueNumber : "–"}</td>
           <td className="is-main"><button type="button" className="jv-link jv-trunc" title={t.title} onClick={event => { event.stopPropagation(); onOpen(t.id); }}>{t.title}</button></td>
@@ -96,7 +98,7 @@ function TaskList({ account, project, tick, onOpen }: ViewProps) {
           <td>{t.pullRequest ? "#" + t.pullRequest.number + (t.pullRequest.state ? " " + t.pullRequest.state : "") : "–"}</td>
           <td>{t.checks ? <Status state={tone(t.checks)}>{t.checks}</Status> : "–"}</td>
           <td className="is-dim" title={full(t.createdAt)}>{when(t.createdAt)}</td>
-        </tr>)}</tbody></table> : <div className="jv-empty"><Kanban aria-hidden="true" /><strong>No tasks match these filters</strong></div>}</div>}
+        </tr>)}</tbody></table></Columns> : <div className="jv-empty"><Kanban aria-hidden="true" /><strong>No tasks match these filters</strong></div>}</div>}
     <footer className="jv-panel__foot"><span>{tasks?.length ? "Rows " + (offset + 1) + " – " + (offset + tasks.length) + " · " : ""}newest first · 50 per page</span><span className="jv-grow" />
       <button type="button" className="jv-btn jv-btn--sm" disabled={!offset} onClick={() => setOffset(offset - 50)}>Previous</button>
       <button type="button" className="jv-btn jv-btn--sm" disabled={tasks?.length !== 50 || offset >= 10000} onClick={() => setOffset(offset + 50)}>Next</button></footer>
@@ -158,20 +160,20 @@ function ReleaseView({ account, project, query, tick, onOpen }: ViewProps) {
       <footer className="jv-panel__foot"><span>A release, pull request and run are shown on the commit they were built from.</span></footer></section>
     <div className="jv-relview__side">
       <section className="jv-panel" aria-label="Pull requests"><header className="jv-panel__head"><h3>Pull requests</h3><span className="jv-sub">{pulls.length} shown</span></header>
-        <div className="jv-scroll">{pulls.length ? <table className="jv-table"><thead><tr><th>PR</th><th>Branch</th><th>State</th><th>Checks</th><th /></tr></thead>
-          <tbody>{pulls.map(p => <tr key={p.id}><td><GitHubLink repo={project.repo} kind="pull" id={p.number}>#{p.number}</GitHubLink></td><td className="is-main jv-mono" title={p.branch}>{p.branch}</td><td className="jv-muted">{p.state}</td><td><Status state={tone(p.checks)}>{p.checks}</Status></td><td>{task(p.taskId)}</td></tr>)}</tbody></table>
+        <div className="jv-scroll">{pulls.length ? <Columns id="factory.2"><table className="jv-table"><thead><tr><th>PR</th><th>Branch</th><th>State</th><th>Checks</th><th /></tr></thead>
+          <tbody>{pulls.map(p => <tr key={p.id}><td><GitHubLink repo={project.repo} kind="pull" id={p.number}>#{p.number}</GitHubLink></td><td className="is-main jv-mono" title={p.branch}>{p.branch}</td><td className="jv-muted">{p.state}</td><td><Status state={tone(p.checks)}>{p.checks}</Status></td><td>{task(p.taskId)}</td></tr>)}</tbody></table></Columns>
           : <p className="jv-faint jv-fac-pad">{search ? "No pull request matches." : "No pull requests."}</p>}</div></section>
       <section className="jv-panel" aria-label="Workflow runs"><header className="jv-panel__head"><h3>Workflow runs</h3><span className="jv-sub">{runs.length} shown</span></header>
-        <div className="jv-scroll">{runs.length ? <table className="jv-table"><thead><tr><th>Workflow</th><th>Commit</th><th>Result</th><th className="is-num">Started</th><th className="is-num">Done</th><th /></tr></thead>
+        <div className="jv-scroll">{runs.length ? <Columns id="factory.3"><table className="jv-table"><thead><tr><th>Workflow</th><th>Commit</th><th>Result</th><th className="is-num">Started</th><th className="is-num">Done</th><th /></tr></thead>
           <tbody>{runs.map(w => <tr key={w.id}><td className="is-main" title={w.workflow}>{w.workflow}</td><td className="jv-mono is-dim" title={w.headSha}>{w.headSha.slice(0, 7)}</td><td><Status state={runTone(w)}>{w.conclusion || w.status}</Status></td>
             <td className="is-num is-dim" title={full(w.startedAt)}>{when(w.startedAt)}</td><td className="is-num is-dim" title={full(w.completedAt)}>{when(w.completedAt)}</td>
-            <td>{w.pullRequestNumber ? <GitHubLink repo={project.repo} kind="pull" id={w.pullRequestNumber} /> : null}{task(w.taskId)}</td></tr>)}</tbody></table>
+            <td>{w.pullRequestNumber ? <GitHubLink repo={project.repo} kind="pull" id={w.pullRequestNumber} /> : null}{task(w.taskId)}</td></tr>)}</tbody></table></Columns>
           : <p className="jv-faint jv-fac-pad">{search ? "No run matches." : "No runs yet."}</p>}</div></section>
     </div>
   </div>;
 }
 
-const finds: Record<View, string> = { Floor: "Find a task or #", Board: "Find an issue or #", Tasks: "", Releases: "Find a release, PR or commit" };
+const finds: Record<View, string> = { Floor: "Find a task or #", Board: "Find an issue or #", Tasks: "", Releases: "Find a release, PR or commit", "Clean-up": "" };
 
 export function DesktopFactory({ account, incoming, consume }: { account: string | null; incoming?: FactoryLocation; consume?: (value: undefined) => void }) {
   const projects = useWorkspaceRead(account, "factoryProjects", {}, sampleProjects, validProjects);
@@ -220,7 +222,7 @@ export function DesktopFactory({ account, incoming, consume }: { account: string
       {creating ? <div className="jv-fac-view"><FactoryCreate project={project} account={account} onPolicySaved={projects.refresh} onCreated={id => { setCreating(false); setDetail(id); }} /></div>
         : detail ? <div className="jv-fac-view"><FactoryDetail key={detail} id={detail} account={account} /></div>
         : <div className="jv-fac-view" key={project.id + view}>{view === "Floor" ? <FloorView {...shared} onReleases={() => { setTarget(undefined); setView("Releases"); setQuery(""); }} />
-          : view === "Board" ? <BoardView key={target?.commandId} {...shared} /> : view === "Tasks" ? <TaskList {...shared} /> : <ReleaseView {...shared} />}</div>}
+          : view === "Board" ? <BoardView key={target?.commandId} {...shared} /> : view === "Tasks" ? <TaskList {...shared} /> : view === "Clean-up" ? <CleanupView {...shared} /> : <ReleaseView {...shared} />}</div>}
     </>}
   </div>;
 }

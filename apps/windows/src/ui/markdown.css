@@ -1,3 +1,5 @@
+/* Rendered text: Chat replies, notes being read, the Search preview and widget notes. Colours are the design tokens;
+   links take the ink of the second accent, which reads on the surface in light and dark. */
 .jarvis-markdown {min-width:0;line-height:1.55;overflow-wrap:anywhere;white-space:normal;}
 .jarvis-markdown :is(p,ul,ol,blockquote,pre,table) {margin:0 0 .72em;}
 .jarvis-markdown :last-child {margin-bottom:0;}
@@ -5,11 +7,11 @@
 .jarvis-markdown :is(h1,h2,h3):first-child {margin-top:0;}
 .jarvis-markdown h1 {font-size:1.4em;}.jarvis-markdown h2 {font-size:1.22em;}.jarvis-markdown h3 {font-size:1.08em;}
 .jarvis-markdown :is(ul,ol) {padding-inline-start:1.4em;}
-.jarvis-markdown li+li {margin-top:.2em;}.jarvis-markdown .task-list-item {list-style:none;}.jarvis-markdown input[type=checkbox] {accent-color:var(--amber);}
-.jarvis-markdown blockquote {margin-inline:0;padding-inline-start:.85em;border-inline-start:2px solid var(--amber);color:var(--muted);}
-.jarvis-markdown :is(a,.note-link) {color:var(--secondary,var(--amber));text-underline-offset:.18em;text-decoration:underline;}
+.jarvis-markdown li+li {margin-top:.2em;}.jarvis-markdown .task-list-item {list-style:none;}.jarvis-markdown input[type=checkbox] {accent-color:var(--accent,var(--amber));}
+.jarvis-markdown blockquote {margin-inline:0;padding-inline-start:.85em;border-inline-start:2px solid var(--accent,var(--amber));color:var(--ink-muted,var(--muted));}
+.jarvis-markdown :is(a,.note-link) {color:var(--accent-2-ink,var(--secondary,var(--amber)));text-underline-offset:.18em;text-decoration:underline;}
 .jarvis-markdown .note-link {border:0;background:transparent;padding:0;cursor:pointer;font:inherit;}
-.jarvis-markdown code {font-family:Consolas,monospace;font-size:.92em;}.jarvis-markdown pre {padding:10px 12px;border:1px solid var(--control-line);border-radius:8px;overflow:auto;white-space:pre;}
-.markdown-table {max-width:100%;overflow:auto;}.markdown-table table {border-collapse:collapse;}.markdown-table :is(td,th) {padding:5px 10px;text-align:start;border-bottom:1px solid var(--control-line);}
-.note-readable-body {padding:8px;min-height:5em;cursor:text;border-radius:6px;}.note-readable-body:focus-visible {outline:1px solid var(--amber);}.note-readable-body>span {color:var(--muted);}
+.jarvis-markdown code {font-family:var(--font-mono,Consolas,monospace);font-size:.92em;}.jarvis-markdown pre {padding:10px 12px;border:1px solid var(--line,var(--control-line));border-radius:var(--jv-r-control,8px);overflow:auto;white-space:pre;}
+.markdown-table {max-width:100%;overflow:auto;}.markdown-table table {border-collapse:collapse;}.markdown-table :is(td,th) {padding:5px 10px;text-align:start;border-bottom:1px solid var(--line,var(--control-line));}
+.note-readable-body {padding:8px;min-height:5em;cursor:text;border-radius:6px;}.note-readable-body:focus-visible {outline:1px solid var(--focus,var(--amber));}.note-readable-body>span {color:var(--ink-muted,var(--muted));}
 .chat-message .jarvis-markdown p {white-space:normal;margin:0 0 .72em;}.chat-message .jarvis-markdown p:last-child {margin:0;}

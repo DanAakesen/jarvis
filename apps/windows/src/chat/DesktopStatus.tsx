@@ -2,6 +2,7 @@ import { Fragment, useState, type ReactNode } from "react";
 import { ArrowClockwise, CheckCircle } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { Empty, Failed, Fresh, Loading, clock } from "../design/Widget";
+import { refreshDim, refreshLine } from "../design/Loading";
 import "../design/status.css";
 
 type Tone = "down" | "degraded" | "unknown" | "ok";
@@ -119,17 +120,18 @@ export function DesktopStatus({ account }: { account: string | null }) {
     .map(([title, ids]) => [title, ids.flatMap(id => shown.filter(row => row.id === id))] as const).filter(([, list]) => list.length);
   const open = shown.find(row => row.id === picked) ?? attention[0] ?? shown[0];
   return <div className="jv jv-page jv-status-page">
-    <header className="jv-pagehead"><h1>Service status</h1>
+    <header className={"jv-pagehead" + (read.loading && report ? refreshLine : "")}><h1>Service status</h1>
       {report && <Fresh state={read.error ? "failed" : attention.length ? "partial" : undefined}>{read.error ? "Couldn't refresh · showing " + clock(report.checkedAt) : "Checked " + clock(report.checkedAt) + " · " + (rows.length - attention.length) + " of " + rows.length + " healthy"}</Fresh>}
-      {read.loading && report && <span className="jv-sub" role="status">Checking services…</span>}
       <span className="jv-grow" />
       <div className="jv-seg" role="group" aria-label="Show"><button type="button" aria-pressed={!issues} onClick={() => setIssues(false)}>All services</button><button type="button" aria-pressed={issues} onClick={() => setIssues(true)}>Needs attention</button></div>
       <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh service status" data-tip="Refresh" data-tip-side="bottom" onClick={read.refresh}><ArrowClockwise size={16} aria-hidden="true" /></button>
     </header>
-    {!report ? <section className="jv-panel jv-status-state">{read.error ? <Failed what="service status" error={read.error} retry={read.refresh} /> : <Loading rows={5} />}</section> : <>
+    {!report ? read.error ? <section className="jv-panel jv-status-state"><Failed what="service status" error={read.error} retry={read.refresh} /></section>
+      // The page in outline: the services at the left, the one that is open at the right.
+      : <div className="jv-status-main"><section className="jv-panel jv-status-list"><Loading rows={7} /></section><section className="jv-panel jv-status-detail"><Loading shape="text" rows={6} /></section></div> : <>
       {read.error && <p className="jv-status-note" role="alert">{read.error}</p>}
       {!open ? <section className="jv-panel jv-status-state"><Empty icon={<CheckCircle aria-hidden="true" />} title="All services are healthy">Nothing needs attention.</Empty></section>
-        : <div className="jv-status-main">
+        : <div className={"jv-status-main" + (read.loading ? refreshDim : "")}>
           <section className="jv-panel jv-status-list" aria-label="Services"><div className="jv-panel__body jv-panel__body--flush jv-scroll">
             {grouped.map(([title, list]) => <Fragment key={title}><div className="jv-menu-head">{title}</div>
               {list.map(row => <button type="button" key={row.id} className={"jv-status-row" + (row.id === open.id ? " is-selected" : "")} aria-current={row.id === open.id || undefined} onClick={() => setPicked(row.id)}>

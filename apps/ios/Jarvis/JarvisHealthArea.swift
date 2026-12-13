@@ -3,110 +3,10 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-enum JarvisHealthFailure: Error, Equatable {
-    case offline
-    case denied
-    case unavailable
-    case failed
-
-    init(_ error: Error) {
-        if let failure = error as? JarvisHealthFailure {
-            self = failure
-        } else if let error = error as? JarvisClientError {
-            switch error {
-            case .networkFailure, .timedOut, .serviceUnavailable, .rateLimited:
-                self = .offline
-            case .notOwner:
-                self = .denied
-            case .httpStatus(404):
-                self = .unavailable
-            default:
-                self = .failed
-            }
-        } else {
-            self = .failed
-        }
-    }
-
-    func title(language: JarvisAppLanguage) -> String {
-        switch self {
-        case .offline: JarvisHealthLocalization.string(.offline, language: language)
-        case .denied: JarvisHealthLocalization.string(.accessDenied, language: language)
-        case .unavailable: JarvisHealthLocalization.string(.unavailable, language: language)
-        case .failed: JarvisHealthLocalization.string(.loadFailed, language: language)
-        }
-    }
-}
-
-enum JarvisHealthReadState: Equatable {
-    case loading
-    case available
-    case empty
-    case notServed
-    case offline
-    case failed
-}
-
 /// How one dashboard pass reads: `cacheOnly` paints cached data without any request, `force` refreshes everything.
 struct JarvisHealthLoadMode {
     var cacheOnly = false
     var force = false
-}
-
-struct JarvisHealthRead {
-    var state: JarvisHealthReadState
-    var items: [[String: JSONValue]] = []
-    var hasMore = false
-    var failure: JarvisHealthFailure?
-    var updatedAt: String?
-    var isStale = false
-
-    static var loading: Self { Self(state: .loading) }
-    static var notServed: Self { Self(state: .notServed) }
-
-    init(_ stored: JarvisHealthStoredRead) {
-        items = stored.items
-        hasMore = stored.hasMore
-        updatedAt = Self.latestTimestamp(stored.freshness)
-        state = items.isEmpty ? .empty : .available
-    }
-
-    init(error: Error, previous: JarvisHealthRead?) {
-        let failure = JarvisHealthFailure(error)
-        if let previous, previous.state == .available || previous.state == .empty {
-            state = previous.state
-            items = previous.items
-            hasMore = previous.hasMore
-            updatedAt = previous.updatedAt
-            isStale = true
-        } else {
-            state = failure == .offline ? .offline : .failed
-        }
-        self.failure = failure
-    }
-
-    /// A read that holds the given rows; the debug fixtures build their data with it.
-    init(items: [[String: JSONValue]], hasMore: Bool = false, updatedAt: String? = nil) {
-        self.items = items
-        self.hasMore = hasMore
-        self.updatedAt = updatedAt
-        state = items.isEmpty ? .empty : .available
-    }
-
-    private init(state: JarvisHealthReadState) {
-        self.state = state
-    }
-
-    private static func latestTimestamp(_ values: [String: JSONValue]?) -> String? {
-        guard let values else { return nil }
-        return [
-            values["latestReturnedRecordUpdatedAt"]?.stringValue,
-            values["sourceProcessedCommittedAt"]?.stringValue,
-            values["observedAt"]?.stringValue,
-        ]
-        .compactMap { $0 }
-        .max()
-    }
 }
 
 struct JarvisHealthMetricSeries {
@@ -136,8 +36,30 @@ struct JarvisHealthDashboardData {
     var budgetFailure: JarvisHealthFailure?
     var trainingTargetFailure: JarvisHealthFailure?
     var nutritionTargetFailure: JarvisHealthFailure?
+    /// The first pass of a load has not finished: no targets or budget yet. Cards then draw the shared placeholder.
     var loading = true
     var failure: JarvisHealthFailure?
+
+    static let readKeyPaths: [WritableKeyPath<JarvisHealthDashboardData, JarvisHealthRead>] = [
+        \.workouts, \.steps, \.activeEnergy, \.exerciseTime, \.nutritionDays, \.sleep, \.metricCatalog, \.sync,
+    ]
+
+    /// A read of this load has not answered yet. That is loading, never a failure.
+    var hasReadInFlight: Bool {
+        Self.readKeyPaths.contains { self[keyPath: $0].state == .loading } || bodyMetrics.contains { $0.read.state == .loading }
+    }
+
+    /// A new network pass starts: every row on screen is from the cache or an earlier load until this one replaces it.
+    mutating func markAwaitingRefresh() {
+        for keyPath in Self.readKeyPaths where !self[keyPath: keyPath].items.isEmpty {
+            self[keyPath: keyPath].awaitingRefresh = true
+        }
+        bodyMetrics = bodyMetrics.map { series in
+            var read = series.read
+            if !read.items.isEmpty { read.awaitingRefresh = true }
+            return JarvisHealthMetricSeries(metricName: series.metricName, title: series.title, read: read)
+        }
+    }
 
     var hasFailure: Bool {
         failure != nil || trainingTargetFailure != nil || nutritionTargetFailure != nil || budgetFailure != nil ||
@@ -303,8 +225,6 @@ struct JarvisHealthArea: View {
         JarvisHealthPeriod.make(periodPreset, now: now)
     }
 
-    // Body measurements are intermittent: Today must not hide a valid recent weight.
-    private var bodyPeriod: JarvisHealthPeriod { JarvisHealthPeriod.make(.thirtyDays, now: now) }
 
     private var currentDashboard: JarvisHealthDashboardData {
         guard dashboardPeriod == period, let dashboard else {
@@ -647,11 +567,11 @@ struct JarvisHealthArea: View {
         if let savedRead { savedWorkouts = savedRead }
     }
 
-    /// The first day any session of Health's 26 calendar weeks can have: 25 weeks before the current one starts, and
-    /// that is at most 181 days back, which one `days=182` read covers.
+    /// The first day any session of the Training tab's longest period (52 calendar weeks) can have: 51 weeks before
+    /// the current one starts, and that is at most 363 days back, which one `days=365` read covers.
     private var trainingWindowStart: Date {
         let calendar = JarvisHealthSyncWindow.calendar
-        return calendar.date(byAdding: .day, value: -181, to: calendar.startOfDay(for: now)) ?? now
+        return calendar.date(byAdding: .day, value: -363, to: calendar.startOfDay(for: now)) ?? now
     }
 
     /// The first day from which saved workouts (their muscle groups, edit and delete) are all here, or nil when the
@@ -864,6 +784,8 @@ struct JarvisHealthArea: View {
         !Task.isCancelled && dashboardLoadID == loadID && period == selectedPeriod
     }
 
+    /// One pass. The targets and today's budget come first and end the first-paint placeholder; the reads run beside
+    /// them, each history showing its short range before its year (see `publishHistory`).
     @MainActor
     private func buildDashboard(mode: JarvisHealthLoadMode, period selectedPeriod: JarvisHealthPeriod, loadID: UUID) async {
         guard let client else {
@@ -873,13 +795,14 @@ struct JarvisHealthArea: View {
             return
         }
 
+        async let reads: Void = loadDashboardReads(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
         async let training: Void = loadTrainingTargets(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
         async let nutrition: Void = loadNutritionTargets(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
         async let budget: Void = loadTodayBudget(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
-        await loadDashboardReads(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
         _ = await (training, nutrition, budget)
-        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
-        dashboard?.loading = false
+        // A cache-only pass may have found nothing, so only an answer from the network ends the placeholder.
+        if !mode.cacheOnly, ownsDashboardLoad(loadID, period: selectedPeriod) { dashboard?.loading = false }
+        await reads
     }
 
     @MainActor
@@ -898,36 +821,34 @@ struct JarvisHealthArea: View {
             return
         }
         dashboard?.capabilities = capabilities
+        if !mode.cacheOnly { dashboard?.markAwaitingRefresh() }
 
-        async let workouts: Void = publishRead(
-            \.workouts, source: .workouts, queryPeriod: historyPeriod, limit: 500,
+        async let workouts: Void = publishWorkouts(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
+        async let steps: Void = publishHistory(
+            \.steps, source: .metrics, metric: "step_count", limit: 500,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
-        async let steps: Void = publishRead(
-            \.steps, source: .metrics, queryPeriod: historyPeriod, metric: "step_count", limit: 500,
-            client: client, mode: mode, period: selectedPeriod, loadID: loadID
-        )
-        async let energy: Void = publishRead(
+        async let energy = publishRead(
             \.activeEnergy, source: .metrics, queryPeriod: selectedPeriod, metric: "active_energy_burned", limit: 100,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
-        async let exercise: Void = publishRead(
+        async let exercise = publishRead(
             \.exerciseTime, source: .metrics, queryPeriod: selectedPeriod, metric: "apple_exercise_time", limit: 100,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
-        async let nutrition: Void = publishRead(
-            \.nutritionDays, source: .nutritionDays, queryPeriod: historyPeriod, limit: 400,
+        async let nutrition: Void = publishHistory(
+            \.nutritionDays, source: .nutritionDays, limit: 400,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
-        async let sleep: Void = publishRead(
-            \.sleep, source: .sleep, queryPeriod: bodyPeriod, limit: 500,
+        async let sleep: Void = publishHistory(
+            \.sleep, source: .sleep, limit: 500,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
-        async let catalog: Void = publishRead(
-            \.metricCatalog, source: .metricCatalog, queryPeriod: bodyPeriod, limit: 500,
+        async let catalog: Void = publishHistory(
+            \.metricCatalog, source: .metricCatalog, limit: 500,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
-        async let sync: Void = publishRead(
+        async let sync = publishRead(
             \.sync, source: .sync, queryPeriod: nil, limit: nil,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
@@ -970,20 +891,22 @@ struct JarvisHealthArea: View {
         dashboard?.nutritionTargetFailure = result.failure
     }
 
+    /// Reads one source over one period and shows the answer. Returns false when this load no longer owns the page.
     @MainActor
+    @discardableResult
     private func publishRead(
         _ keyPath: WritableKeyPath<JarvisHealthDashboardData, JarvisHealthRead>,
         source: JarvisHealthSource, queryPeriod: JarvisHealthPeriod?, metric: String? = nil, limit: Int?,
         client: JarvisHealthClient, mode: JarvisHealthLoadMode, period selectedPeriod: JarvisHealthPeriod, loadID: UUID
-    ) async {
-        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
+    ) async -> Bool {
+        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return false }
         let result = await read(
             source, period: queryPeriod, metric: metric, limit: limit,
             capabilities: dashboard?.capabilities, previous: dashboard?[keyPath: keyPath], client: client, mode: mode
         )
-        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
+        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return false }
         dashboard?[keyPath: keyPath] = result
-        if source == .metrics, metric == "active_energy_burned" || metric == "apple_exercise_time",
+        if keyPath == \JarvisHealthDashboardData.activeEnergy || keyPath == \JarvisHealthDashboardData.exerciseTime,
            var data = dashboard {
             data.activityNow = now
             data.dailyActivity = .server(rows: data.activeEnergy.items + data.exerciseTime.items, fetchedAt: now)
@@ -991,25 +914,133 @@ struct JarvisHealthArea: View {
                 || data.activeEnergy.failure != nil || data.exerciseTime.failure != nil
             dashboard = data
         }
-        if source == .metricCatalog {
-            await loadBodyMetrics(
-                catalog: result, period: bodyPeriod, capabilities: dashboard?.capabilities,
-                client: client, mode: mode, selectedPeriod: selectedPeriod, loadID: loadID
-            )
+        return true
+    }
+
+    /// A year-long history in two steps, so the Overview is right before the year has arrived. When nothing is on
+    /// screen yet, the short range (what the Overview and the 13-week periods show) is read and shown first; the year
+    /// follows and replaces it. Cached rows already on screen stay, dimmed, until their year read lands. A year read
+    /// that fails never removes short rows read in this load: they stay, current, and the read counts as partial.
+    @MainActor
+    private func publishHistory(
+        _ keyPath: WritableKeyPath<JarvisHealthDashboardData, JarvisHealthRead>,
+        source: JarvisHealthSource, metric: String? = nil, limit: Int,
+        client: JarvisHealthClient, mode: JarvisHealthLoadMode, period selectedPeriod: JarvisHealthPeriod, loadID: UUID
+    ) async {
+        let isCatalog = keyPath == \JarvisHealthDashboardData.metricCatalog
+        func publish(_ range: JarvisHealthPeriod) async -> Bool {
+            guard await publishRead(
+                keyPath, source: source, queryPeriod: range, metric: metric, limit: limit,
+                client: client, mode: mode, period: selectedPeriod, loadID: loadID
+            ) else { return false }
+            if isCatalog { await loadBodyMetrics(period: range, client: client, mode: mode, selectedPeriod: selectedPeriod, loadID: loadID) }
+            return ownsDashboardLoad(loadID, period: selectedPeriod)
+        }
+        func onScreen() -> JarvisHealthRead? { dashboard?[keyPath: keyPath] }
+
+        if mode.cacheOnly {
+            // The cached year, else the cached short range: whatever the phone already holds, at once.
+            guard await publish(historyPeriod) else { return }
+            if onScreen()?.items.isEmpty != false { _ = await publish(shortPeriod) }
+            return
+        }
+        var shortRows: [[String: JSONValue]]?
+        if onScreen()?.items.isEmpty != false {
+            guard await publish(shortPeriod) else { return }
+            if let read = onScreen(), read.failure == nil, !read.items.isEmpty { shortRows = read.items }
+        }
+        guard await publish(historyPeriod) else { return }
+        if let shortRows, var read = onScreen(), read.failure != nil, read.items == shortRows {
+            read.isStale = false
+            dashboard?[keyPath: keyPath] = read
         }
     }
 
+    /// Workout history is served oldest first, one page per read, so a single year-long read could stop before the
+    /// newest sessions. The short range (the Overview's weeks) and the rest of the year are read separately, each with
+    /// its own page, and joined. With nothing on screen the recent part comes first and shows at once. When the recent
+    /// part fails, the rows already on screen stay, marked stale, or the read is a failure: never a year whose recent
+    /// weeks look empty.
+    @MainActor
+    private func publishWorkouts(
+        client: JarvisHealthClient, mode: JarvisHealthLoadMode, period selectedPeriod: JarvisHealthPeriod, loadID: UUID
+    ) async {
+        let history = historyPeriod
+        let recent = shortPeriod
+        guard recent.startDate > history.startDate,
+              let olderEnd = JarvisHealthDays.adding(-1, to: recent.startDate),
+              let older = JarvisHealthPeriod(startDate: history.startDate, endDate: olderEnd) else {
+            await publishRead(
+                \.workouts, source: .workouts, queryPeriod: history, limit: 500,
+                client: client, mode: mode, period: selectedPeriod, loadID: loadID
+            )
+            return
+        }
+        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
+        let shown = dashboard?.workouts
+        let capabilities = dashboard?.capabilities
+        func part(_ range: JarvisHealthPeriod) async -> JarvisHealthRead {
+            await read(.workouts, period: range, limit: 500, capabilities: capabilities, previous: nil, client: client, mode: mode)
+        }
+        let newest: JarvisHealthRead
+        let olderRead: JarvisHealthRead
+        if shown?.items.isEmpty != false {
+            newest = await part(recent)
+            guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
+            if newest.state != .loading {
+                dashboard?.workouts = JarvisHealthRead.joined(newest: newest, older: .loading, previous: shown)
+            }
+            olderRead = await part(older)
+        } else {
+            async let newestPart = read(
+                .workouts, period: recent, limit: 500, capabilities: capabilities, previous: nil, client: client, mode: mode
+            )
+            async let olderPart = read(
+                .workouts, period: older, limit: 500, capabilities: capabilities, previous: nil, client: client, mode: mode
+            )
+            let parts = await (newestPart, olderPart)
+            newest = parts.0
+            olderRead = parts.1
+        }
+        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
+        let result = JarvisHealthRead.joined(newest: newest, older: olderRead, previous: shown)
+        // Neither part answered (a cache-only pass that found nothing): what is on screen stays.
+        if result.state == .loading, result.items.isEmpty { return }
+        dashboard?.workouts = result
+    }
+
     private func finishUnavailableReads(_ failure: JarvisHealthFailure) {
-        let keyPaths: [WritableKeyPath<JarvisHealthDashboardData, JarvisHealthRead>] = [
-            \.workouts, \.steps, \.activeEnergy, \.exerciseTime, \.nutritionDays, \.sleep, \.metricCatalog, \.sync,
-        ]
-        for keyPath in keyPaths where dashboard?[keyPath: keyPath].state == .loading {
+        for keyPath in JarvisHealthDashboardData.readKeyPaths where dashboard?[keyPath: keyPath].state == .loading {
             dashboard?[keyPath: keyPath] = JarvisHealthRead(error: failure, previous: nil)
         }
     }
 
+    /// How often a read whose result the repository dropped is asked again.
+    private static let answerAttempts = 3
+
+    /// One repository read that tells a dropped result from a failure. A refresh whose cache entry was invalidated
+    /// while it ran (an Apple Health or scale upload, a saved workout) is superseded: its result was dropped and any
+    /// value is the one cached before the change, so it is asked again to read the changed data. A read that still
+    /// has no answer after that keeps what is on screen (or stays loading): nothing failed. A cancelled read is never
+    /// a failure. A cache-only pass never makes a request.
+    private func answer<Value: Codable & Sendable & Equatable>(
+        from repository: JarvisRepository<Value>, mode: JarvisHealthLoadMode
+    ) async -> JarvisHealthAnswer<Value> {
+        if mode.cacheOnly { return JarvisHealthAnswer(value: await repository.cachedValue(), error: nil) }
+        var outcome = JarvisHealthAnswer<Value>.pending
+        for _ in 0..<Self.answerAttempts {
+            let result = await repository.resolve(force: mode.force)
+            if Task.isCancelled { return .pending }
+            outcome = JarvisHealthAnswer(value: result.value, error: result.error)
+            if result.superseded { continue }
+            if case .pending = outcome { continue }
+            return outcome
+        }
+        return outcome
+    }
+
     /// One cached read: the value (cached or fresh) and, when the refresh failed, the failure beside it. A
-    /// cache-only pass never reports a failure.
+    /// cache-only pass and a cancelled read never report a failure.
     private func resolved<Value: Codable & Sendable & Equatable>(
         _ kind: JarvisRepositoryKind,
         scope: String,
@@ -1017,11 +1048,11 @@ struct JarvisHealthArea: View {
         fetch: @escaping JarvisRepository<Value>.Fetch
     ) async -> (value: Value?, failure: JarvisHealthFailure?) {
         let repository = await JarvisAppCache.repository(kind, scope: scope, fetch: fetch)
-        let result = await repository.resolve(cacheOnly: mode.cacheOnly, force: mode.force)
-        if let error = result.error, !(error is CancellationError) {
-            return (result.value, JarvisHealthFailure(error))
+        switch await answer(from: repository, mode: mode) {
+        case .value(let value, let failure): return (value, failure)
+        case .failed(let failure): return (nil, failure)
+        case .pending: return (nil, nil)
         }
-        return (result.value, nil)
     }
 
     private func read(
@@ -1037,48 +1068,36 @@ struct JarvisHealthArea: View {
         guard capabilities?.availableSources.contains(source.rawValue) == true else {
             return .notServed
         }
+        let query: JarvisHealthQuery
         do {
-            let query = try JarvisHealthQuery(
-                source: source,
-                period: period,
-                metric: metric,
-                limit: limit
-            )
-            let scope = [
-                "read", source.rawValue, period?.startDate ?? "-", period?.endDate ?? "-", metric ?? "-",
-            ].joined(separator: ":")
-            let repository: JarvisRepository<JarvisHealthStoredRead> = await JarvisAppCache.repository(
-                .health, scope: scope
-            ) { _ in try await client.fetchStoredRead(query) }
-            let result = await repository.resolve(cacheOnly: mode.cacheOnly, force: mode.force)
-            if Task.isCancelled { return previous ?? .loading }
-            if let stored = result.value {
-                var read = JarvisHealthRead(stored)
-                if let error = result.error {
-                    read.failure = JarvisHealthFailure(error)
-                    read.isStale = true
-                }
-                return read
-            }
-            if mode.cacheOnly { return previous ?? .loading }
-            return JarvisHealthRead(error: result.error ?? JarvisClientError.networkFailure, previous: previous)
-        } catch is CancellationError {
-            return previous ?? .loading
+            query = try JarvisHealthQuery(source: source, period: period, metric: metric, limit: limit)
         } catch {
             return JarvisHealthRead(error: error, previous: previous)
         }
+        let scope = [
+            "read", source.rawValue, period?.startDate ?? "-", period?.endDate ?? "-", metric ?? "-",
+        ].joined(separator: ":")
+        let repository: JarvisRepository<JarvisHealthStoredRead> = await JarvisAppCache.repository(
+            .health, scope: scope
+        ) { _ in try await client.fetchStoredRead(query) }
+        let reply = await answer(from: repository, mode: mode)
+        if Task.isCancelled { return .pending(previous: previous) }
+        return JarvisHealthRead.answered(reply, previous: previous) ?? .pending(previous: previous)
     }
 
+    /// The body series the catalogue lists, read over `period`. A series already on screen keeps its rows until its
+    /// own read answers.
     @MainActor
     private func loadBodyMetrics(
-        catalog: JarvisHealthRead,
         period: JarvisHealthPeriod,
-        capabilities: JarvisHealthCapabilities?,
         client: JarvisHealthClient,
         mode: JarvisHealthLoadMode,
         selectedPeriod: JarvisHealthPeriod,
         loadID: UUID
     ) async {
+        guard ownsDashboardLoad(loadID, period: selectedPeriod), let catalog = dashboard?.metricCatalog else { return }
+        if catalog.state == .loading || (catalog.failure != nil && catalog.items.isEmpty) { return }
+        let capabilities = dashboard?.capabilities
         let definitions: [(JarvisHealthLogic.BodyMetric, JarvisHealthLocalizationKey)] = [
             (.weight, .weight), (.fatPercent, .bodyFat), (.leanMass, .leanMass),
         ]
@@ -1090,8 +1109,6 @@ struct JarvisHealthArea: View {
             let old = dashboard?.bodyMetrics.first { $0.metricName == metricName }?.read
             metrics.append(JarvisHealthMetricSeries(metricName: metricName, title: title, read: old ?? .loading))
         }
-        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
-        if catalog.state == .loading || (catalog.failure != nil && catalog.items.isEmpty) { return }
         dashboard?.bodyMetrics = metrics
         await withTaskGroup(of: Void.self) { group in
             for metric in metrics {
@@ -1105,20 +1122,30 @@ struct JarvisHealthArea: View {
                     )
                     guard ownsDashboardLoad(loadID, period: selectedPeriod),
                           let index = dashboard?.bodyMetrics.firstIndex(where: { $0.metricName == name }) else { return }
+                    let shown = dashboard?.bodyMetrics[index].read
+                    // A cache-only miss on the year must not hide the series' short rows.
+                    if mode.cacheOnly, result.items.isEmpty, shown?.items.isEmpty == false { return }
                     dashboard?.bodyMetrics[index] = JarvisHealthMetricSeries(metricName: name, title: metric.title, read: result)
                 }
             }
         }
     }
 
-    /// The Training and Steps tabs look back half a year, so those reads reach that far whatever the dashboard period.
+    /// Every tab's period menu reaches back a year (365 days, today included; `/health/query` allows 366), so the
+    /// workouts, steps, sleep, nutrition and body reads cover that whatever the dashboard period.
     private var historyPeriod: JarvisHealthPeriod {
         let end = period.endDate
-        guard let start = JarvisHealthDays.adding(-181, to: end),
+        guard let start = JarvisHealthDays.adding(-364, to: end),
               let window = JarvisHealthPeriod(startDate: start, endDate: end) else { return period }
         return window
     }
 
-
-
+    /// The short range read first: 13 weeks ending today (91 days), which holds the Overview's week and its 12-week
+    /// body cards and every period but 52 weeks, so those are right before the year arrives.
+    private var shortPeriod: JarvisHealthPeriod {
+        let end = period.endDate
+        guard let start = JarvisHealthDays.adding(-90, to: end),
+              let window = JarvisHealthPeriod(startDate: start, endDate: end) else { return period }
+        return window
+    }
 }

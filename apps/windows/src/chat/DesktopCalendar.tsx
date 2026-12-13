@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent, type PointerEvent } from "react";
-import { ArrowsClockwise, CalendarBlank, CaretLeft, CaretRight, CheckCircle, Clock, MagnifyingGlass, MagnifyingGlassMinus, MagnifyingGlassPlus, MapPin, PencilSimple, Plus, X } from "@phosphor-icons/react";
+import { ArrowsClockwise, CalendarBlank, CaretLeft, CaretRight, CheckCircle, Clock, MagnifyingGlass, MagnifyingGlassMinus, MagnifyingGlassPlus, MapPin, PencilSimple, Plus, WarningCircle, X } from "@phosphor-icons/react";
 import type { Library } from "../library/useLibrary";
 import { previewCalendar, replacePreviewCalendar, type CalendarEntry as Entry } from "./calendar-data";
 import { online } from "../ui/connectivity";
@@ -45,6 +45,11 @@ function when(event: Entry) {
   return fmt(first, day) + " · " + clock(event.start) + " – " + (first === last ? "" : fmt(last, day) + " ") + clock(event.end);
 }
 
+/** Whether the server knows the work calendar choice: it has sent it on an event. Until then a new event offers no switch,
+ *  so a server that does not know the field is never sent it. */
+const mirrorSeen = "jarvis.windows.work-mirror.seen.v1";
+function serverKnowsMirror() { try { return localStorage.getItem(mirrorSeen) === "1"; } catch { return false; } }
+
 /** The events of one period. A reload of the same period keeps what is shown until the new answer arrives. */
 function useEvents(account: string | null, from: string, to: string, version: number): Read {
   const api = window.jarvisWindow, key = (account ?? "") + from + to;
@@ -56,6 +61,7 @@ function useEvents(account: string | null, from: string, to: string, version: nu
     setState(previous => ({ key, events: previous.key === key ? previous.events : [], loading: true, error: "", truncated: previous.key === key && previous.truncated }));
     api.workspace<{ events: Entry[]; truncated?: boolean }>("calendar", { from: at(from).toISOString(), to: at(to).toISOString() }).then(data => {
       if (!Array.isArray(data?.events)) throw new Error("Jarvis returned an incomplete calendar. Refresh to try again.");
+      if (data.events.some(e => typeof e.workMirror === "boolean")) try { localStorage.setItem(mirrorSeen, "1"); } catch { /* Asked again next read. */ }
       if (active) setState({ key, events: data.events, loading: false, error: "", truncated: !!data.truncated });
     }).catch(e => { if (active) setState({ key, events: [], loading: false, error: e instanceof Error ? e.message : "Could not load the calendar.", truncated: false }); });
     return () => { active = false; };
@@ -67,10 +73,37 @@ function useEvents(account: string | null, from: string, to: string, version: nu
 export function useEventEditor(account: string | null, selected: string) {
   const api = window.jarvisWindow;
   const { draft, initial, begin, setDraft, busy, setBusy, error, setError, revision, snapshot, accepted, pending, syncingId, enqueue, update } = useEventDraft();
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false), [quiet, setQuiet] = useState(false);
+  // A work calendar is set up when Settings has its address; the address itself is never shown here.
+  const workCalendar = useRef(false);
+  useEffect(() => {
+    workCalendar.current = false;
+    if (!api || !account) return;
+    let active = true;
+    api.workspace<{ settings?: { calendar?: { workMirrorEmail?: unknown } } }>("settings", {}).then(data => {
+      const address = data?.settings?.calendar?.workMirrorEmail;
+      if (active) workCalendar.current = typeof address === "string" && address.trim() !== "";
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [api, account]);
+  const [refused, setRefused] = useState<{ subject: string; message: string } | null>(null);
+  /** A change made on the calendar itself, a move or a new length: saved at once, without the dialog. When the save is
+   *  refused the event stays where it was and the page says why. */
+  function saveNow(next: Parameters<typeof begin>[0]) { setError(""); setRefused(null); setConfirmDelete(false); setQuiet(true); begin(next, true); }
+  useEffect(() => {
+    if (!quiet) return;
+    if (!draft) setQuiet(false);
+    else if (error) { setRefused({ subject: draft.subject, message: error }); setError(""); setDraft(null); setQuiet(false); }
+    else if (!busy) void commit();
+  }, [quiet, draft, error, busy]);
+  useEffect(() => { if (!refused) return; const timer = window.setTimeout(() => setRefused(null), 12000); return () => window.clearTimeout(timer); }, [refused]);
+  const notice = refused && <p className="jv-calalert" role="alert"><WarningCircle size={16} aria-hidden="true" /><span><b>“{refused.subject}” was not changed.</b> {refused.message}</span>
+    <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Dismiss" onClick={() => setRefused(null)}><X size={14} aria-hidden="true" /></button></p>;
   function create(slot?: { start: string; end: string; allDay?: boolean }) {
     setError(""); setConfirmDelete(false);
-    begin({ id: newId(), subject: "", start: slot?.start ?? selected + "T09:00", end: slot?.end ?? selected + "T10:00", allDay: slot?.allDay ?? false, fresh: true });
+    begin({ id: newId(), subject: "", start: slot?.start ?? selected + "T09:00", end: slot?.end ?? selected + "T10:00", allDay: slot?.allDay ?? false, fresh: true,
+      // A new event goes to the work calendar unless the owner turns it off, as the server does by itself.
+      ...(workCalendar.current && serverKnowsMirror() ? { workMirror: true } : {}) });
   }
   function open(e: Entry) {
     setError(""); setConfirmDelete(false);
@@ -113,13 +146,13 @@ export function useEventEditor(account: string | null, selected: string) {
       </button>)}
     </div>
   </section>;
-  const editor = draft && <EventDialog draft={draft} initial={initial} change={setDraft} busy={busy} error={error} confirming={confirmDelete}
+  const editor = draft && !quiet && <EventDialog draft={draft} initial={initial} change={setDraft} busy={busy} error={error} confirming={confirmDelete}
     review={pending.some(item => item.draft.id === draft.id && !!item.review)}
     save={() => void commit()} discard={() => { setError(""); setConfirmDelete(false); setDraft(null); }}
     remove={() => { if (confirmDelete) void commit(true); else setConfirmDelete(true); }}
     duplicate={() => { const next = copy(); if (next) { setConfirmDelete(false); begin(next, true); } }}
     keepAsNew={() => { const next = copy(); if (next) update({ draft: next, initial: null, pending: pending.filter(item => item.draft.id !== draft.id), error: "" }); }} />;
-  return { draft, begin, setConfirmDelete, busy, create, open, editor, queue, revision };
+  return { draft, begin, saveNow, setConfirmDelete, busy, create, open, editor, queue, notice, revision };
 }
 
 /** Calendar: the personal calendar as day, week, month and agenda, with the day's tasks from Jarvis beside the events.
@@ -134,6 +167,8 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
   const { draft, busy } = editor;
   const scroller = useRef<HTMLDivElement>(null);
   const dragged = useRef<{ item: Entry; from: string; grab: number } | null>(null);
+  // While an event is dragged: which one, and on the hour grid the slot it would land in (in quarter hours from midnight).
+  const [dragging, setDragging] = useState("");
   useEffect(() => { const timer = setInterval(() => setNow(new Date()), 30000); return () => clearInterval(timer); }, []);
   useEffect(() => { setMonth(selected.slice(0, 7)); }, [selected]);
   const [hour, setHour] = useState(savedZoom), keep = useRef<number | null>(null);
@@ -211,36 +246,39 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
       onPointerCancel: () => setMarked(null),
     };
   }
-  // Dragging the top or bottom edge of an event changes its start or end, to the quarter hour. Letting go opens the editor with the new time, like a move.
+  // Dragging the top or bottom edge of an event changes its start or end, to the quarter hour. Letting go saves it at once, like a move.
   const [sizing, setSizing] = useState<{ id: string; day: string; a: number; b: number } | null>(null);
   const resized = useRef(0);
+  const dateAt = at;
   function edgeProps(item: Entry, day: string, from: number, length: number, edge: "a" | "b") {
     const a = Math.round(from * 4), b = Math.round((from + length) * 4);
-    const quarterIn = (e: PointerEvent<HTMLElement>) => { const box = e.currentTarget.closest(".jv-cal__day")!.getBoundingClientRect(); return Math.max(0, Math.min(96, Math.round((e.clientY - box.top) / box.height * 96))); };
     return {
       className: "jv-ev__edge jv-ev__edge--" + edge, "aria-hidden": true,
+      // The drag is followed on the window, so it keeps going when the pointer leaves the thin edge or the event is drawn again.
       onPointerDown: (e: PointerEvent<HTMLElement>) => {
         if (e.button !== 0 || locked || busy || draft) return;
         e.stopPropagation(); e.preventDefault();
-        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* The edge still follows the pointer while it stays over it. */ }
-        setSizing({ id: item.id, day, a, b });
+        const column = e.currentTarget.closest<HTMLElement>(".jv-cal__day")!;
+        let now = { id: item.id, day, a, b };
+        setSizing(now);
+        const move = (at: globalThis.PointerEvent) => {
+          const box = column.getBoundingClientRect(), q = Math.max(0, Math.min(96, Math.round((at.clientY - box.top) / box.height * 96)));
+          const next = edge === "a" ? { ...now, a: Math.min(q, now.b - 1) } : { ...now, b: Math.max(q, now.a + 1) };
+          if (next.a !== now.a || next.b !== now.b) { now = next; setSizing(next); }
+        };
+        const end = (at: globalThis.PointerEvent) => {
+          window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", end); window.removeEventListener("pointercancel", end);
+          setSizing(null); resized.current = Date.now();
+          if (at.type === "pointercancel" || now.a === a && now.b === b) return;
+          const d = dateAt(day), stamp = (q: number) => q === 96 ? day + "T23:59" : fieldTime(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, q * 15));
+          setPicked(item.id); setSelected(day); editor.setConfirmDelete(false);
+          editor.saveNow({ ...item, start: now.a === a ? fieldTime(new Date(item.start)) : stamp(now.a), end: now.b === b ? fieldTime(new Date(item.end)) : stamp(now.b), original: item, fresh: false });
+        };
+        window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
       },
-      onPointerMove: (e: PointerEvent<HTMLElement>) => {
-        if (sizing?.id !== item.id || sizing.day !== day) return;
-        const q = quarterIn(e), next = edge === "a" ? { ...sizing, a: Math.min(q, sizing.b - 1) } : { ...sizing, b: Math.max(q, sizing.a + 1) };
-        if (next.a !== sizing.a || next.b !== sizing.b) setSizing(next);
-      },
-      onPointerUp: () => {
-        if (sizing?.id !== item.id || sizing.day !== day) return;
-        setSizing(null); resized.current = Date.now();
-        if (sizing.a === a && sizing.b === b) return;
-        const d = at(day), stamp = (q: number) => q === 96 ? day + "T23:59" : fieldTime(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, q * 15));
-        setPicked(item.id); setSelected(day); editor.setConfirmDelete(false);
-        editor.begin({ ...item, start: sizing.a === a ? fieldTime(new Date(item.start)) : stamp(sizing.a), end: sizing.b === b ? fieldTime(new Date(item.end)) : stamp(sizing.b), original: item, fresh: false }, true);
-      },
-      onPointerCancel: () => setSizing(null),
       // Without this the event itself would start to move.
       onMouseDown: (e: MouseEvent<HTMLElement>) => e.preventDefault(),
+      onDragStart: (e: DragEvent<HTMLElement>) => { e.preventDefault(); e.stopPropagation(); },
       onClick: (e: MouseEvent<HTMLElement>) => e.stopPropagation(),
       onDoubleClick: (e: MouseEvent<HTMLElement>) => e.stopPropagation(),
     };
@@ -253,34 +291,80 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
         dragged.current = { item, from, grab: e.clientY - e.currentTarget.getBoundingClientRect().top };
         e.dataTransfer.effectAllowed = "move";
         e.dataTransfer.setData("application/x-jarvis-calendar", "event");
+        // After the browser has taken its picture of the event, the event itself fades so the slot under it shows.
+        window.setTimeout(() => { if (dragged.current) setDragging(item.id); }, 0);
       },
-      onDragEnd: () => { dragged.current = null; setDropDate(""); },
+      onDragEnd: () => { dragged.current = null; setDropDate(""); setDragging(""); },
     };
   }
-  /** A day that takes a dragged event. On the hour grid the drop also sets the start time, to the quarter hour. */
-  function dropProps(day: string, timed = false) {
+  /** A day that takes an event dragged by the browser: an all-day bar, or an event in the month. It keeps the time of day. */
+  function dropProps(day: string) {
     return {
       "data-drop": day === dropDate || undefined,
-      onDragOver: (e: DragEvent<HTMLElement>) => { if (dragged.current) { e.preventDefault(); if (dropDate !== day) setDropDate(day); } },
-      onDragLeave: (e: DragEvent<HTMLElement>) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropDate(""); },
-      onDrop: (e: DragEvent<HTMLElement>) => {
-        e.preventDefault();
-        const drag = dragged.current, box = e.currentTarget.getBoundingClientRect();
-        const minutes = timed && drag && !drag.item.allDay ? Math.max(0, Math.min(1425, Math.round((e.clientY - drag.grab - box.top) / box.height * 96) * 15)) : null;
-        proposeMove(day, minutes);
+      onDragOver: (e: DragEvent<HTMLElement>) => {
+        if (!dragged.current) return;
+        e.preventDefault(); e.dataTransfer.dropEffect = "move";
+        if (dropDate !== day) setDropDate(day);
       },
+      onDragLeave: (e: DragEvent<HTMLElement>) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropDate(""); },
+      onDrop: (e: DragEvent<HTMLElement>) => { e.preventDefault(); proposeMove(day, null); },
     };
   }
-  /** A drop opens the editor with the new time, so the move is saved or discarded like any other edit. */
+  /** Holding a timed event on the hour grid and moving it: the event goes with the pointer, to the quarter hour and to
+   *  any day shown, and its time line says where it would start and end. A dashed outline stays where it came from.
+   *  Letting go saves it at once; Escape puts it back. The browser's own drag carries a still picture, so it is not used here. */
+  const [moving, setMoving] = useState<{ id: string; from: string; day: string; a: number; len: number; timed: boolean } | null>(null);
+  function moveProps(item: Entry, from: string, start: number, length: number) {
+    return {
+      onPointerDown: (e: PointerEvent<HTMLElement>) => {
+        if (e.button !== 0 || locked || busy || draft || item.readOnly) return;
+        const grid = e.currentTarget.closest<HTMLElement>(".jv-cal")!, scroll = scroller.current;
+        const column = e.currentTarget.closest<HTMLElement>(".jv-cal__day")!, box = column.getBoundingClientRect();
+        const len = Math.max(1, Math.round(length * 4)), grab = e.clientY - (box.top + start / 24 * box.height), x = e.clientX, y = e.clientY;
+        let now: typeof moving = null;
+        const place = (at: { clientX: number; clientY: number }) => {
+          const hit = document.elementsFromPoint(at.clientX, at.clientY).find(el => el instanceof HTMLElement && el.dataset.day) as HTMLElement | undefined;
+          if (!hit || !grid.parentElement?.contains(hit)) return now;
+          const day = hit.dataset.day!, timed = hit.classList.contains("jv-cal__day"), col = hit.getBoundingClientRect();
+          const a = timed ? Math.max(0, Math.min(96 - len, Math.round((at.clientY - grab - col.top) / col.height * 96))) : now?.a ?? Math.round(start * 4);
+          return { id: item.id, from, day, a, len, timed };
+        };
+        const follow = (at: globalThis.PointerEvent) => {
+          if (!now && Math.hypot(at.clientX - x, at.clientY - y) < 5) return;
+          // Near the top or bottom of the grid it scrolls, so a later or earlier hour can be reached.
+          if (scroll) { const s = scroll.getBoundingClientRect(); if (at.clientY > s.bottom - 36) scroll.scrollTop += 14; else if (at.clientY < s.top + 36) scroll.scrollTop -= 14; }
+          const next = place(at);
+          if (next && (next.day !== now?.day || next.a !== now?.a || next.timed !== now?.timed)) { now = next; setMoving(next); }
+        };
+        const stop = (at: Event) => {
+          window.removeEventListener("pointermove", follow); window.removeEventListener("pointerup", stop); window.removeEventListener("pointercancel", stop); window.removeEventListener("keydown", key, true);
+          const done = now; now = null; setMoving(null);
+          if (!done) return;
+          resized.current = Date.now();
+          if (at.type !== "pointerup") return;
+          const to = moved(item, from, done.day, done.timed ? done.a * 15 : null);
+          if (to.start === fieldTime(new Date(item.start))) return;
+          if (period !== "Agenda") setSelected(done.day);
+          setPicked(item.id); editor.setConfirmDelete(false);
+          editor.saveNow({ ...item, ...to, original: item, fresh: false });
+        };
+        const key = (k: KeyboardEvent) => { if (k.key === "Escape") { k.preventDefault(); stop(k); } };
+        window.addEventListener("pointermove", follow); window.addEventListener("pointerup", stop); window.addEventListener("pointercancel", stop); window.addEventListener("keydown", key, true);
+      },
+      // The browser's own drag would start too.
+      onDragStart: (e: DragEvent<HTMLElement>) => e.preventDefault(),
+    };
+  }
+  /** A drop saves the event at its new time at once, like a drag of its edge. A refused save leaves the event where it was and says why above the calendar. */
   function proposeMove(to: string, minutes: number | null) {
     const drag = dragged.current;
-    setDropDate(""); dragged.current = null;
+    setDropDate(""); setDragging(""); dragged.current = null;
     if (!drag || draft) return;
     const { item, from } = drag, next = moved(item, from, to, minutes);
     if (next.start === (item.allDay ? item.start.slice(0, 10) : fieldTime(new Date(item.start)))) return;
     if (period !== "Agenda") setSelected(to);
     setPicked(item.id); editor.setConfirmDelete(false);
-    editor.begin({ ...item, ...next, original: item, fresh: false }, true);
+    editor.saveNow({ ...item, ...next, original: item, fresh: false });
   }
 
   const first = days[0], last = days[days.length - 1];
@@ -301,7 +385,8 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
         {days.map(day => {
           const list = on(day), open = tasksOn(day).filter(t => !t.done).length, booked = list.reduce((sum, e) => sum + bookedMinutes(e, day), 0);
           return <button type="button" key={day} className={"jv-cal__dh calendar-day" + (day === today ? " is-today" : "")} aria-label={full(day)} aria-pressed={day === selected}
-            title={single ? undefined : "Double-click to open the day"} onClick={() => setSelected(day)} onDoubleClick={() => { if (!single) setPeriod("Day"); }} {...dropProps(day)}>
+            title={single ? undefined : "Double-click to open the day"} onClick={() => setSelected(day)} onDoubleClick={() => { if (!single) setPeriod("Day"); }} data-day={day}
+            {...dropProps(day)} data-drop={day === dropDate || (moving && !moving.timed && moving.day === day) || undefined}>
             <span>{fmt(day, { weekday: single ? "long" : "short" })}</span><b>{at(day).getDate()}</b>
             {single && <small>{list.length} {list.length === 1 ? "event" : "events"}{booked ? " · " + length(booked) + " booked" : ""}{open ? " · " + open + (open === 1 ? " task due" : " tasks due") : ""}</small>}
           </button>;
@@ -310,7 +395,7 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
         <div className="jv-cal__ad">
           {bars.map(e => {
             const from = Math.max(0, days.indexOf(e.start.slice(0, 10))), to = days.filter(day => day < e.end.slice(0, 10)).length - 1;
-            return <button type="button" key={e.id} className={"jv-adbar" + (e.id === picked ? " is-sel" : "")} style={{ gridColumn: (from + 1) + " / " + (to + 2) }} title={e.subject + " · " + when(e)}
+            return <button type="button" key={e.id} className={"jv-adbar" + (e.id === picked ? " is-sel" : "") + (dragging === e.id ? " is-dragging" : "")} style={{ gridColumn: (from + 1) + " / " + (to + 2) }} title={e.subject + " · " + when(e)}
               {...dragProps(e, e.start.slice(0, 10))} onClick={() => pick(e)} onDoubleClick={() => edit(e)}><span>{e.subject}</span></button>;
           })}
           {days.map((day, i) => { const open = tasksOn(day).filter(t => !t.done).length;
@@ -328,21 +413,26 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
           const due = tasksOn(day).filter(t => !t.done && /^\d\d:\d\d/.test(t.time)).map(t => ({ t, from: Number(t.time.slice(0, 2)) + Number(t.time.slice(3, 5)) / 60 }));
           // A short entry is drawn taller than its length, so it takes that room when the columns are shared out.
           const place = lanes([...timed.map(({ e, slot }) => ({ id: e.id, from: slot.from, to: slot.from + Math.max(slot.length, .4) })), ...due.map(({ t, from }) => ({ id: "task:" + t.id, from, to: from + .5 }))]);
-          return <div key={day} className={"jv-cal__day calendar-day" + (day === today ? " is-today" : "")} role="group" aria-label={full(day)}
-            {...dropProps(day, true)} {...spanProps(day)} onDoubleClick={e => createAt(day, e)}>
+          const carried = moving?.timed && moving.day === day ? visible.find(e => e.id === moving.id) : undefined;
+          return <div key={day} className={"jv-cal__day calendar-day" + (day === today ? " is-today" : "") + (moving ? " is-moving" : "")} role="group" aria-label={full(day)} data-day={day}
+            {...dropProps(day)} {...spanProps(day)} onDoubleClick={e => createAt(day, e)}>
             {marked?.day === day && marked.a !== marked.b && <div className="jv-cal__new" aria-hidden="true" style={vars({ "--s": Math.min(marked.a, marked.b) / 4, "--d": Math.abs(marked.b - marked.a) / 4 })}>
               {hhmm(Math.min(marked.a, marked.b))} – {hhmm(Math.max(marked.a, marked.b))}</div>}
             {timed.map(({ e, slot }) => { const lane = place.get(e.id);
               // Only an event that starts and ends on this day shows both of its real edges here.
               const whole = dayKey(new Date(e.start)) === day && (dayKey(new Date(e.end)) === day || slot.from + slot.length >= 24) && !locked;
               const size = sizing?.id === e.id && sizing.day === day ? sizing : null;
-              const drag = dragProps(e, day);
+              // The event being moved leaves its outline here, with the time it had.
+              if (moving?.id === e.id) return <div key={e.id} className="jv-ev is-origin" aria-hidden="true" style={vars({ "--s": slot.from, "--d": slot.length, "--c": lane?.lane ?? 0, "--n": lane?.lanes ?? 1 })}>
+                <small>{clock(e.start)} – {clock(e.end)}</small></div>;
               return <button type="button" key={e.id} className={eventClass(e, (slot.length <= .75 ? " is-short" : "") + (size ? " is-sizing" : ""))} title={e.subject + " · " + when(e)}
                 style={vars({ "--s": size ? size.a / 4 : slot.from, "--d": size ? (size.b - size.a) / 4 : slot.length, "--c": lane?.lane ?? 0, "--n": lane?.lanes ?? 1 })}
-                {...drag} draggable={drag.draggable && !sizing} onClick={() => { if (Date.now() - resized.current > 300) pick(e, day); }} onDoubleClick={() => edit(e)}>
+                {...moveProps(e, day, slot.from, slot.length)} draggable={false} onClick={() => { if (Date.now() - resized.current > 300) pick(e, day); }} onDoubleClick={() => edit(e)}>
                 {whole && <i {...edgeProps(e, day, slot.from, slot.length, "a")} />}
                 <span>{e.subject}</span><small>{size ? hhmm(size.a) + " – " + hhmm(size.b) : clock(e.start) + " – " + clock(e.end)}{single && e.location ? " · " + e.location : ""}</small>
                 {whole && <i {...edgeProps(e, day, slot.from, slot.length, "b")} />}</button>; })}
+            {carried && moving && <div className="jv-ev is-moving" aria-hidden="true" style={vars({ "--s": moving.a / 4, "--d": moving.len / 4, "--c": 0, "--n": 1 })}>
+              <span>{carried.subject}</span><small>{hhmm(moving.a)} – {hhmm(moving.a + moving.len)}</small></div>}
             {due.map(({ t, from }) => { const lane = place.get("task:" + t.id);
               return <button type="button" key={t.id} className="jv-ev is-tk is-short" title={"Task due " + t.time + ": " + t.title}
                 style={vars({ "--s": from, "--d": .5, "--c": lane?.lane ?? 0, "--n": lane?.lanes ?? 1 })} onClick={() => openTask(t.id)}>
@@ -465,7 +555,6 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
         <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Next period" onClick={() => move(1)}><CaretRight size={15} aria-hidden="true" /></button>
         <button type="button" className="jv-btn" onClick={() => setSelected(dayKey(new Date()))}>Today</button>
       </div>
-      {main.loading && <span className="jv-wait" role="status">Loading calendar…</span>}
       <span className="jv-grow" />
       {(period === "Day" || period === "Week") && <div className="jv-seg" role="group" aria-label="Zoom">
         <button type="button" aria-label="Zoom out: show more hours" title="Show more hours" disabled={hour === zooms[0]} onClick={() => zoom(-1)}><MagnifyingGlassMinus size={14} aria-hidden="true" /></button>
@@ -477,8 +566,9 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
       <button type="button" className="jv-btn" aria-label="New task on selected date" disabled={locked} onClick={() => createTask(selected)}><Plus size={15} aria-hidden="true" />Task</button>
       <button type="button" className="jv-btn jv-btn--primary" aria-label="New event" disabled={!!draft || locked} onClick={() => editor.create()}><Plus size={15} weight="bold" aria-hidden="true" />Event</button>
     </header>
+    {editor.notice}
     <div className="jv-calcols" inert={!!draft}>
-      <section className="jv-panel jv-calmain" aria-label={period + " view"}>
+      <section className={"jv-panel jv-calmain" + (main.loading ? " jv-refresh jv-refresh--top" : "")} aria-label={period + " view"} aria-busy={main.loading}>
         {main.error ? <Failed what="the calendar" error={main.error} retry={() => setRevision(n => n + 1)} />
           : period === "Month" ? monthGrid() : period === "Agenda" ? agenda() : timeGrid()}
         {main.truncated && <footer className="jv-panel__foot">Some events are outside the server’s result limit. Choose a shorter period.</footer>}

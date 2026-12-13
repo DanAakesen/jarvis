@@ -285,7 +285,7 @@ struct JarvisTaskInlineEditor: View {
                     title: otherDayTitle ?? "", systemImage: JarvisTaskMetrics.calendar, isOn: otherDayTitle != nil,
                     identifier: "notes.task.edit.date", label: copy.dueDate
                 ) { dateOpen = true }
-                    .popover(isPresented: $dateOpen) { datePicker }
+                    .jarvisPickerSheet(isPresented: $dateOpen) { datePicker }
                 JarvisTaskEditChip(
                     title: time.map { JarvisNotesLocalization.formattedDueTime($0, language: copy.language) } ?? "",
                     systemImage: JarvisTaskMetrics.clock, isOn: time != nil, identifier: "notes.task.edit.time",
@@ -294,7 +294,7 @@ struct JarvisTaskInlineEditor: View {
                     timeDraft = JarvisTaskFormat.time(time) ?? JarvisTaskFormat.time("09:00") ?? Date()
                     timeOpen = true
                 }
-                .popover(isPresented: $timeOpen) { timePicker }
+                .jarvisPickerSheet(isPresented: $timeOpen, showsDone: false) { timePicker }
             }
         }
     }
@@ -386,9 +386,6 @@ struct JarvisTaskInlineEditor: View {
         ), displayedComponents: .date)
             .datePickerStyle(.graphical)
             .labelsHidden()
-            .padding(JarvisTaskMetrics.inset)
-            .frame(minWidth: JarvisTaskMetrics.datePopoverWidth)
-            .presentationCompactAdaptation(.popover)
     }
 
     private var timePicker: some View {
@@ -412,9 +409,6 @@ struct JarvisTaskInlineEditor: View {
                 .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
             }
         }
-        .padding(JarvisTaskMetrics.inset)
-        .frame(minWidth: JarvisTaskMetrics.timePopoverWidth)
-        .presentationCompactAdaptation(.popover)
     }
 
     // MARK: Changes
@@ -565,7 +559,7 @@ struct JarvisTaskNewCard: View {
                         title: JarvisTaskFormat.due(date: due, time: nil, today: today, language: copy.language) ?? due,
                         systemImage: JarvisTaskMetrics.calendar, isOn: true, identifier: "notes.task.new.date"
                     ) { dateOpen = true }
-                        .popover(isPresented: $dateOpen) { datePicker(current: due) }
+                        .jarvisPickerSheet(isPresented: $dateOpen) { datePicker(current: due) }
                 }
                 if let time = resolved.time {
                     JarvisTaskEditChip(
@@ -575,7 +569,7 @@ struct JarvisTaskNewCard: View {
                         timeDraft = JarvisTaskFormat.time(time) ?? Date()
                         timeOpen = true
                     }
-                    .popover(isPresented: $timeOpen) { timePicker }
+                    .jarvisPickerSheet(isPresented: $timeOpen, showsDone: false) { timePicker }
                 }
                 JarvisTaskEditChip(
                     title: resolved.scope == .work ? copy.work : copy.personal, isOn: true,
@@ -616,9 +610,6 @@ struct JarvisTaskNewCard: View {
             }
             .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
         }
-        .padding(JarvisTaskMetrics.inset)
-        .frame(minWidth: JarvisTaskMetrics.datePopoverWidth)
-        .presentationCompactAdaptation(.popover)
     }
 
     private var timePicker: some View {
@@ -642,9 +633,6 @@ struct JarvisTaskNewCard: View {
                 .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
             }
         }
-        .padding(JarvisTaskMetrics.inset)
-        .frame(minWidth: JarvisTaskMetrics.timePopoverWidth)
-        .presentationCompactAdaptation(.popover)
     }
 }
 

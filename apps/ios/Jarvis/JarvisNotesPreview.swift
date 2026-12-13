@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import JarvisCore
 import SwiftUI
@@ -146,6 +147,25 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        let response = try await respond(request)
+#if targetEnvironment(simulator)
+        // `--ui-test-device-data`: an ETag on every read and 304 when the app already holds that body, as the server
+        // answers a signed-in owner whose device has the list cached (#2435).
+        if ProcessInfo.processInfo.arguments.contains("--ui-test-device-data"), request.method == .get,
+           response.statusCode == 200 {
+            let etag = "\"" + SHA256.hash(data: response.body).prefix(12).map { String(format: "%02x", $0) }.joined() + "\""
+            if request.headers.first(where: { $0.key.caseInsensitiveCompare("If-None-Match") == .orderedSame })?.value == etag {
+                return HTTPResponse(statusCode: 304, headers: ["ETag": etag])
+            }
+            var headers = response.headers
+            headers["ETag"] = etag
+            return HTTPResponse(statusCode: 200, headers: headers, body: response.body)
+        }
+#endif
+        return response
+    }
+
+    private func respond(_ request: HTTPRequest) async throws -> HTTPResponse {
 #if targetEnvironment(simulator)
         if request.method == .get {
             let path = request.url.path

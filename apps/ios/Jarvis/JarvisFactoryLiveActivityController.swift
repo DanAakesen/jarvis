@@ -324,7 +324,7 @@ struct JarvisTaskActivityNotice: View {
         if slot != .bottom, let notice = activity.notice {
             VStack(alignment: .leading, spacing: 8) {
                 Text(JarvisFactoryLocalization.string(notice, language: language))
-                    .font(.callout)
+                    .font(JarvisFont.font(.bodySmall))
                 if notice == .liveActivitiesDisabled,
                    let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                     Link(

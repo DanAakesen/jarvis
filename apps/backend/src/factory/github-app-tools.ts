@@ -5,6 +5,7 @@ import type { ConversationMessage } from '../core/conversation-store.js';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { about, receiptName } from '../core/tool-receipt.js';
 import { GitHubAppRequestError, type GitHubAppTokenIssuer } from '../github-app.js';
 import { containsLikelySecret } from './issues.js';
 import {
@@ -1705,9 +1706,43 @@ export const githubAppTools: readonly JarvisTool[] = [
     readDefinitions, (operation) => (input, repository, request, signal, token) =>
       readHandler(input, repository, request, signal, token, operation),
   ),
-  makeOperationTool(
-    'github_write', 'Change GitHub when Dan asks, only where my App permissions allow.',
-    writeDefinitionsComplete, (operation) => (input, repository, request, signal, token) =>
-      writeHandler(input, repository, request, signal, token, operation),
-  ),
+  {
+    ...makeOperationTool(
+      'github_write', 'Change GitHub when Dan asks, only where my App permissions allow.',
+      writeDefinitionsComplete, (operation) => (input, repository, request, signal, token) =>
+        writeHandler(input, repository, request, signal, token, operation),
+    ),
+    receipt: {
+      intent: (input) => {
+        const op = receiptName(input.operation, 40)?.replaceAll('_', ' ') ?? 'change';
+        const repo = receiptName(input.repository ?? input.project, 80);
+        return repo ? `run GitHub ${op} on "${repo}"` : `run a GitHub ${op}`;
+      },
+      changed: (result, input) => {
+        if (result.changed === false) return undefined;
+        const status = typeof result.status === 'string' ? result.status : undefined;
+        if (!status || status.startsWith('already_')) return undefined;
+        const repo = receiptName(result.repository ?? input.repository ?? input.project, 80);
+        const onRepo = repo ? ` in "${repo}"` : '';
+        const number = typeof result.number === 'number' ? ` #${result.number}` : '';
+        if (status === 'merged') return `I merged pull request${number}${onRepo}.`;
+        if (status === 'ready') return `I marked pull request${number}${onRepo} ready for review.`;
+        if (status === 'commented') return `I commented on pull request${number}${onRepo}.`;
+        if (status === 'reviewed') return `I submitted a review on pull request${number}${onRepo}.`;
+        if (status === 'dispatched') return `I dispatched ${about('workflow', result.workflow ?? input.workflow)}${onRepo}.`;
+        if (status === 'rerun_requested') return `I requested a workflow rerun${onRepo}.`;
+        if (status === 'written') return `I wrote ${about('file', result.path ?? input.path)}${onRepo}.`;
+        if (status === 'created') {
+          if (typeof result.branch === 'string') return `I created ${about('branch', result.branch)}${onRepo}.`;
+          if (typeof result.name === 'string') return `I created ${about('label', result.name)}${onRepo}.`;
+          return `I created pull request${number}${onRepo}.`;
+        }
+        if (status === 'updated') return `I updated item${number}${onRepo}.`;
+        if (status === 'closed' || status === 'reopened' || status === 'deleted') {
+          return `I ${status} item${number}${onRepo}.`;
+        }
+        return undefined;
+      },
+    },
+  },
 ];

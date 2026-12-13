@@ -183,8 +183,8 @@ public enum JarvisThemeDensity: String, Codable, Sendable, Equatable {
     }
 }
 
-/// User-selected global layout profile. Radius is the Corners setting, 0...24: 24 keeps every radius as drawn and
-/// smaller values scale them all down; nil preserves the spec.
+/// User-selected global layout profile. Radius is the Corners setting, 0...48: 24 keeps every radius as drawn,
+/// smaller values scale them all down and larger ones up (48 doubles them); nil preserves the spec.
 public struct JarvisThemeProfile: Codable, Sendable, Equatable {
     public let density: JarvisThemeDensity
     public let radius: Double?
@@ -192,7 +192,7 @@ public struct JarvisThemeProfile: Codable, Sendable, Equatable {
 
     public init(density: JarvisThemeDensity = .standard, radius: Double? = nil, motionScale: Double = 1) {
         self.density = density
-        self.radius = radius.map { min(24, max(0, $0.isFinite ? $0 : 0)) }
+        self.radius = radius.map { min(JarvisDesignTokens.Radius.maximumSetting, max(0, $0.isFinite ? $0 : 0)) }
         self.motionScale = min(2, max(0, motionScale.isFinite ? motionScale : 1))
     }
 
@@ -260,7 +260,7 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
             watchCardInset: spec.spacing.watchCardInset * density
         )
         if let radius = profile.radius {
-            let radiusScale = radius / 24
+            let radiusScale = radius / JarvisDesignTokens.Radius.referenceSetting
             self.radius = .init(tiny: spec.radius.tiny * radiusScale,
                                 control: spec.radius.control * radiusScale,
                                 card: spec.radius.card * radiusScale,
@@ -273,8 +273,9 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
                      skeletonHeroHeight: spec.size.skeletonHeroHeight, compactChartHeight: spec.size.compactChartHeight)
         typography = spec.typography
         let motion = profile.motionScale
-        self.motion = .init(short: spec.motion.short * motion, standard: spec.motion.standard * motion,
-                            long: spec.motion.long * motion, scale: motion)
+        let factor = JarvisDesignTokens.Motion.durationFactor(scale: motion)
+        self.motion = .init(short: spec.motion.short * factor, standard: spec.motion.standard * factor,
+                            long: spec.motion.long * factor, scale: motion)
         material = spec.material
         colors = spec.colors
     }

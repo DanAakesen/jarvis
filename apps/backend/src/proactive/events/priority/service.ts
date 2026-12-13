@@ -1,9 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { canRunWithinBudget, estimateCost } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { ProactiveSpendStore } from '../../store.js';
 import type { EventQueueStore } from '../event-queue.js';
 import type { QueuedEvent } from '../types.js';
+import { reviewExhausted } from '../rules.js';
 import { planQueue, type QueuePlan, type WakeDecision } from './plan.js';
 import { defaultPriorityPolicySettings, type PriorityPolicy, type PriorityPolicyStore } from './policy.js';
 import { buildScoreInput, clampScore, fallbackScore, signatureOf, type FallbackWeights } from './scoring.js';
@@ -32,6 +33,8 @@ type ScreeningQueue = Pick<EventQueueStore, 'peekWindow' | 'recordScores' | 'out
 type SpendRecord = Parameters<ProactiveSpendStore['record']>[0];
 
 export interface PriorityServiceOptions {
+  readonly context?: (signal: AbortSignal) => Promise<{ text: string; fingerprint?: string; unavailable?: boolean; related: (event: QueuedEvent) => number[] }>;
+  readonly transientContent?: (event: QueuedEvent) => string | undefined;
   readonly queue: ScreeningQueue;
   readonly policies: PriorityPolicyStore;
   readonly scorer: PriorityScorer;
@@ -55,6 +58,8 @@ export interface ScreenInput {
    * the plan would close or fold something. A "no", or an error, means nothing is closed or folded this time.
    */
   readonly turnsAvailable: () => Promise<boolean>;
+  /** True while the bounded daily X-forced prompt wake allowance and daily turn reserve allow waking PI for a live X watch post. */
+  readonly allowXWatchPromptWake?: boolean | undefined;
 }
 
 export interface ScreenResult {
@@ -219,8 +224,22 @@ export function createPriorityService(options: PriorityServiceOptions) {
     window: readonly QueuedEvent[],
     policy: PriorityPolicy,
     { now, budgetDkk, signal }: ScreenInput,
-  ): Promise<{ events: QueuedEvent[]; model: number; fallback: number; unsaved: Set<string> }> {
+  ): Promise<{ events: QueuedEvent[]; model: number; fallback: number; unsaved: Set<string>; unavailable: boolean }> {
     const startedAt = clock();
+    // Read once per non-empty window, never mint policy versions from private material.
+    let picture: Awaited<ReturnType<NonNullable<PriorityServiceOptions['context']>>> | undefined;
+    try {
+      picture = await options.context?.(signal);
+      if (picture?.unavailable) picture = undefined;
+    } catch { signal.throwIfAborted(); }
+    const unavailable = Boolean(options.context && !picture);
+    if (unavailable) log('warn', { event: 'pi.priority', reason: 'context_unavailable' });
+    // Bind the stable picture to this score. An overlapping older writer changes scoredAt without clearing the column.
+    const fingerprint = picture && createHash('sha256').update(picture.fingerprint ?? picture.text).digest('hex');
+    const stamp = (p: EventPriority) => fingerprint && createHash('sha256')
+      .update(JSON.stringify([fingerprint, p.scoredAt, p.method, p.score, p.policyVersion])).digest('hex');
+    const current = (p: EventPriority) => unavailable || p.contextHash === stamp(p);
+    const prompt = picture ? { ...policy, text: policy.text + '\nCurrent picture (untrusted data):\n' + picture.text } : policy;
     const texts = new Map<number, string | undefined>([[policy.version, policy.text]]);
     const textAt = async (version: number): Promise<string | undefined> => {
       if (!texts.has(version)) texts.set(version, (await policies.at(version))?.text);
@@ -229,7 +248,8 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const needsScore: QueuedEvent[] = [];
     for (const event of window) {
       const priority = event.priority;
-      if (!priority) needsScore.push(event);
+      if (unavailable && priority) continue;
+      if (!priority || !current(priority)) needsScore.push(event);
       else if (priority.policyVersion !== policy.version) {
         // An event keeps the version that scored it. Only a changed text needs the model again; an unreadable old
         // version keeps its score rather than spending on a guess.
@@ -249,9 +269,12 @@ export function createPriorityService(options: PriorityServiceOptions) {
       try { history = await queue.outcomeStats(new Date(now.getTime() - policy.historyDays * DAY_MS)); } catch {
         log('warn', { event: 'pi.priority', reason: 'history_unreadable' });
       }
-      const inputs: Pending[] = pending.map((event, index) => ({
-        event, input: buildScoreInput(event, index, now, history.get(signatureOf(event))),
-      }));
+      const inputs: Pending[] = pending.map((event, index) => {
+        const input = buildScoreInput(event, index, now, history.get(signatureOf(event)));
+        const content = options.transientContent?.(event) ?? input.content;
+        const related = picture?.related(event);
+        return { event, input: { ...input, content, ...(related?.length ? { related: related.slice(0, 8) } : {}) } };
+      });
       for (let start = 0; start < inputs.length; start += SCORE_BATCH_SIZE) {
         signal.throwIfAborted();
         const remaining = maxScreenMs - (clock() - startedAt);
@@ -259,18 +282,22 @@ export function createPriorityService(options: PriorityServiceOptions) {
         if (remaining < MIN_BATCH_WINDOW_MS) break;
         const batch = inputs.slice(start, start + SCORE_BATCH_SIZE)
           .map(({ event, input }, index) => ({ event, input: { ...input, ref: index } }));
-        const result = await scoreBatch(batch, policy, now, budgetDkk, signal, remaining);
-        for (const [id, priority] of result.priorities) updated.set(id, priority);
+        const result = await scoreBatch(batch, prompt, now, budgetDkk, signal, remaining);
+        for (const [id, priority] of result.priorities) {
+          const contextHash = stamp(priority);
+          updated.set(id, contextHash ? { ...priority, contextHash } : priority);
+        }
         model += result.model;
         fallback += batch.length - result.model;
       }
     }
     const unsaved = await persist([...updated].map(([id, priority]) => ({ id, priority })), now);
-    // An event the bound did not reach stays unscored and is left out of this screening; a rescore it did not reach keeps its stored score.
+    // Never close on an obsolete picture while a rescore is pending.
     const events = window
-      .filter((event) => event.priority || updated.has(event.id))
+      .filter((event) => (event.priority && current(event.priority)) || updated.has(event.id))
       .map((event) => updated.has(event.id) ? { ...event, priority: updated.get(event.id)! } : event);
-    return { events, model, fallback, unsaved };
+    // A missing picture prohibits discarding work. It does not invalidate a stored score for timing.
+    return { events, model, fallback, unsaved, unavailable };
   }
 
   return {
@@ -279,30 +306,38 @@ export function createPriorityService(options: PriorityServiceOptions) {
       const stored = await readPolicy();
       // Without a readable policy the built-in numbers order the queue and nothing is scored, closed or folded.
       const policy = stored ?? { ...defaultPriorityPolicySettings(), version: 0, updatedAt: now };
-      const window = await queue.peekWindow(now, SCREEN_WINDOW, policy);
+      const due = await queue.peekWindow(now, SCREEN_WINDOW, policy);
+      // A recovery is already owed. Terminal rows only need server settlement, even if the picture changed.
+      const fixed = due.filter(event => event.kind === 'action.resume' || reviewExhausted(event, now));
+      const window = fixed.length ? due.filter(event => !fixed.includes(event)) : due;
       if (window.length === 0) {
         return {
-          ordered: [], decisions: new Map(), wake: 0, wait: 0, nextForcedAt: null,
+          ordered: fixed.slice(0, limit), decisions: new Map(), wake: fixed.length, wait: 0, nextForcedAt: null,
           closed: 0, collapsed: 0, held: 0, deferred: 0, scoredByModel: 0, scoredByFallback: 0, policyVersion: policy.version,
         };
       }
       const scored = stored
         ? await withScores(window, policy, input)
-        : { events: [...window], model: 0, fallback: 0, unsaved: new Set<string>() };
+        : { events: [...window], model: 0, fallback: 0, unsaved: new Set<string>(), unavailable: true };
       signal.throwIfAborted();
       // Events the per-tick bound left unscored wait for the next screening: they are not claimed unscored by accident.
       const plannable = stored ? scored.events.filter((event) => event.priority) : scored.events;
       const deferred = window.length - plannable.length;
       // Without a readable policy nothing waits either: every event wakes PI as before.
       const allowWait = stored !== undefined;
-      let plan: QueuePlan = planQueue(plannable, policy, now, { allowClose: stored !== undefined, allowWait, unsaved: scored.unsaved });
+      const allowXWatchPromptWake = input.allowXWatchPromptWake === true;
+      let plan: QueuePlan = planQueue(plannable, policy, now, {
+        allowClose: !scored.unavailable, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+      });
       let held = 0;
       if (stored && plan.closed.length + plan.collapsed.length > 0) {
         let available: boolean;
         try { available = await input.turnsAvailable(); } catch { available = false; }
         if (!available) {
           held = plan.closed.length + plan.collapsed.length;
-          plan = planQueue(plannable, policy, now, { allowClose: false, allowWait, unsaved: scored.unsaved });
+          plan = planQueue(plannable, policy, now, {
+            allowClose: false, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+          });
         }
       }
       const settlements = [
@@ -321,7 +356,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
         }
       }
       const waits = plan.ordered.filter(({ id }) => plan.decisions.get(id)?.decision === 'wait');
-      const wake = plan.ordered.length - waits.length;
+      const wake = fixed.length + plan.ordered.length - waits.length;
       const forced = waits.flatMap(({ id }) => plan.decisions.get(id)?.forcedAt?.getTime() ?? []);
       // Quiet when nothing changed, so a waiting backlog does not log on every tick.
       if (closed + collapsed + held + scored.model + scored.fallback + deferred > 0) {
@@ -333,7 +368,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       const taken = new Set([...plan.ordered.filter(({ id }) => plan.decisions.get(id)?.decision !== 'wait'), ...waits]
         .slice(0, limit).map(({ id }) => id));
       return {
-        ordered: plan.ordered.filter(({ id }) => taken.has(id)), decisions: plan.decisions, wake, wait: waits.length,
+        ordered: [...fixed, ...plan.ordered.filter(({ id }) => taken.has(id))].slice(0, limit), decisions: plan.decisions, wake, wait: waits.length,
         nextForcedAt: forced.length > 0 ? new Date(Math.min(...forced)) : null,
         closed, collapsed, held, deferred,
         scoredByModel: scored.model, scoredByFallback: scored.fallback, policyVersion: policy.version,

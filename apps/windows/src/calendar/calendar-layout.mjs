@@ -55,5 +55,5 @@ export const repeats = [
  * @param {Record<string, unknown>} draft @param {Record<string, unknown>|null|undefined} initial */
 export function changed(draft, initial) {
   if (!initial) return 0;
-  return ["subject", "start", "end", "allDay", "location", "recurrence"].filter(key => JSON.stringify(draft[key] ?? "") !== JSON.stringify(initial[key] ?? "")).length;
+  return ["subject", "start", "end", "allDay", "location", "recurrence", "workMirror"].filter(key => JSON.stringify(draft[key] ?? "") !== JSON.stringify(initial[key] ?? "")).length;
 }

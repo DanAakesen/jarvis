@@ -17,7 +17,11 @@ struct ContentView: View {
     @State private var proactiveOpenError: String?
     @State private var openingReplyTarget: JarvisReplyNotificationTarget?
     @State private var replyOpenRevision = 0
+    @State private var calendarOpenRequest: JarvisCalendarOpenRequest?
     @State private var shell = JarvisShellModel()
+    /// The window's safe area, reported by UIKit after layout (`JarvisWindowInsetsReader`). Never read from the
+    /// window while a body is evaluated: that re-enters SwiftUI's update and freezes the shell (#2395).
+    @State private var windowInsets: EdgeInsets?
     @StateObject private var keyboard = JarvisKeyboardObserver()
     private let chatClient: JarvisClient?
     private let startupError: String?
@@ -173,9 +177,10 @@ struct ContentView: View {
         GeometryReader { geometry in
             sidebarShell(
                 size: geometry.size,
-                safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: geometry.safeAreaInsets)
+                safeAreaInsets: Self.resolvedSafeAreaInsets(geometry.safeAreaInsets, window: windowInsets)
             )
         }
+        .background { JarvisWindowInsetsReader { windowInsets = $0 } }
         .ignoresSafeArea(.container)
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
         .preferredColorScheme(themeColorScheme)
@@ -186,10 +191,19 @@ struct ContentView: View {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
+        .task { await JarvisAppCache.bindIfNeeded() }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let notesClient else { return }
             while !Task.isCancelled {
                 await JarvisSharedNotes.shared.refresh(notesClient)
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active, !fixtureMode, let notesClient else { return }
+            while !Task.isCancelled {
+                await JarvisAppCache.bindIfNeeded()
+                await JarvisNoteDraftResender(transport: notesClient).resendAll()
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
@@ -280,11 +294,15 @@ struct ContentView: View {
                     }
                     .jarvisSwipeBack()
                 }
-                // Every page, the root and each pushed page alike, ends at the top of the navigation, so its own
-                // bottom docks (the Home composer, floating bars, the note reader's Back and More) sit above it as
-                // ScreenPhoneApp and ScreenPhoneNoteOpen draw. A frame padding reaches pushed pages; a safe-area inset
-                // on the stack does not. The shell's background still draws under the navigation.
-                .padding(.bottom, showsNavigation ? JarvisShellMetrics.navHeight + safeAreaInsets.bottom : 0)
+                .id(JarvisCarryOver.stackIdentity(navigation.currentDestination))
+                // Every page, the root and each pushed page alike, reaches under the navigation (#2436) and keeps the
+                // navigation's height as bottom safe area (`jarvisDockClearance`), so its own bottom docks (the Home
+                // composer, floating bars, the note reader's Back and More) sit above it as ScreenPhoneApp and
+                // ScreenPhoneNoteOpen draw, while lists scroll on under the dock's fade. A safe-area inset on the
+                // stack does not reach pushed pages, so each page applies the clearance itself. The stack stops at the
+                // home indicator, where the fade is densest, so the pages see no system bottom inset of their own.
+                .padding(.bottom, showsNavigation ? safeAreaInsets.bottom : 0)
+                .environment(\.jarvisDockClearance, showsNavigation ? JarvisShellMetrics.navHeight : 0)
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
@@ -374,9 +392,11 @@ struct ContentView: View {
                 if navigation.isSidebarOpen {
                     JarvisMoreSheet(
                         language: language,
+                        topInset: safeAreaInsets.top,
                         navigationTop: navigationTop,
+                        screenHeight: size.height,
+                        current: navigation.currentDestination,
                         onNavigate: { destination in navigate(to: destination) },
-                        onSettings: { navigate(to: .settings) },
                         onClose: { navigation.closeSidebar() }
                     )
                     .transition(.opacity)
@@ -485,11 +505,22 @@ struct ContentView: View {
                     voiceModel.restore()
                     navigate(to: .voice)
                 },
-                onCalendar: { navigate(to: .calendar) },
+                onOpenEvent: { entry in
+                    calendarOpenRequest = JarvisCalendarEventTarget(eventID: entry.id, calendarID: entry.calendarId)
+                        .map { JarvisCalendarOpenRequest(target: $0) }
+                    navigate(to: .calendar)
+                },
+                onOpenTasks: {
+                    notesSelectedTab = .tasks
+                    navigate(to: .notes)
+                },
                 onSyncAppleHealth: refreshAppleHealth
             )
         } else if destination == .calendar {
-            JarvisCalendarPage(source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language) {
+            JarvisCalendarPage(
+                source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
+                openRequest: $calendarOpenRequest
+            ) {
                 await todayModel.refresh(force: true)
             }
         } else if destination == .chat {
@@ -595,23 +626,15 @@ struct ContentView: View {
         }
     }
 
-    static var keyWindow: UIWindow? {
-        UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)
-    }
-
-    static func resolvedSafeAreaInsets(fallback: EdgeInsets) -> EdgeInsets {
-        guard let window = keyWindow else {
-            return fallback
-        }
-        let insets = window.safeAreaInsets
+    /// The shell ignores the container safe area, so its own geometry reports none; the window's insets come from
+    /// `JarvisWindowInsetsReader` once UIKit has laid it out.
+    static func resolvedSafeAreaInsets(_ geometry: EdgeInsets, window: EdgeInsets?) -> EdgeInsets {
+        guard let window else { return geometry }
         return EdgeInsets(
-            top: max(fallback.top, insets.top),
-            leading: max(fallback.leading, insets.left),
-            bottom: max(fallback.bottom, insets.bottom),
-            trailing: max(fallback.trailing, insets.right)
+            top: max(geometry.top, window.top),
+            leading: max(geometry.leading, window.leading),
+            bottom: max(geometry.bottom, window.bottom),
+            trailing: max(geometry.trailing, window.trailing)
         )
     }
 
@@ -624,6 +647,10 @@ struct ContentView: View {
             openingReplyTarget = replyTarget
             replyOpenRevision += 1
             navigate(to: .chat)
+        case .calendarEvent(let event):
+            openingProactiveItemID = nil
+            calendarOpenRequest = JarvisCalendarOpenRequest(target: event)
+            navigate(to: .calendar)
         }
     }
 
@@ -898,8 +925,59 @@ private struct JarvisPlaceholderView: View {
     }
 }
 
-/// Renders the root screen for the root-owned destination. It observes the model directly: reads made inside
-/// ContentView's GeometryReader closure are not a reliable subscription, so the screen could stay on Chat.
+/// Reports the window's safe area from UIKit after layout, outside any SwiftUI view update. Reading
+/// `UIWindow.safeAreaInsets` while a body is evaluated can lay the window out on the spot, which re-enters SwiftUI's
+/// update: AttributeGraph then breaks the cycle and the shell stops re-evaluating, so the bottom navigation kept its
+/// first active icon and More never opened (#2395).
+private struct JarvisWindowInsetsReader: UIViewRepresentable {
+    let onChange: (EdgeInsets) -> Void
+
+    func makeUIView(context: Context) -> InsetsView {
+        let view = InsetsView()
+        view.isUserInteractionEnabled = false
+        view.onChange = onChange
+        return view
+    }
+
+    func updateUIView(_ view: InsetsView, context: Context) {
+        view.onChange = onChange
+    }
+
+    final class InsetsView: UIView {
+        var onChange: ((EdgeInsets) -> Void)?
+        private var reported: UIEdgeInsets?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            report()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            report()
+        }
+
+        /// Rotation and window resizes lay the view out again; `report` drops a value it has already sent.
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            report()
+        }
+
+        /// Read and delivered on the next turn of the main queue, so neither the read nor the state change lands
+        /// inside a layout pass or a view update.
+        private func report() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let insets = self.window?.safeAreaInsets, insets != self.reported else { return }
+                self.reported = insets
+                self.onChange?(EdgeInsets(top: insets.top, leading: insets.left,
+                                          bottom: insets.bottom, trailing: insets.right))
+            }
+        }
+    }
+}
+
+/// Renders the root screen for the root-owned destination, observing the model directly, and gives Today, Chat and
+/// Voice their continuity transition.
 private struct JarvisDestinationHost<Content: View>: View {
     @ObservedObject var navigation: JarvisNavigationModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -916,6 +994,7 @@ private struct JarvisDestinationHost<Content: View>: View {
         let current = navigation.currentDestination
         let carriesOver = JarvisCarryOver.applies(from: shown, to: current)
         content(current)
+            .jarvisDockClearance()
             .overlay(alignment: .topLeading) {
                 Color.clear
                     .frame(width: 1, height: 1) // design-guard: allow numericFrame — invisible screen accessibility marker

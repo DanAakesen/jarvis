@@ -86,10 +86,10 @@ struct WatchPill: View {
                 if let icon {
                     JarvisIcon(icon).font(WatchFonts.icon(small: isSmall))
                 }
-                Text(title).watchType(.pill).lineLimit(1).minimumScaleFactor(0.8)
+                Text(title).watchType(.pill).lineLimit(1).minimumScaleFactor(0.7)
             }
             .foregroundStyle(foreground)
-            .padding(.horizontal, WatchDesignMetrics.rowPaddingHorizontal)
+            .padding(.horizontal, WatchDesignMetrics.gap)
             .frame(maxWidth: expands ? .infinity : nil)
             .frame(height: isSmall ? WatchDesignMetrics.smallPillHeight : WatchDesignMetrics.pillHeight)
             .background(fill, in: Capsule())
@@ -110,6 +110,7 @@ struct WatchRoundButton: View {
     let icon: JarvisIconName
     let label: String
     var kind: Kind = .plain
+    var size = WatchDesignMetrics.roundButton
     var isEnabled = true
     var identifier = ""
     let action: () -> Void
@@ -119,7 +120,7 @@ struct WatchRoundButton: View {
             JarvisIcon(icon)
                 .font(WatchFonts.icon())
                 .foregroundStyle(WatchColor.ink)
-                .frame(width: WatchDesignMetrics.roundButton, height: WatchDesignMetrics.roundButton)
+                .frame(width: size, height: size)
                 .background(kind == .stop ? WatchColor.criticalSoft : WatchColor.fillControl, in: Circle())
                 .contentShape(Circle())
         }

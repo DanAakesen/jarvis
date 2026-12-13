@@ -1,3 +1,4 @@
+import { Loading } from "../design/Loading";
 import { useRef, useState } from "react";
 import type { Routine } from "@jarvis/contracts";
 import { ArrowClockwise, CaretLeft, CaretRight, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
@@ -113,7 +114,7 @@ export function SavedKnowledge({account,isRoutine}:{account:string|null;isRoutin
       <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh saved items" title="Refresh saved items" onClick={refresh}><ArrowClockwise/></button>
     </form>
     {(error||page.error)&&<p className="jv-setalert" role="alert"><WarningCircle/>{error||page.error}</p>}
-    {!visible.length&&!page.error&&<div className="jv-empty" role="status">{page.loading?<span className="jv-wait">Loading…</span>:<><MagnifyingGlass/>No matching items</>}</div>}
+    {!visible.length&&!page.error&&(page.loading?<Loading rows={5} bare/>:<div className="jv-empty" role="status"><MagnifyingGlass/>No matching items</div>)}
     {!!visible.length&&<section className="jv-setsec"><div className="jv-setlist">{visible.map(row=><article className={"jv-know"+(selected===row.id?" is-open":"")} key={row.id}>
       <button type="button" className="jv-know__row" aria-expanded={selected===row.id} onClick={()=>void select(row)}>
         <span><b>{row.title}</b><small>{row.snippet}</small></span><CaretRight/>

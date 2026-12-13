@@ -207,8 +207,9 @@
 "voice.videoPreview" = "Live camera view";
 "voice.videoNotAllowedBody" = "Allow the camera for Jarvis in Settings, then start the camera again.";
 "voice.videoUnavailableBody" = "Voice carries on without video.";
-"voice.photoAttached" = "For your next question";
-"voice.photoRemove" = "Remove photo";
+"voice.photoSending" = "Sending to Jarvis";
+"voice.photoSent" = "Sent to Jarvis";
+"voice.photoQuestion" = "Describe this photo.";
 "notes.priority" = "Priority";
 "notes.folderName" = "Folder name";
 "notes.newFolderHere" = "New folder here";

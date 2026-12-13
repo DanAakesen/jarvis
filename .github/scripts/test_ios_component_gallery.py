@@ -24,7 +24,7 @@ VISIBLE_COMPONENTS = (
     "JarvisField", "JarvisToggleStyle", "JarvisCheckMark", "JarvisSlider", "JarvisUnderlineTabs",
     "JarvisDesignButtonStyle", "JarvisPanel", "JarvisGroupHeading", "JarvisKpiTile", "JarvisSparkline",
     "JarvisBarChart", "JarvisTimeSeries", "JarvisLegend", "JarvisBulletMeter", "JarvisSplitBar", "JarvisHeatmap",
-    "JarvisStackedBarChart",
+    "JarvisStackedBarChart", "JarvisProgressTrack", "JarvisSessionStrip", "JarvisRing", "JarvisDotWeek", "JarvisStatusTag",
     "JarvisToast", "JarvisEmptyState", "JarvisFailureNotice", "JarvisStatusBanner", "JarvisSkeletonLine",
     "JarvisTaskRow", "JarvisMessageBubble", "JarvisReply", "JarvisComposer", "JarvisThemePicker",
     "JarvisAppearanceRow", "JarvisStatusDot", "JarvisStatusStrip", "JarvisKeyValueRow", "JarvisShareBarRow",

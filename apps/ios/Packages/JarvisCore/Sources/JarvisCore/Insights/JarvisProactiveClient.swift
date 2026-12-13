@@ -673,11 +673,17 @@ public enum JarvisProactiveLogic {
         for item in open {
             byID[item.id] = item
         }
-        return byID.values.sorted { left, right in
-            let lDate = JarvisInsightsDates.parse(left.createdAt) ?? .distantPast
-            let rDate = JarvisInsightsDates.parse(right.createdAt) ?? .distantPast
-            return lDate != rDate ? lDate > rDate : left.id > right.id
-        }
+        return newestFirst(Array(byID.values)).map(\.item)
+    }
+
+    /// Newest first, then by id. Each date is parsed once, not on every comparison of the sort (#2435).
+    private static func newestFirst(_ items: [JarvisProactiveItem]) -> [(item: JarvisProactiveItem, date: Date?)] {
+        items.map { (item: $0, date: JarvisInsightsDates.parse($0.createdAt)) }
+            .sorted { left, right in
+                let lDate = left.date ?? .distantPast
+                let rDate = right.date ?? .distantPast
+                return lDate != rDate ? lDate > rDate : left.item.id > right.item.id
+            }
     }
 
     /// Items that are no longer open: everything returned for "all" that the open list does not contain.
@@ -721,15 +727,9 @@ public enum JarvisProactiveLogic {
         let todayKey = JarvisInsightsDates.dayKey(now)
         let yesterdayDate = calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
         let yesterdayKey = JarvisInsightsDates.dayKey(yesterdayDate)
-        let sorted = items.sorted { left, right in
-            let lDate = JarvisInsightsDates.parse(left.createdAt) ?? .distantPast
-            let rDate = JarvisInsightsDates.parse(right.createdAt) ?? .distantPast
-            return lDate != rDate ? lDate > rDate : left.id > right.id
-        }
         var grouped: [(key: String, date: Date?, items: [JarvisProactiveItem])] = []
         var indices: [String: Int] = [:]
-        for item in sorted {
-            let date = JarvisInsightsDates.parse(item.createdAt)
+        for (item, date) in newestFirst(items) {
             let key = date.map(JarvisInsightsDates.dayKey) ?? "unknown"
             if let existing = indices[key] {
                 grouped[existing].items.append(item)

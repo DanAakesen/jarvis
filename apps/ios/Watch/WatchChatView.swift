@@ -106,7 +106,7 @@ struct WatchChatView: View {
                 .padding(.horizontal, CGFloat(WatchDesignMetrics.pagePadding))
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
-            .defaultScrollAnchor(.bottom)
+            .defaultScrollAnchor(model.messages.isEmpty ? .top : .bottom)
             .task(id: model.replyTargetMessageID) {
                 guard let messageID = model.replyTargetMessageID else { return }
                 await Task.yield()

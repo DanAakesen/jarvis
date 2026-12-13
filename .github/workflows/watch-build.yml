@@ -97,7 +97,7 @@ jobs:
         if: env.CAPTURE == 'true'
         # Screenshots are evidence, not a gate: a flaky simulator launch must not turn the build red.
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 20
         run: |
           set -uo pipefail
           source "$RUNNER_TEMP/sim-helpers.sh"
@@ -136,7 +136,21 @@ jobs:
           snap health 2 --watch-screen=health
           snap lifts 2 --watch-screen=lifts
           snap new-lift 2 --watch-screen=new-lift
-          snap reps-picker 2 --watch-screen=new-lift --watch-picker=reps
+          snap lift-capture 2 --watch-screen=log-lift
+          snap workouts 2 --watch-screen=workouts
+          snap agenda 2 --watch-screen=agenda
+          snap tasks 2 --watch-screen=tasks
+          snap task-detail 2 --watch-screen=task-detail
+          snap task-edit 2 --watch-screen=task-edit
+          snap task-auto 2 --watch-screen=task-auto
+          snap task-manual 2 --watch-screen=task-manual
+          snap notes 2 --watch-screen=notes
+          snap home-brief 2 --watch-screen=home
+          snap nutrition 2 --watch-screen=nutrition
+          snap body-fat 2 --watch-screen=body-fat
+          for state in loading offline signedout failed empty; do
+            snap "agenda-$state" 2 --watch-screen=agenda --watch-state=$state
+          done
           snap new-task 2 --watch-screen=new-task
           snap project-tasks 2 --watch-screen=project
       - name: Build paired iPhone bridge without signing
@@ -319,9 +333,9 @@ jobs:
           bounded xcrun simctl ui "$SIM_ID" content_size large || true
           audit dark-composer-radius composer-chat --screenshot-chat-fixture --ui-test-chat-bubble
           audit dark-composer-radius composer-home --ui-test-today
-          CALENDAR_EDITOR=(--ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-week --screenshot-calendar-event-editor)
-          polish calendar-week-event "${CALENDAR_EDITOR[@]}"
-          polish calendar-week-series "${CALENDAR_EDITOR[@]}" --screenshot-calendar-series-editor
+          CALENDAR_EDITOR=(--ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-days --screenshot-calendar-event-editor)
+          polish calendar-days-event "${CALENDAR_EDITOR[@]}"
+          polish calendar-days-series "${CALENDAR_EDITOR[@]}" --screenshot-calendar-series-editor
           VOICE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-panel)
           # Capture the comparable Appearance matrix before the supplementary screen states.
           for mode in light-compact dark-spacious; do
@@ -342,7 +356,7 @@ jobs:
           polish graph-search "${NOTES[@]}" --screenshot-notes-state=graph-search
           polish notes-pinned "${NOTES[@]}" --screenshot-notes-state=pinned
           polish calendar-day --ui-test-navigation --screenshot-screen=calendar
-          polish calendar-week --ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-week
+          polish calendar-days --ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-days
           polish today --ui-test-navigation --ui-test-today
           polish settings --screenshot-settings-fixture
           polish appearance --screenshot-settings-fixture --screenshot-surface-appearance

@@ -7,11 +7,23 @@ retain the `daily` namespace.
 
 ## Logging and edits
 
-- The signed-in owner can add a meal with exact kcal and optional protein grams through
-  [`POST /health/meals`](../routes/manual-meals.ts). iPhone submits the
-  occurrence and an idempotency key. The server derives the Copenhagen date,
+- The signed-in owner can add a meal with kcal and optional name, meal type, protein,
+  carbs, fat and fibre through [`POST /health/meals`](../routes/manual-meals.ts). iPhone
+  submits the occurrence and an idempotency key. The server derives the Copenhagen date,
   and leaves unsupplied macros null. If the save is unconfirmed, retry with the
   same key, occurrence and nutrient values; an exact retry does not add another meal.
+  A manual entry is exact by default. A confirmed photo estimate (`captureMethod:
+  photo_estimate`) is stored as a `photo` meal with `estimate` (or `approximate`)
+  confidence and estimate provenance; the save itself is the owner's acceptance.
+- `POST /health/meals/estimate` turns one meal photo (a JPEG within the live camera frame
+  limit) into a [structured estimate](photo-estimate.ts) without saving anything or keeping
+  the image. It makes one tool-free call to the cheapest priced vision deployment, `gpt-6-luna`
+  at low reasoning effort, or the owner's vision model when that one is not deployed for images.
+  The image is untrusted. The answer must be exactly the expected JSON keys with single-meal
+  ranges (1–5,000 kcal, 0–500 g protein, carbs and fat, 0–100 g fibre, macro energy not far
+  above the kcal); anything else is `could_not_estimate`. One estimate runs at a time. The spend
+  is recorded under the vision role in Usage, outside the Proactive budget, and the
+  `health.meal_estimate` log line holds only the outcome, model and token counts.
 - Chat and Voice save clear labels from photos, text and saved favourites directly
   on the requested Copenhagen calendar day. Relative dates use the original request.
   A day or clock time stated at the end of a simple log command takes precedence over the tool’s proposed occurrence.

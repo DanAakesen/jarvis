@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import { copenhagenDayStart } from '../proactive/time.js';
+import { X_STREAM_CHECKPOINT_KEY } from '../proactive/tibo-reset-stream.js';
 import {
   defaultProactiveSettings,
   sourceLabels,
@@ -75,6 +76,50 @@ function parseEvidence(value: string | null): InternalEvidence {
     }
   } catch { /* A malformed legacy value is exposed as empty evidence. */ }
   return { evidence: [] };
+}
+
+/** Run in the caller's transaction so evidence, task pins and the rename journal settle together. */
+export async function renameTaskEvidence(
+  transaction: sql.Transaction, owner: string, moves: readonly { from: string; to: string }[],
+  versions: readonly { path: string; before: string; after: string }[] = [],
+): Promise<number> {
+  const byFrom = new Map(moves.map(({ from, to }) => [from, to]));
+  const request = new sql.Request(transaction).input('owner', sql.UniqueIdentifier, owner);
+  const newVersions = new Map(versions.map(v => [v.path + '#' + v.before, v.after]));
+  const paths = new Set([...byFrom.keys(), ...versions.map(v => v.path)]);
+  const conditions = [...paths].map((path, index) => {
+    request.input(`from${index}`, sql.NVarChar(512), path);
+    return `CHARINDEX(@from${index}, evidence_json) > 0`;
+  });
+  const rows = await request.query<{ id: string; evidence_json: string | null }>(
+    `SELECT id, evidence_json FROM dbo.proactive_items WITH (UPDLOCK, HOLDLOCK)
+     WHERE owner_object_id = @owner AND evidence_json IS NOT NULL AND (${conditions.join(' OR ')});`,
+  );
+  let updated = 0;
+  for (const row of rows.recordset) {
+    let raw: unknown;
+    try { raw = row.evidence_json ? JSON.parse(row.evidence_json) : null; } catch { continue; }
+    const parsed = parseEvidence(row.evidence_json);
+    let changed = false;
+    const evidence = parsed.evidence.map((entry) => {
+      if (!entry.task) return entry;
+      const { path, version } = entry.task;
+      const nextPath = byFrom.get(path) ?? path;
+      const nextVersion = newVersions.get(path + '#' + version) ?? version;
+      if (nextPath === path && nextVersion === version) return entry;
+      changed = true;
+      return { ...entry, task: { ...entry.task, path: nextPath, version: nextVersion } };
+    });
+    if (!changed) continue;
+    const nextJson = Array.isArray(raw) ? JSON.stringify(evidence) : JSON.stringify({ ...parsed, evidence });
+    await new sql.Request(transaction)
+      .input('owner', sql.UniqueIdentifier, owner)
+      .input('id', sql.UniqueIdentifier, row.id)
+      .input('evidence', sql.NVarChar(sql.MAX), nextJson)
+      .query('UPDATE dbo.proactive_items SET evidence_json = @evidence WHERE id = @id AND owner_object_id = @owner;');
+    updated += 1;
+  }
+  return updated;
 }
 
 function mapItem(row: ItemRow): Item {
@@ -552,7 +597,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             const occurrenceId = id.toLowerCase();
             const result = await query<{ stored: number }>(new sql.Request(transaction)
               .input('source', sql.NVarChar(128), 'task-reminder:' + occurrenceId)
-              .input('text', sql.NVarChar(sql.MAX), 'Reminder: ' + input.title)
+              .input('text', sql.NVarChar(sql.MAX), input.reminderChatText ?? 'Reminder: ' + input.title)
               .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ reminderItemId: occurrenceId })),
             `IF NOT EXISTS (SELECT 1 FROM dbo.messages WHERE source_item_id = @source AND role = N'jarvis')
               BEGIN
@@ -603,6 +648,19 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             FROM dbo.proactive_items AS item
             INNER JOIN OPENJSON(@ids) WITH (id uniqueidentifier '$') AS requested ON requested.id = item.id
             WHERE item.owner_object_id = @owner AND item.kind = N'finding';`);
+      },
+      async renameEvidenceTaskPaths(moves: readonly { readonly from: string; readonly to: string }[]) {
+        if (moves.length === 0) return 0;
+        const transaction = new sql.Transaction(pool);
+        await transaction.begin();
+        try {
+          const updated = await renameTaskEvidence(transaction, owner, moves);
+          await transaction.commit();
+          return updated;
+        } catch (error) {
+          try { await transaction.rollback(); } catch { /* Preserve the store failure. */ }
+          throw error;
+        }
       },
     },
     runs: {
@@ -759,17 +817,26 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           invalidatedAt: row.invalidated_at ? iso(row.invalidated_at) : null,
         }));
       },
-      async upsert(status) {
+      async upsert(status, xStreamHolder) {
         const verifiedAt = status.verifiedAt ?? status.observedAt ?? new Date().toISOString();
-        await pool.request()
+        const request = pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('source', sql.NVarChar(16), status.id)
           .input('state', sql.NVarChar(16), status.state)
           .input('reason', sql.NVarChar(64), status.reason)
           .input('observedAt', sql.DateTime2, status.observedAt ? new Date(status.observedAt) : new Date())
-          .input('verifiedAt', sql.DateTime2, new Date(verifiedAt))
-          .query(`MERGE dbo.proactive_source_status WITH (HOLDLOCK) AS target
-            USING (SELECT @owner AS owner_object_id, @source AS source_id) AS source
+          .input('verifiedAt', sql.DateTime2, new Date(verifiedAt));
+        // Only the stream depends on settings. Hold its lease lock through the status write.
+        let guard = '';
+        if (xStreamHolder !== undefined) {
+          request.input('holder', sql.NVarChar(36), xStreamHolder)
+            .input('checkpoint', sql.NVarChar(128), X_STREAM_CHECKPOINT_KEY);
+          guard = `WHERE EXISTS (SELECT 1 FROM dbo.settings WITH (HOLDLOCK)
+            WHERE scope = N'global' AND [key] = @checkpoint AND JSON_VALUE(value, '$.holder') = @holder
+              AND updated_at >= DATEADD(second, -40, SYSUTCDATETIME()))`;
+        }
+        await request.query(`MERGE dbo.proactive_source_status WITH (HOLDLOCK) AS target
+            USING (SELECT @owner AS owner_object_id, @source AS source_id ${guard}) AS source
             ON target.owner_object_id = source.owner_object_id AND target.source_id = source.source_id
             WHEN MATCHED AND @verifiedAt >= target.verified_at THEN UPDATE
               SET state = CASE WHEN target.invalidated_at IS NULL OR @verifiedAt > target.invalidated_at

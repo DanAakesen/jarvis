@@ -117,6 +117,22 @@ describe('durable native owner reminder delivery', () => {
     });
   });
 
+  it('sends an event alert with its own title and body and the event a tap opens', async () => {
+    const send = vi.fn<ApprovalNotificationSender['send']>(async () => ({ accepted: true, invalidToken: false, statusCode: 200 }));
+    const { delivery, request } = await setup({ send });
+    const outcome = await delivery.send({
+      ...request,
+      eventAlert: { title: 'Planning review', body: 'Starts at 11:00 · Room 4', calendarId: 'main', eventId: 'a1' },
+    }, new AbortController().signal);
+    expect(outcome).toMatchObject({ status: 'sent', accepted: 1 });
+    expect(JSON.parse(send.mock.calls[0]![1].toString('utf8'))).toMatchObject({
+      aps: { alert: { title: 'Planning review', body: 'Starts at 11:00 · Room 4' }, category: 'jarvis.proactive' },
+      proactiveItemID: request.itemId,
+      calendarEventID: 'a1',
+      calendarID: 'main',
+    });
+  });
+
   it('reports a retry with its time when one device accepted and another failed transiently', async () => {
     const second = { registrationId: randomUUID(), deviceToken: 'cd'.repeat(32) };
     const send = vi.fn<ApprovalNotificationSender['send']>(async (token) => token === second.deviceToken

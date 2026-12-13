@@ -20,6 +20,10 @@ struct JarvisDesign: Equatable, Sendable {
     var frost: Double
     var cardGlow: JarvisCardGlow
     var cardGlowHex: String
+    /// Appearance > Glow (0–1): scales the corner glow of every panel. 1 is as designed, 0 removes it.
+    var glowStrength: Double
+    /// Appearance > Background: the drifting dot grid (living) or the even page (studio).
+    var background: JarvisBackgroundStyle
 
     static let standard = JarvisDesign(palette: JarvisDesignPalette(.standard), material: JarvisMaterialSettings())
 
@@ -30,6 +34,8 @@ struct JarvisDesign: Equatable, Sendable {
         frost = material[.frost]
         cardGlow = material.glow
         cardGlowHex = material.customHex
+        glowStrength = material.glowStrength
+        background = material.background
     }
 
     /// The colour of a panel's corner glow: the accent, the second accent or the custom colour the user picked.
@@ -41,14 +47,59 @@ struct JarvisDesign: Equatable, Sendable {
         }
     }
 
-    /// A floating surface (the More sheet, the floating bar, the dock): the colour mixed with the page as glass
-    /// asks, at the given opacity.
+    /// A floating surface (the More menu, the floating bar, the dock, sheets): its tint at `opacity` when Glass is at
+    /// its default (48 %). More Glass lets more of the page through, less Glass makes the tint solid.
     func floating(_ color: Color, opacity: Double) -> Color {
-        color.opacity(min(1, max(0.55, opacity + (1 - glass) * 0.12)))
+        color.opacity(floatingOpacity(opacity))
     }
 
-    /// The blur behind a floating surface, scaled by Frost.
-    func frostRadius(_ radius: CGFloat) -> CGFloat { radius * CGFloat(0.4 + frost)  }
+    func floatingOpacity(_ opacity: Double) -> Double {
+        JarvisMaterialSettings.floatingOpacity(opacity, glass: glass, floor: 0.3)
+    }
+
+    /// A floating tint that must keep what floats over the page readable (the bottom backdrop, the floating bars, the
+    /// More wheel's backing, #2455): Glass tunes it as `floatingOpacity` does, never under `floor`.
+    func legibleOpacity(_ opacity: Double, floor: Double) -> Double {
+        JarvisMaterialSettings.floatingOpacity(opacity, glass: glass, floor: floor)
+    }
+
+    /// The blur behind a floating surface, scaled by Frost: none at 0, `radius` at 100 %.
+    func frostRadius(_ radius: CGFloat) -> CGFloat { radius * CGFloat(frost) }
+
+    /// The system material nearest to the Frost blur and how much of it shows. SwiftUI offers four fixed blur
+    /// strengths, so Frost fades the thinnest one in up to the default (60 %, the look as drawn) and then steps
+    /// through the thicker ones. Nil at 0: the page shows sharp behind the tint.
+    var frostMaterial: (material: Material, opacity: Double)? {
+        let blur = frostRadius(CGFloat(JarvisDesignTokens.blurFrost))
+        let thinnest = CGFloat(JarvisDesignTokens.blurFrost * JarvisDesignTokens.AppearanceDefault.frost)
+        guard blur > 0 else { return nil }
+        if blur <= thinnest + 0.001 { return (Material.ultraThinMaterial, Double(blur / thinnest)) }
+        let rest = (blur - thinnest) / (CGFloat(JarvisDesignTokens.blurFrost) - thinnest)
+        if rest <= 1.0 / 3 { return (Material.thinMaterial, 1) }
+        if rest <= 2.0 / 3 { return (Material.regularMaterial, 1) }
+        return (Material.thickMaterial, 1)
+    }
+
+    /// The Frost blur behind a surface whose text must never collide with the page behind it (the More wheel, #2455):
+    /// at least the thin material, thicker when Frost asks for more.
+    var legibleFrostMaterial: Material {
+        guard frost > JarvisDesignTokens.AppearanceDefault.frost, let blur = frostMaterial else { return .thinMaterial }
+        return blur.material
+    }
+}
+
+/// The Frost blur behind a floating surface in `shape`, from `JarvisDesign.frostMaterial`.
+struct JarvisFrostFill<S: Shape>: View {
+    let shape: S
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        if let frost = design.frostMaterial {
+            shape.fill(frost.material).opacity(frost.opacity)
+        } else {
+            shape.fill(Color.clear)
+        }
+    }
 }
 
 private struct JarvisDesignKey: EnvironmentKey {
@@ -66,9 +117,10 @@ extension JarvisPalette {
     /// The old cyan second accent (#52DCFA) is not part of the design: a stored built-in theme keeps its canonical
     /// pair (Orange is #FFB45C with blue #5F9FF9). A custom pair is the user's choice and stays as it is.
     @MainActor func normalizeToDesign() {
+        guard theme == nil else { return }
         let theme = JarvisThemeSelection(storedPrimary: primaryHex, storedSecondary: secondaryHex)
         guard theme.id != .custom else { return }
-        set(primaryHex: theme.primaryHex, secondaryHex: theme.secondaryHex)
+        set(primaryHex: theme.primaryHex, secondaryHex: theme.secondaryHex, theme: theme.id)
     }
 }
 
@@ -88,9 +140,31 @@ private struct JarvisDesignRoot: ViewModifier {
         #endif
     }
 
+    /// Simulator pictures pick appearance settings with `--appearance-material=` without writing the owner's settings
+    /// (#2455): `lowest` every setting at 0, `highest` every setting at its top, `thinnest` the most see-through mix
+    /// (Glass at its top with Frost, Gradient and Glow at 0), and `device-profile-a` a saved mix seen on a phone
+    /// (Glass 100, Frost 10, Gradient 7, Glow full, a custom card glow).
+    private static var launchMaterial: JarvisMaterialSettings? {
+        #if DEBUG && targetEnvironment(simulator)
+        guard let value = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--appearance-material=") })?
+            .split(separator: "=", maxSplits: 1).last.map(String.init) else { return nil }
+        switch value {
+        case "lowest": return JarvisMaterialSettings(["gradient": 0, "frost": 0, "glass": 0], glowStrength: 0)
+        case "highest": return JarvisMaterialSettings(["gradient": 100, "frost": 100, "glass": 100], glowStrength: 1)
+        case "thinnest": return JarvisMaterialSettings(["gradient": 0, "frost": 0, "glass": 100], glowStrength: 0)
+        case "device-profile-a":
+            return JarvisMaterialSettings(["gradient": 7, "frost": 10, "glass": 100], glow: .custom, glowStrength: 1)
+        default: return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
     func body(content: Content) -> some View {
         let palette = Self.launchTheme.map(JarvisDesignPalette.init) ?? JarvisDesignPalette.current
-        let design = JarvisDesign(palette: palette, material: JarvisMaterialPreferences.shared.current)
+        let material = Self.launchMaterial ?? JarvisMaterialPreferences.shared.current
+        let design = JarvisDesign(palette: palette, material: material)
         content
             .environment(\.jarvisDesign, design)
             .tint(palette.accent)
@@ -117,30 +191,48 @@ enum JarvisFont {
         weight.fontFaceName(mono: mono)
     }
 
-    static func font(_ role: Role) -> Font {
+    /// A role of the scale. `weight` and `mono` change the face only, never the size, so emphasis inside a role
+    /// (a bold row title, a monospaced code line) stays on the scale. System text styles (`.caption`, `.footnote`,
+    /// `.headline`) are not used on iPhone: they sit outside the scale and under the 12 pt floor (#2436).
+    static func font(_ role: Role, weight: JarvisFontWeight? = nil, mono: Bool? = nil) -> Font {
         let style = JarvisDesignTokens.typeStyle(role)
-        let font = Font.custom(name(style.weight, mono: style.isMono), size: CGFloat(style.size),
+        let font = Font.custom(name(weight ?? style.weight, mono: mono ?? style.isMono), size: CGFloat(style.size),
                                relativeTo: textStyle(role))
         return style.isNumeral ? font.monospacedDigit() : font
     }
 
-    /// A size the scale does not name (the More wheel's 30 pt titles, an icon-sized glyph).
+    /// A size the scale does not name (the More wheel's 30 pt titles, an icon-sized glyph). The size is moved onto
+    /// the iPhone scale (`JarvisDesignTokens.readableSize`): small sizes read one step larger and never under 12 pt,
+    /// so a number written in a screen follows the same scale as the named roles.
     static func font(size: CGFloat, weight: JarvisFontWeight = .regular, mono: Bool = false,
                      relativeTo style: Font.TextStyle = .body) -> Font {
-        Font.custom(name(weight, mono: mono), size: size, relativeTo: style)
+        Font.custom(name(weight, mono: mono), size: readable(size), relativeTo: style)
     }
 
-    private static func textStyle(_ role: Role) -> Font.TextStyle {
+    /// A decorative mark that is not text (the ▲ of a delta, a dot): drawn at the size given.
+    static func glyph(size: CGFloat, weight: JarvisFontWeight = .regular) -> Font {
+        Font.custom(name(weight), size: size, relativeTo: .body)
+    }
+
+    /// The size `font(size:)` draws at, for code that measures text with UIKit.
+    static func readable(_ size: CGFloat) -> CGFloat {
+        CGFloat(JarvisDesignTokens.readableSize(Double(size)))
+    }
+
+    /// The text style a role scales with under Dynamic Type (for `@ScaledMetric` in code that measures a role).
+    static func textStyle(_ role: Role) -> Font.TextStyle {
         switch role {
         case .numXL, .watchNum: .largeTitle
         case .numLG: .title
         case .numMD, .title: .title3
-        case .heading, .watchTitle: .headline
+        case .heading, .section, .watchTitle: .headline
         case .subheading, .numSM: .subheadline
-        case .body, .watchBody: .body
+        // Calendar event text and the grid's labels grow on one curve, never apart (#2455): `caption2` grows in
+        // larger steps above the default text size, which drew titles a third larger than their time.
+        case .body, .event, .gridLabel, .watchBody: .body
         case .bodySmall: .callout
-        case .caption, .watchCaption, .code: .caption
-        case .micro: .caption2
+        case .caption, .tag, .watchCaption, .code: .caption
+        case .micro, .watchSmall: .caption2
         }
     }
 }
@@ -248,8 +340,8 @@ enum JarvisNeuralOrbPlacement: Equatable {
 // MARK: - The page
 
 /// The faint dot grid of Background motion: ink at 11 % every 24 pt, drifting 24 pt diagonally over 60 s (divided by
-/// Appearance > Motion). It holds still under Reduce Motion and while the app is covered, and is absent when
-/// Background motion is off.
+/// Appearance > Motion). It holds still under Reduce Motion, Motion Calm or Reduced and while the app is covered, and
+/// is absent when Background motion is off or Background is Studio (the even page).
 struct JarvisDotGrid: View {
     var isMoving = true
 
@@ -265,8 +357,8 @@ struct JarvisDotGrid: View {
     private static let period: TimeInterval = 60
 
     var body: some View {
-        if motionEnabled {
-            if isMoving, !reduceMotion, !isCovered, theme.motion.scale > 0 {
+        if motionEnabled, design.background == .livingAurora {
+            if isMoving, !reduceMotion, !isCovered, JarvisDesignTokens.Motion.allowsAmbient(scale: theme.motion.scale) {
                 TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
                     grid(offset: offset(at: context.date))
                 }
@@ -367,6 +459,23 @@ struct JarvisScreenBackground: View {
     }
 }
 
+/// A sheet's surface: the page, a floating layer like the bar and the dock. Glass above its default lets the screen
+/// behind show through, blurred as Frost asks; at the defaults it is the solid page as drawn.
+private struct JarvisSheetBackground: View {
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        ZStack {
+            JarvisFrostFill(shape: Rectangle())
+            design.floating(design.palette.page, opacity: 1)
+            JarvisDotGrid(isMoving: false)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 /// A plain surface (the old glass surface's name).
 struct JarvisGlassSurface: View {
     @Environment(\.jarvisDesign) private var design
@@ -458,7 +567,7 @@ private struct JarvisSheetChrome: ViewModifier {
 
     func body(content: Content) -> some View {
         sized(content)
-            .presentationBackground { JarvisScreenBackground() }
+            .presentationBackground { JarvisSheetBackground() }
     }
 
     @ViewBuilder private func sized(_ content: Content) -> some View {

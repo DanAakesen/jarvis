@@ -1,6 +1,6 @@
 .copy-action { display:inline-flex; flex:none; }
-.copy-action .ui-icon { width:28px; height:28px; min-height:28px; padding:0; background:none; border:none; }
-.copy-action[data-feedback=true] .ui-icon { color:var(--amber); }
+.copy-action .jv-icon-btn { width:28px; height:28px; min-height:28px; padding:0; background:none; border:none; }
+.copy-action[data-feedback=true] .jv-icon-btn { color:var(--amber); }
 .chat-turn .chat-message.is-assistant:has(>.copy-action) { position:relative; padding-right:34px; }
 .is-assistant>.copy-action { position:absolute; right:0; top:0; transition:opacity .16s ease-out; }
 @media(hover:hover){.chat-turn:not(:hover):not(:focus-within) .is-assistant>.copy-action[data-feedback=false]{opacity:0}}
