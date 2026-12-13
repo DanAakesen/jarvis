@@ -3,9 +3,9 @@ import { CaretRight, Check, CircleNotch, Prohibit, WarningCircle, Wrench } from 
 import "./tool-activity.css";
 
 type Outcome = "ok"|"refused"|"error";
-export type ToolCall = {id:string;tool:string;outcome?:Outcome;messageId?:string};
+export type ToolCall = {id:string;tool:string;outcome?:Outcome;status?:"opened_unverified";messageId?:string};
 export type ActivityMessage = {reminderItemId?:string;blocks?:unknown[];id:string;role:string;text:string;historical?:boolean;sessionId?:string;channel?:string;interrupted?:boolean;attachments?:{id:string;name:string;size:number}[];toolCalls?:ToolCall[]};
-type Group = {calls:ToolCall[];active:boolean};
+export type Group = {calls:ToolCall[];active:boolean};
 const outcomes = new Set(["ok","refused","error"]);
 
 export function mergeActivity(previous:ToolCall[],event:Record<string,unknown>):ToolCall[] {
@@ -13,6 +13,7 @@ export function mergeActivity(previous:ToolCall[],event:Record<string,unknown>):
   if(typeof id!=="string"||typeof tool!=="string"||typeof messageId!=="string")return previous;
   if(type!=="tool-call-started" && (type!=="tool-call-finished"||!outcomes.has(String(outcome))))return previous;
   const call:ToolCall={id,tool,messageId,...(type==="tool-call-finished"?{outcome:outcome as Outcome}:{})};
+  if(call.outcome && event.status==="opened_unverified")call.status="opened_unverified";
   const found=previous.find(c=>c.id===id);
   if(!found)return [...previous,call];
   if(found.outcome||!call.outcome)return previous;
@@ -51,36 +52,50 @@ export function placeTools(messages:ActivityMessage[],live:ToolCall[],busy:boole
   for(const p of pending.values())placed.set(p.anchor,{calls:p.calls,active:busy&&p.calls.some(c=>byRequest.has(c.messageId??""))});
   return placed;
 }
-function toolLabel(raw:string){return raw.replace(/[_-]+/g," ").replace(/^./,s=>s.toUpperCase());}
+function toolLabel(raw:string){return raw==="browser_do"?"Browser":raw==="browser_do_shared"?"Shared browser":raw.replace(/[_-]+/g," ").replace(/^./,s=>s.toUpperCase());}
 function StatusIcon({outcome,active}:{outcome?:Outcome;active:boolean}){
   const Icon=outcome==="ok"?Check:outcome==="refused"?Prohibit:outcome==="error"?WarningCircle:active?CircleNotch:Wrench;
   const label=outcome==="ok"?"Succeeded":outcome==="refused"?"Refused":outcome==="error"?"Failed":active?"Running":"Outcome unconfirmed";
   return <Icon size={15} role="img" aria-label={label} className={!outcome&&active?"tool-running":""}/>;
 }
-/** Tool activity in the Jarvis design system: one collapsed line (count, tools, outcome) that opens to the list. */
-function DeskActivity({group,open,toggle,clustered}:{group:Group;open:boolean;toggle:()=>void;clustered:{name:string;calls:ToolCall[]}[]}){
-  const bad=group.calls.some(c=>c.outcome==="error"||c.outcome==="refused"), done=group.calls.every(c=>c.outcome);
-  const state=(calls:ToolCall[])=>calls.some(c=>c.outcome==="error")?"error":calls.some(c=>c.outcome==="refused")?"refused":calls.every(c=>c.outcome==="ok")?"ok":group.active?"running":"unknown";
-  const marks={ok:Check,error:WarningCircle,refused:Prohibit,running:null,unknown:null};
-  const labels={ok:"Succeeded",error:"Failed",refused:"Refused",running:"Running",unknown:"Outcome unconfirmed"};
-  const running=group.active, Sum=running?null:bad?WarningCircle:done?Check:null;
-  // No frames: one quiet line that opens to a plain list. While a call runs, the wrench works and the text shimmers.
+export function openedUnverified(call: ToolCall) {
+  return (call.tool === "browser_do" || call.tool === "browser_do_shared") && call.status === "opened_unverified";
+}
+
+function DeskActivity({group}: {group: Group}) {
+  const [open, setOpen] = useState(false);
+  const {calls, active} = group;
+  const running = active && calls.find(c => !c.outcome);
+  const failed = calls.some(c => !openedUnverified(c) && (c.outcome === "error" || c.outcome === "refused"));
+  const uncertain = calls.some(openedUnverified);
+  const count = calls.length + (calls.length === 1 ? " step" : " steps");
   return <>
-    <button type="button" className={"jv-toolsum"+(running?" is-running":"")} aria-expanded={open} onClick={toggle}><Wrench className="jv-toolsum__tool" aria-hidden="true"/><span className="jv-toolsum__name">{running?"Working":"Tool activity"}</span><span className="jv-count">{group.calls.length}</span>
-      <span className="jv-faint">{clustered.map(c=>toolLabel(c.name)+(c.calls.length>1?" × "+c.calls.length:"")).join(" · ")}</span>
-      {Sum&&<Sum role="img" aria-label={bad?"Some calls failed":"All calls succeeded"} className={bad?"is-bad":"is-ok"}/>}{!running&&!Sum&&<span className="jv-sr">Outcome unconfirmed</span>}{running&&<span className="jv-sr">Running</span>}<CaretRight className="jv-toolsum__caret" aria-hidden="true"/></button>
-    {open&&<div className="jv-tools">{clustered.map(({name,calls},i)=>{
-      const s=state(calls), Mark=marks[s];
-      return <div className={"is-"+s} key={calls[0].id} style={{animationDelay:Math.min(i,8)*35+"ms"}}><Wrench aria-hidden="true"/><span>{toolLabel(name)}</span>{calls.length>1&&<span className="jv-faint">× {calls.length}</span>}{Mark?<Mark role="img" aria-label={labels[s]}/>:<span className="jv-sr">{labels[s]}</span>}</div>;
+    <button type="button" className={"jv-toolsum" + (running ? " is-running" : "")} aria-expanded={open} onClick={() => setOpen(!open)}>
+      {running && <><Wrench className="jv-toolsum__tool" aria-hidden="true"/><span className="jv-toolsum__name jv-trunc">{toolLabel(running.tool)}</span></>}
+      <span>{count}</span>
+      {failed ? <WarningCircle className="is-bad" role="img" aria-label="Some steps failed"/> :
+        uncertain ? <span className="is-unverified">Opened · unverified</span> : null}
+      <CaretRight className="jv-toolsum__caret" aria-hidden="true"/>
+    </button>
+    {open && <div className="jv-tools">{calls.map((call, index) => {
+      const state = openedUnverified(call) ? "unverified" : call.outcome ?? (active ? "running" : "unknown");
+      return <div key={call.id} className={"is-" + state} style={{animationDelay:Math.min(index,8)*35+"ms"}}>
+        <Wrench aria-hidden="true"/><span className="jv-trunc">{toolLabel(call.tool)}</span>
+        {state === "unverified" ? <span>Opened, verification unavailable</span> :
+          <StatusIcon outcome={call.outcome} active={active}/>}
+      </div>;
     })}</div>}
   </>;
 }
+
 export function ToolActivity({group,desk=false}:{group:Group;desk?:boolean}){
+  return desk ? <DeskActivity group={group}/> : <CompactActivity group={group}/>;
+}
+function CompactActivity({group}:{group:Group}){
   const [open,setOpen]=useState(group.active);
   useEffect(()=>{setOpen(group.active);},[group.active]);
   const clustered:{name:string;calls:ToolCall[]}[]=[];
   for(const call of group.calls){const prior=clustered.at(-1);if(prior?.name===call.tool)prior.calls.push(call);else clustered.push({name:call.tool,calls:[call]});}
-  if(desk)return <DeskActivity group={group} open={open} toggle={()=>setOpen(!open)} clustered={clustered}/>;
   return <div className="tool-activity"><button type="button" className="tool-summary" aria-expanded={open} onClick={()=>setOpen(!open)}><CaretRight className="tool-chevron"/><Wrench/>Tool activity <small>{group.calls.length}</small></button>
     {open&&<div className="tool-list">{clustered.map(({name,calls})=>{
       const running=group.active&&calls.some(c=>!c.outcome);

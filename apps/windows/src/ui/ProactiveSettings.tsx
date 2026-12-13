@@ -1,3 +1,5 @@
+import { usePageState } from "../design/PageMemory";
+import { LayoutTools, PanelGrid, PanelSlot, usePageLayout } from "../design/PanelLayout";
 import { Loading } from "../design/Loading";
 import { backgroundTurnAllowance } from "@jarvis/contracts";
 import { useEffect, useState, type FormEvent } from "react";
@@ -51,7 +53,7 @@ const validInbox=(value:ReturnType<typeof emptyInbox>)=>Array.isArray(value?.ite
   typeof item?.id==="string"&&typeof item.title==="string"&&typeof item.excerpt==="string"&&
   (item.scope===undefined||item.scope==="work"||item.scope==="personal")&&typeof item.closed==="boolean");
 function InboxSection({account}:{account:string|null}){
-  const [scope,setScope]=useState<"all"|"work"|"personal">("all");
+  const [scope,setScope]=usePageState<"all"|"work"|"personal">("inbox", "all");
   const page=useWorkspaceRead(account,"inboxItems",scope==="all"?{}:{scope},emptyInbox,validInbox);
   const refresh=()=>page.refresh();
   return <section className="jv-setsec" aria-labelledby="desktop-proactive-inbox-heading">
@@ -83,7 +85,7 @@ function StatusBlock({account,paused,live,page:whole=false}:{account:string|null
   const page=useWorkspaceRead(account,"proactiveRuns",{},demoRuns,validRuns);
   const [busy,setBusy]=useState(false);
   const [notice,setNotice]=useState("");
-  const [open,setOpen]=useState(whole);
+  const [open,setOpen]=usePageState("recentChecks",whole);
   const running=page.data?.runs.some(r=>r.status==="running");
   useEffect(()=>{
     if(!running)return;
@@ -139,14 +141,21 @@ function StatusBlock({account,paused,live,page:whole=false}:{account:string|null
 /** The Proactive page: what the background brain did last, its recent checks, Check now and the Inbox. Its preferences stay in Settings. */
 export function DesktopProactive({account,openSettings}:{account:string|null;openSettings:()=>void}){
   const status=useWorkspaceRead<Status>(account,"proactiveStatus",{},previewStatus,validStatus);
-  return <div className="jv jv-page jv-proactive-page">
-    <header className="jv-pagehead"><h1>Proactive</h1><span className="jv-sub">What Jarvis checked in the background, and what is waiting for you</span><span className="jv-grow"/>
-      <button type="button" className="jv-btn jv-btn--sm" onClick={()=>status.refresh()}><ArrowClockwise/>Refresh</button>
-      <button type="button" className="jv-btn jv-btn--sm" onClick={openSettings}><GearSix/>Settings</button></header>
-    <div className="jv-page__body jv-proactive-page__body">
+  const layout = usePageLayout("Proactive");
+  return <div className="jv jv-page jv-proactive-page" onKeyDown={layout.onKeyDown}>
+    <header className="jv-pagehead"><h1>Proactive</h1><span className="jv-grow"/>
+      {!layout.editing && <>
+        <button type="button" className="jv-btn jv-btn--sm" onClick={()=>status.refresh()}><ArrowClockwise/>Refresh</button>
+        <button type="button" className="jv-btn jv-btn--sm" onClick={openSettings}><GearSix/>Settings</button>
+      </>}
+      <LayoutTools layout={layout}/>
+    </header>
+    <div className="jv-page__body">
       {status.error&&<p className="jv-setalert" role="alert"><WarningCircle/>{status.error}</p>}
-      <div><h4>Checks</h4><StatusBlock page account={account} paused={!!status.data?.paused} live={status.data}/></div>
-      <InboxSection account={account}/>
+      <PanelGrid layout={layout} className="jv-proactive-page__body">
+        <PanelSlot title="Checks" w={6}><div><h4>Checks</h4><StatusBlock page account={account} paused={!!status.data?.paused} live={status.data}/></div></PanelSlot>
+        <PanelSlot title="Inbox" w={6}><InboxSection account={account}/></PanelSlot>
+      </PanelGrid>
     </div>
   </div>;
 }

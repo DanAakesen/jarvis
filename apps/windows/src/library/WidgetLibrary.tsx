@@ -1,3 +1,4 @@
+import { useReflow } from "../design/useReflow";
 import { Loading } from "../design/Loading";
 import { tick } from "../design/motion";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -325,6 +326,7 @@ function TaskCard({ library, task, existing, showSource }: { library: Library; t
 export function WidgetTasks({ library, showSource }: { library: Library; showSource: (id: string) => void }) {
   const { tasks, notes, scope, setScope, taskScope, toggleTask } = library;
   const { anchor, draft, query } = tasks;
+  const taskList = useReflow<HTMLDivElement>(tasks.items, ".jv-task");
   const today = localDate();
   const [searching, setSearching] = useState(!!query);
   const [allDone, setAllDone] = useState(false);
@@ -374,7 +376,7 @@ export function WidgetTasks({ library, showSource }: { library: Library; showSou
     </div>;
   }
 
-  return <div className="jv-wlib">
+  return <div ref={taskList} className="jv-wlib">
     <div className="jv-wg__sub">
       {searching ? <Search label="Search tasks" query={query} change={text => { tasks.close(); tasks.setQuery(text); }} close={() => { tasks.setQuery(""); setSearching(false); }} /> : <>
         <div className="jv-wg__chips" role="group" aria-label="Task scope">

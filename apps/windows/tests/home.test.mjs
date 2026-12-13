@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { change, defaultLayout, move, normalize, resize, shift, shownItems, snap, span, step, titleOf, widgets } from "../src/home/home-layout.mjs";
+import { change, defaultLayout, move, normalize, resize, shift, shownItems, span, step, titleOf, widgets } from "../src/home/home-layout.mjs";
 import { addDays, bookedMinutes, countSessions, daysBetween, length, mean, onDay, perDay, periodStart, placeInDay, progress, sessionKind, usageBySource, weekStart } from "../src/home/home-data.mjs";
 import { nearestTheme } from "../src/design/theme.mjs";
 
@@ -12,26 +12,30 @@ test("a stored Home layout is repaired instead of trusted", () => {
   ] });
   assert.equal(layout.grid, "free");
   assert.deepEqual(layout.items.map(item => item.id), ["usage", "calendar", "activity", "tasks", "notes", "factory"]);
-  assert.deepEqual(layout.items[0], { id: "usage", w: 12, h: 1, x: 1, y: 1, hidden: false, title: "Spend", chart: "stacked", parts: { total: "line" }, colours: { total: 3 }, off: [], view: "" });
-  assert.deepEqual(layout.items[1], { id: "calendar", w: 6, h: 2, x: 0, y: 0, hidden: true, title: "", chart: "", parts: {}, colours: {}, off: [], view: "month" });
+  assert.deepEqual(layout.items[0], { id: "usage", w: 24, h: 2, x: 1, y: 1, hidden: false, title: "Spend", chart: "stacked", parts: { total: "line" }, colours: { total: 3 }, off: [], view: "" });
+  assert.deepEqual(layout.items[1], { id: "calendar", w: 12, h: 4, x: 0, y: 0, hidden: true, title: "", chart: "", parts: {}, colours: {}, off: [], view: "month" });
   assert.deepEqual(normalize("nonsense"), defaultLayout());
+  const old = normalize({grid:"free", items:[{id:"tasks",x:4,y:3,w:5,h:2,title:"Today"}]});
+  const task = old.items[0];
+  assert.deepEqual([task.x,task.y,task.w,task.h,task.title], [7,5,10,4,"Today"]);
+  const fine = change(old, "tasks", {x: 8, y: 6, w: 9, h: 5});
+  assert.deepEqual(normalize(JSON.parse(JSON.stringify(fine))), fine);
 });
 
 test("widgets move, resize and rename within the grid's limits", () => {
   const start = defaultLayout();
   assert.equal(titleOf(change(start, "tasks", { title: "Today" }).items[2]), "Today");
   assert.equal(titleOf(start.items[2]), "Tasks");
-  assert.equal(change(start, "notes", { w: 1, h: 40 }).items[3].w, 3);
-  assert.equal(change(start, "notes", { w: 1, h: 40 }).items[3].h, 12);
+  assert.equal(change(start, "notes", { w: 1, h: 40 }).items[3].w, 6);
+  assert.equal(change(start, "notes", { w: 1, h: 40 }).items[3].h, 24);
   assert.deepEqual(move(start, "usage", "activity").items.map(item => item.id), ["usage", "activity", "calendar", "tasks", "notes", "factory"]);
   assert.equal(move(start, "usage", "usage"), start);
   const hidden = change(start, "calendar", { hidden: true });
   assert.deepEqual(step(hidden, "tasks", -1).items.map(item => item.id).slice(0, 3), ["tasks", "activity", "calendar"]);
   assert.equal(step(start, "activity", -1), start);
-  assert.equal(span({ ...start, grid: 3 }, start.items[0]), 4);
-  assert.equal(span(start, start.items[1]), 5);
-  assert.deepEqual(snap({ x: 430, y: 300, column: 80, row: 96, gap: 12 }), { w: 5, h: 3 });
-  assert.deepEqual(snap({ x: 5, y: 5, column: 80, row: 96, gap: 12 }), { w: 3, h: 1 });
+  assert.equal(span({ ...start, grid: 3 }, start.items[0]), 8);
+  assert.equal(span(start, start.items[1]), 10);
+
 });
 
 test("in the Free grid a widget goes where it is put, the others make room, and a resize keeps the opposite corner", () => {
@@ -39,23 +43,20 @@ test("in the Free grid a widget goes where it is put, the others make room, and 
   // A layout saved before places existed keeps the picture the flowing grid drew.
   const start = defaultLayout();
   assert.deepEqual(["activity", "calendar", "tasks", "notes", "factory", "usage"].map(id => at(start, id)),
-    [[1, 1, 12, 2], [1, 3, 5, 4], [6, 3, 4, 4], [10, 3, 3, 4], [1, 7, 7, 5], [8, 7, 5, 5]]);
-  // A widget stays where it is dropped, with empty cells around it.
-  assert.deepEqual(at(change(change(start, "usage", { w: 3 }), "usage", { x: 10, y: 14 }), "usage"), [10, 14, 3, 5]);
-  // Dropped on the top left, it takes the place and the widgets in its way move down.
+    [[1, 1, 24, 4], [1, 5, 10, 8], [11, 5, 8, 8], [19, 5, 6, 8], [1, 13, 14, 10], [15, 13, 10, 10]]);
+  // One new cell is half the old step in either direction, including when another widget has to move.
+  assert.deepEqual(at(shift(start, "calendar", 1, 1), "calendar"), [2, 6, 10, 8]);
+  assert.deepEqual(at(change(start, "usage", { w: 7, x: 16, y: 28 }), "usage"), [16, 28, 7, 10]);
   const top = change(start, "tasks", { x: 1, y: 1 });
-  assert.deepEqual([at(top, "tasks"), at(top, "activity"), at(top, "calendar")], [[1, 1, 4, 4], [1, 5, 12, 2], [1, 7, 5, 4]]);
+  assert.deepEqual([at(top, "tasks"), at(top, "activity"), at(top, "calendar")], [[1, 1, 8, 8], [1, 9, 24, 4], [1, 13, 10, 8]]);
   assert.deepEqual(shownItems(top).map(item => item.id).slice(0, 2), ["tasks", "activity"]);
-  // The left edge moves and the right edge stays; a widget cannot grow past the edge of the grid.
-  assert.deepEqual(at(resize(start, "tasks", "sw", { w: 3, h: 4 }), "tasks"), [7, 3, 3, 4]);
-  assert.deepEqual(at(resize(start, "tasks", "nw", { w: 99, h: 4 }), "tasks").slice(0, 3), [1, 3, 9]);
-  assert.deepEqual(at(resize(start, "notes", "se", { w: 9, h: 2 }), "notes"), [10, 3, 3, 2]);
-  // From a top corner the top edge moves and the bottom edge stays.
-  assert.deepEqual(at(resize(start, "calendar", "ne", { w: 5, h: 2 }), "calendar"), [1, 5, 5, 2]);
-  // The keyboard moves a widget past the one below it.
-  assert.deepEqual([at(shift(start, "calendar", 0, 1), "calendar")[1], at(shift(start, "calendar", 0, 1), "factory")[1]], [12, 7]);
-  // The equal-column grids keep the order of the list and leave the places alone.
-  assert.deepEqual(at(normalize({ ...top, grid: 3 }), "tasks"), [1, 1, 4, 4]);
+  assert.deepEqual(at(resize(start, "tasks", "sw", { w: 7, h: 8 }), "tasks"), [12, 5, 7, 8]);
+  assert.deepEqual(at(resize(start, "tasks", "nw", { w: 99, h: 8 }), "tasks").slice(0, 3), [1, 5, 18]);
+  assert.deepEqual(at(resize(start, "notes", "se", { w: 19, h: 4 }), "notes"), [19, 5, 6, 4]);
+  assert.deepEqual(at(resize(start, "calendar", "ne", { w: 9, h: 7 }), "calendar"), [1, 6, 9, 7]);
+  const down = shift(start, "calendar", 0, 1);
+  assert.deepEqual([at(down, "calendar")[1], at(down, "factory")[1]], [6, 14]);
+  assert.deepEqual(at(normalize({ ...top, grid: 3 }), "tasks"), [1, 1, 8, 8]);
 });
 
 test("days and periods are local calendar days", () => {

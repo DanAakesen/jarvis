@@ -1,5 +1,6 @@
 /* Notes and Tasks of the Jarvis design system, in the full window: lists on the left, the open record beside them.
    Everything is under .jv-lib-page, so the widget's compact lists (library.css) are not touched. */
+.jv-lib-page { container-name: library; }
 .jv-lib-page .jv-pagehead { flex-wrap: nowrap; }
 .jv-lib-page .jv-pagehead > :is(.jv-fresh, .jv-sub, .jv-wait) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .jv-lib-search { flex: 0 1 240px; min-width: 120px; } .jv-tasks-page .jv-lib-search { flex-basis: 200px; }
@@ -22,13 +23,49 @@
 
 /* Tasks: the week strip, the grouped list and the task beside it. */
 .jv-lib-strip { flex: none; }
-.jv-lib-strip .jv-kpis { overflow-x: auto; scrollbar-width: none; grid-auto-columns: minmax(104px, 1fr); }
-.jv-wday { border: 0; border-radius: 0; background: transparent; text-align: left; transition: background var(--jv-fast); }
-.jv-wday:hover { background: var(--fill-control); } .jv-wday.is-now { background: var(--accent-soft); }
-.jv-wday[aria-pressed="true"] { box-shadow: inset 0 0 0 1.5px var(--accent); background: var(--accent-soft); }
+.jv-agenda { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(94px, 1fr); overflow-x: auto; padding: 4px; gap: 2px; scrollbar-width: thin; }
+.jv-wday { min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 5px; border: 0; border-radius: var(--jv-r-control); padding: 7px 10px; background: transparent; text-align: left; transition: background var(--jv-fast); }
+.jv-wday:hover { background: var(--fill-control); }
+.jv-wday.is-now { background: var(--fill-selected); }
+.jv-wday.is-now .jv-wday__label { color: var(--accent-ink); }
+.jv-wday[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-soft); }
 .jv-wday:focus-visible { outline-offset: -2px; }
-.jv-wday.is-bad .num-lg { color: var(--critical); }
-.jv-wday .jv-kpi__foot { justify-content: flex-start; }
+.jv-wday__label { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 20px; font-size: 13px; font-weight: 550; color: var(--ink); }
+.jv-wday__label b { font-size: 15px; font-variant-numeric: tabular-nums; }
+.jv-wday.is-bad .jv-wday__label { color: var(--critical); }
+.jv-wday.is-none:not(.is-now) .jv-wday__label { color: var(--ink-faint); }
+.jv-wday > .jv-trunc { font-size: 12px; line-height: 16px; color: var(--ink-muted); }
+.jv-wday__load { display: flex; height: 4px; gap: 2px; }
+.jv-wday__load i { border-radius: var(--radius-pill); background: currentColor; }
+.jv-lib-page [data-scope=Work] { color: var(--accent-2-ink); }
+.jv-lib-page [data-scope=Personal] { color: var(--accent-ink); }
+.jv-day-choice { padding: var(--space-1) var(--jv-pad); color: var(--ink-muted); font-size: 12px; }
+.jv-task-scope { display: inline-flex; align-items: center; flex: none; gap: 4px; font-size: 12px; font-weight: 500; }
+.jv-task-summary { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; padding-block: max(4px, calc((var(--jv-row) - 18px) / 2)); }
+.jv-lib-page .jv-task-summary .jv-task__title { max-width: none; line-height: 18px; }
+.jv-task-summary .jv-row { min-width: 0; line-height: 16px; }
+.jv-task-summary .jv-task__src { min-width: 0; }
+.jv-task__open svg, .jv-task-source svg { flex: none; }
+.jv-task__open .is-caution { color: var(--caution); }
+.jv-task__open .is-critical { color: var(--critical); }
+.jv-task-detail { container: task-detail / inline-size; }
+.jv-task-detail > .jv-panel__head:not(:has(.jv-lib-confirm)) { flex-wrap: nowrap; }
+.jv-task-source { display: inline-flex; gap: 6px; align-items: center; min-width: 0; justify-self: start; max-width: 100%; }
+.jv-task-name { flex: none; display: grid; grid-template-columns: minmax(0,1fr); cursor: text; }
+.jv-task-name > * { grid-area: 1 / 1; }
+.jv-task-name > span { pointer-events: none; font: 600 20px/26px var(--font-sans); letter-spacing: -.01em; overflow-wrap: anywhere; }
+.jv-task-name:focus-within > span { visibility: hidden; }
+.jv-task-name:has(span) input:not(:focus) { opacity: 0; }
+.jv-task-name input { align-self: start; min-width: 0; }
+@container task-detail (max-width: 400px) {
+  .jv-task-detail .jv-panel__head .jv-task-scope { display: none; }
+  .jv-task-detail .jv-form { grid-template-columns: 80px minmax(0,1fr); }
+  .jv-task-detail .jv-form > .jv-row { flex-wrap: wrap; }
+}
+@container task-detail (max-width: 310px) {
+  .jv-task-detail .jv-panel__head .jv-btn > span { display: none; }
+  .jv-task-detail .jv-form { display: flex; flex-direction: column; align-items: stretch; }
+}
 .jv-tasks-page .jv-lib-list { flex: 7; min-width: 0; } .jv-tasks-page .jv-lib-detail { flex: 5; min-width: 0; }
 .jv-lib-page .jv-task { padding-right: var(--space-2); }
 .jv-lib-page .jv-task:last-child { border-bottom: 1px solid var(--line); }
@@ -87,6 +124,16 @@ html[data-motion=reduced] :is(.jv-lib-scrim, .jv-lib-ask) { animation: none; }
 button.jv-lib-twist:hover { color: var(--ink); } .jv-lib-twist svg { transition: rotate var(--jv-fast); } .jv-lib-twist[data-open=true] svg { rotate: 90deg; }
 .jv-lib-newfolder { flex: none; display: flex; gap: 6px; padding: var(--space-2); border-top: 1px solid var(--line); }
 .jv-lib-folders > .jv-panel__foot { min-height: 40px; padding: 0 var(--space-2); }
+.jv-lib-tree > .jv-lib-row { width: 100%; }
+.jv-lib-tree > .jv-root-notes { margin-top: var(--space-3); font-size: 12px; color: var(--ink-muted); }
+.jv-lib-notes { container: note-list / inline-size; }
+@container note-list (max-width: 344px) {
+  .jv-lib-notes > .jv-panel__head .jv-sub { display: none; }
+}
+@container note-list (max-width: 275px) {
+  .jv-lib-notes > .jv-panel__head { flex-wrap: wrap; padding-block: var(--space-2); }
+  .jv-lib-notes > .jv-panel__head h3 { width: 100%; }
+}
 .jv-lib-notes > .jv-panel__head h3 { flex: 0 1 auto; min-width: 0; }
 .jv-lib-noterow { display: flex; align-items: center; border-bottom: 1px solid var(--line); min-width: 0; } .jv-lib-noterow > .jv-lib-move { padding-right: var(--space-2); }
 .jv-lib-page button.jv-note { flex: 1; width: 100%; border: 0; background: transparent; text-align: left; }
@@ -94,14 +141,29 @@ button.jv-lib-twist:hover { color: var(--ink); } .jv-lib-twist svg { transition:
 .jv-lib-page button.jv-note:focus-visible { outline-offset: -2px; }
 .jv-lib-page .jv-note__top b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .jv-lib-page .jv-note__meta svg { flex: none; }
-.jv-lib-tools { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 1px; padding: 4px var(--space-3); border-bottom: 1px solid var(--line); }
+.jv-note-links { flex: 0 1 auto; max-height: 132px; padding: var(--space-1); border-top: 1px solid var(--line); }
+.jv-note-links button { width: 100%; }
+.jv-note-sheet { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; container: note-sheet / inline-size; }
+.jv-lib-cols:has(> .jv-note-sheet.is-focused) > :not(.jv-note-sheet) { display: none; }
+.jv-note-sheet > .jv-panel__head, .jv-note-sheet > .jv-panel__foot { background: transparent; }
+.jv-note-sheet:has(.jv-lib-tools) > .jv-panel__foot { border: 0; min-height: 40px; }
+.jv-lib-tools { flex: none; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 1px; padding: 4px var(--space-2); border-top: 1px solid var(--line); }
+@container note-sheet (max-width: 600px) {
+  .jv-note-sheet > .jv-panel__head { gap: var(--space-1); }
+  .jv-note-sheet > .jv-panel__head .jv-sub { display: none; }
+  .jv-note-sheet > .jv-panel__head .jv-lib-movefield .jv-select { max-width: 100px; }
+  .jv-note-sheet > .jv-panel__foot { flex-wrap: wrap; row-gap: var(--space-1); padding-block: var(--space-1); }
+  .jv-lib-tools .jv-icon-btn { width: 24px; min-width: 24px; }
+  .jv-lib-tools .jv-lib-tools__gap { margin-inline: 2px; }
+}
 .jv-lib-tools .jv-icon-btn:hover { background: var(--fill-control); color: var(--ink); }
 .jv-lib-tools__gap { flex: none; width: 1px; height: 16px; margin: 0 5px; background: var(--line); }
-.jv-lib-sheet { padding: var(--space-5) clamp(var(--space-4), 5cqw, 48px); }
+.jv-lib-sheet { padding: var(--space-6) max(clamp(var(--space-4), 5cqw, 48px), (100cqw - 800px) / 2); scroll-padding-block: var(--space-5); }
+.jv-lib-sheet > * { flex-shrink: 0; }
 .jv-lib-title { margin: 0; max-width: 660px; font-size: 24px; line-height: 30px; font-weight: 600; letter-spacing: -.015em; overflow-wrap: anywhere; }
 .jv-lib-sheet .jv-titlein { font-size: 24px; line-height: 30px; letter-spacing: -.015em; }
-.jv-lib-sheet .body-field { flex: 1; display: flex; flex-direction: column; min-height: 160px; }
-.jv-lib-sheet .body-field .jv-area { flex: 1; min-height: 160px; padding: var(--space-3) var(--space-4); font: 13px/21px var(--font-mono); field-sizing: fixed; }
+.jv-lib-sheet .body-field { flex: 1 0 auto; display: flex; flex-direction: column; min-height: 160px; cursor: text; }
+.jv-lib-sheet .body-field .jv-area { flex: 1 0 auto; min-height: 160px; overflow: hidden; padding: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent; font: 14px/23px var(--font-sans); caret-color: var(--accent-ink); tab-size: 4; }
 .jv-lib-page .jv-doc { max-width: 660px; font-size: 14px; line-height: 23px; color: var(--ink); overflow-wrap: anywhere; }
 .jv-lib-page .jv-doc .jarvis-markdown { font-size: 14px; line-height: 23px; }
 .jv-lib-page .jv-doc .jarvis-markdown :is(h1, h2, h3) { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; color: var(--ink); }
@@ -125,16 +187,17 @@ button.jv-lib-twist:hover { color: var(--ink); } .jv-lib-twist svg { transition:
 
 /* Narrow windows: the columns give way first, then the open record takes the place of the lists. */
 @container (max-width: 1120px) { .jv-lib-folders { width: 190px; } .jv-lib-notes { width: 250px; } .jv-lib-page .jv-pagehead > .jv-sub { display: none; } }
-@container (max-width: 900px) {
+@container library (max-width: 900px) {
   .jv-notes-page .jv-lib-cols.has-detail > :not(.jv-lib-detail), .jv-notes-page .jv-lib-cols:not(.has-detail) > .jv-lib-detail { display: none; }
   .jv-lib-notes { flex: 1; width: auto; }
+  .jv-notes-page .jv-note-focus { display: none; }
   .jv-lib-page .jv-pagehead { flex-wrap: wrap; }
 }
-@container (max-width: 780px) {
+@container library (max-width: 780px) {
   .jv-tasks-page .jv-lib-cols.has-detail > :not(.jv-lib-detail), .jv-tasks-page .jv-lib-cols:not(.has-detail) > .jv-lib-detail { display: none; }
 }
 /* A short window gives the week strip one line less, so the list keeps its rows. */
-@media (max-height: 720px) { .jv-wday .jv-kpi__foot { display: none; } .jv-wday { padding-block: var(--space-2); } }
+@media (max-height: 720px) { .jv-wday { padding-block: var(--space-1); } }
 @container (max-width: 620px) { .jv-lib-page .jv-pagehead > :is(.jv-fresh, .jv-wait) { display: none; } .jv-form { grid-template-columns: 84px minmax(0, 1fr); } }
 html[data-motion=reduced] .jv-lib-twist svg { transition: none; }
 @media (prefers-reduced-motion: reduce) { .jv-lib-twist svg, .jv-wday { transition: none; } }

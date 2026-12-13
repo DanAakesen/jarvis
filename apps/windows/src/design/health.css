@@ -64,7 +64,7 @@ button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid 
 .jv-hl-rowbtn small, .jv-hl-rowbtn em { font-size: 12px; font-style: normal; color: var(--ink-faint); white-space: nowrap; } .jv-hl-rowbtn > svg { flex: none; color: var(--ink-faint); }
 .jv-hl-metric { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--jv-pad); border-bottom: 1px solid var(--line); } .jv-hl-metric:last-child { border-bottom: 0; }
 .jv-hl-stat > span > .jv-key { display: inline-block; margin-right: 6px; }
-.jv-hl-panel[data-hl-panel=Body] .jv-chart--fill { min-height: 190px; }
+.jv-hl-panel[data-layout-panel=Body] .jv-chart--fill { min-height: 190px; }
 /* Recovery: a figure, its level, where that sits between the worst and the best level, and what to aim for. */
 .jv-hl-rec { display: flex; flex-direction: column; gap: 6px; padding: var(--space-3) var(--jv-pad); border-bottom: 1px solid var(--line); } .jv-hl-rec:last-child { border-bottom: 0; }
 .jv-hl-rec__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); font-size: 12px; color: var(--ink-muted); } .jv-hl-rec__head > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -122,29 +122,9 @@ button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid 
   .jv-hl-year { gap: 1px; } .jv-hl-year__d { font-size: 10px; }
 }
 
-/* Edit Health works as Edit Home: the same grid of twelve columns and fixed rows, the grip in the middle of the header
-   and a handle in each corner. A tab the owner arranged keeps those places; its panels scroll when their content is taller. */
-.jv-hl-grid.is-custom { --jv-rowh: 72px; position: relative; isolation: isolate; grid-auto-flow: row; grid-auto-rows: var(--jv-rowh); }
-.jv-hl-grid.is-custom > .jv-hl-panel { grid-column: var(--x) / span var(--w, 4); grid-row: var(--y) / span var(--rows); }
-.jv-hl-grid.is-custom > .jv-hl-panel > .jv-panel__body { overflow: auto; }
-.jv-hl-grid.is-editing.is-custom { padding-bottom: calc(2 * (var(--jv-rowh) + var(--jv-gap))); }
-.jv-hl-grid.is-editing.is-custom::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; border-radius: var(--jv-r-tiny);
-  background: linear-gradient(90deg, color-mix(in srgb, var(--ink) 7%, transparent) calc(100% - var(--jv-gap)), transparent calc(100% - var(--jv-gap))) 0 0 / calc((100% + var(--jv-gap)) / 12) 100%;
-  -webkit-mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap)));
-  mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap))); }
-.jv-hl-grid.is-editing .jv-hl-panel { outline: 1px dashed var(--line-strong); outline-offset: 3px; }
-.jv-hl-grid.is-editing .jv-hl-panel.is-moving { opacity: .6; box-shadow: 0 0 0 2px var(--focus), var(--shadow-float); z-index: 2; }
-.jv-hl-grid.is-editing .jv-hl-panel > :is(.jv-panel__head, .jv-hl-head) { position: relative; gap: var(--space-2); }
-.jv-hl-grid.is-editing .jv-hl-panel > .jv-panel__head .jv-sub { display: none; }
-.jv-hl-panel .jv-widget__grip { left: 50%; display: grid; place-items: center; width: 28px; height: 16px; margin: -8px 0 0 -14px; padding: 0; border: 0; border-radius: 2px; background: none; touch-action: none; opacity: 1; }
-.jv-hl-panel .jv-widget__size { padding: 0; border-top: 0; border-left: 0; background: none; touch-action: none; }
-.jv-hl-panel .jv-widget__dim { display: inline-flex; }
-.jv-hl-panel .jv-widget__grip:active { cursor: grabbing; }
 /* Edit mode: a chart opens the choice of chart type and colour. */
 .jv-hl-grid.is-editing .jv-chart > .jv-plot { cursor: pointer; }
 .jv-hl-grid.is-editing .jv-chart > .jv-plot:hover { outline: 1px dashed var(--line-strong); outline-offset: 2px; }
-@container (max-width: 1180px) { .jv-hl-grid.is-custom > .jv-hl-panel { grid-column: span max(var(--w, 4), 6); grid-row: span var(--rows); } }
-@container (max-width: 760px) { .jv-hl-grid.is-custom > .jv-hl-panel { grid-column: 1 / -1; } }
 .jv-hl-part th { padding-top: var(--space-3); color: var(--ink-faint); font-size: 11px; font-weight: 500; text-align: left; } .jv-hl-part th.is-num { text-align: right; }
 
 .jv-hl-best { margin-left: var(--space-2); font-size: 11px; }

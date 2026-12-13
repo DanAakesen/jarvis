@@ -47,6 +47,15 @@ const check = (async () => {
         for(let i=0;i<80&&ack?.id!==id;i++) await sleep();
         if(ack?.id!==id||!ack.ok) throw Error(id);
     }
+    // The browser agent sends a transient progress stream through the result channel.
+    for(const operation of ["create","update"]){
+        const commandId="status-"+operation;
+        const progress={renderer:"text",title:"Browser task",source:{id:"now"},data:{content:"Checking the page"}};
+        event({type:"command",command:{operation,viewId:"browserTask_fixture",view:progress,commandId},expiresAt:Date.now()+3500});
+        for(let i=0;i<80&&ack?.id!==commandId;i++)await sleep();
+        if(ack?.id!==commandId||!ack.ok||display.display.windows.length||display.display.panelOpen||view.page!=="settings")
+            throw Error("Browser progress changed the workspace or was not acknowledged");
+    }
     await navigate('settings','personality','edit');
     const field=()=>document.querySelector('.settings-content textarea');
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field(),'Sample draft');

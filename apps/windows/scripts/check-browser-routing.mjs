@@ -16,8 +16,8 @@ app.setPath("userData",temp);
 setTimeout(()=>{console.error("Routing test timed out.");app.exit(1);},90000).unref();
 
 async function check(){
-  const {createServer}=await import("vite");
-  const vite=await createServer({root:resolve(process.env.JARVIS_BACKEND_SOURCE??"../backend"),configFile:false,envDir:false,cacheDir:join(temp,"vite"),
+  const {createServer:createViteServer}=await import("vite");
+  const vite=await createViteServer({root:resolve(process.env.JARVIS_BACKEND_SOURCE??"../backend"),configFile:false,envDir:false,cacheDir:join(temp,"vite"),
     server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true,include:[]}});
   const load=p=>vite.ssrLoadModule("/src/core/"+p+".ts");
   const {WorkspaceCommandBroker}=await load("workspace-commands");

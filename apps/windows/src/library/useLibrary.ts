@@ -1,3 +1,4 @@
+import { notify } from "../design/Feedback";
 import {useRecovery} from "./useRecovery";
 import { readLifts, gymSession, liftError } from "./gym-note";
 import { useEffect, useRef, useState } from "react";
@@ -6,6 +7,7 @@ import { collectNotes } from "./useNoteSearch";
 import { movedPath } from "./note-menu.mjs";
 import { openMarkdown, editedMarkdown, createNotePath } from "../../shared/vault-note.mjs";
 
+type NotePosition = { scroll: number; start: number; end: number; mode: "read" | "edit"; focused: boolean };
 export type Note = {
   sha?:string;
   parts?:ReturnType<typeof openMarkdown>;
@@ -194,7 +196,7 @@ function useCollection<T extends { id: string; title: string }>(
 type Preferences={pinnedNotePaths:string[];pinnedTaskIds:string[];recentVisits:{path:string;openedAt:string}[];noteSort:"updated"|"title"|"manual";taskSort:"due"|"priority"};
 const defaultPreferences:Preferences={pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[],noteSort:"updated",taskSort:"due"};
 type Summary = {path:string;title:string;directory:string};
-function fromTask(t:RemoteTask):Task{return {id:t.id,title:t.text,notes:t.notes,timeZone:t.timeZone,remindAtDue:t.remindAtDue,done:t.done,noteId:t.path,line:t.line,version:t.version,scope:t.scope==="work"||(!t.scope&&/^Work\//i.test(t.path))?"Work":"Personal",due:t.dueDate||"",time:t.dueTime||"",priority:t.priority.charAt(0).toUpperCase()+t.priority.slice(1)};}
+function fromTask(t:RemoteTask):Task{return {id:t.id,title:t.text,notes:t.notes,timeZone:t.timeZone,remindAtDue:t.remindAtDue,done:t.done,noteId:t.path,line:t.line,version:t.version,scope:t.scope==="work"?"Work":t.scope==="personal"?"Personal":undefined,due:t.dueDate||"",time:t.dueTime||"",priority:t.priority.charAt(0).toUpperCase()+t.priority.slice(1)};}
 type RemoteTask = Pick<Task,"notes"|"timeZone"|"remindAtDue"> & {id:string;text:string;done:boolean;path:string;line:number;version:string;scope?:"personal"|"work";dueDate?:string;dueTime?:string;priority:string};
 import {online,useOnline} from "../ui/connectivity";
 type NoteConflict={id:string;path:string;sha:string|null;content:string|null;message:string};
@@ -204,6 +206,9 @@ export function useLibrary(account: string | null) {
   const remote=Boolean(api);
   const localNotes = useCollection<Note>(remote ? [] : sampleNotes,remote);
   const localTasks = useCollection<Task>(remote ? [] : sampleTasks,remote);
+  // A read started around a write can still return the old version. Only supersede that exact version.
+  const confirmedTasks = useRef(new Map<string, { before: string; saved: Task }>());
+  useEffect(() => { confirmedTasks.current.clear(); }, [account]);
   const {error:recoveryError,ready:restored,persistNow,kept:editsKept}=useRecovery(account,localNotes,localTasks);
   const [saving,setSaving]=useState(false);
   const connected=useOnline();
@@ -282,7 +287,7 @@ export function useLibrary(account: string | null) {
     if(!api) return;
     let active=true;
     setLoading(!!account);setLoadError("");
-    if(!account){setOrders({});setConflict(null);localNotes.setItems([]);localTasks.setItems([]);setDirectories([]);setPrefs(defaultPreferences);setNoteHistory([]);localNotes.reset();localTasks.reset();return;}
+    if(!account){setOrders({});setConflict(null);localNotes.setItems([]);localTasks.setItems([]);setDirectories([]);setPrefs(defaultPreferences);clearNoteTrail();localNotes.reset();localTasks.reset();return;}
     async function readLibrary(){
       const get=api!.workspace;
       const loadNotes=async()=>{
@@ -291,7 +296,16 @@ export function useLibrary(account: string | null) {
         if(active) localNotes.setItems(records);
       };
       const results=await Promise.allSettled([loadNotes(),get<{directories:string[]}>("noteTree").then(x=>{if(active)setDirectories(x.directories);}),
-        get<{items:RemoteTask[]}>("tasks",{state:"all"}).then(x=>{if(active)localTasks.setItems(x.items.map(fromTask));}),
+        get<{items:RemoteTask[]}>("tasks",{state:"all"}).then(x=>{
+          if(!active)return;
+          const rows=x.items.map(fromTask);
+          for(const [id,change] of confirmedTasks.current){
+            const index=rows.findIndex(t=>t.id===id);
+            if(index>=0 && rows[index].version===change.before && rows[index].done!==change.saved.done)rows[index]=change.saved;
+            else confirmedTasks.current.delete(id);
+          }
+          localTasks.setItems(rows);
+        }),
         get<{orders:{parent:string;folders:string[]}[]}>("folderOrder").then(result=>{if(active)setOrders(Object.fromEntries(result.orders.map(o=>[o.parent,o.folders])));}),
         get<Preferences>("preferences").then(x=>{if(active)setPrefs(x);})]);
       if(active){setLoading(false);const failed=results.find(x=>x.status==="rejected");if(failed?.status==="rejected")setLoadError(String(failed.reason?.message??"Could not load the library."));}
@@ -343,7 +357,10 @@ export function useLibrary(account: string | null) {
   }
   function saveNote(){submitNote();}
   function submitNote(edit?:Pending<Note>){
-    if(!api){localNotes.create();return;}
+    if(!api){
+      if(!localNotes.anchor && localNotes.draft?.title.trim()){localNotes.create();notify("Note created");}
+      return;
+    }
     const note=edit?.draft??localNotes.draft;if(!note?.title.trim())return;
     if(readLifts(note).some(lift=>liftError(lift.values)))return;
     const run=generation.current;
@@ -370,6 +387,7 @@ export function useLibrary(account: string | null) {
       setConflict(null);
       if(!receipt.commit||receipt.path!==(destination??path))throw new Error("The saved note could not be verified. Refresh to check the note.");
       localNotes.edits.delete(note.id);
+      notify(previous ? "Note saved" : "Note created");
       refresh();
       if(localNotes.selected()===note.id&&(!requestedNote.current||requestedNote.current===note.id)){
         localNotes.close();await openNote(receipt.path);
@@ -467,7 +485,10 @@ export function useLibrary(account: string | null) {
   }
   function saveTask(){submitTask();}
   function submitTask(edit?:Pending<Task>){
-    if(!api){localTasks.create();return;}
+    if(!api){
+      if(!localTasks.anchor && localTasks.draft?.title.trim()){localTasks.create();notify("Task created");}
+      return;
+    }
     const task=edit?.draft??localTasks.draft;if(!task?.title.trim())return;
     const run=generation.current;
     void write(async()=>{
@@ -501,6 +522,7 @@ export function useLibrary(account: string | null) {
         throw new Error("The task save could not be verified. Check the list before retrying. Your edits are still here.");
       }
       const saved=fromTask(receipt);
+      notify(previous ? "Task saved" : "Task created");
       localTasks.edits.delete(task.id);
       localTasks.setItems(items=>items.some(t=>t.id===saved.id)?items.map(t=>t.id===saved.id?saved:t):[saved,...items]);
       if(localTasks.selected()===task.id)localTasks.show(saved,true);
@@ -508,7 +530,8 @@ export function useLibrary(account: string | null) {
     });
   }
   const notes={...localNotes,rows:remote?localNotes.rows.map(n=>({...n,pinned:notePins.includes(n.id)})):localNotes.rows,items:remote?localNotes.items.map(n=>({...n,pinned:notePins.includes(n.id)})):localNotes.items,open:openNote,close:()=>{++opening.current;requestedNote.current=null;localNotes.close();},create:saveNote};
-  const tasks={...localTasks,create:saveTask,change:(task:Task)=>localTasks.change(
+  // The editor's anchor is the comparison baseline for unsaved changes, not the current completion state.
+  const tasks={...localTasks,rows:localTasks.items,create:saveTask,change:(task:Task)=>localTasks.change(
     !api&&task.remindAtDue&&(!task.due||!task.time||task.priority!=="High")?{...task,remindAtDue:false}:task
   )};
   const [folder, setFolder] = useState("");
@@ -524,9 +547,14 @@ export function useLibrary(account: string | null) {
   },[folder]);
   const [scope, setScope] = useState<Scope>("All");
   const [noteHistory, setNoteHistory] = useState<
-    { folder: string; query: string; draft: Note | null; existing: boolean }[]
+    { folder: string; query: string; draft: Note | null; existing: boolean; position?: NotePosition }[]
   >([]);
-  function openSource(id: string) {
+  const returning = useRef<{ id: string; position: NotePosition } | null>(null);
+  function clearNoteTrail() {
+    setNoteHistory([]);
+    returning.current = null;
+  }
+  function openSource(id: string, position?: NotePosition) {
     if (notes.anchor?.id === id) return;
     const source = notes.items.find((item) => item.id === id);
     if (!source && !remote) return;
@@ -536,7 +564,7 @@ export function useLibrary(account: string | null) {
         folder,
         query: notes.query,
         draft: notes.draft,
-        existing: !!notes.anchor,
+        existing: !!notes.anchor, position,
       },
     ]);
     setFolder(source?.folder ?? id.split("/").slice(0,-1).join("/"));
@@ -549,10 +577,12 @@ export function useLibrary(account: string | null) {
     setNoteHistory(noteHistory.slice(0, -1));
     setFolder(previous.folder);
     notes.setQuery(previous.query);
+    returning.current = previous.draft && previous.position ? { id: previous.draft.id, position: previous.position } : null;
     if (previous.existing && previous.draft) notes.open(previous.draft.id);
     else notes.show(previous.draft, false);
   }
   function newNote() {
+    clearNoteTrail();
     ++opening.current;requestedNote.current=null;
     setConflict(null);
     notes.show(
@@ -581,7 +611,7 @@ export function useLibrary(account: string | null) {
         title:title.slice(0,400),
         noteId: (source ?? notes.items[0])?.id ?? "",
         ...(remote?{scope:scope==="Work"?"Work" as const:"Personal" as const}:{}),
-        due:dueAt?dueAt.slice(0,10):localDate(),
+        due:dueAt===null?localDate():dueAt.slice(0,10),
         time: "",
         priority: "Normal",
         done: false,
@@ -621,11 +651,38 @@ export function useLibrary(account: string | null) {
       return;
     }
     if(api&&localTasks.edits.has(id)){setError("Save or discard the task changes before marking it complete or reopening it.");return;}
-    if(api){const task=tasks.items.find(t=>t.id===id);if(!task)return;void write(async()=>{const owner=generation.current;await api.workspace("completeTask",{path:task.noteId,line:task.line,text:task.title,version:task.version,done:!task.done});if(owner!==generation.current)return;if(tasks.selected()===id)tasks.close();refresh();});return;}
+    const task=tasks.items.find(t=>t.id===id);
+    if(!task)return;
+    const done=!task.done;
+    const message=done ? "Task completed" : "Task reopened";
+    if(api){
+      void write(async()=>{
+        const owner=generation.current;
+        const receipt=await api.workspace<RemoteTask & {nextTask?:RemoteTask}>("completeTask",{
+          path:task.noteId,line:task.line,text:task.title,version:task.version,done
+        });
+        if(owner!==generation.current)return;
+        refresh();
+        if(!receipt?.version || receipt.done!==done || receipt.path!==task.noteId){
+          throw Error("The task change could not be verified. Check the refreshed list.");
+        }
+        // Repeats may insert a line and change several IDs. Let the full read reconcile those.
+        if(!receipt.nextTask && receipt.id===id && receipt.line===task.line && task.version && receipt.priority && typeof receipt.text==="string"){
+          const saved=fromTask(receipt);
+          confirmedTasks.current.set(id,{before:task.version,saved});
+          localTasks.setItems(rows=>rows.map(t=>t.id===id && t.version===task.version?saved:t));
+        }
+        if(tasks.selected()===id)tasks.close();
+        // Reopening a completed repeat would leave the next occurrence in place.
+        if(receipt.nextTask || receipt.id!==id || receipt.line!==task.line)notify(message);
+        else notify(message,{task:{id,done,version:receipt.version}});
+      });
+      return;
+    }
     setPrefs(p=>({...p,pinnedTaskIds:p.pinnedTaskIds.filter(key=>key!==id)}));
-    tasks.setItems((list) =>
-      list.map((t) => (t.id === id ? { ...t, done: !t.done } : t)),
-    );
+    tasks.setItems(list=>list.map(t=>t.id===id ? {...t,done} : t));
+    if(tasks.selected()===id)tasks.close();
+    notify(message,{task:{id,done,version:task.version}});
   }
   return {
     account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,loading,saving,revision,refresh:()=>{setError("");refresh();},directories,orders,createFolder,changeFolder,orderFolders,deleteRecord,deleteNote,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
@@ -640,7 +697,8 @@ export function useLibrary(account: string | null) {
     taskScope,
     copyTask,toggleTask, togglePreviewNotePin, pinTask, taskPinned, taskPinId,
     openSource,
-    backFromNote,
+    backFromNote, clearNoteTrail, returning,
+    previousNote: noteHistory.at(-1)?.draft,
   };
 }
 export type Library = ReturnType<typeof useLibrary>;

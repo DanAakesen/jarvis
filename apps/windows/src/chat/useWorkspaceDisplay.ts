@@ -5,7 +5,7 @@ import type { Project } from "./factory-data";
 import type { Destination } from "./DesktopNavigation";
 
 export type ResultWindow={id:string;view:GeneratedView;minimised:boolean;pinned:boolean};
-type Display={windows:ResultWindow[];front:string|null;focusRevision?:number;progressId?:string;panelOpen:boolean};
+type Display={windows:ResultWindow[];front:string|null;focusRevision?:number;panelOpen:boolean};
 const empty=():Display=>({windows:[],front:null,panelOpen:false});
 export type PanelController={
   windows:WorkspaceSnapshot["windows"];
@@ -46,20 +46,15 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
   const change=useCallback((next:Display)=>{current.current=next;setDisplay(next);},[]);
   const panel=useRef<PanelController|null>(null);
   const channel=useRef<{lease:string;publish:()=>void}|null>(null);
-  function openView(id:string,view:GeneratedView){
+  const openView=useCallback((id:string,view:GeneratedView)=>{
     const values=current.current.windows;
     if(!values.some(v=>v.id===id)&&values.length+(panel.current?.windows.length??0)>=32)throw Error("Close a result to open another.");
     const previous=values.find(v=>v.id===id);
     const next={id,view,minimised:false,pinned:previous?.pinned??false};
     const windows=previous?values.map(v=>v.id===id?next:v):[...values,next];
-    const progress=id.startsWith("browserTask_")&&view.renderer==="text"&&view.source.id==="now";
-    if(progress&&panel.current?.windows.length){
-      change({...current.current,windows,progressId:id,panelOpen:true});
-    }else{
-      change({focusRevision:(current.current.focusRevision??0)+1,panelOpen:true,windows,front:id});
-    }
+    change({focusRevision:(current.current.focusRevision??0)+1,panelOpen:true,windows,front:id});
     if(latest.current.page!=="chat") latest.current.navigate("chat");
-  }
+  },[change]);
   function focus(id:string){const values=current.current.windows;if(!values.some(v=>v.id===id))return false;
     change({focusRevision:(current.current.focusRevision??0)+1,panelOpen:true,windows:values.map(v=>v.id===id?{...v,minimised:false}:v),front:id});if(latest.current.page!=="chat") latest.current.navigate("chat");return true;}
   function close(id:string){const values=current.current.windows.filter(v=>v.id!==id);change({...current.current,windows:values,front:current.current.front===id?values .slice().reverse().find(v=>!v.minimised)?.id??null:current.current.front});}
@@ -91,6 +86,9 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
           panel.current?.close(cmd.viewId);
         }else switch(cmd.operation){
           case "create":case "update":
+            // Acknowledge browser_do status updates without consuming a result slot or stealing focus.
+            // The browser opens independently. Chat retains the tool outcome.
+            if(cmd.viewId.startsWith("browserTask_")&&cmd.view.renderer==="text"&&cmd.view.source.id==="now")break;
             if(cmd.operation==="update"&&!values.some(v=>v.id===cmd.viewId))throw Error("The requested view is closed.");
             openView(cmd.viewId,cmd.view);expectedView=cmd.viewId;break;
           case "focus":case "show":case "restore":
@@ -181,7 +179,7 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
                   (!factory.issueNumber || location.issueNumber===factory.issueNumber);
                 if(matchesFactory) page?.querySelector("[data-factory-task], [data-focused-issue]")?.scrollIntoView({block:"nearest",inline:"center"});
               }
-              visible=matchesPage&&matchesGroup&&matchesFactory&&(expectedPanel===undefined||Boolean(panel?.getClientRects().length)===expectedPanel)&&(expectedLayout===undefined||(expectedLayout?layout==="columns":layout==="single"));
+              visible=matchesPage&&matchesGroup&&matchesFactory&&(expectedPanel===undefined||Boolean(panel?.getClientRects().length)===expectedPanel)&&(expectedLayout===undefined||(expectedLayout?layout==="columns"||layout==="stack":layout==="single"));
             }
             if(visible)break;
             await new Promise(resolve=>setTimeout(resolve,35));

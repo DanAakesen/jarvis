@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
-import { ArrowLeft, ArrowRight, SidebarSimple, CheckCircle, Globe, MagnifyingGlass, NotePencil, Palette, Plus } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowRight, ChatCircleDots, SidebarSimple, CheckCircle, Globe, MagnifyingGlass, NotePencil, Palette, Plus } from "@phosphor-icons/react";
 import { IconButton } from "../design/Buttons";
 import { formatDate, type Library } from "../library/useLibrary";
 import { destinations, type Destination } from "./DesktopNavigation";
@@ -7,7 +7,8 @@ import { destinations, type Destination } from "./DesktopNavigation";
 type Row = { id: string; group: "Go to" | "Tasks" | "Notes" | "Actions"; label: string; Icon: ComponentType<{ size?: number }>; hint?: string; key?: string; run: () => void };
 
 /** Back and forward, and the command palette of the Jarvis design system (Ctrl+K): go to a page, open a task or note, or start something. */
-export function DesktopCommands({page,go,library,browse,wide,setWide}:{
+export function DesktopCommands({page,go,library,browse,wide,setWide,sideChat,toggleChat}:{
+  sideChat:boolean;toggleChat?:()=>void;
   page:Destination;go:(id:Destination)=>void;library:Library;browse:()=>void;wide:boolean;setWide:(wide:boolean)=>void;
 }){
   const [trail,setTrail]=useState({pages:[page],position:0});
@@ -83,6 +84,7 @@ export function DesktopCommands({page,go,library,browse,wide,setWide}:{
       }else if(event.ctrlKey&&!event.altKey){
         if(key==="k"&&!event.shiftKey||key==="p"&&event.shiftKey){event.preventDefault();show();}
         if(key==="n"){event.preventDefault();create(event.shiftKey?"tasks":"notes");}
+        if(key==="j"&&event.shiftKey&&toggleChat){event.preventDefault();toggleChat();}
         if(key==="t"&&!event.shiftKey){event.preventDefault();browse();}
       }
     };
@@ -95,6 +97,7 @@ export function DesktopCommands({page,go,library,browse,wide,setWide}:{
     <IconButton label="Back" disabled={trail.position===0} onClick={()=>step(-1)}><ArrowLeft size={16}/></IconButton>
     <IconButton label="Forward" disabled={trail.position===trail.pages.length-1} onClick={()=>step(1)}><ArrowRight size={16}/></IconButton>
     <IconButton label="Command palette" title="Command palette (Ctrl+K)" aria-keyshortcuts="Control+K" onClick={show}><MagnifyingGlass size={16}/></IconButton>
+    {toggleChat&&<IconButton label={sideChat?"Hide Chat beside page":"Open Chat beside page"} title="Chat beside page (Ctrl+Shift+J)" aria-expanded={sideChat} aria-keyshortcuts="Control+Shift+J" onClick={toggleChat}><ChatCircleDots size={17} weight={sideChat?"fill":"regular"}/></IconButton>}
     <dialog ref={dialog} className="jv-float jv-palette" aria-label="Command palette"
       onKeyDown={e=>{
         e.stopPropagation();

@@ -1,3 +1,5 @@
+import { notify } from "../design/Feedback";
+import { usePageState, usePageTopic } from "../design/PageMemory";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent, type PointerEvent } from "react";
 import { ArrowsClockwise, CalendarBlank, CaretLeft, CaretRight, CheckCircle, Clock, MagnifyingGlass, MagnifyingGlassMinus, MagnifyingGlassPlus, MapPin, PencilSimple, Plus, WarningCircle, X } from "@phosphor-icons/react";
 import type { Library } from "../library/useLibrary";
@@ -126,6 +128,7 @@ export function useEventEditor(account: string | null, selected: string) {
         replacePreviewCalendar(next);
       }
       setConfirmDelete(false); accepted();
+      notify(remove ? "Event deleted" : draft.fresh ? "Event created" : "Event saved");
     } catch (e) {
       const message = e instanceof Error ? e.message : "Could not confirm the event.";
       if (!remove && account && message.includes("server could not confirm the change")) {
@@ -159,8 +162,8 @@ export function useEventEditor(account: string | null, selected: string) {
  *  Events are created, edited, moved and deleted here; tasks open in their own editor and are never written to the calendar. */
 export function DesktopCalendar({ account, library, openTask, createTask }: { account: string | null; library: Library; openTask: (id: string) => void; createTask: (date: string) => void }) {
   const api = window.jarvisWindow;
-  const [period, setPeriod] = useState<Period>("Week"), [selected, setSelected] = useState(() => dayKey(new Date()));
-  const [filter, setFilter] = useState(""), [picked, setPicked] = useState(""), [revision, setRevision] = useState(0);
+  const [period, setPeriod] = usePageState<Period>("period", "Week"), [selected, setSelected] = usePageState("day", dayKey(new Date()));
+  const [filter, setFilter] = usePageState("filter", ""), [picked, setPicked] = usePageState("event", ""), [revision, setRevision] = useState(0);
   const [now, setNow] = useState(() => new Date()), [dropDate, setDropDate] = useState("");
   const [month, setMonth] = useState(() => selected.slice(0, 7));
   const editor = useEventEditor(account, selected);
@@ -186,7 +189,7 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
     keep.current = null;
   }, [hour]);
   // The hour grid opens at the start of the day's usual hours; the night is a scroll away.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const grid = scroller.current?.querySelector<HTMLElement>(".jv-cal");
     if (grid && scroller.current) scroller.current.scrollTop = grid.offsetHeight / 24 * 6.7;
   }, [period]);
@@ -203,6 +206,7 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
   const on = (day: string) => visible.filter(e => onDay(e, day));
   const tasksOn = (day: string) => library.tasks.items.filter(t => t.due === day && match(t.title));
   const pickedEvent = visible.find(e => e.id === picked);
+  usePageTopic([period, selected, pickedEvent?.subject].filter(Boolean).join(" · "));
   const locked = !!api && !account;
 
   function move(direction: number) {

@@ -23,6 +23,7 @@ void app.whenReady().then(async()=>{
    const prefs={pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[],noteSort:"updated",taskSort:"due"};
    let l,releasePage,releaseNote,mode="wrong",version="a",body="# Test\\nBefore",visits=[];
    const task={id:"T",path:"A.md",line:4,text:"Plan",priority:"normal",version:"1",done:false};
+   let stale,reads=0;
    let recovery={format:1,notes:[],tasks:[]};
    window.jarvisWindow={
      loadLibraryDrafts:async()=>({lease:"fixture",data:structuredClone(recovery)}),
@@ -42,14 +43,18 @@ void app.whenReady().then(async()=>{
            version="b";body=input.content;
            return {path:input.path,commit:"verified"};
          case "noteTree":return {directories:[]};
-         case "tasks":return {items:[task]};
+         case "tasks":reads++;return {items:[stale??task]};
          case "saveTask":{
            check(input.version===task.version,"stale task version");
            if(mode==="wrong")return {...task,id:"other"};
            Object.assign(task,{text:input.newText,scope:input.scope,version:String(Number(task.version)+1)});
            return {...task};
          }
-         case "completeTask":throw Error("HTTP 409");
+         case "completeTask":
+           if(mode!=="complete"||input.version!==task.version||input.path!==task.path||input.line!==task.line)throw Error("HTTP 409");
+           stale={...task};
+           Object.assign(task,{done:input.done,version:String(Number(task.version)+1)});
+           return {...task};
          case "folderOrder":return {orders:[]};
          case "preferenceOperations":visits.push(input.operations[0].path);return prefs;
          case "preferences":return prefs;
@@ -115,6 +120,18 @@ void app.whenReady().then(async()=>{
    delete navigator.onLine;window.dispatchEvent(new Event("online"));
    await wait(()=>task.version==="3"&&!l.saving&&!l.queued);
    check(task.text==="Offline task","Lost queued edit");
+   // Simulate the cached list lagging behind a successful write, then an independent change.
+   mode="complete";
+   for(const done of [true,false]){
+     l.tasks.open("T");await wait(()=>l.tasks.draft?.id==="T");
+     const before=reads;
+     l.toggleTask("T");await wait(()=>reads>before&&!l.saving&&!l.loading);
+     check(!l.tasks.draft&&l.tasks.rows[0].done===done&&l.tasks.rows[0].version===task.version,"stale refresh reversed a task action");
+   }
+   stale=undefined;
+   Object.assign(task,{done:true,version:"6"});
+   l.refresh();await wait(()=>l.tasks.rows[0].version==="6");
+   check(l.tasks.rows[0].done,"newer task update was masked");
    resumed.unmount();
  })()`);
  console.log('Progressive index, out-of-order opens, close, receipt validation and conflict retention passed.');
