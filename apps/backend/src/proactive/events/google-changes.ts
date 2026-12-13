@@ -4,14 +4,24 @@ import type { SettingsStore } from '../../core/settings.js';
 import type { GoogleChangePosition, GoogleChangeSnapshot, GoogleChangeStore } from '../../database/google-change-store.js';
 import { GoogleApiError, type GoogleApiClient, type GoogleReadSession } from '../../google/api-client.js';
 import {
+  addedMirrorInvitation,
   canMirrorExistingEvent,
   hasMirrorAttendee,
+  isBusyEvent,
   isMirrorAttendee,
+  pendingMirrorSwap,
+  workMirrorMark,
+  WORK_MIRROR_CLEARED,
   isUpcomingEvent,
   mirrorResponseStatus,
   mirrorVisibilityField,
   readWorkMirrorSettingsSafe,
-  withMirrorAttendee,
+  isWorkMirrorEligibleEvent,
+  isWorkMirrorOptedOut,
+  mirrorEmailHash,
+  mirrorInvitation,
+  withWorkMirrorExtendedProperty,
+  WORK_MIRROR_OPT_OUT_VALUE,
   withSendUpdates,
   type MirrorEmails,
 } from '../../google/calendar-mirror.js';
@@ -227,6 +237,7 @@ export function createGoogleChanges(options: {
       options.warn('calendar', 'work_mirror_settings_read_failed');
     });
     const mirrorEmail = mirror.email;
+    const addressHash = mirrorEmail && mirrorEmailHash(mirrorEmail);
     const timeZone = options.timeZone ?? 'Europe/Copenhagen';
     let { position, revision } = await store.read(stream);
     for (let page = 0; page < 4; page++) {
@@ -254,24 +265,39 @@ export function createGoogleChanges(options: {
         const location = safeText(typeof event.location === 'string' ? event.location : '', 100, '');
         const shown = { title, ...(start ? { start } : {}), ...(end ? { end } : {}), location };
         const mirrorResponse = mirrorResponseStatus(event, mirrorEmail);
+        const cleared = workMirrorMark(event) === WORK_MIRROR_CLEARED;
         const snapshot: GoogleChangeSnapshot = {
           ...shown,
           fingerprint: calendarFingerprint(event, mirror.guardEmails),
-          ...(mirrorResponse ? { mirrorResponse } : {}),
+          ...(mirrorResponse && addressHash ? { mirrorResponse, mirrorEmailHash: addressHash } : {}),
+          ...(cleared && mirrorResponse ? { mirrorSeenAfterClear: true } : {}),
         };
         if (!position.baseline) {
+          // An older event may predate invitation marks. A previously observed guest disappearing on the
+          // same setting is an opt-out too. Keep this evidence on a failed PATCH until the next observation.
+          const removed = mirrorEmail && !mirrorResponse && isBusyEvent(event) && (!cleared || previous?.mirrorSeenAfterClear) &&
+            (addedMirrorInvitation(event, mirrorEmail) ||
+              (!isWorkMirrorOptedOut(event) && (previous?.mirrorEmailHash === addressHash ||
+                (previous?.mirrorResponse && !previous.mirrorEmailHash && !mirror.retiringEmails.length))));
           if (mirrorEmail && !cancelled && !hasMirrorAttendee(event, mirrorEmail) &&
-              canMirrorExistingEvent(event, options.now(), timeZone)) {
+              !pendingMirrorSwap(event, mirror.retiringEmails) && (removed ? isWorkMirrorEligibleEvent(event) : canMirrorExistingEvent(event, options.now(), timeZone))) {
+            if (removed && addressHash) {
+              snapshot.mirrorEmailHash = addressHash;
+              if (cleared) snapshot.mirrorSeenAfterClear = true;
+            }
             try {
+              if (typeof event.etag !== 'string' || !event.etag) throw new Error('Missing calendar version');
               await options.google.request(
                 'calendar',
-                withSendUpdates(`/calendars/primary/events/${encodeURIComponent(id)}`, 'all'),
+                withSendUpdates(`/calendars/primary/events/${encodeURIComponent(id)}`, removed ? 'none' : 'all'),
                 {
                   method: 'PATCH',
                   signal,
-                  ...(typeof event.etag === 'string' && event.etag ? { ifMatch: event.etag } : {}),
-                  body: {
-                    attendees: withMirrorAttendee(event.attendees, mirrorEmail),
+                  ifMatch: event.etag,
+                  body: removed ? {
+                    extendedProperties: withWorkMirrorExtendedProperty(undefined, WORK_MIRROR_OPT_OUT_VALUE),
+                  } : {
+                    ...mirrorInvitation(event, mirrorEmail),
                     ...mirrorVisibilityField(event, mirror.privateVisibility),
                   },
                 },
