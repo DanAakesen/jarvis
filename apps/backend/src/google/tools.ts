@@ -1386,7 +1386,6 @@ export function createGoogleModule(
         const location = input?.location === undefined ? undefined : string(input.location, 'location', 0, 500);
         const start = dateTime(input?.startDateTime, 'startDateTime');
         const end = dateTime(input?.endDateTime, 'endDateTime');
-        validateWindow(start, end, 14);
         const fromEventId = input?.fromEventId === undefined ? undefined : eventIdInput(input.fromEventId, 'fromEventId');
         const toEventId = input?.toEventId === undefined ? undefined : eventIdInput(input.toEventId, 'toEventId');
         const legKey = input?.legKey === undefined ? undefined : string(input.legKey, 'legKey', 1, 256);
@@ -1395,6 +1394,11 @@ export function createGoogleModule(
         // Filling a missing place authorizes adding missing travel, never revising or restoring an owner's leg.
         const placed = chatTravel.getStore()?.placed;
         const missingOnly = wake || Boolean((toEventId && placed?.has(toEventId)) || (fromEventId && placed?.has(fromEventId)));
+        // Bound the actual block, including any buffer, whether the update or PI calls the writer.
+        if (!wake && missingOnly && end.getTime() - start.getTime() > 12 * 60 * 60_000) {
+          return { status: 'invalid_range', detail: 'Travel exceeds 12 hours. Check the route. No travel was added.' };
+        }
+        validateWindow(start, end, 14);
         const refusal = wake && input ? travelWakeRefusal(input) : undefined;
         if (refusal) throw new ToolRefusal(refusal);
         const from = input?.from === undefined ? undefined : string(input.from, 'from', 1, 200);
@@ -1674,7 +1678,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_update_event',
-      description: 'Update a Google Calendar event. In Chat when given a missing place, first use apple_maps driving with query=location and arriveBy=start to include the drive. Skip routing if unwanted. Report both outcomes. Use occurrence or master eventId (scope="series" for all), startDate/exclusive endDate or startDateTime/endDateTime. Change a recurring schedule with master recurrence lines ([] clears). Omitted fields stay.',
+      description: 'Update a Google Calendar event by eventId. In Chat, for a missing place first use apple_maps driving with query=location and arriveBy=start unless travel is unwanted. Report both outcomes. Default to one occurrence (scope="series" for all). Use startDate/exclusive endDate or startDateTime/endDateTime. Change recurring schedules via master recurrence lines ([] clears). Omitted fields and guests stay unchanged.',
       inputSchema: {
         type: 'object',
         properties: {
