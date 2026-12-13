@@ -22,6 +22,8 @@ export const X_CATCHUP_MAX_QUERIES = 25;
 /** Results requested per recent-search query (X API v2 minimum is 10). */
 export const X_CATCHUP_PAGE_SIZE = 10;
 const CHECKPOINT_HEARTBEAT_MS = 2 * 60_000;
+/** While a stream stays open, its content-free counts are logged on the first chunk after this long, and once more when it closes. */
+export const X_STREAM_COUNTS_MS = 30 * 60_000;
 /** A heartbeat checkpoint that timed out or that the database refused is tried again on the first heartbeat after this, not a full interval later. */
 const CHECKPOINT_RETRY_MS = 30_000;
 const MAX_RATE_WAIT_MS = 15 * 60_000;
@@ -55,24 +57,27 @@ const rulesSchema = z.object({
   }).optional(),
   errors: z.array(z.unknown()).optional(),
 });
+const postIdShape = /^[1-9]\d{0,19}$/u;
 const streamTweetSchema = z.object({
-  id: z.string().regex(/^[1-9]\d{0,19}$/u), author_id: z.string(), text: z.string(), created_at: z.iso.datetime({ offset: true }),
+  id: z.string().regex(postIdShape), author_id: z.string(), text: z.string(), created_at: z.iso.datetime({ offset: true }),
   note_tweet: z.object({ text: z.string() }).optional(),
   referenced_tweets: z.array(z.object({ type: z.string(), id: z.string().optional() })).optional(),
 });
 const includedTweetSchema = z.object({
-  id: z.string().regex(/^[1-9]\d{0,19}$/u),
+  id: z.string().regex(postIdShape),
   text: z.string(),
   note_tweet: z.object({ text: z.string() }).optional(),
 });
+// Expansions are read entry by entry (readExpansions), so a malformed included post never discards the valid primary post.
 const postSchema = z.object({
   data: streamTweetSchema,
-  includes: z.object({ tweets: z.array(includedTweetSchema).optional() }).optional(),
+  includes: z.unknown().optional(),
   matching_rules: z.array(z.object({ id: z.string() })),
 });
+// Rows and expansions are read one by one, so one malformed entry never discards the page's valid posts.
 const recentSearchSchema = z.object({
-  data: z.array(streamTweetSchema).optional(),
-  includes: z.object({ tweets: z.array(includedTweetSchema).optional() }).optional(),
+  data: z.array(z.unknown()).optional(),
+  includes: z.unknown().optional(),
   meta: z.object({ result_count: z.number(), next_token: z.string().optional() }).optional(),
 });
 
@@ -81,7 +86,7 @@ export const tiboStreamStates = [
   'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error', 'idle', 'received_post', 'settings_error',
   'lease_acquired', 'lease_wait', 'lease_lost', 'lease_released', 'lease_error', 'checkpoint_error', 'status_error', 'retry_capped',
   'connecting', 'closed', 'retry', 'delivery_failed', 'connection_limit', 'heartbeat_timeout', 'disconnect_notice', 'catchup_started', 'catchup_cap',
-  'daily_cap', 'catchup_completed', 'catchup_failed', 'catchup_aborted', 'catchup_truncated',
+  'daily_cap', 'catchup_completed', 'catchup_failed', 'catchup_aborted', 'catchup_truncated', 'stream_counts',
 ] as const;
 type State = typeof tiboStreamStates[number];
 /**
@@ -103,7 +108,7 @@ function sourceState(state: State): Omit<StreamSourceStatus, 'observedAt'> | und
     case 'catchup_failed': return { state: 'stale', reason: 'read_failed' };
     case 'connecting': case 'closed': case 'retry': case 'catchup_started': case 'catchup_cap':
     case 'delivery_retry': case 'received_reset': case 'received_post':
-    case 'catchup_completed': case 'catchup_aborted': case 'catchup_truncated': return;
+    case 'catchup_completed': case 'catchup_aborted': case 'catchup_truncated': case 'stream_counts': return;
     default: return { state: 'unavailable', reason: 'read_failed' };
   }
 }
@@ -153,7 +158,7 @@ export interface XDailyPosts { utcDay: string; received: number; cap: number }
 const utcDay = (at: Date) => at.toISOString().slice(0, 10);
 const untilNextUtcDay = (at: Date) => Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate() + 1) - at.getTime();
 
-interface StreamFields extends SqlErrorFields {
+interface StreamFields extends SqlErrorFields, Partial<StreamCounts> {
   cause?: CheckpointCause;
   endpoint?: 'rules' | 'stream' | 'recent';
   refusal?: 'connection' | 'request' | 'unknown';
@@ -168,6 +173,36 @@ interface StreamFields extends SqlErrorFields {
   returned?: number;
   processed?: number;
   matched?: number;
+}
+
+/**
+ * What one open stream connection received, as counts only: blank keep-alive lines, non-blank lines, and how each line ended.
+ * No ID, text, rule or error ever goes in. Logged as `stream_counts` while open and on `closed`.
+ */
+interface StreamCounts {
+  openMs: number;
+  /** Blank lines: X's keep-alive, about every 20 seconds. */
+  keepalives: number;
+  /** Non-blank lines of any kind. */
+  lines: number;
+  /** Lines that could not be decoded as UTF-8 JSON; the first one closes the connection. */
+  unreadable: number;
+  /** Lines without a post that were not a disconnect notice. */
+  ignored: number;
+  /** Lines with a post whose primary fields or rule list failed validation: never delivered. */
+  rejected: number;
+  /** Posts naming a rule this connection does not own; the first one closes the connection (`mixed_rules`). */
+  unknownRules: number;
+  /** Valid posts without a matching watch rule. */
+  unmatched: number;
+  /** Valid posts already handled by the running catch-up. */
+  duplicates: number;
+  /** Valid posts stored with an alert notice for PI. */
+  eligible: number;
+  /** Valid posts stored for billing only, because the watch filters declined them. */
+  filtered: number;
+  /** Malformed included posts dropped from otherwise valid posts. */
+  dropped: number;
 }
 
 class StreamError extends Error {
@@ -291,13 +326,50 @@ interface DailyCount {
 type StreamTweet = z.infer<typeof streamTweetSchema>;
 type IncludedTweet = z.infer<typeof includedTweetSchema>;
 
+/** The included posts X returned with a post or page, read one by one. */
+interface Expansions {
+  /** Included posts that passed validation: the only source of quoted text. */
+  readonly valid: readonly IncludedTweet[];
+  /** Every included post ID X returned in a readable form, valid or not, because X bills each one. */
+  readonly billedIds: readonly string[];
+  /** IDs carried by a malformed entry. A quote with one of these IDs is never attributed. */
+  readonly suspectIds: ReadonlySet<string>;
+  /** Malformed entries dropped (an unreadable `includes` or `includes.tweets` counts as one). */
+  readonly dropped: number;
+}
+const noExpansions: Expansions = { valid: [], billedIds: [], suspectIds: new Set(), dropped: 0 };
+
+function readExpansions(includes: unknown): Expansions {
+  if (includes === undefined) return noExpansions;
+  if (typeof includes !== 'object' || includes === null || Array.isArray(includes)) return { ...noExpansions, dropped: 1 };
+  const tweets = (includes as { tweets?: unknown }).tweets;
+  if (tweets === undefined) return noExpansions;
+  if (!Array.isArray(tweets)) return { ...noExpansions, dropped: 1 };
+  const valid: IncludedTweet[] = [];
+  const billedIds: string[] = [];
+  const suspectIds = new Set<string>();
+  let dropped = 0;
+  for (const entry of tweets) {
+    const parsed = includedTweetSchema.safeParse(entry);
+    if (parsed.success) {
+      valid.push(parsed.data);
+      billedIds.push(parsed.data.id);
+      continue;
+    }
+    dropped += 1;
+    const id: unknown = typeof entry === 'object' && entry !== null ? (entry as { id?: unknown }).id : undefined;
+    if (typeof id === 'string' && postIdShape.test(id)) { billedIds.push(id); suspectIds.add(id); }
+  }
+  return { valid, billedIds, suspectIds, dropped };
+}
+
 function extractQuotedPost(
   referencedTweets: StreamTweet['referenced_tweets'],
-  includedTweets: readonly IncludedTweet[] | undefined,
+  expansions: Expansions,
 ): { id: string; text: string } | undefined {
   const quotedRef = referencedTweets?.find(ref => ref.type === 'quoted' && typeof ref.id === 'string');
-  if (!quotedRef?.id || !includedTweets?.length) return undefined;
-  const match = includedTweets.find(tweet => tweet.id === quotedRef.id);
+  if (!quotedRef?.id || !expansions.valid.length || expansions.suspectIds.has(quotedRef.id)) return undefined;
+  const match = expansions.valid.find(tweet => tweet.id === quotedRef.id);
   if (!match) return undefined;
   const text = (match.note_tweet?.text ?? match.text).trim();
   return text ? { id: match.id, text } : undefined;
@@ -307,10 +379,13 @@ function isoSeconds(at: Date): string {
   return at.toISOString().replace(/\.\d{3}Z$/u, 'Z');
 }
 
+/** How a delivered post ended: stored with an alert notice, stored for billing only, or no watch to store it for. */
+type Delivery = 'eligible' | 'filtered' | 'unmatched';
+
 async function deliverWatchPost(
   options: Options,
   data: StreamTweet,
-  includedTweets: readonly IncludedTweet[] | undefined,
+  expansions: Expansions,
   candidates: WatchRule[],
   daily: DailyCount,
   signal: AbortSignal,
@@ -318,11 +393,11 @@ async function deliverWatchPost(
   now: () => Date,
   countExpanded = true,
   onMatch?: () => void,
-): Promise<void> {
+): Promise<Delivery> {
   const watchIds = [...new Set(candidates.flatMap(rule => rule.criteria.map(item => item.watch.id)))];
-  if (!watchIds.length) return;
+  if (!watchIds.length) return 'unmatched';
   const liveText = data.note_tweet?.text ?? data.text;
-  const quoted = extractQuotedPost(data.referenced_tweets, includedTweets);
+  const quoted = extractQuotedPost(data.referenced_tweets, expansions);
   const receivedAt = now();
   const personOnly = candidates.every(rule => rule.criteria.every(item => item.mode === 'person'));
   const excludedRef = data.referenced_tweets?.some(ref => ref.type === 'retweeted' || (personOnly && ref.type === 'replied_to')) ?? false;
@@ -348,15 +423,17 @@ async function deliverWatchPost(
     onMatch?.();
     options.log(notice.reset ? 'received_reset' : 'received_post');
   }
-  // referenced_tweets.id also expands replied_to parents; bill every returned included ID even though only quoted text goes to PI.
+  // referenced_tweets.id also expands replied_to parents; bill every returned included ID, malformed entries too,
+  // even though only valid quoted text goes to PI.
   const expandedIds = countExpanded
-    ? [...new Set((includedTweets ?? []).map(tweet => tweet.id).filter(id => id !== data.id))]
+    ? [...new Set(expansions.billedIds.filter(id => id !== data.id))]
     : [];
   if (expandedIds.length && options.recordExpandedReads) {
     await options.recordExpandedReads(expandedIds, receivedAt, shutdown).catch(() => {});
   }
   signal.throwIfAborted();
   await daily.received(expandedIds.length ? [data.id, ...expandedIds] : [data.id], signal);
+  return notice ? 'eligible' : 'filtered';
 }
 
 interface CatchupPlan {
@@ -387,6 +464,8 @@ async function runGapCatchup(
   let queries = 0;
   let returned = 0;
   let matched = 0;
+  let rejected = 0;
+  let dropped = 0;
   let failure: StreamFields | undefined;
   // Recent search lags the live stream. Keep reading live while the last second of the gap indexes.
   const endTime = new Date(Math.ceil(connectedAt.getTime() / 1000) * 1000);
@@ -433,11 +512,21 @@ async function runGapCatchup(
       break;
     }
 
-    const rows = parsed.data ?? [];
-    returned += rows.length;
-    const included = parsed.includes?.tweets ?? [];
+    const rows: StreamTweet[] = [];
+    // A malformed row is never delivered, but X billed it: keep its ID when it has a readable one.
+    const rejectedIds: string[] = [];
+    for (const entry of parsed.data ?? []) {
+      const row = streamTweetSchema.safeParse(entry);
+      if (row.success) { rows.push(row.data); continue; }
+      rejected += 1;
+      const id: unknown = typeof entry === 'object' && entry !== null ? (entry as { id?: unknown }).id : undefined;
+      if (typeof id === 'string' && postIdShape.test(id)) rejectedIds.push(id);
+    }
+    returned += parsed.data?.length ?? 0;
+    const included = readExpansions(parsed.includes);
+    dropped += included.dropped;
     if (parsed.meta?.next_token) truncated = true;
-    const allPageIds = [...new Set([...rows.map(row => row.id), ...included.map(tweet => tweet.id)])];
+    const allPageIds = [...new Set([...rows.map(row => row.id), ...rejectedIds, ...included.billedIds])];
     if (!allPageIds.length) continue;
 
     const pageReceivedAt = now();
@@ -508,7 +597,7 @@ async function runGapCatchup(
     if (hitDailyCap || aborted || failed) break;
   }
 
-  const counts = { queries, returned, processed: processedPosts, matched };
+  const counts = { queries, returned, processed: processedPosts, matched, ...(rejected ? { rejected } : {}), ...(dropped ? { dropped } : {}) };
   if (hitDailyCap) {
     options.log('catchup_cap', counts);
     if (truncated) options.log('catchup_truncated');
@@ -607,6 +696,12 @@ async function readStream(
     const reader = response.body.getReader();
     const cancel = () => { void reader.cancel().catch(() => {}); };
     connection.addEventListener('abort', cancel, { once: true });
+    const counts: StreamCounts = {
+      openMs: 0, keepalives: 0, lines: 0, unreadable: 0, ignored: 0, rejected: 0, unknownRules: 0,
+      unmatched: 0, duplicates: 0, eligible: 0, filtered: 0, dropped: 0,
+    };
+    const snapshot = (): StreamCounts => ({ ...counts, openMs: Math.max(0, now().getTime() - connectedAt.getTime()) });
+    let countsLoggedAt = connectedAt.getTime();
     try {
       let pending = '';
       const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -616,14 +711,26 @@ async function readStream(
         clearTimeout(timer);
         if (catchupCapError) throw catchupCapError;
         if (done) throw new StreamError('disconnected');
-        pending += decoder.decode(value, { stream: true });
+        try {
+          pending += decoder.decode(value, { stream: true });
+        } catch (cause) {
+          counts.unreadable += 1;
+          throw cause;
+        }
         let end: number;
         while ((end = pending.indexOf('\n')) >= 0) {
           const line = pending.slice(0, end).trim();
           pending = pending.slice(end + 1);
-          if (!line) continue;
+          if (!line) { counts.keepalives += 1; continue; }
+          counts.lines += 1;
           if (line.length > 128 * 1024) throw new StreamError('provider_error');
-          const event = JSON.parse(line);
+          let event: ReturnType<typeof JSON.parse>;
+          try {
+            event = JSON.parse(line);
+          } catch (cause) {
+            counts.unreadable += 1;
+            throw cause;
+          }
           if (!event?.data) {
             if (tooManyConnections(event)) {
               throw new StreamError('connection_limit', 0, { endpoint: 'stream', refusal: 'connection' });
@@ -635,18 +742,31 @@ async function readStream(
           // A rule may be added while connected. Stop consuming if X starts sending that traffic.
           if (event?.data?.id && Array.isArray(event.matching_rules) &&
               event.matching_rules.some((match: { id?: unknown } | null) => typeof match?.id === 'string' && !rules.has(match.id))) {
+            counts.unknownRules += 1;
             throw new StreamError('mixed_rules', 300_000);
           }
           const parsed = postSchema.safeParse(event);
-          if (!parsed.success) continue;
+          if (!parsed.success) {
+            if (event?.data) counts.rejected += 1;
+            else counts.ignored += 1;
+            continue;
+          }
           const { data, includes, matching_rules } = parsed.data;
           const candidates = matching_rules.flatMap(match => rules.get(match.id) ?? []);
-          if (!candidates.length) continue;
-          if (seenInCatchup.has(data.id)) continue;
+          if (!candidates.length) { counts.unmatched += 1; continue; }
+          if (seenInCatchup.has(data.id)) { counts.duplicates += 1; continue; }
           if (catchupActive) seenOnStream.add(data.id);
-          await deliverWatchPost(options, data, includes?.tweets, candidates, daily, signal, shutdown, now);
+          const expansions = readExpansions(includes);
+          counts.dropped += expansions.dropped;
+          const outcome = await deliverWatchPost(options, data, expansions, candidates, daily, signal, shutdown, now);
+          counts[outcome] += 1;
         }
         if (pending.length > 128 * 1024) throw new StreamError('provider_error');
+        // Riding on the heartbeat: no timer of its own, and one line per interval however many chunks arrive.
+        if (now().getTime() - countsLoggedAt >= X_STREAM_COUNTS_MS) {
+          countsLoggedAt = now().getTime();
+          options.log('stream_counts', snapshot());
+        }
         await hooks.onHeartbeat();
         arm();
       }
@@ -656,7 +776,7 @@ async function readStream(
     } finally {
       connection.removeEventListener('abort', cancel);
       await reader.cancel().catch(() => {});
-      options.log('closed');
+      options.log('closed', snapshot());
       reader.releaseLock();
       idle.abort();
       await catchupTask?.catch(() => {});
