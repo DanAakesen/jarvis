@@ -33,6 +33,7 @@ describe('daily PI profile reflection', () => {
     const writes: Array<{ content: string; sourceMessageIds: readonly string[] }> = [];
     const saved: unknown[] = [];
     const stages: string[] = [];
+    const changes: string[] = [];
     const cursor = createMemoryProfileReflectionCursorStore('2');
     const generate = vi.fn(async (prompt: string) => {
       expect(prompt).toContain('Current About me (data):');
@@ -47,6 +48,7 @@ describe('daily PI profile reflection', () => {
     const job = createProfileReflectionJob({
       captureSettings: async () => ({ automaticCapture: true }),
       onStage: stage => stages.push(stage),
+      onChange: change => changes.push(change),
       messages: { async readAfter(after, limit) { return messages.filter(row => BigInt(row.id) > BigInt(after)).slice(0, limit); } },
       cursor,
       profile: {
@@ -67,6 +69,7 @@ describe('daily PI profile reflection', () => {
     expect(await cursor.read()).toBe('4');
     expect(await cursor.lastReview()).toMatchObject({ messages: 2, profileChanged: true, memoriesSaved: 1 });
     expect(generate).toHaveBeenCalledOnce();
+    expect(changes).toEqual(['profile', 'memory']);
     expect(stages).toEqual(['read_inputs', 'model_request', 'validate_proposal', 'write_profile', 'save_memory', 'advance_cursor']);
   });
 

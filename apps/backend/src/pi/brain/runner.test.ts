@@ -859,7 +859,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
       notificationTitle: 'Please check this yourself', notificationBody: 'Open Chat for details.',
     });
-    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['held_notice_sent:missing_evidence:no_match']);
+    expect(settles.mock.calls.flatMap(([items]) => items)).toEqual([{
+      id: expect.any(String), noticeWakeId: t.gateway.wakes.at(-1)!.runId, outcome: 'held_notice_sent:missing_evidence:no_match',
+    }]);
     const [receipt] = [...t.conversations.proactiveReceipts.values()];
     expect(receipt?.evidence).toMatchObject([{ source: 'mail', origin: 'event' }]);
   });
@@ -2138,6 +2140,7 @@ describe('priority screening before a wake', () => {
       });
       await watched.enqueue(news(1, watched.now()));
       expect(await watched.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+      expect(await watched.proactive.recentWakes(1)).toMatchObject([{ trigger: 'watch', eventCount: 1 }]);
     });
 
     it('lets a scheduled look take the waiting events through screening, which closes what is below the floor', async () => {

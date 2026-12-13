@@ -100,7 +100,7 @@ export interface BackgroundOutreachDecision {
 }
 
 export const reviewReasons = ['covered', 'unchanged', 'irrelevant', 'no_action'] as const;
-const outreachQuietLabels = {
+export const outreachQuietLabels = {
   covered: 'Already covered.',
   unchanged: 'No material change.',
   irrelevant: 'Irrelevant to the owner.',
@@ -201,6 +201,8 @@ export interface EventSettlement {
   outcome: string;
   /** The model call this event was part of, when it reached the model. */
   batchId?: string;
+  /** Attribute a server decision to a wake without counting it as model outreach or X prompt admission. */
+  noticeWakeId?: string;
   /** State/policy invalidations can be reactivated by a later valid observation. */
   reopenable?: boolean;
   /** The still-waiting event that stands for this one in a burst; its collapsed count grows by `collapsedCount`. */
@@ -305,7 +307,7 @@ export interface EventQueueStore extends PriorityQueueStore {
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
   /** Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the waiting row. */
-  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string): Promise<void>;
+  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeWakeId?: string): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
