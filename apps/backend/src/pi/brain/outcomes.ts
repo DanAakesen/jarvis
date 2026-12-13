@@ -50,6 +50,11 @@ export const brainLogReasons = [
 ] as const;
 export type BrainLogReason = (typeof brainLogReasons)[number];
 
+/** What a completed reflection did with the Vault map (`VaultMapOutcome` in reflection.ts), the only map words `pi.reflection` exports. */
+export const vaultMapOutcomes = new Set([
+  'off', 'read_failed', 'no_sources', 'kept', 'not_selected', 'sources_changed', 'refused', 'write_failed', 'unchanged', 'written',
+] as const);
+
 export const reflectionFailureReasons = new Set([
   'read_inputs', 'model_request', 'validate_proposal', 'write_profile', 'save_memory', 'advance_cursor',
   'reflection_json_invalid', 'reflection_shape_invalid', 'reflection_about_me_invalid', 'reflection_memories_invalid',

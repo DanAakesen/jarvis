@@ -2083,7 +2083,7 @@ try {
         }
         if (result.outcome === 'idle') return 'idle';
         logger.info({ outcome: 'completed', messages: result.messages, profileChanged: result.profileChanged,
-          memoriesSaved: result.memoriesSaved }, 'pi.reflection');
+          memoriesSaved: result.memoriesSaved, vaultMap: result.vaultMap }, 'pi.reflection');
         return 'done';
       } catch (error) {
         if (error === noAdmission) return deferred ? 'deferred' : 'idle';
@@ -2109,7 +2109,7 @@ try {
       const [messages, archive, vault] = await Promise.all([
         readReflectionMessages?.('0', 6).catch(() => []) ?? [],
         settings.sources.memory ? memoryStore?.list(5, signal).catch(() => undefined) : undefined,
-        settings.sources.notes ? vaultPiContext?.read(signal).catch(() => '') : '',
+        settings.sources.notes ? vaultPiContext?.read(signal, { curatedMap: false }).catch(() => '') : '',
       ]);
       const history = messages.filter(message => !hasCredentialMarker(message.text))
         .map(({ id, text }) => ({ messageId: id, text: text.slice(0, 400) }));
@@ -2208,7 +2208,7 @@ try {
     ...(readXWatchlist ? { readXWatchlist } : {}),
     ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
     // The wake reads p0.md directly (readWakeSources), so the indexed copy keeps only the Vault maps.
-    ...(vaultPiContext ? { readIndexedContext: (signal: AbortSignal) => vaultPiContext.read(signal, { priorities: false }) } : {}),
+    ...(vaultPiContext ? { readIndexedContext: (signal: AbortSignal) => vaultPiContext.read(signal, { priorities: false, curatedMap: false }) } : {}),
     ...(memoryStore ? { readChangeRecall: async (events: readonly { readonly summary: string }[], signal: AbortSignal) => {
       const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
       const result = await readFusedRecallContext(memoryStore, '', text, signal);

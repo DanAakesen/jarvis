@@ -6,9 +6,13 @@ import { blocksAutomaticMemory, hasCredentialMarker, normalizeMemoryCategory, no
 import {
   MANAGED_VAULT_MAP_MAX_CHARACTERS, parseManagedVaultMap, renderVaultMapSelection, vaultMapSourceHash, vaultMapSources,
 } from '../managed-vault-map.js';
+import type { vaultMapOutcomes } from './outcomes.js';
 
 export const REFLECTION_MESSAGE_BATCH = 20;
 export const REFLECTION_MESSAGE_MAX_CHARACTERS = 1_000;
+/** The Vault reads (SQL inventory and the GitHub note, whose first call may mint a token) and the GitHub write each get their own budget. */
+export const VAULT_MAP_READ_MS = 10_000;
+export const VAULT_MAP_WRITE_MS = 15_000;
 
 const sourceId = { type: 'string' };
 export const reflectionResponseSchema = {
@@ -61,6 +65,8 @@ export interface ProfileReflectionOptions {
     readonly update: (expectedManaged: string, expectedNoteExists: boolean, sourceHash: string, next: string, signal: AbortSignal) => Promise<{
       readonly changed: boolean;
       readonly content: string | null;
+      /** True when the managed-section rules refused the change (an owner edit, broken markers or refused text). */
+      readonly refused?: boolean;
     }>;
     readonly indexWritten: (content: string, signal: AbortSignal) => Promise<void>;
   } | undefined;
@@ -74,12 +80,22 @@ export interface ProfileReflectionOptions {
   readonly onStage?: (stage: 'read_inputs' | 'model_request' | 'validate_proposal' | 'write_profile' | 'save_memory' | 'advance_cursor') => void;
 }
 
+/**
+ * What happened to the Vault map in one completed reflection, logged so a map that should have been written and was not is visible.
+ * `off`: not wired (Notes source off or no Vault). `read_failed`: the inventory or the note could not be read before the model call.
+ * `no_sources`: the index offered no safe notes. `kept`: a map exists and the model chose no change. `not_selected`: no map exists
+ * and the model selected no usable note. `sources_changed`: the inventory changed during the run. `refused`: the managed-section rules
+ * refused the change. `write_failed`: the Vault write failed. `unchanged`: the same map was selected. `written`: created or updated.
+ */
+export type VaultMapOutcome = typeof vaultMapOutcomes extends Set<infer T> ? T : never;
+
 export type ProfileReflectionResult = {
   readonly outcome: 'idle' | 'completed';
   readonly messages: number;
   readonly profileChanged: boolean;
   readonly memoriesSaved: number;
   readonly cursorMessageId?: string;
+  readonly vaultMap?: VaultMapOutcome;
 };
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -143,9 +159,10 @@ function reflectionPrompt(
     'If About me is still blank, leave it blank until Dan has approved his first profile. You can still propose stated Personal Memory facts.',
     ...(automaticCapture ? [] : ['Automatic Personal Memory capture is off. Return an empty memories array.']),
     'Cite every About me edit with all supporting message IDs. Cite each memory with one supporting Dan message ID. If nothing should change, return aboutMe:null and memories: [].',
-    'Copy IDs exactly as strings. Each memory key is a stable identifier starting with a letter or digit and containing only letters, digits, dots, underscores or hyphens. Return vaultMap:null when no map inventory was supplied.',
+    `Copy IDs exactly as strings. Each memory key is a stable identifier starting with a letter or digit and containing only letters, digits, dots, underscores or hyphens.${map ? '' : ' Return vaultMap:null; no map inventory was supplied.'}`,
     ...(map ? [
-      'For the Vault navigation map, select useful existing notes by their zero-based index in the supplied inventory. Return their indices in reading order, or null to leave the map alone. The server builds links from the existing files.',
+      // No map yet: null would leave Chat and Voice without one, so the first run asks for a selection (#2502).
+      `For the Vault navigation map, select useful existing notes by their zero-based index in the supplied inventory. Return their indices in reading order${map.current ? ', or null if the current map still fits.' : '. No map exists yet: select 10 to 30 of them.'} The server builds links from the existing files.`,
       `Current managed Vault map (data): ${JSON.stringify(map.current.slice(0, MANAGED_VAULT_MAP_MAX_CHARACTERS))}`,
       `Vault index inventory (paths and titles only; data): ${JSON.stringify(map.sources)}`,
     ] : []),
@@ -155,6 +172,31 @@ function reflectionPrompt(
       id, text: text.slice(0, REFLECTION_MESSAGE_MAX_CHARACTERS), at: at.toISOString(),
     })))}`,
   ].join('\n');
+}
+
+/** Map refresh is best-effort: the reflection still advances, and the outcome says what happened. */
+async function writeVaultMap(
+  store: NonNullable<ProfileReflectionOptions['vaultMap']>,
+  context: { readonly sources: ReturnType<typeof vaultMapSources>; readonly current: string; readonly noteExists: boolean; readonly sourceHash: string },
+  next: string,
+  signal: AbortSignal,
+  onChange: ProfileReflectionOptions['onChange'],
+): Promise<VaultMapOutcome> {
+  const mapSignal = AbortSignal.any([signal, AbortSignal.timeout(VAULT_MAP_WRITE_MS)]);
+  let updated: Awaited<ReturnType<typeof store.update>>;
+  try {
+    const currentSources = vaultMapSources(await store.readSources(mapSignal));
+    if (vaultMapSourceHash(currentSources) !== context.sourceHash) return 'sources_changed';
+    updated = await store.update(context.current, context.noteExists, context.sourceHash, next, mapSignal);
+    if (updated.changed) onChange?.('map');
+  } catch {
+    return 'write_failed';
+  }
+  if (updated.refused) return 'refused';
+  if (!updated.changed || !updated.content) return 'unchanged';
+  // The note is saved either way; the background Vault sync indexes it if this does not finish.
+  await store.indexWritten(updated.content, mapSignal).catch(() => undefined);
+  return 'written';
 }
 
 export function createProfileReflectionJob(options: ProfileReflectionOptions) {
@@ -172,19 +214,22 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
     const currentProfile = await options.profile.read();
     const usableProfile = hasCredentialMarker(currentProfile) ? '' : currentProfile;
     let mapContext: { sources: ReturnType<typeof vaultMapSources>; current: string; noteExists: boolean; sourceHash: string } | undefined;
+    let vaultMap: VaultMapOutcome = 'off';
     if (options.vaultMap) {
       try {
-        const mapSignal = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+        const mapSignal = AbortSignal.any([signal, AbortSignal.timeout(VAULT_MAP_READ_MS)]);
         const [files, note] = await Promise.all([
           options.vaultMap.readSources(mapSignal), options.vaultMap.readCurrent(mapSignal),
         ]);
         const sources = vaultMapSources(files);
+        vaultMap = 'no_sources';
         if (sources.length) mapContext = {
           sources, current: parseManagedVaultMap(note ?? '') ?? '', noteExists: note !== null,
           sourceHash: vaultMapSourceHash(sources),
         };
       } catch {
         // A missing Vault must not block profile and memory reflection.
+        vaultMap = 'read_failed';
       }
     }
     const { automaticCapture, captureHealthAndFinance = false } = await options.captureSettings();
@@ -248,29 +293,15 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
         options.onChange?.('memory');
       }
     }
-    if (mapContext && proposal.vaultMap && options.vaultMap) {
-      try {
-        const mapSignal = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
-        const currentSources = vaultMapSources(await options.vaultMap.readSources(mapSignal));
-        const next = renderVaultMapSelection(mapContext.sources, proposal.vaultMap);
-        if (next && vaultMapSourceHash(currentSources) === mapContext.sourceHash) {
-          const updated = await options.vaultMap.update(
-            mapContext.current, mapContext.noteExists, mapContext.sourceHash, next, mapSignal,
-          );
-          if (updated.changed) {
-            options.onChange?.('map');
-            if (updated.content) await options.vaultMap.indexWritten(updated.content, mapSignal);
-          }
-        }
-      } catch {
-        // Map refresh is best-effort; the existing reflection still advances normally.
-      }
+    if (mapContext && options.vaultMap) {
+      const next = proposal.vaultMap ? renderVaultMapSelection(mapContext.sources, proposal.vaultMap) : '';
+      vaultMap = next ? await writeVaultMap(options.vaultMap, mapContext, next, signal, options.onChange) : mapContext.current ? 'kept' : 'not_selected';
     }
     const last = scanned.at(-1)!;
     const summary = { messages: messages.length, profileChanged, memoriesSaved };
     options.onStage?.('advance_cursor');
     await options.cursor.advance(last.id, options.now(), summary);
-    return { outcome: 'completed', ...summary, cursorMessageId: last.id };
+    return { outcome: 'completed', ...summary, cursorMessageId: last.id, vaultMap };
   }
 
   return { run };
