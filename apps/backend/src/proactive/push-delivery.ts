@@ -9,7 +9,7 @@ import { copenhagenDayStart, dayKey, isQuietHour, localTimeLabel } from './time.
 
 export type SystemPushKind = 'alert' | 'due_soon' | 'overdue' | 'mixed' | 'owner_reminder' | 'insight';
 
-export interface AutomaticReminderOccurrence { id: string; itemId: string; title: string; dueAt: Date; leaseUntil: Date }
+export interface AutomaticReminderOccurrence { targetHash?: string; id: string; itemId: string; title: string; dueAt: Date; leaseUntil: Date }
 
 export interface SystemPushRequest {
   automaticOccurrences?: readonly AutomaticReminderOccurrence[];
@@ -23,6 +23,7 @@ export interface SystemPushRequest {
   bypassQuietHours?: true;
   details?: readonly { title: string; body?: string; dueAt: string | null }[];
   ownerReminderDelivery?: {
+    targetHash?: string;
     scheduleId: string;
     claimToken: string;
     occurrenceAt: Date;

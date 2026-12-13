@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { EventQueueStore } from '../../proactive/events/event-queue.js';
-import { WAKE_TASK_CONFLICT } from '../../vault/task-writes.js';
+import { newTaskText, WAKE_TASK_CONFLICT } from '../../vault/task-writes.js';
 import type { PiBrainRun } from '../turns.js';
 import type { Basis } from '../watch/picture.js';
 
@@ -9,6 +9,7 @@ export interface WakeJob {
   tool: string;
   basis: Basis;
   item: number;
+  taskDigest?: string;
   eventRef?: string;
 }
 
@@ -43,7 +44,11 @@ export function jobFor(run: PiBrainRun, tool: string, args: Record<string, unkno
   const matches = run.evidence?.filter(entry => entry.origin === 'event' && entry.ref && entry.source === basis.source &&
     run.basis?.get(entry.ref)?.identity === basis.identity) ?? [];
   const eventRef = matches.find(entry => entry.ref === ref)?.ref ?? (matches.length === 1 ? matches[0]?.ref : undefined);
-  return { key, tool, basis, item, ...(eventRef ? { eventRef } : {}) };
+  // A new ordinal can distinguish new work, never revive the same task after its line was removed.
+  const taskDigest = task && typeof args.text === 'string' ? createHash('sha256').update(JSON.stringify([
+    basis.source, basis.identity, newTaskText(args.text).normalize('NFC').toLowerCase(), args.due, args.time,
+  ])).digest('hex') : undefined;
+  return { key, tool, basis, item, ...(taskDigest ? { taskDigest } : {}), ...(eventRef ? { eventRef } : {}) };
 }
 
 /** A source handle in the existing queue survives a crash even if the original read came from a scheduled look.

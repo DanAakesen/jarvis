@@ -1,3 +1,5 @@
+import type { ReminderActions } from './reminder-actions.js';
+import { notificationFields, reminderFields } from '../push/notification-kind.js';
 import type { AutomaticReminderReceipts } from '../database/automatic-reminder-receipts.js';
 import { sendAutomaticReminders } from './automatic-reminder-delivery.js';
 import type { ApprovalNotificationPushResult, ApprovalNotificationServices } from '../push/approval-notifications.js';
@@ -52,6 +54,7 @@ async function deliveredOwnerReminder(
   request: SystemPushRequest,
   signal: AbortSignal,
   now: () => Date,
+  actions?: Pick<ReminderActions, 'prepare'>,
 ): Promise<SystemPushOutcome | undefined> {
   const metadata = request.ownerReminderDelivery;
   if (!metadata) return undefined;
@@ -70,13 +73,7 @@ async function deliveredOwnerReminder(
     title: string;
     body: string;
   };
-  const payload = Buffer.from(JSON.stringify({
-    aps: {
-      alert: { title, body },
-      sound: 'default',
-      category: 'jarvis.proactive',
-      'thread-id': 'jarvis.proactive',
-    },
+  const content = {
     proactiveItemID: request.itemId,
     kind: request.kind,
     ownerReminderID: metadata.scheduleId,
@@ -86,7 +83,7 @@ async function deliveredOwnerReminder(
       calendarEventID: request.eventAlert.eventId,
       ...(request.eventAlert.calendarId === 'primary' ? {} : { calendarID: request.eventAlert.calendarId }),
     } : {}),
-  }));
+  };
   const claimed = await deliveries.claimNativeDeliveries({
     scheduleId: metadata.scheduleId,
     occurrenceAt: metadata.occurrenceAt,
@@ -94,6 +91,8 @@ async function deliveredOwnerReminder(
     now: at,
     leaseUntil: new Date(at.getTime() + nativeLeaseMs),
   });
+  const actionId = !request.eventAlert && metadata.targetHash && claimed.some(d => d.reminderActions && d.showActions)
+    ? await actions?.prepare(metadata.scheduleId, request.itemId, metadata.targetHash, metadata.occurrenceAt) : undefined;
   let attempted = 0;
   let unresolved = false;
   for (const delivery of claimed) {
@@ -104,6 +103,14 @@ async function deliveredOwnerReminder(
     attempted += 1;
     let result: ApprovalNotificationPushResult;
     try {
+      const fields = request.eventAlert
+        ? { category: 'jarvis.proactive', ...notificationFields('calendar', delivery.reminderActions) }
+        : reminderFields(delivery, actionId);
+      const payload = Buffer.from(JSON.stringify({
+        aps: { alert: { title, body }, ...fields },
+        ...content,
+        ...(fields.category === 'jarvis.reminder' ? { reminderActionID: actionId } : {}),
+      }));
       result = await services.sender.send(
         delivery.deviceToken,
         payload,
@@ -189,7 +196,19 @@ export function createNativeProactiveDelivery(
   now: () => Date,
   ownerDeliveries?: OwnerReminderDeliveryStore,
   automaticReceipts?: AutomaticReminderReceipts,
+  reminderActions?: Pick<ReminderActions, 'prepare'>,
+  onActionSaveFailure?: () => void,
 ) {
+  // A failure to attach buttons must never strand a claimed delivery.
+  const actions = reminderActions && {
+    async prepare(...args: Parameters<ReminderActions['prepare']>) {
+      try { return await reminderActions.prepare(...args); }
+      catch {
+        onActionSaveFailure?.();
+        return undefined;
+      }
+    },
+  };
   return {
     async hasRecipients(): Promise<boolean> { return (await services.store.list(owner)).length > 0; },
     async send(request: SystemPushRequest, signal: AbortSignal): Promise<SystemPushOutcome | undefined> {
@@ -211,6 +230,7 @@ export function createNativeProactiveDelivery(
             request,
             signal,
             now,
+            actions,
           );
         } catch {
           return {
@@ -224,15 +244,15 @@ export function createNativeProactiveDelivery(
       }
       if (request.automaticOccurrences?.length) {
         if (!automaticReceipts) throw new Error('Automatic reminder receipts unavailable');
-        return sendAutomaticReminders(owner, services, automaticReceipts, request, request.automaticOccurrences, now(), signal);
+        return sendAutomaticReminders(owner, services, automaticReceipts, request, request.automaticOccurrences, now(), signal, actions);
       }
       const registrations = await services.store.list(owner);
       if (!registrations.length) return undefined; // Web Push remains the fallback when no native device is registered.
       const { title, body } = JSON.parse(buildPushPayload(request, now()).toString('utf8')) as { title: string; body: string };
-      const payload = Buffer.from(JSON.stringify({ aps: { alert: { title, body }, sound: 'default',
-        category: 'jarvis.proactive', 'thread-id': 'jarvis.proactive' },
-        proactiveItemID: request.itemId, kind: request.kind }));
       const results = await Promise.all(registrations.map(async registration => {
+        const payload = Buffer.from(JSON.stringify({ aps: { alert: { title, body },
+          category: 'jarvis.proactive', ...notificationFields('proactive', registration.reminderActions) },
+          proactiveItemID: request.itemId, kind: request.kind }));
         if (signal.aborted) return false;
         try {
           const result = await services.sender.send(registration.deviceToken, payload,

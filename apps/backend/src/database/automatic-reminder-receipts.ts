@@ -22,25 +22,31 @@ export function createAutomaticReminderReceipts(pool: sql.ConnectionPool, owner:
       const notificationId = automaticReminderNotificationId(occurrences.map(o => o.id));
       const result = await pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
-        .input('occurrences', sql.NVarChar(sql.MAX), JSON.stringify(occurrences.map(o => ({ id: o.id, fireAt: o.leaseUntil.toISOString() }))))
+        .input('occurrences', sql.NVarChar(sql.MAX), JSON.stringify(occurrences.map(o => ({
+          id: o.id, fireAt: o.leaseUntil.toISOString(), singleId: automaticReminderNotificationId([o.id]),
+        }))))
         .input('devicesJson', sql.NVarChar(sql.MAX), JSON.stringify(registrations))
         .input('notification', sql.VarChar(64), notificationId)
         .input('token', sql.UniqueIdentifier, token)
         .input('now', sql.DateTime2(3), now)
         .query<Receipt>(`SET XACT_ABORT ON;
           BEGIN TRANSACTION;
-          DECLARE @rows TABLE (id uniqueidentifier PRIMARY KEY, lease_until datetime2(7));
-          INSERT @rows SELECT p.id,p.fire_at FROM dbo.proactive_reminders p WITH (UPDLOCK,HOLDLOCK)
-            JOIN OPENJSON(@occurrences) WITH (id uniqueidentifier, fireAt datetime2(7)) o
+          DECLARE @rows TABLE (id uniqueidentifier PRIMARY KEY, lease_until datetime2(7), single_id varchar(64));
+          INSERT @rows SELECT p.id,p.fire_at,o.singleId FROM dbo.proactive_reminders p WITH (UPDLOCK,HOLDLOCK)
+            JOIN OPENJSON(@occurrences) WITH (id uniqueidentifier, fireAt datetime2(7), singleId varchar(64)) o
               ON p.id=o.id AND p.fire_at=o.fireAt
-            WHERE p.owner_object_id=@owner AND p.state=N'pending' AND p.fire_at>@now;
+            WHERE p.owner_object_id=@owner AND p.state IN (N'pending',N'snoozed') AND p.fire_at>@now;
           IF (SELECT COUNT(*) FROM @rows) <> (SELECT COUNT(*) FROM OPENJSON(@occurrences))
             THROW 51010, 'Automatic reminder claim expired', 1;
           DECLARE @devices TABLE (id uniqueidentifier PRIMARY KEY);
           INSERT @devices SELECT CONVERT(uniqueidentifier,value) FROM OPENJSON(@devicesJson);
           INSERT dbo.automatic_reminder_receipts (reminder_id,registration_id,notification_id)
-            SELECT p.id,d.id,COALESCE((SELECT TOP (1) old.notification_id FROM dbo.automatic_reminder_receipts old
-              WHERE old.reminder_id=p.id ORDER BY old.registration_id),@notification) FROM @rows p CROSS JOIN @devices d
+            SELECT p.id,d.id,CASE WHEN registration.reminder_actions=1 AND registration.show_actions=1
+              THEN p.single_id ELSE COALESCE((SELECT TOP (1) old.notification_id FROM dbo.automatic_reminder_receipts old
+                WHERE old.reminder_id=p.id ORDER BY old.registration_id),@notification) END
+            FROM @rows p CROSS JOIN @devices d
+            LEFT JOIN dbo.approval_notification_registrations registration
+              ON registration.registration_id=d.id AND registration.owner_object_id=@owner
             WHERE NOT EXISTS (SELECT 1 FROM dbo.automatic_reminder_receipts r LEFT JOIN @devices live ON live.id=r.registration_id
               WHERE r.reminder_id=p.id AND (live.id IS NOT NULL OR r.accepted=1 OR r.uncertain=1 OR r.lease_token IS NOT NULL));
           UPDATE r SET uncertain=IIF(r.lease_token IS NOT NULL,1,r.uncertain), lease_token=@token, lease_until=p.lease_until

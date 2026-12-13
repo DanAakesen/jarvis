@@ -25,7 +25,7 @@ export async function insertFactoryChatMessage(
   await request.query(`INSERT dbo.messages (jarvis_session_id, role, text, model, language)
     VALUES (@sessionId, N'jarvis', @text, NULL, @language);
     ${pushOwner ? `DECLARE @messageId bigint = SCOPE_IDENTITY(), @turnMessageId bigint = NULL,
-      @evidence nvarchar(max) = NULL;
+      @evidence nvarchar(max) = N'{"notificationKind":"factory"}';
       ${insertReplyNotificationDeliveries}` : ''}`);
 }
 

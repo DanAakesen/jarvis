@@ -69,6 +69,10 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
       rows.set(id, { ...action, id, runId: lower(action.runId), ready: null, created: sequence += 1, createdAt: at, updated: at,
         messageId: null, leaseOwner: null, leaseUntil: null, attempts: 0, retryAfter: null, abandoned: false });
     },
+    async wasTaskAdded(jobKey, digest) {
+      return [...rows.values()].some(row => row.tool === 'vault_task_create' && row.certainty === 'confirmed' &&
+        (row.jobKey === jobKey || (digest !== undefined && row.taskDigest === digest)));
+    },
     async settle(ownerInput, id, outcome) {
       own(ownerInput);
       const row = rows.get(lower(id));
@@ -219,7 +223,8 @@ export function memoryConversations(options: { empty?: boolean; receipts?: Memor
     if (today.some((receipt) => receipt.textHash === input.textHash)) {
       return { status: 'duplicate' as const, message: null };
     }
-    if (today.filter(receipt => !receipt.actionReceipt && !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
+    if (today.filter(receipt => !receipt.actionReceipt && !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')
+      && !receipt.runId.startsWith('legacy-tasks:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
     const session = sessions.find((candidate) => candidate.id === input.sessionId);
     if (!session) return { status: 'session_missing' as const, message: null };
     const inputsBefore = addMessageInputs.length;
