@@ -265,21 +265,26 @@ export function createGoogleChanges(options: {
         const location = safeText(typeof event.location === 'string' ? event.location : '', 100, '');
         const shown = { title, ...(start ? { start } : {}), ...(end ? { end } : {}), location };
         const mirrorResponse = mirrorResponseStatus(event, mirrorEmail);
+        const cleared = workMirrorMark(event) === WORK_MIRROR_CLEARED;
         const snapshot: GoogleChangeSnapshot = {
           ...shown,
           fingerprint: calendarFingerprint(event, mirror.guardEmails),
           ...(mirrorResponse && addressHash ? { mirrorResponse, mirrorEmailHash: addressHash } : {}),
+          ...(cleared && mirrorResponse ? { mirrorSeenAfterClear: true } : {}),
         };
         if (!position.baseline) {
           // An older event may predate invitation marks. A previously observed guest disappearing on the
           // same setting is an opt-out too. Keep this evidence on a failed PATCH until the next observation.
-          const removed = mirrorEmail && !mirrorResponse && isBusyEvent(event) && workMirrorMark(event) !== WORK_MIRROR_CLEARED &&
+          const removed = mirrorEmail && !mirrorResponse && isBusyEvent(event) && (!cleared || previous?.mirrorSeenAfterClear) &&
             (addedMirrorInvitation(event, mirrorEmail) ||
               (!isWorkMirrorOptedOut(event) && (previous?.mirrorEmailHash === addressHash ||
                 (previous?.mirrorResponse && !previous.mirrorEmailHash && !mirror.retiringEmails.length))));
           if (mirrorEmail && !cancelled && !hasMirrorAttendee(event, mirrorEmail) &&
-              !pendingMirrorSwap(event, mirrorEmail) && (removed ? isWorkMirrorEligibleEvent(event) : canMirrorExistingEvent(event, options.now(), timeZone))) {
-            if (removed && addressHash) snapshot.mirrorEmailHash = addressHash;
+              !pendingMirrorSwap(event, mirror.retiringEmails) && (removed ? isWorkMirrorEligibleEvent(event) : canMirrorExistingEvent(event, options.now(), timeZone))) {
+            if (removed && addressHash) {
+              snapshot.mirrorEmailHash = addressHash;
+              if (cleared) snapshot.mirrorSeenAfterClear = true;
+            }
             try {
               if (typeof event.etag !== 'string' || !event.etag) throw new Error('Missing calendar version');
               await options.google.request(

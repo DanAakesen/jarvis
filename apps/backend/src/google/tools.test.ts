@@ -1014,6 +1014,7 @@ describe('several calendars and splitting a series', () => {
       const cancelled = await app.inject(following);
       expect(cancelled.statusCode).toBe(409);
       expect(cancelled.json().error).toContain('cancelled');
+      expect(cancelled.json().error).not.toContain('overlap');
       const guests = [{ self: true }, { email: 'guest@example.test' }];
       expect(matchesReplacement({ ...copy, attendees: guests }, { ...copy, attendees: [{ email: 'Guest@example.test' }] })).toBe(true);
       expect(matchesReplacement({ ...copy, attendees: guests }, copy)).toBe(false);

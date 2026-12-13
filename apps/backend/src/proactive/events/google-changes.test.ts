@@ -273,7 +273,9 @@ describe('Google proactive synchronization', () => {
 
   it('mirrors eligible upcoming events on calendar sync, stays silent on add/accept/tentative, and wakes once on work decline', async () => {
     const mirrorEmail = 'work@example.com';
+    let retiring: string[] = [];
     const settingsStore: SettingsStore = {
+      readInternal: async () => JSON.stringify({ pendingEmails: retiring }),
       read: async () => ({
         [WORK_MIRROR_EMAIL_KEY]: JSON.stringify(mirrorEmail),
         [WORK_MIRROR_PRIVATE_KEY]: 'true',
@@ -418,10 +420,22 @@ describe('Google proactive synchronization', () => {
     await sync({ ...cleared, etag: 'busy', transparency: 'opaque' });
     expect(patches[3]?.body).toMatchObject({ attendees: [invite] });
 
-    // A different proven invitation must wait for cleanup to make the swap.
+    // A hand-add after Free leaves the cleared mark. Seeing that guest again makes a later removal an opt-out.
+    await sync({ ...cleared, etag: 'free-again', transparency: 'transparent' });
+    await sync({ ...cleared, etag: 'manual', attendees: [invite] });
+    await sync({ ...cleared, etag: 'manual-removal' });
+    expect(patches.slice(4)).toEqual([{ path: '/calendars/primary/events/dentist?sendUpdates=none',
+      body: { extendedProperties: { private: { jarvisWorkMirror: 'off' } } } }]);
+
+    // The old proof blocks adding the new address only until cleanup finishes.
     const other = 'retiring@example.test';
-    await sync({ ...baseEvent, id: 'swap', etag: 'pending', attendees: [{ email: other }],
-      extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(other) } } });
-    expect(patches).toHaveLength(4);
+    const swap = { ...baseEvent, id: 'swap', etag: 'pending', attendees: [{ email: other }],
+      extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(other) } } };
+    retiring = [other];
+    await sync(swap);
+    expect(patches).toHaveLength(5);
+    retiring = [];
+    await sync({ ...swap, etag: 'later' });
+    expect(patches[5]?.body).toMatchObject({ attendees: [{ email: other }, invite] });
   });
 });

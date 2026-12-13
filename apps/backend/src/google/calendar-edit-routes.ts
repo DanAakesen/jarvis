@@ -272,8 +272,9 @@ export function registerCalendarEdits(
           if (!(error instanceof GoogleApiError) || error.statusCode !== 409) throw error;
           const saved = await google.request('calendar', collection + '/' + split.newId, { signal });
           if (saved.id !== split.newId || !matchesReplacement(saved, body)) {
-            const reason = saved.status === 'cancelled' ? 'The later series was cancelled.' : 'The later series has different details.';
-            return reply.code(409).send({ error: reason + ' The original is unchanged. Check the calendar for overlapping dates. Change one occurrence or the whole series instead.' });
+            const reason = saved.status === 'cancelled' ? 'The later series was cancelled.'
+              : 'The later series has different details. Check the calendar for overlapping dates.';
+            return reply.code(409).send({ error: reason + ' The original is unchanged. Change one occurrence or the whole series instead.' });
           }
         }
         const endOptions = mirrorEmail &&
@@ -354,7 +355,7 @@ export function registerCalendarEdits(
           body.attendees = withoutMirrorAttendee(existing.attendees, mirrorEmail);
           if (!optedOut) body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_CLEARED);
           sendUpdates = 'all';
-        } else if (!alreadyMirrored && !optedOut && !pendingMirrorSwap(existing, mirrorEmail) && canMirrorExistingEvent(
+        } else if (!alreadyMirrored && !optedOut && !pendingMirrorSwap(existing, mirror!.retiringEmails) && canMirrorExistingEvent(
           { ...existing, ...body, extendedProperties: undefined },
           now(),
           defaultTimeZone,

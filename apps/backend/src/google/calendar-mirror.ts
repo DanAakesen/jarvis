@@ -386,14 +386,13 @@ export function withMirrorAttendee(existingAttendees: unknown, mirrorEmail: stri
 }
 
 // Only cleanup may exchange the proven invitation for a new one, in one conditional write.
-export function pendingMirrorSwap(event: Json | undefined, email: string): boolean {
-  const mark = workMirrorMark(event);
-  return typeof mark === 'string' && mark.startsWith('added:') && mark !== invitationMark(email) && !isWorkMirrorOptedOut(event);
+export function pendingMirrorSwap(event: Json | undefined, retiring: readonly string[]): boolean {
+  return !!event && retiring.some(email => addedMirrorInvitation(event, email) && hasMirrorAttendee(event, email));
 }
 
 // Write the proof with the invitation itself. An address the owner already supplied earns no proof.
 export function mirrorInvitation(event: Json, email: string): Json {
-  if (hasMirrorAttendee(event, email) || pendingMirrorSwap(event, email)) return {};
+  if (hasMirrorAttendee(event, email)) return {};
   return {
     attendees: withMirrorAttendee(event.attendees, email),
     extendedProperties: withWorkMirrorExtendedProperty(event.extendedProperties, invitationMark(email)),
@@ -789,6 +788,8 @@ export async function runWorkCalendarMirrorBackfill(options: {
 
   if (check.mirrorEmail) {
     const mirrorEmail = check.mirrorEmail;
+    // The cleanup loop has retired addresses since the initial settings read.
+    const { retiringEmails } = await readWorkMirrorSettings(options.settingsStore);
     const emailHash = mirrorEmailHash(mirrorEmail);
     const pendingAt = nowFn().toISOString();
     await withMirrorStateLock(options.settingsStore, async () => {
@@ -823,7 +824,7 @@ export async function runWorkCalendarMirrorBackfill(options: {
         if (options.signal.aborted) return partialResult('aborted');
         const id = typeof item.id === 'string' && item.id ? item.id : undefined;
         // Already-mirrored or ineligible events never count toward the per-pass cap.
-        if (!id || hasMirrorAttendee(item, mirrorEmail) || pendingMirrorSwap(item, mirrorEmail) ||
+        if (!id || hasMirrorAttendee(item, mirrorEmail) || pendingMirrorSwap(item, retiringEmails) ||
             !canMirrorExistingEvent(item, startedAt, options.timeZone, { trustedFutureSeries: true })) {
           skipped += 1;
           continue;
