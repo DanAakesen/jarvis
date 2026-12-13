@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-13 · Chat can use the address on the iPhone map card ([#2525](https://github.com/DanAakesen/jarvis/issues/2525))
+
+The iPhone could show a destination while Jarvis could not confirm its address. [#2548](https://github.com/DanAakesen/jarvis/pull/2548) (`669e66027`) gives PI the numbered names and street addresses from that lookup only when its Apple Maps card accompanies the Chat reply. The handoff adds no storage. The existing card expires within five minutes. Coordinates and images stay out of the result, and the audit record stays redacted. A reply can repeat an address in saved conversation history. The [existing question about Apple Maps terms](#2026-12-09--routes-and-place-searches-work-without-the-iphone-from-apple-maps-on-the-server) remains open.
+
+For a requested drive after an event, PI should keep the event location and use the owner's timing or a route from that place at the event's end. The calendar tool preserves manual durations, walks and venue changes. Only the inbound drive can be automatic. Real tool choice and device behaviour still need verification.
+
 ### 2026-12-13 · Notify the owner when an unread X post cannot be read in time ([#2226](https://github.com/DanAakesen/jarvis/issues/2226))
 
 A failed review can outlast the 15 minutes Jarvis holds an X post in memory. [#2549](https://github.com/DanAakesen/jarvis/pull/2549) (`400c4aa35`) sends a short Chat notice with a verified link only if a review had the text and failed, a later look could no longer read it, and the watch still allows pushes. A late first look, an Inbox watch or an explicit quiet decision stays silent. The notice describes the missed review without guessing what the post said.

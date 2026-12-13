@@ -4,7 +4,8 @@ import type {FastifyInstance} from 'fastify';
 
 declare module 'fastify' {
   interface FastifyInstance {
-    mapTravelSeconds(lookupId: string, signal?: AbortSignal, destination?: string): Promise<(number | undefined)[] | undefined>;
+    /** The places the phone shared for one of its lookups, in ordinal order, without the picture or coordinates. */
+    mapPlaces(lookupId: string, signal?: AbortSignal): Promise<MapPlaceDetails[] | undefined>;
   }
 }
 
@@ -17,6 +18,9 @@ export interface SharedMapPlace {
   distanceMeters?:number;
   travelSeconds?:number;
 }
+export type MapPlaceDetails = Pick<SharedMapPlace, 'name' | 'address' | 'travelSeconds'>;
+/** The phone renders and uploads after acknowledging, with a 6-second upload timeout. */
+const uploadWaitMs = 8_000;
 export interface SharedMapCard {
   places:SharedMapPlace[];
   jpeg:string;
@@ -42,16 +46,15 @@ export function registerMapHandoff(app:FastifyInstance){
   const records=new Map<string,{card:SharedMapCard;timer:NodeJS.Timeout}>();
   const ready = new EventEmitter();
   // The phone acknowledges first, then renders and uploads the preview. Older phones may never upload.
-  app.decorate('mapTravelSeconds', async (lookupId: string, signal?: AbortSignal, destination?: string) => {
+  app.decorate('mapPlaces', async (lookupId: string, signal?: AbortSignal) => {
     const key = app.ownerObjectId + '/' + lookupId;
     if (signal && !records.has(key)) {
-      try { await once(ready, key, { signal: AbortSignal.any([signal, AbortSignal.timeout(3_000)]) }); }
+      try { await once(ready, key, { signal: AbortSignal.any([signal, AbortSignal.timeout(uploadWaitMs)]) }); }
       catch { signal.throwIfAborted(); return undefined; }
     }
     const card = records.get(key)?.card;
     if (!card || card.expiresAt <= Date.now()) return undefined;
-    return card.places.map(place => !destination || [place.name, place.address].some(text =>
-      text.trim().toLowerCase() === destination.toLowerCase()) ? place.travelSeconds : undefined);
+    return card.places.map(({ name, address, travelSeconds }) => ({ name, address, ...(travelSeconds !== undefined ? { travelSeconds } : {}) }));
   });
   function expire(key:string){
     const entry=records.get(key);

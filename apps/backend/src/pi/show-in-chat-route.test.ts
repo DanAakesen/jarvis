@@ -116,19 +116,11 @@ describe('show_in_chat through the PI door', () => {
 });
 
 describe('Apple Maps through the shared PI door', () => {
-  it.each([true, false])('uses the phone route only for a missing drive and keeps only that map (already there=%s)', async covered => {
-    const arriveBy = '2026-11-24T10:00:00+01:00';
-    const seed = googleSeed();
-    seed.events = [{ id: 'visit', summary: 'Visit', status: 'confirmed', start: { dateTime: arriveBy },
-      end: { dateTime: '2026-11-24T11:00:00+01:00' } }];
-    const google = createFakeGoogle({ seed, down: new Set(), now: () => NOW, timeZone: TIME_ZONE,
-      owner: { name: 'Owner', email: 'owner@example.test' } });
-    const drive = { id: 'drive', summary: 'Drive to Invented Hall', transparency: 'transparent',
-      start: { dateTime: '2026-11-24T08:45:00Z' }, end: { dateTime: arriveBy } };
-    const client = { ...google.client, calendarProviders: [{ discover: async () => ({ state: 'connected' as const, calendars: () => [{
-      key: 'other:personal', exact: async () => drive, range: async () => ({ events: covered ? [drive] : [], incomplete: false, truncated: false }),
-    }] }) }] };
-    const { app, registry, tool } = setup('chat', undefined, createGoogleModule(client, { timeZone: TIME_ZONE, now: () => NOW }));
+  const arriveBy = '2026-11-24T10:00:00+01:00';
+  type Place = { name: string; address: string; travelSeconds?: number };
+  /** A phone that acknowledges each lookup, then uploads its card as the iPhone does, with the places for that search or choice. */
+  async function chatWithPhone(calendar: ReturnType<typeof createGoogleModule>, placesFor: (command: Json) => Place[]) {
+    const { app, registry, tool } = setup('chat', undefined, calendar);
     const owner = config.auth.ownerObjectId;
     const { turn } = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal });
     const call = async (name: string, args: Json) => {
@@ -136,28 +128,49 @@ describe('Apple Maps through the shared PI door', () => {
       return tool('call_tool', { turn, name, arguments: args });
     };
     const headers = { authorization: 'Bearer a.b.c' };
-    let routeId: string | undefined;
+    const lookups: string[] = [];
     const phone = app.workspaceCommands.connect(owner, (event, data) => {
       if (event !== 'workspace-command' || data.command.operation !== 'apple-maps') return true;
       const { commandId } = data.command;
-      const route = 'arriveBy' in data.command;
+      const places = placesFor(data.command);
+      lookups.push(commandId);
       queueMicrotask(async () => {
-        app.workspaceCommands.acknowledge(owner, phone.sessionId, commandId, true, undefined, undefined, { matches: 1 });
-        if (!route) return;
-        routeId = commandId;
+        app.workspaceCommands.acknowledge(owner, phone.sessionId, commandId, true, undefined, undefined, { matches: places.length });
         await app.inject({ method: 'PUT', url: '/now/workspace/maps/' + commandId, headers,
           payload: { sessionId: phone.sessionId, jpeg: '/9j/AAAAAAAAAAAA/9k=', expiresAt: Date.now() + 60_000,
-            places: [{ name: 'Invented Hall', address: 'Example Way 3', latitude: 55, longitude: 9, travelSeconds: 600 }] } });
+            places: places.map(place => ({ ...place, latitude: 55, longitude: 9 })) } });
       });
       return true;
     });
     await app.inject({ method: 'POST', url: '/now/workspace/state', headers, payload: { sessionId: phone.sessionId,
       windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } } });
-    expect(await call('apple_maps', { query: 'Invented Town', searchOnly: true })).toMatchObject({ result: { cardDisplay: 'attached' } });
-    const location = 'Invented Hall';
-    const route = await call('apple_maps', { query: location, arriveBy, bufferMinutes: 2 });
-    expect(route.result.route).toMatchObject({ mode: 'driving', durationSeconds: 600, leaveBy: '2026-11-24T08:48:00.000Z' });
-    expect(JSON.stringify(route)).not.toMatch(/Example Way|latitude|jpeg/);
+    return { app, call, lookups };
+  }
+  function calendar(events: Json[], covering: Json[] = []) {
+    const seed = googleSeed();
+    seed.events = events as typeof seed.events;
+    const google = createFakeGoogle({ seed, down: new Set(), now: () => NOW, timeZone: TIME_ZONE,
+      owner: { name: 'Owner', email: 'owner@example.test' } });
+    const client = covering.length ? { ...google.client, calendarProviders: [{ discover: async () => ({ state: 'connected' as const, calendars: () => [{
+      key: 'other:personal', exact: async () => covering[0], range: async () => ({ events: covering, incomplete: false, truncated: false }),
+    }] }) }] } : google.client;
+    return { google, module: createGoogleModule(client, { timeZone: TIME_ZONE, now: () => NOW }) };
+  }
+
+  // The owner may give the place by name or by the street address the card showed (#2525).
+  it.each([[true, 'Invented Hall'], [false, 'Example Way 3']])('uses the phone route only for a missing drive and keeps only that map (already there=%s, place %s)', async (covered, location) => {
+    const drive = { id: 'drive', summary: 'Drive to Invented Hall', transparency: 'transparent',
+      start: { dateTime: '2026-11-24T08:45:00Z' }, end: { dateTime: arriveBy } };
+    const { google, module } = calendar([{ id: 'visit', summary: 'Visit', status: 'confirmed', start: { dateTime: arriveBy },
+      end: { dateTime: '2026-11-24T11:00:00+01:00' } }], covered ? [drive] : []);
+    const { app, call, lookups } = await chatWithPhone(module, ({ query }) => query === 'Invented Town' ? [{ name: 'Invented Town', address: '' }]
+      : [{ name: 'Invented Hall', address: 'Example Way 3', travelSeconds: 600 }]);
+    expect(await call('apple_maps', { query: 'Invented Town', searchOnly: true }))
+      .toMatchObject({ result: { cardDisplay: 'attached', place: { name: 'Invented Town' } } });
+    const route = await call('apple_maps', { query: 'Invented Hall', arriveBy, bufferMinutes: 2 });
+    expect(route.result).toMatchObject({ place: { name: 'Invented Hall', address: 'Example Way 3' },
+      route: { mode: 'driving', durationSeconds: 600, leaveBy: '2026-11-24T08:48:00.000Z' } });
+    expect(JSON.stringify(route)).not.toMatch(/latitude|jpeg|details/);
     const update = await call('calendar_update_event', { eventId: 'visit', location });
     expect(update).toMatchObject({ result: { status: 'completed', travel: { status: 'completed' } },
       confirmation: covered ? expect.not.stringContaining('added travel') : expect.stringContaining('added travel') });
@@ -166,8 +179,71 @@ describe('Apple Maps through the shared PI door', () => {
     else expect(google.event(travelLegIds('visit').there)).toMatchObject({
       start: { dateTime: '2026-11-24T08:48:00.000Z' }, end: { dateTime: '2026-11-24T09:00:00.000Z' },
     });
-    expect(app.chatBlocks.take('7')).toMatchObject([{ data: { view: { data: { lookupId: routeId } } } }]);
+    expect(app.chatBlocks.take('7')).toMatchObject([{ data: { view: { data: { lookupId: lookups[1] } } } }]);
     google.assertServed();
+  });
+
+  describe('a drive after an event to a named place', () => {
+    const visit = { id: 'visit', summary: 'Visit', status: 'confirmed', location: 'Invented Hall',
+      start: { dateTime: arriveBy }, end: { dateTime: '2026-11-24T11:00:00+01:00' } };
+    const north = { name: 'Invented Gym North', address: 'Example Road 9', travelSeconds: 900 };
+    const south = { name: 'Invented Gym South', address: 'Example Lane 2', travelSeconds: 1_500 };
+    async function chat(event: Json = visit) {
+      const { google, module } = calendar([event]);
+      const { call } = await chatWithPhone(module, command => command.ordinal === 2 ? [south] : [north, south]);
+      const leg = (to: string, startDateTime: string, endDateTime: string, summary = 'Drive to ' + to) =>
+        call('calendar_add_travel_buffer', { fromEventId: 'visit', from: 'Invented Hall', to, summary, startDateTime, endDateTime });
+      return { google, call, leg };
+    }
+
+    // The reported trip: the phone's matches, the owner's choice, then the one leg PI writes from the event's place after it ends.
+    it('gives the phone’s places and route, and the chosen drive is added once from the event’s place, which stays', async () => {
+      const { google, call, leg } = await chat();
+      const search = await call('apple_maps', { query: 'Invented Gym', origin: 'Invented Hall', mode: 'driving' });
+      expect(search.result).toMatchObject({ source: 'iphone', matches: 2, lookupId: expect.any(String), places: [
+        { ordinal: 1, name: 'Invented Gym North', address: 'Example Road 9' }, { ordinal: 2, name: 'Invented Gym South', address: 'Example Lane 2' }],
+      routes: [{ ordinal: 1, durationSeconds: 900 }, { ordinal: 2, durationSeconds: 1_500 }] });
+      expect(JSON.stringify(search)).not.toMatch(/latitude|jpeg|details/);
+      const chosen = await call('apple_maps', { lookupId: search.result.lookupId, ordinal: 2 });
+      expect(chosen.result).toMatchObject({ matches: 1, place: { name: 'Invented Gym South', address: 'Example Lane 2' },
+        route: { mode: 'driving', durationSeconds: 1_500 } });
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        expect(await leg('Invented Gym South', '2026-11-24T10:00:00Z', '2026-11-24T10:25:00Z'))
+          .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+      }
+      expect(google.findEvents('Drive to Invented Gym South')).toHaveLength(1);
+      expect(google.event(travelLegIds('visit').back)).toMatchObject({ summary: 'Drive to Invented Gym South',
+        start: { dateTime: '2026-11-24T10:00:00.000Z' }, end: { dateTime: '2026-11-24T10:25:00.000Z' } });
+      expect(google.event(travelLegIds('visit').there)).toBeUndefined();
+      expect(google.event('visit')?.location).toBe('Invented Hall');
+      google.assertServed();
+    });
+
+    // Ordinary calendar writes stay the model's: no route is required and none overrides what the owner said.
+    it.each([
+      ['a duration the owner gave over the route', visit, 'Drive to Invented Gym North', '2026-11-24T10:00:00Z', '2026-11-24T10:45:00Z'],
+      ['an early start the owner chose', visit, 'Drive to Invented Gym North', '2026-11-24T09:50:00Z', '2026-11-24T10:05:00Z'],
+      ['a walk', visit, 'Walk to Invented Gym North', '2026-11-24T10:00:00Z', '2026-11-24T10:40:00Z'],
+      ['an event with no place', { ...visit, location: undefined }, 'Drive to Invented Gym North', '2026-11-24T10:00:00Z', '2026-11-24T10:20:00Z'],
+    ])('writes %s as given', async (_case, event, summary, start, end) => {
+      const { google, call, leg } = await chat(event);
+      expect(await call('apple_maps', { query: 'Invented Gym North', origin: 'Invented Hall', mode: 'driving' })).toMatchObject({ outcome: 'ok' });
+      expect(await leg('Invented Gym North', start, end, summary)).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+      expect(google.event(travelLegIds('visit').back)).toMatchObject({ summary, start: { dateTime: new Date(start).toISOString() },
+        end: { dateTime: new Date(end).toISOString() } });
+      google.assertServed();
+    });
+
+    it('still moves the event when the owner moves it', async () => {
+      const { google, call } = await chat();
+      expect(await call('apple_maps', { query: 'Invented Gym', origin: 'Invented Hall', mode: 'driving' })).toMatchObject({ outcome: 'ok' });
+      expect(await call('calendar_update_event', { eventId: 'visit', location: 'Invented Gym North' }))
+        .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+      expect(google.event('visit')?.location).toBe('Invented Gym North');
+      expect(google.event(travelLegIds('visit').there)).toBeUndefined();
+      google.assertServed();
+    });
   });
 
   // The server is configured but never asked: every lookup here needs the iPhone, so the device path is unchanged.
