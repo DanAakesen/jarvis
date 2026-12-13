@@ -40,8 +40,8 @@ and when this file no longer matches the registry.
 
 | # | Tool | Schema tokens | Sent by find_tools | Definition tokens |
 | ---: | --- | ---: | ---: | ---: |
-| 1 | `show_in_chat` | 13075 | 3735 | 13363 |
-| 2 | `workspace_command` | 12597 | 3422 | 13566 |
+| 1 | `show_in_chat` | 13075 | 3735 | 13373 |
+| 2 | `workspace_command` | 12597 | 3422 | 13576 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1523 |
 | 4 | `set_theme` | 941 | 941 | 1020 |
 | 5 | `health_food_review` | 891 | 891 | 1188 |

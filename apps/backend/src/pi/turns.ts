@@ -190,6 +190,12 @@ export interface PiTurnGrant {
   readonly pushes: { count: number };
   /** MCP requests entered and replies ready, including discovery, replays and refusals that produce no tool result. */
   readonly requests: { count: number; completed: number };
+  /**
+   * Told when this server starts and finishes running a `find_tools` or `call_tool` request of the turn, so a caller that shows
+   * work (the voice orb) sees the real call, not a guess. `id` is opaque and pairs the two. Set by the gateway only for a caller
+   * that asked; it must not throw or wait.
+   */
+  onToolRun?: (state: 'started' | 'finished', id: string) => void;
 }
 
 export interface PiTurnRegistry {

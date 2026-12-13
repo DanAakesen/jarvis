@@ -253,7 +253,8 @@ describe('PI MCP server', () => {
     await tool('find_tools', { turn: grant.turn, query: 'workspace_command' });
     const create = (commandId: string, target: 'active' | 'all' = 'active') => tool('call_tool', { turn: grant.turn, name: 'workspace_command', arguments: {
       commandId, operation: 'create', target, viewId: 'weather', view: {
-        version: 1, title: 'Forecast', renderer: 'text', source: { id: 'now', status: 'complete' }, data: { format: 'plain', content: 'Rain at noon.' },
+        version: 1, title: 'Forecast', renderer: 'chart', source: { id: 'now', status: 'complete' },
+        data: { kind: 'bar', series: [{ name: 'Rain chance (%)', points: [{ x: '12:00', y: 80 }] }] },
       },
     } });
     saveVoiceWindow.mockResolvedValueOnce(false);
@@ -284,6 +285,66 @@ describe('PI MCP server', () => {
     expect(automatic.body).toMatchObject({ outcome: 'ok' });
     await vi.waitFor(() => expect(saveVoiceWindow).toHaveBeenCalledTimes(6));
     expect(saveVoiceWindow.mock.calls[5]![2]).not.toBe(key);
+  });
+
+  it('shows "the weather for today" on the phone as an hourly chart of the weather result, and refuses prose with nothing shown', async () => {
+    // The weather tool's data-only answer (report false, hourly true), with one missing hour as the provider reports it.
+    const hourly = {
+      times: ['2026-12-13T08:00', '2026-12-13T09:00', '2026-12-13T10:00', '2026-12-13T11:00'],
+      temperatureC: [2.4, 3.1, null, 4.6],
+      precipitationProbabilityPercent: [10, 20, 35, null],
+    };
+    const weather: JarvisTool = {
+      name: 'weather', description: 'Weather forecast fixture. Keyword: weather.',
+      inputSchema: { type: 'object', properties: { report: { type: 'boolean' }, hourly: { type: 'boolean' } }, additionalProperties: false },
+      execute: async () => ({ location: { name: 'Copenhagen' }, hourly, confirmation: 'Forecast returned. No workspace report was opened.' }),
+    };
+    const { app, registry, tool } = setup([], { tools: [weather] });
+    const owner = config.auth.ownerObjectId;
+    const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: live(),
+      activation: { id: '00000000-0000-4000-8000-000000000003', type: 'voice', source: 'voice', slotKey: null,
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [] } });
+    const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(true);
+    Object.defineProperty(app, 'conversationStore', { configurable: true, value: { saveVoiceWindow } });
+    const broker = app.workspaceCommands;
+    const shown: unknown[] = [];
+    const phone = broker.connect(owner, (event, data) => {
+      if (event === 'workspace-command') {
+        shown.push(data.command);
+        queueMicrotask(() => broker.acknowledge(owner, phone.sessionId, data.command.commandId, true));
+      }
+      return true;
+    });
+    broker.updateSnapshot(owner, phone.sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'phone' } });
+
+    await tool('find_tools', { turn: grant.turn, query: 'weather' });
+    const forecast = await tool('call_tool', { turn: grant.turn, name: 'weather', arguments: { report: false, hourly: true } });
+    expect(forecast.body).toMatchObject({ outcome: 'ok', result: { hourly } });
+    await tool('find_tools', { turn: grant.turn, query: 'workspace_command' });
+    const show = (commandId: string, view: Record<string, unknown>) => tool('call_tool', { turn: grant.turn, name: 'workspace_command',
+      arguments: { commandId, operation: 'create', viewId: 'weather-today', view: { version: 1, source: { id: 'now', status: 'complete' }, ...view } } });
+
+    // The failed test: the forecast written as paragraphs in a window. Nothing reaches the phone or Chat, and PI is told to say it.
+    const prose = await show('weather-prose', { title: 'Weather today', renderer: 'text',
+      data: { format: 'plain', content: 'Today starts cold at about two degrees and warms to nearly five by late morning.' } });
+    expect(prose.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('Nothing was shown') } });
+    expect(prose.body?.result.refused).toContain('do not say anything is on screen');
+    expect(shown).toEqual([]);
+    expect(saveVoiceWindow).not.toHaveBeenCalled();
+
+    // The real values as a chart: each hour the forecast has, the missing hour left out rather than filled in.
+    const temperatures = hourly.times.flatMap((time, index) => {
+      const y = hourly.temperatureC[index];
+      return y === null || y === undefined ? [] : [{ x: time.slice(11), y }];
+    });
+    const chart = await show('weather-chart', { title: 'Copenhagen today', renderer: 'chart',
+      data: { kind: 'line', series: [{ name: 'Temperature (°C)', points: temperatures }] } });
+    expect(chart.body).toMatchObject({ outcome: 'ok', result: { type: 'generated-view', view: { renderer: 'chart' } } });
+    expect(shown).toEqual([expect.objectContaining({ operation: 'create', viewId: 'weather-today', view: expect.objectContaining({
+      renderer: 'chart', data: { kind: 'line', series: [{ name: 'Temperature (°C)', points: [{ x: '08:00', y: 2.4 }, { x: '09:00', y: 3.1 }, { x: '11:00', y: 4.6 }] }] },
+    }) })]);
+    expect(saveVoiceWindow).toHaveBeenCalledTimes(1);
+    phone.close();
   });
 
   it('refuses a live forecast to a background turn even if weather is enabled', async () => {
@@ -363,6 +424,9 @@ describe('PI MCP server', () => {
     };
     const { registry, tool } = setup([], { tools: [slow] });
     const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: live() });
+    // What the voice orb is told: each request while it runs, paired by an opaque id.
+    const runs: Array<[string, string]> = [];
+    grant.onToolRun = (state, id) => runs.push([state, id]);
     expect(grant.requests.count).toBe(0);
     await tool('find_tools', { turn: grant.turn, query: 'slowprobe' });
     expect(grant.requests.count).toBe(1);
@@ -370,10 +434,16 @@ describe('PI MCP server', () => {
     await started;
     expect(grant.requests).toEqual({ count: 2, completed: 1 });
     expect(grant.results).toEqual([]);
+    expect(runs.map(([state]) => state)).toEqual(['started', 'finished', 'started']);
     release();
     await pending;
     expect(grant.requests.completed).toBe(2);
     expect(grant.results).toEqual([{ tool: 'probe_slow', outcome: 'ok' }]);
+    // A refused call is real work that ended too.
+    await tool('call_tool', { turn: grant.turn, name: 'never_looked_up', arguments: {} });
+    expect(runs.map(([state]) => state)).toEqual(['started', 'finished', 'started', 'finished', 'started', 'finished']);
+    expect(runs[2]![1]).toBe(runs[3]![1]);
+    expect(new Set(runs.map(([, id]) => id)).size).toBe(3);
   });
 
   it('says a remote server is still loading, or could not be reached, instead of leaving the model to call it not attached', async () => {
