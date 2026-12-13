@@ -263,8 +263,8 @@ const streamStates = new Set<string>(tiboStreamStates);
 const streamCheckpointCauses = new Set<string>(tiboCheckpointCauses);
 
 /**
- * Which SQL Server error it was: its number, class, state, line and procedure name, as `sqlErrorFields` reads them (#2527).
- * Never its message, the SQL text or a parameter value.
+ * Which SQL Server error it was: its number, class, state and line, each a bounded integer, as `sqlErrorFields` reads them (#2527).
+ * Nothing else: never a string, so no message, SQL text, procedure name or parameter value.
  */
 function sqlErrorLogFields(input: Record<string, unknown>): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
@@ -272,9 +272,6 @@ function sqlErrorLogFields(input: Record<string, unknown>): Record<string, unkno
   for (const [key, max] of Object.entries(limits)) {
     const value = input[key];
     if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max) fields[key] = value;
-  }
-  if (typeof input.sqlProcedure === 'string' && /^[A-Za-z_#][A-Za-z0-9_#$@.]{0,127}$/u.test(input.sqlProcedure)) {
-    fields.sqlProcedure = input.sqlProcedure;
   }
   return fields;
 }

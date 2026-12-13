@@ -409,7 +409,7 @@ export function unexpectedToolFailure(error: unknown, aborted: boolean, effect: 
       ...(outer.code ? { errorCode: outer.code } : {}),
       ...(inner.name ? { causeName: inner.name } : {}),
       ...(inner.code ? { causeCode: inner.code } : {}),
-      // Which SQL Server error it was (number, class, state, line, procedure), when the error came from the database (#2527).
+      // Which SQL Server error it was (number, class, state and line, integers only), when the error came from the database (#2527).
       ...sqlErrorFields(error),
     },
   };

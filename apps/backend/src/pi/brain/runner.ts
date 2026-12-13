@@ -65,13 +65,28 @@ type ActionReceiptDetails = Pick<PiActionReceipt, 'id' | 'tool' | 'certainty' | 
 
 type HeldEvent = { readonly event: QueuedEvent; readonly held: { reason: OutreachHoldReason; code?: OutreachRefusalCode } };
 
-/** The one message for a batch of events whose held message PI could not complete (#2263): from their stored source and summary, never PI's draft; a generic push. */
+/** The link to an X post, built only from its stored, verified numeric post id. */
+function xPostLink(event: QueuedEvent): string | undefined {
+  const postId = event.detail.postId;
+  return event.source === 'x' && typeof postId === 'string' && /^[1-9]\d{0,19}$/u.test(postId)
+    ? 'https://x.com/i/web/status/' + postId : undefined;
+}
+
+/**
+ * The one message for a batch of events whose held message PI could not complete (#2263): from their stored source and summary, never
+ * PI's draft; a generic push. An X post's line carries its link, so two posts with the same summary give two different notices and the
+ * repeat check cannot take the second for the first (#2527).
+ */
 export function heldEventNotice(events: readonly QueuedEvent[]): BrainCommsSend {
   const shown = new Map(events.map(event => {
     const summary = Array.from(event.summary.replace(/\s+/gu, ' ').trim()).slice(0, 300).join('');
     return [event.id, summary && !shouldRedact(summary) ? summary : `a ${event.source} ${event.kind} event (details withheld)`];
   }));
-  const listed = events.slice(0, 3).map(({ id }) => shown.get(id)).join('; ') + (events.length > 3 ? ` and ${events.length - 3} more` : '');
+  const line = (event: QueuedEvent) => {
+    const link = xPostLink(event);
+    return link ? `${shown.get(event.id)} (${link})` : shown.get(event.id);
+  };
+  const listed = events.slice(0, 3).map(line).join('; ') + (events.length > 3 ? ` and ${events.length - 3} more` : '');
   const [only] = events.length === 1 ? events : [];
   return {
     text: only ? `I could not complete my message to you about this ${only.source} item, so please look at it yourself: ${listed}`
@@ -429,8 +444,8 @@ export function createBrain(options: BrainOptions) {
       // PI already chose to tell the owner and only the save failed (#2527). Until a message reaches him, no quiet judgement,
       // missing source text or missing read closes it: it keeps returning, and after the last try the server tells him.
       const failedEarlier = returnedHold(event.heldOutreach);
-      const unsaved = failedEarlier?.code === 'delivery_failed' && (!refusal || isCorrectableHold(refusal.reason))
-        ? failedEarlier : undefined;
+      const keptFailure = failedEarlier?.code === 'delivery_failed' ? failedEarlier : undefined;
+      const unsaved = keptFailure && (!refusal || isCorrectableHold(refusal.reason)) ? keptFailure : undefined;
       if (run.stoppedChanges?.has(id)) finish('watch stopped');
       else if (run.incomplete?.has(id) && event.kind !== 'action.resume') finish('follow-up queued');
       // Delivery belongs to the receipt outbox. Only its SQL transaction can upgrade this to sent.
@@ -456,15 +471,17 @@ export function createBrain(options: BrainOptions) {
       } else if (!missingRead && !run.incomplete?.has(id) && !refusal && reason) {
         finish(digest ? 'digest chose silence:' + reason : backgroundOutreachReceipt('quiet', reason));
       } else {
-        const unanswered = missingRead ? { ...event, heldOutreach: 'watch unread' } : event;
+        // A failed save waiting out the daily limit keeps its hold, so the next day's wake still cannot close it quietly (#2527).
+        const unanswered = missingRead && !keptFailure ? { ...event, heldOutreach: 'watch unread' } : event;
         if (reviewExhausted(unanswered, at)) {
           await finishUnresolved(unanswered, at, runId);
           continue;
         }
         const retryAt = refusal?.reason === 'message_limit' ? nextCopenhagenDayStart(at)
           : new Date(at.getTime() + (succeeded ? HOUR_MS : event.attempts * RETRY_MS));
-        await queue.retryLater([id], retryAt, undefined, missingRead ? 'watch unread' : refusal ? backgroundOutreachReceipt('held', refusal.reason, refusal.code)
-          : event.heldOutreach ?? (run.incomplete?.has(id) ? 'action pending' : 'review pending'));
+        await queue.retryLater([id], retryAt, undefined, keptFailure ? backgroundOutreachReceipt('held', keptFailure.reason, keptFailure.code)
+          : missingRead ? 'watch unread' : refusal ? backgroundOutreachReceipt('held', refusal.reason, refusal.code)
+            : event.heldOutreach ?? (run.incomplete?.has(id) ? 'action pending' : 'review pending'));
         wake(retryAt);
       }
     }

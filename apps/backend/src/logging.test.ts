@@ -1091,7 +1091,7 @@ describe('structured log export', () => {
     const fields = {
       tool: 'calendar_create', failureClass: 'dropped', effect: 'action',
       errorName: 'TypeError', causeName: 'SocketError', causeCode: 'UND_ERR_SOCKET',
-      sqlNumber: 8016, sqlClass: 16, sqlState: 2, sqlLine: 1, sqlProcedure: 'sp_executesql',
+      sqlNumber: 8016, sqlClass: 16, sqlState: 2, sqlLine: 1,
     };
     logger.warn({ ...fields, message: 'private-message', arguments: { title: 'private-title' }, error: new Error('private-error') }, 'tool.execution_failed');
     expect(JSON.parse(records[0]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'tool.execution_failed', ...fields });
@@ -1101,7 +1101,7 @@ describe('structured log export', () => {
     logger.warn({
       tool: 'private/tool', failureClass: 'private', effect: 'private', errorName: 'Bearer secret', errorCode: 'has spaces',
       causeName: 'private-name', causeCode: 'private-code', sqlNumber: -1, sqlClass: 99, sqlState: 1.5, sqlLine: 'private',
-      sqlProcedure: 'private value; --',
+      sqlProcedure: 'private_procedure',
     }, 'tool.execution_failed');
     expect(JSON.parse(records[1]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'tool.execution_failed' });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');

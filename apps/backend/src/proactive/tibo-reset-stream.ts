@@ -22,6 +22,8 @@ export const X_CATCHUP_MAX_QUERIES = 25;
 /** Results requested per recent-search query (X API v2 minimum is 10). */
 export const X_CATCHUP_PAGE_SIZE = 10;
 const CHECKPOINT_HEARTBEAT_MS = 2 * 60_000;
+/** A heartbeat checkpoint that timed out or that the database refused is tried again on the first heartbeat after this, not a full interval later. */
+const CHECKPOINT_RETRY_MS = 30_000;
 const MAX_RATE_WAIT_MS = 15 * 60_000;
 
 export interface XStreamCheckpoint {
@@ -712,6 +714,9 @@ export function createTiboResetStream(options: Options) {
       const cause: CheckpointCause = error instanceof Error && error.message === 'x_stream_lease_lost' ? 'lease_lost'
         : signal.aborted ? 'stopped' : bound.aborted ? 'timeout' : 'database';
       options.log('checkpoint_error', { cause, ...(cause === 'database' ? sqlErrorFields(error) : {}) });
+      if (cause === 'timeout' || cause === 'database') {
+        lastCheckpointWriteMs = Math.min(lastCheckpointWriteMs, now().getTime() - CHECKPOINT_HEARTBEAT_MS + CHECKPOINT_RETRY_MS);
+      }
     });
   }
 

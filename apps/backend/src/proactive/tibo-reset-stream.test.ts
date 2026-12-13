@@ -417,6 +417,32 @@ describe('direct X reset watch', () => {
     expect(JSON.stringify(log.mock.calls)).not.toContain('private');
   });
 
+  it('tries a failed checkpoint write again on the first heartbeat after 30 seconds, not a full interval later (#2527)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(new Date('2026-12-12T09:00:00Z'));
+    const provider = fakeProvider();
+    let writes = 0;
+    const stream = start({
+      token: async () => 'test', fetcher: provider.fetcher, deliver: vi.fn(), log: vi.fn(),
+      checkpoint: { read: async () => null, write: async () => { if (++writes === 1) throw new Error('unavailable'); } },
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(writes).toBe(1);
+    const keepAlive = async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+      provider.feeds.at(-1)!.enqueue(new TextEncoder().encode('\r\n'));
+      await vi.advanceTimersByTimeAsync(10);
+    };
+    await keepAlive();
+    expect(writes).toBe(1);
+    await keepAlive();
+    expect(writes).toBe(2);
+    // Once it succeeds, the ordinary 2-minute interval applies again.
+    await keepAlive();
+    expect(writes).toBe(2);
+    await stream.stop();
+  });
+
   it('catches up missed posts after a gap with bounded recent-search, de-duplicates prior reads, respects caps and passes quoted text', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));

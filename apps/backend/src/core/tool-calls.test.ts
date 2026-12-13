@@ -231,7 +231,7 @@ describe('the result given for a tool that threw something unexpected', () => {
     expect(unexpectedToolFailure(odd, false, 'read').log).toEqual({ failureClass: 'unexpected', effect: 'read' });
     // A database error adds which SQL Server error it was (#2527), never its message or a parameter.
     const refused = Object.assign(new Error("Parameter 3 ('@run'): invalid data length, value secret"), {
-      name: 'RequestError', code: 'EREQUEST', number: 8016, class: 16, state: 2, lineNumber: 0, procName: '',
+      name: 'RequestError', code: 'EREQUEST', number: 8016, class: 16, state: 2, lineNumber: 0, procName: 'secret_procedure',
     });
     const { log: sqlLog } = unexpectedToolFailure(refused, false, 'action');
     expect(sqlLog).toEqual({
@@ -239,5 +239,8 @@ describe('the result given for a tool that threw something unexpected', () => {
       sqlNumber: 8016, sqlClass: 16, sqlState: 2, sqlLine: 0,
     });
     expect(JSON.stringify(sqlLog)).not.toMatch(/secret|@run/u);
+    // An error-shaped object from elsewhere gives nothing that is not an integer.
+    const shaped = { number: '8016 private', class: 'private', state: 2.5, lineNumber: -1, info: { number: 'private' } };
+    expect(unexpectedToolFailure(shaped, false, 'action').log).toEqual({ failureClass: 'unexpected', effect: 'action' });
   });
 });

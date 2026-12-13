@@ -33,7 +33,7 @@ transaction (`addProactiveMessage`): `comms.ts` reruns it after a deadlock, lock
 time-out, Azure SQL 40197/40501/40613 or a dropped connection, at most three runs,
 and the run and text-hash receipt it reads first finds a commit that a dropped
 connection hid. [`sql-error.ts`](sql-error.ts) decides which errors qualify and
-gives logs a SQL error's number, class, state, line and procedure, never its text.
+gives logs a SQL error's number, class, state and line, integers only, never text.
 Request cancellation and shutdown stop waits immediately. A late acquisition
 is released without executing SQL; late startup connections are closed.
 

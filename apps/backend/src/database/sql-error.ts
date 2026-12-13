@@ -1,21 +1,17 @@
 /**
- * What a log may say about a SQL Server error: its number, class (severity), state, line and procedure. Never its message, the
- * SQL text or a parameter value. `mssql` copies these from Tedious onto its `RequestError`; a wrapped error keeps them on
- * `originalError` or `cause`.
+ * What a log may say about a SQL Server error: its number, class (severity), state and line, each an integer. Never a string of any
+ * kind, so neither the message, the SQL text, a procedure name nor a parameter value can reach a log, whatever object is passed in.
+ * `mssql` copies these from Tedious onto its `RequestError`; a wrapped error keeps them on `originalError` or `cause`.
  */
 export interface SqlErrorFields {
   readonly sqlNumber?: number;
   readonly sqlClass?: number;
   readonly sqlState?: number;
   readonly sqlLine?: number;
-  readonly sqlProcedure?: string;
 }
 
 const smallInteger = (value: unknown, max: number): number | undefined =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max ? value : undefined;
-// A procedure name is an identifier the server reports (a system procedure, or a stored procedure of ours), never data.
-const procedureName = (value: unknown): string | undefined =>
-  typeof value === 'string' && /^[A-Za-z_#][A-Za-z0-9_#$@.]{0,127}$/u.test(value) ? value : undefined;
 
 function sqlSource(error: unknown): Record<string, unknown> | undefined {
   let current: unknown = error;
@@ -36,13 +32,11 @@ export function sqlErrorFields(error: unknown): SqlErrorFields {
   const sqlClass = smallInteger(source.class, 25);
   const sqlState = smallInteger(source.state, 255);
   const sqlLine = smallInteger(source.lineNumber, 1_000_000);
-  const sqlProcedure = procedureName(source.procName);
   return {
     ...(sqlNumber === undefined ? {} : { sqlNumber }),
     ...(sqlClass === undefined ? {} : { sqlClass }),
     ...(sqlState === undefined ? {} : { sqlState }),
     ...(sqlLine === undefined ? {} : { sqlLine }),
-    ...(sqlProcedure === undefined ? {} : { sqlProcedure }),
   };
 }
 
