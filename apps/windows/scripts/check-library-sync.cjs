@@ -120,15 +120,20 @@ void app.whenReady().then(async()=>{
    check(task.text==="Offline task","Lost queued edit");
    // Simulate the cached list lagging behind a successful write, then an independent change.
    mode="complete";
-   for(const done of [true,false]){
+   for(const done of [true,false,true]){
      l.tasks.open("T");await wait(()=>l.tasks.draft?.id==="T");
      const before=reads;
      l.toggleTask("T");await wait(()=>reads>before&&!l.saving&&!l.loading);
      check(!l.tasks.draft&&l.tasks.rows[0].done===done&&l.tasks.rows[0].version===task.version,"stale refresh reversed a task action");
    }
+   // Reopening elsewhere restores the exact line and version from before completion.
+   Object.assign(task,stale);
    stale=undefined;
-   Object.assign(task,{done:true,version:"6"});
-   l.refresh();await wait(()=>l.tasks.rows[0].version==="6");
+   const beforeReopen=reads;
+   l.refresh();await wait(()=>reads>beforeReopen&&!l.loading);
+   check(!l.tasks.rows[0].done&&l.tasks.rows[0].version===task.version,"external reopen with the original version was masked");
+   Object.assign(task,{done:true,version:"7"});
+   l.refresh();await wait(()=>l.tasks.rows[0].version==="7");
    check(l.tasks.rows[0].done,"newer task update was masked");
    resumed.unmount();
  })()`);

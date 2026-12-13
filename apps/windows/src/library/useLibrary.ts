@@ -206,7 +206,7 @@ export function useLibrary(account: string | null) {
   const remote=Boolean(api);
   const localNotes = useCollection<Note>(remote ? [] : sampleNotes,remote);
   const localTasks = useCollection<Task>(remote ? [] : sampleTasks,remote);
-  // A read started around a write can still return the old version. Only supersede that exact version.
+  // Guard only the first refresh. Reopening elsewhere can restore the exact old line and version.
   const confirmedTasks = useRef(new Map<string, { before: string; saved: Task }>());
   useEffect(() => { confirmedTasks.current.clear(); }, [account]);
   const {error:recoveryError,ready:restored,persistNow,kept:editsKept}=useRecovery(account,localNotes,localTasks);
@@ -302,7 +302,7 @@ export function useLibrary(account: string | null) {
           for(const [id,change] of confirmedTasks.current){
             const index=rows.findIndex(t=>t.id===id);
             if(index>=0 && rows[index].version===change.before && rows[index].done!==change.saved.done)rows[index]=change.saved;
-            else confirmedTasks.current.delete(id);
+            confirmedTasks.current.delete(id);
           }
           localTasks.setItems(rows);
         }),
