@@ -56,6 +56,21 @@ export function visibleReplyRows(state, widgetReplyIds) {
   }
   return replies.slice(-3);
 }
+/** The line a minimised voice call shows in the composer's place: what is being said now, otherwise the last line of
+ *  Jarvis's latest reply, otherwise a prompt to speak. Only the last line, because the bar has room for one. */
+export function voiceCaption(state) {
+  const reply = [...state.messages].reverse().find((m) => m.role === "assistant" && m.text);
+  const said = state.transcript || (state.input === "voice" ? "" : reply?.text) || "";
+  const line = said.split(/\n+/).map((part) => part.trim()).filter(Boolean).at(-1);
+  if (line) return { text: line, speaker: state.transcript ? state.speaker : "assistant" };
+  return { text: state.muted ? "Microphone muted" : "Speak when you’re ready.", speaker: null };
+}
+/** How long a call has run, as 0:07, 12:40 or 1:02:05. */
+export function callClock(ms) {
+  const all = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(all / 3600), m = Math.floor(all / 60) % 60, s = all % 60;
+  const two = (n) => String(n).padStart(2, "0");
+  return h ? h + ":" + two(m) + ":" + two(s) : m + ":" + two(s);
+}
 export function previewReply(text, agenda) {
   if (agenda && /today|my (day|tasks)|needs my attention/i.test(text)) {
     if (!agenda.length) return "You have no open tasks due today.";
