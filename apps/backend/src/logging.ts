@@ -11,6 +11,7 @@ import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
 import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
 import { outreachRefusalCodes } from './proactive/events/event-queue.js';
+import { budgetCheckFailures, budgetCheckOutcomes } from './operations/budget-alert.js';
 
 // This is the external export boundary, replaced by an offline sink in tests.
 export interface TelemetrySink {
@@ -143,6 +144,7 @@ const events = new Set([
   'factory.board_phase', 'factory.board_read_timing', 'factory.board_invalidated',
   'system.smoke_check',
   'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing', 'proactive.tibo_stream',
+  'budget_alert.checked',
   'proactive.events', 'proactive.events_disabled', 'proactive.event_model_failed', 'proactive.event_producer',
   'proactive.event_source', 'proactive.repository_events_closed', 'pi.priority',
   'phone.call_callback_processed', 'phone.incoming_call_rejected', 'phone.session_started',
@@ -606,6 +608,10 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
         input.durationMs >= 0 && input.durationMs <= 180_000) fields.durationMs = input.durationMs;
     return fields;
   }
+  if (input.msg === 'budget_alert.checked') {
+    return typeof input.outcome === 'string' && (budgetCheckOutcomes as readonly string[]).includes(input.outcome)
+      ? { outcome: input.outcome } : {};
+  }
   if (input.msg === 'proactive.billing') {
     return input.reason === 'daily_cost_retry' ? { reason: input.reason } : {};
   }
@@ -891,6 +897,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.kind === 'string' && errorKinds.has(input.kind)) fields.kind = input.kind;
     if (typeof input.statusCode === 'number' && Number.isInteger(input.statusCode) &&
         input.statusCode >= 100 && input.statusCode <= 599) fields.statusCode = input.statusCode;
+    if (input.msg === 'budget_alert.check_failed' && typeof input.reason === 'string' &&
+        (budgetCheckFailures as readonly string[]).includes(input.reason)) fields.reason = input.reason;
     if (input.msg === 'request.failed' && typeof input.route === 'string' &&
         /^\/[\w/:-]{0,100}$/u.test(input.route)) fields.route = input.route;
     return fields;
