@@ -712,6 +712,8 @@ describe('vault_search straight after vault_write', () => {
       `${before}\n![[IMG_0001.jpg]]\n`,
       '# Mail\n\nRemember to set up an app-specific password for iCloud Mail, then sign in again.\n\n![[IMG_0001.jpg]]\n',
       '# Mail\n\nOpret en app-adgangskode til iCloud mail på den nye computer.\n',
+      '# Laptop\n\n- [ ] Generate an app password!\n- [ ] Pick up the cable at the shop\n\n![[IMG_0002.png]]\n',
+      '# Mail\n\nHusk at lave en app-adgangskode.\nKøb mælk på vejen hjem.\n',
     ];
     const refused: [string, string][] = [
       ['labelled value', `${before}App password: abcd-efgh-ijkl-mnop\n`],
@@ -726,6 +728,21 @@ describe('vault_search straight after vault_write', () => {
       ['digits after the setup phrase', 'Create an app password for Mail 4821\n'],
       ['second mention on the setup line', 'Create an app password and keep the password hunter\n'],
       ['harmless line beside a real one', `${before}\n![[IMG_0001.jpg]]\nPassword: hunter\n`],
+      ['short bare word after the phrase', 'Create an app password hunter\n'],
+      ['spaced groups on the same line', 'Use the app password abcd efgh ijkl mnop\n'],
+      ['spaced groups on the next line', 'Use the app password\nabcd efgh ijkl mnop\n'],
+      ['hyphen groups on the next line', 'Use the app password.\n\nabcd-efgh-ijkl-mnop\n'],
+      ['dotted groups later in the note', 'Create an app password for Mail.\n\nSome text.\n\nabcd.efgh.ijkl.mnop\n'],
+      ['groups after the purpose', 'Create an app password for Mail abcd-efgh-ijkl-mnop\n'],
+      ['spaced groups after the purpose', 'Create an app password for abcd efgh ijkl mnop\n'],
+      ['run of letters after the purpose', 'Create an app password for abcdefghijklmnop\n'],
+      ['groups in brackets', 'Create an app password (abcd efgh ijkl mnop)\n'],
+      ['bare token on the next line', 'Create an app password for Mail.\nhunter\n'],
+      ['bracketed token on the next line', 'Create an app password for Mail.\n(hunter)\n'],
+      ['Danish value after the purpose', 'Opret en app-adgangskode til Mail: abcd-efgh-ijkl-mnop\n'],
+      ['Danish groups on the next line', 'Brug app-kodeord\nabcd efgh ijkl mnop\n'],
+      ['Danish bare word after the phrase', 'Opret en app-adgangskode sommer\n'],
+      ['spaced groups after a photo', 'Create an app password for Mail.\n\n![[IMG_0001.jpg]]\nabcd efgh ijkl mnop\n'],
     ];
 
     it.each(['edit', 'create'] as const)('saves harmless app password setup reminders through %s', async (route) => {
@@ -752,7 +769,7 @@ describe('vault_search straight after vault_write', () => {
           const { response, target } = await save(route, app, vault, content, index);
           expect(response.statusCode, label).toBe(400);
           expect(response.json().error, label).toContain('password, key or code');
-          expect(response.body, label).not.toMatch(/hunter|sommer|abcd|4821|482913|ghp_|weather/u);
+          expect(response.body, label).not.toMatch(/hunter|sommer|abcd|mnop|4821|482913|ghp_|weather/u);
           expect(vault.files.get(path), label).toBe(before);
           if (route === 'create') expect(vault.files.has(target), label).toBe(false);
         }

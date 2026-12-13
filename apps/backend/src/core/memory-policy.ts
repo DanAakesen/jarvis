@@ -15,18 +15,30 @@ const secretValuePattern = new RegExp(
   'iu',
 );
 
-// Owner Notes only (#2546). A reminder to set up an app password, such as "Create an app password for Mail" or
-// "Opret en app-adgangskode til iCloud", is the one mention exempted from the credential check. The exemption covers
-// only the verb and the term, and only when the rest of the line is plain words: a colon, equals sign, quote, digit or
-// any other credential word after it keeps the line refused. Everything else in the note still goes through
-// `hasCredentialMarker` plus the Danish password words below.
-const setupVerbs = String.raw`(?:create|generate|make|set\s+up|setup|get|add|use|need|needs|requires?|revoke|delete|remove|regenerate|renew|opret|oprette|lav|lave|generer|generere|tilføj|tilføje|brug|bruge|slet|slette|kræver|skal\s+bruge)`;
+// Owner Notes only (#2546). One kind of line is exempt from the credential check: a reminder to set up an app
+// password, such as "Create an app password for Mail." or "Opret en app-adgangskode til iCloud.". The whole line must
+// be: an optional list marker or "Remember to"/"Husk at", a setup verb, the term, and then either nothing (an optional
+// full stop or exclamation mark) or one purpose preposition followed by at most six plain words of at most 11 letters.
+// No colon, equals sign, quote, bracket, digit, hyphenated or dotted token, or long run of letters can follow. The
+// exemption is withdrawn when the line or the next non-empty line holds four groups of four characters, when that next
+// line is one bare token, or when the note holds four such groups joined by hyphens, dots or underscores anywhere.
+const setupLinePrefix = String.raw`(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d{1,3}[.)]\s+)?(?:(?:remember\s+to|reminder:?|todo:?|husk\s+at|husk:?)\s+)?`;
+const setupVerbs = String.raw`(?:create|generate|make|set\s+up|add|use|get|revoke|delete|remove|regenerate|renew|opret|oprette|lav|lave|generer|generere|tilføj|tilføje|brug|bruge|slet|slette|forny|fornye)`;
 const setupDeterminers = String.raw`(?:a|an|the|new|another|separate|my|your|one|en|et|ny|nyt|min|mit|din|dit)`;
 const appPasswordTerm = String.raw`(?:app[\s-]?specific[\s-]+password|app[\s-]?password|app[\s-]?adgangskode|app[\s-]?kodeord)`;
-const harmlessAppPasswordSetup = new RegExp(
-  String.raw`\b${setupVerbs}\s+(?:${setupDeterminers}\s+){0,2}${appPasswordTerm}\b(?=[\p{L}\p{M} \t.,;!?()&/'’-]*$)`,
-  'gimu',
+const purposeWord = String.raw`[\p{L}\p{M}'’]{1,11}`;
+const purposeTail = String.raw`(?:\s+(?:for|to|on|in|at|with|from|til|på|i|med|fra)\s+${purposeWord}(?:,?\s+${purposeWord}){0,5})?`;
+const harmlessAppPasswordSetupLine = new RegExp(
+  String.raw`^\s*${setupLinePrefix}${setupVerbs}\s+(?:${setupDeterminers}\s+){0,2}${appPasswordTerm}${purposeTail}\s*[.!]?\s*$`,
+  'iu',
 );
+/** Four groups of four letters or digits, the shape Apple and Google give app passwords. */
+const spacedGroups = /(?<![\p{L}\p{N}])[\p{L}\p{N}]{4}(?:[ \t]+[\p{L}\p{N}]{4}){3}(?![\p{L}\p{N}])/u;
+const joinedGroups = /(?<![\p{L}\p{N}])[\p{L}\p{N}]{4}(?:[ \t]*[.\-_·][ \t]*[\p{L}\p{N}]{4}){3}(?![\p{L}\p{N}])/u;
+/** A line that is only an Obsidian or Markdown embed. */
+const embedLine = /^\s*(?:!\[\[[^\]\n]*\]\]|!\[[^\]\n]*\]\([^)\n]*\))\s*$/u;
+/** A line that is one token and not a Markdown embed, link or heading: possibly a bare value. */
+const bareTokenLine = (line: string) => /^\s*\S+\s*$/u.test(line) && !/^\s*(?:!?\[\[|!?\[|#)/u.test(line);
 /**
  * Words the shared marker does not name, refused in owner Notes too: Danish words for a password or PIN code, and a
  * PIN stated with a value ("PIN: 4821", "the PIN is 4821", "PIN-koden er 4821").
@@ -35,12 +47,25 @@ const noteOnlyCredentialPattern = /(?:^|[^\p{L}])(?:adgangskode(?:n|r|rne)?|kode
 
 /**
  * Whether owner-written Notes text must be refused as a credential. It is `hasCredentialMarker` on the whole note,
- * except that a harmless app password setup reminder (see above) is taken out first. A harmless phrase never hides
- * anything else in the note: each other mention, value, token format or Danish password word is still refused.
+ * except that harmless app password setup lines (see above) are left out. Every other line, and any value near an
+ * exempt line, is checked as before; the Danish password words and a stated PIN are refused too.
  */
 export function ownerNoteHasCredential(value: string): boolean {
-  const rest = value.normalize('NFKC').replace(harmlessAppPasswordSetup, ' ');
-  return hasCredentialMarker(rest) || noteOnlyCredentialPattern.test(rest) || secretValuePattern.test(value);
+  if (secretValuePattern.test(value)) return true;
+  const lines = value.normalize('NFKC').split(/\r?\n/u);
+  const checked: string[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (!harmlessAppPasswordSetupLine.test(line) || spacedGroups.test(line)) {
+      checked.push(line);
+      continue;
+    }
+    // The next line with words in it: blank lines and photo or file embeds are skipped.
+    const next = lines.find((candidate, at) => at > index && candidate.trim() !== '' && !embedLine.test(candidate)) ?? '';
+    if (spacedGroups.test(next) || joinedGroups.test(next) || bareTokenLine(next)) checked.push(line);
+  }
+  if (checked.length < lines.length && joinedGroups.test(lines.join('\n'))) return true;
+  const rest = checked.join('\n');
+  return hasCredentialMarker(rest) || noteOnlyCredentialPattern.test(rest);
 }
 
 export function normalizeMemoryCategory(value: unknown): string | undefined {
