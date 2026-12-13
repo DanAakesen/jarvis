@@ -1,10 +1,11 @@
 import Foundation
 
 public enum JarvisWidgetTopic: String, Sendable {
-    case gym, factory, notes, home
+    case gym, factory, notes, home, agenda, voice, chat
 }
 
-/// The fourteen widgets, by identifier. The raw value is the WidgetKit `kind`.
+/// The widgets, by identifier. The raw value is the WidgetKind `kind`: the first fourteen keep the names installed
+/// widgets already use.
 public enum JarvisWidgetKind: String, CaseIterable, Sendable {
     case gymSteps = "jarvis.widget.gym.steps"
     case gymWorkouts = "jarvis.widget.gym.workouts"
@@ -20,13 +21,20 @@ public enum JarvisWidgetKind: String, CaseIterable, Sendable {
     case homeSmall = "jarvis.widget.home.small"
     case homeMedium = "jarvis.widget.home.medium"
     case homeLarge = "jarvis.widget.home.large"
+    case agendaSmall = "jarvis.widget.agenda.small"
+    case lockUpNext = "jarvis.widget.lock.upnext"
+    case lockTasks = "jarvis.widget.lock.tasks"
+    case lockFactory = "jarvis.widget.lock.factory"
+    case lockTalk = "jarvis.widget.lock.talk"
 
     public var topic: JarvisWidgetTopic {
         switch self {
         case .gymSteps, .gymWorkouts, .gymMedium, .gymLarge: .gym
-        case .factoryStatus, .factoryDone, .factoryMedium, .factoryLarge: .factory
-        case .notesSmall, .notesMedium, .notesLarge: .notes
+        case .factoryStatus, .factoryDone, .factoryMedium, .factoryLarge, .lockFactory: .factory
+        case .notesSmall, .notesMedium, .notesLarge, .lockTasks: .notes
         case .homeSmall, .homeMedium, .homeLarge: .home
+        case .agendaSmall, .lockUpNext: .agenda
+        case .lockTalk: .voice
         }
     }
 }
@@ -45,7 +53,7 @@ public enum JarvisWidgetPolicy {
     public static func refreshInterval(_ topic: JarvisWidgetTopic) -> TimeInterval {
         switch topic {
         case .gym: 30 * 60
-        case .factory, .notes, .home: 15 * 60
+        case .factory, .notes, .home, .agenda, .voice, .chat: 15 * 60
         }
     }
 
@@ -86,6 +94,7 @@ public struct JarvisWidgetEntry: Equatable, Sendable {
     public var factory: JarvisWidgetViewState<JarvisFactoryWidgetData>
     public var notes: JarvisWidgetViewState<JarvisNotesWidgetData>
     public var home: JarvisWidgetViewState<JarvisHomeWidgetData>
+    public var agenda: JarvisWidgetViewState<JarvisAgendaWidgetData> = .loading
 
     public init(
         date: Date,
@@ -138,6 +147,7 @@ public enum JarvisWidgetTimeline {
                     notes: missing ? .loading : .error, home: missing ? .loading : .error
                 )
                 result.composition = missing ? .loading : .error
+                result.agenda = missing ? .loading : .error
                 return result
             }
             var notes = snapshot.notes
@@ -160,6 +170,9 @@ public enum JarvisWidgetTimeline {
             )
             result.composition = JarvisWidgetPolicy.resolve(snapshot.composition, topic: .gym, generatedAt: \.generatedAt,
                                                            isEmpty: { _ in false }, now: date)
+            // A day without entries is still an answer ("Nothing planned"), not missing data.
+            result.agenda = JarvisWidgetPolicy.resolve(snapshot.agenda, topic: .agenda, generatedAt: \.generatedAt,
+                                                      isEmpty: { _ in false }, now: date)
             let daily = JarvisWidgetPolicy.resolve(snapshot.gym, topic: .gym, generatedAt: \.generatedAt,
                                                   isEmpty: { $0.dayActivity == nil }, now: date)
             if case let .content(gym, stale) = daily, calendar.isDate(gym.lastDay, inSameDayAs: date) {
@@ -183,6 +196,7 @@ public enum JarvisWidgetTimeline {
             if [.factory, .home].contains(topic), let date = snapshot.factory.value?.generatedAt { generated.append((date, .factory)) }
             if [.notes, .home].contains(topic), let date = snapshot.notes.value?.generatedAt { generated.append((date, .notes)) }
             if topic == .home, let date = snapshot.home.value?.generatedAt { generated.append((date, .home)) }
+            if [.agenda, .home].contains(topic), let date = snapshot.agenda.value?.generatedAt { generated.append((date, .agenda)) }
         }
         let staleDates = generated
             .map { $0.date.addingTimeInterval(JarvisWidgetPolicy.staleAfter($0.topic)) }
@@ -191,6 +205,12 @@ public enum JarvisWidgetTimeline {
         if (([.notes, .home].contains(topic) && snapshot?.notes.value != nil) || (topic == .gym && snapshot?.gym.value != nil)),
            let midnight = calendar.dateInterval(of: .day, for: now)?.end {
             transitions.insert(midnight)
+        }
+        // Up next moves on when an entry starts (its countdown ends) or ends, without waiting for a refresh.
+        if [.agenda, .home].contains(topic), let events = snapshot?.agenda.value?.events {
+            let moments = events.filter { !$0.allDay }.flatMap { [$0.start, $0.end] }.filter { $0 > now }
+            transitions.formUnion(Set(moments).sorted().prefix(8))
+            if let midnight = calendar.dateInterval(of: .day, for: now)?.end { transitions.insert(midnight) }
         }
         let dates = [now] + transitions.sorted()
         return JarvisWidgetTimelinePlan(
@@ -216,6 +236,9 @@ public enum JarvisWidgetLink {
         case .factory: return .softwareFactory
         case .notes: return .notes
         case .home: return .today
+        case .agenda: return .calendar
+        case .voice: return .voice
+        case .chat: return .chat
         }
     }
 }

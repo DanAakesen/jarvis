@@ -15,25 +15,25 @@ and when this file no longer matches the registry.
 - **static**: `ok`, or the violated rule. Rules: a harness-safe unique name (1-64 of `A-Za-z0-9_-`, no `___`, no harness-managed name, no `gh_`/`az_` prefix), an informative description (30+ characters, 6+ words, says when to use it, at most 4,000 characters), a schema the harness accepts (object root, no `strict`, no `$ref`/`$schema`, only plain JSON Schema keywords, no cycles), and a size ceiling.
 - **discoverable**: the phrase that makes `find_tools` return the tool and where it ranks. `curated` phrases are what Dan says (English and Danish) and must rank in the top 3 of the first search. `derived` phrases come from the tool's own description; the tool must be returned by `find_tools` (the top 3 in full, the next 5 as compact entries that can be called by exact name too).
 - **callable**: `ok` (ran against the stubs and answered with a structured result), `refusal` or `failure (typed)` (a write tool answered with a typed, plain-English ToolRefusal/ToolFailure; the note shows the words), `requiresExternal` (cannot run offline: hardware, live credentials or a paid model; it is still run with its dependency down and must fail cleanly), `not advertised` (the legacy confirmation endpoints are HTTP only; the door must treat them as unknown).
-- **schema tokens**: characters / 4 of the parameters schema as the registry holds it (definition tokens in the notes include name and description). A search that returns a tool pays its definition in every turn. Ceiling 2000; the exceptions below are listed with their reason. `find_tools` gives the model a compacted copy of a very large schema (a repeated part written once), so the largest-schemas table also shows what is sent.
+- **schema tokens**: characters / 4 of the parameters schema as the registry holds it (definition tokens in the notes include name and description). A search that returns a tool pays its definition in every turn. Ceiling 2000; the exceptions below are listed with their reason. `find_tools` gives the model a compacted copy of a very large schema (a repeated part written once), so the largest-schemas table also shows what Chat and Voice receive. Background-only travel arguments are omitted there.
 
 ## Summary
 
 | What | Count |
 | --- | ---: |
 | Registered tools | 176 |
-| Visible to chat and voice | 162 |
+| Visible to chat and voice | 159 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
-| Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
+| Legacy confirmation endpoints (HTTP only, not advertised) | 9 |
 | Static contract ok | 176 |
-| Discoverable, top 3 | 170 |
+| Discoverable, top 3 | 167 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 168 |
+| Callable: ok | 165 |
 | Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
-| Callable: not advertised (legacy) | 6 |
+| Callable: not advertised (legacy) | 9 |
 | Callable: skipped | 2 |
 
 ## The 15 largest schemas
@@ -43,18 +43,18 @@ and when this file no longer matches the registry.
 | 1 | `show_in_chat` | 13075 | 3735 | 13363 |
 | 2 | `workspace_command` | 12597 | 3422 | 13566 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1523 |
-| 4 | `health_food_review` | 891 | 891 | 1188 |
-| 5 | `set_theme` | 633 | 633 | 687 |
-| 6 | `github_write` | 590 | 590 | 946 |
-| 7 | `apple_maps` | 536 | 536 | 828 |
-| 8 | `health_show` | 498 | 498 | 1065 |
-| 9 | `health_saved_food` | 489 | 489 | 686 |
-| 10 | `health_nutrition_history` | 447 | 447 | 686 |
-| 11 | `message_dan` | 441 | 441 | 831 |
-| 12 | `health_query` | 391 | 391 | 1182 |
-| 13 | `health_food` | 340 | 340 | 542 |
-| 14 | `proactive_preferences` | 340 | 340 | 431 |
-| 15 | `github_read` | 337 | 337 | 657 |
+| 4 | `set_theme` | 941 | 941 | 1020 |
+| 5 | `health_food_review` | 891 | 891 | 1188 |
+| 6 | `calendar_create_event` | 791 | 330 | 903 |
+| 7 | `github_write` | 590 | 590 | 946 |
+| 8 | `apple_maps` | 536 | 536 | 938 |
+| 9 | `health_show` | 498 | 498 | 1065 |
+| 10 | `health_saved_food` | 489 | 489 | 686 |
+| 11 | `health_nutrition_history` | 447 | 447 | 686 |
+| 12 | `message_dan` | 444 | 444 | 880 |
+| 13 | `health_query` | 391 | 391 | 1182 |
+| 14 | `calendar_create_events` | 349 | 349 | 447 |
+| 15 | `health_food` | 340 | 340 | 542 |
 
 Schemas above the ceiling, each with a ratchet (they may not grow):
 
@@ -78,21 +78,21 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `azure_storage_queue_receive` | pi | chat and voice | action | ok | "receive messages from the Jarvis storage queue" (en, #1) | ok | 73 |  |
 | `azure_storage_queue_send` | pi | chat and voice | action | ok | "send a message to the Jarvis storage queue" (en, #1) | ok | 60 |  |
 | `backend_sleep` | core | chat and voice | unclassified | ok | "put the Jarvis backend to sleep" (en, #1) | ok (2 calls) | 37 |  |
-| `browser_do` | pc | chat and voice | action | ok | "go to dmi.dk and check the forecast" (en, #2) | ok (3 calls) | 64 |  |
-| `browser_do_shared` | pc | chat and voice | action | ok | "click the button on the page I am sharing" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 49 |  |
-| `calendar_add_travel_buffer` | google | chat and voice | action | ok | "add an 18 minute travel buffer from my office to the clinic before my…" (en, #1) | ok | 212 |  |
+| `browser_do` | pc | chat and voice | action | ok | "go to dmi.dk and check the forecast" (en, #1) | ok (3 calls) | 90 |  |
+| `browser_do_shared` | pc | chat and voice | action | ok | "click the button on the page I am sharing" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 76 |  |
+| `calendar_add_travel_buffer` | google | chat and voice | action | ok | "add an 18 minute travel buffer from my office to the clinic before my…" (en, #1) | ok | 239 |  |
 | `calendar_confirm_change` | google | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
-| `calendar_create_event` | google | chat and voice | action | ok | "add a meeting with Anna tomorrow at 10 to my calendar" (en, #1) | ok (4 calls, 1 typed refusals or failures proven) | 287 |  |
-| `calendar_create_events` | google | chat and voice | action | ok | "plan lunch with Peter on Thursday" (en, #2) | ok (2 calls, 1 typed refusals or failures proven) | 324 |  |
+| `calendar_create_event` | google | chat and voice | action | ok | "add a meeting with Anna tomorrow at 10 to my calendar" (en, #1) | ok (4 calls, 1 typed refusals or failures proven) | 791 |  |
+| `calendar_create_events` | google | chat and voice | action | ok | "plan lunch with Peter on Thursday" (en, #2) | ok (2 calls, 1 typed refusals or failures proven) | 349 |  |
 | `calendar_delete_event` | google | chat and voice | action | ok | "cancel the meeting tomorrow" (en, #2) | ok (2 calls, 1 typed refusals or failures proven) | 50 |  |
 | `calendar_find_free_slots` | google | chat and voice | unclassified | ok | "when am I free on Friday" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 124 |  |
 | `calendar_get_pending_change` | google | HTTP only (legacy) | unclassified | ok | n/a | not advertised | 16 | kept for cached clients; the door refuses it |
 | `calendar_list_events` | google | chat and voice | read | ok | "what is on my calendar next week" (en, #2) | ok (6 calls, 1 typed refusals or failures proven) | 212 |  |
-| `calendar_move_event` | google | chat and voice | action | ok | "move my dentist appointment to Monday" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 135 |  |
+| `calendar_move_event` | google | chat and voice | action | ok | "move my dentist appointment to Monday" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 227 |  |
 | `calendar_next_event` | google | chat and voice | unclassified | ok | "when is my next meeting" (en, #1) | ok (3 calls) | 53 |  |
 | `calendar_today_agenda` | google | chat and voice | unclassified | ok | "what is on my calendar today" (en, #1) | ok | 16 |  |
-| `calendar_update_event` | google | chat and voice | action | ok | "change my recurring calendar meeting to every other week" (en, #1) | ok (4 calls, 2 typed refusals or failures proven) | 220 |  |
-| `cancel_job` | core | chat and voice | action | ok | "stop the research job" (en, #2) | ok (2 calls) | 44 |  |
+| `calendar_update_event` | google | chat and voice | action | ok | "change my recurring calendar meeting to every other week" (en, #1) | ok (4 calls, 2 typed refusals or failures proven) | 287 |  |
+| `cancel_job` | core | chat and voice | action | ok | "stop the research job" (en, #1) | ok (2 calls) | 44 |  |
 | `cancel_task` | factory | chat and voice | action | ok | "cancel the worker task" (en, #1) | ok | 39 |  |
 | `checks_list` | factory | chat and voice | unclassified | ok | "Read check runs and GitHub Actions workflow run IDs for a commit or p…" (derived, #2) | ok (2 calls) | 102 |  |
 | `ci_log` | factory | chat and voice | unclassified | ok | "Read a failed GitHub Actions job log tail after removing tokens and s…" (derived, #1) | ok (2 calls) | 107 |  |
@@ -104,15 +104,18 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `create_issue` | factory | chat and voice | action | ok | "create an issue for the login bug in jarvis" (en, #1) | ok (3 calls) | 302 |  |
 | `create_project` | factory | chat and voice | action | ok | "Create and scaffold a new managed project from its name and descripti…" (derived, #1) | ok | 69 |  |
 | `create_task` | factory | chat and voice | action | ok | "create a coding task to update the docs" (en, #1) | ok (2 calls) | 100 |  |
+| `drive_read` | google-drive | chat and voice | read | ok | "what does the contract in my Drive say about notice" (en, #1) | ok | 51 |  |
+| `drive_save_attachment` | google-drive | chat and voice | action | ok | "save the attachment from the mail to Drive" (en, #1) | ok | 87 |  |
+| `drive_search` | google-drive | chat and voice | read | ok | "find my insurance policy in Google Drive" (en, #1) | ok | 136 |  |
 | `folio_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #1) | ok (4 calls) | 105 |  |
 | `folio_open` | workspace | chat and voice | unclassified | ok | "reopen the report from last week" (en, #1) | ok (4 calls) | 77 |  |
-| `folio_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #2) | ok (3 calls) | 53 |  |
+| `folio_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #1) | ok (3 calls) | 53 |  |
 | `get_current_location` | core | chat and voice | read | ok | "where am I" (en, #1) | ok | 16 |  |
 | `get_deployment_status` | factory | chat and voice | unclassified | ok | "what is the deployment status" (en, #1) | ok | 41 |  |
-| `get_job` | core | chat and voice | unclassified | ok | "annullér researchjobbet" (da, #2) | ok (2 calls) | 50 |  |
+| `get_job` | core | chat and voice | unclassified | ok | "Get a background job by jobId, including its bounded step history, fa…" (derived, #1) | ok (2 calls) | 50 |  |
 | `get_pending_issue` | factory | HTTP only (legacy) | unclassified | ok | n/a | not advertised | 16 | kept for cached clients; the door refuses it |
 | `get_release` | factory | chat and voice | unclassified | ok | "what is the deployment status" (en, #2) | ok | 41 |  |
-| `get_settings` | core | chat and voice | unclassified | ok | "gå til indstillinger" (da, #3) | ok (5 calls) | 57 |  |
+| `get_settings` | core | chat and voice | unclassified | ok | "gå til indstillinger" (da, #3) | ok (5 calls) | 59 |  |
 | `get_status_summary` | core | chat and voice | unclassified | ok | "is everything working" (en, #2) | ok | 16 |  |
 | `get_system_health` | core | chat and voice | unclassified | ok | "is everything working" (en, #3) | ok | 35 |  |
 | `get_task` | factory | chat and voice | read | ok | "how is the worker doing on task 5" (en, #3) | ok (2 calls) | 69 |  |
@@ -122,7 +125,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `github_read` | factory | chat and voice | unclassified | ok | "show issue 12 on github" (en, #1) | ok (17 calls) | 337 |  |
 | `github_write` | factory | chat and voice | action | ok | "merge pull requesten" (da, #2) | ok (13 calls) | 590 |  |
 | `gym_lifts` | health | chat and voice | action | ok | "log a bench press of 80 kg for 5 reps" (en, #1) | ok (10 calls, 3 typed refusals or failures proven) | 233 |  |
-| `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 188 |  |
+| `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 279 |  |
 | `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 204 |  |
 | `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (9 calls, 1 typed refusals or failures proven) | 340 |  |
 | `health_food_review` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #2) | ok (9 calls, 2 typed refusals or failures proven) | 891 |  |
@@ -140,7 +143,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `inbox_trail` | pi | background wake | action | ok | "Add one dated line to an inbox item's trail, for example that I nudge…" (derived, #1) | ok | 49 |  |
 | `issue_comment` | factory | chat and voice | action | ok | "Post a comment directly to a GitHub issue" (derived, #1) | ok | 200 |  |
 | `list_capabilities` | factory | chat and voice | unclassified | ok | "what can you do" (en, #2) | ok (2 calls) | 47 |  |
-| `list_jobs` | core | chat and voice | unclassified | ok | "what jobs are running in the background" (en, #2) | ok | 16 |  |
+| `list_jobs` | core | chat and voice | unclassified | ok | "what jobs are running in the background" (en, #1) | ok | 16 |  |
 | `list_projects` | factory | chat and voice | unclassified | ok | "list my projects" (en, #1) | ok | 16 |  |
 | `list_releases` | factory | chat and voice | unclassified | ok | "List the recorded releases for an active Software Factory project" (derived, #1) | ok (2 calls) | 41 |  |
 | `list_tasks` | factory | chat and voice | unclassified | ok | "which tasks are running" (en, #2) | ok (3 calls) | 145 |  |
@@ -162,13 +165,13 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `memory_list` | notes | chat and voice | read | ok | "List up to 25 current saved memories with their original source messa…" (derived, #1) | ok (2 calls) | 29 |  |
 | `memory_remember` | notes | chat and voice | action | ok | "remember that I prefer my coffee black" (en, #1) | ok (3 calls) | 85 |  |
 | `memory_search` | notes | chat and voice | read | ok | "what do you remember about my sister" (en, #2) | ok (2 calls) | 35 |  |
-| `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 441 |  |
+| `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 444 |  |
 | `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls) | 1305 |  |
 | `pause_task` | factory | chat and voice | action | ok | "pause task 5" (en, #1) | ok | 39 |  |
 | `pc_act` | pc | chat and voice | action | ok | "click the Run button in VS Code" (en, #2) | ok (2 calls) | 35 |  |
 | `pc_active_window` | pc | chat and voice | unclassified | ok | "what is the active window on my pc" (en, #1) | ok | 16 |  |
 | `pc_browser_act` | pc | chat and voice | action | ok | "click the search button in chrome" (en, #1) | ok (8 calls) | 281 |  |
-| `pc_browser_snapshot` | pc | chat and voice | unclassified | ok | "Take a fresh snapshot of visible actionable controls in one listed Ch…" (derived, #1) | ok (2 calls) | 35 |  |
+| `pc_browser_snapshot` | pc | chat and voice | unclassified | ok | "Take a fresh snapshot of visible actionable controls in one listed ex…" (derived, #1) | ok (2 calls) | 35 |  |
 | `pc_browser_tabs` | pc | chat and voice | unclassified | ok | "which tabs do I have open in chrome" (en, #1) | ok (2 calls) | 29 |  |
 | `pc_clipboard_read` | pc | chat and voice | unclassified | ok | "read what is on my clipboard" (en, #1) | ok | 16 |  |
 | `pc_clipboard_write` | pc | chat and voice | action | ok | "Write the exact text Dan provides in the current message to the Windo…" (derived, #1) | ok (2 calls) | 31 |  |
@@ -197,16 +200,15 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `repo_overview` | factory | chat and voice | unclassified | ok | "Read a repository README excerpt, top-level tree, and key documentati…" (derived, #2) | ok (2 calls) | 76 |  |
 | `repo_read` | factory | chat and voice | unclassified | ok | "read repository file" (en, #2) | ok (2 calls) | 125 |  |
 | `repo_search` | factory | chat and voice | unclassified | ok | "Search code in one repository and return up to 20 matching line snipp…" (derived, #1) | ok (3 calls) | 172 |  |
-| `research` | workspace | chat and voice | action | ok | "research the best noise cancelling headphones" (en, #1) | ok (2 calls) | 60 |  |
+| `research` | workspace | HTTP only (legacy) | action | ok | n/a | not advertised | 60 | kept for cached clients; the door refuses it |
 | `resume_task` | factory | chat and voice | action | ok | "Continue an existing Software Factory task" (derived, #3) | ok | 39 |  |
-| `retry_job` | workspace | chat and voice | action | ok | "try the research again" (en, #3) | ok | 50 |  |
+| `retry_job` | workspace | HTTP only (legacy) | action | ok | n/a | not advertised | 50 | kept for cached clients; the door refuses it |
 | `retry_task` | factory | chat and voice | action | ok | "Retry an eligible task that failed before sandbox work began" (derived, #1) | ok | 39 |  |
+| `search_web` | workspace | chat and voice | read | ok | "research the best noise cancelling headphones" (en, #1) | ok | 158 |  |
 | `search_x` | pi | chat and voice | read | ok | "search recent public posts on X for model releases" (en, #1) | ok | 53 |  |
-| `set_away_mode` | core | chat and voice | action | ok | "switch to away mode" (en, #1) | ok (2 calls) | 32 |  |
 | `set_jarvis_model` | core | chat and voice | action | ok | "turn up the reasoning" (en, #1) | ok (3 calls) | 59 |  |
-| `set_presence_mode` | core | chat and voice | action | ok | "switch to away mode" (en, #2) | ok (3 calls) | 37 |  |
 | `set_task_model` | factory | chat and voice | action | ok | "Set the coding agent, model, or reasoning for a Ready task" (derived, #1) | ok (3 calls) | 103 |  |
-| `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #1) | ok (3 calls) | 633 |  |
+| `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #1) | ok (3 calls) | 941 |  |
 | `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my spending" (en, #1) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `show_knowledge` | notes | chat and voice | unclassified | ok | "show my notes as a graph" (en, #1) | ok | 39 |  |
 | `situation_commit` | pi | activation turn | action | ok | "Compatibility commit for one material whole-state change" (derived, #1) | ok | 104 |  |
@@ -216,8 +218,6 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `start_issue` | factory | chat and voice | action | ok | "start work on issue 12" (en, #1) | ok (3 calls) | 179 |  |
 | `steer_task` | factory | chat and voice | action | ok | "tell the worker to use the other approach" (en, #1) | ok | 61 |  |
 | `stop_watching_for` | pc | chat and voice | action | ok | "stop looking through the camera" (en, #1) | ok (2 calls) | 29 |  |
-| `task_recipes` | core | chat and voice | unclassified | ok | "Routines contain no entered text" (derived, #2) | ok (3 calls) | 69 |  |
-| `task_routines` | core | chat and voice | unclassified | ok | "delete my routine" (en, #1) | ok (3 calls) | 69 |  |
 | `update_html_view` | workspace | chat and voice | action | ok | "Edit a saved HTML visual after reading it with read_html_view" (derived, #2) | ok | 149 |  |
 | `update_profile` | core | chat and voice | action | ok | "Update Jarvis Soul and/or Dan About me during an interactive Dan turn" (derived, #1) | ok (2 calls) | 67 |  |
 | `update_project` | factory | chat and voice | action | ok | "Update the name, description, or defaults of an active Software Facto…" (derived, #1) | ok (2 calls) | 270 |  |
@@ -226,18 +226,18 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `vault_read` | notes | chat and voice | unclassified | ok | "read my garden plan note" (en, #1) | ok | 34 |  |
 | `vault_search` | notes | chat and voice | unclassified | ok | "what tasks are due today" (en, #2) | ok (5 calls) | 87 |  |
 | `vault_task_complete` | notes | chat and voice | action | ok | "mark the milk task as done" (en, #1) | ok (2 calls) | 90 |  |
-| `vault_task_create` | notes | chat and voice | action | ok | "add a task to buy milk" (en, #1) | ok (2 calls) | 252 |  |
-| `vault_task_edit` | notes | chat and voice | action | ok | "move the milk task to Friday" (en, #2) | ok (2 calls) | 271 |  |
+| `vault_task_create` | notes | chat and voice | action | ok | "add a task to buy milk" (en, #1) | ok (2 calls) | 280 |  |
+| `vault_task_edit` | notes | chat and voice | action | ok | "move the milk task to Friday" (en, #3) | ok (2 calls) | 271 |  |
 | `vault_write` | notes | chat and voice | action | ok | "save a note about the garden plan" (en, #1) | ok (5 calls, 1 typed refusals or failures proven) | 110 |  |
 | `watch_create` | pi | chat and voice | action | ok | "keep me updated on the deploy of main" (en, #1) | ok (2 calls) | 123 |  |
 | `watch_for` | pc | chat and voice | action | ok | "watch my camera and tell me when a package arrives" (en, #1) | ok (3 calls) | 59 |  |
-| `watch_list` | pi | chat and voice | read | ok | "what are you watching for me" (en, #1) | ok (2 calls) | 16 |  |
-| `watch_look` | pi | background wake | action | ok | "Record one look at a watch in a background wake: result is what I fou…" (derived, #1) | ok | 112 |  |
+| `watch_list` | pi | chat and voice | read | ok | "what are you watching for me" (en, #1) | ok (2 calls) | 32 |  |
+| `watch_look` | pi | background wake | action | ok | "Record one look at a watch in a background wake: result is what I fou…" (derived, #1) | ok | 274 |  |
 | `watch_stop` | pi | chat and voice | action | ok | "stop watching the flight price" (en, #1) | ok (2 calls) | 51 |  |
 | `watch_update` | pi | chat and voice | action | ok | "check the price less often" (en, #1) | ok (2 calls) | 109 |  |
 | `weather` | workspace | chat and voice | action | ok | "what is the weather in Aarhus tomorrow" (en, #1) | ok (4 calls) | 61 |  |
-| `web_research` | workspace | chat and voice | unclassified | ok | "research the best noise cancelling headphones" (en, #2) | ok | 35 |  |
+| `web_research` | workspace | HTTP only (legacy) | unclassified | ok | n/a | not advertised | 35 | kept for cached clients; the door refuses it |
 | `workspace_command` | core | chat and voice | unclassified | ok | "open the workspace" (en, #3) | ok (27 calls) | 12597 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `workspaces_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #2) | ok (4 calls) | 105 |  |
 | `workspaces_open` | workspace | chat and voice | unclassified | ok | "open the workspace" (en, #2) | ok (4 calls) | 77 |  |
-| `workspaces_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #3) | ok (3 calls) | 53 |  |
+| `workspaces_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #2) | ok (3 calls) | 53 |  |

@@ -157,6 +157,12 @@ if [[ -n "${JARVIS_GOOGLE_TIME_ZONE:-}" ]]; then
   }
   parameters+=(jarvisGoogleTimeZone="$JARVIS_GOOGLE_TIME_ZONE")
 fi
+apple_maps_server_enabled="${JARVIS_APPLE_MAPS_SERVER_ENABLED:-false}"
+if [[ "$apple_maps_server_enabled" != true && "$apple_maps_server_enabled" != false ]]; then
+  echo "::error::JARVIS_APPLE_MAPS_SERVER_ENABLED must be exactly true or false."
+  exit 1
+fi
+parameters+=(appleMapsServerEnabled="$apple_maps_server_enabled")
 if [[ -n "${ENTRA_JARVIS_AGENT_OBJECT_ID:-}" ]]; then
   parameters+=(jarvisAgentObjectId="$ENTRA_JARVIS_AGENT_OBJECT_ID")
 fi

@@ -308,6 +308,17 @@ public struct WatchComposer: Equatable, Sendable {
     }
     public mutating func finishSend(success: Bool) { sending = false; if success { draft = "" } }
 
+    /// Resends a message that failed earlier. It never reads the draft, so editing the draft cannot change what is resent.
+    public mutating func beginResend() -> Bool {
+        guard !sending else { return false }
+        sending = true; return true
+    }
+    /// A resend clears the draft only when the draft is that same message, not text typed since.
+    public mutating func finishResend(text: String, success: Bool) {
+        sending = false
+        if success, draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
+    }
+
     /// Idle reachability changes are connection status, not interrupted user actions.
     /// An acknowledged send can still have an in-flight response; never recreate its cleared draft.
     public mutating func handleConnectionLoss(hasInFlightTurn: Bool, hasVoiceSession: Bool) -> Bool {
@@ -315,6 +326,17 @@ public struct WatchComposer: Equatable, Sendable {
         sending = false
         return true
     }
+}
+
+/// A message the iPhone did not confirm. It keeps the request that failed, so Retry sends the same request id and the
+/// iPhone's duplicate check (`JarvisWatchBridge`) cannot run one message twice.
+public struct WatchUnsentTurn: Equatable, Sendable {
+    public let messageID: String
+    public let request: WatchRequest
+    public init(messageID: String, request: WatchRequest) {
+        self.messageID = messageID; self.request = request
+    }
+    public var text: String { request.text ?? "" }
 }
 
 public struct WatchHistoryMessage: Codable, Sendable {

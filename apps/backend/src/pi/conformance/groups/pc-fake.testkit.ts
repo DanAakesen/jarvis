@@ -1,13 +1,10 @@
-import { createHash } from 'node:crypto';
-import { EventEmitter } from 'node:events';
-import type WebSocket from 'ws';
-import type { PcBridgeConnection } from '../../../pc-bridge/bridge.js';
+import { createHash, randomUUID } from 'node:crypto';
+import type { DesktopPcChannel } from '../../../core/desktop-pc.js';
 
 /**
- * Dan's Windows PC as the backend sees it: the .NET bridge and the Jarvis Chrome extension behind one WebSocket. The fake speaks
- * the real wire protocol (`{id, type:'command', command, arguments}` in, `{id, type:'result'|'error', ...}` out) through an
- * in-process socket that implements the part of the `ws` API `PcBridgeConnection` uses, so the production connection, the
- * reply validators and every tool run unchanged. Replies follow the shapes of the .NET bridge (pc-bridge/Jarvis.PcBridge*).
+ * Dan's Windows PC as the backend sees it: the Jarvis desktop app and its Chrome extension behind the app's event stream. The fake
+ * takes the PC host role on the real `DesktopPcChannel` (`pc-command` frames in, one `{type:'result'|'error', ...}` receipt out),
+ * so the production channel, the reply validators and every tool run unchanged.
  *
  * The fake is stateful (apps open and close, tabs open, the clipboard changes) but keeps one snapshot per app and per tab, so a
  * case never depends on which tool ran before it.
@@ -16,7 +13,7 @@ import type { PcBridgeConnection } from '../../../pc-bridge/bridge.js';
 type Args = Record<string, unknown>;
 type Result = Record<string, unknown>;
 
-/** Mirrors the bridge's `CommandRefusedException(code)`: the wire answer is `{type:'error', error: code}`. */
+/** A command the PC refuses: the wire answer is `{type:'error', error: code}`. */
 class Refused extends Error {
   constructor(readonly code: string) { super(code); }
 }
@@ -41,7 +38,7 @@ export interface ChromeTab {
 
 const installed: readonly DesktopApp[] = [
   { application: 'vscode', display: 'Visual Studio Code', title: 'Visual Studio Code',
-    controls: [['button', 'Run'], ['edit', 'Search'], ['tab', 'bridge.ts'], ['menuitem', 'File']] },
+    controls: [['button', 'Run'], ['edit', 'Search'], ['tab', 'pc-tools.ts'], ['menuitem', 'File']] },
   { application: 'vscodeinsiders', display: 'Visual Studio Code - Insiders', title: 'Visual Studio Code - Insiders',
     controls: [['button', 'Run'], ['edit', 'Search'], ['tab', 'index.ts'], ['menuitem', 'File']] },
   { application: 'spotify', display: 'Spotify', title: 'Spotify',
@@ -72,7 +69,7 @@ const initialTabs = (): ChromeTab[] => [
   ] },
 ];
 
-/** The repo the bridge may open (it only ever opens paths under C:\Repo). */
+/** The repo the PC may open (it only ever opens paths under C:\Repo). */
 const repoFolders = new Set(['jarvis', 'jarvis\\apps', 'jarvis\\apps\\backend', 'jarvis\\docs']);
 const repoFiles = new Set(['jarvis\\README.md', 'jarvis\\apps\\backend\\package.json', 'jarvis\\docs\\architecture.md']);
 
@@ -85,39 +82,18 @@ export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab', key: string): str
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
+const owner = 'conformance-pc-owner';
 const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/gu, '');
 const asString = (value: unknown): string => {
   if (typeof value !== 'string') throw new Refused('not_allowed');
   return value;
 };
 
-class FakeSocket extends EventEmitter {
-  /** `ws` WebSocket.OPEN and WebSocket.CLOSED. */
-  readyState = 1;
-
-  constructor(private readonly pc: FakePc) { super(); }
-
-  send(data: string, callback?: (error?: Error) => void): void {
-    callback?.();
-    this.pc.receive(this, data);
-  }
-
-  close(code = 1000, reason = ''): void {
-    if (this.readyState === 3) return;
-    this.readyState = 3;
-    setImmediate(() => this.emit('close', code, Buffer.from(reason)));
-  }
-
-  terminate(): void { this.close(1006, 'terminated'); }
-
-  ping(): void {}
-}
-
 export class FakePc {
   /** Every command the backend sent, in order (for assertions). */
   readonly commands: { readonly command: string; readonly arguments: Args }[] = [];
   mode: PcMode = 'healthy';
-  /** The Chrome extension is switched off in the bridge settings (every browser command answers `browser_off`). */
+  /** The Chrome extension is switched off in the app's settings (every browser command answers `browser_off`). */
   chromeOff = false;
   clipboard = 'Meeting notes: call Anna at 10 about the invoice';
   readonly tabs: ChromeTab[] = initialTabs();
@@ -125,63 +101,61 @@ export class FakePc {
   private readonly windows: string[] = [...running];
   private foreground = 0;
   private nextTab = 104;
-  private socket: FakeSocket | undefined;
+  private close: (() => void) | undefined;
 
-  constructor(private readonly connection: PcBridgeConnection) {}
+  constructor(private readonly channel: DesktopPcChannel) {}
 
-  get attached(): boolean { return this.socket !== undefined && this.socket.readyState === 1; }
+  get attached(): boolean { return this.close !== undefined; }
 
-  /** Dan's PC connects to the backend, as the tray app does when it starts. */
+  /** Jarvis opens on Dan's PC: the app takes the PC host role on its event stream and says what it serves. */
   attach(): void {
-    const socket = new FakeSocket(this);
-    this.socket = socket;
-    this.connection.attach(socket as unknown as WebSocket);
-    setImmediate(() => {
-      if (socket.readyState === 1) socket.emit('message', Buffer.from(JSON.stringify({ type: 'status', controlPaused: false })), false);
+    const session = randomUUID();
+    this.close = this.channel.connect(owner, session, (frame) => {
+      if (frame.event === 'pc-command') this.receive(session, frame.data);
+      return true;
+    });
+    this.channel.updateStatus(owner, session, {
+      controlPaused: false, wakeWord: false, capabilities: ['apps', 'media', 'clipboard', 'windows', 'chrome'],
     });
   }
 
-  /** Dan's PC goes away: the socket closes and the connection sees the bridge as offline. */
+  /** Dan's PC goes away: the event stream closes and nothing is connected. */
   detach(): void {
-    const socket = this.socket;
-    this.socket = undefined;
-    // The socket reads as closed at once; `close` reaches the connection a tick later, as with `ws`.
-    socket?.close(1006, 'PC went offline');
+    const close = this.close;
+    this.close = undefined;
+    close?.();
   }
 
   /** Brings the fake in line with the dependency tokens a case asks to fail. Called before every tool runs. */
   sync(down: ReadonlySet<string>): void {
-    if (down.has('pc-bridge')) { this.detach(); return; }
-    this.mode = down.has('pc-bridge-drops') ? 'drops' : down.has('pc-bridge-failing') ? 'failing' : down.has('pc-bridge-garbled') ? 'garbled'
-      : down.has('pc-bridge-inconsistent') ? 'inconsistent' : 'healthy';
+    if (down.has('pc')) { this.detach(); return; }
+    this.mode = down.has('pc-drops') ? 'drops' : down.has('pc-failing') ? 'failing' : down.has('pc-garbled') ? 'garbled'
+      : down.has('pc-inconsistent') ? 'inconsistent' : 'healthy';
     this.chromeOff = down.has('pc-chrome');
     if (!this.attached) this.attach();
   }
 
-  /** Called by the socket for every command the backend writes. */
-  receive(socket: FakeSocket, data: string): void {
-    const message = JSON.parse(data) as { id: string; type: string; command: string; arguments: Args };
+  /** Called for every command frame the backend writes; the answer comes back as one receipt. */
+  private receive(session: string, message: { id: string; command: string; arguments: Args }): void {
     this.commands.push({ command: message.command, arguments: message.arguments });
     if (this.mode === 'silent') return;
-    if (this.mode === 'drops') { setImmediate(() => socket.close(1006, 'connection lost')); return; }
+    if (this.mode === 'drops') { setImmediate(() => this.detach()); return; }
     let reply: Record<string, unknown>;
-    if (this.mode === 'failing') reply = { id: message.id, type: 'error', error: 'failed' };
-    else if (this.mode === 'garbled') reply = { id: message.id, type: 'result', result: { unexpected: true } };
+    if (this.mode === 'failing') reply = { type: 'error', error: 'failed' };
+    else if (this.mode === 'garbled') reply = { type: 'result', result: { unexpected: true } };
     else {
       try {
         const result = this.execute(message.command, message.arguments);
-        reply = { id: message.id, type: 'result', result: this.mode === 'inconsistent' ? this.skewed(message.command, result) : result };
+        reply = { type: 'result', result: this.mode === 'inconsistent' ? this.skewed(message.command, result) : result };
       } catch (error) {
         if (!(error instanceof Refused)) throw error;
-        reply = { id: message.id, type: 'error', error: error.code };
+        reply = { type: 'error', error: error.code };
       }
     }
-    setImmediate(() => {
-      if (socket.readyState === 1) socket.emit('message', Buffer.from(JSON.stringify(reply)), false);
-    });
+    setImmediate(() => { this.channel.receipt(owner, session, message.id, reply); });
   }
 
-  /** An answer the bridge's reply check accepts but that is not what was asked: another tab's snapshot, another action's acknowledgement. */
+  /** An answer the reply check accepts but that is not what was asked: another tab's snapshot, another action's acknowledgement. */
   private skewed(command: string, result: Result): Result {
     if (command === 'browser_snapshot') return { ...result, tabId: 'tab-other' };
     if (command === 'browser_act' && result.acted === true) return { ...result, action: result.action === 'wait' ? 'scroll' : 'wait' };

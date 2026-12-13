@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import type { WorkspaceSnapshot } from '@jarvis/contracts';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
-import { effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
+import { declaredEffectOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { isWorkspaceReflexOperation } from './workspace-commands.js';
 import { startWorkPresentation } from './work-presentation.js';
 import {
@@ -490,7 +490,11 @@ export async function executeReflexAction(
     source: request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
     toolName: target.tool.name, outcome, ...activityMessage,
   });
-  const confirmation = confirmToolCall(target.tool.name, outcome, result);
+  const confirmation = confirmToolCall(target.tool.name, outcome, result, {
+    effect: declaredEffectOf(target.tool, target.arguments),
+    ...(target.tool.receipt ? { receipt: target.tool.receipt } : {}),
+    input: target.arguments,
+  });
   return {
     tool: target.tool.name,
     arguments: target.arguments,

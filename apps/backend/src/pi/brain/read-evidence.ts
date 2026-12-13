@@ -6,11 +6,19 @@ const maxReadsPerRecord = 4;
 
 /** Issue citations for records read directly during a wake, including mail outside the recent situation sample. */
 export function withWakeReadEvidence(brain: PiBrainRun, tool: string, value: unknown, now: Date): unknown {
-  if (!['mail_search', 'calendar_list_events', 'vault_read', 'web_research'].includes(tool) || !value || typeof value !== 'object') return value;
+  if (!['mail_search', 'calendar_list_events', 'vault_read', 'search_web'].includes(tool) || !value || typeof value !== 'object') return value;
   const result = value as Record<string, unknown>;
   const verifiedAt = now.toISOString();
   function cite(row: Record<string, unknown>, source: string, ref: string, label: string, observedAt: string) {
     const receipt: PiProactiveEvidence = { source, ref, identity: ref, label, observedAt, verifiedAt };
+    if (source === 'notes' || source === 'calendar' || source === 'mail') {
+      const identity = typeof row.path === 'string' ? row.path :
+        typeof row.threadId === 'string' ? 'thread:' + row.threadId : ref;
+      const version = typeof row.sha === 'string' ? row.sha : typeof row.etag === 'string' ? row.etag : ref;
+      const basis = brain.basis ??= new Map();
+      basis.set(ref, { source, identity, version, verifiedAt });
+      basis.set(identity, { source, identity, version, verifiedAt });
+    }
     const existing = (brain.evidence ??= []);
     const evidence = { ...receipt, origin: 'direct' as const };
     // A later read of the same record must not void the tuple an earlier read handed the model: keep both, up to a few per record.
@@ -27,12 +35,12 @@ export function withWakeReadEvidence(brain: PiBrainRun, tool: string, value: unk
     const ref = 'vault-revision:' + createHash('sha256').update(result.path + '\n' + result.sha).digest('hex');
     return cite(result, 'notes', ref, 'Vault note revision', verifiedAt);
   }
-  if (tool === 'web_research') {
-    if (!Array.isArray(result.sources)) return value;
-    return { ...result, sources: result.sources.map((row: Record<string, unknown>) => {
+  if (tool === 'search_web') {
+    if (!Array.isArray(result.results)) return value;
+    return { ...result, results: result.results.map((row: Record<string, unknown>) => {
       if (typeof row?.url !== 'string' || !/^https?:\/\//iu.test(row.url)) return row;
       const ref = 'web-source:' + createHash('sha256').update(row.url).digest('hex');
-      return cite(row, 'news', ref, 'Web research source', verifiedAt);
+      return cite(row, 'news', ref, 'Web search result', verifiedAt);
     }) };
   }
   const mail = tool === 'mail_search';

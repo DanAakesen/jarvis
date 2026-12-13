@@ -4,7 +4,6 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp } from '../app.js';
 import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
-import { defaultAwayModeState } from '../core/away-mode.js';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { createConversationModule } from '../core/conversation.js';
@@ -264,7 +263,7 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
     async failed() {},
   };
 
-  const persona = buildPiContext(defaultSettings, defaultAwayModeState, buildPiEnvironment({}));
+  const persona = buildPiContext(defaultSettings, buildPiEnvironment({}));
   const foundry = createScriptedFoundry<ParityWorld>({ world: () => world, callMcp: (tool, args) => world.mcp(tool, args) });
   const gateway = createPiGateway({
     projectEndpoint: 'https://foundry.example/api/projects/jarvis', agentName: 'jarvis-pi', owner: parityOwner,

@@ -52,7 +52,8 @@ export function buildNotesProbes(fixtures: NotesFixtures): Readonly<Record<strin
     ],
     vault_task_create: [
       refused('a time without a day', { text: 'Join the demo call', time: '10:00' }),
-      refused('a wake task without verifiable owner evidence', { text: 'Save a personal detail from a message.' }, { turn: 'wake' }),
+      // A wake may add its own new task (#2265), but never with an exact-time reminder unless it continues a stored owner request.
+      refused('a wake task with an exact-time reminder and no owner request', { text: 'Pay the invented invoice', due: '2026-11-30', time: '09:00', remindAtDue: true }, { turn: 'wake' }),
     ],
     vault_task_complete: [refused('a task that changed since it was read', { ...task(personalTasks, 4), version: 'f'.repeat(64), done: true })],
     vault_task_edit: [refused('a task that changed since it was read', { ...task(personalTasks, 5), version: 'f'.repeat(64), newText: 'Send the quarterly report' })],

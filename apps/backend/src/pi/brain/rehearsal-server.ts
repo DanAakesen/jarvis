@@ -22,9 +22,15 @@ const forwardingHeaders = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', '
 /** The production reads a rehearsal needs. None of them writes; a missing priority policy reads as the default without being stored. */
 export function sqlRehearsalSources(pool: sql.ConnectionPool, owner: string, proactive: ProactiveStore) {
   const liveQueue = createProactiveEventStore(pool, owner);
+  const livePiStore = createPiStore(pool);
   return {
     proactive,
-    piStore: createPiStore(pool),
+    piStore: {
+      readBrainSwitch: livePiStore.readBrainSwitch,
+      latestProactiveMessageFeedback: livePiStore.latestProactiveMessageFeedback,
+      recentMorningCheckIns: livePiStore.recentMorningCheckIns,
+      recentOutreach: livePiStore.recentOutreach,
+    },
     policies: readOnlyPriorityPolicies(pool, owner),
     slotStatus: (at: Date) => createPiBackgroundSlotService({ queue: liveQueue, proactive, now: () => at }).status(),
     outcomeStats: (since: Date) => liveQueue.outcomeStats(since),

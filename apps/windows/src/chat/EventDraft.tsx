@@ -4,7 +4,16 @@ import {online,useOnline} from "../ui/connectivity";
 import {useExitGuard} from "../ui/useExitGuard";
 import type {CalendarEntry} from "./calendar-data";
 
-type Draft = CalendarEntry & {fresh:boolean; original?:CalendarEntry};
+export type Draft = CalendarEntry & {fresh:boolean; original?:CalendarEntry};
+/** What a save sends: the times and title, the place only when it changed, a repeat rule only when one is set, and the
+ *  work calendar choice for a new event or when it changed. */
+export function eventPayload(draft:Draft) {
+  const location=(draft.location??"").trim(), before=draft.fresh?"":draft.original?.location??"";
+  // A change is written to the calendar the event is in, not always the main one.
+  const calendar=!draft.fresh&&draft.calendarId&&draft.calendarId!=="primary"?{calendarId:draft.calendarId}:{};
+  const work=typeof draft.workMirror==="boolean"&&(draft.fresh||draft.workMirror!==draft.original?.workMirror)?{workMirror:draft.workMirror}:{};
+  return {...eventFields(draft),...calendar,...work,...(location!==before.trim()?{location}:{}),...(draft.recurrence?.length?{recurrence:draft.recurrence}:{})};
+}
 type Pending = {draft:Draft; review?:string};
 type Local = {draft:Draft|null; initial:Draft|null; pending:Pending[]; queued?:boolean};
 
@@ -92,7 +101,7 @@ export function EventDraft({owner,children}:{owner:string|null;children:ReactNod
         change({draft,review:"Sync was interrupted. Check the event before retrying."});
         await store.persist();
         if(!active||!online()){change(next);return;}
-        await api!.workspace(draft.fresh?"createEvent":"saveEvent",{...eventFields(draft),id:draft.id,...(draft.fresh?{}:{etag:draft.etag})});
+        await api!.workspace(draft.fresh?"createEvent":"saveEvent",{...eventPayload(draft),id:draft.id,...(draft.fresh?{}:{etag:draft.etag})});
         retryDelay=30000;change();
       }catch(e){
         const message=e instanceof Error?e.message:"The event needs review.";
@@ -112,7 +121,7 @@ export function EventDraft({owner,children}:{owner:string|null;children:ReactNod
   },[connected,owner,store]);
   useExitGuard(()=>{
     const {busy,draft,initial}=store.snapshot();
-    return busy||!!draft&&JSON.stringify(draft)!==JSON.stringify(initial);
+    return busy?"A calendar change that is still being saved":!!draft&&JSON.stringify(draft)!==JSON.stringify(initial)&&"A calendar event you are editing";
   });
   return <Context.Provider value={store}>{children}</Context.Provider>;
 }

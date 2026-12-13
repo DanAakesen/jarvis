@@ -20,6 +20,9 @@ struct JarvisComposerTextInput: UIViewRepresentable {
     let isDisabled: Bool
     let isCompact: Bool
     let onSubmit: () -> Void
+    /// The caret's horizontal place in window points, its line (counting wrapped lines) and whether a key just
+    /// changed the text: the composer's lights follow it.
+    var onCaret: ((CGFloat, Int, Bool) -> Void)?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -106,6 +109,13 @@ struct JarvisComposerTextInput: UIViewRepresentable {
                 view.selectedRange = NSRange(location: start, length: min(selection.length, length - start))
             }
             view.refreshPlaceholderAndSize()
+            // The selection callbacks above were muted, so the lights still point at the old
+            // caret: a send, dictation or a restored draft reports the new one exactly once,
+            // after layout and outside the SwiftUI view update.
+            Task { @MainActor [weak self, weak view] in
+                guard let self, let view, !self.isDetached else { return }
+                self.reportCaret(in: view, typed: false)
+            }
         }
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
@@ -138,6 +148,21 @@ struct JarvisComposerTextInput: UIViewRepresentable {
             composerSignposter.emitEvent("Native draft edit")
             parent.draft.edit(view.text, revision: editorRevision)
             view.refreshPlaceholderAndSize()
+            reportCaret(in: view, typed: true)
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard !isDetached, !isUpdatingView, !isReconcilingText else { return }
+            reportCaret(in: textView, typed: false)
+        }
+
+        private func reportCaret(in view: UITextView, typed: Bool) {
+            guard let onCaret = parent.onCaret, view.window != nil else { return }
+            let rect = view.caretRect(for: view.selectedTextRange?.end ?? view.endOfDocument)
+            guard rect.minX.isFinite, rect.minY.isFinite else { return }
+            let lineHeight = max(1, view.font?.lineHeight ?? 20)
+            let line = max(0, Int(((rect.minY - view.textContainerInset.top) / lineHeight).rounded()))
+            onCaret(view.convert(rect, to: nil).midX, line, typed && !view.text.isEmpty)
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {

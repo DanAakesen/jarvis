@@ -56,37 +56,10 @@ struct JarvisInsightsDisclosure<Content: View>: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } label: {
-                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+                Text(title).font(JarvisFont.font(.heading)).accessibilityAddTraits(.isHeader)
             }
             .tint(JarvisPalette.shared.primaryColor)
         }
-    }
-}
-
-/// The page header: title on the left, page actions, then the sidebar button on the right as on every page.
-struct JarvisInsightsHeader<Actions: View>: View {
-    let title: String
-    let language: JarvisAppLanguage
-    let actions: Actions
-
-    init(title: String, language: JarvisAppLanguage, @ViewBuilder actions: () -> Actions) {
-        self.title = title
-        self.language = language
-        self.actions = actions()
-    }
-
-    var body: some View {
-        JarvisThemeHStack(spacing: .medium) {
-            Text(title)
-                .font(.title2.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            actions
-            JarvisSidebarMenuButton(language: language)
-        }
-        .padding(.horizontal)
     }
 }
 
@@ -178,9 +151,9 @@ struct JarvisStateView: View {
     var action: AnyView? = nil
     var spacing: CGFloat?
     var contentPadding: CGFloat?
-    var titleFont: Font = .subheadline.weight(.medium)
+    var titleFont: Font = JarvisFont.font(.bodySmall, weight: .medium)
     var titleColor: Color? = nil
-    var systemImageFont: Font = .title2
+    var systemImageFont: Font = JarvisFont.font(.title)
     var systemImageColor: Color? = nil
 
     var body: some View {
@@ -202,7 +175,7 @@ struct JarvisStateView: View {
             }
             if let detail {
                 Text(detail)
-                    .font(.footnote)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -245,7 +218,7 @@ struct JarvisInsightsBadge: View {
             }
             Text(title).lineLimit(2).fixedSize(horizontal: false, vertical: true)
         }
-        .font(.caption.weight(.medium))
+        .font(JarvisFont.font(.caption, weight: .medium))
         .foregroundStyle(tint)
         .padding(.horizontal, theme.spacing.medium + theme.spacing.xxSmall)
         .jarvisPadding(.vertical, .listRowVertical)

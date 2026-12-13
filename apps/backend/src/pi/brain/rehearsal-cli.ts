@@ -14,11 +14,13 @@ import { REHEARSAL_PATH, REHEARSAL_PORT, sqlRehearsalSources } from './rehearsal
 
 const usage = `Usage: node dist/pi/brain/rehearsal-cli.js (--since <ISO> [--until <ISO>] | --ids <uuid,...>)
   [--limit <n>] [--at <ISO>] [--free-turn] [--show-wake] [--wake]
+       node dist/pi/brain/rehearsal-cli.js --look --at <ISO> [--since <ISO> [--until <ISO>] | --ids <uuid,...>] [...]
 Replays recorded PI events through screening, the plan, the claim and the gates of a wake, without sending anything.
+  --look       rehearse the 07:00 or 18:00 scheduled look of the slot at or before --at, over the given events or none
   --wake       ask the running backend in this container to run the wake too, on the hosted agent, in rehearsal mode
   --limit      events to load, oldest first (default 50, at most ${SCREEN_WINDOW})
   --at         the time the rehearsal runs at (default: one second after the last loaded event arrived)
-  --free-turn  pretend a turn is free now (no spacing, daily cap or pacing)
+  --free-turn  pretend a turn is free now (no spacing, daily turn fuse or spend today)
   --show-wake  print the message the wake would have been given`;
 
 export function rehearsalArguments(args: readonly string[]): RehearsalRequest | undefined {
@@ -27,7 +29,7 @@ export function rehearsalArguments(args: readonly string[]): RehearsalRequest | 
     options: {
       since: { type: 'string' }, until: { type: 'string' }, ids: { type: 'string' }, limit: { type: 'string' },
       at: { type: 'string' }, 'free-turn': { type: 'boolean' }, 'show-wake': { type: 'boolean' }, wake: { type: 'boolean' },
-      help: { type: 'boolean' },
+      look: { type: 'boolean' }, help: { type: 'boolean' },
     },
   });
   if (values.help) return undefined;
@@ -39,6 +41,7 @@ export function rehearsalArguments(args: readonly string[]): RehearsalRequest | 
     ...(values.limit !== undefined ? { limit: Number(values.limit) } : {}),
     ...(values.at !== undefined ? { at: values.at } : {}),
     freeTurn: values['free-turn'] === true, showWake: values['show-wake'] === true, wake: values.wake === true,
+    look: values.look === true,
   });
 }
 

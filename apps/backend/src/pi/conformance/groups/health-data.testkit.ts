@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { ToolRefusal } from '../../../core/tool-registry.js';
 import { dayKey, localDateTimeInstant } from '../../../proactive/time.js';
 import type { HealthCoachStore } from '../../../health/coach-store.js';
-import { parseWorkoutPatch, presentWorkoutEntry, type WorkoutCreate, type WorkoutEntry, type WorkoutSessionType } from '../../../health/gym/workouts.js';
+import { workoutHistoryDays, workoutHistoryMaxLimit, type WorkoutMuscleGroup } from '@jarvis/contracts';
+import { deriveSessionTypeFromMuscleGroups, muscleGroupsFromLegacySessionType, parseWorkoutPatch, patchedMuscleGroups, presentWorkoutEntry, type WorkoutCreate, type WorkoutEntry, type WorkoutSessionType } from '../../../health/gym/workouts.js';
 import { parseLiftPatch, presentLiftEntry, presentLiftWrite, type LiftCreate, type LiftEntry, type LiftPatch } from '../../../health/lifts/lifts.js';
 import type { LiftHistoryOptions } from '../../../health/lifts/lifts-store.js';
 import { copenhagenDate, date as checkedDate } from '../../../health/nutrition/model.js';
@@ -286,6 +287,17 @@ type Changes = { publish(change: { owner: string; sources: never[] }): void };
 /** The Gym log copy in the vault, healthy: every saved entry is marked as copied. */
 const syncedNow = <T extends { revision: number }>(entry: T) => ({ ...entry, vaultSyncedRevision: entry.revision });
 
+function computeIsBest(
+  candidate: Pick<LiftEntry, 'exerciseKey' | 'weightKg' | 'reps' | 'deletedAt'>,
+  entries: readonly Pick<LiftEntry, 'exerciseKey' | 'weightKg' | 'reps' | 'deletedAt'>[],
+): boolean {
+  if (candidate.deletedAt !== null) return false;
+  return !entries.some(other =>
+    other.deletedAt === null &&
+    other.exerciseKey === candidate.exerciseKey &&
+    (other.weightKg > candidate.weightKg || (other.weightKg === candidate.weightKg && other.reps > candidate.reps)));
+}
+
 export class FakeLifts {
   private entries: LiftEntry[] = [];
   private keys = new Map<string, string>();
@@ -310,7 +322,10 @@ export class FakeLifts {
     const rows = wanted.filter((entry) => !options.cursor || entry.performedAt < options.cursor.performedAt || (entry.performedAt === options.cursor.performedAt && entry.id < options.cursor.id));
     const items = rows.slice(0, options.limit);
     const last = items.at(-1);
-    return { items: items.map(presentLiftEntry), next: rows.length > options.limit && last ? { performedAt: last.performedAt, id: last.id } : null };
+    return {
+      items: items.map(item => presentLiftEntry({ ...item, isBest: computeIsBest(item, live) })),
+      next: rows.length > options.limit && last ? { performedAt: last.performedAt, id: last.id } : null,
+    };
   }
 
   /** A saved lift under the same idempotency key (the same Dan message and entry index) is a replay of the first one. */
@@ -318,7 +333,10 @@ export class FakeLifts {
     signal.throwIfAborted();
     const key = value.idempotencyKey;
     const known = this.keys.get(key);
-    if (known) return { entry: presentLiftWrite(this.entries.find((entry) => entry.id === known)!), replayed: true };
+    if (known) {
+      const existing = this.entries.find((entry) => entry.id === known)!;
+      return { entry: presentLiftWrite({ ...existing, isBest: computeIsBest(existing, this.entries) }), replayed: true };
+    }
     if (value.workoutId && !this.workouts.exists(value.workoutId)) throw new ToolRefusal('Workout entry not found.');
     const at = new Date().toISOString();
     const entry: LiftEntry = syncedNow({
@@ -328,7 +346,7 @@ export class FakeLifts {
     this.entries.push(entry);
     this.keys.set(key, entry.id);
     this.changes.publish({ owner: this.context.owner, sources: [] });
-    return { entry: presentLiftWrite(entry), replayed: false };
+    return { entry: presentLiftWrite({ ...entry, isBest: computeIsBest(entry, this.entries) }), replayed: false };
   }
 
   async update(id: string, patch: LiftPatch, signal: AbortSignal) {
@@ -342,7 +360,7 @@ export class FakeLifts {
       updatedAt: new Date().toISOString(), revision: current.revision + 1,
     });
     this.entries[index] = updated;
-    return presentLiftWrite(updated);
+    return presentLiftWrite({ ...updated, isBest: computeIsBest(updated, this.entries) });
   }
 
   async delete(id: string, signal: AbortSignal) {
@@ -352,7 +370,39 @@ export class FakeLifts {
     const at = new Date().toISOString();
     const deleted: LiftEntry = syncedNow({ ...this.entries[index]!, deletedAt: at, updatedAt: at, revision: this.entries[index]!.revision + 1 });
     this.entries[index] = deleted;
-    return presentLiftWrite(deleted);
+    return presentLiftWrite({ ...deleted, isBest: false });
+  }
+
+  async exercises(options: { readonly limit?: number } = {}, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const limit = options.limit ?? 100;
+    const live = this.entries.filter((entry) => entry.deletedAt === null)
+      .sort((left, right) => right.performedAt.localeCompare(left.performedAt) || right.id.localeCompare(left.id));
+    const seen = new Set<string>();
+    const items = [];
+    for (const entry of live) {
+      if (seen.has(entry.exerciseKey)) continue;
+      seen.add(entry.exerciseKey);
+      items.push({
+        exerciseName: entry.exerciseName,
+        exerciseKey: entry.exerciseKey,
+        weightKg: entry.weightKg,
+        reps: entry.reps,
+        sets: entry.sets,
+        performedAt: entry.performedAt,
+      });
+      if (items.length >= limit) break;
+    }
+    return { items };
+  }
+
+  async existingIdempotencyKeys(keys: readonly string[], signal: AbortSignal): Promise<Set<string>> {
+    signal.throwIfAborted();
+    const found = new Set<string>();
+    for (const key of keys) {
+      if (this.keys.has(key.toLowerCase())) found.add(key.toLowerCase());
+    }
+    return found;
   }
 }
 
@@ -364,22 +414,30 @@ export class FakeWorkouts {
 
   exists(id: string): boolean { return this.entries.some((entry) => entry.id === id && entry.deletedAt === null); }
 
-  seed(input: { id?: string; type: WorkoutSessionType; title?: string | null; startedAt: string; durationMinutes: number | null; note?: string | null }): string {
+  seed(input: { id?: string; type: WorkoutSessionType; muscleGroups?: readonly WorkoutMuscleGroup[]; title?: string | null; startedAt: string; durationMinutes: number | null; note?: string | null }): string {
     const id = input.id ?? randomUUID();
     this.entries.push(syncedNow({
-      id, sessionType: input.type, title: input.title ?? null, startedAt: input.startedAt, gymDay: dayKey(new Date(input.startedAt)), durationMinutes: input.durationMinutes,
+      id, sessionType: input.type, muscleGroups: input.muscleGroups ?? muscleGroupsFromLegacySessionType(input.type),
+      title: input.title ?? null, startedAt: input.startedAt, gymDay: dayKey(new Date(input.startedAt)), durationMinutes: input.durationMinutes,
       note: input.note ?? null, deletedAt: null, updatedAt: input.startedAt, revision: 1, vaultSyncedRevision: null,
     }));
     return id;
   }
 
-  async history(options: { readonly limit: number; readonly days?: number }, signal: AbortSignal) {
+  async history(options: { readonly limit: number; readonly days?: number; readonly muscleGroup?: WorkoutMuscleGroup }, signal: AbortSignal) {
     signal.throwIfAborted();
-    if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 100) throw new TypeError('Invalid workout history options');
+    if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > workoutHistoryMaxLimit ||
+        options.days !== undefined && (!Number.isSafeInteger(options.days) || options.days < 1 || options.days > Math.max(...workoutHistoryDays))) {
+      throw new TypeError('Invalid workout history options');
+    }
     const since = options.days === undefined ? null : new Date(Date.now() - options.days * 86_400_000).toISOString();
-    const items = this.entries.filter((entry) => entry.deletedAt === null && (since === null || entry.startedAt >= since))
-      .sort((left, right) => right.startedAt.localeCompare(left.startedAt) || right.id.localeCompare(left.id)).slice(0, options.limit);
-    return { items: items.map(presentWorkoutEntry) };
+    const matching = this.entries.filter((entry) =>
+      entry.deletedAt === null &&
+      (since === null || entry.startedAt >= since) &&
+      (!options.muscleGroup || entry.muscleGroups.includes(options.muscleGroup)))
+      .sort((left, right) => right.startedAt.localeCompare(left.startedAt) || right.id.localeCompare(left.id));
+    const hasMore = matching.length > options.limit;
+    return { items: matching.slice(0, options.limit).map(presentWorkoutEntry), hasMore };
   }
 
   async create(value: WorkoutCreate, signal: AbortSignal) {
@@ -389,7 +447,7 @@ export class FakeWorkouts {
     if (known) return { entry: presentWorkoutEntry(this.entries.find((entry) => entry.id === known)!), replayed: true };
     const at = new Date().toISOString();
     const entry: WorkoutEntry = syncedNow({
-      id: randomUUID(), sessionType: value.sessionType, title: value.title, startedAt: value.startedAt, gymDay: dayKey(new Date(value.startedAt)),
+      id: randomUUID(), sessionType: value.sessionType, muscleGroups: value.muscleGroups, title: value.title, startedAt: value.startedAt, gymDay: dayKey(new Date(value.startedAt)),
       durationMinutes: value.durationMinutes, note: value.note, deletedAt: null, updatedAt: at, revision: 1, vaultSyncedRevision: null,
     });
     this.entries.push(entry);
@@ -405,10 +463,11 @@ export class FakeWorkouts {
     const index = this.entries.findIndex((entry) => entry.id === id && entry.deletedAt === null);
     if (index < 0) return null;
     const current = this.entries[index]!;
-    const { sessionType, title, durationMinutes, note } = checked.patch;
-    const type = sessionType ?? current.sessionType;
+    const { sessionType, muscleGroups, title, durationMinutes, note } = checked.patch;
+    const nextMuscleGroups = patchedMuscleGroups(checked.patch, current.sessionType) ?? current.muscleGroups;
+    const type = sessionType ?? (muscleGroups !== undefined ? deriveSessionTypeFromMuscleGroups(nextMuscleGroups) : current.sessionType);
     const updated: WorkoutEntry = syncedNow({
-      ...current, sessionType: type, title: type === 'other' ? (title !== undefined ? title : current.title) : null,
+      ...current, sessionType: type, muscleGroups: nextMuscleGroups, title: type === 'other' ? (title !== undefined ? title : current.title) : null,
       durationMinutes: durationMinutes !== undefined ? durationMinutes : current.durationMinutes, note: note !== undefined ? note : current.note,
       updatedAt: new Date().toISOString(), revision: current.revision + 1,
     });
@@ -424,6 +483,15 @@ export class FakeWorkouts {
     const deleted: WorkoutEntry = syncedNow({ ...this.entries[index]!, deletedAt: at, updatedAt: at, revision: this.entries[index]!.revision + 1 });
     this.entries[index] = deleted;
     return presentWorkoutEntry(deleted);
+  }
+
+  async existingIdempotencyKeys(keys: readonly string[], signal: AbortSignal): Promise<Set<string>> {
+    signal.throwIfAborted();
+    const found = new Set<string>();
+    for (const key of keys) {
+      if (this.keys.has(key.toLowerCase())) found.add(key.toLowerCase());
+    }
+    return found;
   }
 }
 

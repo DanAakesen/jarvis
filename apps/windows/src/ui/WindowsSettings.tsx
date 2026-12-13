@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { SelectField } from "./Controls";
+import { WarningCircle } from "@phosphor-icons/react";
+import { Pane, Row, Section, Toggle } from "../settings/parts";
 import { setDevicePreferences, useDevicePreferences } from "./device-preferences";
 
 export function WindowsSettings(){
@@ -7,6 +8,18 @@ export function WindowsSettings(){
   const [devices,setDevices]=useState<MediaDeviceInfo[]>([]);
   const [languages,setLanguages]=useState<string[]>([]);
   const [error,setError]=useState("");
+  const [pc,setPc]=useState<PcHostState|null>(null);
+  useEffect(()=>{
+    const api=window.jarvisWindow;
+    if(!api?.pcSettings)return;
+    let active=true;
+    void api.pcSettings().then(value=>{if(active)setPc(value);}).catch(()=>{});
+    const off=api.onPcState(value=>setPc(value));
+    return ()=>{active=false;off();};
+  },[]);
+  const changePc=(patch:Parameters<NonNullable<typeof window.jarvisWindow>["changePcSettings"]>[0])=>{
+    void window.jarvisWindow?.changePcSettings(patch).then(setPc).catch(()=>setError("Windows could not remember this preference."));
+  };
   useEffect(()=>{
     let active=true;
     const media=navigator.mediaDevices;
@@ -21,30 +34,46 @@ export function WindowsSettings(){
     catch{setError("Windows could not remember this preference.");}
   };
   const names=new Intl.DisplayNames(undefined,{type:"language"});
-  return <div>
-    {error&&<p role="alert">{error}</p>}
-    <fieldset className="settings-fields">
-      {([["solid","Reduce transparency"],["reduceMotion","Reduce motion"],["notifications","Keep Jarvis in the system tray for alerts when I close the window"]] as const).map(([key,label])=>
-        <label className="settings-toggle" key={key}>{label}<input type="checkbox" checked={settings[key]} onChange={e=>change({[key]:e.target.checked})}/></label>)}
+  const toggles=[
+    ["solid","Reduce transparency","Solid surfaces, no glass or frost."],
+    ["reduceMotion","Reduce motion","No background motion or travelling lights."],
+    ["notifications","Keep Jarvis in the system tray for alerts when I close the window",undefined],
+  ] as const;
+  return <Pane footer={<span className="jv-sub">Saved on this PC as you change it.</span>}>
+    {error&&<p className="jv-setalert" role="alert"><WarningCircle/>{error}</p>}
+    <fieldset className="jv-setfields settings-fields">
+      <Section>{toggles.map(([key,label,help])=>
+        <Row key={key} label={label} help={help}><Toggle checked={settings[key]} onChange={e=>change({[key]:e.target.checked})}/></Row>)}
+      </Section>
+      <Section title="Voice and camera" note="Changes apply the next time you start Voice or open the camera.">
+        {([["microphone","audioinput","Microphone"],["speaker","audiooutput","Speaker"],["camera","videoinput","Camera"]] as const).map(([key,kind,label])=>{
+          const available=devices.filter(d=>d.kind===kind&&d.deviceId&&d.deviceId!=="default");
+          const missing=!!settings[key]&&!available.some(d=>d.deviceId===settings[key]);
+          return <Row key={key} label={label} help={missing?"The saved device is not connected.":undefined}>
+            <select className="jv-select" value={settings[key]} onChange={e=>change({[key]:e.target.value})}>
+              <option value="">Windows default</option>
+              {missing&&<option value={settings[key]}>Saved device</option>}
+              {available.map((d,i)=><option key={d.deviceId} value={d.deviceId}>{d.label||label+" "+(i+1)}</option>)}
+            </select></Row>;
+        })}
+      </Section>
+      <Section title="Dictation" note={<>Windows Speech uses the system’s default microphone and installed speech languages.
+        {languages.includes("mul")&&" Handy recognises the language on this PC. Stop dictation to transcribe up to one minute. Audio stays in memory."}</>}>
+        <Row label="Recognition language">
+          <select className="jv-select" value={settings.language} onChange={e=>change({language:e.target.value})}>
+            <option value="">{languages.includes("mul")?"Automatic · Handy on this PC":"Windows default"}</option>
+            {languages.map(code=><option key={code} value={code}>{code==="mul"?"Handy · Danish, English and more":names.of(code)??code}</option>)}
+          </select></Row>
+      </Section>
+      <Section title="Jarvis on this PC" note={pc?(!pc.installed?"The PC helper is not part of this build."
+          :!pc.running?"The PC helper is not running."
+          :!pc.connected?"Waiting for the Jarvis service to accept this app as the PC host."
+          :"Jarvis can act on this PC while the app is running, also from the iPhone.")+(pc.running?(pc.extension?" Chrome extension connected.":" Chrome extension not connected: pages open in Chrome, but Jarvis cannot read or act in them."):""):"Reading the PC helper…"}>
+        <Row label="Pause Jarvis control" help="Jarvis can still look, but opens, clicks and types nothing."><Toggle checked={pc?.controlPaused??false} disabled={!pc} onChange={e=>changePc({controlPaused:e.target.checked})}/></Row>
+        <Row label="Act in Chrome" help="Read and act in your Chrome tabs through the Jarvis extension."><Toggle checked={pc?.chrome??false} disabled={!pc} onChange={e=>changePc({chrome:e.target.checked})}/></Row>
+        <Row label="Wake word" help={pc&&!pc.wakeWordModelPath?"No keyword model is set up on this PC.":pc?.listening?"Listening for “Wake up Jarvis”. Audio stays on this PC until the phrase is heard.":"Say “Wake up Jarvis” to start Voice. Keeps the microphone open, which lowers music quality on a Bluetooth headset."}>
+          <Toggle checked={pc?.wakeWord??false} disabled={!pc?.wakeWordModelPath} onChange={e=>changePc({wakeWord:e.target.checked})}/></Row>
+      </Section>
     </fieldset>
-    <h3>Voice and camera</h3>
-    <p>Changes apply the next time you start Voice or open the camera.</p>
-    <fieldset className="settings-fields">
-      {([["microphone","audioinput","Microphone"],["speaker","audiooutput","Speaker"],["camera","videoinput","Camera"]] as const).map(([key,kind,label])=>{
-        const available=devices.filter(d=>d.kind===kind&&d.deviceId&&d.deviceId!=="default");
-        return <SelectField key={key} label={label} value={settings[key]} onChange={v=>change({[key]:v})}>
-          <option value="">Windows default</option>
-          {settings[key]&&!available.some(d=>d.deviceId===settings[key])&&<option value={settings[key]}>Saved device</option>}
-          {available.map((d,i)=><option key={d.deviceId} value={d.deviceId}>{d.label||label+" "+(i+1)}</option>)}
-        </SelectField>;
-      })}
-    </fieldset>
-    <h3>Dictation</h3>
-    <p>Windows Speech uses the system’s default microphone and installed speech languages.</p>
-    {languages.includes("mul")&&<p>Handy recognises the language on this PC. Stop dictation to transcribe up to one minute. Audio stays in memory.</p>}
-    <SelectField label="Recognition language" value={settings.language} onChange={language=>change({language})}>
-      <option value="">{languages.includes("mul")?"Automatic · Handy on this PC":"Windows default"}</option>
-      {languages.map(code=><option key={code} value={code}>{code==="mul"?"Handy · Danish, English and more":names.of(code)??code}</option>)}
-    </SelectField>
-  </div>;
+  </Pane>;
 }

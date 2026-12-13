@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import {
-  createNotesFolderOrderModule, folderOrderProblem, maxOrderedFolders,
+  createNotesFolderOrderModule, folderOrderProblem, maxOrderedFolders, ordersAfterMove, ordersAfterRemove,
   type NotesFolderOrder, type NotesFolderOrderStore,
 } from './folder-order.js';
 
@@ -22,6 +22,8 @@ function memoryStore() {
       if (folders.length === 0) rows.delete(parent);
       else rows.set(parent, folders);
     },
+    async moveFolder() {},
+    async removeFolder() {},
   };
   return { rows, store };
 }
@@ -29,7 +31,10 @@ function memoryStore() {
 function fixture(options: { owner?: boolean; failing?: boolean } = {}) {
   const { rows, store } = memoryStore();
   const guarded: NotesFolderOrderStore = options.failing
-    ? { read: async () => { throw new Error('down'); }, replace: async () => { throw new Error('down'); } }
+    ? {
+      read: async () => { throw new Error('down'); }, replace: async () => { throw new Error('down'); },
+      moveFolder: async () => { throw new Error('down'); }, removeFolder: async () => { throw new Error('down'); },
+    }
     : store;
   const owner = options.owner === false
     ? { objectId: 'someone-else', tenantId: config.auth.tenantId, displayName: 'Other' }
@@ -102,5 +107,24 @@ describe('manual folder order', () => {
   it('accepts unicode folder names in canonical form', () => {
     expect(folderOrderProblem('', ['Økonomi', 'Projekter'])).toBeUndefined();
     expect(folderOrderProblem('Work/Q4', ['Work/Q4/Plan'])).toBeUndefined();
+  });
+
+  it('follows a renamed folder and forgets a deleted one, with everything stored under it', () => {
+    const orders: NotesFolderOrder[] = [
+      { parent: '', folders: ['Alpha', 'Beta', 'Gamma'] },
+      { parent: 'Beta', folders: ['Beta/One', 'Beta/Two'] },
+      { parent: 'Beta/One', folders: ['Beta/One/Deep'] },
+    ];
+    expect(ordersAfterMove(orders, 'Beta', 'Bravo')).toEqual([
+      { parent: '', folders: ['Alpha', 'Bravo', 'Gamma'] },
+      { parent: 'Bravo', folders: ['Bravo/One', 'Bravo/Two'] },
+      { parent: 'Bravo/One', folders: ['Bravo/One/Deep'] },
+    ]);
+    expect(ordersAfterMove(orders, 'Beta/Two', 'Alpha/Two')).toEqual([
+      { parent: '', folders: ['Alpha', 'Beta', 'Gamma'] },
+      { parent: 'Beta', folders: ['Beta/One'] },
+      { parent: 'Beta/One', folders: ['Beta/One/Deep'] },
+    ]);
+    expect(ordersAfterRemove(orders, 'Beta')).toEqual([{ parent: '', folders: ['Alpha', 'Gamma'] }]);
   });
 });

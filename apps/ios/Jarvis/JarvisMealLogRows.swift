@@ -28,10 +28,10 @@ struct JarvisMealLogRows: View {
                             Text(meal.name)
                             energy(meal)
                         }
-                    }.font(.subheadline.weight(.semibold))
-                    Text(detail(for: meal)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                    }.font(JarvisFont.font(.subheading))
+                    Text(detail(for: meal)).font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                     let macros = nutrients(for: meal)
-                    if !macros.isEmpty { Text(macros).font(.caption) }
+                    if !macros.isEmpty { Text(macros).font(JarvisFont.font(.caption)) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)
@@ -40,12 +40,12 @@ struct JarvisMealLogRows: View {
             if loading {
                 JarvisProgressIndicator().accessibilityLabel("Loading meals")
             } else if let failure {
-                Text(failure.title(language: language)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                Text(failure.title(language: language)).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                 if client != nil {
                     JarvisLabelledButton(title: copy.text(.retry), action: requestPage)
                 }
             } else if meals.isEmpty {
-                Text("No meals logged in this period.").font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
+                Text("No meals logged in this period.").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             } else if next != nil {
                 JarvisLabelledButton(title: copy.text(.loadMore), action: requestPage)
             }

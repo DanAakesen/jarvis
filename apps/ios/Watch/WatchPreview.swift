@@ -156,7 +156,17 @@ import SwiftUI
         case .projects: return try encoded([project()])
         case .factoryTasks: return try encoded(factoryTasks)
         case .lifts: return try encoded(lifts)
-        case .workouts: return try encoded([[String: JSONValue]]())
+        case .workouts:
+            // Invented sessions in the last week, so the Home training card shows minutes in captures.
+            let formatter = ISO8601DateFormatter()
+            let now = Date()
+            func row(_ id: String, _ type: String, daysAgo: Double, seconds: Double) -> [String: JSONValue] {
+                ["id": .string(id), "workout_type": .string(type),
+                 "start_at": .string(formatter.string(from: now.addingTimeInterval(-daysAgo * 86_400))),
+                 "duration_seconds": .number(seconds)]
+            }
+            return try encoded([row("preview-workout-1", "traditional_strength_training", daysAgo: 1, seconds: 2_700),
+                                row("preview-workout-2", "running", daysAgo: 3, seconds: 1_800)])
         case .captureLift:
             guard let capture = request.liftCapture else { throw WatchFailure.invalidRequest }
             return try encoded(WatchLiftCaptureFixture.result(for: capture))

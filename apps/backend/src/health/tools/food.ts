@@ -159,7 +159,12 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
         name = input.favoriteName ?? named;
         if (!name) {
           if (!await ownerRequestedFood(request, source, candidate, signal)) throw foodRequestRefusal();
-          return { status: 'needs_favorite_name', intakeLogged: false, next: 'Use log_favorite with the saved name from the owner’s request.' };
+          return {
+            status: 'needs_favorite_name',
+            intakeLogged: false,
+            presentation: 'Meal not logged. Say which saved favourite to log.',
+            next: 'Use log_favorite with the saved name from the owner’s request.',
+          };
         }
         if (named?.toLowerCase() !== name.toLowerCase() &&
             !await ownerRequestedFood(request, source, { ...candidate, favoriteName: name }, signal)) throw foodRequestRefusal();
@@ -176,8 +181,12 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
           if (previous && sourceAttachments(previous).hasPhoto) previousPhoto = previous;
         }
         const { mealName, ...nutrients } = input.label;
-        const needsEstimate = { status: 'needs_estimate', intakeLogged: false,
-          next: 'Estimate the requested portion with health_food_review log_estimate for the requested meal date, then ask Dan to confirm.' };
+        const needsEstimate = {
+          status: 'needs_estimate',
+          intakeLogged: false,
+          presentation: 'Meal not logged. Estimate the portion and nutrients first, then ask to confirm.',
+          next: 'Estimate the requested portion with health_food_review log_estimate for the requested meal date, then ask Dan to confirm.',
+        };
         let previousLabelVerified = false;
         if (previousPhoto) {
           const pointsToPhoto = commandFood && /^(?:this|that|it|det|den)(?:\s+(?:please|tak))?$/iu.test(commandFood);
@@ -214,8 +223,12 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
         try { exact = exactLabelIntent(source.text); }
         catch (error) {
           if (!(error instanceof ToolRefusal)) throw error;
-          return { status: 'needs_label_or_estimate', intakeLogged: false,
-            next: 'Use log_exact with the clear supplied label values, or propose the portion and nutrients with health_food_review log_estimate.' };
+          return {
+            status: 'needs_label_or_estimate',
+            intakeLogged: false,
+            presentation: 'Meal not logged. Supply exact product label values or propose an estimate to confirm.',
+            next: 'Use log_exact with the clear supplied label values, or propose the portion and nutrients with health_food_review log_estimate.',
+          };
         }
       }
       let definition: FoodDefinition;
@@ -223,8 +236,12 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
       if (exact) definition = exact;
       else {
         const match = await store.lookupSaved(name!, signal);
-        if (!match || match.source !== 'favorite') return { status: 'needs_label_or_estimate', intakeLogged: false,
-          next: 'No matching favourite. Use the supplied product label or propose your best estimate with health_food_review log_estimate.' };
+        if (!match || match.source !== 'favorite') return {
+          status: 'needs_label_or_estimate',
+          intakeLogged: false,
+          presentation: 'Meal not logged. No matching saved favourite was found; supply label values or propose an estimate.',
+          next: 'No matching favourite. Use the supplied product label or propose your best estimate with health_food_review log_estimate.',
+        };
         const row = match.row;
         definition = {
           mealName: row.meal_name as string, mealType: row.meal_type as string | null,

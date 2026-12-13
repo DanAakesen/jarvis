@@ -1,11 +1,12 @@
 export type Period = keyof typeof periods;
-export type Group = "source" | "agent" | "project";
-export type Entry = {at:string; agent:string; source:string; metric:string; quantity:number; costDkk:number|null; taskId?:string|null; projectId?:string|null; taskTitle?:string|null; projectName?:string|null; costStatus?:string; estimated:boolean};
+export type Group = "source" | "model" | "role" | "agent" | "project";
+export type Currency = "dkk" | "usd";
+export type Entry = {at:string; agent:string; source:string; metric:string; quantity:number; costDkk:number|null; costUsd?:number|null; role?:string|null; model?:string|null; taskId?:string|null; projectId?:string|null; taskTitle?:string|null; projectName?:string|null; costStatus?:string; estimated:boolean};
 export type Tool = {tool:string;count:string};
 export type Report = {period:string;from:string|null;to:string;totalEntries:string;entries:Entry[];truncated:boolean;healthCostTotals?:Cost[];monthlyCostTotals?:Cost[];toolCalls?:Tool[];healthToolUsage?:{date:string;tools:Tool[]};codexToolCallsToday?:Tool[]|null};
 export const periods = { current_month:"This month", last_month:"Last month", "7d":"7 days", "30d":"30 days", "90d":"90 days", all:"All time" } as const;
 
-type Cost={period:string;dkk:number;estimatedEntries:number};
+type Cost={period:string;dkk:number;usd?:number;estimatedEntries:number};
 export function validCosts(report:Report) {
   const monthly=report.period==="all";
   const costs=monthly?report.monthlyCostTotals:report.healthCostTotals;
@@ -26,14 +27,14 @@ function startBucket(at:number,period:Period) {
   return d.getTime();
 }
 
-export function summarize(report:Report|undefined|null,period:Period,selected:number|null) {
+export function summarize(report:Report|undefined|null,period:Period,selected:number|null,currency:Currency="dkk") {
   const entries=report?.entries??[];
   const costs=(period==="all"?report?.monthlyCostTotals:report?.healthCostTotals)??[];
   const usesCost=entries.some(e=>e.costDkk!==null)||costs.some(c=>c.dkk>0||c.estimatedEntries>0);
   const aggregate=usesCost && costs.length>0;
-  const measure=(e:Entry)=>usesCost?e.costDkk??0:1;
+  const measure=(e:Entry)=>usesCost?(currency==="usd"?e.costUsd:e.costDkk)??0:1;
   const points=aggregate
-    ?costs.map(c=>({at:Date.parse(c.period),value:c.dkk,estimated:c.estimatedEntries>0}))
+    ?costs.map(c=>({at:Date.parse(c.period),value:currency==="usd"?c.usd??0:c.dkk,estimated:c.estimatedEntries>0}))
     :entries.map(e=>({at:Date.parse(e.at),value:measure(e),estimated:false}));
   const end=report?Date.parse(report.to):NaN;
   const earliest=report?.from?Date.parse(report.from):points.reduce((n,p)=>Math.min(n,p.at),
@@ -60,5 +61,5 @@ export function summarize(report:Report|undefined|null,period:Period,selected:nu
       estimated ||= point.estimated;
     }
   }
-  return {rows,usesCost,measure,total,aggregate,estimated,bars:[...bars],folded:earliest<start};
+  return {rows,usesCost,measure,total,aggregate,estimated,bars:[...bars],folded:earliest<start,key};
 }

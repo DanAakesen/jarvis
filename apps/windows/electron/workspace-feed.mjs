@@ -1,12 +1,14 @@
 import { isWorkspaceCommand, isWorkspaceSnapshot } from "@jarvis/contracts";
 import { readEvents } from "./chat-transport.mjs";
+import { browserReason } from "./browser-reasons.mjs";
 
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const validId=id=>typeof id==="string"&&/^[A-Za-z0-9_-]{1,128}$/.test(id);
 
-export function workspaceFeed(request,emit,runBrowser,sharedTab) {
+/** `pc` is the PC host (`pc-host.mjs`): with it, this connection also announces the app as the host for PC commands. */
+export function workspaceFeed(request,emit,runBrowser,sharedTab,pc) {
   let connection;
-  const invalidate=c=>{c.session=null;c.registered=false;c.pending.clear();for(const op of c.browserCalls.values())op.abort();c.browserCalls.clear();c.seenBrowser.clear();};
+  const invalidate=c=>{if(c.pc){c.pc=false;pc?.detach();}c.session=null;c.registered=false;c.pending.clear();for(const op of c.browserCalls.values())op.abort();c.browserCalls.clear();c.seenBrowser.clear();};
   function stop(lease){
     if(!connection||lease!==undefined&&connection.lease!==lease)return;
     const c=connection;connection=undefined;clearTimeout(c.timer);c.abort.abort();invalidate(c);
@@ -23,34 +25,44 @@ export function workspaceFeed(request,emit,runBrowser,sharedTab) {
     if(c.seenBrowser.has(frame.id)||c.seenBrowser.size>=128)return;
     const sessionId=c.session;
     const controller=new AbortController();
-    const timeout=setTimeout(()=>controller.abort(),frame.expiresAt-Date.now());
+    const timeout=setTimeout(()=>controller.abort("expired"),frame.expiresAt-Date.now());
     c.seenBrowser.set(frame.id,frame.expiresAt);c.browserCalls.set(frame.id,controller);
-    let result,success=false;
+    let result,success=false,reason="failed";
     try {
       result=await runBrowser(frame,controller.signal);
       success=!controller.signal.aborted;
-    } catch { /* The website never supplies the receipt status or error text. */ }
+      if(!success)reason=browserReason(undefined,controller.signal);
+    } catch(error) { reason=browserReason(error,controller.signal); /* A fixed code: the website never supplies the receipt status or error text. */ }
     finally {clearTimeout(timeout);c.browserCalls.delete(frame.id);}
-    if(connection!==c||c.session!==sessionId||controller.signal.aborted)return;
+    if(connection!==c||c.session!==sessionId)return;
+    // Every command gets a receipt, an expired or cancelled one too. The reason travels inside `result`, the one free field of the route; a server that already gave up answers 409.
     await request("POST","/now/windows/browser/"+frame.id+"/receipt",
-      {sessionId,tabId:frame.tabId,success,...(success?{result}:{})},{},[409],false,c.abort.signal);
+      {sessionId,tabId:frame.tabId,success,result:success?result:{reason}},{},[409],false,c.abort.signal);
   }
   async function listen(c){
     let ready=false;
     try{
-      const response=await request("GET","/now/events",undefined,{Accept:"text/event-stream","x-jarvis-windows-client":c.lease,...(runBrowser?{"x-jarvis-panel-browser":"1"}:{})},[],true,c.abort.signal);
+      const response=await request("GET","/now/events",undefined,{Accept:"text/event-stream","x-jarvis-windows-client":c.lease,...(runBrowser?{"x-jarvis-panel-browser":"1"}:{}),...(pc?{"x-jarvis-pc-host":"1"}:{})},[],true,c.abort.signal);
       for await(const {name,data} of readEvents(response.body,320*1024)){
         if(connection!==c)break;
         if(name==="workspace-ready"){
           if(!uuid.test(data?.sessionId))throw Error("Invalid workspace connection.");
           invalidate(c);c.voiceTab=data.windowsVoiceTab===true;c.session=data.sessionId;c.aware=data.windowsTurnOrigin===true;c.host=typeof data.trustedBlobHost==="string"&&/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(data.trustedBlobHost)?data.trustedBlobHost:undefined;
+          // An older backend does not say pcHost: then the app sends nothing as a PC host.
+          if(pc&&data.pcHost===true){c.pc=true;pc.attach(c.session,(path,body)=>request("POST",path,body,{},[409],false,c.abort.signal));}
           c.backoff=1000;ready=true;emit({type:"ready",trustedBlobHost:c.host,windowsTurnOrigin:c.aware,windowsVoiceTab:c.voiceTab});
         }else if(name==="windows-map"&&c.session&&uuid.test(data?.lookupId)){
           emit({type:"map",id:data.lookupId});
         }else if(name==="windows-browser"&&c.session&&c.aware){
           void browserOperation(c,data).catch(()=>{});
+        }else if(name==="pc-command"&&c.pc){
+          pc.command(data);
+        }else if(name==="pc-cancel"&&c.pc){
+          pc.cancel(data?.id);
+        }else if(name==="pc-voice-state"&&c.pc){
+          pc.voiceState(data?.active===true);
         }else if(name==="windows-browser-cancel"){
-          c.browserCalls.get(data?.id)?.abort();
+          c.browserCalls.get(data?.id)?.abort("cancelled");
         }else if(name==="workspace-command"&&c.session){
           const cmd=data?.command, until=data?.expiresAt;
           if(!validId(cmd?.commandId)||!Number.isSafeInteger(until)||until<=Date.now())continue;

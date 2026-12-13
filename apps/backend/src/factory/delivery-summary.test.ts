@@ -176,4 +176,150 @@ describe('Factory delivery status', () => {
       { id: 'merged', label: 'Merged', state: 'pending' },
     ]);
   });
+
+  it('never reports Finished when an agent ended normally without a pull request, and exposes start_again and GitHub actions', async () => {
+    const fixture = app(pull);
+    const taskStore = fixture.taskStore as unknown as { get: ReturnType<typeof vi.fn> };
+    taskStore.get.mockResolvedValue({
+      projectId: '2', issueNumber: 2168, branch: 'jarvis/task-25', state: 'NeedsAttention',
+      workerFinished: true, latestSessionEndReason: 'done', pullRequest: null,
+      startedAt: '2026-01-01', activity: null,
+    });
+    const projectStore = fixture.projectStore as unknown as { list: () => Promise<unknown[]> };
+    projectStore.list = async () => [{ id: '2', name: 'Jarvis', repo: 'example/jarvis', default_branch: 'main', active: true }];
+    const reader = fixture.factoryBoardReader as unknown as {
+      readIssue: ReturnType<typeof vi.fn>;
+      readBranch: ReturnType<typeof vi.fn>;
+    };
+    reader.readIssue = vi.fn().mockResolvedValue({
+      number: 2168, url: 'https://github.com/example/jarvis/issues/2168', state: 'open', stateReason: null,
+    });
+    reader.readBranch = vi.fn().mockResolvedValue({ name: 'jarvis/task-25', exists: true });
+    const issuer = fixture.githubAppTokenIssuer as unknown as { issueForRepositoryRead: ReturnType<typeof vi.fn> };
+    issuer.issueForRepositoryRead.mockResolvedValue('read-token');
+
+    const status = await readFactoryDelivery(fixture, '25');
+    expect(issuer.issueForRepositoryRead).toHaveBeenCalledOnce();
+    expect(status).toMatchObject({
+      workerState: 'Needs attention',
+      headline: 'Agent stopped without a pull request',
+      canStartAgain: true,
+      issue: { number: 2168, state: 'open', stateReason: null },
+      branch: { name: 'jarvis/task-25', exists: true },
+      githubActions: ['close_issue_done', 'close_issue_not_planned', 'delete_branch'],
+    });
+    expect(status?.headline).not.toBe('Finished');
+    expect(status?.workerState).not.toBe('Finished');
+    expect(status?.flowStages).toEqual([
+      { id: 'queued', label: 'Queued', state: 'complete' },
+      { id: 'working', label: 'Coding', state: 'blocked', detail: 'Agent stopped without a pull request' },
+      { id: 'pull_request', label: 'PR open', state: 'pending' },
+      { id: 'merged', label: 'Merged', state: 'pending' },
+    ]);
+  });
+
+  it('reports a closed-unmerged PR and keeps cancelled tasks reachable with valid cleanup actions', async () => {
+    const closedPull: WorkPullRequest = { ...pull, state: 'closed' };
+    const fixture = app(closedPull);
+    const taskStore = fixture.taskStore as unknown as { get: ReturnType<typeof vi.fn> };
+    taskStore.get.mockResolvedValue({
+      projectId: '2', issueNumber: 2168, branch: 'jarvis/task-25', state: 'Cancelled',
+      workerFinished: true, latestSessionEndReason: 'done',
+      pullRequest: { number: 2173, url: pull.url, state: 'closed' },
+      startedAt: '2026-01-01', activity: null,
+    });
+    const projectStore = fixture.projectStore as unknown as { list: () => Promise<unknown[]> };
+    projectStore.list = async () => [{ id: '2', name: 'Jarvis', repo: 'example/jarvis', default_branch: 'main', active: true }];
+    const reader = fixture.factoryBoardReader as unknown as {
+      readPullRequest: ReturnType<typeof vi.fn>;
+      readIssue: ReturnType<typeof vi.fn>;
+      readBranch: ReturnType<typeof vi.fn>;
+    };
+    reader.readPullRequest = vi.fn().mockResolvedValue(closedPull);
+    reader.readIssue = vi.fn().mockResolvedValue({
+      number: 2168, url: 'https://github.com/example/jarvis/issues/2168', state: 'open', stateReason: null,
+    });
+    reader.readBranch = vi.fn().mockResolvedValue({ name: 'jarvis/task-25', exists: true });
+
+    const status = await readFactoryDelivery(fixture, '25');
+    expect(status).toMatchObject({
+      workerState: 'Cancelled',
+      headline: 'Pull request closed without merging',
+      canMerge: false,
+      canStartAgain: false,
+      githubActions: ['close_issue_done', 'close_issue_not_planned', 'reopen_pull_request', 'delete_branch'],
+    });
+    expect(status?.flowStages).toEqual([
+      { id: 'queued', label: 'Queued', state: 'complete' },
+      { id: 'working', label: 'Coding', state: 'complete' },
+      { id: 'pull_request', label: 'PR closed', state: 'blocked', url: pull.url, detail: 'Closed without merging' },
+      { id: 'merged', label: 'Merged', state: 'pending' },
+    ]);
+  });
+
+  it('withholds delete/close actions for active or superseded tasks and withholds start_again and reopen_pull_request when the branch is gone', async () => {
+    const closedPull: WorkPullRequest = { ...pull, state: 'closed', headBranch: 'jarvis/task-25' };
+    const fixture = app(closedPull);
+    const taskStore = fixture.taskStore as unknown as {
+      get: ReturnType<typeof vi.fn>;
+      list?: ReturnType<typeof vi.fn>;
+    };
+    const projectStore = fixture.projectStore as unknown as { list: () => Promise<unknown[]> };
+    projectStore.list = async () => [{ id: '2', name: 'Jarvis', repo: 'example/jarvis', default_branch: 'main', active: true }];
+    const reader = fixture.factoryBoardReader as unknown as {
+      readPullRequest: ReturnType<typeof vi.fn>;
+      readIssue: ReturnType<typeof vi.fn>;
+      readBranch: ReturnType<typeof vi.fn>;
+    };
+    reader.readIssue = vi.fn().mockResolvedValue({
+      number: 2168, url: 'https://github.com/example/jarvis/issues/2168', state: 'open', stateReason: null,
+    });
+
+    // 1. Deleted branch disables canStartAgain and reopen_pull_request
+    taskStore.get.mockResolvedValue({
+      id: '25', projectId: '2', issueNumber: 2168, branch: 'jarvis/task-25', state: 'NeedsAttention',
+      workerFinished: true, latestSessionEndReason: 'done',
+      pullRequest: null, createdAt: '2026-01-01T00:00:00Z', startedAt: '2026-01-01', activity: null,
+    });
+    reader.readBranch = vi.fn().mockResolvedValue({ name: 'jarvis/task-25', exists: false });
+    const deletedBranchStatus = await readFactoryDelivery(fixture, '25');
+    expect(deletedBranchStatus?.canStartAgain).toBe(false);
+    expect(deletedBranchStatus?.githubActions).toEqual(['close_issue_done', 'close_issue_not_planned']);
+
+    taskStore.get.mockResolvedValue({
+      id: '25', projectId: '2', issueNumber: 2168, branch: 'jarvis/task-25', state: 'Cancelled',
+      workerFinished: true, latestSessionEndReason: 'cancelled',
+      pullRequest: { number: 2173, url: pull.url, state: 'closed' },
+      createdAt: '2026-01-01T00:00:00Z', startedAt: '2026-01-01', activity: null,
+    });
+    reader.readPullRequest = vi.fn().mockResolvedValue(closedPull);
+    const goneHeadStatus = await readFactoryDelivery(fixture, '25');
+    expect(goneHeadStatus?.githubActions).not.toContain('reopen_pull_request');
+
+    // 2. Active Running task with idle_expired and open PR is not "Session expired" and offers no close/delete actions
+    reader.readBranch = vi.fn().mockResolvedValue({ name: 'jarvis/task-25', exists: true });
+    reader.readPullRequest = vi.fn().mockResolvedValue(pull);
+    taskStore.get.mockResolvedValue({
+      id: '25', projectId: '2', issueNumber: 2168, branch: 'jarvis/task-25', state: 'Running',
+      workerFinished: false, latestSessionEndReason: 'idle_expired',
+      pullRequest: { number: 2173, url: pull.url, state: 'open' },
+      createdAt: '2026-01-01T00:00:00Z', startedAt: '2026-01-01', activity: null,
+    });
+    const prWaitingStatus = await readFactoryDelivery(fixture, '25');
+    expect(prWaitingStatus?.workerState).toBe('Finished');
+    expect(prWaitingStatus?.githubActions).toEqual([]);
+
+    // 3. Cancelled task superseded by a newer live task on the same issue withholds close_issue_* and delete_branch
+    taskStore.get.mockResolvedValue({
+      id: '25', projectId: '2', issueNumber: 2168, branch: 'jarvis/task-25', state: 'Cancelled',
+      workerFinished: false, latestSessionEndReason: 'cancelled', pullRequest: null,
+      createdAt: '2026-01-01T00:00:00Z', startedAt: '2026-01-01', activity: null,
+    });
+    taskStore.list = vi.fn().mockResolvedValue([
+      { id: '25', projectId: '2', issueNumber: 2168, branch: 'jarvis/task-25', state: 'Cancelled', createdAt: '2026-01-01T00:00:00Z' },
+      { id: '26', projectId: '2', issueNumber: 2168, branch: 'jarvis/task-26', state: 'Running', createdAt: '2026-01-02T00:00:00Z' },
+    ]);
+    const supersededStatus = await readFactoryDelivery(fixture, '25');
+    expect(supersededStatus?.githubActions).toEqual([]);
+  });
 });

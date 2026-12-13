@@ -1,45 +1,45 @@
 import { useRef, useState, type FormEvent } from "react";
 import { Check, X } from "@phosphor-icons/react";
-import { Button, IconButton, SelectField } from "../ui/Controls";
 import {confirmedTraining} from "../../shared/training-receipt.mjs";
 import {useWorkspaceRead} from "../ui/useWorkspaceRead";
-import { sampleWorkouts,sampleLifts,listReport, localDate, sampleCapture, sampleChange, type Lift, type Workout, sessions, type Capture } from "./health-data";
+import { DateInput, TimeInput } from "../design/DateInput";
+import { sampleWorkouts,sampleExercises,listReport, localDate, sampleCapture, sampleChange, type Lift, type Workout, type Exercise, muscleGroups, workoutName, type Capture } from "./health-data";
 
-type Entry = Record<string,string|number>;
+type Entry = Record<string,string|number|string[]>;
 type Receipt = {idempotencyKey?:string;energyKcal?:number;proteinGrams?:number|null;entry?:{id:string;vault?:string}};
 const operations = {meal:"logMeal",workout:"logWorkout",lift:"logLift"} as const;
 function nowLocal(d=new Date()) {
   return localDate(d)+"T"+[d.getHours(),d.getMinutes()].map(n=>String(n).padStart(2,"0")).join(":");
 }
 function numberInput(name:string,label:string,min:number,max:number,step:number,required=true,initial?:number){
-  return <label>{label}<input className="ui-field" type="number" defaultValue={initial} name={name} required={required} min={min} max={max} step={step}/></label>;
+  return <label className="jv-label">{label}<input className="jv-field" type="number" defaultValue={initial} name={name} required={required} min={min} max={max} step={step}/></label>;
 }
 function LiftShortcuts({account,linked,link}:{account:string|null;linked:string;link:(id:string,at?:string)=>void}){
   const workouts=useWorkspaceRead(account,"workoutLog",{limit:"50"},sampleWorkouts,listReport);
-  const lifts=useWorkspaceRead(account,"healthQuery",{source:"daily.health.lifts",lastPerExercise:true,limit:5},sampleLifts,listReport);
-  const names=new Set<string>();
-  const recent=(lifts.data?.items??[]).filter(l=>{
-    if(!l.exerciseName)return false;
-    const key=l.exerciseName.trim().toLowerCase();
-    if(names.has(key))return false;
-    names.add(key);return true;
-  }).slice(0,5);
+  // The exercises written in before, most recently used first, each with its last kg, reps and sets.
+  const known=useWorkspaceRead<{items:Exercise[]}>(account,"exercises",{limit:"200"},sampleExercises,listReport);
+  const [every,setEvery]=useState(false);
+  const all=(known.data?.items??[]).filter(e=>typeof e?.exerciseName==="string"&&e.exerciseName).sort((a,b)=>String(b.performedAt??"").localeCompare(String(a.performedAt??"")));
+  // The eight used most recently stand ready; the rest come on request, so a long history does not push the form down.
+  const recent=every?all:all.slice(0,8);
   const rows=workouts.data?.items??[];
   return <>
-    {!!recent.length&&<div className="lift-recent"><small>Repeat a recent lift</small>
-      {recent.map(l=><Button variant="quiet" key={l.id} title={l.weightKg+" kg · "+l.sets+" sets of "+l.reps}
+    {!!recent.length&&<div className="lift-recent"><small>Your exercises</small>
+      {recent.map(l=><button type="button" className="jv-chip" key={l.exerciseKey} title={l.weightKg+" kg · "+l.sets+" sets of "+l.reps}
         onClick={e=>{
           const f=e.currentTarget.form!;
           for(const [key,v] of Object.entries({exercise:l.exerciseName,weight:l.weightKg,reps:l.reps,sets:l.sets}))
             (f.elements.namedItem(key) as HTMLInputElement).value=String(v);
           (f.elements.namedItem("weight") as HTMLInputElement).select();
-        }}>{l.exerciseName}</Button>)}
+        }}>{l.exerciseName}</button>)}
+      {all.length>8&&<button type="button" className="jv-link" aria-expanded={every} onClick={()=>setEvery(!every)}>{every?"Show fewer":"Show all "+all.length}</button>}
     </div>}
+    <datalist id="health-exercises">{all.map(e=><option key={e.exerciseKey} value={e.exerciseName}/>)}</datalist>
     {workouts.error&&<small role="status">Recent workouts unavailable. You can still log a separate lift.</small>}
-    {!!rows.length&&<SelectField label="Workout" value={linked} onChange={id=>link(id,rows.find(w=>w.id===id)?.startedAt)}>
+    {!!rows.length&&<label className="jv-label">Workout<select className="jv-field" value={linked} onChange={e=>link(e.target.value,rows.find(w=>w.id===e.target.value)?.startedAt)}>
       <option value="">Separate lift</option>
-      {rows.map(w=><option key={w.id} value={w.id}>{w.title||sessions[w.sessionType]||w.sessionType} · {new Date(w.startedAt).toLocaleString(undefined,{dateStyle:"short",timeStyle:"short"})}</option>)}
-    </SelectField>}
+      {rows.map(w=><option key={w.id} value={w.id}>{workoutName(w)} · {new Date(w.startedAt).toLocaleString(undefined,{dateStyle:"short",timeStyle:"short"})}</option>)}
+    </select></label>}
   </>;
 }
 export function HealthCapture({kind,existing,account=null,onClose,onSaved}:{kind:Capture;account?:string|null;existing?:Workout|Lift;onClose:()=>void;onSaved:(message:string)=>void}) {
@@ -49,7 +49,9 @@ export function HealthCapture({kind,existing,account=null,onClose,onSaved}:{kind
   const form=useRef<HTMLFormElement>(null);
   const last=useRef<{fields:string;body:Entry}|null>(null);
   const inFlight=useRef(false);
-  const [session,setSession]=useState(workout?.sessionType??"cardio"),[when]=useState(()=>nowLocal());
+  const [groups,setGroups]=useState<string[]>(workout?.muscleGroups??[]),[when,setWhen]=useState(()=>nowLocal());
+  // In the server's order, whatever order they were tapped in.
+  const picked=muscleGroups.filter(g=>groups.includes(g));
   const [linked,link]=useState("");
   const [error,setError]=useState(""),[busy,setBusy]=useState(false);
   async function change(patch:Record<string,unknown>|null) {
@@ -75,13 +77,16 @@ export function HealthCapture({kind,existing,account=null,onClose,onSaved}:{kind
     const get=(name:string)=>String(values.get(name)??"").trim();
     const num=(name:string)=>Number(get(name));
     if(existing){
+      const before=workout?.muscleGroups??[];
+      if(workout&&before.length&&!picked.length){setError("Tap at least one muscle group.");return;}
       const values=workout?{
-        sessionType:session,title:session==="other"?(get("title")||null):null,
+        // An older workout without muscle groups keeps none until one is tapped.
+        ...(picked.join()!==muscleGroups.filter(g=>before.includes(g)).join()?{muscleGroups:picked}:{}),
         durationMinutes:get("duration")?num("duration"):null,note:get("note")||null,
       }:{
         exerciseName:get("exercise"),weightKg:num("weight"),reps:num("reps"),sets:num("sets"),
       };
-      const changed=Object.entries(values).filter(([k,v])=>(Reflect.get(existing,k)??null)!==v);
+      const changed=Object.entries(values).filter(([k,v])=>k==="muscleGroups"||(Reflect.get(existing,k)??null)!==v);
       await change(Object.fromEntries(changed));
       return;
     }
@@ -96,8 +101,8 @@ export function HealthCapture({kind,existing,account=null,onClose,onSaved}:{kind
       const time=new Date(get("time"));
       if(!Number.isFinite(time.getTime())){setError("Choose a date and time.");return;}
       if(kind==="workout"){
-        input.startedAt=time.toISOString();input.sessionType=session;
-        if(session==="other"&&get("title"))input.title=get("title");
+        if(!picked.length){setError("Tap at least one muscle group.");return;}
+        input.startedAt=time.toISOString();input.muscleGroups=picked;
         if(get("duration"))input.durationMinutes=num("duration");
         if(get("note"))input.note=get("note");
       }else{
@@ -118,27 +123,35 @@ export function HealthCapture({kind,existing,account=null,onClose,onSaved}:{kind
     } catch(e){setError(e instanceof Error?e.message:"Could not save this entry.");}
     finally{inFlight.current=false;setBusy(false);}
   }
-  return <form ref={form} onSubmit={submit} className="health-capture insight-card">
-    <header><h2>{existing?"Update":"Log"} {kind==="meal"?"a meal":kind==="workout"?"a workout":"a lift"}</h2><IconButton disabled={busy} label="Close entry" onClick={onClose}><X size={16}/></IconButton></header>
+  return <form ref={form} onSubmit={submit} className="health-capture jv-panel">
+    <header className="jv-panel__head"><h3>{existing?"Update":"Log"} {kind==="meal"?"a meal":kind==="workout"?"a workout":"a lift"}</h3><span className="jv-grow"/>
+      <button type="button" className="jv-icon-btn jv-icon-btn--sm" disabled={busy} aria-label="Close entry" title="Close entry" onClick={onClose}><X size={16} aria-hidden="true"/></button></header>
     <fieldset disabled={busy}>
       {!existing&&kind==="lift"&&<LiftShortcuts account={account} linked={linked} link={(id,at)=>{
         link(id);
-        if(at&&form.current)(form.current.elements.namedItem("time") as HTMLInputElement).value=nowLocal(new Date(at));
+        if(at)setWhen(nowLocal(new Date(at)));
       }}/>}
-      {!existing&&<label>Date and time<input className="ui-field" name="time" type="datetime-local" defaultValue={when} required/></label>}
+      {/* The app's own calendar and a time field, as in the Calendar's event dialog. */}
+      {!existing&&<div className="jv-label" role="group" aria-label="Date and time">Date and time<span className="jv-hl-when">
+        <span className="jv-field"><DateInput required aria-label="Date" value={when.slice(0,10)} onChange={day=>{if(day)setWhen(day+when.slice(10));}}/></span>
+        <span className="jv-field"><TimeInput required aria-label="Time" value={when.slice(11,16)} onChange={time=>{if(time)setWhen(when.slice(0,11)+time);}}/></span></span>
+        <input type="hidden" name="time" value={when}/></div>}
       {kind==="meal"&&<>{numberInput("energy","Energy (kcal)",0.01,10000,0.01)}{numberInput("protein","Protein (g, optional)",0,1000,0.01,false)}</>}
-      {kind==="workout"&&<><SelectField label="Session" value={session} onChange={setSession}>{Object.entries(sessions).map(([v,label])=><option key={v} value={v}>{label}</option>)}</SelectField>
-        {session==="other"&&<label>Title (optional)<input className="ui-field" name="title" defaultValue={workout?.title??""} maxLength={80}/></label>}
+      {kind==="workout"&&<><fieldset className="jv-hl-groups"><legend className="jv-label">Muscle groups trained</legend>
+        <div>{muscleGroups.map(g=><button type="button" key={g} className="jv-chip" aria-pressed={groups.includes(g)} onClick={()=>{setError("");setGroups(now=>now.includes(g)?now.filter(x=>x!==g):[...now,g]);}}>{g}</button>)}</div></fieldset>
         {numberInput("duration","Duration (minutes, optional)",1,1440,1,false,workout?.durationMinutes??undefined)}
-        <label>Note (optional)<input className="ui-field" name="note" defaultValue={workout?.note??""} maxLength={500}/></label></>}
-      {kind==="lift"&&<><label>Exercise<input className="ui-field" name="exercise" defaultValue={lift?.exerciseName} maxLength={80} required/></label>
+        <label className="jv-label">Note (optional)<input className="jv-field" name="note" defaultValue={workout?.note??""} maxLength={500}/></label></>}
+      {kind==="lift"&&<><label className="jv-label">Exercise<input className="jv-field" name="exercise" list="health-exercises" autoComplete="off" defaultValue={lift?.exerciseName} maxLength={80} required/></label>
         {numberInput("weight","Weight (kg)",0,1000,0.01,true,lift?.weightKg)}{numberInput("sets","Sets",1,100,1,true,lift?.sets)}{numberInput("reps","Reps per set",1,1000,1,true,lift?.reps)}</>}
     </fieldset>
-    {error&&<p role="alert">{error}</p>}
-    {existing&&(confirm?<div role="alert">Remove this {kind} from your log?
-      <Button disabled={busy} onClick={()=>setConfirm(false)}>Keep</Button>
-      <Button disabled={busy} onClick={()=>void change(null)}>Confirm removal</Button></div>
-      :<Button variant="quiet" disabled={busy} onClick={()=>setConfirm(true)}>Remove {kind}</Button>)}
-    <Button type="submit" variant="primary" disabled={busy||confirm}><Check size={16}/>{busy?"Saving…":"Save "+kind}</Button>
+    {error&&<p className="health-capture__error" role="alert">{error}</p>}
+    <footer className="jv-panel__foot">
+      {existing&&(confirm?<span role="alert" className="jv-row">Remove this {kind} from your log?
+        <button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={()=>setConfirm(false)}>Keep</button>
+        <button type="button" className="jv-btn jv-btn--sm jv-btn--danger" disabled={busy} onClick={()=>void change(null)}>Confirm removal</button></span>
+        :<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" disabled={busy} onClick={()=>setConfirm(true)}>Remove {kind}</button>)}
+      <span className="jv-grow"/>
+      <button type="submit" className="jv-btn jv-btn--primary" disabled={busy||confirm}><Check size={16} aria-hidden="true"/>{busy?"Saving…":"Save "+kind}</button>
+    </footer>
   </form>;
 }

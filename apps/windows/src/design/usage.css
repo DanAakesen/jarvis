@@ -1,0 +1,45 @@
+/* Usage of the Jarvis design system: the recorded cost as a figure strip, an axis chart, a flow and dense tables.
+   The page scrolls as one; tables scroll inside their own panel. */
+.jv-usage-body { display: flex; flex-direction: column; gap: var(--jv-gap); padding-right: 2px; } .jv-usage-body > * { flex: none; }
+.jv-usage-state { flex: none; min-height: 220px; }
+.jv-usage-note { padding: 0 2px; font-size: 12px; color: var(--ink-muted); } .jv-usage-note[role=alert] { color: var(--critical); }
+.jv-panel > .jv-usage-note { padding: var(--space-2) var(--jv-pad); border-bottom: 1px solid var(--line); }
+/* The freshness line gives way first, so the controls stay on one row for as long as they fit. */
+.jv-usage-page > .jv-pagehead .jv-fresh { display: block; flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; } .jv-usage-page > .jv-pagehead .jv-fresh::before { display: inline-block; margin-right: 5px; vertical-align: 1px; }
+.jv-usage-page .jv-seg button:disabled { opacity: .45; cursor: not-allowed; }
+
+/* The figures wrap to more rows when the page is narrow. Each cell draws its own left and top hairline; the panel clips the outer ones. */
+.jv-usage-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(172px, 1fr)); }
+.jv-usage-kpis > .jv-kpi { box-shadow: -1px 0 0 var(--line), 0 -1px 0 var(--line); }
+.jv-usage-kpis .jv-kpi__foot span { overflow: hidden; text-overflow: ellipsis; }
+
+.jv-usage-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--jv-gap); }
+.jv-usage-grid > .jv-panel { grid-column: span 12; }
+.jv-usage-grid > .is-chart { grid-column: span 8; height: 344px; } .jv-usage-grid > .is-side { grid-column: span 4; height: 344px; }
+.jv-usage-grid > .is-flow { grid-column: span 7; height: 344px; } .jv-usage-grid > .is-models { grid-column: span 5; height: 344px; }
+.jv-usage-grid > .is-meters { grid-column: span 7; height: 300px; } .jv-usage-grid > .is-tools { grid-column: span 5; height: 300px; }
+.jv-usage-grid > .is-activity { max-height: 460px; }
+.jv-usage-grid .is-chart .jv-panel__head { flex-wrap: wrap; padding-block: 6px; }
+.jv-usage-grid .jv-sub { overflow: hidden; text-overflow: ellipsis; }
+@container (max-width: 1080px) {
+  .jv-usage-grid > .jv-panel { grid-column: span 12; }
+  .jv-usage-grid > .is-chart { height: auto; }
+}
+
+.jv-usage-page .jv-table .jv-key { display: inline-block; margin-right: 7px; }
+.jv-usage-page .jv-cellbar { margin: 0 6px 0 0; }
+.jv-usage-two { display: flex; flex-direction: column; padding: 4px 0; line-height: 16px; min-width: 0; } .jv-usage-two b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.jv-usage-task { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; font-weight: 500; } .jv-usage-task:disabled { opacity: .55; cursor: wait; }
+.jv-usage-task svg { flex: none; color: var(--ink-faint); }
+
+/* One button per bar, laid over the plot: the bar under the pointer or the keyboard focus reads out its values, the pressed one is the selected interval. */
+.jv-usage-bars { position: absolute; display: flex; }
+.jv-usage-bars button { flex: 1; min-width: 0; padding: 0; border: 0; border-radius: 3px; background: transparent; }
+.jv-usage-bars button:hover { background: var(--fill-control); } .jv-usage-bars button[aria-pressed=true] { background: var(--fill-selected); box-shadow: inset 0 0 0 1px var(--line-strong); }
+.jv-usage-bars button:focus-visible { outline-offset: -2px; }
+
+.jv-flow__l { opacity: .34; transition: opacity var(--jv-fast); } .jv-flow__l:hover { opacity: .72; }
+.jv-flow__t { font-size: 12px; fill: var(--ink); paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; font-variant-numeric: tabular-nums; }
+.jv-flow__n { font-weight: 600; } .jv-flow__v { fill: var(--ink-muted); }
+html[data-motion=reduced] .jv-flow__l { transition: none; }
+@media (prefers-reduced-motion: reduce) { .jv-flow__l { transition: none; } }

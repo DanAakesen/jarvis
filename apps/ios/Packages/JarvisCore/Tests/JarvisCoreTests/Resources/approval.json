@@ -26,7 +26,7 @@
     {
       "method": "GET",
       "path": "/api/now",
-      "response": {"statusCode": 200, "body": {"running": [], "items": [], "updatedAt": "2026-10-30T00:00:01.000Z", "awayMode": false, "confirmations": []}}
+      "response": {"statusCode": 200, "body": {"running": [], "items": [], "updatedAt": "2026-10-30T00:00:01.000Z", "confirmations": []}}
     }
   ]
 }

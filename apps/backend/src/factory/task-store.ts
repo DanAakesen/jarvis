@@ -7,6 +7,7 @@ export interface TaskRecord {
   id: string;
   projectId: string;
   issueNumber?: number | null;
+  issueLabels?: string[];
   originMessageId: string | null;
   title: string;
   request: string;
@@ -26,6 +27,7 @@ export interface TaskRecord {
   workerFinished?: boolean;
   usageSummary?: { inputTokens: number | null; outputTokens: number | null; costDkk: number | null } | null;
   latestSessionEndReason?: 'done' | 'cancelled' | 'crashed' | 'idle' | 'idle_expired' | null;
+  latestSessionEndedAt?: string | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -195,7 +197,7 @@ export interface TaskStore {
 
 export type TaskControlCommand =
   | { action: 'steer'; message: string }
-  | { action: 'pause' | 'resume' | 'cancel' | 'recover' };
+  | { action: 'pause' | 'resume' | 'cancel' | 'recover' | 'start_again' };
 
 export type TaskControlResult =
   | { kind: 'ok'; task: TaskRecord }

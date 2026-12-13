@@ -271,7 +271,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   const app = request.server;
   const input = object(rawInput);
   const google = tool.startsWith('calendar_') || tool.startsWith('mail_');
-  const selected = vaultTools.has(tool) || repoTools.has(tool) || taskTools.has(tool) || google || tool === 'web_search' || tool === 'web_research';
+  const selected = vaultTools.has(tool) || repoTools.has(tool) || taskTools.has(tool) || google || tool === 'web_search' || tool === 'search_web' || tool === 'web_research';
   if (!selected || (surface !== 'carplay' && !app.workspaceCommands.isConnected(app.ownerObjectId)) || signal.aborted) return { finish: () => {} };
   const publish = (event: Parameters<typeof app.jarvisActivityHub.publish>[0]) => {
     try { app.jarvisActivityHub.publish(event); } catch { /* Presentation is best effort. */ }
@@ -283,16 +283,14 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const enabled = Promise.race([
-    Promise.all([
-      app.settingsStore ? readSettings(app.settingsStore) : Promise.resolve(undefined),
-      app.awayModeStore?.read() ?? Promise.resolve(undefined),
-    ]).then(([settings, presence]) => settings?.presentation.showWork !== false && presence?.mode !== 'on_the_move'),
+    (app.settingsStore ? readSettings(app.settingsStore) : Promise.resolve(undefined))
+      .then((settings) => settings?.presentation.showWork !== false),
     new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 250); }),
   ]).catch(() => false).finally(() => { clearTimeout(timer); });
   const subject = safeText(input.query ?? input.path ?? input.taskId, 45);
   const kind = vaultTools.has(tool) ? 'vault_search'
     : tool === 'repo_search' ? 'repo_search' : repoTools.has(tool) ? 'repo_read'
-      : taskTools.has(tool) ? 'task' : tool.startsWith('web_') ? 'web_search' : 'other';
+      : taskTools.has(tool) ? 'task' : tool.startsWith('web_') || tool === 'search_web' ? 'web_search' : 'other';
   const text = vaultTools.has(tool) ? `${tool === 'vault_read' ? 'Reading your vault note' : 'Searching your vault for'} ${subject}`
     : repoTools.has(tool) ? `${tool === 'repo_search' ? 'Searching your code for' : 'Reading your code'} ${subject}`
       : taskTools.has(tool) ? `Working on your task${subject ? ` ${subject}` : ''}`

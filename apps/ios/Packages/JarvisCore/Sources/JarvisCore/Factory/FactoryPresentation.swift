@@ -192,7 +192,9 @@ public enum JarvisFactoryLocalization {
 }
 
 public enum FactorySegment: String, CaseIterable, Identifiable, Sendable {
+    case floor
     case board
+    case tasks
     case releases
 
     public var id: String { rawValue }
@@ -204,8 +206,14 @@ public struct FactoryNavigationTarget: Equatable, Sendable {
     public let column: FactoryBoardColumnID?
 
     public init(legacySegment: String) {
-        segment = legacySegment == "releases" ? .releases : .board
-        column = ["needs", "needsDan", "needs_dan"].contains(legacySegment) ? .needsDan : nil
+        let needsColumn = ["needs", "needsDan", "needs_dan"].contains(legacySegment)
+        switch legacySegment {
+        case "releases": segment = .releases
+        case "tasks": segment = .tasks
+        case "board": segment = .board
+        default: segment = needsColumn ? .board : .floor
+        }
+        column = needsColumn ? .needsDan : nil
     }
 }
 
@@ -290,7 +298,7 @@ public enum JarvisFactoryPresentation {
         agent: FactoryAgent? = nil,
         state: FactoryTaskState? = nil
     ) -> [(column: FactoryBoardColumnID, card: FactoryBoardCard)] {
-        let columns = segment == .board ? board.columns : []
+        let columns = segment == .releases ? [] : board.columns
         let normalizedSearch = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let issueNumber = normalizedSearch.hasPrefix("#")
             ? Int(normalizedSearch.dropFirst())

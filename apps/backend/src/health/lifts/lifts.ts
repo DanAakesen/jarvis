@@ -1,3 +1,7 @@
+import type { ExerciseSummary } from '@jarvis/contracts';
+
+export type { ExerciseSummary };
+
 export interface LiftEntry {
   readonly id: string;
   readonly exerciseName: string;
@@ -12,6 +16,7 @@ export interface LiftEntry {
   readonly workoutId: string | null;
   readonly gymDay: string | null;
   readonly vaultSyncedRevision: number | null;
+  readonly isBest?: boolean;
 }
 
 export interface LiftCreate {
@@ -154,10 +159,25 @@ export function presentLiftEntry(entry: LiftEntry) {
     deletedAt: entry.deletedAt,
     updatedAt: entry.updatedAt,
     revision: entry.revision,
+    workoutId: entry.workoutId,
+    isBest: entry.isBest === true,
   };
 }
 
 export function presentLiftWrite(entry: LiftEntry) {
-  const synced = entry.vaultSyncedRevision !== null && entry.vaultSyncedRevision >= entry.revision;
-  return { ...presentLiftEntry(entry), workoutId: entry.workoutId, vault: synced ? 'synced' as const : 'pending' as const };
+  // The database is the sole training store; keep the legacy field as 'synced' for installed clients.
+  return {
+    id: entry.id,
+    exerciseName: entry.exerciseName,
+    weightKg: entry.weightKg,
+    reps: entry.reps,
+    sets: entry.sets,
+    performedAt: entry.performedAt,
+    deletedAt: entry.deletedAt,
+    updatedAt: entry.updatedAt,
+    revision: entry.revision,
+    workoutId: entry.workoutId,
+    isBest: entry.isBest === true,
+    vault: 'synced' as const,
+  };
 }

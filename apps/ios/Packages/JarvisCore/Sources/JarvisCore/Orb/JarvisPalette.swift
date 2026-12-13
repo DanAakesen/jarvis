@@ -13,15 +13,34 @@ public final class JarvisPalette: Observable, @unchecked Sendable {
     private let lock = NSLock()
     private let observation = ObservationRegistrar()
     private var stored: JarvisPaletteSelection
+    private var storedTheme: JarvisThemeID?
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
         stored = Self.read(defaults)
+        storedTheme = Self.readTheme(defaults)
     }
 
     public var selection: JarvisPaletteSelection {
         observation.access(self, keyPath: \.selection)
         return lock.withLock { stored }
+    }
+
+    /// Which theme the pair belongs to when the phone knew it (`theme-id`): a built-in id, `.custom`, or nil for a
+    /// pair stored by an older build, which is read from its colours.
+    public var theme: JarvisThemeID? {
+        observation.access(self, keyPath: \.selection)
+        return lock.withLock { storedTheme }
+    }
+
+    /// The design theme for the stored pair, applied by its theme when known.
+    public var designSelection: JarvisThemeSelection {
+        let pair = selection
+        switch theme {
+        case .custom?: return JarvisThemeSelection(customPrimary: "#" + pair.primaryHex, secondary: "#" + pair.secondaryHex)
+        case let builtIn?: return JarvisThemeSelection(id: builtIn)
+        case nil: return JarvisThemeSelection(storedPrimary: pair.primaryHex, storedSecondary: pair.secondaryHex)
+        }
     }
 
     /// Reads the latest pair from the App Group for extension views that have no timeline provider.
@@ -30,22 +49,33 @@ public final class JarvisPalette: Observable, @unchecked Sendable {
     public var primaryHex: String { selection.primary.hex }
     public var secondaryHex: String { selection.secondary.hex }
 
-    public func set(primaryHex: String, secondaryHex: String) {
-        guard let next = JarvisPaletteSelection(primaryHex: primaryHex, secondaryHex: secondaryHex), selection != next else { return }
+    public func set(primaryHex: String, secondaryHex: String, theme: JarvisThemeID? = nil) {
+        guard let next = JarvisPaletteSelection(primaryHex: primaryHex, secondaryHex: secondaryHex),
+              selection != next || self.theme != theme else { return }
         observation.withMutation(of: self, keyPath: \.selection) {
             lock.withLock {
-                defaults.set(["primary": next.primary.hex, "secondary": next.secondary.hex], forKey: Self.key)
+                var pair = ["primary": next.primary.hex, "secondary": next.secondary.hex]
+                if let theme { pair["theme"] = theme.rawValue }
+                defaults.set(pair, forKey: Self.key)
                 stored = next
+                storedTheme = theme
             }
         }
     }
 
     /// A widget process may stay alive while its containing app changes the selection.
     public func reloadFromDefaults() {
-        guard Self.read(defaults) != selection else { return }
+        guard Self.read(defaults) != selection || Self.readTheme(defaults) != theme else { return }
         observation.withMutation(of: self, keyPath: \.selection) {
-            lock.withLock { stored = Self.read(defaults) }
+            lock.withLock {
+                stored = Self.read(defaults)
+                storedTheme = Self.readTheme(defaults)
+            }
         }
+    }
+
+    private static func readTheme(_ defaults: UserDefaults) -> JarvisThemeID? {
+        (defaults.dictionary(forKey: key)?["theme"] as? String).flatMap(JarvisThemeID.init(rawValue:))
     }
 
     private static func read(_ defaults: UserDefaults) -> JarvisPaletteSelection {
@@ -62,7 +92,8 @@ public struct JarvisPaletteSelection: Hashable, Codable, Sendable {
     let primary: PaletteTone
     let secondary: PaletteTone
 
-    public static let standard = Self(primary: PaletteTone(rgb: 0xFFB45C), secondary: PaletteTone(rgb: 0x52DCFA))
+    /// Orange with its blue second colour: what a phone or Watch shows before its first sync.
+    public static let standard = Self(primary: PaletteTone(rgb: 0xFFB45C), secondary: PaletteTone(rgb: 0x5F9FF9))
 
     private init(primary: PaletteTone, secondary: PaletteTone) {
         self.primary = primary

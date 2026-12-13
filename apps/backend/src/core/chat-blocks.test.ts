@@ -281,4 +281,38 @@ describe('chat turn with blocks', () => {
     expect(events.at(-1)?.name).toBe('done');
     expect(assistantStored).toBe(true);
   });
+
+  it('preserves pushDelivery abandoned on conversation history when present', async () => {
+    const store = {
+      getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+      getHistory: async () => ({
+        messages: [
+          {
+            id: '10', sessionId: '7', role: 'jarvis', text: 'Failed push', model: 'pi', at: new Date(),
+            channel: 'chat', language: 'en', interrupted: false, voiceMinutes: null, toolCalls: [], attachments: [],
+            pushDelivery: 'abandoned' as const,
+          },
+          {
+            id: '11', sessionId: '7', role: 'jarvis', text: 'Delivered push', model: 'pi', at: new Date(),
+            channel: 'chat', language: 'en', interrupted: false, voiceMinutes: null, toolCalls: [], attachments: [],
+          },
+        ],
+        nextCursor: null,
+      }),
+    } as unknown as ConversationStore;
+    const app = buildApp(config, undefined, {
+      modules: [createConversationModule()],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      conversationStore: store,
+    });
+    apps.push(app);
+    const history = await app.inject({
+      method: 'GET', url: '/conversation/history?sessionId=7',
+      headers: { authorization: 'Bearer a.b.c' },
+    });
+    expect(history.statusCode).toBe(200);
+    const rows = history.json().messages as Array<{ id: string; pushDelivery?: string }>;
+    expect(rows.find(m => m.id === '10')?.pushDelivery).toBe('abandoned');
+    expect(rows.find(m => m.id === '11')?.pushDelivery).toBeUndefined();
+  });
 });

@@ -71,6 +71,29 @@ final class PiRuntimeTests: XCTestCase {
         XCTAssertFalse(draft.isDirty)
     }
 
+    func testMemorySettingsAreCheckedBeforeTheyAreSent() {
+        let valid: [(String, JarvisSettingsValue)] = [
+            ("automaticCapture", .boolean(false)), ("searchTopK", .integer(8)), ("similarityThreshold", .number(0.62))
+        ]
+        for (key, value) in valid {
+            XCTAssertNoThrow(try JarvisSettingsLogic.validateSettingsPatch(
+                JarvisSettingsPatch(area: "memory", key: key, value: value)))
+        }
+        let invalid: [(String, JarvisSettingsValue)] = [
+            ("searchTopK", .integer(9)), ("searchTopK", .number(2.5)), ("similarityThreshold", .number(1.2)),
+            ("captureHealthAndFinance", .string("yes"))
+        ]
+        for (key, value) in invalid {
+            XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(
+                JarvisSettingsPatch(area: "memory", key: key, value: value)))
+        }
+    }
+
+    func testFaceIDLocksAfterThirtyMinutesInTheBackground() {
+        let policy = JarvisGatePolicy()
+        XCTAssertEqual(policy.lockInterval, 1_800)
+    }
+
     func testDeviceLocationPatchKeepsPermissionAndObservationFreshness() throws {
         let observed = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-19T05:00:00Z"))
         let patch = try XCTUnwrap(DeviceLocationSettings.patch(
@@ -589,6 +612,35 @@ final class PiRuntimeTests: XCTestCase {
         XCTAssertEqual(newerServer.backgroundTurnsPerDay, 12)
     }
 
+    func testProactiveListsDropOneBadElementAndKeepTheRest() async throws {
+        let items = #"""
+        {"items":[
+          {"id":"a1","kind":"finding","title":"Kept","body":"b","category":"suggestion","urgency":"fyi",
+           "evidence":[{"source":"notes","label":"n","observedAt":"2026-11-16T09:00:00.000Z"},{"source":"notes"}],
+           "state":"new","createdAt":"2026-11-16T09:00:00.000Z"},
+          {"id":"a2","title":"Unknown urgency","body":"b","urgency":"later","state":"new","createdAt":"2026-11-16T09:00:00.000Z"},
+          {"id":"a3","title":"Bad date","body":"b","urgency":"normal","state":"new","createdAt":"yesterday"}
+        ]}
+        """#
+        let runs = #"""
+        {"runs":[
+          {"id":"r1","trigger":"manual","slot":null,"status":"done","reason":"background_outreach:sent",
+           "startedAt":"2026-11-16T09:00:00.000Z","finishedAt":null,"findingCount":0},
+          {"id":"r2","trigger":"manual","slot":null,"status":"paused","startedAt":"2026-11-16T09:00:00.000Z","findingCount":0}
+        ]}
+        """#
+        let transport = RecordingTransport([
+            HTTPResponse(statusCode: 200, body: Data(items.utf8)),
+            HTTPResponse(statusCode: 200, body: Data(runs.utf8)),
+        ])
+        let client = JarvisProactiveClient(client: try makeClient(transport: transport))
+        let loadedItems = try await client.items(all: false)
+        XCTAssertEqual(loadedItems.map(\.id), ["a1"])
+        XCTAssertEqual(loadedItems.first?.evidence.count, 1)
+        let loadedRuns = try await client.runs()
+        XCTAssertEqual(loadedRuns.map(\.id), ["r1"])
+    }
+
     func testProactiveOffWritesOnlyTheBrainFlagAndReopensOff() async throws {
         let transport = RecordingTransport([
             brainResponse(enabled: true),
@@ -766,6 +818,82 @@ final class PiRuntimeTests: XCTestCase {
         XCTAssertEqual(page.rawCount, 2)
         XCTAssertEqual(page.nextOffset, 52)
         XCTAssertTrue(page.hasMore)
+    }
+
+    func testProactiveDayGroupsFilteringResurfacedSnoozeAndWrongFeedback() async throws {
+        let now = try XCTUnwrap(JarvisInsightsDates.parse("2026-11-16T12:00:00Z"))
+        let todayOpen = JarvisProactiveItem(
+            id: "i1", kind: "finding", title: "Open today", body: "Body", category: .todo,
+            urgency: .normal, evidence: [], state: .new, createdAt: "2026-11-16T09:15:00Z"
+        )
+        let yesterdaySnoozed = JarvisProactiveItem(
+            id: "i2", kind: "finding", title: "Snoozed yesterday", body: "Body", category: .deadline,
+            urgency: .fyi, evidence: [], state: .snoozed, snoozedUntil: "2026-11-17T07:00:00Z",
+            createdAt: "2026-11-15T18:00:00Z"
+        )
+        let resurfacedSnooze = JarvisProactiveItem(
+            id: "i4", kind: "finding", title: "Resurfaced snooze", body: "Body", category: .todo,
+            urgency: .normal, evidence: [], state: .snoozed, snoozedUntil: "2026-11-16T08:00:00Z",
+            createdAt: "2026-11-14T08:00:00Z"
+        )
+        let olderDismissed = JarvisProactiveItem(
+            id: "i3", kind: "finding", title: "Dismissed older", body: "Body", category: .suggestion,
+            urgency: .fyi, evidence: [], state: .dismissed, createdAt: "2026-11-10T10:00:00Z"
+        )
+        let items = JarvisProactiveLogic.merge(
+            open: [todayOpen, resurfacedSnooze],
+            all: [olderDismissed, todayOpen, yesterdaySnoozed]
+        )
+        XCTAssertEqual(items.map(\.id), ["i1", "i2", "i4", "i3"])
+        XCTAssertEqual(JarvisProactiveLogic.todayCount(items, now: now), 1)
+        XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .open, now: now).map(\.id), ["i1", "i4"])
+        XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .snoozed, now: now).map(\.id), ["i2"])
+        XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .dismissed, now: now).map(\.id), ["i3"])
+
+        let groups = JarvisProactiveLogic.dayGroups([olderDismissed, todayOpen, yesterdaySnoozed], now: now, language: .en)
+        XCTAssertEqual(groups.map(\.id), ["2026-11-16", "2026-11-15", "2026-11-10"])
+        XCTAssertEqual(groups.prefix(2).map(\.title), ["Today", "Yesterday"])
+        XCTAssertTrue(groups[2].title.contains("10") && groups[2].title.contains("Nov"), "Unexpected date title: \(groups[2].title)")
+        XCTAssertEqual(groups.map { $0.items.map(\.id) }, [["i1"], ["i2"], ["i3"]])
+
+        let twoHours = try XCTUnwrap(JarvisInsightsDates.parse(JarvisProactiveSnoozeOption.twoHours.timestamp(after: now)))
+        XCTAssertEqual(twoHours.timeIntervalSince(now), 7_200, accuracy: 1)
+
+        // Next week snooze must stay inside the backend's 7-day cap even between 00:00 and 07:00 Copenhagen time.
+        let earlyMorning = try XCTUnwrap(JarvisInsightsDates.parse("2026-11-16T01:00:00Z")) // 02:00 CET
+        let earlyNextWeek = try XCTUnwrap(
+            JarvisInsightsDates.parse(JarvisProactiveSnoozeOption.nextWeek.timestamp(after: earlyMorning))
+        )
+        XCTAssertGreaterThan(earlyNextWeek.timeIntervalSince(earlyMorning), 5 * 86_400)
+        XCTAssertLessThanOrEqual(earlyNextWeek.timeIntervalSince(earlyMorning), 7 * 86_400)
+        XCTAssertEqual(JarvisInsightsDates.calendar.component(.hour, from: earlyNextWeek), 7)
+
+        let middayNextWeek = try XCTUnwrap(
+            JarvisInsightsDates.parse(JarvisProactiveSnoozeOption.nextWeek.timestamp(after: now))
+        )
+        XCTAssertGreaterThan(middayNextWeek.timeIntervalSince(now), 6 * 86_400)
+        XCTAssertLessThanOrEqual(middayNextWeek.timeIntervalSince(now), 7 * 86_400)
+        XCTAssertEqual(JarvisInsightsDates.calendar.component(.hour, from: middayNextWeek), 7)
+
+        let updatedJSON = #"""
+        {"id":"i1","kind":"finding","title":"Open today","body":"Body","category":"todo",
+         "urgency":"normal","evidence":[],"state":"new","feedback":"wrong","createdAt":"2026-11-16T09:15:00Z"}
+        """#
+        let transport = RecordingTransport([HTTPResponse(statusCode: 200, body: Data(updatedJSON.utf8))])
+        let client = JarvisProactiveClient(client: try makeClient(transport: transport))
+        let updated = try await client.apply(.wrong, to: "i1")
+        XCTAssertEqual(updated.feedback, "wrong")
+        let requests = await transport.recordedRequests()
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(requests.first?.body)) as? [String: String])
+        XCTAssertEqual(body["action"], "wrong")
+    }
+
+    func testAllInsightsLocalizationKeysResolveInEnglish() {
+        for key in JarvisInsightsLocalizationKey.allCases {
+            let value = JarvisInsightsLocalization.string(key, language: .en)
+            XCTAssertFalse(value.isEmpty, "Empty localization for \(key.rawValue)")
+            XCTAssertNotEqual(value, key.rawValue, "Missing English string for \(key.rawValue)")
+        }
     }
 
     private func makeClient(

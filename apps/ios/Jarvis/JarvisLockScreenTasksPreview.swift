@@ -42,7 +42,7 @@ struct JarvisLockScreenTasksPreview: View {
                         .dateTime.weekday(.wide).day().month(.wide).locale(language.locale)
                     )
                 )
-                    .font(.title3.weight(.semibold))
+                    .font(JarvisFont.font(.heading, weight: .semibold))
                     .foregroundStyle(JarvisTextTone.primary.style)
                 Text(Date.now, style: .time)
                     .font(.system(size: JarvisLockScreenPreviewMetrics.clockFontSize, weight: .light, design: .rounded))
@@ -81,17 +81,17 @@ struct JarvisLockScreenTasksPreview: View {
                     .frame(width: JarvisLockScreenPreviewMetrics.orbSize, height: JarvisLockScreenPreviewMetrics.orbSize)
                     .accessibilityHidden(true)
                 Text("Jarvis")
-                    .font(.headline)
+                    .font(JarvisFont.font(.heading))
                 Spacer()
                 Text(JarvisApprovalLocalization.string(.notificationNow, language: language))
-                    .font(.subheadline)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
             Text(approvalText)
-                .font(.body)
+                .font(JarvisFont.font(.body))
                 .fixedSize(horizontal: false, vertical: true)
             Text(expirationText)
-                .font(.subheadline)
+                .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(JarvisTextTone.secondary.style)
 
             HStack {
@@ -99,7 +99,7 @@ struct JarvisLockScreenTasksPreview: View {
                 Spacer()
                 Text(JarvisApprovalLocalization.string(.decline, language: language))
             }
-            .font(.body.weight(.medium))
+            .font(JarvisFont.font(.body, weight: .medium))
             .foregroundStyle(JarvisPalette.shared.primaryColor)
             .jarvisPadding(.top, .listRowVertical)
             .overlay(alignment: .top) {

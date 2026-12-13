@@ -1,7 +1,7 @@
 import { FOUNDRY_SCOPE } from '../foundry/client.js';
 import { DKK_PER_USD, foundryTokenCosts } from '../core/usage-pricing.js';
 import { defaultSettings } from '../core/settings.js';
-import type { PcActVisionModel } from '../pc-bridge/pc-act.js';
+import type { PcActVisionModel } from '../pc/pc-act.js';
 import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
 import { normalizeScreenQuestion, type ScreenVisionModel, type ScreenVisionResult } from './screen.js';
 
@@ -57,11 +57,23 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   }
 }
 
+/** One JPEG and a system prompt in, one JSON object answer out. The caller owns the prompt and validates the answer. */
+export interface ImageJsonModel {
+  imageJson(input: {
+    readonly image: Buffer;
+    readonly model: string;
+    readonly reasoningEffort: string;
+    readonly system: string;
+    readonly maxCompletionTokens: number;
+    readonly signal: AbortSignal;
+  }): Promise<{ readonly content: string | null; readonly inputTokens: number; readonly outputTokens: number }>;
+}
+
 export function createFoundryScreenVisionModel(
   projectEndpoint: string,
   getToken: (scope: string, signal: AbortSignal) => Promise<string>,
   fetcher: typeof fetch = fetch,
-): ScreenVisionModel & PcActVisionModel {
+): ScreenVisionModel & PcActVisionModel & ImageJsonModel {
   const project = new URL(normalizeFoundryProjectEndpoint(projectEndpoint));
   const endpoint = new URL('/models/chat/completions', project.origin);
   endpoint.searchParams.set('api-version', '2024-05-01-preview');
@@ -230,6 +242,54 @@ export function createFoundryScreenVisionModel(
           bounds: { x, y, width, height },
         };
       });
+    },
+    async imageJson({ image, model, reasoningEffort, system, maxCompletionTokens, signal }) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(model) || !/^[a-z]{1,16}$/u.test(reasoningEffort) ||
+          !Number.isSafeInteger(maxCompletionTokens) || maxCompletionTokens < 1 || maxCompletionTokens > 8_192) {
+        throw new Error('Invalid image model request');
+      }
+      const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
+      const token = await getToken(FOUNDRY_SCOPE, requestSignal);
+      if (typeof token !== 'string' || !token.trim() || /[\r\n]/u.test(token)) {
+        throw new Error('Foundry authentication unavailable');
+      }
+      const response = await fetcher(endpoint, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { Authorization: 'Bearer ' + token, Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: [{
+              type: 'image_url',
+              image_url: { url: `data:image/jpeg;base64,${image.toString('base64')}`, detail: 'auto' },
+            }] },
+          ],
+          response_format: { type: 'json_object' },
+          max_completion_tokens: maxCompletionTokens,
+          reasoning_effort: reasoningEffort,
+        }),
+        signal: requestSignal,
+      });
+      if (!response.ok || response.redirected) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error('Foundry image model failed');
+      }
+      const body = await readBoundedJson(response);
+      if (!isObject(body) || !isObject(body['usage']) ||
+          !Number.isSafeInteger(body['usage']['prompt_tokens']) || Number(body['usage']['prompt_tokens']) < 0 ||
+          !Number.isSafeInteger(body['usage']['completion_tokens']) || Number(body['usage']['completion_tokens']) < 0) {
+        throw new Error('Invalid image model response');
+      }
+      const inputTokens = tokenCount(body['usage']['prompt_tokens']);
+      const outputTokens = tokenCount(body['usage']['completion_tokens']);
+      // A billed answer that is cut off, refused or not text still returns its usage, with no content.
+      const choice = Array.isArray(body['choices']) && body['choices'].length === 1 ? body['choices'][0] : undefined;
+      const message = isObject(choice) && isObject(choice['message']) ? choice['message'] : undefined;
+      const content = isObject(choice) && choice['finish_reason'] === 'stop' && message && !message['refusal'] &&
+        typeof message['content'] === 'string' ? message['content'] : null;
+      return { content, inputTokens, outputTokens };
     },
   };
 }

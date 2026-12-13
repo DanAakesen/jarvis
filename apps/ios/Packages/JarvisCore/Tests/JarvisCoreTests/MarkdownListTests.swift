@@ -27,6 +27,21 @@ final class MarkdownListTests: XCTestCase {
         XCTAssertEqual(pressingReturn("  2) [X] review|"), "  2) [X] review\n  3) [ ] |")
     }
 
+    func testTappingABoxChangesOnlyItsOwnCharacter() throws {
+        func toggled(_ text: String, at index: Int) -> String? {
+            JarvisMarkdownList.checkboxToggle(in: text, at: index).map {
+                (text as NSString).replacingCharacters(in: $0.range, with: $0.replacement)
+            }
+        }
+        let text = "Intro\n- [ ] one\n  * [X] two *[ ]*\n- three\n~~~\n- [ ] code\n~~~\n"
+        XCTAssertEqual(toggled(text, at: 6), "Intro\n- [x] one\n  * [X] two *[ ]*\n- three\n~~~\n- [ ] code\n~~~\n")
+        XCTAssertEqual(toggled(text, at: (text as NSString).range(of: "* [X]").location),
+                       "Intro\n- [ ] one\n  * [ ] two *[ ]*\n- three\n~~~\n- [ ] code\n~~~\n")
+        XCTAssertNil(toggled(text, at: (text as NSString).range(of: "- three").location))
+        XCTAssertNil(toggled(text, at: (text as NSString).range(of: "- [ ] code").location))
+        XCTAssertNil(toggled(text, at: 0))
+    }
+
     func testOrdinaryReturnAndFencedMarkdown() {
         XCTAssertEqual(pressingReturn("Hello|"), "Hello\n|")
         XCTAssertEqual(pressingReturn("~~~md\n- example|\n~~~"), "~~~md\n- example\n|\n~~~")

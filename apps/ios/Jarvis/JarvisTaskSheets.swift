@@ -76,7 +76,7 @@ struct JarvisTaskRowContent: View {
             )
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(JarvisTaskTitle.formatted(task.text))
-                    .font(.body)
+                    .font(JarvisFont.font(.body))
                     .foregroundStyle(JarvisTextTone.primary.style)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -92,7 +92,7 @@ struct JarvisTaskRowContent: View {
                 }
                 if task.priority != .normal {
                     Label(JarvisTaskFormat.priority(task.priority, copy: copy), systemImage: "flag")
-                        .font(.footnote)
+                        .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(task.priority == .high ? JarvisStatusRole.highPriority.color : JarvisPalette.shared.primaryColor)
                 }
             }
@@ -109,7 +109,7 @@ struct JarvisTaskRowContent: View {
 
     private var source: some View {
         Label(JarvisTaskFormat.sourceName(task), systemImage: "doc.text")
-            .font(.footnote)
+            .font(JarvisFont.font(.bodySmall))
             .foregroundStyle(JarvisTextTone.secondary.style)
             .lineLimit(1)
     }
@@ -118,7 +118,7 @@ struct JarvisTaskRowContent: View {
     private var dueLabel: some View {
         if let due {
             Text(due)
-                .font(.footnote)
+                .font(JarvisFont.font(.bodySmall))
                         .foregroundStyle(overdue ? JarvisStatusRole.overdue.color : Color.secondary)
         }
     }
@@ -181,7 +181,7 @@ struct JarvisTaskDetailSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(copy[.taskTitle]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(copy[.taskTitle]).font(JarvisFont.font(.title, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisMenuButton(title: copy[.more], systemImage: "ellipsis", identifier: "task.more", isDisabled: busy || dirty || needsReload || client == nil) {
                     Button(role: .destructive) { deletePresented = true } label: {
@@ -213,13 +213,13 @@ struct JarvisTaskDetailSheet: View {
                                 Text(needsReload ? title : JarvisTaskTitle.plain(task.text))
                             }
                         }
-                        .font(.title2)
+                        .font(JarvisFont.font(.title))
                         .jarvisPadding(.top, .compact)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("task.title")
                     }
                     if let error {
-                        Text(error).font(.footnote).foregroundStyle(JarvisStatusRole.failure.color).accessibilityIdentifier("task.error")
+                        Text(error).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisStatusRole.failure.color).accessibilityIdentifier("task.error")
                     }
                     JarvisRowGroup {
                         JarvisDetailRow(
@@ -273,7 +273,7 @@ struct JarvisTaskDetailSheet: View {
                     }
                     if let notes = task.notes, !notes.isEmpty {
                         Text(notes)
-                            .font(.body)
+                            .font(JarvisFont.font(.body))
                             .jarvisPadding(.medium)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
@@ -322,7 +322,7 @@ struct JarvisTaskDetailSheet: View {
                     DatePicker(copy.dueTime, selection: Binding(
                         get: { JarvisTaskFormat.time(time) ?? Date() }, set: { time = JarvisTaskFormat.timeString($0) }
                     ), displayedComponents: .hourAndMinute)
-                    if priority == .high { Text(copy[.reminderAutoHint]).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
+                    if priority == .high { Text(copy[.reminderAutoHint]).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
                 }
             }
         }
@@ -480,12 +480,12 @@ struct JarvisTaskEditorSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(copy.newTask).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(copy.newTask).font(JarvisFont.font(.title, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.cancel, isDisabled: saving) { cancel() }
             }
             TextField(copy.titleField, text: $title, axis: .vertical)
-                .font(.title3)
+                .font(JarvisFont.font(.heading))
                 .lineLimit(1...4)
                 .focused($titleFocused)
                 .submitLabel(.done)
@@ -510,7 +510,7 @@ struct JarvisTaskEditorSheet: View {
                 ) { titleFocused = false; optionsOpen = true }
             }
             if let blockedReason {
-                Text(blockedReason).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style).accessibilityIdentifier("taskeditor.blocked")
+                Text(blockedReason).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style).accessibilityIdentifier("taskeditor.blocked")
             }
             if let problem { banner(problem) }
             Spacer(minLength: 0)
@@ -613,7 +613,7 @@ struct JarvisTaskScheduleSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(copy[.dateAndTime]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(copy[.dateAndTime]).font(JarvisFont.font(.title, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.done, action: onDone)
             }
@@ -671,11 +671,11 @@ struct JarvisTaskOptionsSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(copy[.taskOptions]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(copy[.taskOptions]).font(JarvisFont.font(.title, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.done, action: onDone)
             }
-            Text(copy.scope).font(.headline).accessibilityAddTraits(.isHeader)
+            Text(copy.scope).font(JarvisFont.font(.heading)).accessibilityAddTraits(.isHeader)
             JarvisRowGroup {
                 JarvisChoiceRow(
                     title: copy.work, systemImage: "briefcase", isSelected: scope == .work,
@@ -687,7 +687,7 @@ struct JarvisTaskOptionsSheet: View {
                     identifier: "options.scope.personal"
                 ) { scope = .personal }
             }
-            Text(copy.priority).font(.headline).accessibilityAddTraits(.isHeader)
+            Text(copy.priority).font(JarvisFont.font(.heading)).accessibilityAddTraits(.isHeader)
             JarvisRowGroup {
                 JarvisChoiceRow(title: copy.priorityNormal, isSelected: priority == .normal, identifier: "options.priority.normal") { priority = .normal }
                 Divider().jarvisPadding(.leading, .large)

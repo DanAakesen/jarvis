@@ -3,7 +3,7 @@ import type { ConversationStore } from '../../core/conversation-store.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { copenhagenDayStart } from '../../proactive/time.js';
 import { shouldRedact } from '../../vault/index.js';
-import type { PiBrainRun } from '../turns.js';
+import type { MessageNeed, PiBrainRun } from '../turns.js';
 import type { PiActionCertainty } from '../../database/pi-action-receipts.js';
 import { boundedConfirmation } from '../action-outcome.js';
 import { safeProactiveNotificationBody, safeProactiveNotificationTitle } from '../../push/reply-notifications.js';
@@ -20,6 +20,8 @@ export class BrainCommsRefusal extends Error {
   }
 }
 
+export type BrainPushState = 'sent' | 'queued' | 'refused' | 'failed' | 'no_devices' | 'disabled' | 'existing';
+
 export interface BrainCommsOptions {
   readonly conversations: Pick<ConversationStore, 'getHistory' | 'getSession' | 'createSession' | 'addMessage'> & {
     readonly addProactiveMessage?: ConversationStore['addProactiveMessage'];
@@ -27,7 +29,10 @@ export interface BrainCommsOptions {
   readonly ownerObjectId: string;
   readonly pushEnabled?: boolean;
   /** The one push path of a finished chat message (iOS push, mirrored to the Watch by the phone). Called exactly once per message. */
-  readonly push: (message: { sessionId: string; messageId: string; text: string }) => void;
+  readonly push: (
+    message: { sessionId: string; messageId: string; text: string },
+    signal?: AbortSignal,
+  ) => void | Promise<Exclude<BrainPushState, 'disabled' | 'existing'> | void>;
   /** Tells an open app to refresh its chat history. */
   readonly announce: () => void;
   readonly now: () => Date;
@@ -43,17 +48,67 @@ export function safeActionConfirmation(action: {
   if (!shouldRedact(action.confirmation)) return action.confirmation;
   if (action.certainty === 'reported') return 'A connected service reported a change I asked for, but sensitive details were withheld and I could not verify it. Please check.';
   if (action.certainty === 'unconfirmed') return 'I tried to make a change for you but could not confirm it, and sensitive details were withheld. It may have happened, so please check.';
+  if (action.certainty === 'failed') return 'I tried to make a change for you, but it reported an error and sensitive details were withheld.';
   return 'I made a change for you, but sensitive details were withheld.';
+}
+
+export const RECENT_ACTION_WINDOW_MS = 24 * 60 * 60_000;
+
+export interface DeliveredActionSnapshot {
+  readonly certainty: PiActionCertainty;
+  readonly confirmation: string;
+  readonly createdAt: Date;
+}
+
+/**
+ * Reconciles wake action receipts before delivering them:
+ * Merges repeating identical `failed` receipts for the same tool (within the wake or continuing from a delivered receipt
+ * less than 24 hours old) so the owner is told once until the failure changes, recovers, or ages past 24 hours.
+ */
+export function reconcileWakeActions<T extends { readonly tool: string; readonly certainty: PiActionCertainty; readonly confirmation: string }>(
+  actions: readonly T[],
+  priorByTool?: ReadonlyMap<string, DeliveredActionSnapshot>,
+  now: Date = new Date(),
+): { readonly kept: T[]; readonly dropped: T[] } {
+  const seen = new Map<string, DeliveredActionSnapshot>();
+  if (priorByTool) {
+    for (const [tool, snapshot] of priorByTool) {
+      if (now.getTime() - snapshot.createdAt.getTime() < RECENT_ACTION_WINDOW_MS) {
+        seen.set(tool, snapshot);
+      }
+    }
+  }
+  const kept: T[] = [];
+  const dropped: T[] = [];
+  for (const action of actions) {
+    if (action.certainty === 'failed') {
+      const previous = seen.get(action.tool);
+      if (previous?.certainty === 'failed' && previous.confirmation === action.confirmation) {
+        dropped.push(action);
+        continue;
+      }
+    }
+    kept.push(action);
+    seen.set(action.tool, { certainty: action.certainty, confirmation: action.confirmation, createdAt: now });
+  }
+  return { kept, dropped };
 }
 
 type ActionReceiptLine = { readonly confirmation: string; readonly certainty: PiActionCertainty };
 
-/** The chat text of a group of receipts. Only a confirmed result is "done"; anything else is shown as a thing to check, in its own line and in the lead sentence. */
+/**
+ * The chat text of a group of receipts. One change is its line alone, since the line already says whether it is done or to be checked.
+ * Several are a short lead and one bullet each. Only a confirmed result is "done"; anything else says so in its own line.
+ */
 export function actionReceiptText(actions: readonly ActionReceiptLine[]): string {
+  const lines = actions.map(action => boundedConfirmation(safeActionConfirmation(action)));
+  if (lines.length === 1) return lines[0]!;
   const prefix = actions.every(action => action.certainty === 'confirmed')
-    ? 'I made these changes on my own during a background check:\n'
-    : 'Here is what I did on my own during a background check. I could not confirm everything, so please check the lines that say so:\n';
-  return `${prefix}${actions.map(action => `• ${boundedConfirmation(safeActionConfirmation(action))}`).join('\n')}`;
+    ? 'What I changed on my own:'
+    : actions.some(action => action.certainty === 'unconfirmed' || action.certainty === 'reported')
+      ? 'What I did on my own. Please check the lines that say I could not confirm them:'
+      : 'What I tried on my own:';
+  return `${prefix}\n${lines.map(line => `• ${line}`).join('\n')}`;
 }
 
 /**
@@ -89,8 +144,12 @@ export interface BrainCommsSend {
   readonly actionClaimToken?: string;
   /** A durable-action receipt is mandatory and idempotent per wake, so it is not blocked by the digest quota or counted in it. */
   readonly actionReceipt?: boolean;
+  /** A server notice keyed by the resume event. It still counts toward the daily limit. */
+  readonly unfinishedAction?: boolean;
   /** The message is always stored. `push: false` sends no push; otherwise the push is queued at once, at any hour. */
   readonly delivery?: { readonly push: boolean };
+  /** What the message asks of Dan, recorded on the run so a wake's messages can be counted by it (#2412). */
+  readonly needs?: MessageNeed;
 }
 
 /**
@@ -103,7 +162,7 @@ export function createBrainComms(options: BrainCommsOptions) {
   // Admission (the daily count and the repeat check) and recording must not interleave, or parallel sends would all pass.
   let admission: Promise<unknown> = Promise.resolve();
   async function admit(input: BrainCommsSend, run: PiBrainRun, signal: AbortSignal): Promise<{
-    messageId: string; sessionId: string; delivery: 'queued' | 'disabled' | 'existing';
+    messageId: string; sessionId: string; delivery: BrainPushState;
   }> {
     const at = options.now();
     const text = input.text.trim();
@@ -117,12 +176,23 @@ export function createBrainComms(options: BrainCommsOptions) {
     const watchFinding = /^x-watch-finding:[0-9a-f]{32}$/u.test(run.runId);
     // A receipt message is identified by its run and exact action set: a retry reuses it, a later group of the same run is a new message.
     const actionSet = [...new Set((input.actionIds ?? []).map(id => id.toLowerCase()))].sort().join(',');
-    const textHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : text);
+    const messageHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : text);
     const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
       ...entry,
       origin: entry.origin ?? 'event',
       materialHash: entry.materialHash ?? null,
     }));
+    // Use the ordinary atomic run/hash receipt. A paraphrase next week still refers to the same uncertainty.
+    const subjects = evidence.map(entry => {
+      const basis = entry.ref ? run.basis?.get(entry.ref) : undefined;
+      return [entry.source, basis?.identity ?? entry.identity ?? entry.ref,
+        basis?.version ?? entry.materialHash ?? entry.ref] as const;
+    });
+    const main = subjects.find(([source]) => source === 'mail') ?? subjects[0];
+    const doubt = input.needs === 'unsure' && main?.[1] && !watchFinding && !input.actionIds?.length
+      ? createHash('sha256').update(JSON.stringify(['unsure', ...main])).digest('hex') : undefined;
+    const runId = doubt ? 'doubt:' + doubt.slice(0, 30) : run.runId;
+    const textHash = input.unfinishedAction ? hash('unfinished:' + run.runId) : doubt ?? messageHash;
     if (!options.conversations.addProactiveMessage) {
       throw new BrainCommsRefusal('The chat continuation ledger is unavailable, so nothing was sent.');
     }
@@ -135,8 +205,9 @@ export function createBrainComms(options: BrainCommsOptions) {
     if (!session) throw new BrainCommsRefusal('The chat session could not be found. Nothing was sent.');
     let message: Awaited<ReturnType<ConversationStore['addMessage']>>;
     let newlyStored: boolean;
+    let pushDeliveries: number | undefined;
     const pushAllowed = options.pushEnabled !== false && input.delivery?.push !== false;
-    let delivery: 'queued' | 'disabled' | 'existing' = pushAllowed ? 'queued' : 'disabled';
+    let delivery: BrainPushState = pushAllowed ? 'queued' : 'disabled';
     const baseNotificationEvidence: Readonly<Record<string, unknown>> | undefined =
       input.notificationEvidence ??
       (input.evidence !== undefined && !Array.isArray(input.evidence)
@@ -159,8 +230,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         model: 'pi',
         language: session.language,
         ownerObjectId: options.ownerObjectId,
-        runId: run.runId,
-        textHash,
+        runId, textHash,
         evidence,
         followUpIds: input.followUpIds ?? [],
         ...(input.actionIds?.length ? {
@@ -192,6 +262,7 @@ export function createBrainComms(options: BrainCommsOptions) {
       }
       message = atomic.message;
       newlyStored = atomic.status === 'stored';
+      if (atomic.status === 'stored') pushDeliveries = atomic.pushDeliveries;
       if (atomic.status === 'existing') delivery = 'existing';
     }
     if (!message) throw new BrainCommsRefusal('The chat could not store the message. Nothing was sent.');
@@ -199,17 +270,27 @@ export function createBrainComms(options: BrainCommsOptions) {
       const eventRefs = [...new Set(evidence.flatMap(entry =>
         entry.origin === 'event' && entry.ref ? [entry.ref] : []))];
       run.sent.push({ title: notificationTitle ?? null, text, messageId: message.id,
-        ...(eventRefs.length ? { eventRefs } : {}), ...(input.actionIds?.length ? { actionIds: [...input.actionIds] } : {}) });
+        ...(eventRefs.length ? { eventRefs } : {}), ...(input.actionIds?.length ? { actionIds: [...input.actionIds] } : {}),
+        ...(input.needs ? { needs: input.needs } : {}) });
       options.announce();
       if (pushAllowed) {
-        options.push({ sessionId: session.id, messageId: message.id, text });
+        if (pushDeliveries === 0) {
+          delivery = 'no_devices';
+        } else {
+          try {
+            const pushed = await options.push({ sessionId: session.id, messageId: message.id, text }, signal);
+            if (typeof pushed === 'string') delivery = pushed;
+          } catch {
+            delivery = 'failed';
+          }
+        }
       }
     }
     return { messageId: message.id, sessionId: session.id, delivery };
   }
   return {
     send(input: BrainCommsSend, run: PiBrainRun, signal: AbortSignal): Promise<{
-      messageId: string; sessionId: string; delivery: 'queued' | 'disabled' | 'existing';
+      messageId: string; sessionId: string; delivery: BrainPushState;
     }> {
       const turn = admission.then(() => admit(input, run, signal), () => admit(input, run, signal));
       admission = turn.catch(() => undefined);

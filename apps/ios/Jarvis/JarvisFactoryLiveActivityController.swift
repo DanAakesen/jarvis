@@ -317,12 +317,14 @@ final class JarvisFactoryLiveActivityController: ObservableObject {
 struct JarvisTaskActivityNotice: View {
     let language: JarvisAppLanguage
     @ObservedObject private var activity = JarvisFactoryLiveActivityController.shared
+    @Environment(\.jarvisHeaderSlot) private var slot
 
     var body: some View {
-        if let notice = activity.notice {
+        // Passive information: drawn with the title, not again in the bottom floating bar.
+        if slot != .bottom, let notice = activity.notice {
             VStack(alignment: .leading, spacing: 8) {
                 Text(JarvisFactoryLocalization.string(notice, language: language))
-                    .font(.callout)
+                    .font(JarvisFont.font(.bodySmall))
                 if notice == .liveActivitiesDisabled,
                    let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                     Link(

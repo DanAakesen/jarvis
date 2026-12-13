@@ -1,23 +1,6 @@
 import Foundation
 
-public enum JarvisTimeOfDay: String, CaseIterable, Sendable {
-    case morning, afternoon, evening
-
-    /// 05:00 to 11:59 is morning, 12:00 to 17:59 afternoon, anything else evening.
-    public init(hour: Int) {
-        switch hour {
-        case 5..<12: self = .morning
-        case 12..<18: self = .afternoon
-        default: self = .evening
-        }
-    }
-
-    public init(date: Date, calendar: Calendar = .current) {
-        self.init(hour: calendar.component(.hour, from: date))
-    }
-}
-
-/// A brief greeting with the next event and today’s tasks: key words (set in the accent colour) are marked with braces in the localized text.
+/// The Home brief's text split into plain and key segments; key words (its highlights) are set in the accent colour.
 public struct JarvisTodayGreeting: Equatable, Sendable {
     public struct Segment: Equatable, Sendable {
         public let text: String
@@ -44,69 +27,6 @@ public struct JarvisTodayGreeting: Equatable, Sendable {
             remaining = remaining[next.upperBound...]
         }
         return Self(segments: segments)
-    }
-
-    public static func make(
-        timeOfDay: JarvisTimeOfDay,
-        nextEvent: JarvisTodayCalendarEntry?,
-        tasksDueToday: Int,
-        stepsToday: Int? = nil,
-        workoutsThisWeek: Int? = nil,
-        language: JarvisAppLanguage,
-        calendar: Calendar = .current
-    ) -> JarvisTodayGreeting {
-        let opening: JarvisTodayLocalizationKey
-        switch timeOfDay {
-        case .morning: opening = .greetingMorning
-        case .afternoon: opening = .greetingAfternoon
-        case .evening: opening = .greetingEvening
-        }
-        var sentences = [JarvisTodayLocalization.string(opening, language: language)]
-        if let nextEvent {
-            sentences.append(JarvisTodayLocalization.string(
-                .greetingNextEvent,
-                stripBraces(nextEvent.title),
-                timeText(nextEvent.start, language: language, calendar: calendar),
-                language: language
-            ))
-        }
-        if tasksDueToday == 1 {
-            sentences.append(JarvisTodayLocalization.string(.greetingTaskOne, language: language))
-        } else if tasksDueToday > 1 {
-            sentences.append(JarvisTodayLocalization.string(.greetingTasks, count: tasksDueToday, language: language))
-        } else if nextEvent == nil {
-            sentences.append(JarvisTodayLocalization.string(.greetingClear, language: language))
-        }
-        return JarvisTodayGreeting(segments: parse(sentences.joined(separator: " ")))
-    }
-
-    static func stripBraces(_ value: String) -> String {
-        value.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: "")
-    }
-
-    /// Splits "a {b} c" into plain and key segments. An unbalanced brace is kept as text.
-    static func parse(_ text: String) -> [Segment] {
-        var segments: [Segment] = []
-        var buffer = ""
-        var inKey = false
-        func flush() {
-            if !buffer.isEmpty { segments.append(Segment(text: buffer, isKey: inKey)) }
-            buffer = ""
-        }
-        for character in text {
-            if character == "{" && !inKey {
-                flush()
-                inKey = true
-            } else if character == "}" && inKey {
-                flush()
-                inKey = false
-            } else {
-                buffer.append(character)
-            }
-        }
-        if inKey { buffer = "{" + buffer; inKey = false }
-        flush()
-        return segments
     }
 
     public static func timeText(_ date: Date, language: JarvisAppLanguage, calendar: Calendar = .current) -> String {

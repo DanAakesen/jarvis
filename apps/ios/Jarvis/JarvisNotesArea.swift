@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import JarvisCore
 import SwiftUI
@@ -36,12 +37,10 @@ enum JarvisNotesSheet: Identifiable {
 }
 
 enum JarvisNotesPendingDeletion: Identifiable {
-    case note(VaultNote, title: String)
     case task(VaultTask)
 
     var id: String {
         switch self {
-        case let .note(note, _): "note-\(note.path)"
         case let .task(task): "task-\(task.id)"
         }
     }
@@ -56,8 +55,10 @@ enum JarvisNotesReadSection: CaseIterable, Hashable, Sendable {
 /// State lives here; the page views, header and dock are in the `JarvisNotesArea+…` extensions.
 struct JarvisNotesArea: View {
     @Environment(\.jarvisTheme) var theme
+    @Environment(\.jarvisDesign) var design
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.dynamicTypeSize) var libraryTypeSize
+    @StateObject var keyboard = JarvisKeyboardObserver()
     let client: JarvisNotesClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -100,6 +101,10 @@ struct JarvisNotesArea: View {
     @State var sheet: JarvisNotesSheet?
     @State var reader: VaultNote?
     @State var readerPresented = false
+    @State var isSearchOpen = false
+    @State var toast: JarvisNotesToast?
+    @State var newNotePresented = false
+    @State var newNoteFolder = ""
     @State var openingNotePaths = Set<String>()
     @State var pendingTaskIDs = Set<String>()
     @State var pendingDeletion: JarvisNotesPendingDeletion?
@@ -110,6 +115,11 @@ struct JarvisNotesArea: View {
     @State var openingNoteRequest = UUID()
     @State var failedReads = Set<JarvisNotesReadSection>()
     @State var graphResetVersion = 0
+    /// Unsent note drafts on this phone, newest first, and the draft the open note page restores.
+    @State var noteDrafts: [JarvisDraftRecord] = []
+    @State var readerDraft: JarvisDraftRecord?
+    @State var newNoteDraft: JarvisDraftRecord?
+    @State var discardingDraft: JarvisDraftRecord?
 
     var copy: JarvisNotesCopy { JarvisNotesCopy(language: language) }
 
@@ -130,13 +140,15 @@ struct JarvisNotesArea: View {
                         .accessibilityHidden(isSearching && selectedTab != .graph)
                     if isSearching && selectedTab != .graph {
                         searchContent
+                            .jarvisTypeBoundary()
                             .background { JarvisScreenBackground() }
                     }
                 }
+                .overlay(alignment: .bottom) { toastOverlay }
+                .jarvisMotion(.base, value: toast?.id)
             },
             decorate: { page in
                 page
-                    .jarvisEdgeSwipeBack(isEnabled: canNavigateUp) { navigateUp() }
                     .jarvisSuccessFeedback($successConfirmation)
                     .environment(\.locale, language.locale)
             },
@@ -155,6 +167,11 @@ struct JarvisNotesArea: View {
             await search()
         }
         .task { await applyScreenshotState() }
+        .task(id: refreshVersion) { await resendDrafts() }
+        .onAppear { reloadDrafts() }
+        .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange).receive(on: DispatchQueue.main)) { _ in
+            reloadDrafts()
+        }
         .onDisappear {
             loadRequest = UUID()
             searchRequest = UUID()
@@ -163,16 +180,19 @@ struct JarvisNotesArea: View {
             directoryLoading = []
         }
         .sheet(item: $sheet) { presented in
-            sheetContent(presented)
+            sheetContent(presented).jarvisTypeBoundary()
         }
         .navigationDestination(isPresented: $readerPresented) {
             if let current = reader, let client {
-                JarvisNoteEditorSheet(client: client, copy: copy, mode: .edit(current), graph: graph) { refreshed in
-                    applyReadTitle(refreshed)
-                    reader = refreshed
-                    refreshVersion += 1
-                }
-                .id(current.path)
+                notePage(client: client, initial: current, startFolder: nil, draft: readerDraft)
+                    .id(current.path)
+                    .jarvisDockClearance()
+            }
+        }
+        .navigationDestination(isPresented: $newNotePresented) {
+            if let client {
+                notePage(client: client, initial: nil, startFolder: newNoteFolder, draft: newNoteDraft)
+                    .jarvisDockClearance()
             }
         }
         .confirmationDialog(
@@ -183,6 +203,15 @@ struct JarvisNotesArea: View {
             Button(copy.cancel, role: .cancel) {}
         } message: { item in
             Text(deletionMessage(item))
+        }
+        .confirmationDialog(
+            copy.discardChangesTitle, isPresented: Binding(get: { discardingDraft != nil }, set: { if !$0 { discardingDraft = nil } }),
+            titleVisibility: .visible, presenting: discardingDraft
+        ) { record in
+            Button(copy.discardChanges, role: .destructive) { discardDraft(record) }
+            Button(copy.cancel, role: .cancel) {}
+        } message: { _ in
+            Text(copy.discardChangesMessage)
         }
         .alert(copy.title, isPresented: $noticePresented) {
             Button(copy.ok, role: .cancel) { notice = nil }
@@ -259,19 +288,12 @@ struct JarvisNotesArea: View {
 
     // MARK: Deletion
 
-    private var deletionTitle: String {
-        if case .task = pendingDeletion { return copy[.deleteTaskTitle] }
-        return copy[.deleteNoteTitle]
-    }
+    private var deletionTitle: String { copy[.deleteTaskTitle] }
 
-    private func deletionAction(_ item: JarvisNotesPendingDeletion) -> String {
-        if case .task = item { return copy[.deleteTask] }
-        return copy[.deleteNote]
-    }
+    private func deletionAction(_ item: JarvisNotesPendingDeletion) -> String { copy[.deleteTask] }
 
     private func deletionMessage(_ item: JarvisNotesPendingDeletion) -> String {
         switch item {
-        case let .note(_, title): "\(title)\n\(copy[.deleteNoteMessage])"
         case let .task(task): "\(JarvisTaskTitle.plain(task.text))\n\(copy[.deleteTaskMessage])"
         }
     }
@@ -624,14 +646,55 @@ struct JarvisNotesArea: View {
             let note = try await client.readNote(path: path)
             guard !Task.isCancelled, openingNoteRequest == request else { return }
             applyReadTitle(note)
+            readerDraft = JarvisDraftStore.shared.read(.note, key: path)
             reader = note
             readerPresented = true
         } catch {
             guard !Task.isCancelled, openingNoteRequest == request else { return }
+            if let draft = JarvisDraftStore.shared.read(.note, key: path), !draft.isNew,
+               let saved = draft.body(JarvisNoteDraftBody.self) {
+                // The server cannot be read, but the owner's unsaved text is on this phone: open that.
+                readerDraft = draft
+                reader = VaultNote(path: path, content: saved.baseContent ?? saved.content, sha: draft.baseVersion ?? "", url: "")
+                readerPresented = true
+                return
+            }
             signInUnavailable = authorizationUnavailable(error)
             notice = message(for: error)
             noticePresented = true
         }
+    }
+
+    // MARK: Drafts
+
+    func reloadDrafts() {
+        noteDrafts = JarvisDraftStore.shared.all(.note)
+    }
+
+    /// Sends what earlier visits could not. Drafts an open page holds are left to that page, and a draft whose note
+    /// changed on the server stays for the owner to resolve.
+    func resendDrafts() async {
+        guard let client, !JarvisDraftStore.shared.all(.note).isEmpty else { return }
+        if await JarvisNoteDraftResender(transport: client).resendAll() > 0 {
+            await JarvisAppCache.invalidateAll(.notes)
+            refreshVersion += 1
+        }
+        reloadDrafts()
+    }
+
+    func openDraft(_ record: JarvisDraftRecord) {
+        if record.isNew {
+            newNoteFolder = record.body(JarvisNoteDraftBody.self)?.folder ?? ""
+            newNoteDraft = record
+            newNotePresented = true
+        } else {
+            Task { await openNote(path: record.key) }
+        }
+    }
+
+    func discardDraft(_ record: JarvisDraftRecord) {
+        JarvisDraftStore.shared.remove(record.kind, key: record.key)
+        reloadDrafts()
     }
 
     func setPinned(_ path: String, pinned: Bool) async {
@@ -656,6 +719,8 @@ struct JarvisNotesArea: View {
     }
 
     func noteDeleted(_ path: String) async {
+        // An unsent edit of a note that is gone has nothing left to be applied to.
+        JarvisDraftStore.shared.remove(.note, key: path)
         await JarvisAppCache.removeDeletedNote(path: path, client: client)
         pinnedSummaries.removeValue(forKey: path)
         for directory in Array(directoryNotes.keys) {
@@ -664,41 +729,10 @@ struct JarvisNotesArea: View {
         refreshVersion += 1
     }
 
-    /// Delete reads the note's current version first, then waits for the owner's confirmation.
-    func requestDeleteNote(path: String, title: String) async {
-        guard let client, !openingNotePaths.contains(path) else { return }
-        openingNotePaths.insert(path)
-        defer { _ = openingNotePaths.remove(path) }
-        do {
-            let note = try await client.readNote(path: path)
-            pendingDeletion = .note(note, title: title)
-        } catch {
-            guard !Task.isCancelled else { return }
-            notice = message(for: error)
-            noticePresented = true
-        }
-    }
-
     @MainActor
     func confirmDeletion(_ item: JarvisNotesPendingDeletion) async {
         guard let client else { return }
         switch item {
-        case let .note(note, _):
-            guard openingNotePaths.insert(note.path).inserted else { return }
-            defer { _ = openingNotePaths.remove(note.path) }
-            do {
-                try await client.deleteNote(path: note.path, sha: note.sha)
-                successConfirmation = JarvisSuccessConfirmation(message: copy[.noteDeleted])
-                await noteDeleted(note.path)
-            } catch JarvisNotesClientError.noteConflict {
-                notice = copy[.deleteChanged]
-                noticePresented = true
-                refreshVersion += 1
-            } catch {
-                notice = copy.message(for: error)
-                noticePresented = true
-                refreshVersion += 1
-            }
         case let .task(task):
             guard pendingTaskIDs.insert(task.id).inserted else { return }
             defer { _ = pendingTaskIDs.remove(task.id) }

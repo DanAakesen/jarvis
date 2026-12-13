@@ -1,0 +1,329 @@
+import JarvisCore
+import SwiftUI
+
+// Buttons that sit on a picture (ScreenPhoneCamera, ScreenPhoneLiveVideo): the round and pill buttons on the
+// camera screen, the shutter, and the small round buttons on the live video. Every colour is a palette token, every
+// number is below. They live here, outside the shared design layer, until they are proposed for it.
+
+enum JarvisPictureMetrics {
+    /// `surfaceRaised` at this opacity with a 1 pt `lineStrong` ring: the ground of a button on the camera screen.
+    static let groundOpacity = 0.82
+    static let litFillOpacity = 0.16
+    static let litRingOpacity = 0.65
+    static let ringWidth: CGFloat = 1
+    static let disabledOpacity = 0.4
+
+    static let roundDiameter: CGFloat = 52
+    static let pillHeight: CGFloat = 52
+    static let pillPaddingX: CGFloat = 20
+    static let iconSize: CGFloat = 20
+    static let labelSize: CGFloat = 16
+    static let pillGap: CGFloat = 8
+    /// The 44 pt pills of the upper row (flash) and the lens segments.
+    static let compactHeight: CGFloat = 44
+    static let compactLabelSize: CGFloat = 15
+    static let compactPaddingX: CGFloat = 16
+    static let segmentInset: CGFloat = 4
+    static let segmentPaddingX: CGFloat = 14
+
+    static let messageIcon: CGFloat = 34
+    static let messageTitle: CGFloat = 16
+    static let messageBody: CGFloat = 13
+    static let messageGap: CGFloat = 6
+    static let messageInset: CGFloat = 30
+
+    static let shutterDiameter: CGFloat = 76
+    static let shutterRing: CGFloat = 3
+    static let shutterInset: CGFloat = 7
+    static let shutterPressedScale: CGFloat = 0.9
+
+    /// The round and pill buttons that lie on the live video: `page` at this opacity, 36 pt high.
+    static let onVideoGroundOpacity = 0.78
+    static let onVideoHeight: CGFloat = 36
+    static let onVideoIcon: CGFloat = 17
+    static let onVideoLabel: CGFloat = 13
+    static let onVideoPillPaddingX: CGFloat = 14
+    static let touchTarget: CGFloat = 44
+}
+
+extension View {
+    /// The ground of a button on a picture. A lit button gets an accent tint and a 65% accent ring.
+    func jarvisPictureGround<S: InsettableShape>(_ shape: S, isLit: Bool = false) -> some View {
+        modifier(JarvisPictureGround(shape: shape, isLit: isLit))
+    }
+}
+
+private struct JarvisPictureGround<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let isLit: Bool
+    @Environment(\.jarvisDesign) private var design
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                shape.fill(design.palette.surfaceRaised.opacity(JarvisPictureMetrics.groundOpacity))
+                    .overlay { if isLit { shape.fill(design.palette.accent.opacity(JarvisPictureMetrics.litFillOpacity)) } }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    isLit ? design.palette.accent.opacity(JarvisPictureMetrics.litRingOpacity) : design.palette.lineStrong,
+                    lineWidth: JarvisPictureMetrics.ringWidth
+                )
+            }
+            .jarvisMotion(.fast, value: isLit)
+    }
+}
+
+/// A 52 pt round button on the camera picture.
+struct JarvisPictureRoundButton: View {
+    let title: String
+    let systemImage: String
+    var identifier = ""
+    var isEnabled = true
+    let action: () -> Void
+
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        Button(action: action) {
+            JarvisIcon(systemName: systemImage)
+                .font(JarvisFont.font(size: JarvisPictureMetrics.iconSize, weight: .medium))
+                .foregroundStyle(design.palette.ink)
+                .frame(width: JarvisPictureMetrics.roundDiameter, height: JarvisPictureMetrics.roundDiameter)
+                .jarvisPictureGround(Circle())
+        }
+        .buttonStyle(JarvisPressableRowButtonStyle())
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : JarvisPictureMetrics.disabledOpacity)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// A pill on the camera picture. `.primary` is the one accent action of a screen; `.neutral` is the page ground.
+struct JarvisPicturePillButton: View {
+    enum Emphasis { case neutral, primary }
+
+    let title: String
+    var systemImage: String?
+    var emphasis: Emphasis = .neutral
+    /// A lit pill shows a state that is on (the flash set to On).
+    var isLit = false
+    var identifier = ""
+    var isWide = false
+    var isCompact = false
+    var accessibilityTitle: String?
+    var isEnabled = true
+    let action: () -> Void
+
+    @Environment(\.jarvisDesign) private var design
+
+    private var foreground: Color {
+        switch emphasis {
+        case .neutral: isLit ? design.palette.accentInk : design.palette.ink
+        case .primary: design.palette.onAccent
+        }
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: JarvisPictureMetrics.pillGap) {
+                if let systemImage {
+                    JarvisIcon(systemName: systemImage)
+                }
+                Text(title)
+            }
+            .font(JarvisFont.font(
+                size: isCompact ? JarvisPictureMetrics.compactLabelSize : JarvisPictureMetrics.labelSize,
+                weight: .medium
+            ))
+            .foregroundStyle(foreground)
+            .padding(.horizontal, isCompact ? JarvisPictureMetrics.compactPaddingX : JarvisPictureMetrics.pillPaddingX)
+            .frame(maxWidth: isWide ? .infinity : nil)
+            .frame(height: isCompact ? JarvisPictureMetrics.compactHeight : JarvisPictureMetrics.pillHeight)
+            .background {
+                if emphasis == .primary {
+                    Capsule().fill(design.palette.accent)
+                }
+            }
+            .modifier(JarvisPictureGroundIfNeutral(isNeutral: emphasis == .neutral, isLit: isLit))
+        }
+        .buttonStyle(JarvisPressableRowButtonStyle())
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : JarvisPictureMetrics.disabledOpacity)
+        .accessibilityLabel(accessibilityTitle ?? title)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+private struct JarvisPictureGroundIfNeutral: ViewModifier {
+    let isNeutral: Bool
+    let isLit: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isNeutral {
+            content.jarvisPictureGround(Capsule(), isLit: isLit)
+        } else {
+            content
+        }
+    }
+}
+
+/// The shutter: a white ring and a white disc, white in every theme. The disc shrinks to 90% while it is pressed.
+struct JarvisCameraShutter: View {
+    let title: String
+    var identifier = ""
+    var isEnabled = true
+    let action: () -> Void
+
+    @GestureState private var isPressed = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle().strokeBorder(Color.white, lineWidth: JarvisPictureMetrics.shutterRing)
+                Circle()
+                    .fill(Color.white)
+                    .padding(JarvisPictureMetrics.shutterInset)
+                    .scaleEffect(isPressed ? JarvisPictureMetrics.shutterPressedScale : 1)
+                    .jarvisAnimation(.easeOut(duration: 0.12), value: isPressed)
+            }
+            .frame(width: JarvisPictureMetrics.shutterDiameter, height: JarvisPictureMetrics.shutterDiameter)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(DragGesture(minimumDistance: 0).updating($isPressed) { _, state, _ in state = true })
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : JarvisPictureMetrics.disabledOpacity)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// The lens choice of the camera screen: only the lenses the phone has, the chosen one on `fillSelected`.
+struct JarvisLensSegments: View {
+    struct Item: Identifiable, Equatable {
+        let id: String
+        let label: String
+    }
+
+    let items: [Item]
+    let selectedID: String
+    let accessibilityTitle: String
+    let onSelect: (String) -> Void
+
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(items) { item in
+                let isSelected = item.id == selectedID
+                Button { onSelect(item.id) } label: {
+                    Text(item.label)
+                        .font(JarvisFont.font(size: JarvisPictureMetrics.compactLabelSize, weight: .medium))
+                        .foregroundStyle(isSelected ? design.palette.ink : design.palette.inkMuted)
+                        .padding(.horizontal, JarvisPictureMetrics.segmentPaddingX)
+                        .frame(minWidth: JarvisPictureMetrics.compactHeight - 2 * JarvisPictureMetrics.segmentInset)
+                        .frame(height: JarvisPictureMetrics.compactHeight - 2 * JarvisPictureMetrics.segmentInset)
+                        .background {
+                            if isSelected { Capsule().fill(design.palette.fillSelected) }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(JarvisPressableRowButtonStyle())
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(JarvisPictureMetrics.segmentInset)
+        .jarvisPictureGround(Capsule())
+        .jarvisMotion(.fast, value: selectedID)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityTitle)
+    }
+}
+
+/// The centred message of a picture that is not there: an icon, a title and a line of explanation.
+struct JarvisPictureMessage: View {
+    let systemImage: String
+    let title: String
+    var message: String?
+
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        VStack(spacing: JarvisPictureMetrics.messageGap) {
+            JarvisIcon(systemName: systemImage)
+                .font(JarvisFont.font(size: JarvisPictureMetrics.messageIcon))
+                .foregroundStyle(design.palette.inkFaint)
+            Text(title)
+                .font(JarvisFont.font(size: JarvisPictureMetrics.messageTitle, weight: .semibold))
+                .foregroundStyle(design.palette.ink)
+            if let message {
+                Text(message)
+                    .font(JarvisFont.font(size: JarvisPictureMetrics.messageBody))
+                    .foregroundStyle(design.palette.inkMuted)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, JarvisPictureMetrics.messageInset)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A small round button on the live video: 36 pt of `page` at 78%, inside a 44 pt touch area.
+struct JarvisVideoRoundButton: View {
+    let title: String
+    let systemImage: String
+    var diameter = JarvisPictureMetrics.onVideoHeight
+    var iconSize = JarvisPictureMetrics.onVideoIcon
+    var identifier = ""
+    let action: () -> Void
+
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        Button(action: action) {
+            JarvisIcon(systemName: systemImage)
+                .font(JarvisFont.font(size: iconSize, weight: .medium))
+                .foregroundStyle(design.palette.ink)
+                .frame(width: diameter, height: diameter)
+                .background(design.palette.page.opacity(JarvisPictureMetrics.onVideoGroundOpacity), in: Circle())
+                .frame(width: JarvisPictureMetrics.touchTarget, height: JarvisPictureMetrics.touchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(JarvisPressableRowButtonStyle())
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// A pill with words on the live video ("Smaller", "Stop camera"): 36 pt high, in a 44 pt touch area.
+struct JarvisVideoPillButton: View {
+    let title: String
+    let systemImage: String
+    var identifier = ""
+    let action: () -> Void
+
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: JarvisPictureMetrics.pillGap) {
+                JarvisIcon(systemName: systemImage)
+                    .font(JarvisFont.font(size: JarvisPictureMetrics.onVideoIcon, weight: .medium))
+                Text(title)
+                    .font(JarvisFont.font(size: JarvisPictureMetrics.onVideoLabel, weight: .medium))
+            }
+            .foregroundStyle(design.palette.ink)
+            .padding(.horizontal, JarvisPictureMetrics.onVideoPillPaddingX)
+            .frame(height: JarvisPictureMetrics.onVideoHeight)
+            .background(design.palette.page.opacity(JarvisPictureMetrics.onVideoGroundOpacity), in: Capsule())
+            .frame(minHeight: JarvisPictureMetrics.touchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(JarvisPressableRowButtonStyle())
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
+    }
+}

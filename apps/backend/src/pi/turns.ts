@@ -15,8 +15,27 @@ import type { PiActionCertainty } from '../database/pi-action-receipts.js';
  * message and session server-side; nothing the model sends can change either. A grant ends with its turn, so a
  * reference replayed later, forged, or lifted from another session resolves to nothing.
  */
+/** What a message from a wake asks of Dan, as `message_dan` declares it (#2412): a decision, an action, or PI was unsure whether to act. */
+export const messageNeeds = ['decision', 'action', 'unsure'] as const;
+export type MessageNeed = (typeof messageNeeds)[number];
+
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
+  readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
+  readonly reviewWatches?: boolean;
+  readonly mailContext?: boolean;
+  taskConflicts?: Map<string, { source: string; complete: () => Promise<string> }>;
+  reconciledHandles?: Set<string>;
+  readonly watchChanges?: readonly import('../proactive/events/types.js').QueuedEvent[];
+  basis?: Map<string, import('./watch/picture.js').Basis>;
+  readChanges?: Map<string, string>;
+  stoppedChanges?: Set<string>;
+  /** An action or notice still due for a particular change. */
+  incomplete?: Set<string>;
+  reported?: Set<string>;
+  previouslyTold?: Set<string>;
+  uncertain?: Set<string>;
+  derived?: Set<string>;
   readonly runId: string;
   /** Chat messages sent to Dan in this run. */
   readonly sent: {
@@ -26,11 +45,25 @@ export interface PiBrainRun {
     readonly eventRefs?: readonly string[];
     /** Server-created durable-action receipts included in this message. */
     readonly actionIds?: readonly string[];
+    /** What the message asks of Dan, when `message_dan` declared it. */
+    readonly needs?: MessageNeed;
   }[];
   /** Durable actions made by this wake; confirmations come from tool handlers, never model text. */
-  actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: PiActionCertainty; readonly receiptPersisted?: boolean }[];
+  actions?: {
+    readonly id: string;
+    readonly tool: string;
+    readonly confirmation: string;
+    readonly certainty: PiActionCertainty;
+    readonly receiptPersisted?: boolean;
+    readonly eventRef?: string;
+    readonly jobKey?: string;
+    /** Replay key for the call that opened this receipt, used to reconcile retries of an unconfirmed wake write. */
+    readonly asked?: string;
+  }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
+  /** Wake event IDs delivered to the owner's Inbox only without a Chat message (for example an Inbox-only X watch finding). */
+  inboxEventIds?: string[];
   /** Standing watches this run recorded a look at. */
   readonly looked: string[];
   /** Server-derived wake and fresh-state evidence the background tools may cite. */
@@ -38,6 +71,10 @@ export interface PiBrainRun {
   /** Why the latest `message_dan` call was refused, as its hold reason and the refusal code; both are cleared when a later call succeeds. */
   outreachHeld?: OutreachHoldReason;
   holdCode?: OutreachRefusalCode;
+  /** The wake's event IDs the latest refused call was about (named, cited by tuple or cited by the server); empty when it named none. */
+  heldEventIds?: string[];
+  /** Every wake event a refused call was about, with the code that held it, kept across the wake's calls; a later refusal PI cannot correct drops it. */
+  heldEvents?: Record<string, OutreachRefusalCode>;
   /** Every refusal code of this wake in order, kept for the run log after a retry has cleared the hold. */
   refusalCodes?: OutreachRefusalCode[];
   /**
@@ -112,7 +149,7 @@ export interface PiTurnGrant {
   /** What each tool this turn actually ran returned, recorded by the MCP server itself, never taken from model text. */
   readonly results: { readonly tool: string; readonly outcome: 'ok' | 'refused' | 'error' }[];
   /** Owner-facing confirmations from the dispatcher, once per actual call, for a reply the model could not finish. */
-  readonly receipts: { readonly confirmation: string; readonly action: boolean }[];
+  readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean }[];
   /** Bridge calls which might have changed something but did not return a trusted, local confirmation. */
   readonly remote: { unverified: number };
   /** Content-free diagnostics from the latest completed discovery and from authenticated Azure call attempts. */

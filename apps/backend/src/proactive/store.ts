@@ -66,6 +66,8 @@ export type FeedbackGuard = Pick<Item, 'state' | 'snoozedUntil' | 'feedback' | '
 export interface FindingInput {
   /** Set by the reminder ticker for an occurrence that is due for delivery. */
   shareReminderInChat?: true;
+  /** The Chat line in place of `Reminder: <title>`; an event alert that was not delivered says so (#2413). */
+  reminderChatText?: string;
   dedupeKey: string;
   /** Reuse a pre-upgrade Inbox card whose key ended in its Copenhagen review date. */
   adoptDatedInboxKey?: true;
@@ -103,6 +105,7 @@ export interface ProactiveItemsStore {
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
   upsertFinding(input: FindingInput, guard?: FindingWriteGuard): Promise<Item>;
   markTodoAdded(itemIds: readonly string[]): Promise<void>;
+  renameEvidenceTaskPaths?(moves: readonly { readonly from: string; readonly to: string }[]): Promise<number>;
 }
 export interface ProactiveRunsStore {
   claim(input: { trigger: RunSummary['trigger']; slot: string | null; now: Date }): Promise<{ run: RunSummary; generation: number } | null>;
@@ -116,7 +119,7 @@ export interface ProactiveRunsStore {
 }
 export interface ProactiveSourceStatusStore {
   list(): Promise<SourceStatus[]>;
-  upsert(status: SourceStatus): Promise<void>;
+  upsert(status: SourceStatus, xStreamHolder?: string): Promise<void>;
 }
 export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal';
 export interface ProactiveSpendStore {
@@ -129,6 +132,11 @@ export interface ProactiveSpendStore {
   monthTotal(month: string): Promise<number>;
   /** The part of the month's spend that one kind accounts for. */
   monthTotalOfKind(month: string, kind: ProactiveSpendKind): Promise<number>;
+  /**
+   * The figures the daily allowance needs: everything spent in the month before `dayStart`, and what wakes and scoring spent
+   * since then. Rehearsal spend counts toward the month but not toward the day.
+   */
+  dayTotals(month: string, dayStart: Date): Promise<{ readonly beforeDay: number; readonly day: number }>;
 }
 export interface ProactiveStore {
   settings: ProactiveSettingsStore;
@@ -173,7 +181,7 @@ export function createMemoryProactiveStore(
   const materials = new Map<string, string>();
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
-  const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind }[] = [];
+  const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date }[] = [];
   // Mirrors the SQL row mapper: a stored allowance above the contract maximum is read as the maximum.
   const clamped = (): ProactiveSettings => ({
     ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
@@ -353,6 +361,25 @@ export function createMemoryProactiveStore(
           if (item) items.set(id.toLowerCase(), { ...item, todoAdded: true });
         }
       },
+      async renameEvidenceTaskPaths(moves) {
+        if (moves.length === 0) return 0;
+        const byFrom = new Map(moves.map(({ from, to }) => [from, to]));
+        let updated = 0;
+        for (const [id, item] of items) {
+          let changed = false;
+          const evidence = item.evidence.map((entry) => {
+            const nextPath = entry.task ? byFrom.get(entry.task.path) : undefined;
+            if (!nextPath || nextPath === entry.task?.path) return entry;
+            changed = true;
+            return { ...entry, task: { ...entry.task!, path: nextPath } };
+          });
+          if (changed) {
+            items.set(id, { ...item, evidence });
+            updated += 1;
+          }
+        }
+        return updated;
+      },
     },
     runs: {
       async claim({ trigger, slot, now }) {
@@ -449,12 +476,23 @@ export function createMemoryProactiveStore(
     spend: {
       async record(input) {
         if (spend.some((entry) => entry.runId === input.runId)) return;
-        spend.push({ month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId, kind: input.kind ?? 'turn' });
+        spend.push({
+          month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId, kind: input.kind ?? 'turn',
+          createdAt: new Date(input.createdAt),
+        });
       },
       async monthTotal(month) { return spend.filter((entry) => entry.month === month).reduce((total, entry) => total + entry.estimatedDkk, 0); },
       async monthTotalOfKind(month, kind) {
         return spend.filter((entry) => entry.month === month && entry.kind === kind)
           .reduce((total, entry) => total + entry.estimatedDkk, 0);
+      },
+      async dayTotals(month, dayStart) {
+        const inMonth = spend.filter((entry) => entry.month === month);
+        const sum = (entries: typeof spend) => entries.reduce((total, entry) => total + entry.estimatedDkk, 0);
+        return {
+          beforeDay: sum(inMonth.filter((entry) => entry.createdAt < dayStart)),
+          day: sum(inMonth.filter((entry) => entry.createdAt >= dayStart && entry.kind !== 'rehearsal')),
+        };
       },
     },
     priorities: createMemoryPriorityPolicyStore(),

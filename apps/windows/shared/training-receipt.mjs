@@ -5,6 +5,8 @@ export function confirmedTraining(entry, fields, id){
   return Object.entries(fields).every(([key,value])=>{
     if(key==="idempotencyKey")return true; // Not returned by the training API.
     if(key==="startedAt"||key==="performedAt")return Date.parse(entry[key])===Date.parse(value);
+    // Muscle groups come back in the server's own order.
+    if(Array.isArray(value))return Array.isArray(entry[key])&&entry[key].length===value.length&&value.every(item=>entry[key].includes(item));
     return entry[key]===value;
   });
 }

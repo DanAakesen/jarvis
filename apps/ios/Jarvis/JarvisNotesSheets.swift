@@ -64,7 +64,7 @@ struct JarvisFolderChooserSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(copy[.chooseFolder]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(copy[.chooseFolder]).font(JarvisFont.font(.title, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.cancel) { dismiss() }
             }
@@ -91,9 +91,9 @@ struct JarvisFolderChooserSheet: View {
             }
             .accessibilityIdentifier("folders.list")
             if let folderError {
-                Text(folderError).font(.footnote).foregroundStyle(JarvisStatusRole.failure.color)
+                Text(folderError).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisStatusRole.failure.color)
             } else if stagedFolders.contains(selection) {
-                Text(copy[.folderStagedNote]).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                Text(copy[.folderStagedNote]).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             }
             JarvisThemeHStack(spacing: .medium) {
                 if allowsNewFolder {
@@ -144,7 +144,7 @@ struct JarvisFolderChooserSheet: View {
                     JarvisIcon(row.path.isEmpty ? .trayFull : .folder)
                         .foregroundStyle(JarvisPalette.shared.primaryColor)
                         .accessibilityHidden(true)
-                    Text(row.name).font(.body).foregroundStyle(JarvisTextTone.primary.style)
+                    Text(row.name).font(JarvisFont.font(.body)).foregroundStyle(JarvisTextTone.primary.style)
                     Spacer(minLength: 0)
                     if isSelected {
                         JarvisIcon(.checkmark).foregroundStyle(JarvisPalette.shared.primaryColor).accessibilityHidden(true)
@@ -232,7 +232,7 @@ struct JarvisNewFolderSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(copy.newFolderTitle).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(copy.newFolderTitle).font(JarvisFont.font(.title, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.cancel, action: onClose)
             }
@@ -251,7 +251,7 @@ struct JarvisNewFolderSheet: View {
                 .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
                 .accessibilityIdentifier("newfolder.name")
             Text(problem ?? copy[.folderStagedNote])
-                .font(.footnote)
+                .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(problem == nil ? Color.secondary : JarvisStatusRole.failure.color)
             Spacer(minLength: 0)
             JarvisLabelledButton(
@@ -317,7 +317,7 @@ struct JarvisReorderSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(title).font(JarvisFont.font(.title, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.done, action: onClose)
             }
@@ -325,8 +325,8 @@ struct JarvisReorderSheet: View {
                 ForEach(order, id: \.self) { path in
                     if let item = item(path) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title).font(.headline)
-                            if !item.location.isEmpty { Text(item.location).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
+                            Text(item.title).font(JarvisFont.font(.heading))
+                            if !item.location.isEmpty { Text(item.location).font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style) }
                         }
                         .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
                         .listRowBackground(JarvisGlassRowBackground())

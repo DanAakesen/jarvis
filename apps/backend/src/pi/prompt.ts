@@ -43,10 +43,14 @@ export function formatTurn(input: PiTurnText): string {
   ].join('\n');
 }
 
+/**
+ * The warm-up shares the owner's conversation, and a cancelled one stays there unanswered, right before Dan's next message. So it
+ * has the same shape as a turn: its own marker on the first line, context after it, and it says where Dan's turn reference will be.
+ */
 export function formatWarmup(input: { readonly context: string; readonly now: Date; readonly timeZone: string }): string {
   return [
-    input.context, '',
     `[Session start | ${formatLocalTime(input.now, input.timeZone)}]`,
-    'Session warm-up only. There is no owner message and no tool is needed. Reply with exactly: ready',
+    'Session warm-up only. This is not a message from Dan and carries no turn reference; no tool is needed. Each message from Dan starts with its own [Turn jt-... | local time] line. Reply with exactly: ready',
+    '', input.context,
   ].join('\n');
 }

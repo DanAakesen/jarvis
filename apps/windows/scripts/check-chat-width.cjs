@@ -52,7 +52,7 @@ void app.whenReady().then(async()=>{
    };
    const button=document.querySelector('[data-message="11"] [aria-label="Copy reply"]');
    button.scrollIntoView({block:"center"});
-   document.querySelector(".chat-messages").scrollTop+=190;
+   document.querySelector(".jv-chatscroll").scrollTop+=190;
    try{button.click();}finally{document.execCommand=original;}
    return text;
  });
@@ -62,34 +62,24 @@ void app.whenReady().then(async()=>{
  if(process.env.JARVIS_COPY_PREVIEW)require("node:fs").writeFileSync(process.env.JARVIS_COPY_PREVIEW,(await wc.capturePage()).toPNG());
  const measure=()=>run(()=>{
    const rect=s=>document.querySelector(s).getBoundingClientRect();
-   const feed=document.querySelector('.chat-messages'),form=rect('.chat-composer'),page=rect('.full-chat-main'),log=rect('.chat-messages');
-   return {rows:feed.querySelectorAll('.chat-turn').length,scroll:feed.scrollHeight>feed.clientHeight,page:Math.round(page.width),form:Math.round(form.width),gap:Math.round(page.right-log.right),overflow:feed.scrollWidth-feed.clientWidth,thumb:getComputedStyle(feed,"::-webkit-scrollbar").width};
+   const feed=document.querySelector('.jv-chatscroll'),form=rect('.jv-dock'),page=rect('.full-chat-main'),log=rect('.jv-chatscroll');
+   return {rows:feed.querySelectorAll('[data-message]').length,scroll:feed.scrollHeight>feed.clientHeight,page:Math.round(page.width),form:Math.round(form.width),gap:Math.round(page.right-log.right),overflow:feed.scrollWidth-feed.clientWidth,thread:Math.round(rect('.jv-thread').width),centre:Math.round(Math.abs((form.left+form.right)/2-(page.left+page.right)/2))};
  });
  for(const width of [900,1600,1920]){
    win.setContentSize(width,920);await delay(600);
    const dims=await measure();console.log(width,dims);
-   assert(dims.scroll&&dims.rows===14&&dims.form>Math.min(1438,dims.page*.85)&&dims.form<=1441&&dims.gap<=1&&dims.overflow<=1);
+   // The thread is one readable column and the dock floats at the bottom centre of the page.
+   assert(dims.scroll&&dims.rows===14&&dims.form<=600&&dims.form>=Math.min(600,dims.page-48)-1&&dims.thread<=720&&dims.centre<=1&&dims.gap<=1&&dims.overflow<=1);
    if(width===1600&&process.env.JARVIS_CHAT_PREVIEW){
-     await run(()=>{const feed=document.querySelector('.chat-messages');feed.scrollTop=feed.scrollHeight-feed.clientHeight-18;});
+     await run(()=>{const feed=document.querySelector('.jv-chatscroll');feed.scrollTop=feed.scrollHeight-feed.clientHeight-18;});
      await delay(180);
      require("node:fs").writeFileSync(process.env.JARVIS_CHAT_PREVIEW,(await wc.capturePage(await run(()=>{const {x,y,width,height}=document.querySelector('.full-chat-app').getBoundingClientRect();return {x:Math.round(x),y:Math.round(y),width:Math.round(width),height:Math.round(height)};}))).resize({width:1280}).toPNG());
    }
  }
- const position=await run(()=>{
-   const el=document.querySelector(".chat-messages"),box=el.getBoundingClientRect();
-   el.scrollTop=el.scrollHeight;
-   return {x:Math.round(box.right-4),y:Math.round(box.bottom-52),top:el.scrollTop};
- });
- await delay(180);
- const {x,y}=position;
- wc.sendInputEvent({type:"mouseMove",x,y});
- wc.sendInputEvent({type:"mouseDown",x,y,button:"left",clickCount:1});
- for(let i=1;i<=6;i++){wc.sendInputEvent({type:"mouseMove",x,y:y-i*12,modifiers:["leftButtonDown"]});await delay(20);}
- wc.sendInputEvent({type:"mouseUp",x,y:y-72,button:"left",clickCount:1});
- await delay(180);
- assert(await run(top=>document.querySelector(".chat-messages").scrollTop<top-40,position.top),"Thumb drag");
+ // The thread has no scrollbar; it scrolls behind the dock.
+ assert.equal(await run(()=>getComputedStyle(document.querySelector(".jv-chatscroll")).scrollbarWidth),"none");
  await click("Show side panel");await delay(600);
  const dims=await measure();console.log("split",dims);
- assert(dims.form<1440&&dims.form>=dims.page*.85&&dims.overflow<=1&&dims.gap<=1);
+ assert(dims.form<=600&&dims.centre<=1&&dims.overflow<=1&&dims.gap<=1);
  clearTimeout(deadline);win.destroy();app.exit(0);
 }).catch(error=>{console.error(error);app.exit(1)});

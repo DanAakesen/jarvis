@@ -2,280 +2,480 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
-private enum JarvisCalendarTimelineLayout {
-    static func eventCornerRadius(_ theme: JarvisSwiftUITheme) -> CGFloat {
-        5 * theme.radius.surface / JarvisSwiftUITheme.baseline.radius.surface
-    }
-    static let initialScrollHourCount: CGFloat = 10
-    static let hoursInDay = 24
-    static let viewportTrailingClearance: CGFloat = 61
-    static let dayGridTopInset: CGFloat = 6
-    static let hourLabelHeight: CGFloat = 12
-    static let columnRuleWidth: CGFloat = 0.5
-    static let timelineTrailingClearance: CGFloat = 15
-}
+/// The day view: a gutter of hours and `JarvisCalendarMetrics.spanDays` day columns from the model's first day, on the
+/// `JarvisCalendarMetrics.hourHeight` scale (#2455: five days, so each column is wide enough to read). Hold an empty
+/// slot to create, hold an event and drag to move it, tap an event to edit it in a box at the event. The all-day row
+/// uses the same gutter: its label sits where the hour labels sit, and its events span the day columns they cover.
+/// Every measure follows the number of days; nothing assumes seven.
+struct JarvisCalendarDays: View {
+    let model: JarvisCalendarModel
 
-/// Day and week share a scrollable clock. Week columns use the same hour scale as the day.
-struct JarvisCalendarTimeline: View {
+    @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
-    let days: [Date]
-    let events: [JarvisTodayCalendarEntry]
-    let calendar: Calendar
-    @Binding var selectedDay: Date
-    let onSelect: (JarvisTodayCalendarEntry) -> Void
-    let onMove: (JarvisTodayCalendarEntry, Date) -> Void
-
-    let onCreate: (Date) -> Void
-
-    @ScaledMetric private var hour: CGFloat = 40
-    private let gutter: CGFloat = 39
     @State private var dragging: String?
     @State private var shift = CGSize.zero
-    @State private var proposedStart: Date?
+    @State private var hold: Hold?
+    @State private var placed = false
+    @ScaledMetric(relativeTo: .caption) private var allDayLane = JarvisCalendarMetrics.minimumEventHeight
+    @ScaledMetric(relativeTo: .caption) private var gridTop = JarvisCalendarMetrics.gridTopInset
+    @ScaledMetric(relativeTo: .body) private var gutter = JarvisCalendarMetrics.gutterWidth
+
+    private struct Hold: Equatable {
+        let day: Date
+        let minutes: Int
+    }
 
     private struct Slot: Identifiable {
-        let event: JarvisTodayCalendarEntry
+        let entry: JarvisTodayCalendarEntry
         let start, end: CGFloat
         let lane: Int
         var lanes: Int
-        var id: String { event.id }
+        var id: String { entry.id }
     }
+
+    /// An all-day event across the days shown: the first and last day column it covers and its lane in the row.
+    private struct AllDaySpan: Identifiable {
+        let entry: JarvisTodayCalendarEntry
+        let first, last: Int
+        var lane = 0
+        var id: String { entry.id }
+    }
+
+    private var palette: JarvisDesignPalette { design.palette }
+    private var format: JarvisCalendarFormat { model.format }
+    private var days: [Date] { model.spanDays }
+    private var dayCount: CGFloat { CGFloat(max(1, days.count)) }
+    private var hour: CGFloat { JarvisCalendarMetrics.hourHeight }
+    private var gridHeight: CGFloat { 24 * hour }
 
     var body: some View {
-        if days.count > 1 {
+        VStack(spacing: 0) {
+            dayHeads
+            // All-day events take a row only while a day shown has one (#2455): no label and no empty row, so the
+            // hours keep the room. Paging to days with or without one shows or hides the row with the page's motion.
+            let spans = allDaySpans
+            if !spans.isEmpty {
+                allDayRow(spans)
+                    .jarvisTypeBoundary()
+                    .transition(.opacity)
+            }
+            JarvisDivider()
             GeometryReader { viewport in
-                ScrollView(.horizontal) {
-                    clockGrid.frame(width: max(viewport.size.width, gutter + CGFloat(days.count) * 84))
-                }
-            }.frame(height: JarvisCalendarTimelineLayout.initialScrollHourCount * hour + JarvisCalendarTimelineLayout.viewportTrailingClearance)
-        } else {
-            clockGrid
-        }
-    }
-
-    private var clockGrid: some View {
-        VStack(spacing: 3) {
-            if days.count > 1 {
-                HStack(spacing: 0) {
-                    Color.clear.frame(width: gutter)
-                    ForEach(days, id: \.self) { day in
-                        Button { selectedDay = day } label: {
-                            VStack(spacing: 0) {
-                                Text(day, format: .dateTime.weekday(.abbreviated))
-                                Text(day, format: .dateTime.day()).fontWeight(.semibold)
-                            }.font(.caption).frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
-                                .foregroundStyle(calendar.isDate(day, inSameDayAs: selectedDay) ? JarvisPalette.shared.primaryColor : .primary)
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                        .accessibilityAddTraits(calendar.isDate(day, inSameDayAs: selectedDay) ? .isSelected : [])
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        // The grid is erased at its boundary (#2454), so the day view's body type stays small.
+                        grid(width: viewport.size.width, viewport: viewport.size.height)
+                            .jarvisTypeBoundary()
+                    }
+                    .scrollIndicators(.hidden)
+                    // The day view's identifier sits on its scroll view, a container VoiceOver does not stop on, so
+                    // the day heads and events keep their own.
+                    .accessibilityIdentifier("calendar.days")
+                    .refreshable { await model.load() }
+                    .task(id: model.editor?.occurrence.id) {
+                        if let session = model.editor {
+                            // The grid gains its room for the box in this update; scroll once it has, and again
+                            // shortly after in case the first pass ran before the new height was laid out.
+                            let target = hourId(editorGeometry(session, viewport: viewport.size.height).hour)
+                            await Task.yield()
+                            proxy.scrollTo(target, anchor: .top)
+                            try? await Task.sleep(for: .milliseconds(120))
+                            if !Task.isCancelled { proxy.scrollTo(target, anchor: .top) }
+                        } else if !placed {
+                            proxy.scrollTo(hourId(JarvisCalendarMetrics.initialHour), anchor: .top)
+                        }
+                        placed = true
                     }
                 }
             }
-            allDayEvents
-            ScrollView(.vertical) {
-                GeometryReader { geo in
-                    let width = max(1, (geo.size.width - gutter) / CGFloat(days.count))
-                    ZStack(alignment: .topLeading) {
-                        if days.count > 1 {
-                            Path { path in
-                                for column in 1..<days.count {
-                                    let x = gutter + CGFloat(column) * width
-                                    path.move(to: CGPoint(x: x, y: JarvisCalendarTimelineLayout.dayGridTopInset))
-                                    path.addLine(to: CGPoint(x: x, y: JarvisCalendarTimelineLayout.dayGridTopInset + CGFloat(JarvisCalendarTimelineLayout.hoursInDay) * hour))
-                                }
-                            }
-                            .stroke(.secondary.opacity(0.22), lineWidth: JarvisCalendarTimelineLayout.columnRuleWidth)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                        }
-                        ForEach(0...JarvisCalendarTimelineLayout.hoursInDay, id: \.self) { index in
-                            HStack(spacing: 3) {
-                                Text(String(format: "%02d.00", index)).font(.caption2.monospacedDigit())
-                                    .foregroundStyle(JarvisTextTone.secondary.style).frame(width: gutter - 3, alignment: .leading)
-                                Rectangle().fill(.secondary.opacity(0.22)).frame(height: JarvisCalendarTimelineLayout.columnRuleWidth)
-                            }
-                            .frame(height: JarvisCalendarTimelineLayout.hourLabelHeight).offset(y: CGFloat(index) * hour)
-                        }
-                        TimelineView(.periodic(from: .now, by: 60)) { context in
-                            if let column = days.firstIndex(where: { calendar.isDate($0, inSameDayAs: context.date) }) {
-                                Path { path in
-                                    let y = JarvisCalendarTimelineLayout.dayGridTopInset + clock(context.date) * hour
-                                    let x = gutter + CGFloat(column) * width
-                                    path.move(to: CGPoint(x: x, y: y))
-                                    path.addLine(to: CGPoint(x: x + width, y: y))
-                                }
-                                .stroke(JarvisPalette.shared.primaryColor, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                                .allowsHitTesting(false)
-                            }
-                        }
-                        emptySlots(columnWidth: width)
-                        ForEach(Array(days.enumerated()), id: \.element) { index, day in
-                            ForEach(slots(day)) { slot in
-                                let column = width / CGFloat(slot.lanes)
-                                let active = dragging == slot.id
-                                block(slot.event, compact: days.count > 1)
-                                    .frame(width: max(1, column - 2), height: max(10, (slot.end - slot.start) * hour - 1),
-                                           alignment: .topLeading)
-                                    .background(JarvisPalette.shared.primaryColor.opacity(active ? 0.34 : 0.17),
-                                                in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
-                                    .clipShape(RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
-                                    .contentShape(Rectangle())
-                                    .gesture(moveGesture(slot.event, width: width))
-                                    .onTapGesture { onSelect(slot.event) }
-                                    .accessibilityIdentifier("calendar.timeline.event.\(slot.event.id)")
-                                    .accessibilityAddTraits(.isButton)
-                                    .accessibilityAction { onSelect(slot.event) }
-                                    .offset(x: gutter + CGFloat(index) * width + CGFloat(slot.lane) * column + (active ? shift.width : 0),
-                                            y: JarvisCalendarTimelineLayout.dayGridTopInset + slot.start * hour + (active ? shift.height : 0))
-                                    .zIndex(active ? 2 : 1)
-                            }
-                        }
-                    }
-                }.frame(height: CGFloat(JarvisCalendarTimelineLayout.hoursInDay) * hour + JarvisCalendarTimelineLayout.timelineTrailingClearance)
-            }
-            .frame(height: JarvisCalendarTimelineLayout.initialScrollHourCount * hour + JarvisCalendarTimelineLayout.timelineTrailingClearance)
-            // A 10-hour window centred in the 24-hour sheet starts at 07.00.
-            .defaultScrollAnchor(.center, for: .initialOffset)
         }
+        .padding(.trailing, theme.spacing.small)
+        .jarvisMotion(.base, value: allDaySpans.isEmpty)
+        // Moving an event or holding a slot keeps the sideways paging out of the way.
+        .onChange(of: dragging != nil || hold != nil) { _, handling in model.isHandlingEvent = handling }
+        .onDisappear { model.isHandlingEvent = false }
     }
 
-    private var allDayEvents: some View {
-        HStack(spacing: 4) {
-            Text("All day")
-                .font(.caption2)
-                .foregroundStyle(JarvisTextTone.secondary.style)
-                .frame(width: gutter - 3, alignment: .leading)
+    private func hourId(_ value: Int) -> String { "calendar.hour.\(value)" }
+
+    // MARK: Header
+
+    private var dayHeads: some View {
+        HStack(spacing: 0) {
+            Color.clear.frame(width: gutter)
             ForEach(days, id: \.self) { day in
-                let entries = events.filter { event in
-                    event.allDay == true && event.start < (calendar.date(byAdding: .day, value: 1, to: day) ?? day) &&
-                    event.end > day
+                let isToday = format.isSameDay(day, model.now)
+                let isSelected = format.isSameDay(day, model.selectedDay)
+                Button { model.selectedDay = day } label: {
+                    VStack(spacing: theme.spacing.xxSmall) {
+                        Text(format.weekdayShort(day))
+                            .font(JarvisFont.font(size: 10.5))
+                            .foregroundStyle(palette.inkMuted)
+                        Text(format.dayNumber(day))
+                            .font(JarvisFont.font(size: 12.5, weight: .medium))
+                            .foregroundStyle(isToday ? palette.onAccent : palette.ink)
+                            .frame(width: JarvisCalendarMetrics.weekHeaderCircle, height: JarvisCalendarMetrics.weekHeaderCircle)
+                            .background(isToday ? palette.accent : (isSelected ? palette.fillSelected : Color.clear), in: Circle())
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
                 }
-                VStack(spacing: 3) {
-                    ForEach(entries) { event in
-                        Button { onSelect(event) } label: {
-                            Text(event.title)
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
-                                .jarvisPadding(.horizontal, .xxSmall)
-                                .foregroundStyle(JarvisPalette.shared.primaryColor)
-                                .background(JarvisPalette.shared.primaryColor.opacity(0.17),
-                                            in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
+                .buttonStyle(.plain)
+                .accessibilityLabel(format.fullDay(day))
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier("calendar.days.day.\(format.dayNumber(day))")
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, theme.spacing.xSmall)
+    }
+
+    /// Every all-day event of the days shown once, spanning the columns it covers, packed into as few lanes as fit.
+    private var allDaySpans: [AllDaySpan] {
+        var spans: [AllDaySpan] = []
+        for (index, day) in days.enumerated() {
+            for entry in model.entries(on: day) where entry.isAllDay {
+                if let found = spans.firstIndex(where: { $0.entry.id == entry.id }) {
+                    spans[found] = AllDaySpan(entry: entry, first: spans[found].first, last: index)
+                } else {
+                    spans.append(AllDaySpan(entry: entry, first: index, last: index))
+                }
+            }
+        }
+        spans.sort { ($0.first, $1.last - $1.first) < ($1.first, $0.last - $0.first) }
+        var laneEnds: [Int] = []
+        for index in spans.indices {
+            let lane = laneEnds.firstIndex { $0 < spans[index].first } ?? laneEnds.count
+            if lane == laneEnds.count { laneEnds.append(spans[index].last) } else { laneEnds[lane] = spans[index].last }
+            spans[index].lane = lane
+        }
+        return spans
+    }
+
+    /// The all-day events of the days shown, in as few lanes as they fit, each lane one compact event high. The
+    /// gutter is left empty so the columns line up with the grid's.
+    private func allDayRow(_ spans: [AllDaySpan]) -> some View {
+        let lanes = CGFloat((spans.map(\.lane).max() ?? 0) + 1)
+        let gap = theme.spacing.xxSmall
+        let height = lanes * allDayLane + max(0, lanes - 1) * gap
+        return HStack(alignment: .top, spacing: 0) {
+            // Fixed on both axes: a clear spacer of open height would take every point the row is offered.
+            Color.clear.frame(width: gutter, height: height)
+            GeometryReader { proxy in
+                let column = max(1, proxy.size.width / dayCount)
+                ZStack(alignment: .topLeading) {
+                    ForEach(spans) { span in
+                        let colour = JarvisCalendarPalette.colour(slot: model.colourSlot(for: span.entry), palette: palette)
+                        Button { model.open(span.entry) } label: {
+                            JarvisCalendarEventBlock(title: span.entry.title, tone: .calendar(colour), height: allDayLane)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("\(event.title), all day")
-                        .accessibilityIdentifier("calendar.timeline.event.\(event.id)")
+                        .frame(width: max(1, CGFloat(span.last - span.first + 1) * column - JarvisCalendarMetrics.eventInset * 2))
+                        .offset(x: CGFloat(span.first) * column + JarvisCalendarMetrics.eventInset,
+                                y: CGFloat(span.lane) * (allDayLane + gap))
+                        .accessibilityLabel("\(span.entry.title), all day")
+                        .accessibilityIdentifier("calendar.days.event.\(span.entry.id)")
                     }
-                    if entries.isEmpty { Color.clear.frame(height: theme.size.touchTarget) }
                 }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
             }
+            .frame(height: height)
         }
-        .accessibilityElement(children: .contain)
+        .padding(.vertical, theme.spacing.xxSmall)
     }
 
-    @ViewBuilder
-    private func emptySlots(columnWidth: CGFloat) -> some View {
-        // This layer sits behind the appointment buttons and excludes the hour labels.
-        CalendarBlankPress { state, point in
-            switch state {
-            case .began, .changed:
-                proposedStart = slotStart(at: point, columnWidth: columnWidth)
-            case .ended:
-                proposedStart = nil
-                if let start = slotStart(at: point, columnWidth: columnWidth) { onCreate(start) }
-            default:
-                proposedStart = nil
+    // MARK: Grid
+
+    private func grid(width: CGFloat, viewport: CGFloat) -> some View {
+        let column = max(1, (width - gutter) / dayCount)
+        return ZStack(alignment: .topLeading) {
+            // The scroll targets start a `gridTop` above their hour line, so the label centred on the first visible
+            // line is never cut by the top of the scroll area.
+            VStack(spacing: 0) {
+                ForEach(0..<24, id: \.self) { index in
+                    Color.clear.frame(height: hour).id(hourId(index))
+                }
+            }
+            .accessibilityHidden(true)
+            hours(column: column, width: width, viewport: viewport)
+                .padding(.top, gridTop)
+        }
+        .frame(width: width, height: gridTop + gridHeight + (model.editor == nil ? 0 : viewport), alignment: .topLeading)
+    }
+
+    /// The hour lines sit exactly on the hour (where events start) with their labels centred on them in the gutter.
+    private func hours(column: CGFloat, width: CGFloat, viewport: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                ForEach(0..<24, id: \.self) { index in
+                    HStack(spacing: theme.spacing.xxSmall) {
+                        Text(index == 0 ? "" : String(format: "%02d", index))
+                            .jarvisType(.gridLabel)
+                            .foregroundStyle(palette.inkFaint)
+                            .monospacedDigit()
+                            .frame(width: gutter - theme.spacing.xxSmall, alignment: .trailing)
+                        Rectangle().fill(palette.grid).frame(height: JarvisCalendarMetrics.eventRing)
+                    }
+                    .alignmentGuide(.top) { $0[VerticalAlignment.center] }
+                    .frame(height: hour, alignment: .top)
+                }
+            }
+            columnRules(column: column)
+            blankPress(column: column)
+            ForEach(Array(days.enumerated()), id: \.element) { index, day in
+                dayColumn(day: day, index: index, column: column)
+            }
+            nowLine(column: column)
+            dragTime()
+            holdBlock(column: column)
+            newEventBlock(column: column)
+            editorBox(width: width, viewport: viewport)
+        }
+        .frame(width: width, height: gridHeight + (model.editor == nil ? 0 : viewport), alignment: .topLeading)
+    }
+
+    private func columnRules(column: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(Array(days.enumerated()), id: \.element) { index, day in
+                if format.isSameDay(day, model.now) {
+                    Rectangle().fill(palette.accent.opacity(JarvisCalendarMetrics.todayWash))
+                        .frame(width: column, height: gridHeight)
+                        .offset(x: gutter + CGFloat(index) * column)
+                }
+            }
+            ForEach(0..<days.count, id: \.self) { index in
+                Rectangle().fill(palette.grid)
+                    .frame(width: JarvisCalendarMetrics.eventRing, height: gridHeight)
+                    .offset(x: gutter + CGFloat(index) * column)
             }
         }
-        .frame(width: columnWidth * CGFloat(days.count), height: 24 * hour)
-        .offset(x: gutter, y: JarvisCalendarTimelineLayout.dayGridTopInset)
+        .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
 
-        if let start = proposedStart,
-           let column = days.firstIndex(where: { calendar.isDate($0, inSameDayAs: start) }) {
-            let time = clock(start)
-            Text(start, style: .time)
-                .font(.caption.weight(.semibold)).monospacedDigit()
-                .jarvisPadding(.horizontal, .xSmall)
-                .frame(width: max(1, columnWidth - 2), height: min(1, 24 - time) * hour, alignment: .topLeading)
-                .foregroundStyle(JarvisPalette.shared.primaryColor)
-                .background(JarvisPalette.shared.primaryColor.opacity(0.25), in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
-                .overlay { RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)).strokeBorder(JarvisPalette.shared.primaryColor) }
-                .offset(x: gutter + CGFloat(column) * columnWidth, y: JarvisCalendarTimelineLayout.dayGridTopInset + time * hour)
-                .zIndex(3)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+    private func nowLine(column: CGFloat) -> some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            if let index = days.firstIndex(where: { format.isSameDay($0, context.date) }) {
+                let y = format.clock(context.date) * hour
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(palette.critical)
+                        .frame(width: column, height: JarvisCalendarMetrics.nowLineHeight)
+                    Circle().fill(palette.critical)
+                        .frame(width: JarvisCalendarMetrics.nowDot, height: JarvisCalendarMetrics.nowDot)
+                        .offset(x: -JarvisCalendarMetrics.nowDot / 2)
+                }
+                .offset(x: gutter + CGFloat(index) * column, y: y - JarvisCalendarMetrics.nowLineHeight / 2)
+            }
         }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
-    private func slotStart(at point: CGPoint, columnWidth: CGFloat) -> Date? {
-        guard !days.isEmpty else { return nil }
-        let column = min(days.count - 1, max(0, Int(floor(point.x / columnWidth))))
-        let quarter = min(95, max(0, Int((point.y / hour * 4).rounded())))
-        return calendar.date(bySettingHour: quarter / 4, minute: quarter % 4 * 15, second: 0, of: days[column],
-                             matchingPolicy: .nextTimePreservingSmallerComponents)
-    }
+    // MARK: Events
 
     private func slots(_ day: Date) -> [Slot] {
-        guard let range = calendar.dateInterval(of: .day, for: day) else { return [] }
-        let entries = events.filter { $0.allDay != true && $0.start < range.end && $0.end > range.start }
-            .sorted { ($0.start, $0.id) < ($1.start, $1.id) }
-        var output: [Slot] = [], group: [Slot] = [], ends: [Date] = []
+        guard let range = model.calendar.dateInterval(of: .day, for: day) else { return [] }
+        let entries = model.entries(on: day).filter { !$0.isAllDay }
+        var output: [Slot] = []
+        var group: [Slot] = []
+        var ends: [Date] = []
         func flush() {
-            output += group.map { var item = $0; item.lanes = ends.count; return item }
-            group.removeAll(); ends.removeAll()
+            output += group.map { item in
+                var copy = item
+                copy.lanes = ends.count
+                return copy
+            }
+            group.removeAll()
+            ends.removeAll()
         }
         for entry in entries {
             if let last = ends.max(), entry.start >= last { flush() }
             let lane = ends.firstIndex { $0 <= entry.start } ?? ends.count
             if lane == ends.count { ends.append(entry.end) } else { ends[lane] = entry.end }
-            let start = entry.start <= range.start ? 0 : clock(entry.start)
-            let end = entry.end >= range.end ? 24 : clock(entry.end)
-            group.append(Slot(event: entry, start: start, end: max(start + 0.05, end), lane: lane, lanes: 1))
+            let start: CGFloat = entry.start <= range.start ? 0 : format.clock(entry.start)
+            let end: CGFloat = entry.end >= range.end ? 24 : format.clock(entry.end)
+            group.append(Slot(entry: entry, start: start, end: max(start + 0.05, end), lane: lane, lanes: 1))
         }
         flush()
         return output
     }
 
-    private func clock(_ date: Date) -> CGFloat {
-        CGFloat(calendar.component(.hour, from: date)) + CGFloat(calendar.component(.minute, from: date)) / 60
+    @ViewBuilder private func dayColumn(day: Date, index: Int, column: CGFloat) -> some View {
+        ForEach(slots(day)) { slot in
+            let width = column / CGFloat(slot.lanes)
+            let isActive = dragging == slot.id
+            eventBlock(slot, width: width, column: column)
+                .offset(
+                    x: gutter + CGFloat(index) * column + CGFloat(slot.lane) * width + (isActive ? shift.width : 0),
+                    y: slot.start * hour + (isActive ? shift.height : 0)
+                )
+                .zIndex(isActive ? 2 : 1)
+        }
     }
 
-    private func block(_ event: JarvisTodayCalendarEntry, compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(event.title).font(compact ? .caption2 : .caption.weight(.semibold)).lineLimit(compact ? 2 : 1)
-            if !compact {
-                Text(event.start, style: .time).font(.caption2)
+    private func eventBlock(_ slot: Slot, width: CGFloat, column: CGFloat) -> some View {
+        let entry = slot.entry
+        let colour = JarvisCalendarPalette.colour(slot: model.colourSlot(for: entry), palette: palette)
+        let height = max(JarvisCalendarMetrics.minimumEventHeight, (slot.end - slot.start) * hour - JarvisCalendarMetrics.eventInset)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(JarvisCalendarMetrics.eventRadius), style: .continuous)
+        let isPast = entry.end < model.now
+        let isActive = dragging == entry.id
+        return ZStack(alignment: .topLeading) {
+            if isActive {
+                shape.strokeBorder(colour, style: StrokeStyle(lineWidth: JarvisCalendarMetrics.eventRing, dash: [3, 3]))
+                    .frame(width: max(1, width - JarvisCalendarMetrics.eventInset), height: height)
+                    .offset(x: -shift.width, y: -shift.height)
             }
-        }.jarvisPadding(.horizontal, compact ? .xxSmall : .compact).jarvisPadding(.top, .xxSmall)
-        .foregroundStyle(JarvisPalette.shared.primaryColor)
-        .accessibilityLabel(Text(event.title) + Text(", ") + Text(event.start, style: .time))
+            JarvisCalendarEventBlock(
+                title: entry.title,
+                detail: height > hour * 0.9 && slot.lanes == 1 ? format.time(entry.start) : nil,
+                tone: .calendar(colour),
+                height: height,
+                titleLines: slot.lanes > 1 ? 1 : (height > hour * 1.4 ? 3 : (height > hour ? 2 : 1))
+            )
+            .frame(width: max(1, width - JarvisCalendarMetrics.eventInset), height: height, alignment: .topLeading)
+            .opacity(isPast && !isActive ? JarvisCalendarMetrics.pastOpacity : 1)
+            .contentShape(shape)
+            .onTapGesture { model.open(entry) }
+            .gesture(moveGesture(entry, column: column))
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(entry.title), \(format.time(entry.start))")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { model.open(entry) }
+        .accessibilityIdentifier("calendar.days.event.\(entry.id)")
     }
 
-    private func moveGesture(_ event: JarvisTodayCalendarEntry, width: CGFloat) -> some Gesture {
+    private func moveGesture(_ entry: JarvisTodayCalendarEntry, column: CGFloat) -> some Gesture {
         LongPressGesture(minimumDuration: 0.4)
             .sequenced(before: DragGesture(minimumDistance: 1))
             .onChanged { value in
+                guard !model.isReadOnly(entry) else { return }
                 if case let .second(true, drag) = value {
-                    dragging = event.id; shift = drag?.translation ?? .zero
+                    dragging = entry.id
+                    shift = drag?.translation ?? .zero
                 }
             }
             .onEnded { value in
-                defer { dragging = nil; shift = .zero }
-                guard case let .second(true, drag?) = value else { return }
-                let daysMoved = days.count == 1 ? 0 : Int((drag.translation.width / width).rounded())
-                let minutes = Int((drag.translation.height / hour * 4).rounded()) * 15
-                guard minutes != 0 || daysMoved != 0,
-                      let day = calendar.date(byAdding: .day, value: daysMoved, to: event.start),
-                      let start = calendar.date(byAdding: .minute, value: minutes, to: day) else { return }
-                onMove(event, start)
+                defer {
+                    dragging = nil
+                    shift = .zero
+                }
+                guard !model.isReadOnly(entry), case let .second(true, drag?) = value else { return }
+                let dayShift = Int((drag.translation.width / column).rounded())
+                let minutes = Int((drag.translation.height / hour * 4).rounded()) * JarvisCalendarMetrics.snapMinutes
+                guard dayShift != 0 || minutes != 0 else { return }
+                let moved = format.addDays(dayShift, to: entry.start)
+                guard let start = model.calendar.date(byAdding: .minute, value: minutes, to: moved) else { return }
+                model.requestMove(entry, to: start)
             }
+    }
+
+    /// While an event is dragged its new start shows at the left edge, on the line it would land on.
+    @ViewBuilder private func dragTime() -> some View {
+        if let id = dragging, let entry = model.events.first(where: { $0.id == id }) {
+            let minutes = Int((shift.height / hour * 4).rounded()) * JarvisCalendarMetrics.snapMinutes
+            let start = model.calendar.date(byAdding: .minute, value: minutes, to: entry.start) ?? entry.start
+            Text(format.time(start))
+                .font(JarvisFont.font(.gridLabel, weight: .semibold))
+                .foregroundStyle(palette.accentInk)
+                .monospacedDigit()
+                .frame(width: gutter, alignment: .trailing)
+                .offset(y: format.clock(entry.start) * hour + CGFloat(minutes) / 60 * hour)
+                .zIndex(3)
+                .allowsHitTesting(false)
+        }
+    }
+
+    // MARK: Hold to create
+
+    private func blankPress(column: CGFloat) -> some View {
+        JarvisCalendarBlankPress { state, point in
+            switch state {
+            case .began, .changed:
+                hold = slot(at: point, column: column)
+            case .ended:
+                let chosen = slot(at: point, column: column)
+                hold = nil
+                if let chosen {
+                    model.create(on: chosen.day, minutes: chosen.minutes,
+                                 endMinutes: min(24 * 60 - 1, chosen.minutes + JarvisCalendarMetrics.defaultEventMinutes))
+                }
+            default:
+                hold = nil
+            }
+        }
+        .frame(width: column * dayCount, height: gridHeight)
+        .offset(x: gutter)
+        .accessibilityHidden(true)
+    }
+
+    private func slot(at point: CGPoint, column: CGFloat) -> Hold? {
+        guard column > 0, !days.isEmpty else { return nil }
+        let index = min(days.count - 1, max(0, Int(floor(point.x / column))))
+        let quarter = min(95, max(0, Int((point.y / hour * 4).rounded(.down))))
+        return Hold(day: days[index], minutes: quarter * JarvisCalendarMetrics.snapMinutes)
+    }
+
+    @ViewBuilder private func holdBlock(column: CGFloat) -> some View {
+        if let hold, let index = days.firstIndex(where: { format.isSameDay($0, hold.day) }) {
+            draftBlock(index: index, minutes: hold.minutes, length: JarvisCalendarMetrics.defaultEventMinutes, column: column,
+                       label: format.time(format.dateSetting(day: hold.day, minutes: hold.minutes)))
+        }
+    }
+
+    @ViewBuilder private func newEventBlock(column: CGFloat) -> some View {
+        if let session = model.editor, session.isNew,
+           let index = days.firstIndex(where: { format.isSameDay($0, session.occurrence.start) }) {
+            let start = session.occurrence.start
+            draftBlock(index: index, minutes: Int(format.clock(start) * 60),
+                       length: max(JarvisCalendarMetrics.snapMinutes, Int(session.occurrence.end.timeIntervalSince(start) / 60)),
+                       column: column, label: session.occurrence.title.isEmpty ? format.time(start) : session.occurrence.title)
+        }
+    }
+
+    private func draftBlock(index: Int, minutes: Int, length: Int, column: CGFloat, label: String) -> some View {
+        let height = max(JarvisCalendarMetrics.minimumEventHeight, CGFloat(length) / 60 * hour)
+        return JarvisCalendarEventBlock(title: label, tone: .draft, height: height)
+            .frame(width: max(1, column - JarvisCalendarMetrics.eventInset), height: height, alignment: .topLeading)
+            .offset(x: gutter + CGFloat(index) * column, y: CGFloat(minutes) / 60 * hour)
+            .zIndex(3)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    // MARK: Editor
+
+    /// The box opens just under the event. The grid gets a screenful of room below the hours while an editor is
+    /// open, so the box can be scrolled to whatever the hour, and the box is no taller than what is visible from
+    /// there: its fields scroll inside it and the Delete and Done row stays above the floating bar.
+    @ViewBuilder private func editorBox(width: CGFloat, viewport: CGFloat) -> some View {
+        if let session = model.editor {
+            let geometry = editorGeometry(session, viewport: viewport)
+            let boxWidth = max(1, width - gutter - theme.spacing.small * 2)
+            JarvisCalendarEditorBox(session: session, model: model, isShort: true, maxHeight: geometry.maxHeight)
+                .frame(width: boxWidth)
+                .padding(.leading, gutter + theme.spacing.small)
+                .padding(.top, geometry.top)
+                .zIndex(4)
+        }
+    }
+
+    /// Where the box starts, the hour the grid scrolls to, and how tall the box may be from there.
+    private func editorGeometry(_ session: JarvisCalendarEditSession, viewport: CGFloat)
+        -> (top: CGFloat, hour: Int, maxHeight: CGFloat) {
+        let startY = format.clock(session.occurrence.start) * hour
+        let endY = max(startY + JarvisCalendarMetrics.minimumEventHeight, format.clock(session.occurrence.end) * hour)
+        let top = endY + theme.spacing.xxSmall
+        let wanted = max(startY - hour, top - viewport * JarvisCalendarMetrics.editorLeadShare)
+        let scrollHour = min(23, max(0, Int((wanted / hour).rounded(.down))))
+        let room = viewport - (gridTop + top - CGFloat(scrollHour) * hour) - theme.spacing.small
+        return (top, scrollHour, max(JarvisCalendarMetrics.editorMinimumFields, room))
     }
 }
 
-/// A stationary hold reports its location even when the finger lifts without dragging.
-private struct CalendarBlankPress: UIViewRepresentable {
+/// A stationary hold reports its place even when the finger lifts without moving.
+struct JarvisCalendarBlankPress: UIViewRepresentable {
     let update: (UIGestureRecognizer.State, CGPoint) -> Void
 
     final class TouchSurface: UIView {

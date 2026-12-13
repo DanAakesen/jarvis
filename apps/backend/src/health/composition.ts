@@ -7,6 +7,7 @@ import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { HealthReadModel } from './health/read-model.js';
 import { createHealthModules } from './index.js';
 import { FridaLookupAdapter } from './nutrition/frida.js';
+import type { EstimateMealPhoto } from './nutrition/photo-estimate.js';
 import type { NutritionSuggestionSources } from './nutrition/suggestion-adapter.js';
 import { NutritionTargetsStore, type NutritionTargetsAccess } from './nutrition/targets-store.js';
 import { resolveHealthOwner } from './owner.js';
@@ -20,9 +21,10 @@ export interface HealthCompositionOptions {
   readonly pool: sql.ConnectionPool | undefined;
   /** The configured owner; every Health accessor also re-resolves the caller per request and fails closed. */
   readonly ownerObjectId: string;
-  /** The vault client for Gym log copies and iPhone notes. Without it SQL saves still succeed with the copy pending. */
+  /** Read-only vault access for reading legacy iPhone Gym log notes and running the one-time import. Never writes. */
   readonly gymVault?: HealthGymVault;
   readonly healthTextModel?: ApprovalModelPort;
+  readonly mealPhotoEstimate?: EstimateMealPhoto;
 }
 
 const uuid = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/iu;
@@ -39,7 +41,8 @@ export function composeHealth(options: HealthCompositionOptions): BackendModule 
   if (!uuid.test(options.ownerObjectId)) throw new ConfigurationError('The Health owner must be a UUID');
   const { pool } = options;
   const data = { ...createHealthData(pool, options.ownerObjectId, Date.now, new FridaLookupAdapter(),
-    options.gymVault), ...(options.healthTextModel ? { healthTextModel: options.healthTextModel } : {}) };
+    options.gymVault), ...(options.healthTextModel ? { healthTextModel: options.healthTextModel } : {}),
+    ...(options.mealPhotoEstimate ? { mealPhotoEstimate: options.mealPhotoEstimate } : {}) };
   // createHealthData applies this check to its own accessors; the two composed here get the same one.
   const owned = (request: FastifyRequest) => {
     if (resolveHealthOwner(request).toLowerCase() !== options.ownerObjectId.toLowerCase()) throw new AuthenticationDenied(403);

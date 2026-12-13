@@ -11,7 +11,7 @@ import {
 } from './operational-documents-cutover.js';
 
 const signal = new AbortController().signal;
-const unrelated: VaultTreeFile = { path: 'Work/Task inbox.md', sha: 'a'.repeat(40) };
+const unrelated: VaultTreeFile = { path: 'Work/Work tasks.md', sha: 'a'.repeat(40) };
 
 function fixture(entries: Array<{ path: string; content: string }>) {
   let treeVersion = '1'.repeat(40);

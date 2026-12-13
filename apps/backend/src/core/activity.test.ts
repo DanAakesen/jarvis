@@ -1,3 +1,4 @@
+import { isJarvisActivityEvent } from '@jarvis/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { BackendModule } from '../modules.js';
 import { buildApp } from '../app.js';
@@ -81,5 +82,64 @@ describe('Jarvis tool activity events', () => {
     expect(JSON.stringify(events)).not.toMatch(/private|argument|secret|result|transcript/iu);
     expect(events.every((event) => Object.keys(event as object).every((key) =>
       ['type', 'activityId', 'source', 'toolName', 'outcome', 'messageId'].includes(key)))).toBe(true);
+  });
+
+  it('adds status opened_unverified additively on tool-call-finished and tool_calls audit for unverified browser_do opens', async () => {
+    const recorded: Array<{ outcome: string; result: unknown }> = [];
+    const tools: BackendModule = {
+      id: 'browser-activity-test',
+      tools: [{
+        name: 'browser_do',
+        description: 'Fake browser_do for activity status check.',
+        inputSchema: { type: 'object', properties: { goal: { type: 'string' } }, required: ['goal'], additionalProperties: false },
+        sensitive: true,
+        execute: async () => ({
+          status: 'unverified',
+          verification: 'unavailable',
+          browser: 'internal browser',
+          result: 'Opened https://example.org/ in the internal browser, but the completion verification service was unavailable.',
+        }),
+      }],
+      registerRoutes: async () => {},
+    };
+    const app = buildApp(config, undefined, {
+      modules: [coreModule, tools],
+      auth: async () => ({
+        kind: 'jarvis-agent',
+        objectId: 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef',
+        tenantId: config.auth.tenantId,
+      }),
+      toolCallStore: { record: async (call) => { recorded.push(call); } },
+    });
+    activities.push(app);
+    const events: unknown[] = [];
+    app.jarvisActivityHub.subscribe((event) => events.push(event));
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/tools/browser_do',
+      headers: {
+        authorization: ['Bearer', agentToken].join(' '),
+        'x-jarvis-message-id': '102',
+      },
+      payload: { goal: 'Open example and check banner' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(recorded).toEqual([expect.objectContaining({
+      outcome: 'ok',
+      result: { redacted: true, status: 'opened_unverified' },
+    })]);
+    expect(events[1]).toMatchObject({
+      type: 'tool-call-finished',
+      source: 'chat',
+      toolName: 'browser_do',
+      outcome: 'ok',
+      status: 'opened_unverified',
+      messageId: '102',
+    });
+    expect(isJarvisActivityEvent(events[1])).toBe(true);
+    expect(isJarvisActivityEvent({ ...(events[1] as object), status: 'unexpected' })).toBe(false);
+    expect(JSON.stringify(events)).not.toContain('example.org');
   });
 });

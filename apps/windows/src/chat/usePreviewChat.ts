@@ -6,7 +6,7 @@ import {
   isBusy,
   sampleTranscript,
 } from "../../shared/chat.mjs";
-import type { JarvisOrbState } from "../orb/shared/voice-presentation";
+import type { JarvisOrbState } from "../orb/orb-state";
 
 import { localDate, type Task } from "../library/useLibrary";
 
@@ -375,6 +375,13 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     ? error?"Connection lost. Check Chat before sending again."
       : shared.error?"Draft sync paused. Your text stays here.":"Chat could not refresh. Retrying automatically."
     : reason;
-  return { state, dispatch, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
+  // When the current call started, for the timer of the bar a minimised call shows in the composer's place.
+  const [voiceSince,setVoiceSince]=useState<number|null>(null);
+  useEffect(()=>{setVoiceSince(state.voice?Date.now():null);},[state.voice]);
+  // "Wake up Jarvis" heard by the PC host starts a voice session here.
+  const wake=useRef(()=>{});
+  wake.current=()=>{if(owner&&!state.voice)void voice.start();};
+  useEffect(()=>window.jarvisWindow?.onPcWake?.(()=>wake.current()),[]);
+  return { state, dispatch, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
 }
 export type PreviewChat = ReturnType<typeof usePreviewChat>;

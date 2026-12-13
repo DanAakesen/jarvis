@@ -23,6 +23,12 @@ public struct JarvisSwiftUITheme: Sendable {
         public let card: CGFloat
         public let surface: CGFloat
         public let pill: CGFloat
+        /// The Corners setting as a multiplier on the radii as drawn: 1 at the default, 2 at the top, 0 at square.
+        public let scale: CGFloat
+
+        /// A radius the design draws at `value` points that has no token of its own, scaled with the Corners setting.
+        /// `RoundedRectangle` stops at half its shortest side, so a large setting makes a pill, not a broken shape.
+        public func scaled(_ value: CGFloat) -> CGFloat { value * scale }
     }
 
     public struct Size: Sendable {
@@ -90,8 +96,10 @@ public struct JarvisSwiftUITheme: Sendable {
             xxxLarge: CGFloat(spec.spacing.xxxLarge), listRowVertical: CGFloat(spec.spacing.listRowVertical),
             watchCardInset: CGFloat(spec.spacing.watchCardInset)
         )
+        let baselineSurface = JarvisThemeSpec.baseline.radius.surface
         radius = .init(tiny: CGFloat(spec.radius.tiny), control: CGFloat(spec.radius.control), card: CGFloat(spec.radius.card),
-                       surface: CGFloat(spec.radius.surface), pill: CGFloat(spec.radius.pill))
+                       surface: CGFloat(spec.radius.surface), pill: CGFloat(spec.radius.pill),
+                       scale: baselineSurface > 0 ? CGFloat(spec.radius.surface / baselineSurface) : 1)
         size = .init(touchTarget: CGFloat(spec.size.touchTarget), icon: CGFloat(spec.size.icon),
                      statMinimumWidth: CGFloat(spec.size.statMinimumWidth),
                      skeletonLineHeight: CGFloat(spec.size.skeletonLineHeight),
@@ -135,10 +143,8 @@ public enum JarvisTextTone {
 public enum JarvisChartStyle {
     public static let areaOpacity = 0.16
 
-    public static var seriesColors: [Color] {
-        let selection = JarvisPalette.shared.selection
-        return [selection.primaryColor, selection.secondaryColor, .green, .pink, .purple]
-    }
+    /// The design's data series (data-1, 2, 3, 5, 4, 6) for the user's theme.
+    public static var seriesColors: [Color] { JarvisDesignPalette.current.series }
 }
 
 /// Native semantic status treatments across Apple surfaces.
@@ -146,14 +152,14 @@ public enum JarvisStatusRole {
     case running, attention, success, failure
     case destructive, overdue, highPriority, disconnected
 
+    /// The design's status tokens: positive, caution and critical (an accent for work that is running).
     public var color: Color {
-        switch self {
-        case .running: .orange
-        case .attention: .yellow
-        case .success: .green
-        case .failure: .red
-        case .destructive, .overdue, .highPriority: .red
-        case .disconnected: .orange
+        let palette = JarvisDesignPalette.current
+        return switch self {
+        case .running: palette.accent
+        case .attention, .disconnected: palette.caution
+        case .success: palette.positive
+        case .failure, .destructive, .overdue, .highPriority: palette.critical
         }
     }
 }
@@ -308,7 +314,7 @@ public enum JarvisMotion {
 
     public static func duration(_ base: TimeInterval, profileScale: Double, reduceMotion: Bool) -> TimeInterval? {
         guard !reduceMotion, profileScale > 0 else { return nil }
-        return base * min(2, max(0, profileScale.isFinite ? profileScale : 1))
+        return base * JarvisDesignTokens.Motion.durationFactor(scale: profileScale.isFinite ? profileScale : 1)
     }
 
     public static func animate(_ animation: Animation?, profileScale: Double, reduceMotion: Bool,
@@ -321,7 +327,7 @@ public extension JarvisSwiftUITheme.Motion {
     /// OS Reduce Motion always disables optional animation. A zero profile scale does the same.
     func duration(_ base: TimeInterval, reduceMotion: Bool) -> TimeInterval? {
         guard !reduceMotion, scale > 0 else { return nil }
-        return base * scale
+        return base * JarvisDesignTokens.Motion.durationFactor(scale: scale)
     }
 }
 #endif

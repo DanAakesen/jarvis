@@ -218,6 +218,9 @@ export const manageFoundryAgentTool: JarvisTool = {
   name: 'manage_foundry_agent',
   description: 'Show Foundry agents, list versions, read instructions or model, create a version with edited instructions or a deployed model, or activate a version when Dan asks. Read the serving and latest versions before editing.',
   sensitive: true, denyOnPhone: true,
+  wakeRefusal: (input) => (input?.operation === 'list' || input?.operation === 'list_versions' || input?.operation === 'read'
+    ? undefined
+    : 'Foundry agents can only be changed when Dan asks directly in Chat. Nothing was changed.'),
   inputSchema: { type: 'object', additionalProperties: false, required: ['operation'], properties: {
     operation: { type: 'string', enum: operations }, agent: idField, version: idField,
     expectedServingVersion: idField, expectedLatestVersion: idField,

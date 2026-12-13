@@ -1,3 +1,4 @@
+import { changeBasis, isWatchChange } from './watch/picture.js';
 import { createHash } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import {
@@ -30,9 +31,10 @@ export interface PiRuntimeTurnEvidence {
 
 export type PiEvent =
   | { readonly kind: 'delta'; readonly text: string }
-  | { readonly kind: 'tool'; readonly server: string }
+  /** A call began. An MCP call carries its item `id` when the provider gave one, so its `tool_done` can be paired. */
+  | { readonly kind: 'tool'; readonly server: string; readonly id?: string }
   /** An MCP call finished. `failed` is the harness's own report, for servers whose results we do not record ourselves. */
-  | { readonly kind: 'tool_done'; readonly server: string; readonly name: string; readonly failed: boolean; readonly code?: string; readonly status?: number }
+  | { readonly kind: 'tool_done'; readonly server: string; readonly name: string; readonly failed: boolean; readonly code?: string; readonly status?: number; readonly id?: string }
   /** The harness listed a server's tools at the start of a response: the proof that a server is attached and reachable. */
   | { readonly kind: 'tools_listed'; readonly server: string; readonly tools: number; readonly failed: boolean; readonly code?: string; readonly status?: number }
   /** A follow-up request is about to answer the harness's client-side items; `answered` counts every item answered so far in the turn. */
@@ -152,14 +154,30 @@ export interface PiBrainRunResult {
   readonly error?: PiGatewayError | undefined;
 }
 
+/**
+ * A tool call of a turn began or ended, for a caller that shows it (the voice orb's acting state). `id` is opaque and only pairs
+ * the two: no tool name, arguments or results. Every `started` gets one `finished`: an MCP call's own done event, else the next
+ * reply text, the next round or the end of the stream, whichever comes first.
+ */
+export interface PiToolActivity {
+  readonly state: 'started' | 'finished';
+  readonly id: string;
+}
+
 interface PiTurnInput extends ConversationAgentInput {
   /** Deliver the timeout sentence at the deadline, before the stream finishes its cancellation. */
   readonly onTurnDeadline?: (spokenMessage: string) => void;
+  /** Told when a tool call starts and ends; it must not throw or wait, and it never changes the turn. */
+  readonly onToolActivity?: (activity: PiToolActivity) => void;
   /** Monotonic deadline when the channel has a shorter wait than the gateway. */
   readonly deadlineAt?: number;
 }
 
 export interface BrainWakeInput {
+  readonly reviewWatches?: boolean;
+  readonly mailContext?: boolean;
+  readonly startJob?: PiBrainRun['startJob'];
+  readonly changes?: readonly import('../proactive/events/types.js').QueuedEvent[];
   readonly runId: string;
   readonly body: string;
   readonly activationType?: PiActivationType;
@@ -487,7 +505,8 @@ function actionUnverified(turn: ResponseTurn): boolean {
 /** Keep the dispatcher's confirmations, not a partial model answer or a guess at what ran. */
 function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined): PiGatewayError {
   if (!turn) return error;
-  const uncertain = actionUnverified(turn);
+  const hasSuccessfulReceipt = turn.grant.receipts.some(receipt => !receipt.failed);
+  const uncertain = actionUnverified(turn) || (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
   const actions = turn.grant.receipts.filter(receipt => receipt.action);
   // For a read-only turn, the final read is the useful receipt, not the searches that led to it.
   const receipts = actions.length > 0 ? actions : turn.grant.receipts.slice(-1);
@@ -893,7 +912,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               phase.sawTool = true;
               slotFor(payload.item.id, payload.output_index);
               laterOutput();
-              yield { kind: 'tool', server: label(payload.item.server_label) };
+              const id = plainId(payload.item.id);
+              yield { kind: 'tool', server: label(payload.item.server_label), ...(id ? { id } : {}) };
             } else if (typeof itemType === 'string' && callItemTypes.has(itemType)) {
               phase.sawHarnessCall = true;
               phase.sawTool = true;
@@ -919,7 +939,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             } else if (item.type === 'mcp_call') {
               noteMcp(item, true);
               laterOutput(slotFor(item.id, payload.output_index));
-              yield { kind: 'tool_done', server: label(item.server_label), name: label(item.name), failed: item.error !== undefined && item.error !== null, ...itemFailure(item) };
+              const id = plainId(item.id);
+              yield { kind: 'tool_done', server: label(item.server_label), name: label(item.name), failed: item.error !== undefined && item.error !== null, ...itemFailure(item), ...(id ? { id } : {}) };
             } else if (item.type === 'mcp_list_tools') {
               laterOutput(slotFor(item.id, payload.output_index));
               yield {
@@ -1014,6 +1035,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
    */
   async function* respondRound(
     conversationId: string, input: readonly unknown[], signal: AbortSignal, round: number, turn: ResponseTurn | undefined,
+    sent?: { requestSent: boolean },
   ): AsyncGenerator<PiEvent, { readonly calls: HarnessCall[]; readonly overflow: boolean; readonly usage: PiUsage; readonly phase: StreamPhase; readonly attempt: number }> {
     const grant = turn?.grant;
     const baseline = grant ? toolProgress(grant) : 0;
@@ -1029,6 +1051,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         const result = yield* respondOnce(conversationId, input, signal, phase, attempt);
         return { ...result, phase, attempt };
       } catch (error) {
+        if (sent && phase.requestSent) sent.requestSent = true;
         if (signal.aborted) throw error;
         const terminal = phase.failure === 'foundry_response_failed' && phase.failureFields.event !== 'response.incomplete';
         const code = phase.failureFields.code ?? '';
@@ -1069,6 +1092,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     signal: AbortSignal,
     turn?: ResponseTurn,
     authorizeContinuation?: (observed: PiUsage) => Promise<boolean>,
+    /** Set when a request of this message reached Foundry and then failed, so the conversation may now hold the message unanswered. */
+    sent?: { requestSent: boolean },
   ): AsyncGenerator<PiEvent> {
     let next: readonly unknown[] = [{ role: 'user', content: input }];
     let answered = 0;
@@ -1079,7 +1104,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
       }
       // Delegation also closes the provider response if the consumer stops between chunks.
-      const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn);
+      const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn, sent);
       total.inputTokens += usage.inputTokens;
       total.cachedTokens += usage.cachedTokens;
       total.outputTokens += usage.outputTokens;
@@ -1208,8 +1233,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       let firstTextMs: number | null = null;
       let outcome: PiTurnRecord['outcome'] = 'failed';
       let modelStarted = false;
+      const sent = { requestSent: false };
       try {
-        for await (const event of respond(conversationId, formatWarmup({ context, now: now(), timeZone: options.timeZone }), deadline)) {
+        for await (const event of respond(conversationId, formatWarmup({ context, now: now(), timeZone: options.timeZone }), deadline, undefined, undefined, sent)) {
           if (event.kind === 'delta') { firstTextMs ??= Math.round(performance.now() - started); modelStarted = true; }
           if (event.kind === 'done') usage = event.usage;
         }
@@ -1217,6 +1243,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         await options.store.markWarm(options.owner, contextHash(context), now(), signal);
       } catch (error) {
         outcome = signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
+        // A stopped warm-up can stay in the owner's conversation without its reply, right before Dan's next message, where the model
+        // reads it as part of that message. Forget the conversation, so the next turn starts a new one with full context.
+        if ((outcome === 'cancelled' || outcome === 'timeout') && sent.requestSent) {
+          await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
+        }
         throw error;
       } finally {
         lastTurnEnd = { outcome, at: performance.now() };
@@ -1240,9 +1271,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
     const notes = [personalContextNote];
     if (channel === 'voice') notes.push(carPlay ? carPlayVoiceNote : voiceChannelNote);
-    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface));
-    if (input.windowsVoiceTabShared && input.windowsSurface === 'browser') {
-      notes.push('[The owner shared the originating Windows tab for this call. For a request about that page use browser_do_shared. If sharing ends, ask the owner to share again.]');
+    const voiceTabShared = Boolean(input.windowsVoiceTabShared && input.windowsSurface === 'browser');
+    const typedTabShared = Boolean(input.windowsTabShared && input.windowsSurface === 'browser');
+    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface, typedTabShared || voiceTabShared));
+    if (voiceTabShared) {
+      notes.push('[The owner shared the originating internal browser tab for this call. By default, navigation ("go to", "open", "show me") and supported page tasks stay in that shared internal browser tab via browser_do or browser_do_shared (pass url to navigate it): it can navigate, read, scroll, wait, click any listed control (links, buttons, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from the goal (replaces the field’s content) and submit by clicking the page’s own button, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation and are not available yet (refused rather than performed); password, payment-card and code fields and values are never available; unsupported shortcuts (Alt, Win, F1–F12, Insert, other Ctrl chords) and Dan’s sign-ins are unavailable: for anything needing those or submitting without a page button, tell Dan so and ask whether to use the external browser (Chrome). For look-only questions ("can you see?", "what is on this page"), make ONE call with mode "observe" and answer directly from its observed data without calling again. Use browser_do with surface "chrome" ONLY when Dan explicitly asks for the external browser (Chrome). If sharing ends, ask the owner to share again.]');
+    } else if (typedTabShared) {
+      notes.push('[The owner shared the originating internal browser tab for this turn. "The browser", "the browser window", "this page" and "what I’m looking at" mean that shared internal browser tab. By default, navigation ("go to", "open", "show me") and supported page tasks stay in that shared internal browser tab via browser_do or browser_do_shared (pass url to navigate it): it can navigate, read, scroll, wait, click any listed control (links, buttons, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from the goal (replaces the field’s content) and submit by clicking the page’s own button, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation and are not available yet (refused rather than performed); password, payment-card and code fields and values are never available; unsupported shortcuts (Alt, Win, F1–F12, Insert, other Ctrl chords) and Dan’s sign-ins are unavailable: for anything needing those or submitting without a page button, tell Dan so and ask whether to use the external browser (Chrome) instead of switching silently. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use mode "act" (the default) when navigating, clicking, typing or changing the page. Do not use pc_browser_tabs or Chrome for that page. Use browser_do with surface "chrome" ONLY when Dan explicitly asks for the external browser (Chrome). If sharing ends, ask the owner to share again.]');
     }
     if (input.steering && channel === 'chat') notes.push(chatSteeringNote);
     if (input.visualContext !== undefined) {
@@ -1264,8 +1299,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let rounds = 1;
     let timeoutFailure: PiGatewayError | undefined;
     const deadlineFailure = () => {
+      const hasSuccessfulReceipt = turn !== undefined && turn.grant.receipts.some(receipt => !receipt.failed);
       const actionPossible = turn !== undefined && (actionUnverified(turn) ||
-        (turn.grant.receipts.length === 0 && (sawTool || rounds > 1 || toolProgress(turn.grant) > 0)));
+        (!hasSuccessfulReceipt && (sawTool || rounds > 1 || toolProgress(turn.grant) > 0)));
       return timeoutFailure ??= withRecordedOutcome(new PiGatewayError('pi_timeout', actionPossible ? 'took_too_long' : 'took_too_long_clean', {
         cause: deadline.reason, detail: 'turn_deadline',
       }), turn);
@@ -1314,6 +1350,16 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let contextAttached = false;
     let contextResent = false;
     let conversationPrefix: string | undefined;
+    // Tool calls the caller was told started and not yet that they finished, by opaque id.
+    const openTools = new Set<string>();
+    let unnamedTools = 0;
+    const toolActivity = (activity: PiToolActivity) => {
+      try { input.onToolActivity?.(activity); } catch { /* Showing a tool never changes the turn. */ }
+    };
+    const finishTools = () => {
+      for (const id of openTools) toolActivity({ state: 'finished', id });
+      openTools.clear();
+    };
     try {
       const conversationId = await ensureConversation(deadline);
       const readMemory = options.memoryContext;
@@ -1364,6 +1410,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         spend.note(event);
         // The model has the message once the provider answers, so the overview is not sent again on the next turn.
         if (overviewSent) { noteSent = overviewSent; overviewSent = undefined; }
+        // Reply text, a new round or the end means every call before it has returned, whether or not its own done event came.
+        if (event.kind === 'delta' || event.kind === 'round_start' || event.kind === 'done') finishTools();
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
           sawText = true;
@@ -1375,17 +1423,27 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             elapsedMs: Math.round(performance.now() - started),
           });
         } else if (event.kind === 'tool_done') {
+          if (event.id !== undefined && openTools.delete(`item:${event.id}`)) toolActivity({ state: 'finished', id: `item:${event.id}` });
           if (event.failed && event.server !== PI_MCP_SERVER_LABEL) log('pi.mcp_call_failed', {
             server: event.server, tool: event.name, ...(event.code ? { code: event.code } : {}), ...(event.status ? { status: event.status } : {}),
             elapsedMs: Math.round(performance.now() - started),
           });
         } else if (event.kind === 'tool') {
           sawTool = true;
+          if (input.onToolActivity) {
+            const id = event.id === undefined ? `call:${unnamedTools += 1}` : `item:${event.id}`;
+            if (!openTools.has(id)) {
+              openTools.add(id);
+              toolActivity({ state: 'started', id });
+            }
+          }
           // Text before a tool call is a progress note; very long text stays in the answer.
           if (segment.trim() && Array.from(segment).length <= 500) {
             yield { type: boundaries === 0 ? 'acknowledgment' : 'commentary', text: segment };
             boundaries += 1;
-          } else if (segment.trim()) retainedReply = true;
+          } else if (segment.trim()) {
+            retainedReply = true;
+          }
           segment = '';
         } else if (event.kind === 'round_calls') {
           nativeCalls += event.native;
@@ -1419,6 +1477,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       throw outcome === 'failed' && error instanceof PiGatewayError ? withRecordedOutcome(error, turn) : error;
     } finally {
       stopWatchingDeadline();
+      finishTools();
       outcome ??= timedOut() ? 'timeout' : deadline.aborted ? 'cancelled' : 'failed';
       lastTurnEnd = { outcome, at: performance.now() };
       if (grant) options.registry.close(grant.turn);
@@ -1491,6 +1550,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const run: PiBrainRun = {
+      reviewWatches: input.reviewWatches === true,
+      mailContext: input.mailContext === true,
+      startJob: input.startJob,
+      watchChanges: input.changes?.filter(isWatchChange) ?? [],
+      basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
       runId: input.runId,
       sent: [],
       actions: [],

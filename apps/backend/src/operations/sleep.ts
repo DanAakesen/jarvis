@@ -36,6 +36,7 @@ export function createSleepModule(scaler: ContainerAppScaler | null): BackendMod
     tools: scaler ? [{
       name: 'backend_sleep',
       description: 'Read the Jarvis backend Container App sleep switch, put it to sleep (minimum zero replicas), or wake it (minimum one). Sleep permits scale-to-zero when idle. Wake keeps one replica warm and can incur running costs.',
+      wakeRefusal: (input) => (input?.operation === 'read' ? undefined : 'The backend sleep switch can only be changed in a live Chat or Voice turn. Nothing was changed.'),
       inputSchema: { type: 'object', properties: { operation: { type: 'string', enum: ['read', 'sleep', 'wake'] } }, required: ['operation'], additionalProperties: false },
       async execute(input, request) {
         const { operation } = input as { operation: 'read' | 'sleep' | 'wake' };

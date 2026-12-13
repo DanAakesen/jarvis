@@ -17,6 +17,12 @@ struct ContentView: View {
     @State private var proactiveOpenError: String?
     @State private var openingReplyTarget: JarvisReplyNotificationTarget?
     @State private var replyOpenRevision = 0
+    @State private var calendarOpenRequest: JarvisCalendarOpenRequest?
+    @State private var shell = JarvisShellModel()
+    /// The window's safe area, reported by UIKit after layout (`JarvisWindowInsetsReader`). Never read from the
+    /// window while a body is evaluated: that re-enters SwiftUI's update and freezes the shell (#2395).
+    @State private var windowInsets: EdgeInsets?
+    @StateObject private var keyboard = JarvisKeyboardObserver()
     private let chatClient: JarvisClient?
     private let startupError: String?
     private let onColdStartData: (@MainActor () -> Void)?
@@ -25,6 +31,7 @@ struct ContentView: View {
     private let settingsClient: JarvisSettingsClient?
     @State private var notesClient: JarvisNotesClient?
     @State private var notesSelectedTab: JarvisNotesTab = .notes
+    @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
     @State private var usageClient: JarvisUsageClient?
     @State private var statusClient: JarvisStatusClient?
@@ -35,22 +42,38 @@ struct ContentView: View {
     private let healthScreenshotState: String?
     private let activityScreenshotState: String?
     private let sessionEpoch: Int
+    private let openedURL: JarvisOpenedURL?
+    private let openedNotification: JarvisOpenedNotification?
     @State private var appliedSessionEpoch: Int
 
     private var language: JarvisAppLanguage {
         .default
     }
 
+    /// Launch arguments that switch on fixtures and capture states. Only a Debug simulator build reads them; Release
+    /// and device builds see none, so no argument can fake data, open a screen or skip the lock there.
+    static var launchArguments: [String] {
+#if DEBUG && targetEnvironment(simulator)
+        ProcessInfo.processInfo.arguments
+#else
+        []
+#endif
+    }
+
     /// `onColdStartData` is passed only on a cold start: Home then loads fresh data once and reports when it has
     /// settled, so the opening screen can end. It is never called by a timer.
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
-        onColdStartData: (@MainActor () -> Void)? = nil
+        onColdStartData: (@MainActor () -> Void)? = nil,
+        openedURL: JarvisOpenedURL? = nil,
+        openedNotification: JarvisOpenedNotification? = nil
     ) {
         self.sessionEpoch = sessionEpoch
+        self.openedURL = openedURL
+        self.openedNotification = openedNotification
         self.onColdStartData = onColdStartData
         _appliedSessionEpoch = State(initialValue: sessionEpoch)
-        let arguments = ProcessInfo.processInfo.arguments
+        let arguments = ContentView.launchArguments
 #if targetEnvironment(simulator)
         let navigationFixtureMode = arguments.contains("--ui-test-navigation")
         let calendarChangeFixture = arguments.contains("--screenshot-calendar-change-fixture")
@@ -61,7 +84,11 @@ struct ContentView: View {
         let settingsPreview = arguments.contains("--screenshot-settings-fixture")
         let voiceConnectionScreenshot = arguments.contains("--screenshot-voice-connection-lost")
         let factoryScreenshot = JarvisFactoryScreenshotConfiguration.parse(arguments: arguments)
+#if DEBUG
         let factoryFixtureMode = navigationFixtureMode || arguments.contains("--screenshot-factory-fixture")
+#else
+        let factoryFixtureMode = false
+#endif
         let healthFixtureMode = navigationFixtureMode || arguments.contains("--screenshot-health-fixture")
         let healthState = healthFixtureMode ? arguments.first(where: {
             $0.hasPrefix("--screenshot-health-state=")
@@ -150,9 +177,10 @@ struct ContentView: View {
         GeometryReader { geometry in
             sidebarShell(
                 size: geometry.size,
-                safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: geometry.safeAreaInsets)
+                safeAreaInsets: Self.resolvedSafeAreaInsets(geometry.safeAreaInsets, window: windowInsets)
             )
         }
+        .background { JarvisWindowInsetsReader { windowInsets = $0 } }
         .ignoresSafeArea(.container)
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
         .preferredColorScheme(themeColorScheme)
@@ -163,10 +191,19 @@ struct ContentView: View {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
+        .task { await JarvisAppCache.bindIfNeeded() }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let notesClient else { return }
             while !Task.isCancelled {
                 await JarvisSharedNotes.shared.refresh(notesClient)
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active, !fixtureMode, let notesClient else { return }
+            while !Task.isCancelled {
+                await JarvisAppCache.bindIfNeeded()
+                await JarvisNoteDraftResender(transport: notesClient).resendAll()
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
@@ -176,6 +213,9 @@ struct ContentView: View {
             await healthSyncModel.syncTodaysActiveEnergy(client: healthClient)
         }
         .onDisappear { workspaceRuntime.resetSession() }
+        .onChange(of: navigation.currentDestination, initial: true) { _, destination in
+            JarvisApprovalNotificationCoordinator.shared.isChatOpen = destination == .chat
+        }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active,
                   !fixtureMode, let settingsClient else { return }
@@ -192,30 +232,25 @@ struct ContentView: View {
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
         }
-        .onAppear {
-            openProactiveNotificationIfNeeded()
-            openReplyNotificationIfNeeded()
-        }
         .task {
             guard let onColdStartData else { return }
             if !fixtureMode { await todayModel.refresh(force: true) }
             await onColdStartData()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .jarvisProactiveNotificationOpened)) { _ in
-            openProactiveNotificationIfNeeded()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .jarvisReplyNotificationOpened)) { _ in
-            openReplyNotificationIfNeeded()
-        }
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
         }
-        .onOpenURL { url in
-            if let destination = JarvisWidgetLink.destination(for: url) {
-                // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
-                if destination == .notes { notesSelectedTab = .tasks }
-                navigate(to: destination)
-            }
+        .onChange(of: openedNotification) { _, opened in
+            // The gate passes a tapped notification on only once the app is unlocked, and only once.
+            guard let target = opened?.target else { return }
+            openNotification(target)
+        }
+        .onChange(of: openedURL) { _, opened in
+            // The gate passes a widget, control or activity link on only once the app is unlocked.
+            guard let url = opened?.url, let destination = JarvisWidgetLink.destination(for: url) else { return }
+            // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
+            if destination == .notes { notesSelectedTab = .tasks }
+            navigate(to: destination)
         }
     }
 
@@ -223,10 +258,9 @@ struct ContentView: View {
         size: CGSize,
         safeAreaInsets: EdgeInsets
     ) -> some View {
-            let drawerWidth = min(
-                size.width * JarvisSidebarMetrics.sidebarWidthFraction,
-                JarvisSidebarMetrics.sidebarMaximumWidth
-            )
+            // The bottom navigation is hidden during Voice and while the keyboard is up; pages inset by its height.
+            let showsNavigation = navigation.currentDestination != .voice && !keyboard.isVisible
+            let navigationTop = size.height - safeAreaInsets.bottom - JarvisShellMetrics.navHeight
             return ZStack(alignment: .trailing) {
                 // The stack hosts only nested pushes (Factory task detail, note editor). The visible root screen
                 // is chosen directly from the root-owned destination, so a root-level destination can never fail
@@ -240,8 +274,8 @@ struct ContentView: View {
                                 fixtureMode: fixtureMode,
                                 initialActivitySheet: activityScreenshotState != nil
                                     ? .activity
-                                    : (fixtureMode && ProcessInfo.processInfo.arguments.contains("--screenshot-notifications-open")
-                                        || fixtureMode && ProcessInfo.processInfo.arguments.contains("--screenshot-screen=notifications")
+                                    : (fixtureMode && ContentView.launchArguments.contains("--screenshot-notifications-open")
+                                        || fixtureMode && ContentView.launchArguments.contains("--screenshot-screen=notifications")
                                         ? .activity : nil),
                                 startupError: startupError,
                                 notificationContextError: proactiveOpenError,
@@ -251,14 +285,24 @@ struct ContentView: View {
                                 onNavigate: { navigate(to: $0) }
                             )
                             .id("\(sessionEpoch)-reply-\(replyOpenRevision)")
+                            .environment(\.jarvisSearchPlacement, .header)
                         } else {
                             destinationView(destination)
                                 .id(sessionEpoch)
+                                .environment(\.jarvisSearchPlacement, destination == .today ? .header : .bar)
                         }
                     }
                     .jarvisSwipeBack()
                 }
-                .tint(JarvisPalette.shared.primaryColor)
+                .id(JarvisCarryOver.stackIdentity(navigation.currentDestination))
+                // Every page, the root and each pushed page alike, reaches under the navigation (#2436) and keeps the
+                // navigation's height as bottom safe area (`jarvisDockClearance`), so its own bottom docks (the Home
+                // composer, floating bars, the note reader's Back and More) sit above it as ScreenPhoneApp and
+                // ScreenPhoneNoteOpen draw, while lists scroll on under the dock's fade. A safe-area inset on the
+                // stack does not reach pushed pages, so each page applies the clearance itself. The stack stops at the
+                // home indicator, where the fade is densest, so the pages see no system bottom inset of their own.
+                .padding(.bottom, showsNavigation ? safeAreaInsets.bottom : 0)
+                .environment(\.jarvisDockClearance, showsNavigation ? JarvisShellMetrics.navHeight : 0)
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
@@ -266,8 +310,6 @@ struct ContentView: View {
                         await voiceModel.end(returnToChat: false)
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
-                        openProactiveNotificationIfNeeded()
-                        openReplyNotificationIfNeeded()
                         if navigation.currentDestination == .voice {
                             workspaceRuntime.beginVoiceVisuals()
                             await voiceModel.start()
@@ -275,8 +317,12 @@ struct ContentView: View {
                     }
                     guard !Task.isCancelled else { return }
 #if DEBUG && targetEnvironment(simulator)
-                    if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-panel") {
+                    if ContentView.launchArguments.contains("--screenshot-voice-panel") {
                         loadVoicePanelFixture()
+                    }
+                    if let argument = ContentView.launchArguments.first(where: { $0.hasPrefix("--screenshot-search=") }) {
+                        shell.presentSearch()
+                        shell.query = String(argument.dropFirst("--screenshot-search=".count))
                     }
 #endif
                     workspaceRuntime.mapVoice = voiceModel
@@ -299,25 +345,90 @@ struct ContentView: View {
                 .frame(width: size.width, height: size.height)
                 .background { JarvisScreenBackground() }
                 .accessibilityElement(children: .contain)
-                .accessibilityAction(
-                    named: Text(JarvisNotesLocalization.string(.openSidebar, language: language))
-                ) {
-                    navigation.openSidebar()
-                }
-                .accessibilityHidden(navigation.isSidebarOpen)
+                .accessibilityHidden(navigation.isSidebarOpen || shell.isSearchPresented)
+                .jarvisComposerCovered(navigation.isSidebarOpen || shell.isSearchPresented
+                    || workspaceSheet.wrappedValue != nil)
 
-                if navigation.currentDestination != .chat && voiceModel.isMinimized {
+                // Home and Chat show the minimised call in their composer's place; other pages above the navigation.
+                if ![.chat, .today].contains(navigation.currentDestination) && voiceModel.isMinimized {
                     VoiceMiniBar(model: voiceModel) {
                         voiceModel.restore()
                         navigate(to: .voice)
                     }
+                    .jarvisPadding(.horizontal, .large)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset)
+                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
+                        + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
                     .accessibilityHidden(navigation.isSidebarOpen)
+                }
+                // A call that stopped while minimised leaves its notice in the bar's place.
+                if ![.chat, .today, .voice].contains(navigation.currentDestination) && voiceModel.stoppedWhileMinimized {
+                    VoiceStoppedNotice(model: voiceModel, announces: true) { navigate(to: .voice) }
+                        .jarvisPadding(.horizontal, .large)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
+                            + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
+                        .accessibilityHidden(navigation.isSidebarOpen)
+                }
+
+                if shell.isSearchPresented {
+                    JarvisSearchResultsOverlay(
+                        shell: shell,
+                        bottomInset: keyboard.isVisible ? 0 : safeAreaInsets.bottom + JarvisShellMetrics.navHeight,
+                        notesClient: notesClient,
+                        onOpen: { destination in
+                            shell.dismissSearch()
+                            navigate(to: destination)
+                        },
+                        onAsk: { text in
+                            shell.dismissSearch()
+                            chatHandoff = JarvisChatHandoff(text: text)
+                            navigate(to: .chat)
+                        }
+                    )
+                    .transition(.opacity)
+                }
+
+                if navigation.isSidebarOpen {
+                    JarvisMoreSheet(
+                        language: language,
+                        topInset: safeAreaInsets.top,
+                        navigationTop: navigationTop,
+                        screenHeight: size.height,
+                        current: navigation.currentDestination,
+                        onNavigate: { destination in navigate(to: destination) },
+                        onClose: { navigation.closeSidebar() }
+                    )
+                    .transition(.opacity)
+                }
+
+                if showsNavigation {
+                    JarvisBottomNavigation(
+                        current: navigation.currentDestination,
+                        isMoreOpen: navigation.isSidebarOpen,
+                        language: language,
+                        bottomInset: safeAreaInsets.bottom,
+                        onNavigate: { destination in navigate(to: destination) },
+                        onMore: {
+                            shell.dismissSearch()
+                            if navigation.isSidebarOpen { navigation.closeSidebar() } else { navigation.openSidebar() }
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .ignoresSafeArea(.keyboard)
+                }
+
+                if let lifted = shell.lifted {
+                    JarvisLiftedPage(destination: lifted, language: language,
+                                     location: shell.liftLocation, progress: shell.liftProgress)
+                        .frame(width: size.width, height: size.height)
                 }
             }
             .frame(width: size.width, height: size.height)
             .background { JarvisScreenBackground() }
+            .environment(\.jarvisShell, shell)
+            .jarvisMotion(.base, value: navigation.isSidebarOpen)
+            .jarvisMotion(.base, value: shell.isSearchPresented)
             .coordinateSpace(name: "sidebar")
             .clipped()
             .environment(\.locale, language.locale)
@@ -389,11 +500,27 @@ struct ContentView: View {
                     navigate(to: .chat)
                 },
                 onVoice: { navigate(to: .voice) },
-                onCalendar: { navigate(to: .calendar) },
+                voiceModel: voiceModel,
+                onRestoreVoice: {
+                    voiceModel.restore()
+                    navigate(to: .voice)
+                },
+                onOpenEvent: { entry in
+                    calendarOpenRequest = JarvisCalendarEventTarget(eventID: entry.id, calendarID: entry.calendarId)
+                        .map { JarvisCalendarOpenRequest(target: $0) }
+                    navigate(to: .calendar)
+                },
+                onOpenTasks: {
+                    notesSelectedTab = .tasks
+                    navigate(to: .notes)
+                },
                 onSyncAppleHealth: refreshAppleHealth
             )
         } else if destination == .calendar {
-            JarvisCalendarPage(source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language) {
+            JarvisCalendarPage(
+                source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
+                openRequest: $calendarOpenRequest
+            ) {
                 await todayModel.refresh(force: true)
             }
         } else if destination == .chat {
@@ -432,8 +559,14 @@ struct ContentView: View {
         } else if destination == .usage {
             JarvisUsageArea(
                 client: usageClient,
+                proactiveClient: proactiveClient,
                 language: language,
-                onRetryConfiguration: { remakeInsightsClients() }
+                onRetryConfiguration: { remakeInsightsClients() },
+                onOpenProactiveSettings: {
+                    pendingSettingsPage = .proactive
+                    navigate(to: .settings)
+                },
+                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
             )
         } else if destination == .status {
             JarvisStatusArea(
@@ -450,6 +583,11 @@ struct ContentView: View {
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
                 addTask: { item in try await addProactiveTask(item) },
+                onOpenChat: { navigate(to: .chat) },
+                onOpenSettings: {
+                    pendingSettingsPage = .proactive
+                    navigate(to: .settings)
+                },
                 liveUpdates: !navigationFixtureMode,
                 fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
             )
@@ -470,6 +608,7 @@ struct ContentView: View {
             JarvisSettingsArea(
                 client: settingsClient,
                 proactiveClient: proactiveClient,
+                initialPage: $pendingSettingsPage,
                 onSignedOut: {
                     NotificationCenter.default.post(name: .jarvisSessionRevoked, object: nil)
                 }
@@ -487,66 +626,60 @@ struct ContentView: View {
         }
     }
 
-    static var keyWindow: UIWindow? {
-        UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)
-    }
-
-    static func resolvedSafeAreaInsets(fallback: EdgeInsets) -> EdgeInsets {
-        guard let window = keyWindow else {
-            return fallback
-        }
-        let insets = window.safeAreaInsets
+    /// The shell ignores the container safe area, so its own geometry reports none; the window's insets come from
+    /// `JarvisWindowInsetsReader` once UIKit has laid it out.
+    static func resolvedSafeAreaInsets(_ geometry: EdgeInsets, window: EdgeInsets?) -> EdgeInsets {
+        guard let window else { return geometry }
         return EdgeInsets(
-            top: max(fallback.top, insets.top),
-            leading: max(fallback.leading, insets.left),
-            bottom: max(fallback.bottom, insets.bottom),
-            trailing: max(fallback.trailing, insets.right)
+            top: max(geometry.top, window.top),
+            leading: max(geometry.leading, window.leading),
+            bottom: max(geometry.bottom, window.bottom),
+            trailing: max(geometry.trailing, window.trailing)
         )
     }
 
-    private func openProactiveNotificationIfNeeded() {
-        guard let id = UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey),
-              UUID(uuidString: id) != nil, openingProactiveItemID == nil else { return }
+    private func openNotification(_ notification: JarvisNotificationTarget) {
+        switch notification {
+        case .proactive(let itemID):
+            openProactiveNotification(itemID: itemID)
+        case .reply(let replyTarget):
+            openingProactiveItemID = nil
+            openingReplyTarget = replyTarget
+            replyOpenRevision += 1
+            navigate(to: .chat)
+        case .calendarEvent(let event):
+            openingProactiveItemID = nil
+            calendarOpenRequest = JarvisCalendarOpenRequest(target: event)
+            navigate(to: .calendar)
+        }
+    }
+
+    /// Runs once per released tap. A newer tap that arrives while this one loads supersedes it.
+    private func openProactiveNotification(itemID id: String) {
         openingProactiveItemID = id
         proactiveOpenError = nil
         let epoch = sessionEpoch
         Task { @MainActor in
-            defer {
-                openingProactiveItemID = nil
-                // A different notification may have arrived while this one loaded.
-                if let pending = UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey),
-                   pending != id { openProactiveNotificationIfNeeded() }
-            }
             do {
                 guard let proactiveClient else { throw JarvisInsightsError.invalidRequest }
                 try await proactiveClient.openConversation(id: id)
-                guard !Task.isCancelled, epoch == appliedSessionEpoch else { return }
-                if UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey) == id {
-                    UserDefaults.standard.removeObject(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey)
-                }
+                guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
+                openingProactiveItemID = nil
                 proactiveOpenError = nil
                 navigate(to: .chat)
+                // A tapped finding counts as seen once the gate has released it and Chat has its context. A failure
+                // here is silent and never blocks Chat.
+                _ = try? await proactiveClient.apply(.seen, to: id)
             } catch {
-                guard !Task.isCancelled, epoch == appliedSessionEpoch else { return }
+                guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
+                openingProactiveItemID = nil
                 navigate(to: .chat)
                 proactiveOpenError = "Chat is open, but Jarvis has not loaded this notification's context. Open the notification again to retry."
             }
         }
     }
 
-    private func openReplyNotificationIfNeeded() {
-        guard let target = JarvisReplyNotificationTarget.pending() else { return }
-        openingReplyTarget = target
-        replyOpenRevision += 1
-        navigate(to: .chat)
-    }
-
     private func replyTargetOpened() {
-        guard let target = openingReplyTarget else { return }
-        target.clear()
         openingReplyTarget = nil
     }
 
@@ -569,7 +702,7 @@ struct ContentView: View {
         workspaceRuntime.beginVoiceVisuals()
         workspaceRuntime.presentFixture(viewId: "fixture-chart", view: chart)
         workspaceRuntime.presentFixture(viewId: "fixture-html", view: htmlView, artifact: htmlArtifact)
-        if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-chart") {
+        if ContentView.launchArguments.contains("--screenshot-voice-chart") {
             workspaceRuntime.selectVoiceVisual("fixture-chart")
         }
     }
@@ -610,7 +743,7 @@ struct ContentView: View {
         }
     }
 
-    static func initialNavigation(arguments: [String] = ProcessInfo.processInfo.arguments) -> JarvisNavigationState {
+    static func initialNavigation(arguments: [String] = ContentView.launchArguments) -> JarvisNavigationState {
         var state = JarvisNavigationState()
 #if targetEnvironment(simulator)
         let navigationFixture = arguments.contains("--ui-test-navigation")
@@ -654,7 +787,9 @@ struct ContentView: View {
             state.navigate(to: .health)
         }
 #if targetEnvironment(simulator)
-        if arguments.contains("--screenshot-voice-fixture") { state.navigate(to: .voice) }
+        if arguments.contains("--screenshot-voice-fixture"), !arguments.contains("--screenshot-voice-minimized") {
+            state.navigate(to: .voice)
+        }
         if navigationFixture, arguments.contains("--ui-test-workspaces") { state.navigate(to: .workspaces) }
 #endif
         return state
@@ -713,19 +848,16 @@ struct ContentView: View {
         } else if !fixtureMode {
             dependencies.steps = JarvisHealthKitStepsSource(calendar: JarvisHealthSyncWindow.calendar)
             dependencies.dailyActivity = JarvisHealthKitActivitySource()
-            if let notes {
+            if let health {
                 let local = JarvisCombinedGymLogStore(
-                    primary: JarvisCombinedGymLogStore(
-                        primary: JarvisVaultGymLogStore(client: notes),
-                        others: health.map { [JarvisManualWorkoutSource(client: $0)] } ?? []
-                    ),
+                    primary: JarvisManualWorkoutSource(client: health),
                     others: [JarvisHealthKitWorkoutSource()]
                 )
                 dependencies.gym = JarvisCombinedGymLogStore(
-                    primary: local, others: health.map { [JarvisSyncedWorkoutSource(client: $0)] } ?? []
+                    primary: local, others: [JarvisSyncedWorkoutSource(client: health)]
                 )
-                dependencies.calendar = notes.calendarSource
             }
+            if let notes { dependencies.calendar = notes.calendarSource }
         }
         return dependencies
     }
@@ -780,10 +912,9 @@ private struct JarvisPlaceholderView: View {
         VStack(spacing: 0) {
             HStack {
                 Text(destination.localizedTitle(language: language))
-                    .font(.title2.weight(.semibold))
+                    .jarvisType(.title)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                JarvisSidebarMenuButton(language: language)
             }
             .padding(.horizontal)
             Spacer(minLength: 0)
@@ -794,8 +925,59 @@ private struct JarvisPlaceholderView: View {
     }
 }
 
-/// Renders the root screen for the root-owned destination. It observes the model directly: reads made inside
-/// ContentView's GeometryReader closure are not a reliable subscription, so the screen could stay on Chat.
+/// Reports the window's safe area from UIKit after layout, outside any SwiftUI view update. Reading
+/// `UIWindow.safeAreaInsets` while a body is evaluated can lay the window out on the spot, which re-enters SwiftUI's
+/// update: AttributeGraph then breaks the cycle and the shell stops re-evaluating, so the bottom navigation kept its
+/// first active icon and More never opened (#2395).
+private struct JarvisWindowInsetsReader: UIViewRepresentable {
+    let onChange: (EdgeInsets) -> Void
+
+    func makeUIView(context: Context) -> InsetsView {
+        let view = InsetsView()
+        view.isUserInteractionEnabled = false
+        view.onChange = onChange
+        return view
+    }
+
+    func updateUIView(_ view: InsetsView, context: Context) {
+        view.onChange = onChange
+    }
+
+    final class InsetsView: UIView {
+        var onChange: ((EdgeInsets) -> Void)?
+        private var reported: UIEdgeInsets?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            report()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            report()
+        }
+
+        /// Rotation and window resizes lay the view out again; `report` drops a value it has already sent.
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            report()
+        }
+
+        /// Read and delivered on the next turn of the main queue, so neither the read nor the state change lands
+        /// inside a layout pass or a view update.
+        private func report() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let insets = self.window?.safeAreaInsets, insets != self.reported else { return }
+                self.reported = insets
+                self.onChange?(EdgeInsets(top: insets.top, leading: insets.left,
+                                          bottom: insets.bottom, trailing: insets.right))
+            }
+        }
+    }
+}
+
+/// Renders the root screen for the root-owned destination, observing the model directly, and gives Today, Chat and
+/// Voice their continuity transition.
 private struct JarvisDestinationHost<Content: View>: View {
     @ObservedObject var navigation: JarvisNavigationModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -812,6 +994,7 @@ private struct JarvisDestinationHost<Content: View>: View {
         let current = navigation.currentDestination
         let carriesOver = JarvisCarryOver.applies(from: shown, to: current)
         content(current)
+            .jarvisDockClearance()
             .overlay(alignment: .topLeading) {
                 Color.clear
                     .frame(width: 1, height: 1) // design-guard: allow numericFrame — invisible screen accessibility marker

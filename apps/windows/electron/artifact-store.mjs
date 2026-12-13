@@ -2,6 +2,18 @@ import { randomUUID } from "node:crypto";
 
 const imageLimit=12*1024*1024;
 const policy="sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+const colour=/^(#[0-9a-f]{3,8}|rgba?\([\d\s.,/%]+\))$/i;
+/** Gives a generated document the app's theme: without it a document with a transparent body is black on white, also in the
+ *  dark theme. It sets the colour scheme, the page colour and the two variables the documents are told to use. The rules
+ *  sit in `:where()`, so anything the document sets itself wins. */
+export function themed(html,theme){
+  if(!theme||typeof theme!=="object")return html;
+  const pick=(value,fallback)=>typeof value==="string"&&colour.test(value.trim())?value.trim():fallback;
+  const dark=theme.dark!==false, ink=pick(theme.ink,dark?"#f4f1ef":"#1d1a17"), accent=pick(theme.accent,"#ffb45c"), surface=pick(theme.surface,dark?"#1d1b19":"#ffffff");
+  const style="<style data-jarvis-theme>:root{color-scheme:"+(dark?"dark":"light")+";--jarvis-text:"+ink+";--jarvis-accent:"+accent+";--jarvis-surface:"+surface+"}:where(html){background:"+surface+";color:"+ink+";font-family:system-ui,-apple-system,\"Segoe UI\",sans-serif}:where(a){color:"+accent+"}</style>";
+  const head=/<head[^>]*>/i.exec(html), doctype=/^\s*<!doctype[^>]*>/i.exec(html), at=head?head.index+head[0].length:doctype?doctype[0].length:0;
+  return html.slice(0,at)+style+html.slice(at);
+}
 export function createArtifactStore() {
   const values=new Map();
   let total=0;
@@ -13,7 +25,7 @@ export function createArtifactStore() {
     values.set(url,{bytes,type,size});total+=size;return url;
   }
   return {
-    html:content=>add(content,"text/html; charset=utf-8"),
+    html:(content,theme)=>add(themed(content,theme),"text/html; charset=utf-8"),
     image:add,has:url=>values.has(url),release,clear(){values.clear();total=0;},
     serve(req){
       const entry=values.get(req.url);

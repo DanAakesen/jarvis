@@ -88,6 +88,7 @@ interface ToolCallRow {
   outcome: 'ok' | 'refused' | 'error';
   task_id: string | null;
   artifact_id: string | null;
+  status: string | null;
 }
 
 function sessionFromRow(row: SessionRow): ConversationSession {
@@ -545,6 +546,15 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
           WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id IS NULL
             AND (@claim IS NULL OR receipt.lease_owner = @claim);
+          -- No credit for an intent, a partial journey, a different change in this wake or a rolled-back message.
+          UPDATE e SET processed_at = SYSUTCDATETIME(), claimed_until = NULL, batch_id = TRY_CONVERT(uniqueidentifier, @run),
+            outcome = CASE WHEN JSON_VALUE(CASE WHEN ISJSON(e.detail_json) = 1 THEN e.detail_json ELSE N'{}' END, '$.digest') = N'true'
+              THEN N'digest sent outreach' ELSE N'background_outreach:sent' END
+          FROM dbo.pi_action_receipts AS receipt
+          INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
+          INNER JOIN dbo.proactive_events AS e ON e.owner_object_id = receipt.owner_object_id AND e.id = receipt.source_event_id
+          WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id = @message
+            AND receipt.certainty = 'confirmed' AND (e.processed_at IS NULL OR e.outcome = N'report pending');
           -- A recovery write must end with every id inside this message: newly covered, or covered by an earlier write of the same message.
           IF @claim IS NOT NULL AND @expected <> (
             SELECT COUNT(*) FROM dbo.pi_action_receipts AS receipt
@@ -715,6 +725,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             @at, @run, @session, @message, @hash,
             @owner, @text, @evidence, @followUps, @actionReceipt
           );`);
+        let pushDeliveries: number | undefined;
         if (delivery) {
           if (delivery.turnMessageId !== undefined) {
             activeRequest = new sql.Request(transaction)
@@ -741,12 +752,17 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             .input('preview', sql.NVarChar(160), safeReplyNotificationPreview(input.text))
             .input('evidence', sql.NVarChar(sql.MAX),
               replyNotificationEvidence(delivery.evidence, delivery.notificationTitle));
-          await activeRequest.query(insertReplyNotificationDeliveries);
+          const insertedDeliveries = await activeRequest.query(insertReplyNotificationDeliveries);
+          pushDeliveries = insertedDeliveries.rowsAffected[0] ?? 0;
         }
         await coverActionReceipts(message.id);
         input.signal?.throwIfAborted();
         await transaction.commit();
-        return { status: 'stored', message: messageFromRow(message) };
+        return {
+          status: 'stored',
+          message: messageFromRow(message),
+          ...(pushDeliveries === undefined ? {} : { pushDeliveries }),
+        };
       } catch (error) {
         try { await transaction.rollback(); } catch { /* Preserve the message write failure. */ }
         throw error;
@@ -911,7 +927,11 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             CONVERT(varchar(20), tc.task_id) AS task_id,
             CASE WHEN tc.tool = N'image_generation' AND tc.outcome = N'ok'
               THEN TRY_CONVERT(varchar(36), TRY_CONVERT(uniqueidentifier, JSON_VALUE(tc.result, '$.artifactId')))
-              ELSE NULL END AS artifact_id
+              ELSE NULL END AS artifact_id,
+            CASE WHEN tc.tool IN (N'browser_do', N'browser_do_shared') AND tc.outcome = N'ok'
+              AND JSON_VALUE(tc.result, '$.status') = N'opened_unverified'
+              THEN N'opened_unverified'
+              ELSE NULL END AS status
           FROM dbo.tool_calls AS tc
           INNER JOIN @history AS h ON h.id = tc.message_id
           ORDER BY tc.message_id, tc.id;
@@ -920,10 +940,18 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             ca.id, ca.file_name AS name, ca.content_type AS contentType, ca.size_bytes AS size
           FROM dbo.conversation_attachments AS ca
           INNER JOIN @history AS h ON h.id = ca.message_id
-          ORDER BY ca.message_id, ca.created_at, ca.id;`);
+          ORDER BY ca.message_id, ca.created_at, ca.id;
+
+          SELECT CONVERT(varchar(20), d.message_id) AS message_id
+          FROM dbo.reply_notification_deliveries AS d
+          INNER JOIN @history AS h ON h.id = d.message_id AND h.role = N'jarvis'
+          GROUP BY d.message_id
+          HAVING COUNT(*) > 0
+            AND SUM(CASE WHEN d.state IN (N'failed', N'expired', N'invalid_token') THEN 0 ELSE 1 END) = 0;`);
       const messageRows = (result.recordsets[0] ?? []) as HistoryRow[];
       const toolCallRows = (result.recordsets[1] ?? []) as ToolCallRow[];
       const attachmentRows = (result.recordsets[2] ?? []) as HistoryAttachmentRow[];
+      const abandonedPushIds = new Set(((result.recordsets[3] ?? []) as Array<{ message_id: string }>).map((row) => row.message_id));
       const hasMore = messageRows.length > limit;
       const pageRows = hasMore ? messageRows.slice(1) : messageRows;
       const callsByMessage = new Map<string, ConversationToolCall[]>();
@@ -938,6 +966,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           outcome: call.outcome,
           taskId: call.task_id,
           ...(artifactId === undefined ? {} : { artifactId }),
+          ...(call.status === 'opened_unverified' ? { status: 'opened_unverified' as const } : {}),
         });
         callsByMessage.set(call.message_id, calls);
       }
@@ -950,6 +979,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         toolCalls: callsByMessage.get(row.id) ?? [],
         attachments: attachmentRows.filter((attachment) => attachment.message_id === row.id)
           .map(({ id, name, contentType, size }) => ({ id, name, contentType, size })),
+        ...(abandonedPushIds.has(row.id) ? { pushDelivery: 'abandoned' as const } : {}),
       }));
       return {
         messages,

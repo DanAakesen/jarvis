@@ -68,11 +68,16 @@ export function createMemoryVault(): MemoryVault {
       files.set(path, content);
       return commit(path, message);
     },
-    async move(from, to, content, expectedSha, message, signal) {
+    async move(from, to, content, expectedSha, message, signal, moveOptions) {
       signal.throwIfAborted();
-      if (shaOf(from) !== expectedSha.toLowerCase() || files.has(to)) throw new VaultWriteConflictError();
+      const expectedTargetSha = moveOptions?.expectedTargetSha;
+      const targetMatches = expectedTargetSha === undefined
+        ? !files.has(to)
+        : shaOf(to) === expectedTargetSha.toLowerCase();
+      if (shaOf(from) !== expectedSha.toLowerCase() || !targetMatches) throw new VaultWriteConflictError();
+      const next = moveOptions?.reuseSourceBlob ? files.get(from)! : content;
       files.delete(from);
-      files.set(to, content);
+      files.set(to, next);
       return commit(to, message);
     },
     async delete(path, sha, message, signal) {
@@ -80,6 +85,21 @@ export function createMemoryVault(): MemoryVault {
       if (shaOf(path) !== sha.toLowerCase()) throw new VaultWriteConflictError();
       files.delete(path);
       return commit(path, message);
+    },
+    async rewriteTree(plan, message, signal) {
+      signal.throwIfAborted();
+      const blobs = new Map([...files.values()].map((content) => [blobSha(content), content]));
+      const directories = new Set([...files.keys()].flatMap((path) => {
+        const segments = path.split('/').slice(0, -1);
+        return segments.map((_, index) => segments.slice(0, index + 1).join('/'));
+      }));
+      const { changes, result } = plan([
+        ...[...directories].map((path) => ({ path, type: 'tree', mode: '040000', sha: '0'.repeat(40) })),
+        ...[...files].map(([path, content]) => ({ path, type: 'blob', mode: '100644', sha: blobSha(content) })),
+      ]);
+      for (const change of changes) if (change.sha === null) files.delete(change.path);
+      for (const change of changes) if (change.sha !== null) files.set(change.path, blobs.get(change.sha)!);
+      return { commit: commit(changes[0]!.path, message), result };
     },
   };
 }
@@ -159,6 +179,11 @@ export function createVaultIndexFake(): VaultIndexStore & {
     async deleteFiles(paths, signal) {
       signal.throwIfAborted();
       for (const path of paths) notes.delete(path);
+    },
+    async renameLinkTargets(moves, signal) {
+      signal.throwIfAborted();
+      const renamed = new Map(moves.map(({ from, to }) => [from, to]));
+      for (const note of notes.values()) note.links = note.links.map((target) => renamed.get(target) ?? target);
     },
     async graphFiles(signal, paths): Promise<VaultGraphFile[]> {
       signal.throwIfAborted();

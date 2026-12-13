@@ -59,10 +59,10 @@ export function detectCostSpike(
     ? { todayDkk, usualDkk } : undefined;
 }
 
-/** A review every six hours, aligned to the clock so restarts and replicas share one dedupe key per slot. */
-export function createTimerProducer(options: {
+/** A spend check every six hours, aligned to the clock; one spike event a day at most. */
+export function createCostSpikeProducer(options: {
   sink: ProactiveEventSink;
-  usageStore?: Pick<UsageStore, 'totalCostDkk'>;
+  usageStore: Required<Pick<UsageStore, 'totalCostDkk'>>;
   now: () => Date;
   intervalMs?: number;
   logger?: ProducerLogger;
@@ -72,16 +72,10 @@ export function createTimerProducer(options: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
 
-  async function fire(slot: Date) {
+  async function fire() {
     const now = options.now();
     try {
       if (options.allowed && !await options.allowed()) return;
-      await options.sink.enqueue({
-        source: 'timer', kind: 'review', dedupeKey: `timer:review:${slot.toISOString()}`,
-        summary: 'Periodic review: notice anything that has stalled, slipped or needs preparation.',
-        occurredAt: slot,
-      });
-      if (!options.usageStore?.totalCostDkk) return;
       const today = dayKey(now);
       const midnight = copenhagenDateStart(today);
       const [todayDkk, previousWeekDkk] = await Promise.all([
@@ -98,7 +92,7 @@ export function createTimerProducer(options: {
         });
       }
     } catch {
-      options.logger?.warn?.({ reason: 'timer_event_failed' }, 'proactive.event_producer');
+      options.logger?.warn?.({ reason: 'cost_spike_event_failed' }, 'proactive.event_producer');
     }
   }
 
@@ -108,7 +102,7 @@ export function createTimerProducer(options: {
     const next = new Date((Math.floor(now / interval) + 1) * interval);
     timer = setTimeout(() => {
       timer = undefined;
-      void fire(next).finally(schedule);
+      void fire().finally(schedule);
     }, next.getTime() - now);
     timer.unref();
   }
@@ -125,6 +119,7 @@ export function createTimerProducer(options: {
  * use their own durable provider cursors so a bounded situation sample never limits event discovery.
  */
 export function createSourceChangePoller(options: {
+  pollWatches?: ((sink: ProactiveEventSink, signal: AbortSignal) => Promise<void>) | undefined;
   sources: readonly ProactiveSource[];
   sink: ProactiveEventSink;
   queue: Pick<EventQueueStore, 'hasSource'>;
@@ -303,6 +298,10 @@ export function createSourceChangePoller(options: {
     const enabled = options.sources.filter((source) =>
       source.id !== 'weather' && !settings.paused && settings.sources[source.id] &&
       (source.id === 'mail' || source.id === 'calendar' || options.observe !== undefined));
+    if (options.pollWatches && !settings.paused && settings.sources.notes && settings.sources.news) {
+      try { await options.pollWatches(options.sink, controller.signal); }
+      catch { options.logger?.warn?.({ reason: 'watch_poll_failed' }, 'proactive.event_producer'); }
+    }
     let googleStatuses: Promise<readonly SourceStatus[]> | undefined;
     for (let offset = 0; offset < enabled.length && !stopped; offset += 3) {
       await Promise.all(enabled.slice(offset, offset + 3).map(async (source) => {

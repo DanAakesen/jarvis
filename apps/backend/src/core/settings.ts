@@ -1,20 +1,19 @@
 import type { FastifyInstance } from 'fastify';
 import { defaultTiboResetWatch, normalizeXWatches, type XWatch, type XWatchlist } from '@jarvis/contracts';
 import { canMatchXInterest } from '../proactive/x-watch-interest.js';
-import { defaultAwayModeState, presenceModes } from './away-mode.js';
 import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js';
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
 import { capabilityIndex } from './capability-index.js';
-import { builtInModeInstructions } from './presence-instructions.js';
 import {
-  appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  appearanceBuiltInThemeAccents, appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
+  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
-  AppearancePreferences, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
+  AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
 } from '@jarvis/contracts';
+import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
 } from './model-catalog.js';
@@ -59,6 +58,7 @@ export interface Settings {
   research: ResearchSettings;
   timeouts: TimeoutSettings;
   memory: MemorySettings;
+  calendar: CalendarSettings;
   location: HomeLocationSettings;
   codex: {
     model: string;
@@ -74,6 +74,8 @@ export interface Settings {
     screenShareDailyFrameCap: number;
     visionDailyBudgetUsd: number;
     conversationSummaryDailyLimit: number;
+    /** Posts the X stream may receive per UTC day; X bills each one. Zero keeps the stream closed. */
+    xDailyPostCap: number;
   };
   newProjects: {
     owner: string;
@@ -108,6 +110,8 @@ export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'openin
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
   write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  readInternal?(key: string): Promise<string | undefined>;
+  writeInternal?(key: string, value: string): Promise<void>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
@@ -120,6 +124,12 @@ export class XWatchlistConflict extends Error {}
 export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>): void {
   app.nowEventHub.publish({ type: 'settings_changed' });
 }
+
+export const builtInModeInstructions: Readonly<Record<'present' | 'away' | 'on_the_move', string>> = Object.freeze({
+  present: 'I give normal, richer answers and may point Dan to windows and reports. I summarise queued work on return. I fetch needed content with my tools; I may offer manual sharing, never insist.',
+  away: 'I carry out Dan\'s requests with my tools without another approval, including while he is away. I queue only work that genuinely requires his screen and explain what is needed.',
+  on_the_move: 'I am voice-first while Dan is driving or walking: one very short sentence unless clarity needs more. I never ask him to paste, type, copy, open or read anything, or look at a screen. I fetch issues, notes, files and calendar with my tools and tell him the result. I offer to save details to a note or the board for later, never claim I saved them without tool success. I act on Dan\'s requests without asking for another approval, using conversation context. I defer long output: "I\'ll put the details in your notes/board, say \'read it\' if you want it now."',
+});
 
 export const defaultSettings: Settings = {
   xWatchlist: { watches: [{ ...defaultTiboResetWatch }] },
@@ -153,6 +163,7 @@ export const defaultSettings: Settings = {
     automaticCapture: true,
     captureHealthAndFinance: false,
   },
+  calendar: { workMirrorEmail: '', workMirrorPrivate: true, eventAlerts: false },
   location: { city: '', latitude: null, longitude: null, observedAt: null, permission: 'unknown' },
   codex: { model: defaultRoleModels.codex, reasoning: 'default' },
   copilot: { model: defaultRoleModels.copilot },
@@ -166,6 +177,7 @@ export const defaultSettings: Settings = {
     screenShareDailyFrameCap: 300,
     visionDailyBudgetUsd: 1,
     conversationSummaryDailyLimit: 24,
+    xDailyPostCap: 100,
   },
   newProjects: {
     owner: 'DanAakesen',
@@ -235,6 +247,11 @@ const settingKeys = {
     automaticCapture: 'memory.automatic_capture',
     captureHealthAndFinance: 'memory.capture_health_and_finance',
   },
+  calendar: {
+    workMirrorEmail: WORK_MIRROR_EMAIL_KEY,
+    workMirrorPrivate: WORK_MIRROR_PRIVATE_KEY,
+    eventAlerts: 'calendar.event_alerts',
+  },
   location: {
     city: 'location.home_city',
     latitude: 'location.latitude',
@@ -250,6 +267,7 @@ const settingKeys = {
     screenShareDailyFrameCap: 'global.screen_share_daily_frame_cap',
     visionDailyBudgetUsd: 'global.vision_daily_budget_usd',
     conversationSummaryDailyLimit: 'global.conversation_summary_daily_limit',
+    xDailyPostCap: 'global.x_daily_post_cap',
   },
   newProjects: {
     owner: 'new_projects.owner',
@@ -357,6 +375,10 @@ function validSetting(
     }
     if (key === 'automaticCapture' || key === 'captureHealthAndFinance') return typeof value === 'boolean';
   }
+  if (area === 'calendar') {
+    if (key === 'workMirrorEmail') return validWorkMirrorEmail(value);
+    if (key === 'workMirrorPrivate' || key === 'eventAlerts') return typeof value === 'boolean';
+  }
   if (area === 'location') {
     if (key === 'city') {
       return typeof value === 'string' && value.length <= 100 && value.trim() === value &&
@@ -397,6 +419,9 @@ function validSetting(
   }
   if (area === 'global' && key === 'conversationSummaryDailyLimit') {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 48;
+  }
+  if (area === 'global' && key === 'xDailyPostCap') {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 1000;
   }
   if (area === 'newProjects') {
     if (key === 'owner') {
@@ -522,6 +547,7 @@ const settingsPatchSchema = {
           properties: timeoutSettingsSchema.properties,
         },
         memory: memorySettingsSchema,
+        calendar: calendarSettingsSchema,
         location: homeLocationSettingsSchema,
         codex: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -543,6 +569,7 @@ const settingsPatchSchema = {
             screenShareDailyFrameCap: { type: 'integer', minimum: 1, maximum: 300 },
             visionDailyBudgetUsd: { type: 'number', minimum: 0, maximum: 100 },
             conversationSummaryDailyLimit: { type: 'integer', minimum: 0, maximum: 48 },
+            xDailyPostCap: { type: 'integer', minimum: 0, maximum: 1000 },
           },
         },
         newProjects: {
@@ -565,12 +592,15 @@ const settingsPatchSchema = {
 interface SettingField {
   path: string;
   type: string | readonly string[];
+  description?: string;
   allowedValues?: readonly unknown[];
   minimum?: number;
   maximum?: number;
   minLength?: number;
   maxLength?: number;
   pattern?: string;
+  maxItems?: number;
+  items?: unknown;
   nowConfirmation: boolean;
 }
 
@@ -582,6 +612,8 @@ interface FieldSchema {
   minLength?: number;
   maxLength?: number;
   pattern?: string;
+  maxItems?: number;
+  items?: unknown;
   properties?: Record<string, FieldSchema>;
 }
 
@@ -593,6 +625,12 @@ const modelFieldRoles: Record<string, ModelRole> = {
   'codex.model': 'codex',
   'codex.reasoning': 'codex',
   'copilot.model': 'copilot',
+};
+
+const settingFieldDescriptions: Readonly<Record<string, string>> = {
+  'calendar.workMirrorEmail': 'Owner work email address for the work calendar mirror (empty string disables it). Invites this address to eligible personal primary-calendar events so the work calendar shows busy; never reads the work calendar or work mail. First save or change triggers a bounded backfill sending invitations for up to 100 upcoming eligible events per pass (also notifying any other guests on those events).',
+  'calendar.workMirrorPrivate': 'When true (default), marks newly mirrored personal events private (visibility: "private") unless the event already has an explicit visibility.',
+  'calendar.eventAlerts': 'When true, Jarvis sends an iPhone push notification shortly before upcoming calendar events (default false). Not email and unrelated to calendar.workMirrorEmail.',
 };
 
 export function settingsFieldsForCatalogue(catalogue: ModelCatalogue, current: Settings): SettingField[] {
@@ -613,14 +651,17 @@ export function settingsFieldsForCatalogue(catalogue: ModelCatalogue, current: S
             ...reasoningForModel(catalogue, role, current.roles[role].model),
           ]
         : schema.enum ?? (schema.type === 'boolean' ? [true, false] : undefined);
-      const { type, minimum, maximum, minLength, maxLength, pattern } = schema;
+      const { type, minimum, maximum, minLength, maxLength, pattern, maxItems, items } = schema;
+      const description = settingFieldDescriptions[path];
       fields.push({
-        path, type, ...(allowedValues ? { allowedValues } : {}),
+        path, type, ...(description ? { description } : {}), ...(allowedValues ? { allowedValues } : {}),
         ...(minimum === undefined ? {} : { minimum }),
         ...(maximum === undefined ? {} : { maximum }),
         ...(minLength === undefined ? {} : { minLength }),
         ...(maxLength === undefined ? {} : { maxLength }),
         ...(pattern === undefined ? {} : { pattern }),
+        ...(maxItems === undefined ? {} : { maxItems }),
+        ...(items === undefined ? {} : { items }),
         nowConfirmation: Boolean(role) || path === 'global.visionDailyBudgetUsd',
       });
     }
@@ -676,6 +717,12 @@ export function settingsPatchRefusal(value: unknown, catalogue: ModelCatalogue, 
         }
         return hint(`${area}.${key}`);
       }
+    }
+  }
+  if (patch.appearance && Object.hasOwn(patch.appearance, 'theme-id')) {
+    const nextThemes = patch.appearance.themes ?? current.appearance.themes ?? [];
+    if (!isValidAppearanceThemeId(patch.appearance['theme-id'], nextThemes)) {
+      return `Invalid settings key appearance.theme-id. Use null, a built-in theme id (${appearanceBuiltInThemeIds.join(', ')}), or an id present in appearance.themes.`;
     }
   }
   const normalized = withRoleSettings(patch);
@@ -753,6 +800,11 @@ function isSettingsPatch(
       if (area === 'appearance' && setting === null &&
           (clearableAppearanceKeys as readonly string[]).includes(key)) continue;
       if (!validSetting(area as keyof Settings, key, setting, catalogue)) return false;
+    }
+    if (area === 'appearance' && Object.hasOwn(values, 'theme-id')) {
+      const appearance = values as Record<string, unknown>;
+      const nextThemes = Array.isArray(appearance.themes) ? appearance.themes : (current.appearance.themes ?? []);
+      if (!isValidAppearanceThemeId(appearance['theme-id'], nextThemes as AppearancePreferences['themes'])) return false;
     }
   }
   return true;
@@ -951,6 +1003,17 @@ export function validateSettingsPatch(
   }
   if (!isSettingsPatch(value, catalogue, current)) return null;
   const patch = withRoleSettings(value);
+  if (patch.appearance?.themes !== undefined) {
+    const trimmedThemes = patch.appearance.themes.map(entry => ({ ...entry, name: entry.name.trim() }));
+    const selectedThemeId = current.appearance['theme-id'] ?? null;
+    const clearSelected = patch.appearance['theme-id'] === undefined &&
+      selectedThemeId !== null && !isValidAppearanceThemeId(selectedThemeId, trimmedThemes);
+    patch.appearance = {
+      ...patch.appearance,
+      themes: trimmedThemes,
+      ...(clearSelected ? { 'theme-id': null } : {}),
+    };
+  }
   if (patch.xWatchlist?.watches) {
     const watches = normalizeXWatches(patch.xWatchlist.watches);
     if (!watches || watches.some(watch => !canMatchXInterest(watch.interest))) return null;
@@ -980,12 +1043,11 @@ export function settingsOptionsForCatalogue(catalogue: ModelCatalogue) {
 }
 
 export async function buildAgentSettingsPayload(
-  app: Pick<FastifyInstance, 'settingsStore' | 'modelCatalogue' | 'awayModeStore' | 'projectStore' | 'jarvisTools' | 'backendLogsConfigured'>,
+  app: Pick<FastifyInstance, 'settingsStore' | 'modelCatalogue' | 'projectStore' | 'jarvisTools' | 'backendLogsConfigured'>,
 ) {
   if (!app.settingsStore) throw new Error('Settings unavailable');
   const catalogue = await app.modelCatalogue.read();
   const settings = await readSettings(app.settingsStore, catalogue);
-  const presence = await app.awayModeStore?.read() ?? defaultAwayModeState;
   return {
     model: settings.jarvis.model,
     reasoningEffort: settings.jarvis.reasoning,
@@ -993,7 +1055,7 @@ export async function buildAgentSettingsPayload(
     identity: settings.identity,
     aboutMe: settings.aboutMe,
     identityContractVersion: identityContract.version,
-    compositionRevision: identityCompositionRevision(settings.identity, settings.aboutMe, settings.personality, presence),
+    compositionRevision: identityCompositionRevision(settings.identity, settings.aboutMe, settings.personality),
     memory: settings.memory,
     research: { timeoutSeconds: settings.research.timeoutSeconds },
     capabilityInstructions: capabilityInstructions(
@@ -1005,10 +1067,7 @@ export async function buildAgentSettingsPayload(
       capabilityIndex(app.jarvisTools),
     ),
     timeouts: settings.timeouts,
-    personality: settings.personality,
-    awayMode: presence.mode !== 'present',
-    mode: presence.mode,
-    changedAt: presence.changedAt,
+    personality: { responseStyle: settings.personality.responseStyle },
     jarvisRepository: JARVIS_REPOSITORY,
     projects: await projectContext(app),
   };
@@ -1071,11 +1130,18 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
     const saved = parseStoredValues(await app.settingsStore.read('appearance')).appearance;
     const appearance = { ...defaultSettings.appearance, ...saved };
-    const inheritedTints = Object.fromEntries([...mobileSurfaceKeys, 'surface-tint'].map(key => [key, null]));
+    const nullDefaults = Object.fromEntries(
+      Object.entries(appearanceFieldRegistry).filter(([, field]) => field.default === null).map(([key]) => [key, null]),
+    );
     return {
       appearance,
-      effective: { ...inheritedTints, ...appearanceDefaults, ...appearance },
-      options: { orbPresets: appearanceOrbPresets, fields: appearanceFieldSchemas, registry: appearanceFieldRegistry },
+      effective: { ...nullDefaults, ...appearanceDefaults, ...appearance },
+      options: {
+        orbPresets: appearanceOrbPresets,
+        builtInThemeAccents: appearanceBuiltInThemeAccents,
+        fields: appearanceFieldSchemas,
+        registry: appearanceFieldRegistry,
+      },
     };
   });
 
@@ -1157,23 +1223,10 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
               type: 'object',
               properties: {
                 responseStyle: selectSchema(settingsOptions.personalityResponseStyles),
-                modeInstructions: {
-                  type: 'object',
-                  properties: {
-                    present: { type: 'string', maxLength: 2_000 },
-                    away: { type: 'string', maxLength: 2_000 },
-                    on_the_move: { type: 'string', maxLength: 2_000 },
-                  },
-                  required: ['present', 'away', 'on_the_move'],
-                  additionalProperties: false,
-                },
               },
-              required: ['responseStyle', 'modeInstructions'],
+              required: ['responseStyle'],
               additionalProperties: false,
             },
-            awayMode: { type: 'boolean' },
-            mode: { type: 'string', enum: [...presenceModes] },
-            changedAt: { type: ['string', 'null'] },
             jarvisRepository: { type: 'string' },
             projects: {
               type: 'array',
@@ -1189,7 +1242,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
           required: [
             'model', 'reasoningEffort', 'roles', 'identity', 'aboutMe', 'identityContractVersion',
             'compositionRevision', 'memory', 'research', 'timeouts',
-            'personality', 'awayMode', 'mode', 'changedAt', 'capabilityInstructions',
+            'personality', 'capabilityInstructions',
           ],
           additionalProperties: false,
         },
@@ -1239,11 +1292,26 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
           return reply.code(400).send({ error: 'Invalid appearance value' });
         }
       }
+      const nextAppearance = body?.settings?.appearance;
+      if (isObject(nextAppearance) && (
+        (nextAppearance.themes !== undefined && !isAppearanceFieldValue('themes', nextAppearance.themes)) ||
+        (nextAppearance['theme-id'] !== undefined && !isAppearanceFieldValue('theme-id', nextAppearance['theme-id']))
+      )) {
+        return reply.code(400).send({ error: 'Invalid appearance value' });
+      }
       const presentation = (request.body as {
         settings?: { presentation?: Record<string, unknown> };
       } | undefined)?.settings?.presentation;
       if (presentation && typeof presentation === 'object' && !Array.isArray(presentation) &&
           presentation.showWork !== undefined && typeof presentation.showWork !== 'boolean') {
+        return reply.code(400).send({ error: 'Invalid setting value' });
+      }
+      const calendar = (request.body as {
+        settings?: { calendar?: Record<string, unknown> };
+      } | undefined)?.settings?.calendar;
+      // AJV would otherwise coerce a string such as "false" to a boolean.
+      if (calendar && typeof calendar === 'object' && !Array.isArray(calendar) &&
+          calendar.eventAlerts !== undefined && typeof calendar.eventAlerts !== 'boolean') {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
       const budget = (request.body as {
@@ -1258,6 +1326,13 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       } | undefined)?.settings?.global?.conversationSummaryDailyLimit;
       // Zero disables summaries, so null, booleans and strings must not coerce to it.
       if (summaryLimit !== undefined && typeof summaryLimit !== 'number') {
+        return reply.code(400).send({ error: 'Invalid setting value' });
+      }
+      const xPostCap = (request.body as {
+        settings?: { global?: { xDailyPostCap?: unknown } };
+      } | undefined)?.settings?.global?.xDailyPostCap;
+      // Zero closes the X stream, so the same rule applies.
+      if (xPostCap !== undefined && typeof xPostCap !== 'number') {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
       const research = (request.body as {
@@ -1305,8 +1380,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       if (error instanceof XWatchlistConflict) return reply.code(409).send({ error: 'Your X settings changed on another device. Refresh and try again.' });
       throw error;
     }
+    const workMirrorChanged = patch.calendar?.workMirrorEmail !== undefined
+      ? await recordWorkMirrorEmailChange(app.settingsStore, current.calendar.workMirrorEmail, patch.calendar.workMirrorEmail)
+      : false;
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
+    if (workMirrorChanged) await app.onCalendarWorkMirrorChanged?.(app.backgroundJobs);
     const credentials = await app.credentialStatusStore?.list() ?? [];
     return {
       settings: await readSettings(app.settingsStore, catalogue),

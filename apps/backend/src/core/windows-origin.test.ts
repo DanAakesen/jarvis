@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { WorkspaceCommandBroker } from './workspace-commands.js';
-import { bindWindowsTurn, releaseWindowsTurn, windowsOriginForMessage, windowsTurn } from './windows-origin.js';
+import { bindWindowsTurn, releaseWindowsTurn, windowsOriginForMessage, windowsPresentation, windowsTurn } from './windows-origin.js';
 
 function setup() {
   const broker = new WorkspaceCommandBroker();
@@ -79,5 +79,42 @@ describe('Windows turn routing', () => {
       expect(windowsOriginForMessage('other', id)).toBeUndefined();
     } finally { releaseWindowsTurn(id); }
     expect(windowsOriginForMessage('owner', id)).toBeUndefined();
+  });
+
+  it('names internal browser and external browser (Chrome) consistently, explains widget and internal-browser limits, and defaults desktop Chat to the internal browser', () => {
+    const widget = windowsPresentation('widget');
+    expect(widget).toContain('no internal browser pane here');
+    expect(widget).toContain('do not call browser_do with surface "panel" or omit surface');
+    expect(widget).toContain('offer to open it in the external browser (Chrome) or in desktop Chat');
+    expect(widget).toContain('never switch silently to Chrome');
+
+    const shared = windowsPresentation('browser', true);
+    expect(shared).toContain('internal browser');
+    expect(shared).toContain('external browser (Chrome');
+    expect(shared).toContain('explicitly shared with this turn');
+    expect(shared).toContain('pass url to navigate this shared tab');
+    expect(shared).toContain('click any listed control');
+    expect(shared).toContain('replaces the field’s content');
+    expect(shared).toContain('submit by clicking the page’s own button');
+    expect(shared).toContain('Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation');
+    expect(shared).not.toContain('Enter to submit');
+    expect(shared).not.toContain('empty text clears it');
+    expect(shared).not.toContain('empty clears it');
+    expect(shared).toContain('password, payment-card and one-time/verification code fields and values are never available');
+    expect(shared).toContain('make ONE call with mode "observe"');
+    expect(shared).toContain('ONLY when Dan explicitly asks for it');
+    expect(shared).toContain('ask whether to use the external browser (Chrome) instead of switching silently');
+
+    const unshared = windowsPresentation('browser', false);
+    expect(unshared).toContain('internal browser');
+    expect(unshared).toContain('external browser (Chrome');
+    expect(unshared).toContain('only navigate, read, click links, scroll and wait');
+    expect(unshared).toContain('form controls, typing, selecting, keys and focused typing require a shared tab');
+    expect(unshared).toContain('password, payment-card and one-time/verification code fields and values are never available');
+    expect(unshared).not.toContain('Enter to submit');
+    expect(unshared).not.toContain('empty clears it');
+    expect(unshared).toContain('By default, web navigation');
+    expect(unshared).toContain('ONLY when Dan explicitly asks for it');
+    expect(windowsPresentation('desktop', true)).toContain('By default, web navigation');
   });
 });

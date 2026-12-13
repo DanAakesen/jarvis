@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { createLiveXContext } from './x-live-context.js';
+import { createLiveXContext, MAX_QUOTED_X_POST_CHARS, trimQuotedPostText } from './x-live-context.js';
 
 it('makes live text available only for its matched event until first use or expiry', () => {
   vi.useFakeTimers();
@@ -51,5 +51,33 @@ it('marks a semantic candidate as unreviewable only while its latest review had 
     expect(context.textUnavailable('77')).toBe(true);
     context.clear();
     expect(context.textUnavailable('77')).toBe(false);
+  } finally { context.clear(); }
+});
+
+it('includes bounded, labelled quoted post text, drops credential markers and trims only quoted text on request', () => {
+  const context = createLiveXContext();
+  const event = { source: 'x', kind: 'watch.matched', detail: { postId: '91', semanticReviewCandidate: true } };
+  const secretEvent = { source: 'x', kind: 'watch.matched', detail: { postId: '92', semanticReviewCandidate: true } };
+  try {
+    context.offer('91', 'Comment on an announcement.', 'Q'.repeat(MAX_QUOTED_X_POST_CHARS + 400));
+    const [section] = context.take([event]);
+    expect(section).toBeDefined();
+    expect(section).toContain('"quotedPost":{"text":"');
+    const jsonPart = section!.slice(section!.indexOf('{'));
+    const parsed = JSON.parse(jsonPart) as { text: string; quotedPost?: { text: string } };
+    expect(parsed.text).toBe('Comment on an announcement.');
+    expect(Array.from(parsed.quotedPost!.text).length).toBeLessThanOrEqual(MAX_QUOTED_X_POST_CHARS);
+
+    const trimmed = trimQuotedPostText(section!, 500);
+    expect(trimmed.savedBytes).toBeGreaterThanOrEqual(500);
+    expect(Buffer.byteLength(section!, 'utf8') - Buffer.byteLength(trimmed.section, 'utf8')).toBe(trimmed.savedBytes);
+    const trimmedParsed = JSON.parse(trimmed.section.slice(trimmed.section.indexOf('{'))) as { text: string; quotedPost?: { text: string } };
+    expect(trimmedParsed.text).toBe('Comment on an announcement.');
+    expect(trimmedParsed.quotedPost!.text.endsWith('…')).toBe(true);
+
+    context.offer('92', 'Normal primary wording.', 'Leaked api_key=dummyvalue12345678 inside quote');
+    const [secretSection] = context.take([secretEvent]);
+    expect(secretSection).toContain('Normal primary wording.');
+    expect(secretSection).not.toContain('quotedPost');
   } finally { context.clear(); }
 });

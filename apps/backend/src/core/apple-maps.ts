@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import {
-  appleMapsQuerySchema, isAppleMapsQuery, type AppleMapsViewData, type GeneratedView,
+  appleMapsQuerySchema, isAppleMapsQuery, type AppleMapsQuery, type AppleMapsSearch, type AppleMapsViewData, type GeneratedView,
 } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
 import { finalizeChatBlock, VoiceWindowArchiveFailure } from './chat-blocks.js';
 import { appleMapsMatchSummary } from './tool-calls.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { windowsTurn } from './windows-origin.js';
 import type { AppleMapsReceipt } from './workspace-commands.js';
 
 interface MapPresentation {
@@ -37,16 +38,46 @@ async function present(data: AppleMapsViewData, receipt: AppleMapsReceipt, voice
     : { presentation: 'This reply already has its maximum number of cards.' };
 }
 
+/**
+ * Lookups that need the iPhone: its location (no origin for a route), its MapKit ranking (nearby, nearest), a choice from one of
+ * its lookups, or a place search around a starting address. Everything else can be answered by the Apple Maps Server API.
+ */
+function needsIphone(input: AppleMapsQuery): boolean {
+  if (!('query' in input)) return true;
+  return input.nearby !== undefined || input.nearest === true || (input.searchOnly === true) === (input.origin !== undefined);
+}
+
+export const deviceOnlyRefusal = 'This lookup needs the iPhone (its current location or nearby ranking), and no iPhone with Jarvis open is connected. ' +
+  'Give a starting address for a route, or search for a named place with searchOnly.';
+
+async function serverLookup(input: AppleMapsSearch, request: FastifyRequest, signal: AbortSignal) {
+  const maps = request.server.appleMapsServer!;
+  if (input.searchOnly) {
+    const places = await maps.search(input.query, signal);
+    if (!places.length) return { source: 'server' as const, matches: 0, reason: 'no_matches' as const, presentation: 'No places to show.' };
+    const mapsUrl = places.length === 1 ? places[0]!.mapsUrl : `https://maps.apple.com/search?${new URLSearchParams({ query: input.query })}`;
+    return { source: 'server' as const, matches: places.length, places, mapsUrl, presentation: 'Open the place in Apple Maps with mapsUrl.' };
+  }
+  const found = await maps.route({
+    origin: input.origin!, destination: input.query,
+    ...(input.mode ? { mode: input.mode } : {}), ...(input.arriveBy ? { arriveBy: input.arriveBy } : {}),
+    ...(input.bufferMinutes !== undefined ? { bufferMinutes: input.bufferMinutes } : {}),
+  }, signal);
+  if (!found) return { source: 'server' as const, matches: 0, reason: 'no_matches' as const, presentation: 'No route to show.' };
+  return { source: 'server' as const, matches: 1, ...found, presentation: 'Open the route in Apple Maps with mapsUrl.' };
+}
+
 export const appleMapsTool: JarvisTool = {
   name: 'apple_maps',
   description: [
-    'Find a place, nearby business, route or travel time in Apple Maps on the connected iPhone.',
+    'Find a place, nearby business, route or travel time in Apple Maps. Use it first for any route, travel time, distance, nearby place or address question, before answering from general knowledge.',
     'For near me or my current location, omit origin. Let the iPhone acquire its location. Only pass origin when the user gives a starting place; never fill it from a last-reported city.',
     'For the nearest named business use nearest=true and the brand alone, including after an empty nearby search. The iPhone ranks MapKit matches by straight-line distance.',
     'For a nearby named shop use nearby=name and the brand alone; for a nearby category use nearby=category and the category. Include the checked radius only when returned.',
     'Use searchOnly for an unrestricted place lookup. For directions send a destination, driving or walking mode, and optional arriveBy and bufferMinutes. For a choice send lookupId and one-based ordinal.',
     'Report the origin source only when returned. For needs_origin on a current-location request, suggest enabling Precise Location for Jarvis or using a starting address. For a manual origin, ask for the full starting address.',
-    'The iPhone renders the map and speaks Voice results locally. Report only the receipt.',
+    'A route with an origin, or a searchOnly lookup without one, can be answered by the Jarvis server without an iPhone when it has an Apple Maps key (source server): it returns the route distance, duration and leaveBy, or up to three places, with mapsUrl. Give those facts and always the mapsUrl link that opens Apple Maps.',
+    'For source iphone, the iPhone renders the map and speaks Voice results locally. Report only the receipt.',
   ].join(' '),
   inputSchema: appleMapsQuerySchema,
   sensitive: true,
@@ -55,7 +86,17 @@ export const appleMapsTool: JarvisTool = {
   async execute(input, request, signal) {
     if (!isAppleMapsQuery(input)) throw new ToolRefusal('Give a destination or place to search for, and optional origin, mode, arrival time or buffer.');
     const voice = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice';
-    const { lookupId, ...receipt } = await request.server.workspaceCommands.appleMaps(request.server.ownerObjectId, input, voice, signal);
+    const owner = request.server.ownerObjectId;
+    if (request.server.appleMapsServer && 'query' in input) {
+      const iphone = request.server.workspaceCommands.hasAppleMapsPhone(owner);
+      // With an Apple Maps iPhone connected, Voice keeps it (map on the phone, spoken result), and so does a Chat turn without a
+      // Windows origin, so the iPhone's map card stays. Chat turns carry no client marker, so a web Chat turn takes this path too.
+      // Windows turns and background wakes use the server.
+      const keepIphone = iphone && request.jarvisPi !== 'wake' && (voice || windowsTurn.getStore() === undefined);
+      if (!needsIphone(input) && !keepIphone) return serverLookup(input, request, signal);
+      if (!iphone) throw new ToolRefusal(deviceOnlyRefusal);
+    }
+    const { lookupId, ...receipt } = await request.server.workspaceCommands.appleMaps(owner, input, voice, signal);
     if ('nearby' in input && input.nearby && receipt.matches > 0 && !receipt.nearbyRadiusMeters) {
       throw new ToolRefusal('The iPhone did not verify that these places are nearby.');
     }
@@ -72,6 +113,6 @@ export const appleMapsTool: JarvisTool = {
         else display = { presentation: 'The map could not be shown.' };
       }
     }
-    return { ...receipt, ...(receipt.matches > 1 ? { lookupId } : {}), ...display };
+    return { source: 'iphone', ...receipt, ...(receipt.matches > 1 ? { lookupId } : {}), ...display };
   },
 };

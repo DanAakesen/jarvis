@@ -1,4 +1,4 @@
-import { createXSource } from './x.js';
+import { createXStreamSource } from './x.js';
 import type { ProactiveSource, SourceId } from '../types.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import type { TaskStore } from '../../factory/task-store.js';
@@ -27,21 +27,21 @@ export interface SourceDependencies extends ContextDependencies {
 }
 
 export function buildSourceRegistry(dependencies: SourceDependencies): ProactiveSource[] {
-  const calendar = createCalendarSource(dependencies.googleApiClient);
+  const calendar = createCalendarSource(dependencies.googleApiClient, dependencies.settingsStore);
   const sources: ProactiveSource[] = [
     calendar,
     createFactorySource(dependencies.taskStore),
     createMailSource(dependencies.googleApiClient),
     createNewsSource(),
     createTodosSource(dependencies.vaultClient, true),
-    createTravelSource(dependencies.googleApiClient),
+    createTravelSource(dependencies.googleApiClient, dependencies.settingsStore),
     dailyWeatherSource(dependencies.pool && dependencies.ownerObjectId
       ? createDailyWeatherStore(dependencies.pool, dependencies.ownerObjectId) : undefined, readTripForecast, calendar),
     createLocationSource(dependencies.settingsStore),
   ];
   sources.push(...createContextSources(dependencies));
   sources.sort((left, right) => left.id.localeCompare(right.id));
-  sources.push(dependencies.xSource ?? createXSource());
+  sources.push(dependencies.xSource ?? createXStreamSource());
   return sources;
 }
 

@@ -1,27 +1,29 @@
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import type { EventQueueStore } from '../proactive/events/event-queue.js';
-import { effectiveProactiveBudget } from '../proactive/budget.js';
+import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import type { ProactiveStore } from '../proactive/store.js';
-import { backgroundPace, copenhagenDayStart, isQuietHour, nextSlotAfter } from '../proactive/time.js';
+import { copenhagenDayStart, isQuietHour, monthKey, nextSlotAfter } from '../proactive/time.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
-
-export function nextEventSatisfiedSlot(now: Date): string | null {
-  const next = nextSlotAfter(now).key;
-  // The morning check-in is due even when a different event was handled overnight.
-  return next.endsWith('T07:00') ? null : next;
-}
+/** Daily allowance of X-forced prompt wakes per local day so live watch posts wake promptly without starving other work. */
+export const MAX_X_WATCH_PROMPT_WAKES_PER_DAY = 6;
+/** Daily turns kept in reserve for mail/calendar/owner wakes and scheduled morning/evening looks; X never spends them. */
+export const X_WATCH_PROMPT_WAKE_TURN_RESERVE = 6;
 
 export interface PiBackgroundSlotStatus {
+  /** Full wakes today, against the daily turn fuse (`allowed`). The fuse only stops a runaway loop; money paces the wakes. */
   readonly used: number;
   readonly allowed: number;
   readonly remaining: number;
+  /** Event wakes today that handled a prompt X watch match without an owner-class event, read from stored batches/events. */
+  readonly xWatchPromptUsed?: number;
   readonly lastAt: string | null;
   readonly lastActivationType: 'event' | 'scheduled' | null;
-  readonly lastSatisfiedSlot: string | null;
   readonly nextAllowedAt: string | null;
   readonly quiet: boolean;
+  /** Today's wake and scoring spend against the allowance for background wakes (`dayBudget`). Null when spend cannot be read. */
+  readonly day: ReturnType<typeof dayBudget> | null;
   readonly queue: {
     readonly pending: number;
     readonly leased: number;
@@ -29,11 +31,28 @@ export interface PiBackgroundSlotStatus {
   };
 }
 
+/**
+ * Whether an X watch match may force an immediate wake right now: within today's bounded allowance, above the daily turn
+ * reserve, and outside the spacing window immediately before the 07:00 scheduled morning wake.
+ */
+export function canForceXWatchPromptWake(
+  status: Pick<PiBackgroundSlotStatus, 'remaining' | 'xWatchPromptUsed'>,
+  at: Date,
+): boolean {
+  if ((status.xWatchPromptUsed ?? 0) >= MAX_X_WATCH_PROMPT_WAKES_PER_DAY) return false;
+  if (status.remaining <= X_WATCH_PROMPT_WAKE_TURN_RESERVE) return false;
+  const nextSlot = nextSlotAfter(at);
+  // Keep a 2x wake-gap margin so a tick starting just before the window cannot reserve inside the 10m gap and space out 07:00.
+  if (nextSlot.key.endsWith('T07:00') && nextSlot.at.getTime() - at.getTime() <= MIN_WAKE_GAP_MS * 2) return false;
+  return true;
+}
+
 export type PiBackgroundReservation =
   | { readonly allowed: true; readonly status: PiBackgroundSlotStatus; readonly reservedAt: Date }
   | {
     readonly allowed: false;
-    readonly reason: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted' | 'digest_reserved';
+    readonly reason: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'daily_budget' | 'policy_changed' | 'budget_exhausted'
+      | 'digest_reserved';
     readonly status: PiBackgroundSlotStatus;
     readonly reservedAt?: Date;
   };
@@ -45,13 +64,14 @@ export interface PiBackgroundSlotService {
     readonly runId: string;
     readonly eventCount: number;
     readonly activationType: 'event' | 'scheduled';
-    readonly satisfiedSlot?: string | null;
     readonly allowQuiet?: boolean;
     readonly policyRevision?: string;
     readonly worstCaseDkk?: number;
     readonly digestWindow?: string;
-    /** Every event in this wake is background class: it may use only its paced share of the day's turns. */
+    /** Only background events woke PI: the wake also answers to today's allowance, not only the monthly cap. */
     readonly backgroundOnly?: boolean;
+    /** An X watch match forced this background wake under the bounded daily X allowance and turn reserve. */
+    readonly xWatchPromptWake?: boolean;
     /** Cumulative, already observed spend in this same wake before another provider response. */
     readonly continuationObservedDkk?: number;
   }): Promise<PiBackgroundReservation>;
@@ -66,10 +86,12 @@ export function createPiBackgroundSlotService(options: {
     const at = options.now();
     const settings = await options.proactive.settings.read();
     const day = copenhagenDayStart(at);
-    const [used, last, recovery] = await Promise.all([
+    const [used, xWatchPromptUsed, last, recovery, spent] = await Promise.all([
       options.queue.modelBatchesSince(day),
+      options.queue.xWatchPromptBatchesSince(day).catch(() => MAX_X_WATCH_PROMPT_WAKES_PER_DAY),
       options.queue.lastBatch(),
       options.queue.recovery(at),
+      options.proactive.spend?.dayTotals(monthKey(at), day).catch(() => null) ?? null,
     ]);
     const quiet = isQuietHour(at);
     const lastAt = last?.at ?? null;
@@ -81,13 +103,14 @@ export function createPiBackgroundSlotService(options: {
       used,
       allowed,
       remaining: Math.max(0, allowed - used),
+      xWatchPromptUsed,
       lastAt: lastAt?.toISOString() ?? null,
       lastActivationType: last?.activationType ?? null,
-      lastSatisfiedSlot: last?.satisfiedSlot ?? null,
       nextAllowedAt: used >= allowed || !settings.paused && nextAllowed.getTime() <= at.getTime()
         ? null
         : nextAllowed.toISOString(),
       quiet,
+      day: spent ? dayBudget(effectiveProactiveBudget(settings.monthlyBudgetDkk), spent, at) : null,
       queue: recovery,
     };
   }
@@ -119,27 +142,27 @@ export function createPiBackgroundSlotService(options: {
             at: sampledAt,
             dayStart: copenhagenDayStart(sampledAt),
             quiet: isQuietHour(sampledAt),
-            satisfiedSlot: input.activationType === 'event'
-              ? input.digestWindow || input.backgroundOnly ? null : nextEventSatisfiedSlot(sampledAt)
-              : input.satisfiedSlot ?? null,
-            pace: backgroundPace(sampledAt),
           };
         },
         eventCount: input.eventCount,
         activationType: input.activationType,
         ...(input.backgroundOnly ? { backgroundOnly: true } : {}),
+        ...(input.xWatchPromptWake ? {
+          xWatchPromptWake: true,
+          xWatchPromptLimit: MAX_X_WATCH_PROMPT_WAKES_PER_DAY,
+          xWatchTurnReserve: X_WATCH_PROMPT_WAKE_TURN_RESERVE,
+        } : {}),
         allowQuiet: input.allowQuiet === true,
         minimumGapMs: MIN_WAKE_GAP_MS,
         fallbackAllowed: Math.min(backgroundTurnAllowance.maximum, settings.backgroundTurnsPerDay),
         expectedPolicyRevision: policyRevision,
         worstCaseDkk: input.worstCaseDkk ?? 0,
-        ...(continuation === undefined ? {} : {
-          continuationObservedDkk: roundUpDkk(continuation),
-          fallbackBudgetDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
-          ...(options.proactive.spend ? {
-            fallbackSpentDkkForMonth: (month: string) => options.proactive.spend!.monthTotal(month),
-          } : {}),
-        }),
+        fallbackBudgetDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
+        ...(options.proactive.spend ? {
+          fallbackSpentDkkForMonth: (month: string) => options.proactive.spend!.monthTotal(month),
+          fallbackDayTotals: (month: string, dayStart: Date) => options.proactive.spend!.dayTotals(month, dayStart),
+        } : {}),
+        ...(continuation === undefined ? {} : { continuationObservedDkk: roundUpDkk(continuation) }),
         ...(input.digestWindow ? { digestWindow: input.digestWindow } : {}),
       });
       if (!reservation.allowed) {

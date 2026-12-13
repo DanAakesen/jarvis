@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { ownerSessionAuditReasons } from './auth/session/audit.js';
+import { browserVerificationFailureReasons } from './core/browser-agent.js';
 import {
   createLogger, createTelemetry, errorClassName, isRegisteredLogEvent, safeErrorFields, safeHistoricalLogFields,
 } from './logging.js';
@@ -284,6 +285,40 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
+  it('exports only content-free browser verification failure diagnostics and accepts every browserVerificationFailureReason', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    for (const reason of browserVerificationFailureReasons) {
+      logger.warn({
+        surface: 'internal_browser',
+        model: 'gpt-6.1-terra',
+        reason,
+        statusCode: 400,
+        errorClass: 'TimeoutError',
+        url: 'https://private.example/secret?token=abc',
+        title: 'Private Page',
+        goal: 'Private Goal',
+        body: 'Private provider error body',
+      }, 'browser_do.verification_failed');
+    }
+    logger.warn({ surface: 'private', model: 'bad model name', reason: 'private', statusCode: 99, errorClass: 'bad class!' }, 'browser_do.verification_failed');
+    const parsed = records.map((r) => JSON.parse(r) as Record<string, unknown>);
+    expect(parsed.slice(0, browserVerificationFailureReasons.length).map((r) => r.reason)).toEqual([...browserVerificationFailureReasons]);
+    expect(parsed[0]).toMatchObject({
+      msg: 'browser_do.verification_failed',
+      surface: 'internal_browser',
+      model: 'gpt-6.1-terra',
+      statusCode: 400,
+      errorClass: 'TimeoutError',
+    });
+    expect(parsed.at(-1)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'browser_do.verification_failed',
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret|token/iu);
+  });
+
   it.each([
     { event: 'image_generation.failed', fields: { reason: 'provider_http_error', status: 429 } },
   ])('exports only safe generation diagnostics for $event', ({ event, fields }) => {
@@ -424,6 +459,23 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('private');
   });
 
+  it('exports only surface and noteAppended on pi.unbacked_action_claim', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    logger.warn({ surface: 'message_dan', noteAppended: false, text: 'private message', tool: 'private' }, 'pi.unbacked_action_claim');
+    logger.warn({ surface: 'private', noteAppended: 'yes' }, 'pi.unbacked_action_claim');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.unbacked_action_claim',
+      surface: 'message_dan', noteAppended: false,
+    });
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.unbacked_action_claim',
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
   it('exports only the bounded fields of a pi.mcp_tool and never arguments, results or the turn reference', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -514,6 +566,7 @@ describe('structured log export', () => {
 
   it.each([
     ['pi.brain_tick', { outcome: 'daily_cap', queued: 7, wakesToday: 12, nextDueInSec: 129_600, spendMonthDkk: 14.2 }],
+    ['pi.brain_tick', { outcome: 'daily_budget', refusedBy: 'daily_allowance', spendTodayDkk: 2.4, allowanceTodayDkk: 2.8 }],
     ['pi.brain_state', { enabled: false, paused: true }],
     ['pi.brain_state', { reason: 'unreadable' }],
     ['pi.reflection', { outcome: 'completed', messages: 8, memoriesSaved: 1, profileChanged: true }],
@@ -573,7 +626,9 @@ describe('structured log export', () => {
     ['pi.priority', { reason: 'scorer_failed', failure: 'unavailable' }],
     ['pi.priority', { policyVersion: 3, waiting: 12, closed: 4, collapsed: 2, model: 6, fallback: 0, deferred: 0 }],
     ['proactive.tibo_stream', { state: 'credits_required' }],
-    ['proactive.tibo_stream', { state: 'connected' }],
+    ['proactive.tibo_stream', { state: 'connected', gapMs: 18004 }],
+    ['proactive.tibo_stream', { state: 'rate_limited', refusal: 'request', httpStatus: 429, remaining: 0, reset: 12345 }],
+    ['proactive.tibo_stream', { state: 'catchup_completed', queries: 3, returned: 2, processed: 1, matched: 1 }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -1070,7 +1125,7 @@ describe('structured log export', () => {
   it.each([
     'sandbox_heartbeat.poll_failed', 'sandbox_heartbeat.configuration_missing',
     'budget_alert.check_failed', 'task_event_archive.failed', 'project_policy.confirmation_failed',
-    'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc_bridge.status_update_failed',
+    'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
     'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
     'google.calendar_batch_item_failed',
     'telemetry.close_failed',
@@ -1177,6 +1232,15 @@ describe('structured log export', () => {
     }));
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
+  });
+
+  it('logs a meal estimate as outcome, model and tokens only', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    const fields = { outcome: 'estimated', model: 'gpt-6-luna', inputTokens: 900, outputTokens: 120 };
+    logger.info({ ...fields, image: 'private-image', name: 'private-meal', energyKcal: 640 }, 'health.meal_estimate');
+    expect(JSON.parse(records[0]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'health.meal_estimate', ...fields });
   });
 
   it('exports watch metadata without images, summaries, comments, or watch instructions', () => {
@@ -1556,19 +1620,6 @@ describe('structured log export', () => {
     });
     expect(records.join('') + JSON.stringify(sdk.trackTrace.mock.calls)).not.toContain('secret');
   });
-  it('exports recipe timing through P5-14 without recipe content', () => {
-    const records: string[] = [];
-    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
-    const logger = createLogger({ logLevel: 'info' }, sdk, output);
-    const phases = ['recipe_select', 'recipe_verify', 'recipe_plan', 'recipe_run'];
-    for (const phase of phases) {
-      logger.info({ phase, durationMs: 12.5, goal: 'private-content', target: 'private-content', text: 'private-content' }, 'chat.latency');
-    }
-    expect(records.map(record => JSON.parse(record).phase)).toEqual(phases);
-    expect(records.map(record => JSON.parse(record).durationMs)).toEqual(phases.map(() => 12.5));
-    expect(records.join('')).not.toContain('private-content');
-    expect(JSON.stringify(sdk.trackTrace.mock.calls)).not.toContain('private-content');
-  });
   it('exports bounded chat and voice failure diagnostics', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -1633,7 +1684,7 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sdk.trackTrace.mock.calls)).not.toContain('secret');
   });
-  it('exports only allowlisted voice-turn and PC-bridge timing metadata', () => {
+  it('exports only allowlisted voice-turn and PC command timing metadata', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const sink = { ...sdk, trackTrace: vi.fn() };
@@ -1650,7 +1701,7 @@ describe('structured log export', () => {
     logger.info({
       command: 'browser_act', outcome: 'refused', roundTripMs: 42,
       arguments: 'arguments-secret', url: 'url-secret',
-    }, 'pc_bridge.command_timing');
+    }, 'pc.command_timing');
 
     expect(JSON.parse(records[0]!)).toMatchObject({
       ...turn,
@@ -1661,10 +1712,10 @@ describe('structured log export', () => {
       { name: 'pc_open', startedMs: 36, finishedMs: 52, outcome: 'ok' },
     ]);
     expect(JSON.parse(records[1]!)).toMatchObject({
-      command: 'browser_act', outcome: 'refused', roundTripMs: 42, msg: 'pc_bridge.command_timing',
+      command: 'browser_act', outcome: 'refused', roundTripMs: 42, msg: 'pc.command_timing',
     });
     expect(sink.trackTrace.mock.calls.map(([trace]) => trace.message))
-      .toEqual(['voice.turn_timing', 'pc_bridge.command_timing']);
+      .toEqual(['voice.turn_timing', 'pc.command_timing']);
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
   });

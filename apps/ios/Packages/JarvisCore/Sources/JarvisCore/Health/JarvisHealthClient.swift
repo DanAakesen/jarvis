@@ -359,7 +359,7 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         guard draft.isValid else { throw JarvisClientError.invalidRequest }
         let response = try await client.performAuthenticatedRequest(
             method: .post,
-            path: ["health", "lifts"],
+            path: ["health", "max-lifts"],
             body: try JSONEncoder().encode(draft),
             idempotent: false
         )
@@ -370,13 +370,13 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         guard UUID(uuidString: result.entry.id) != nil else {
             throw JarvisHealthClientError.invalidResponse
         }
-        return result.entry.vault ?? .pending
+        return result.entry.vault ?? .synced
     }
 
     public func updateLift(id: String, edit: JarvisLiftEdit) async throws {
         guard UUID(uuidString: id) != nil, edit.isValid else { throw JarvisClientError.invalidRequest }
         let response = try await client.performAuthenticatedRequest(
-            method: .patch, path: ["health", "lifts", id],
+            method: .patch, path: ["health", "max-lifts", id],
             body: try JSONEncoder().encode(edit), idempotent: false
         )
         let result: LiftEnvelope = try decode(response.body)
@@ -386,7 +386,7 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
     public func deleteLift(id: String) async throws {
         guard UUID(uuidString: id) != nil else { throw JarvisClientError.invalidRequest }
         let response = try await client.performAuthenticatedRequest(
-            method: .delete, path: ["health", "lifts", id], idempotent: false
+            method: .delete, path: ["health", "max-lifts", id], idempotent: false
         )
         let result: LiftEnvelope = try decode(response.body)
         guard result.entry.id.lowercased() == id.lowercased() else { throw JarvisHealthClientError.invalidResponse }
@@ -400,7 +400,7 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         }
     }
 
-    /// Saves a workout. The entry is kept even when `vault` is `.pending`; repeating the same draft retries the copy.
+    /// Saves a workout. Repeating the same draft (same idempotency key) returns the saved workout, never a second one.
     public func createWorkout(_ draft: JarvisWorkoutDraft) async throws -> JarvisWorkoutEntry {
         guard draft.isValid else { throw JarvisClientError.invalidRequest }
         let response = try await client.performAuthenticatedRequest(
@@ -456,6 +456,18 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         guard (1...100).contains(limit), days.map({ [7, 14, 30].contains($0) }) ?? true else {
             throw JarvisClientError.invalidRequest
         }
+        return try await workoutsPage(days: days, limit: limit).items
+    }
+
+    /// The `days` values `GET /health/workouts` accepts. 90, 182 and 365 and a `limit` above 100 exist only on a server
+    /// that also answers `hasMore`; an older one refuses them with 400.
+    public static let workoutDays = [7, 14, 30, 90, 182, 365]
+
+    /// One page of saved workouts. `hasMore` is nil when the server does not say (an older one).
+    public func workoutsPage(days: Int?, limit: Int) async throws -> JarvisWorkoutPage {
+        guard (1...500).contains(limit), days.map({ Self.workoutDays.contains($0) }) ?? true else {
+            throw JarvisClientError.invalidRequest
+        }
         var query = [URLQueryItem(name: "limit", value: String(limit))]
         if let days { query.append(URLQueryItem(name: "days", value: String(days))) }
         let response = try await client.performAuthenticatedRequest(
@@ -464,16 +476,50 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
             queryItems: query,
             idempotent: true
         )
+        if response.statusCode == 400 { throw JarvisClientError.httpStatus(400) }
         guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
-        let result: WorkoutListEnvelope = try decode(response.body)
+        let result: JarvisWorkoutPage = try decode(response.body)
         guard result.items.count <= limit, result.items.allSatisfy(\.isValid) else {
             throw JarvisHealthClientError.invalidResponse
         }
-        return result.items
+        return result
+    }
+
+    public func updateWorkout(id: String, edit: JarvisWorkoutEdit) async throws {
+        guard UUID(uuidString: id) != nil, edit.isValid else { throw JarvisClientError.invalidRequest }
+        let response = try await client.performAuthenticatedRequest(
+            method: .patch, path: ["health", "workouts", id],
+            body: try JSONEncoder().encode(edit), idempotent: false
+        )
+        let result: WorkoutEnvelope = try decode(response.body)
+        guard result.entry.id.lowercased() == id.lowercased() else { throw JarvisHealthClientError.invalidResponse }
+    }
+
+    public func deleteWorkout(id: String) async throws {
+        guard UUID(uuidString: id) != nil else { throw JarvisClientError.invalidRequest }
+        let response = try await client.performAuthenticatedRequest(
+            method: .delete, path: ["health", "workouts", id], idempotent: false
+        )
+        let result: WorkoutEnvelope = try decode(response.body)
+        guard result.entry.id.lowercased() == id.lowercased() else { throw JarvisHealthClientError.invalidResponse }
+    }
+
+    /// Earlier exercises for the max-lift write-in field, most recently used first.
+    public func exercises(limit: Int = 100) async throws -> [JarvisExerciseSuggestion] {
+        guard (1...200).contains(limit) else { throw JarvisClientError.invalidRequest }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get,
+            path: ["health", "exercises"],
+            queryItems: [URLQueryItem(name: "limit", value: String(limit))],
+            idempotent: true
+        )
+        guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+        struct Envelope: Decodable { let items: [JarvisExerciseSuggestion] }
+        let result: Envelope = try decode(response.body)
+        return JarvisExerciseList.ordered(result.items)
     }
 
     private struct WorkoutEnvelope: Decodable { let entry: JarvisWorkoutEntry }
-    private struct WorkoutListEnvelope: Decodable { let items: [JarvisWorkoutEntry] }
 
     public func query(_ query: JarvisHealthQuery) async throws -> JarvisHealthQueryResult {
         let body: Data

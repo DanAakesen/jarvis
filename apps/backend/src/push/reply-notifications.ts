@@ -3,6 +3,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import { shouldRedact } from '../vault/index.js';
 import type {
   ClaimedReplyNotificationDelivery,
+  ReplyNotificationMessageState,
   ReplyNotificationStore,
 } from '../database/reply-notification-store.js';
 import type { ApprovalNotificationSender } from './approval-notifications.js';
@@ -24,6 +25,8 @@ export interface ReplyNotificationInput {
 
 export interface ReplyNotificationWorker {
   readonly notify: (reply: ReplyNotificationInput) => void;
+  /** Runs one bounded delivery pass and returns the recorded push state of `messageId`. */
+  readonly deliverMessage?: (messageId: string, signal?: AbortSignal) => Promise<ReplyNotificationMessageState>;
   runOnce(): Promise<number>;
   start(): void;
   stop(): Promise<void>;
@@ -111,6 +114,7 @@ function replyPayload(input: {
   readonly sessionId: string;
   readonly messageId: string;
   readonly alert: { readonly title: string; readonly body: string };
+  readonly proactive?: boolean;
 }): Buffer {
   return Buffer.from(JSON.stringify({
     aps: {
@@ -120,6 +124,8 @@ function replyPayload(input: {
       sound: 'default',
     },
     kind: 'reply',
+    // Lets the app show the banner of a message Jarvis started, while it is open on another screen.
+    ...(input.proactive ? { proactive: true } : {}),
     sessionID: input.sessionId,
     messageID: input.messageId,
   }));
@@ -130,12 +136,12 @@ function boundedProactivePayload(input: {
   readonly messageId: string;
   readonly alert: { readonly title: string; readonly body: string };
 }): Buffer {
-  const fullPayload = replyPayload(input);
+  const fullPayload = replyPayload({ ...input, proactive: true });
   if (fullPayload.length <= maxApnsPayloadBytes) return fullPayload;
 
   const body = shortenAtWord(input.alert.body, (candidate) =>
-    replyPayload({ ...input, alert: { ...input.alert, body: candidate } }).length <= maxApnsPayloadBytes);
-  return replyPayload({ ...input, alert: { ...input.alert, body } });
+    replyPayload({ ...input, proactive: true, alert: { ...input.alert, body: candidate } }).length <= maxApnsPayloadBytes);
+  return replyPayload({ ...input, proactive: true, alert: { ...input.alert, body } });
 }
 
 export function serializeReplyNotificationEvidence(
@@ -327,6 +333,38 @@ export function createReplyNotificationWorker(
 
   return {
     notify: () => { if (!stopping) run(); },
+    async deliverMessage(messageId: string, signal?: AbortSignal): Promise<ReplyNotificationMessageState> {
+      const read = (): Promise<ReplyNotificationMessageState> => services.store.messageDeliveryState
+        ? services.store.messageDeliveryState(owner, messageId, signal).catch(() => 'queued' as const)
+        : Promise.resolve('queued' as const);
+      if (stopping || signal?.aborted) return read();
+      const wait = (async () => {
+        if (running) await running.catch(() => undefined);
+        if (!stopping && !signal?.aborted) {
+          run();
+          await running?.catch(() => undefined);
+        }
+      })();
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      try {
+        await Promise.race([
+          wait,
+          new Promise<void>((resolve) => {
+            timeout = setTimeout(resolve, 4_000);
+            timeout.unref();
+            if (signal) {
+              onAbort = () => { resolve(); };
+              signal.addEventListener('abort', onAbort, { once: true });
+            }
+          }),
+        ]);
+      } finally {
+        if (timeout) clearTimeout(timeout);
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+      }
+      return read();
+    },
     runOnce,
     start() {
       if (timer || stopping) return;

@@ -217,9 +217,37 @@ public enum JarvisWidgetBuilder {
         )
     }
 
-    /// What needs Dan (approvals) and what is running, taken from the Factory numbers so both always agree.
+    /// What needs the user (approvals) and what is running, taken from the Factory numbers so both always agree.
     public static func home(now: Date, factory: JarvisFactoryWidgetData) -> JarvisHomeWidgetData {
         JarvisHomeWidgetData(generatedAt: now, approvals: factory.awaiting, running: factory.running)
+    }
+
+    /// The calendar entries that touch today or tomorrow, from a list the app already loaded. With the calendars the
+    /// entries carry the colour slot of their calendar; without them the entries stay uncoloured.
+    public static func agenda(
+        now: Date, calendar: Calendar, entries: [JarvisTodayCalendarEntry], calendars: [JarvisCalendarInfo] = []
+    ) -> JarvisAgendaWidgetData {
+        let start = calendar.startOfDay(for: now)
+        let end = calendar.date(byAdding: .day, value: 2, to: start) ?? start
+        func slot(_ entry: JarvisTodayCalendarEntry) -> Int? {
+            let info = calendars.first { $0.id == entry.calendarId } ?? calendars.first(where: \.primary)
+            guard let info else { return nil }
+            return JarvisCalendarColour.slot(forHex: info.colour, fallbackIndex: calendars.firstIndex { $0.id == info.id } ?? 0)
+        }
+        let candidates = entries
+            .filter { $0.end > start && $0.start < end }
+            // All-day and multi-day entries are not rows on any widget; they must not use up the room for real ones.
+            .filter { !($0.allDay ?? false) && $0.end.timeIntervalSince($0.start) < 86_400 }
+            .map { JarvisAgendaWidgetData.Event(id: $0.id, title: $0.title, start: $0.start, end: $0.end,
+                                                allDay: false, location: $0.location,
+                                                colourSlot: slot($0)) }
+            .sorted { ($0.start, $0.id) < ($1.start, $1.id) }
+        // Keep the one entry that just ended, for context, and then the ones running or still to come: the limit
+        // applies after this, so a busy morning does not push out the afternoon.
+        let ahead = candidates.filter { $0.end > now }
+        let context = candidates.last { $0.end <= now && calendar.isDate($0.start, inSameDayAs: now) }
+        let events = (context.map { [$0] } ?? []) + Array(ahead.prefix(JarvisAgendaWidgetData.maxEvents - (context == nil ? 0 : 1)))
+        return JarvisAgendaWidgetData(generatedAt: now, events: events)
     }
 
     private static func parseDate(_ value: String) -> Date? {

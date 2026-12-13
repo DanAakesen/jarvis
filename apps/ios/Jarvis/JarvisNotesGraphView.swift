@@ -1,12 +1,12 @@
+import Combine
 import JarvisCore
 import SwiftUI
 
-/// The Notes graph as a 3D scene: the vault's real notes and links, grouped in space by folder. Two fingers turn and
-/// tilt it, a pinch zooms, a tap selects (tapping the same spot again reaches notes hidden behind), and the selected
-/// note's preview above the dock opens the reader. The maths lives in `JarvisCore` (`JarvisGraphLayout`,
-/// `JarvisGraphProjector`, `JarvisGraphLife`); this file is state, gestures and layout, `JarvisGraphPainter` draws.
+/// The Notes Graph (card `ScreenPhoneGraph`, behaviour `graph2.js`): the vault as a sphere, one colour per top-level
+/// folder. It turns slowly; one finger turns it, a pinch zooms and brings out labels, a tap picks a point and opens its
+/// card under the cloud. A search brings the matches to the front with their links. The folder chips under the cloud
+/// hide or show a folder. The maths lives in `JarvisCore/Graph`; `JarvisNotesGraphScene` draws it.
 struct JarvisNotesGraphView: View {
-    @Environment(\.jarvisTheme) private var theme
     let graph: KnowledgeGraph
     let copy: JarvisNotesCopy
     let onOpen: (KnowledgeGraphNode) async -> Void
@@ -17,395 +17,251 @@ struct JarvisNotesGraphView: View {
 
     private struct Prepared {
         let graph: KnowledgeGraph
-        let layout: JarvisGraphLayout
-        let nodesByID: [String: KnowledgeGraphNode]
-        let calm: JarvisGraphPulseSchedule
-        let cheap: JarvisGraphPulseSchedule
+        let sphere: JarvisGraphSphere
+        let nodes: [KnowledgeGraphNode]
+        let titles: [String]
     }
 
+    /// The card's cloud: 360 pt wide and 352 pt high at rest, 300 pt high while a point's card is open.
+    private static let restingAspect: CGFloat = 360.0 / 352.0
+    private static let selectedAspect: CGFloat = 360.0 / 300.0
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisBackgroundPaused) private var isCovered
     @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var motionEnabled = true
+    @StateObject private var driver = JarvisGraphSphereDriver()
     @State private var prepared: Prepared?
     @State private var selectedID: String?
-    @State private var selectionStart = Date.distantPast
-    @State private var isCheap = JarvisNeuralRendering.usesCheapPath
-    @State private var isVisible = true
-    @StateObject private var driver = JarvisGraphDriver()
-    @State private var focusFeedback = 0
+    @State private var hiddenKeys = Set<String>()
+    @State private var isOnScreen = true
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
-    private var motionMode: JarvisGraphMotionMode {
-        JarvisGraphMotionMode(reduceMotion: reduceMotion, motionEnabled: motionEnabled, lowPower: isCheap)
+    private var motion: JarvisGraphSphereMotion {
+        JarvisGraphSphereMotion(scale: motionEnabled ? theme.motion.scale : 0, reduceMotion: reduceMotion)
     }
 
-    /// The prepared scene, only while it still belongs to the graph on screen.
-    private var current: Prepared? {
-        guard let prepared, prepared.graph == graph else { return nil }
-        return prepared
-    }
+    /// The sphere on screen. A refreshed vault or a new scope keeps the last one until the new one is ready, so the
+    /// picture never drops back to the loading view.
+    private var current: Prepared? { prepared }
 
     var body: some View {
-        JarvisThemeVStack(spacing: .medium) {
-            legend
-            // The preview floats over the bottom of the scene, so showing it never resizes the scene or moves a note.
-            scene.overlay(alignment: .bottom) {
-                if let prepared = current, let id = selectedID, let node = prepared.nodesByID[id] {
-                    preview(node)
-                }
+        Group {
+            if let prepared = current {
+                content(prepared)
+            } else {
+                JarvisLoadingView(title: copy.loading)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .task(id: graph) { await prepare() }
-        .onChange(of: searchMatches) { _, matches in focusSearch(matches) }
+        .onChange(of: searchMatches) { applySearch() }
+        .onChange(of: hiddenKeys) { applySearch() }
         .onChange(of: recenterToken) { recenter() }
-        .onAppear { isVisible = true }
-        .onDisappear { isVisible = false }
-        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
-            isCheap = JarvisNeuralRendering.usesCheapPath
-        }
-        .jarvisHaptics(.impact(weight: .light), trigger: focusFeedback)
-    }
-
-    // MARK: Legend
-
-    @ViewBuilder
-    private var legend: some View {
-        if let layout = current?.layout {
-            ScrollView(.horizontal) {
-                JarvisThemeHStack(spacing: .medium) {
-                    ForEach(legendClusters(layout), id: \.key) { cluster in
-                        JarvisThemeHStack(spacing: .xSmall) {
-                            Circle().fill(JarvisNotesGraphPalette.color(cluster.scope))
-                                .frame(width: theme.spacing.small, height: theme.spacing.small)
-                            Text(name(of: cluster))
-                        }
-                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                        .accessibilityElement(children: .combine)
-                    }
-                }
-            }
-            .scrollIndicators(.hidden)
+        .onAppear { isOnScreen = true }
+        .onDisappear { isOnScreen = false }
+        // The power notification arrives on any thread; state changes only on the main one.
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            driver.setLowPower(lowPower)
         }
     }
 
-    private func legendClusters(_ layout: JarvisGraphLayout) -> [JarvisGraphLayout.Cluster] {
-        layout.clusters.sorted { $0.count != $1.count ? $0.count > $1.count : $0.key < $1.key }
-    }
+    // MARK: Layout
 
-    private func name(of cluster: JarvisGraphLayout.Cluster) -> String {
-        cluster.key.isEmpty ? copy.vaultRoot : cluster.key
-    }
-
-    // MARK: Scene
-
-    @ViewBuilder
-    private var scene: some View {
-        if let prepared = current {
-            GeometryReader { geometry in
-                ZStack {
-                    timeline(prepared, size: geometry.size)
-                    gestureLayer(prepared)
-                }
-                .onChange(of: geometry.size, initial: true) { _, size in
-                    // Search matches that arrived before the scene had a size are framed as soon as it has one.
-                    driver.viewport = JarvisGraphViewport(width: Double(size.width), height: Double(size.height))
-                    if !searchMatches.isEmpty && driver.cameraBeforeSearch == nil { focusSearch(searchMatches) }
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(copy.graphAccessibilityLabel(noteCount: prepared.layout.nodes.count))
-                .accessibilityHint(copy.graphPanZoomHint)
-                .accessibilityIdentifier("notes.graph.canvas")
-                .accessibilityAction(named: copy[.list]) { onShowList() }
-                .accessibilityAction(named: copy[.recenter]) { recenter() }
-                .accessibilityAction(named: copy[.graphRotateLeft]) { nudge(yaw: 0.35, pitch: 0) }
-                .accessibilityAction(named: copy[.graphRotateRight]) { nudge(yaw: -0.35, pitch: 0) }
-                .accessibilityAction(named: copy[.graphTiltUp]) { nudge(yaw: 0, pitch: 0.25) }
-                .accessibilityAction(named: copy[.graphTiltDown]) { nudge(yaw: 0, pitch: -0.25) }
-                .accessibilityAction(named: copy[.graphZoomIn]) { nudgeZoom(1.4) }
-                .accessibilityAction(named: copy[.graphZoomOut]) { nudgeZoom(1 / 1.4) }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityElement(children: .contain)
-        } else {
-            JarvisLoadingView(title: copy.loading)
-        }
-    }
-
-    private func timeline(_ prepared: Prepared, size: CGSize) -> some View {
-        let activeMode = motionMode
-        let moving = driver.needsFrames
-        let interval: Double? = moving ? nil : activeMode.idleFrameInterval
-        // Nothing runs while the app is inactive, the page is covered, or the graph is still and untouched.
-        let paused = scenePhase != .active || !isVisible || (activeMode == .still && !moving)
-        return TimelineView(.animation(minimumInterval: interval, paused: paused)) { timeline in
-            let frame = driver.frame(
-                at: timeline.date, layout: prepared.layout,
-                schedule: activeMode == .cheap ? prepared.cheap : prepared.calm,
-                size: size, selectedID: selectedID, selectionStart: selectionStart, matches: searchMatches,
-                mode: activeMode
+    private func content(_ prepared: Prepared) -> some View {
+        let sphere = prepared.sphere
+        let hidden = hiddenFolders(sphere)
+        let selected = selectedID.flatMap { sphere.indexByID[$0] }
+        return VStack(spacing: theme.spacing.medium) {
+            JarvisNotesGraphScene(
+                driver: driver, motion: motion, hiddenFolders: hidden, selected: selected, titles: prepared.titles,
+                isVisible: isOnScreen && !isCovered, lowPower: lowPower,
+                onTap: { index in select(index.map { sphere.nodes[$0].id }, in: prepared) }
             )
-            let style = style(for: prepared)
-            ZStack {
-                Canvas { context, canvasSize in
-                    JarvisGraphPainter.paint(&context, size: canvasSize, frame: frame, style: style)
+            .aspectRatio(selected == nil ? Self.restingAspect : Self.selectedAspect, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            // The cloud reaches the edges of the screen, as on the card; it has no edge of its own.
+            .padding(.horizontal, -theme.spacing.large)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(JarvisNotesGraphStrings.label(notes: sphere.nodes.count, folders: sphere.folders.count))
+            .accessibilityHint(JarvisNotesGraphStrings.hint)
+            .accessibilityAddTraits(.allowsDirectInteraction)
+            .accessibilityIdentifier("notes.graph.canvas")
+            .accessibilityAction(named: copy[.list]) { onShowList() }
+            .accessibilityAction(named: copy[.recenter]) { recenter() }
+            .accessibilityAction(named: JarvisNotesGraphStrings.turnLeft) { turn(by: 0.4) }
+            .accessibilityAction(named: JarvisNotesGraphStrings.turnRight) { turn(by: -0.4) }
+            .accessibilityAction(named: copy[.graphZoomIn]) { zoom(by: 1.4) }
+            .accessibilityAction(named: copy[.graphZoomOut]) { zoom(by: 1 / 1.4) }
+
+            if let selected, prepared.nodes.indices.contains(selected) {
+                selectionCard(selected, in: prepared)
+            } else if hidden.count == sphere.folders.count {
+                JarvisEmptyState(title: JarvisNotesGraphStrings.allHidden, message: JarvisNotesGraphStrings.allHiddenMessage,
+                                 actionTitle: JarvisNotesGraphStrings.showAll) { hiddenKeys = [] }
+            } else {
+                folderChips(prepared)
+            }
+        }
+        .jarvisMotion(.slow, value: selected == nil)
+    }
+
+    // MARK: Folder chips
+
+    /// The folders with their counts, largest first; while searching, only the folders with matches and how many.
+    private func folderChips(_ prepared: Prepared) -> some View {
+        let sphere = prepared.sphere
+        let matches = matchCounts(sphere)
+        let folders = sphere.folders.indices.filter { matches.isEmpty || matches[$0] != nil }
+        // A vault with many top-level folders keeps every chip reachable: past three rows the chips scroll.
+        let rowSpacing = JarvisNotesGraphChip.rowSpacing(theme)
+        let shownHeight: CGFloat = theme.size.touchTarget * Self.chipRowsShown + rowSpacing * (Self.chipRowsShown - 1)
+        return ScrollView {
+            JarvisNotesGraphChipFlow(spacing: theme.spacing.compact, rowSpacing: rowSpacing) {
+                ForEach(folders, id: \.self) { index in
+                    let folder = sphere.folders[index]
+                    let isOn = !hiddenKeys.contains(folder.key)
+                    JarvisNotesGraphChip(
+                        title: name(of: folder), swatch: swatch(folder.colorSlot), count: matches[index] ?? folder.count,
+                        isOn: isOn, identifier: "notes.graph.folder.\(index)"
+                    ) { toggle(folder.key) }
+                    .accessibilityValue(isOn ? JarvisNotesGraphStrings.shown : JarvisNotesGraphStrings.hidden)
                 }
-                selectionPill(frame: frame, style: style)
             }
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .frame(maxHeight: shownHeight)
+    }
+
+    private static let chipRowsShown: CGFloat = 3
+
+    private func matchCounts(_ sphere: JarvisGraphSphere) -> [Int: Int] {
+        var counts: [Int: Int] = [:]
+        for id in searchMatches {
+            if let index = sphere.indexByID[id] { counts[sphere.nodes[index].folder, default: 0] += 1 }
+        }
+        return counts
+    }
+
+    private func name(of folder: JarvisGraphSphere.Folder) -> String {
+        folder.key.isEmpty ? copy.vaultRoot : folder.key
+    }
+
+    private func swatch(_ slot: Int) -> Color {
+        let dark = JarvisGraphFolderPalette.dark, light = JarvisGraphFolderPalette.light
+        let index = max(0, min(dark.count - 1, slot))
+        return JarvisDesignPalette.adaptive(dark: dark[index], light: light[index])
+    }
+
+    private func hiddenFolders(_ sphere: JarvisGraphSphere) -> Set<Int> {
+        Set(sphere.folders.indices.filter { hiddenKeys.contains(sphere.folders[$0].key) })
+    }
+
+    private func toggle(_ key: String) {
+        if hiddenKeys.contains(key) { hiddenKeys.remove(key) } else { hiddenKeys.insert(key) }
+        if let prepared = current, let selectedID, let index = prepared.sphere.indexByID[selectedID],
+           hiddenKeys.contains(prepared.sphere.folders[prepared.sphere.nodes[index].folder].key) {
+            select(nil, in: prepared)
         }
     }
 
-    /// The selected note's name follows the note. Real text, not canvas text, so a long title wraps to two lines and the
-    /// pill grows with it.
-    @ViewBuilder
-    private func selectionPill(frame: JarvisGraphFrame, style: JarvisGraphStyle) -> some View {
-        if let selected = frame.selected, let title = style.selectedTitle, frame.projected.indices.contains(selected) {
-            let note = frame.projected[selected]
-            JarvisGraphPillLayout(noteX: note.x, noteY: note.y, noteRadius: note.radius) {
-                Text(verbatim: title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(style.accent)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .jarvisPadding(.horizontal, .medium)
-                    .padding(.vertical, theme.spacing.small - 2)
-                    .background(RoundedRectangle(cornerRadius: JarvisGraphPillMetrics.cornerRadius).fill(Color.black.opacity(0.55)))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: JarvisGraphPillMetrics.cornerRadius)
-                            .strokeBorder(style.accent.opacity(0.6), lineWidth: 1)
-                    )
+    // MARK: Selection
+
+    private func selectionCard(_ index: Int, in prepared: Prepared) -> some View {
+        let sphere = prepared.sphere
+        let node = prepared.nodes[index]
+        let links = sphere.linked[index].map { other in
+            (node: prepared.nodes[other], swatch: swatch(sphere.folders[sphere.nodes[other].folder].colorSlot))
+        }
+        return JarvisNotesGraphSelectionCard(
+            node: node, swatch: swatch(sphere.folders[sphere.nodes[index].folder].colorSlot),
+            linkCount: sphere.linked[index].count, links: links,
+            onOpen: { Task { await onOpen(node) } },
+            onSelect: { linked in
+                hiddenKeys.remove(JarvisGraphSphere.folderKey(linked))
+                select(linked.id, in: prepared)
             }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-    }
-
-    private func style(for prepared: Prepared) -> JarvisGraphStyle {
-        let layout = prepared.layout
-        var titles: [Int: String] = [:]
-        for (index, node) in layout.nodes.enumerated() where searchMatches.contains(node.id) && titles.count < 6 {
-            if let title = prepared.nodesByID[node.id]?.title { titles[index] = title }
-        }
-        return JarvisGraphStyle(
-            clusterColors: layout.clusters.map { JarvisNotesGraphPalette.color($0.scope) },
-            clusterNames: layout.clusters.map { name(of: $0) },
-            neutral: Color.secondary,
-            accent: JarvisPalette.shared.primaryColor,
-            taskRing: JarvisPalette.shared.primaryColor,
-            selectedTitle: selectedID.flatMap { prepared.nodesByID[$0]?.title },
-            matchTitles: titles
         )
-    }
-
-    // MARK: Gestures
-
-    private func gestureLayer(_ prepared: Prepared) -> some View {
-        JarvisGraphGestureLayer(
-            onTouchDown: {
-                // A finger on the glass stops a glide or flight at once; a tap then tests the graph the owner sees.
-                guard driver.controller.isMoving else { return }
-                driver.controller.beginInteraction()
-                driver.invalidate()
-            },
-            onBegan: {
-                driver.controller.beginInteraction()
-                driver.isInteracting = true
-                driver.invalidate()
-            },
-            onOrbit: { delta in
-                let k = turnPerPoint
-                driver.controller.orbit(yaw: -Double(delta.width) * k, pitch: -Double(delta.height) * k)
-                driver.invalidate()
-            },
-            onTwist: { radians in
-                driver.controller.orbit(yaw: -Double(radians), pitch: 0)
-                driver.invalidate()
-            },
-            onPan: { delta in
-                driver.controller.pan(dx: Double(delta.width), dy: Double(delta.height))
-                driver.invalidate()
-            },
-            onPinch: { scale, point in
-                driver.controller.zoom(
-                    by: Double(scale), anchorX: Double(point.x), anchorY: Double(point.y), in: driver.viewport
-                )
-                driver.invalidate()
-            },
-            onEnded: { velocity in
-                driver.isInteracting = false
-                let k = turnPerPoint
-                driver.controller.release(
-                    yawVelocity: -Double(velocity.width) * k, pitchVelocity: -Double(velocity.height) * k,
-                    allowsInertia: motionMode.allowsInertia
-                )
-                driver.invalidate()
-            },
-            onTap: { point in tap(at: point, in: prepared) },
-            onLongPress: { point in focusNeighbourhood(at: point, in: prepared) }
-        )
-        .accessibilityHidden(true)
-    }
-
-    /// A drag across the view's width turns the graph half a revolution.
-    private var turnPerPoint: Double { Double.pi / max(driver.viewport.width, 1) }
-
-    private func tap(at point: CGPoint, in prepared: Prepared) {
-        let candidates = JarvisGraphHitTest.candidates(atX: Double(point.x), y: Double(point.y), in: driver.projected)
-        let currentIndex = selectedID.flatMap { prepared.layout.indexByID[$0] }
-        let next = JarvisGraphHitTest.selection(afterTapWith: candidates, current: currentIndex)
-        select(next.map { prepared.layout.nodes[$0].id }, in: prepared)
     }
 
     private func select(_ id: String?, in prepared: Prepared) {
         guard id != selectedID else { return }
         selectedID = id
-        selectionStart = Date()
+        let index = id.flatMap { prepared.sphere.indexByID[$0] }
+        driver.state.focus(on: index, motion: motion)
         driver.invalidate()
-        guard let id, let node = prepared.nodesByID[id], let index = prepared.layout.indexByID[id] else { return }
-        let connections = copy.graphConnections(prepared.layout.neighbours(of: index).count)
-        let tasks = copy.graphTasks(JarvisGraphTaskSummary(openTaskCount: node.openTaskCount))
-        let folder = node.directory.isEmpty ? copy.vaultRoot : node.directory
-        AccessibilityNotification.Announcement([node.title, folder, connections, tasks].joined(separator: ", ")).post()
+        guard let index else { return }
+        let node = prepared.nodes[index]
+        let folder = name(of: prepared.sphere.folders[prepared.sphere.nodes[index].folder])
+        AccessibilityNotification.Announcement(
+            [node.title, folder, JarvisNotesGraphStrings.links(prepared.sphere.linked[index].count)].joined(separator: ", ")
+        ).post()
     }
 
-    private func focusNeighbourhood(at point: CGPoint, in prepared: Prepared) {
-        let candidates = JarvisGraphHitTest.candidates(atX: Double(point.x), y: Double(point.y), in: driver.projected)
-        guard let index = candidates.first else { return }
-        select(prepared.layout.nodes[index].id, in: prepared)
-        focusFeedback += 1
-        let group = [index] + prepared.layout.neighbours(of: index)
-        fly(to: driver.controller.camera.framing(group, in: prepared.layout, viewport: driver.viewport, maximumZoom: 2.2))
-    }
+    // MARK: Camera
 
-    // MARK: Camera moves
-
-    /// Reduce Motion cuts to the new view instead of gliding.
-    private func fly(to camera: JarvisGraphCamera) {
-        driver.controller.fly(to: camera, animated: motionMode != .still)
+    private func turn(by radians: Double) {
+        driver.state.turn(by: radians, motion: motion)
         driver.invalidate()
     }
 
-    private func nudge(yaw: Double, pitch: Double) {
-        fly(to: driver.controller.camera.orbited(yaw: yaw, pitch: pitch))
-    }
-
-    private func nudgeZoom(_ factor: Double) {
-        let viewport = driver.viewport
-        fly(to: driver.controller.camera.zoomed(by: factor, anchorX: viewport.width / 2, anchorY: viewport.height / 2, in: viewport))
+    private func zoom(by factor: Double) {
+        driver.state.setUserZoom(driver.state.userZoom * factor, motion: motion)
+        driver.invalidate()
     }
 
     private func recenter() {
-        driver.cameraBeforeSearch = nil
         selectedID = nil
-        fly(to: .home)
+        driver.state.recenter(motion: motion)
+        driver.invalidate()
     }
 
-    /// Matches light up and the camera eases to frame them; clearing search goes back to where the owner was.
-    private func focusSearch(_ matches: Set<String>) {
-        guard let layout = current?.layout, driver.viewport.width > 0 else { return }
-        let indices = matches.compactMap { layout.indexByID[$0] }.sorted()
-        if indices.isEmpty {
-            if let saved = driver.cameraBeforeSearch {
-                driver.cameraBeforeSearch = nil
-                fly(to: saved)
-            }
-            return
-        }
-        if driver.cameraBeforeSearch == nil { driver.cameraBeforeSearch = driver.controller.camera }
-        fly(to: driver.controller.camera.framing(indices, in: layout, viewport: driver.viewport))
+    /// Matches in shown folders come to the front; clearing the search sends every point home.
+    private func applySearch() {
+        guard let sphere = current?.sphere else { return }
+        let hidden = hiddenFolders(sphere)
+        let indices = Set(searchMatches.compactMap { sphere.indexByID[$0] }.filter { !hidden.contains(sphere.nodes[$0].folder) })
+        driver.state.search(indices, motion: motion)
+        if let selectedID, let index = sphere.indexByID[selectedID] { driver.state.focus(on: index, motion: motion) }
+        driver.invalidate()
     }
 
     private func prepare() async {
         let source = graph
         if prepared?.graph == source { return }
-        let layout = await Task.detached(priority: .userInitiated) { JarvisGraphLayout.make(source) }.value
+        let sphere = await Task.detached(priority: .userInitiated) { JarvisGraphSphere.make(source) }.value
         guard !Task.isCancelled else { return }
-        let changedNotes = prepared.map { $0.layout.nodes.map(\.id) != layout.nodes.map(\.id) } ?? false
-        driver.layoutChanged()
-        prepared = Prepared(
-            graph: source, layout: layout,
-            nodesByID: Dictionary(source.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }),
-            calm: JarvisGraphPulseSchedule(layout: layout, mode: .calm),
-            cheap: JarvisGraphPulseSchedule(layout: layout, mode: .cheap)
-        )
-        if let selectedID, layout.indexByID[selectedID] == nil { self.selectedID = nil }
-        // A different set of notes (a folder scope) refits: keep the turn and tilt, reset pan and zoom.
-        if changedNotes {
-            let camera = driver.controller.camera
-            fly(to: JarvisGraphCamera(yaw: camera.yaw, pitch: camera.pitch, zoom: 1, panX: 0, panY: 0))
-        } else {
-            driver.invalidate()
+        let byID = Dictionary(source.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let nodes = sphere.nodes.compactMap { byID[$0.id] }
+        driver.load(sphere, lowPower: lowPower)
+        prepared = Prepared(graph: source, sphere: sphere, nodes: nodes, titles: nodes.map(\.title))
+        if let selectedID, sphere.indexByID[selectedID] == nil { self.selectedID = nil }
+        hiddenKeys = hiddenKeys.filter { key in sphere.folders.contains { $0.key == key } }
+        applySearch()
+        #if DEBUG && targetEnvironment(simulator)
+        applyScreenshotState()
+        #endif
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    /// Simulator captures only (`JarvisNotesGraphPreviewScreen`): `--graph-state=selected` taps the best linked match,
+    /// `--graph-state=zoomed` pinches to 2.4 times. Real builds contain none of this.
+    private func applyScreenshotState() {
+        guard let prepared = current else { return }
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--graph-state=selected") {
+            let sphere = prepared.sphere
+            let best = searchMatches.compactMap { sphere.indexByID[$0] }
+                .max { (sphere.nodes[$0].degree, $1) < (sphere.nodes[$1].degree, $0) }
+            select(best.map { sphere.nodes[$0].id }, in: prepared)
+        } else if arguments.contains("--graph-state=zoomed") {
+            zoom(by: 2.4)
         }
     }
-
-    // MARK: Preview
-
-    private func preview(_ node: KnowledgeGraphNode) -> some View {
-        let location = JarvisNoteTitle.location(path: node.path)
-        let summary = JarvisGraphTaskSummary(openTaskCount: node.openTaskCount)
-        return JarvisRowButton(identifier: "notes.graph.title", action: { Task { await onOpen(node) } }) {
-            JarvisThemeHStack(spacing: .medium) {
-                JarvisIcon(.docText)
-                    .font(.system(size: JarvisNotesMetrics.iconSize + 4))
-                    .foregroundStyle(JarvisPalette.shared.primaryColor)
-                    .accessibilityHidden(true)
-                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                    Text(node.title).font(.subheadline.weight(.semibold)).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(location.isEmpty ? copy.vaultRoot : location).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
-                }
-                Spacer(minLength: theme.spacing.xSmall)
-                taskLabel(summary)
-            }
-            .jarvisPadding(.horizontal, .large)
-            .jarvisPadding(.vertical, .small)
-        }
-        .jarvisRoundedRowSurface()
-        .accessibilityElement(children: .combine)
-        .accessibilityHint(copy.openNote)
-        .accessibilityIdentifier("notes.graph.selection")
-    }
-
-    /// An orange ring and the count: the same mark the graph draws on the note, with words beside it.
-    @ViewBuilder
-    private func taskLabel(_ summary: JarvisGraphTaskSummary) -> some View {
-        HStack(spacing: theme.spacing.xSmall * 2) {
-            if case .open = summary {
-                Circle().strokeBorder(JarvisPalette.shared.primaryColor, lineWidth: 1.5)
-                    .frame(width: theme.spacing.small * 2, height: theme.spacing.small * 2)
-                    .accessibilityHidden(true)
-            }
-            Text(copy.graphTasks(summary)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
-        }
-    }
-}
-
-private enum JarvisGraphPillMetrics {
-    /// A one-line pill is a capsule; two lines keep the same corner so the border hugs the text.
-    static let cornerRadius: CGFloat = 14
-}
-
-/// Places the selection pill over the scene: wraps its text at the widest allowed width, then lets
-/// `JarvisGraphPillPlacement` keep it above the note and inside the scene.
-private struct JarvisGraphPillLayout: Layout {
-    let noteX: Double
-    let noteY: Double
-    let noteRadius: Double
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        proposal.replacingUnspecifiedDimensions()
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let pill = subviews.first else { return }
-        let widest = JarvisGraphPillPlacement.maximumWidth(sceneWidth: Double(bounds.width))
-        let size = pill.sizeThatFits(ProposedViewSize(width: widest, height: nil))
-        let origin = JarvisGraphPillPlacement.origin(
-            noteX: noteX, noteY: noteY, noteRadius: noteRadius,
-            pillWidth: Double(size.width), pillHeight: Double(size.height),
-            sceneWidth: Double(bounds.width), sceneHeight: Double(bounds.height)
-        )
-        pill.place(
-            at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y), anchor: .topLeading,
-            proposal: ProposedViewSize(width: size.width, height: size.height)
-        )
-    }
+    #endif
 }

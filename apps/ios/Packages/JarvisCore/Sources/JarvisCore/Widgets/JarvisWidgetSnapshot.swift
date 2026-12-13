@@ -14,12 +14,14 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
     public var factory: Section<JarvisFactoryWidgetData>
     public var notes: Section<JarvisNotesWidgetData>
     public var home: Section<JarvisHomeWidgetData>
+    public var agenda: Section<JarvisAgendaWidgetData>
 
     public init(
         gym: Section<JarvisGymWidgetData> = .init(),
         factory: Section<JarvisFactoryWidgetData> = .init(),
         notes: Section<JarvisNotesWidgetData> = .init(),
-        home: Section<JarvisHomeWidgetData> = .init()
+        home: Section<JarvisHomeWidgetData> = .init(),
+        agenda: Section<JarvisAgendaWidgetData> = .init()
     ) {
         composition = .init()
         version = Self.currentVersion
@@ -27,6 +29,7 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         self.factory = factory
         self.notes = notes
         self.home = home
+        self.agenda = agenda
     }
 
     /// Older snapshots still decode. Sections added since they were written start in the loading state.
@@ -38,6 +41,7 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         factory = try container.decode(Section<JarvisFactoryWidgetData>.self, forKey: .factory)
         notes = try container.decodeIfPresent(Section<JarvisNotesWidgetData>.self, forKey: .notes) ?? .init()
         home = try container.decodeIfPresent(Section<JarvisHomeWidgetData>.self, forKey: .home) ?? .init()
+        agenda = try container.decodeIfPresent(Section<JarvisAgendaWidgetData>.self, forKey: .agenda) ?? .init()
     }
 
     /// What the app last knew about one widget topic. `value` is kept when a later refresh fails, so the widget
@@ -337,9 +341,16 @@ public struct JarvisNotesWidgetData: Codable, Equatable, Sendable {
     }
 
     public var isEmpty: Bool { tasksToday == 0 && notes.isEmpty && (futureTasks ?? []).isEmpty }
+
+    /// Tasks still to come this week beyond the `shown` rows: the rest of today's, then those due in the next seven days.
+    public func moreThisWeek(shown: Int, at date: Date, calendar: Calendar) -> Int {
+        let end = calendar.date(byAdding: .day, value: 7, to: calendar.startOfDay(for: date)) ?? date
+        let later = (futureTasks ?? []).filter { $0.dueDate.map { $0 < end } == true }.count
+        return max(tasksToday - shown, 0) + later
+    }
 }
 
-/// What the Home widgets add to the Gym, Factory and Notes data they also show: what needs Dan, and what is running.
+/// What the Home widgets add to the Gym, Factory and Notes data they also show: what needs the user, and what is running.
 public struct JarvisHomeWidgetData: Codable, Equatable, Sendable {
     public var generatedAt: Date
     public var approvals: Int
@@ -349,6 +360,52 @@ public struct JarvisHomeWidgetData: Codable, Equatable, Sendable {
         self.generatedAt = generatedAt
         self.approvals = max(approvals, 0)
         self.running = max(running, 0)
+    }
+}
+
+/// What the Up next and Today widgets show: the calendar entries of today and tomorrow, as display text and times only.
+public struct JarvisAgendaWidgetData: Codable, Equatable, Sendable {
+    public struct Event: Codable, Equatable, Identifiable, Sendable {
+        public var id: String
+        public var title: String
+        public var start: Date
+        public var end: Date
+        public var allDay: Bool
+        public var location: String?
+        /// The calendar's design colour slot (`JarvisCalendarColour`). Nil when the calendars were not available.
+        public var colourSlot: Int?
+
+        public init(id: String, title: String, start: Date, end: Date, allDay: Bool = false, location: String? = nil,
+                    colourSlot: Int? = nil) {
+            self.id = id
+            self.title = title
+            self.start = start
+            self.end = end
+            self.allDay = allDay
+            self.location = location
+            self.colourSlot = colourSlot
+        }
+    }
+
+    public static let maxEvents = 8
+
+    public var generatedAt: Date
+    /// Entries that touch today or tomorrow, earliest first.
+    public var events: [Event]
+
+    public init(generatedAt: Date, events: [Event]) {
+        self.generatedAt = generatedAt
+        self.events = Array(events.sorted { ($0.start, $0.id) < ($1.start, $1.id) }.prefix(Self.maxEvents))
+    }
+
+    /// Timed events that have not ended at `date`, earliest first: the one running now, then the ones to come.
+    public func upcoming(at date: Date) -> [Event] {
+        events.filter { !$0.allDay && $0.end > date }
+    }
+
+    /// Timed events on the calendar day of `date`, including the ones already over.
+    public func timed(on date: Date, calendar: Calendar) -> [Event] {
+        events.filter { !$0.allDay && calendar.isDate($0.start, inSameDayAs: date) }
     }
 }
 

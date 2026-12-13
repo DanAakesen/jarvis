@@ -1,6 +1,7 @@
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
+import { JarvisLogo } from "../ui/JarvisLogo";
 import { useEffect, useRef, useState } from "react";
-import { ArrowsInSimple, Minus, Square, CopySimple, X } from "@phosphor-icons/react";
+import { ArrowsInSimple, ArrowCircleUp, Minus, Square, CopySimple, X } from "@phosphor-icons/react";
 
 export function WindowTitleBar({
   maximized,
@@ -17,10 +18,22 @@ export function WindowTitleBar({
   const [error, setError] = useState("");
   const bar = useRef<HTMLElement>(null);
   const pointer=useRef<{x:number;y:number;dragged:boolean}|null>(null);
-  const lastToggle=useRef(-Infinity);
+  const lastClick=useRef(-Infinity);
   const about = useRef<HTMLDialogElement>(null);
   const native = Boolean(window.jarvisWindow);
   useEffect(() => window.jarvisWindow?.onMaximized(onMaximized), [onMaximized]);
+  // A newer build installed on this computer while Jarvis runs. Taking it restarts Jarvis.
+  const [update, setUpdate] = useState<"" | "ready" | "starting">("");
+  useEffect(() => {
+    const api = window.jarvisWindow;
+    void api?.updateState?.().then(ready => { if (ready) setUpdate("ready"); }).catch(() => {});
+    return api?.onUpdate?.(ready => setUpdate(ready ? "ready" : ""));
+  }, []);
+  async function applyUpdate() {
+    setUpdate("starting");
+    try { if (!await window.jarvisWindow?.applyUpdate?.()) { setUpdate(""); setError("The update could not be started. Close Jarvis and open it again."); } }
+    catch { setUpdate("ready"); setError("The update could not be started. Close Jarvis and open it again."); }
+  }
   useEffect(() => {
     if (!menu) return;
     const close = (event: PointerEvent) => {
@@ -44,7 +57,7 @@ export function WindowTitleBar({
   return (
     <>
       <header
-        className="window-titlebar"
+        className="jv window-titlebar"
         ref={bar}
         onPointerDown={event=>{
           if(!event.isPrimary || event.button!==0 || (event.target as HTMLElement).closest("nav,button,input,.desktop-commands,.window-caption-controls"))return;
@@ -61,8 +74,11 @@ export function WindowTitleBar({
         onPointerUp={event=>{
           const p=pointer.current;
           if(!p||!event.isPrimary)return;
-          if(!p.dragged && performance.now()-lastToggle.current>450){
-            lastToggle.current=performance.now();
+          // A double click fills the screen or restores the window, as on any Windows title bar. One click does nothing.
+          if(p.dragged){lastClick.current=-Infinity;return;}
+          if(performance.now()-lastClick.current>450){lastClick.current=performance.now();return;}
+          {
+            lastClick.current=-Infinity;
             void action("maximize");
           }
         }}
@@ -72,7 +88,7 @@ export function WindowTitleBar({
         }}
       >
         <span className="window-app-title">
-          <img src="./jarvis-orb.png" alt="" width="20" height="20" />
+          <JarvisLogo size={20} />
           Jarvis
         </span>
         {commands}
@@ -175,6 +191,9 @@ export function WindowTitleBar({
             </div>
           ))}
         </nav>
+        {update && <button type="button" className="jv-btn jv-btn--sm jv-btn--primary window-update" disabled={update === "starting"}
+          title="A newer build is installed. Jarvis restarts to use it." onClick={() => void applyUpdate()}>
+          <ArrowCircleUp size={14} aria-hidden="true" />{update === "starting" ? "Restarting…" : "Update"}</button>}
         <div className="window-caption-controls">
           <IconButton label="Return to widget" title="Return to widget" onClick={onReturn}>
             <ArrowsInSimple size={17}/>

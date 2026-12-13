@@ -28,6 +28,21 @@ public enum JarvisMarkdownList {
     }
 
     private static let marker = try! NSRegularExpression(pattern: #"^([ \t]*)([-+*]|[0-9]{1,9}[.)])([ \t]+)(?:\[[ xX]\]([ \t]+))?"#)
+    private static let checkbox = try! NSRegularExpression(pattern: #"^[ \t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+\[([ xX])\](?=[ \t]|$)"#)
+
+    /// The one character that flips a task box on the line holding `index`: `[ ]` becomes `[x]` and back. Nothing else on
+    /// the line changes. A nil result means the line holds no box, or it sits inside a code fence.
+    public static func checkboxToggle(in text: String, at index: Int) -> (range: NSRange, replacement: String)? {
+        let source = text as NSString
+        guard index >= 0, index <= source.length else { return nil }
+        let line = source.lineRange(for: NSRange(location: index, length: 0))
+        let content = source.substring(with: line)
+        guard let match = checkbox.firstMatch(in: content, range: NSRange(location: 0, length: (content as NSString).length)),
+              !insideFence(Substring(source.substring(to: line.location))) else { return nil }
+        let mark = match.range(at: 1)
+        let current = (content as NSString).substring(with: mark)
+        return (NSRange(location: line.location + mark.location, length: mark.length), current == " " ? "x" : " ")
+    }
 
     private static func insideFence(_ prefix: Substring) -> Bool {
         var fence: (marker: Character, length: Int)?

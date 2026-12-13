@@ -19,7 +19,7 @@ import Observation
     @ObservationIgnored private var preparing: Task<Void, Never>?
     @ObservationIgnored private var syncing: Task<Void, Never>?
     private let file: URL = {
-        #if targetEnvironment(simulator)
+        #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--ui-test") || $0.hasPrefix("--screenshot") }) {
             return FileManager.default.temporaryDirectory.appendingPathComponent("jarvis-notes-fixture-" + UUID().uuidString + "/preferences.json")
         }

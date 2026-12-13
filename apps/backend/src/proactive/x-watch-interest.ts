@@ -46,6 +46,21 @@ function queryTerm(term: Term): string {
 
 const exclusions = /\b(?:but\s+not|(?:do\s+not|don't|never)\s+(?:show|include|send)|not\s+interested\s+in|except(?:\s+for)?|excluding|exclude|ignore|avoid|without|not|undtagen|uden|ikke)\b/iu;
 
+const negativeTerms = (fragments: string[]) =>
+  fragments.flatMap(fragment => fragment.split(/\s+(?:or|eller)\s+|,/iu).map(terms)).filter(group => group.length);
+
+function excludedBy(negative: Term[][], text: string): boolean {
+  const body = ' ' + words(text).join(' ') + ' ';
+  const present = (term: Term) => term.some(word => body.includes(' ' + word + ' '));
+  return negative.some(group => group.every(present));
+}
+
+/** The owner's explicit exclusions alone ("but not ..."), for a person watch whose provider rule requires no words. */
+export function compileXExclusion(interest: string): ((text: string) => boolean) | null {
+  const negative = negativeTerms(interest.split(exclusions).slice(1));
+  return negative.length ? text => excludedBy(negative, text) : null;
+}
+
 export function compileXInterest(interest: string) {
   const [include = '', ...exclude] = interest.split(exclusions);
   const alternatives = include.split(/\s+(?:or|eller)\s+/iu).map(terms);
@@ -67,7 +82,7 @@ export function compileXInterest(interest: string) {
   }
   if (alternatives.some(group => !group.some(term => !generic.has(term[0]!)) &&
       !(group.some(term => domains.has(term[0]!)) && group.some(term => predicates.has(term[0]!))))) return null;
-  const negative = exclude.flatMap(fragment => fragment.split(/\s+(?:or|eller)\s+|,/iu).map(terms)).filter(group => group.length);
+  const negative = negativeTerms(exclude);
   // The provider filters on distinctive subjects. Check the rest of each interest against the actual Post locally.
   const candidates = alternatives.map(group =>
     [...group.filter(term => !generic.has(term[0]!)), ...group.filter(term => generic.has(term[0]!))].slice(0, 3));
@@ -88,11 +103,7 @@ export function compileXInterest(interest: string) {
     const excluded = group[0]!.map(word => ' -"' + word + '"').join('');
     if (Buffer.byteLength(query + excluded) <= 440) query += excluded;
   }
-  const excluded = (text: string) => {
-    const body = ' ' + words(text).join(' ') + ' ';
-    const present = (term: Term) => term.some(word => body.includes(' ' + word + ' '));
-    return negative.some(group => group.every(present));
-  };
+  const excluded = (text: string) => excludedBy(negative, text);
   return {
     query,
     excluded,

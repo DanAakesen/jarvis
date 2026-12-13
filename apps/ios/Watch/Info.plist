@@ -41,6 +41,15 @@
 	<string>Jarvis does not write to Health. It only reads your steps on this Watch to keep the steps complication current.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Talk to Jarvis from your Apple Watch.</string>
+	<key>UIAppFonts</key>
+	<array>
+		<string>Geist-Regular.ttf</string>
+		<string>Geist-Medium.ttf</string>
+		<string>Geist-SemiBold.ttf</string>
+		<string>GeistMono-Regular.ttf</string>
+		<string>GeistMono-Medium.ttf</string>
+		<string>GeistMono-SemiBold.ttf</string>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

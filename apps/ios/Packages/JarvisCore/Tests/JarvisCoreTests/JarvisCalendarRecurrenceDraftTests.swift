@@ -3,6 +3,31 @@ import XCTest
 @testable import JarvisCore
 
 final class JarvisCalendarRecurrenceDraftTests: XCTestCase {
+    func testCalendarColoursLandOnAllowedHuesAndNeutral() {
+        XCTAssertEqual(JarvisCalendarColour.slot(forHex: "#8e44ad"), 1, "purple is mapped to blue")
+        XCTAssertEqual(JarvisCalendarColour.slot(forHex: "#00bcd4"), 1, "cyan is mapped to blue")
+        XCTAssertEqual(JarvisCalendarColour.slot(forHex: "#e67c73"), 2)
+        XCTAssertEqual(JarvisCalendarColour.slot(forHex: "#33b679"), 3)
+        XCTAssertEqual(JarvisCalendarColour.slot(forHex: "#f6bf26"), 0)
+        XCTAssertEqual(JarvisCalendarColour.slot(forHex: "#8a8a8a"), JarvisCalendarColour.neutral)
+        XCTAssertEqual(JarvisCalendarColour.slot(forHex: nil, fallbackIndex: 5), 1)
+    }
+
+    func testNextDatesFollowTheRepeatAndItsEnd() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 9)))
+        var draft = JarvisCalendarRecurrenceDraft()
+        draft.choose(.weekly, anchor: anchor, calendar: calendar)
+        let days = draft.nextDates(after: anchor, count: 3, calendar: calendar).map { calendar.component(.day, from: $0) }
+        XCTAssertEqual(days, [14, 21, 28])
+
+        draft.setEnd(.afterCount)
+        draft.setCount(2)
+        XCTAssertEqual(draft.nextDates(after: anchor, count: 3, calendar: calendar).count, 1)
+        XCTAssertTrue(JarvisCalendarRecurrenceDraft().nextDates(after: anchor, count: 3, calendar: calendar).isEmpty)
+    }
+
     func testTimedUntilIncludesTheWholeSelectedLocalDayAcrossDST() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))

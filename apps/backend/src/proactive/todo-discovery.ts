@@ -29,9 +29,13 @@ const readers = new WeakMap<VaultReader, ReturnType<typeof createReader>>();
 
 const contextReaders = new WeakMap<VaultReader, ReturnType<typeof createReader>>();
 
+export function isTaskInstructionFile(path: string) {
+  return /^(?:AGENTS|CLAUDE)\.md$/iu.test(path);
+}
+
 function isActiveNote(path: string) {
   return isVaultNotePath(path) && !path.split('/').some(part => part.startsWith('.') || /^(archive|templates)$/iu.test(part)) &&
-    !/^PI\/(?:Log|Notes)\//iu.test(path) && !/^(?:AGENTS|CLAUDE)\.md$/iu.test(path);
+    !/^PI\/(?:Log|Notes)\//iu.test(path) && !isTaskInstructionFile(path);
 }
 
 function createReader(vault: VaultReader, allActiveNotes = false) {

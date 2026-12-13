@@ -150,6 +150,20 @@ class DurableReplyStoreFixture implements ReplyNotificationStore {
     }
   }
 
+  async messageDeliveryState(
+    _owner: string,
+    messageId: string,
+  ): Promise<'sent' | 'queued' | 'refused' | 'failed' | 'no_devices'> {
+    const rows = this.deliveries.filter((row) => row.messageId === messageId);
+    if (rows.length === 0) return 'no_devices';
+    if (rows.some((row) => row.state === 'accepted')) return 'sent';
+    if (rows.some((row) => row.state === 'pending' || row.state === 'sending')) return 'queued';
+    if (rows.some((row) => row.state === 'invalid_token' || (row.state === 'failed' && row.result === 'provider_rejected'))) {
+      return 'refused';
+    }
+    return 'failed';
+  }
+
   async diagnostics(): Promise<ReplyNotificationDiagnostics> {
     return {
       pending: this.deliveries.filter((row) => row.state === 'pending' || row.state === 'sending').length,
@@ -276,6 +290,8 @@ describe('reply notification contract', () => {
         alert: { title: 'Jarvis', body: 'Design review moved to 10:30' },
       },
     });
+    // Only a message Jarvis started may show a banner in an open app.
+    expect(payload).not.toHaveProperty('proactive');
   });
 
   it('keeps a full multiline proactive message in the alert and deep-links to the exact message', () => {
@@ -285,7 +301,7 @@ describe('reply notification contract', () => {
       ...delivery(), messageId, proactiveText, notificationTitle: 'Morning check-in',
     }).toString('utf8'));
     expect(payload).toEqual({
-      kind: 'reply', sessionID: '41', messageID: messageId,
+      kind: 'reply', proactive: true, sessionID: '41', messageID: messageId,
       aps: {
         'thread-id': 'jarvis.reply', category: 'jarvis.reply', sound: 'default',
         alert: { title: 'Morning check-in', body: proactiveText },
@@ -738,5 +754,31 @@ describe('reply notification contract', () => {
       result: 'transient',
       attemptCount: 1,
     });
+  });
+
+  it.each([
+    { label: 'sent', response: { accepted: true, invalidToken: false, statusCode: 200 }, expected: 'sent' },
+    { label: 'refused', response: { accepted: false, invalidToken: false, retryable: false, statusCode: 403 }, expected: 'refused' },
+    { label: 'queued on retryable failure', response: { accepted: false, invalidToken: false, retryable: true, statusCode: 503 }, expected: 'queued' },
+  ])('deliverMessage reports true push outcome: $label', async ({ response, expected }) => {
+    const durable = new DurableReplyStoreFixture([delivery({ messageId: '99', notificationId: 'reply-99' })]);
+    const worker = createReplyNotificationWorker(
+      randomUUID(),
+      { store: durable, sender: { send: async () => response } },
+      logger(),
+      { now: () => Date.parse('2026-11-20T04:00:00.000Z') },
+    );
+    expect(await worker.deliverMessage('99')).toBe(expected);
+  });
+
+  it('deliverMessage reports no_devices when no delivery rows exist for the message', async () => {
+    const durable = new DurableReplyStoreFixture([]);
+    const worker = createReplyNotificationWorker(
+      randomUUID(),
+      { store: durable, sender: { send: vi.fn() } },
+      logger(),
+      { now: () => Date.parse('2026-11-20T04:00:00.000Z') },
+    );
+    expect(await worker.deliverMessage('100')).toBe('no_devices');
   });
 });

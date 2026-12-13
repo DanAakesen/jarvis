@@ -187,9 +187,8 @@ Claim this issue first by setting your own worker label (`Codex`, `CopilotLocal`
 ### Definition of done
 - [ ] PR title is exactly `{issue_title(task)}` (ID, colon, space; no brackets); PR body contains `Fixes #<n>`
 - [ ] Acceptance criteria met; the commands you ran and their results are in the PR body, plus what remains unverified
-- [ ] `PLAN.md`: this task's Status set to Complete; Current focus updated
+- [ ] The PR body has a "Decision" section and says which `PLAN.md` task status or new task follows; do not edit `PLAN.md` or `docs/decisions.md` yourself, the Orchestrator does after the merge
 - [ ] Update every document required by the [finish table](https://github.com/{repository}/blob/main/docs/agent-context.md#finish-a-task)
-- [ ] New or changed tasks added to `PLAN.md`, and their issues and "Blocked by" links updated (or listed in the PR body)
 - [ ] Mark the PR ready for review when done
 """
 

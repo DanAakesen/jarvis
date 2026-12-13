@@ -373,7 +373,7 @@ export function AppearanceDetails() {
     <div className="advanced-group">
       <Choice label="Motion" value={appearance.motion ?? 'full'} disabled={disabled} onChange={(motion) => save({ motion })}
         options={[{ value: 'full', label: 'Full' }, { value: 'calm', label: 'Calm' }, { value: 'reduced', label: 'Reduced' }]} />
-      <Choice label="Density" value={appearance.density ?? 'comfortable'} disabled={disabled} onChange={(density) => save({ density })}
+      <Choice label="Density" value={appearance.density === 'compact' ? 'compact' : 'comfortable'} disabled={disabled} onChange={(density) => save({ density })}
         options={[{ value: 'comfortable', label: 'Comfortable' }, { value: 'compact', label: 'Compact' }]} />
       <Choice label="Background" value={appearance.background ?? 'living-aurora'} disabled={disabled} onChange={(background) => save({ background })}
         options={[{ value: 'living-aurora', label: 'Living aurora' }, { value: 'daylight-studio', label: 'Daylight studio' }]} />

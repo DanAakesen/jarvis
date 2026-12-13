@@ -14,6 +14,9 @@ actor JarvisRuntimeTestFixtureTransport: HTTPTransport {
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         let path = request.url.path
+#if DEBUG && targetEnvironment(simulator)
+        if let response = try JarvisCalendarFixtureData.response(for: request) { return response }
+#endif
 #if targetEnvironment(simulator)
         if request.method == .get, path == "/api/calendar/events",
            ProcessInfo.processInfo.arguments.contains("--screenshot-screen=calendar") {

@@ -1,32 +1,44 @@
 import { createHash } from 'node:crypto';
 import { defaultTiboResetWatch, type XWatch, type XWatchlist } from '@jarvis/contracts';
 import { formatTiboResetPost } from './tibo-reset-message.js';
-import { compileWatchInterests } from './x-watch-interest.js';
+import { compileWatchInterests, compileXExclusion } from './x-watch-interest.js';
 
 const tiboRule = 'from:thsottiaux (reset OR resets OR resetting OR limit OR limits OR quota OR quotas) -is:retweet';
 const tiboId = '1953337039510003712';
 const tiboTag = 'jarvis-tibo-codex-resets';
 const dateFormat = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Copenhagen', dateStyle: 'medium', timeStyle: 'short' });
+/**
+ * `reset`: the built-in exact alert, delivered at once. `person`: every original post from the handle; PI judges it against the
+ * description. `topic`: a watch without a handle; X filters on words from the description and the rest is checked locally.
+ */
 type WatchMatch = {
   watch: XWatch;
+  mode: 'reset' | 'person' | 'topic';
   matches: ((text: string) => boolean) | null;
   excluded: ((text: string) => boolean) | null;
 };
 export interface WatchRule { value: string; tag: string; criteria: WatchMatch[] }
 export const managedTag = (value: string) => value === tiboRule ? tiboTag : 'jarvis-x-watch-' + createHash('sha256').update(value).digest('hex').slice(0, 32);
+/** What a person posts: their own posts and quotes, not reposts or replies in other people's conversations. At most 46 bytes. */
+export const personRule = (handle: string) => 'from:' + handle + ' -is:retweet -is:reply';
 
 export function desiredWatchRules(settings: XWatchlist): Map<string, WatchRule> {
   const desired = new Map<string, WatchRule>();
+  const add = (value: string, match: WatchMatch) => {
+    let rule = desired.get(value);
+    if (!rule) { rule = { value, tag: managedTag(value), criteria: [] }; desired.set(value, rule); }
+    rule.criteria.push(match);
+  };
   for (const watch of settings.watches) {
     if (!watch.enabled) continue;
     const tibo = watch.handle === defaultTiboResetWatch.handle && watch.interest.toLowerCase() === defaultTiboResetWatch.interest.toLowerCase();
-    const interests = tibo ? [null] : compileWatchInterests(watch.interest);
+    if (tibo) { add(tiboRule, { watch, mode: 'reset', matches: null, excluded: null }); continue; }
+    // One rule per person, whatever the description says: the description is judged by PI after delivery.
+    if (watch.handle) { add(personRule(watch.handle), { watch, mode: 'person', matches: null, excluded: compileXExclusion(watch.interest) }); continue; }
+    const interests = compileWatchInterests(watch.interest);
     if (!interests.length) throw new Error('invalid_interest');
     for (const interest of interests) {
-      const value = interest ? [watch.handle && 'from:' + watch.handle, interest.query, '-is:retweet'].filter(Boolean).join(' ') : tiboRule;
-      let rule = desired.get(value);
-      if (!rule) { rule = { value, tag: managedTag(value), criteria: [] }; desired.set(value, rule); }
-      rule.criteria.push({ watch, matches: interest?.matches ?? null, excluded: interest?.excluded ?? null });
+      add(interest.query + ' -is:retweet', { watch, mode: 'topic', matches: interest.matches, excluded: interest.excluded });
     }
   }
   return desired;
@@ -45,10 +57,14 @@ export function matchWatchPost(post: WatchPost, rules: WatchRule[]): WatchNotice
   const reviewCandidates = new Map<string, XWatch>();
   let resetText: string | null = null;
   for (const { criteria } of rules) {
-    for (const { watch, matches, excluded } of criteria) {
+    for (const { watch, mode, matches, excluded } of criteria) {
       if (watch.handle === defaultTiboResetWatch.handle && post.authorId !== tiboId) continue;
-      if (matches) {
-        if (!matches(post.text)) {
+      if (mode === 'person') {
+        if (!excluded?.(post.text)) reviewCandidates.set(watch.id, watch);
+        continue;
+      }
+      if (mode === 'topic') {
+        if (!matches!(post.text)) {
           if (!excluded?.(post.text)) reviewCandidates.set(watch.id, watch);
           continue;
         }
@@ -59,8 +75,9 @@ export function matchWatchPost(post: WatchPost, rules: WatchRule[]): WatchNotice
       watches.set(watch.id, watch);
     }
   }
-  // Keep the immediate, locally verified path unchanged. Only pass candidates to PI when no
-  // watch has already matched locally, and never let PI override an owner's explicit exclusion.
+  // Only the reset alert is delivered at once; an exact topic match goes to PI as before. Every person post is a candidate
+  // for PI's relevance decision. Candidates go to PI only when no watch has already matched locally, and PI never overrides
+  // an owner's explicit exclusion.
   const semanticReviewCandidate = watches.size === 0 && reviewCandidates.size > 0;
   const matched = [...(semanticReviewCandidate ? reviewCandidates : watches).values()];
   if (!matched.length) return null;

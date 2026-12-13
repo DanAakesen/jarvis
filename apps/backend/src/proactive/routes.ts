@@ -8,7 +8,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { errorClassName } from '../logging.js';
 import {
-  budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateCost,
+  budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
 } from './budget.js';
 import { copenhagenDayStart, monthKey, nextSlotAfter, isQuietHour } from './time.js';
 import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
@@ -57,6 +57,8 @@ export interface ProactiveRouteOptions {
   background?: BrainControl;
   locationStatus?: () => Promise<Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>>;
   xStatus?: () => Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
+  /** Unique X posts read on the current UTC day against the owner's cap; `received` is null before the stream has counted. */
+  xDailyPosts?: () => Promise<{ utcDay: string; received: number | null; cap: number }>;
 }
 
 function validUrl(value: unknown): value is string {
@@ -234,18 +236,21 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     app.get('/proactive/status', async (request, reply) => {
       if (!owner(request, reply)) return;
       const now = options.now();
-      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, storedStatuses, background, liveLocation] = await Promise.all([
+      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation, xDailyPosts] = await Promise.all([
         options.store.settings.read(),
         options.store.runs.latest(),
         options.store.spend.monthTotal(monthKey(now)),
         options.store.spend.monthTotalOfKind(monthKey(now), 'scoring'),
+        options.store.spend.dayTotals(monthKey(now), copenhagenDayStart(now)),
         options.store.sources.list(),
         options.background?.read(AbortSignal.timeout(10_000)) ?? Promise.resolve(null),
         options.locationStatus?.() ?? Promise.resolve(null),
+        options.xDailyPosts?.().catch(() => null) ?? Promise.resolve(null),
       ]);
       const byId = new Map(storedStatuses.map((entry) => [entry.id, entry]));
       const liveX = options.xStatus?.();
       const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+      const today = dayBudget(budgetLimit, day, now);
       const sources: SourceStatus[] = sourceIds.map((id) => {
         const status = byId.get(id);
         const enabled = settings.sources[id];
@@ -278,8 +283,12 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           state: budgetState(budgetLimit, estimatedSpendDkk),
           // The part of estimatedSpendDkk spent on scoring queued events, not on PI turns.
           scoringSpendDkk,
+          // Wake and scoring spend today, and the allowance background-only wakes are held to (owner and scheduled wakes are not).
+          todayDkk: today.todayDkk,
+          dailyAllowanceDkk: today.dailyAllowanceDkk,
         },
         sources,
+        xDailyPosts,
         capabilities: {
           todoWrites: options.todoWritesEnabled,
           alerts: options.alertsEnabled && options.pushEnabled,

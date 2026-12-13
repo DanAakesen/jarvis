@@ -6,7 +6,7 @@ import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
-import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons } from './pi/brain/outcomes.js';
+import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
 import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
@@ -37,12 +37,12 @@ const failureEvents = new Set([
   'sandbox_heartbeat.poll_failed', 'sandbox_heartbeat.configuration_missing', 'factory_worker.mailbox_failed',
   'budget_alert.check_failed', 'task_event_archive.failed', 'project_policy.confirmation_failed',
   'project_policy.recheck_failed',
-  'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc_bridge.status_update_failed',
+  'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
   'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
   'google.calendar_batch_item_failed',
   'daily.health_processing_retry',
   'telemetry.close_failed', 'server.shutdown_failed', 'request.failed', 'connection.upgrade_failed',
-  'attachment.extraction_failed', 'away_mode.task_notification_failed', 'away_mode.task_route_failed',
+  'attachment.extraction_failed',
   'codex.image_cancel_failed', 'codex.image_session_cleanup_failed', 'conversation_attachments.cleanup_failed',
   'conversation_summary.read_failed', 'conversation_summary.save_failed',
   'credentials.codex_renewal_failed', 'credentials.copilot_check_failed', 'credentials.github_app_status_failed',
@@ -70,8 +70,8 @@ const failureEvents = new Set([
   'phone.call_cleanup_failed', 'phone.call_media_cleanup_failed', 'phone.call_shutdown_cleanup_failed',
   'phone.incoming_call_processing_failed', 'phone.status_unavailable', 'phone.transcript_persistence_failed',
   'phone.voice_connection_failed', 'task_status_notification.failed', 'usage.codex_tool_counts_unavailable',
-  'usage.embedding_tokens_unavailable', 'voice.away_mode_settings_unavailable', 'voice.memory_settings_unavailable',
-  'voice.partial_reflex_failed', 'voice.personality_settings_unavailable', 'voice.presence_mode_update_failed',
+  'usage.embedding_tokens_unavailable', 'voice.memory_settings_unavailable',
+  'voice.partial_reflex_failed', 'voice.personality_settings_unavailable',
   'voice.session_persistence_failed', 'voice.transcript_persistence_failed',
   'health_host_shutdown_failed', 'health_host_configuration_or_startup_failed',
   'workspace_artifact.html_open_url_failed', 'workspace_artifact.html_pin_failed',
@@ -118,18 +118,19 @@ const events = new Set([
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
-  'pc_act.step',
+  'pc_act.step', 'browser_do.verification_failed',
   'reflex.decision',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
-  'vision.watch', 'visual.path',
+  'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'pi.turn', 'pi.budget_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
+  'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.smoke_failed', 'pi.watches', 'pi.rehearsal', 'pi.rehearsal_failed', 'pi.rehearsal_listener_unavailable',
   'weather.phase',
-  'pc_bridge.command_timing', 'pc_bridge.wake_word',
+  'pc.command_timing', 'pc.wake_word',
   'voice.session_stage', 'voice.stage_timeout', 'voice.session_summary', 'voice.late_session_ended',
   'voice.late_session_cleanup_failed', 'watch_transcription.stage',
   'voice.tool_budget_attempt', 'voice.tool_budget_selected', 'voice.tool_budget_exhausted',
@@ -162,7 +163,7 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     'sessionStartType', 'part', 'provider', 'intent', 'confidence', 'command', 'action',
     'errorCode', 'errorType', 'param', 'state', 'rung', 'toolBudgetRung', 'probe', 'folder', 'fallbackReason',
     'event', 'code', 'server', 'tool', 'azureCatalogue', 'providerMessage',
-    'errorClass', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
+    'errorClass', 'surface', 'model', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
   ]);
   return Object.fromEntries(Object.entries(safeFields(input)).filter(([key, value]) =>
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
@@ -199,7 +200,6 @@ const reconciliationDecisions = new Set([
 ]);
 const chatLatencyPhases = new Set([
   'reflex_targets', 'jev', 'agent_first_byte', 'turn_first_token', 'turn_complete',
-  'recipe_select', 'recipe_verify', 'recipe_plan', 'recipe_run',
   'chat_history_verification', 'chat_context', 'tool_catalogue', 'settings',
   'turn_context', 'prompt_build', 'model_coordination', 'model_request', 'model_first_delta',
   'model_to_first_delta', 'agent_pre_model', 'agent_first_delta', 'agent_auth', 'session_start',
@@ -242,6 +242,7 @@ const piClientToolOutcomes = new Set(['answered_default', 'answered_task_client_
 /** The brain's own words for what a pass decided and why a sweep or wake ended: the only vocabularies `pi.brain_tick` and `pi.brain` may carry. */
 const piBrainTickOutcomes = new Set<string>(brainTickOutcomes);
 const piBrainReasons = new Set<string>(brainLogReasons);
+const piWakeRefusals = new Set<string>(Object.values(wakeRefusals));
 const piBrainNotificationStates = new Set(['queued', 'disabled', 'existing']);
 const piOutreachRefusalCodes = new Set<string>(outreachRefusalCodes);
 /** Where a proactive scheduler or manual check failed: the only vocabulary `proactive.failed` may carry as a stage. */
@@ -269,6 +270,14 @@ const piMcpChannels = new Set(['chat', 'voice', 'wake', 'smoke']);
 const piMcpProviders = new Set(['local', 'gh_', 'az_']);
 const piMcpReplayChecks = new Set(['on', 'no_id', 'id_reused']);
 const uuidShape = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
+/** Mirrors `browserVerificationFailureReasons` in `core/browser-agent.ts`. */
+const browserVerificationReasons = new Set([
+  'auth_unavailable', 'http_error', 'redirect', 'invalid_content_type',
+  'response_too_large', 'empty_response', 'invalid_json', 'invalid_shape',
+  'timeout', 'aborted', 'network_error',
+]);
+const browserSurfaces = new Set(['internal_browser', 'shared_internal_browser', 'chrome']);
+
 const piAzureCatalogueStates = new Set([
   'idle', 'ready', 'stale', 'starting', 'unreachable', 'empty', 'not_configured', 'not_searched',
 ]);
@@ -600,7 +609,15 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     return input.reason === 'daily_cost_retry' ? { reason: input.reason } : {};
   }
   if (input.msg === 'proactive.tibo_stream') {
-    return typeof input.state === 'string' && streamStates.has(input.state) ? { state: input.state } : {};
+    if (typeof input.state !== 'string' || !streamStates.has(input.state)) return {};
+    const fields: Record<string, unknown> = { state: input.state };
+    if (input.endpoint === 'stream' || input.endpoint === 'rules' || input.endpoint === 'recent') fields.endpoint = input.endpoint;
+    if (input.refusal === 'connection' || input.refusal === 'request' || input.refusal === 'unknown') fields.refusal = input.refusal;
+    for (const key of ['httpStatus', 'limit', 'remaining', 'reset', 'retryAfterMs', 'delayMs', 'gapMs', 'queries', 'returned', 'processed', 'matched']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value;
+    }
+    return fields;
   }
   if (input.msg === 'proactive.reminder_tick' || input.msg === 'proactive.alert' || input.msg === 'proactive.events' ||
       input.msg === 'proactive.events_disabled' || input.msg === 'proactive.event_model_failed' ||
@@ -684,6 +701,8 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (count(input.wakesToday, 10_000)) fields.wakesToday = input.wakesToday;
       if (count(input.nextDueInSec, 7 * 86_400)) fields.nextDueInSec = input.nextDueInSec;
       if (amount(input.spendMonthDkk, 1_000_000)) fields.spendMonthDkk = input.spendMonthDkk;
+      for (const key of ['spendTodayDkk', 'allowanceTodayDkk']) if (amount(input[key], 1_000_000)) fields[key] = input[key];
+      if (typeof input.refusedBy === 'string' && piWakeRefusals.has(input.refusedBy)) fields.refusedBy = input.refusedBy;
     } else if (input.msg === 'pi.reflection') {
       if (['completed', 'held', 'failed'].includes(String(input.outcome))) fields.outcome = input.outcome;
       if (input.outcome === 'failed' && reflectionFailureReasons.has(String(input.reason))) fields.reason = input.reason;
@@ -698,7 +717,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     } else if (input.msg === 'pi.brain') {
       if (typeof input.reason === 'string' && piBrainReasons.has(input.reason)) fields.reason = input.reason;
       if (input.trigger === 'scheduled' || input.trigger === 'catchup' || input.trigger === 'manual') fields.trigger = input.trigger;
-      for (const key of ['events', 'sent', 'tools', 'pending']) if (count(input[key], 1_000_000)) fields[key] = input[key];
+      for (const key of ['events', 'sent', 'tools', 'pending', 'mail', 'needs', 'derived']) if (count(input[key], 1_000_000)) fields[key] = input[key];
       if (count(input.actions, 10_000)) fields.actions = input.actions;
       if (typeof input.notification === 'string' && piBrainNotificationStates.has(input.notification)) fields.notification = input.notification;
       if (amount(input.costDkk, 1_000)) fields.costDkk = input.costDkk;
@@ -736,7 +755,13 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (input.msg === 'pi.situation_stale_failed' && typeof input.activationId === 'string' && uuidShape.test(input.activationId)) {
       fields.activationId = input.activationId;
     }
-    if (input.msg === 'pi.watches' && input.reason === 'watch_index_refresh_failed') fields.reason = input.reason;
+    if (input.msg === 'pi.watches' && (input.reason === 'watch_index_refresh_failed' || input.reason === 'picture_unreadable')) fields.reason = input.reason;
+    return fields;
+  }
+  if (input.msg === 'pi.unbacked_action_claim') {
+    const fields: Record<string, unknown> = {};
+    if (input.surface === 'message_dan' || input.surface === 'morning_checkin') fields.surface = input.surface;
+    if (typeof input.noteAppended === 'boolean') fields.noteAppended = input.noteAppended;
     return fields;
   }
   if (input.msg === 'pi.conversation_cleanup_failed') {
@@ -954,6 +979,14 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (['inbox_capture', 'inbox_items', 'inbox_close'].includes(String(input.tool))) fields.tool = input.tool;
     if (input.outcome === 'error') fields.outcome = input.outcome;
   }
+  if (input.msg === 'health.meal_estimate') {
+    // Outcome, deployment name and token counts: never the image, the model's answer or the estimated values.
+    if (['estimated', 'could_not_estimate', 'unavailable'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    if (typeof input.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(input.model)) fields.model = input.model;
+    for (const key of ['inputTokens', 'outputTokens']) {
+      if (Number.isSafeInteger(input[key]) && Number(input[key]) >= 0 && Number(input[key]) <= 10_000_000) fields[key] = input[key];
+    }
+  }
   if (input.msg === 'vision.watch') {
     if (input.source === 'screen' || input.source === 'camera') fields.source = input.source;
     for (const key of ['noteworthy', 'spoke']) {
@@ -970,6 +1003,28 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (['click', 'type', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
       .includes(String(input.action))) fields.action = input.action;
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
+  }
+  if (input.msg === 'browser_do.verification_failed') {
+    if (typeof input.reason === 'string' && browserVerificationReasons.has(input.reason)) fields.reason = input.reason;
+    if (Number.isInteger(input.statusCode) && Number(input.statusCode) >= 100 && Number(input.statusCode) <= 599) {
+      fields.statusCode = input.statusCode;
+    } else {
+      delete fields.statusCode;
+    }
+    if (typeof input.errorClass === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/u.test(input.errorClass)) {
+      fields.errorClass = input.errorClass;
+    }
+    if (typeof input.model === 'string' && /^[A-Za-z0-9._:-]{1,80}$/u.test(input.model)) {
+      fields.model = input.model;
+    }
+    if (typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) &&
+        input.durationMs >= 0 && input.durationMs <= 600_000) {
+      fields.durationMs = input.durationMs;
+    }
+    if (Number.isSafeInteger(input.step) && Number(input.step) >= 1 && Number(input.step) <= 20) {
+      fields.step = input.step;
+    }
+    if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
   }
   if (input.msg === 'pi.turn' || input.msg === 'voice.pi_turn') {
     if (input.channel === 'chat' || input.channel === 'voice') fields.channel = input.channel;
@@ -1067,7 +1122,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       });
     }
   }
-  if (input.msg === 'pc_bridge.command_timing') {
+  if (input.msg === 'pc.command_timing') {
     if (typeof input.command === 'string' && /^[a-z][a-z0-9_]{0,63}$/u.test(input.command)) {
       fields.command = input.command;
     }

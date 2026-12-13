@@ -123,6 +123,16 @@ describe('burst collapsing', () => {
     expect(ungrouped.ordered).toHaveLength(12);
   });
 
+  it('neither closes nor folds an event given back with a held message while it waits for its next try', () => {
+    const heldOutreach = 'background_outreach:held:missing_evidence:no_match';
+    const held = scored(9, { receivedAt: minutesBefore(5), heldOutreach });
+    expect(planQueue([held], policy, NOW).closed).toEqual([]);
+    const members = burst(6).map((member, index) => index === 3 ? { ...member, heldOutreach } : member);
+    const plan = planQueue(members, policy, NOW);
+    expect(plan.collapsed.map(({ id }) => id)).not.toContain(members[3]!.id);
+    expect(ids(plan.ordered)).toContain(members[3]!.id);
+  });
+
   it('keeps the summary item below the floor until it has been presented once, and keeps one summary while the burst grows', () => {
     const lead = (attempts: number) => scored(4, {
       receivedAt: minutesBefore(5), collapsedCount: 6, attempts, source: 'todos', kind: 'observation.changed', signals: { group: 'one' },
@@ -192,5 +202,26 @@ describe('the first look', () => {
     expect([fallback, unscored, unsaved, protectedRow, plain].map(({ id }) => decisionOf(plan, id)))
       .toEqual(['wake', 'wake', 'wake', 'wake', 'wait']);
     expect(decisionOf(planQueue([plain], policy, NOW, { allowWait: false }), plain.id)).toBe('wake');
+  });
+
+  it('wakes PI immediately for a matched X watch candidate only when the X prompt allowance permits it, and never for reset echoes', () => {
+    const xCandidate = scored(20, {
+      source: 'x', kind: 'watch.matched', receivedAt: minutesBefore(1),
+      detail: { postId: 'post-1', delivery: 'push', semanticReviewCandidate: true },
+    });
+    const xAlreadyNotified = scored(20, {
+      source: 'x', kind: 'watch.matched', receivedAt: minutesBefore(1),
+      detail: { postId: 'post-2', delivery: 'already_notified' },
+    });
+    const xInboxOnly = scored(20, {
+      source: 'x', kind: 'watch.matched', receivedAt: minutesBefore(1),
+      detail: { postId: 'post-3', delivery: 'inbox_only' },
+    });
+    const allowed = planQueue([xCandidate, xAlreadyNotified, xInboxOnly], policy, NOW, { allowXWatchPromptWake: true });
+    expect([xCandidate, xAlreadyNotified, xInboxOnly].map(({ id }) => decisionOf(allowed, id)))
+      .toEqual(['wake', 'wait', 'wait']);
+    const exhausted = planQueue([xCandidate, xAlreadyNotified, xInboxOnly], policy, NOW, { allowXWatchPromptWake: false });
+    expect([xCandidate, xAlreadyNotified, xInboxOnly].map(({ id }) => decisionOf(exhausted, id)))
+      .toEqual(['wait', 'wait', 'wait']);
   });
 });

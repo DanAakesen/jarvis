@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Connects Jarvis to Dan's Gmail and Google Calendar account.
+    Connects Jarvis to Dan's Gmail, Google Calendar and Google Drive account.
 
 .DESCRIPTION
     Run from Windows PowerShell 5.1 after the core Azure deployment:
@@ -164,7 +164,10 @@ try {
         'https://www.googleapis.com/auth/gmail.send',
         'https://www.googleapis.com/auth/gmail.modify',
         'https://www.googleapis.com/auth/calendar.events',
-        'https://www.googleapis.com/auth/calendar.calendarlist.readonly'
+        'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+        # Drive (#2414): read-only search and reading, and access only to the files Jarvis creates. Never the full Drive scope.
+        'https://www.googleapis.com/auth/drive.readonly',
+        'https://www.googleapis.com/auth/drive.file'
     ) -join ' '
     $null = Add-Type -AssemblyName System.Web
     $authorize = New-Object -TypeName System.UriBuilder -ArgumentList 'https://accounts.google.com/o/oauth2/v2/auth'

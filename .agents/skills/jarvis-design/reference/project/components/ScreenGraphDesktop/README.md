@@ -1,0 +1,24 @@
+# Graph, desktop: the vault as a sphere
+
+The graph of the whole vault, drawn in the style of the new orb. Dan, 2026-12-09: "i would like the graph to be a combination of the new orb and logo, and the this So circular, and then spining and zoming in when i search." It takes the place of the flat graph in the Search page ("Search, second brain"), which flew a flat map to the matches; that card is kept only for its results column until this one is approved.
+
+- **Left, the cloud:** everything in the vault is a point. The groups are the top-level folders of the vault, read from the vault and never a fixed list (Dan: "this is guide by the top level of the vault. not hardcoded"); the seven here are made up. Each folder has its own colour and its own region; links are fine curves through the middle; more links, larger point. It has no edge: loose dust thins out into the page's background and a few points sit outside the body (Dan: "more universe ish so we dont have so much seperation with the background"). It turns slowly at rest.
+- **Hands on** (Dan: "I should be able to move it with the mouse on desktop and with tough on iphone. and zoom it also, that shoul drevewal labels on the nodes and slowly hight the fake ones"): drag with the mouse turns it, the wheel zooms. Zooming in brings out labels on the points near the front, more of them the closer you are, and the loose dust, which stands for nothing, fades away so that only real items are left. The slow turning waits 2.5 seconds after you let go. This works in the card: try it.
+- **Under the cloud, the search field.** It stays there, fixed, in the middle under the graph (Dan, 2026-12-09: "Search should fix under the graph results apear in the right panel as you have it").
+- **Right, the results:** the folders as chips with their counts (click one to hide or show the folder), the matches grouped by folder, and the selected item with its links and "Open in Notes".
+- **Searching:** type, and the sphere turns to where most matches are and zooms in; matches elsewhere travel to the front too, all at the same pace, and their links stretch with them, so none is left on the far side (Dan: "it should move the matches in front, so nodes move on sync, but keep lines and relations"). The rest dims. Clearing the field sends every point home. The field in this card is live: type in it.
+- **Colour:** one colour per top-level folder, from a fixed list of seven that Dan approved, the largest folder first; more folders than seven share the last colour as "Other". On the dark surface every pair passes the colour-blind check (see the iPhone Graph card for the numbers and for the two rules knowingly not met). Light theme colours are not chosen yet.
+
+The results list is a still picture for the word "leg"; only the sphere follows what you type. All content is made up. Guesses, not from Dan: the page layout with the results on the right (Dan: "like the side bar"); that a click on a result turns the sphere to that point; the selected-item card. Not designed: what a double click on a point does, filters by folder, and how this page and Notes' Graph view relate on the desktop (one page reached from both is assumed).
+
+## Changed in the Windows app (Dan, 2026-12-09)
+
+Dan asked for each of these while the Windows app was built. The drawing above was updated on 2026-12-09 to match, except where a line says it is not drawn.
+
+- A search keeps the shape: the zoom stops at about 1.45 times, the rest of the cloud dims less, and a link is lit only when both its ends match; links from a match to a non-match are faded almost out. Dan: "its should keep the shape more, and not sow so many lines that ar not connected". `graph2.js` now does this, so the preview shows it.
+- Right panel: with an item selected, the results take about a third of the height and the preview the rest. Dan: "the right panel should have less hight for the resulst and more for the preview".
+- Right panel: a drag handle on its left edge changes the width (260 to 720 px, remembered; double click resets to 360). Dan: "add resize handle to the right panel on search page".
+- Zoom out, zoom in and a text button "Reset" sit at the top right of the cloud. Dan: "Add reset button next to the + and - button."
+- A note whose title is empty or a template placeholder shows its file name.
+- The light theme uses the seven light colours in this card (approved by Dan on 2026-12-09). The app was built before they existed and still uses the dark seven on light; that is to be fixed in the app.
+- Not decided by Dan (the builder's choices): a click selects a point; a double click on a result row opens it in Notes or Tasks; open tasks are points; folder chips hide and show a folder; Notes and Tasks chips with counts sit under the search field; the selected point has a thin ring.

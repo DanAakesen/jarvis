@@ -6,6 +6,7 @@ import { createImageGenerationModule } from '../../../core/image-generation.js';
 import { createHtmlResearchModule } from '../../../core/research.js';
 import { createWeatherModule } from '../../../core/weather.js';
 import { createWebResearchModule } from '../../../core/web-research.js';
+import { createMemoryWebSearchStore, createWebSearchModule, type WebSearchProvider } from '../../../core/web-search.js';
 import { createWorkspacePinsModule } from '../../../core/workspace-pins.js';
 import { createWorkspacesModule } from '../../../core/workspaces.js';
 import type { WorkspaceArtifactStore } from '../../../database/workspace-artifact-store.js';
@@ -14,12 +15,12 @@ import type { WorkspaceItemsStore } from '../../../database/workspace-items-stor
 import type { WorkspacePinStore } from '../../../database/workspace-pin-store.js';
 import type { BackendModule } from '../../../modules.js';
 import type { GroupFactory, ToolCase } from '../types.testkit.js';
-import { createFoundryStub, createImageRunnerStub, createOpenMeteoStub, htmlDocument, outageMarker } from './workspace-services.testkit.js';
+import { createFoundryStub, createImageRunnerStub, createOpenMeteoStub, htmlDocument } from './workspace-services.testkit.js';
 import { InMemoryHtmlArtifacts, InMemoryImageArtifacts, InMemoryWorkspaceItems, InMemoryWorkspacePins } from './workspace-stores.testkit.js';
 
 /**
- * Workspace items and pins, HTML views, weather, image generation and research, on in-memory stores. The Foundry runner,
- * Open-Meteo and the image API answer at once, and the tools find Dan's signed-in workspace tab (the core group's
+ * Workspace items and pins, HTML views, weather, image generation and web search, on in-memory stores. The Foundry runner,
+ * Open-Meteo, the image API and the search provider answer at once, and the tools find Dan's signed-in workspace tab (the core group's
  * `workspaceCommands`), his delete approval service (`ownerInteractions`) and the job table (`backgroundJobStore`) in the app,
  * so every tool runs as it does in production with healthy dependencies. Nothing here can reach the network.
  */
@@ -55,6 +56,16 @@ function pinViews(): readonly WorkspacePin[] {
   ];
   return views.map(([viewId, pinnedAt, view]) => ({ viewId, pinnedAt, view }));
 }
+
+/** A search provider that answers at once with two results; it cannot reach the network. */
+const searchProvider: WebSearchProvider = {
+  async search() {
+    return { credits: 1, hits: [
+      { title: 'Example Foundation overview', url: 'https://example.org/overview', snippet: 'Current opening hours are listed on the page.', date: '2026-11-18' },
+      { title: 'Microsoft Learn reference', url: 'https://learn.microsoft.com/en-us/azure/ai-foundry/', snippet: 'Reference documentation.', page: 'Longer page text.' },
+    ] };
+  },
+};
 
 export const workspaceGroup: GroupFactory = (context) => {
   const owner = context.owner;
@@ -98,24 +109,6 @@ export const workspaceGroup: GroupFactory = (context) => {
   const rememberApp = (module: BackendModule): BackendModule => ({
     ...module, registerServices: (app) => { application = app as unknown as FastifyInstance; },
   });
-  // A retry starts from a research job that has already failed, which happens in the background after `research` answered.
-  // retry_job brings its own failed job (its case names none), so it does not depend on what another case left behind.
-  let failedBeforeRetry = '';
-  const waitForFailedResearch = (module: BackendModule): BackendModule => ({
-    ...module,
-    tools: module.tools.map((tool) => tool.name !== 'retry_job' ? tool : {
-      ...tool,
-      execute: async (input, request, signal) => {
-        const research = module.tools.find((candidate) => candidate.name === 'research');
-        if (!research) return tool.execute(input, request, signal);
-        const started = await research.execute({ topic: `retry me (${outageMarker})`, title: 'Retry me', depth: 'quick' }, request, signal) as { jobId: string };
-        failedBeforeRetry = started.jobId;
-        await failedResearchSettled(request.server.backgroundJobs, started.jobId);
-        return tool.execute({ ...(input as object), jobId: started.jobId }, request, signal);
-      },
-    }),
-  });
-
   // ---- Cases ------------------------------------------------------------------------------------------------------------------
 
   const searchCases: readonly ToolCase[] = [
@@ -260,32 +253,13 @@ export const workspaceGroup: GroupFactory = (context) => {
       },
     }],
 
-    web_research: [{
-      label: 'answers with the sources it found', arguments: { query: 'opening hours of Aarhus public library' },
+    search_web: [{
+      label: 'answers with titled, linked results', arguments: { query: 'opening hours of Aarhus public library' },
       check: (result) => {
-        const research = result as { answer: string; sources: { title: string; url: string }[] };
-        expect(research.sources).toHaveLength(2);
-        expect(research.answer).toContain('Sources:');
-        expect(research.answer).toContain(research.sources[0]!.url);
-      },
-    }],
-    research: [
-      { label: 'starts a cited report in the background', arguments: { topic: 'battery recycling rules in the EU', title: 'EU battery recycling', depth: 'quick' }, check: (result) => {
-        expect(result).toMatchObject({ jobId: expect.stringMatching(uuid), message: expect.stringContaining('Research has started') });
-      } },
-      // The runner drops out for this one, so the job fails in the background and stays retryable for `retry_job`.
-      { label: 'a run that cannot finish still starts', arguments: { topic: `solid-state battery supply (${outageMarker})`, title: 'Solid-state batteries', depth: 'quick' }, check: (result) => {
-        expect((result as { jobId: string }).jobId).toMatch(uuid);
-      } },
-    ],
-    retry_job: [{
-      label: 'starts the failed research again',
-      // The job id is replaced by the failed job retry_job starts for itself (see waitForFailedResearch).
-      arguments: { jobId: '00000000-0000-4000-8000-000000000000' },
-      check: (result) => {
-        const retried = result as { jobId: string };
-        expect(retried.jobId).toMatch(uuid);
-        expect(retried.jobId).not.toBe(failedBeforeRetry);
+        const search = result as { status: string; results: { title: string; url: string; text: string }[] };
+        expect(search.status).toBe('ok');
+        expect(search.results).toHaveLength(2);
+        expect(search.results[0]).toMatchObject({ url: 'https://example.org/overview', text: expect.stringContaining('opening hours') });
       },
     }],
   };
@@ -295,7 +269,7 @@ export const workspaceGroup: GroupFactory = (context) => {
 
   return {
     id: 'workspace',
-    covers: ['workspaces', 'workspacePins', 'htmlView', 'weather', 'imageGeneration', 'webResearch', 'htmlResearch'],
+    covers: ['workspaces', 'workspacePins', 'htmlView', 'weather', 'imageGeneration', 'webResearch', 'webSearch', 'htmlResearch'],
     modules: [
       rememberApp(createWorkspacesModule(items as unknown as WorkspaceItemsStore, html as unknown as WorkspaceHtmlArtifactStore, images as unknown as WorkspaceArtifactStore)),
       createWorkspacePinsModule(pins as unknown as WorkspacePinStore),
@@ -303,8 +277,9 @@ export const workspaceGroup: GroupFactory = (context) => {
       createWeatherModule(html, openMeteo.fetch, items as unknown as WorkspaceItemsStore),
       createImageGenerationModule({ runner: imageRunner, selectModel: async () => ({ model: 'gpt-6-luna', reasoningEffort: 'none' }), artifacts: images as unknown as WorkspaceArtifactStore, workspaceItems: items as unknown as WorkspaceItemsStore }),
       createWebResearchModule(() => foundry.client, 'test-model'),
+      createWebSearchModule({ provider: searchProvider, store: createMemoryWebSearchStore(), monthlyCreditCap: 100 }),
       createHtmlResearchModule(() => foundry.client, 'test-model', html, {}, items as unknown as WorkspaceItemsStore),
-    ].map(waitForFailedResearch),
+    ],
     appOptions: { workspaceHtmlArtifacts: html },
     cases,
     close() {
@@ -312,12 +287,3 @@ export const workspaceGroup: GroupFactory = (context) => {
     },
   };
 };
-
-/** Waits (bounded) until the research job has failed and can be retried; a job that never fails is left to the tool to refuse. */
-async function failedResearchSettled(jobs: { details(jobId: string): Promise<{ details: { retryable: boolean } } | null> }, jobId: string | undefined): Promise<void> {
-  if (jobId === undefined) return;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if ((await jobs.details(jobId))?.details.retryable) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-}

@@ -18,7 +18,7 @@ const bearer = (value: string) => `${['Bear', 'er'].join('')} ${value}`;
 const apps: ReturnType<typeof buildApp>[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
-function setup(options: { wired?: boolean; lastTick?: { at: Date; outcome: BrainTickOutcome }; nextDueAt?: Date;
+function setup(options: { watchesReadable?: boolean; wired?: boolean; lastTick?: { at: Date; outcome: BrainTickOutcome }; nextDueAt?: Date;
   lastOutreach?: { at: Date; outcome: 'sent' | 'quiet' | 'held'; reason?: string } } = {}) {
   const now = () => new Date('2026-11-16T10:00:00Z');
   const piStore = createMemoryPiStore(now);
@@ -26,6 +26,7 @@ function setup(options: { wired?: boolean; lastTick?: { at: Date; outcome: Brain
   let woken = 0;
   const control = createBrainControl({
     owner: config.auth.ownerObjectId, store: piStore, proactive, now,
+    watchesReadable: async () => options.watchesReadable ?? true,
     situation: {
       async read() {
         return {
@@ -43,7 +44,7 @@ function setup(options: { wired?: boolean; lastTick?: { at: Date; outcome: Brain
       async status() {
         return {
           used: 0, allowed: 12, remaining: 12, lastAt: null, lastActivationType: null,
-          lastSatisfiedSlot: null, nextAllowedAt: null, quiet: false,
+          nextAllowedAt: null, quiet: false,
           queue: { pending: 0, leased: 0, retrying: 0 },
         };
       },
@@ -69,12 +70,13 @@ function setup(options: { wired?: boolean; lastTick?: { at: Date; outcome: Brain
 
 describe('the brain test switch', () => {
   it('is off until the owner turns it on, and reports budget, spend and what is pending', async () => {
-    const { call, piStore, proactive } = setup();
+    const { call, piStore, proactive } = setup({ watchesReadable: false });
     await proactive.spend.record({ runId: 'r', month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 82, createdAt: new Date('2026-11-10T00:00:00Z') });
     await piStore.recordTurn({ kind: 'brain', messageId: null, model: 'm', inputTokens: 12000, cachedTokens: 9000, outputTokens: 100, costDkk: 0.12, firstTextMs: 900, totalMs: 4000, outcome: 'ok' }, new AbortController().signal);
     const body = (await call('GET', ownerToken)).json();
     expect(body).toMatchObject({
       available: true, enabled: false, paused: false, logPending: 2,
+      watchWarning: expect.stringContaining('cannot read my current questions'),
       budget: { limitDkk: 100, spentDkk: 82, state: 'warn' }, month: { wakes: 1, costDkk: 0.12 },
       today: { messages: 0, usedTurns: 0, allowedTurns: 12, wakes: 1, costDkk: 0.12 },
       lastWake: { inputTokens: 12000, cachedTokens: 9000, outputTokens: 100, costDkk: 0.12, outcome: 'ok' },

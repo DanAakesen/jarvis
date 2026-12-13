@@ -1,8 +1,8 @@
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import {
-  defaultPriorityPolicySettings, priorityNumericFieldNames, priorityNumericFields, priorityPolicyChanged,
-  PriorityPolicyConflictError, validatePriorityPolicyPatch,
+  DEFAULT_PRIORITY_POLICY_TEXT, defaultPriorityPolicySettings, isPreviousDefaultPolicyText, priorityNumericFieldNames,
+  priorityNumericFields, priorityPolicyChanged, PriorityPolicyConflictError, validatePriorityPolicyPatch,
   type PriorityNumericField, type PriorityPolicy, type PriorityPolicyStore,
 } from '../proactive/events/priority/policy.js';
 
@@ -65,13 +65,25 @@ export function readOnlyPriorityPolicies(
   };
 }
 
-/** Append-only versions of the owner's priorities policy. The first read stores the built-in default as version 1. */
+/**
+ * Append-only versions of the owner's priorities policy. The first read stores the built-in default as version 1; a read of an
+ * unedited earlier default stores the current default as the next version, through the same locked update an owner edit uses.
+ */
 export function createSqlPriorityPolicyStore(pool: sql.ConnectionPool, ownerObjectId: string): PriorityPolicyStore {
   const owner = ownerObjectId.toLowerCase();
   const readLatest = () => readLatestPriorityPolicy(pool, owner);
-  return {
+  const store: PriorityPolicyStore = {
     async current() {
       const existing = await readLatest();
+      if (existing && isPreviousDefaultPolicyText(existing.text)) {
+        try {
+          return await store.update({ text: DEFAULT_PRIORITY_POLICY_TEXT }, existing.version, new Date());
+        } catch (error) {
+          // Another reader or an owner edit got there first: what is stored now is current.
+          if (!(error instanceof PriorityPolicyConflictError)) throw error;
+          return await readLatest() ?? existing;
+        }
+      }
       if (existing) return existing;
       const now = new Date();
       try {
@@ -129,4 +141,5 @@ export function createSqlPriorityPolicyStore(pool: sql.ConnectionPool, ownerObje
       }
     },
   };
+  return store;
 }

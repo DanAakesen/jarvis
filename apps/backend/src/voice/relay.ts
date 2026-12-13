@@ -1,4 +1,5 @@
 import { WindowsVoiceVision } from './windows-vision.js';
+import { IphoneVoiceVision, type VoiceFrameCaptioner } from './iphone-vision.js';
 import { withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
@@ -77,6 +78,7 @@ interface OutputGroup {
 export interface VoiceRelayOptions {
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   readonly connect?: VoiceConnectionFactory;
+  readonly vision?: VoiceFrameCaptioner;
   readonly visionWatch?: Pick<VisionWatchService, 'registerVoice'>;
   readonly drainTimeoutMs?: number;
   readonly clock?: VoiceRelayClock;
@@ -172,6 +174,7 @@ function registerVoiceRoute(
   app: Parameters<BackendModule['registerRoutes']>[0],
   connect: VoiceConnectionFactory,
   getToken: VoiceRelayOptions['getToken'],
+  vision?: VoiceRelayOptions['vision'],
   visionWatch?: VoiceRelayOptions['visionWatch'],
   drainTimeoutMs = CLEAN_END_TIMEOUT_MS,
   clock: VoiceRelayClock = realClock,
@@ -232,6 +235,8 @@ function registerVoiceRoute(
     let microphoneActive = false;
     let microphoneMuted = true;
     let piBusy = false;
+    // Tools Dan's app was told started and not yet that they finished: it shows the orb acting while this is not empty.
+    const runningTools = new Set<string>();
     let finalization: Promise<void> | undefined;
     let proactiveRead: Promise<string | undefined> | undefined;
     let currentInput: InputGroup | undefined;
@@ -326,6 +331,17 @@ function registerVoiceRoute(
       }
       browser.send(serialized, (error) => callback?.(error));
     };
+
+    const iphoneVision = vision
+      ? new IphoneVoiceVision({
+        captioner: vision,
+        ownerObjectId: request.principal.objectId,
+        getSessionId: () => sessionId,
+        sendClient,
+        clock,
+        log: (level, fields) => log[level](fields, 'visual.path'),
+      })
+      : undefined;
 
     const sendUpstream = (event: Record<string, unknown>): boolean => {
       if (upstream?.readyState !== WebSocket.OPEN || !providerReady) {
@@ -514,10 +530,27 @@ function registerVoiceRoute(
       }
     };
 
+    const finishRunningTools = () => {
+      for (const toolCallId of [...runningTools]) {
+        runningTools.delete(toolCallId);
+        sendClient({ type: 'jarvis.voice.tool.finished', toolCallId, running: runningTools.size });
+      }
+    };
+
     const piTurns = createPiVoiceTurns({
       agent: piAgent,
       signal: controller.signal,
       speak: (text, delegationId) => sendCommentary(text, delegationId ?? null),
+      // A side message: sent as it happens, never waited on, and nothing in the audio path waits for it.
+      tool: ({ state, toolCallId }) => {
+        if (state === 'started') {
+          if (!termination.isActive || controller.signal.aborted || runningTools.has(toolCallId)) return;
+          runningTools.add(toolCallId);
+          sendClient({ type: 'jarvis.voice.tool.started', toolCallId, running: runningTools.size });
+        } else if (runningTools.delete(toolCallId)) {
+          sendClient({ type: 'jarvis.voice.tool.finished', toolCallId, running: runningTools.size });
+        }
+      },
       busy: (active) => {
         piBusy = active;
         refreshActivity(active ? 'pi_started' : 'pi_finished');
@@ -720,12 +753,17 @@ function registerVoiceRoute(
         textLength: turnText.length,
         language,
       }, 'voice.pi_turn_started');
-      if (group.windowsOrigin) piTurns.cancel();
-      const visualContext = group.windowsOrigin
-        ? await windowsVision.capture(sendClient, AbortSignal.any([signal, controller.signal]), turnText)
+      const captureSignal = AbortSignal.any([signal, controller.signal]);
+      if (group.windowsOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
+      const iphoneCapture = !group.windowsOrigin && iphoneVision
+        ? await iphoneVision.capture(group.id, turnText, captureSignal)
         : undefined;
+      const visualContext = group.windowsOrigin
+        ? await windowsVision.capture(sendClient, captureSignal, turnText)
+        : iphoneCapture?.context;
       if (signal.aborted || controller.signal.aborted || !termination.isActive ||
           pendingDelegationGroup !== group) return;
+      iphoneCapture?.commit();
       piTurns.start({
         ...(visualContext ? {visualContext} : {}),
         text: turnText,
@@ -1036,7 +1074,10 @@ function registerVoiceRoute(
       clearCommentaryAudioWait();
       pendingDelegation?.abort();
       piTurns.cancel();
+      // Every tool the app saw start is finished before the session's last word, so its orb never stays acting.
+      finishRunningTools();
       statusAnnouncer?.close();
+      iphoneVision?.close();
       unregisterVisionVoice?.();
       unregisterVisionVoice = undefined;
       if (activeOutput) {
@@ -1233,6 +1274,7 @@ function registerVoiceRoute(
         return;
       }
       if (windowsVision.receive(event)) return;
+      if (!windowsOrigin && iphoneVision?.receive(event)) return;
       if (event.type === 'jarvis.camera.state' && event.on === true ||
           event.type === 'jarvis.screen.context') {
         sendClient({
@@ -1324,6 +1366,7 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         app,
         options.connect,
         (_scope, signal) => credentialCache.get(signal),
+        options.vision,
         options.visionWatch,
         options.drainTimeoutMs,
         options.clock,

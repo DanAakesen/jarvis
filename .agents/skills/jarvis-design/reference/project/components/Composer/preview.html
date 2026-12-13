@@ -1,0 +1,156 @@
+<!-- @dsCard group="Core" height=330 -->
+<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@300..700&family=Geist+Mono:wght@400..600&display=swap"><title>Composer</title><style>
+.jv-cmp { display: flex; flex-direction: column; gap: 18px; width: 560px; }
+.jv-cmp__host { position: relative; height: 128px; }
+.jv-cmp__host .jv-dock { bottom: 10px; width: 100%; }
+.jv-cmp__host .jv-dock__row textarea { flex: 1; min-width: 0; min-height: 36px; max-height: 96px; padding: 8px var(--space-1); border: 0; outline: 0; resize: none; background: transparent; font: inherit; font-size: 15px; line-height: 20px; color: var(--ink); }
+.jv-cmp__host .jv-dock__row textarea::placeholder { color: var(--ink-faint); }
+.jv-cmp__host .jv-dock__row { align-items: flex-end; }
+.jv-cmp__status { position: absolute; left: 4px; top: 4px; color: var(--ink-muted); } .jv-cmp__status[hidden] { display: none; }
+.jv-cmp__bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.jv-cmp__bar label { display: inline-flex; align-items: center; gap: 6px; margin-left: 6px; font-size: 12.5px; color: var(--ink-muted); }
+.jv-cmp__live { display: flex; gap: 22px; font-size: 12.5px; color: var(--ink-muted); } .jv-cmp__live span { display: inline-flex; align-items: center; gap: 7px; }
+.jv-cmp__note { font-size: 12px; line-height: 17px; color: var(--ink-faint); }
+</style></head><body><div class="jv-stage"><div class="jv-cmp">
+<div class="jv-cmp__host">
+  <div class="jv-thinking jv-cmp__status" hidden><svg class="jv-live jv-live--wave" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><rect x="1.2" y="4.5" width="1.6" height="7" rx=".8" style="--t:1.15s;--dl:-0.3s"/><rect x="4.1" y="2" width="1.6" height="12" rx=".8" style="--t:0.95s;--dl:-0.9s"/><rect x="7.2" y="3.5" width="1.6" height="9" rx=".8" style="--t:1.3s;--dl:-0.1s"/><rect x="10.3" y="2" width="1.6" height="12" rx=".8" style="--t:1.05s;--dl:-0.6s"/><rect x="13.2" y="4.5" width="1.6" height="7" rx=".8" style="--t:1.2s;--dl:-1.1s"/></svg><span class="jv-wait">Replying</span></div>
+  <form class="jv-float jv-dock" aria-label="Chat with Jarvis" onsubmit="return false"><span class="jv-dock__fx" aria-hidden="true"><svg class="jv-dock__trace is-glow" focusable="false"><g class="jv-dock__la"><rect pathLength="100" style="--k:1;--op:0.12"/><rect pathLength="100" style="--k:0.8;--op:0.16"/><rect pathLength="100" style="--k:0.6;--op:0.22"/><rect pathLength="100" style="--k:0.42;--op:0.32"/><rect pathLength="100" style="--k:0.26;--op:0.5"/><rect pathLength="100" style="--k:0.1;--op:1"/></g><g class="jv-dock__lb"><rect pathLength="100" style="--k:1;--op:0.12"/><rect pathLength="100" style="--k:0.8;--op:0.16"/><rect pathLength="100" style="--k:0.6;--op:0.22"/><rect pathLength="100" style="--k:0.42;--op:0.32"/><rect pathLength="100" style="--k:0.26;--op:0.5"/><rect pathLength="100" style="--k:0.1;--op:1"/></g><g class="jv-dock__lm"><rect pathLength="100" style="--x:2;--op:0.3"/><rect pathLength="100" style="--x:1;--op:0.6"/><rect pathLength="100" style="--x:0;--op:1"/></g></svg><svg class="jv-dock__trace" focusable="false"><g class="jv-dock__la"><rect pathLength="100" style="--k:1;--op:0.12"/><rect pathLength="100" style="--k:0.8;--op:0.16"/><rect pathLength="100" style="--k:0.6;--op:0.22"/><rect pathLength="100" style="--k:0.42;--op:0.32"/><rect pathLength="100" style="--k:0.26;--op:0.5"/><rect pathLength="100" style="--k:0.1;--op:1"/></g><g class="jv-dock__lb"><rect pathLength="100" style="--k:1;--op:0.12"/><rect pathLength="100" style="--k:0.8;--op:0.16"/><rect pathLength="100" style="--k:0.6;--op:0.22"/><rect pathLength="100" style="--k:0.42;--op:0.32"/><rect pathLength="100" style="--k:0.26;--op:0.5"/><rect pathLength="100" style="--k:0.1;--op:1"/></g><g class="jv-dock__lm"><rect pathLength="100" style="--x:2;--op:0.3"/><rect pathLength="100" style="--x:1;--op:0.6"/><rect pathLength="100" style="--x:0;--op:1"/></g></svg><span class="jv-dock__rps"></span></span><div class="jv-dock__row">
+    <button type="button" class="jv-icon-btn jv-dock__plus" aria-label="Add to conversation"><i class="jv-i jv-i-plus"></i></button>
+    <textarea rows="1" placeholder="Ask Jarvis" aria-label="Message"></textarea>
+    <button type="button" class="jv-icon-btn" aria-label="Start dictation"><i class="jv-i jv-i-mic"></i></button>
+    <button type="button" class="jv-icon-btn jv-dock__go" data-slot="voice" aria-label="Voice"><span class="jv-dock__ic" aria-hidden="true"><svg class="i-voice" viewBox="0 0 256 256" fill="currentColor" focusable="false"><rect x="40" y="88" width="16" height="80" rx="8" style="--m:1.45;--t:2.3s;--dl:-0.4s"/><rect x="80" y="24" width="16" height="208" rx="8" style="--m:0.62;--t:2.9s;--dl:-1.6s"/><rect x="120" y="56" width="16" height="144" rx="8" style="--m:0.7;--t:2.1s;--dl:-0.9s"/><rect x="160" y="88" width="16" height="80" rx="8" style="--m:1.6;--t:2.6s;--dl:-2.2s"/><rect x="200" y="72" width="16" height="112" rx="8" style="--m:0.68;--t:3.2s;--dl:-0.2s"/></svg><svg class="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></svg><i class="i-stop"></i></span></button>
+  </div></form>
+</div>
+<div class="jv-cmp__bar" role="group" aria-label="Show a state">
+  <button type="button" class="jv-btn" data-do="idle">Idle</button>
+  <button type="button" class="jv-btn" data-do="type">Typing</button>
+  <button type="button" class="jv-btn" data-do="send">Send</button>
+  <button type="button" class="jv-btn" data-do="work">Working</button>
+  <label><input type="checkbox" data-still> Reduce Motion</label>
+  <label><input type="checkbox" data-power> Low Power (iPhone)</label>
+</div>
+<div class="jv-cmp__live" aria-label="Live icons"><span><svg class="jv-live jv-live--wave" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><rect x="1.2" y="4.5" width="1.6" height="7" rx=".8" style="--t:1.15s;--dl:-0.3s"/><rect x="4.1" y="2" width="1.6" height="12" rx=".8" style="--t:0.95s;--dl:-0.9s"/><rect x="7.2" y="3.5" width="1.6" height="9" rx=".8" style="--t:1.3s;--dl:-0.1s"/><rect x="10.3" y="2" width="1.6" height="12" rx=".8" style="--t:1.05s;--dl:-0.6s"/><rect x="13.2" y="4.5" width="1.6" height="7" rx=".8" style="--t:1.2s;--dl:-1.1s"/></svg>Replying, Speaking</span><span><svg class="jv-live jv-live--think" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><circle class="jv-live__core" cx="8" cy="8" r="1.7"/><g class="jv-live__near"><circle cx="8" cy="3.4" r="1.25"/></g><g class="jv-live__far"><circle cx="8" cy="14.3" r=".95"/></g></svg>Thinking</span><span><svg class="jv-live jv-live--listen" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="1.7"/><circle class="jv-live__ring" cx="8" cy="8" r="6.5"/><circle class="jv-live__ring" cx="8" cy="8" r="6.5"/></svg>Listening</span><span><svg class="jv-live jv-live--connect" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><circle class="jv-live__track" cx="8" cy="8" r="5.6"/><circle class="jv-live__arc" cx="8" cy="8" r="5.6" pathLength="100"/></svg>Connecting</span></div>
+<p class="jv-cmp__note">Click into the field and type: the accent sits under the caret, the second accent above it, and each key sends a ripple. Enter sends. Stop ends the reply.</p>
+</div></div><script>
+// The lights model, the same as ComposerLights.swift (iPhone) and composer-lights.mjs (Windows). Places and lengths are percent of the edge.
+const mod = v => ((v % 100) + 100) % 100, near = d => mod(d + 50) - 50;
+function measure(width, height, radius) {
+  const w = Math.max(0, width - 1.5), h = Math.max(0, height - 1.5), r = Math.max(0, Math.min(radius - .75, h / 2, w / 2));
+  const s1 = w - 2 * r, s2 = h - 2 * r, corner = Math.PI * r / 2;
+  return { r, s1, s2, corner, length: 2 * s1 + 2 * s2 + 4 * corner };
+}
+function edge(geo, x) {
+  if (!(geo.length > 0)) return { top: 0, bottom: 50 };
+  const u = Math.max(0, Math.min(geo.s1, x - .75 - geo.r));
+  return { top: 100 * u / geo.length, bottom: 100 * (2 * geo.s1 + 2 * geo.corner + geo.s2 - u) / geo.length };
+}
+const rest = () => ({ pa: 70, pb: 20, la: 15, lb: 15, o: .5, phi: 70, t: 0, mode: "" });
+function drawn({ pa, pb, la, lb, o }) {
+  const d = near(pb - pa), low = Math.max(-la / 2, d - lb / 2), high = Math.min(la / 2, d + lb / 2), core = Math.max(0, high - low);
+  return { pa: mod(pa), pb: mod(pb), la, lb, pm: mod(pa + (low + high) / 2), lm: core, om: Math.min(1, core / 1.5), o };
+}
+function step(e, mode, caret, tempo, dt, motion) {
+  if (mode !== e.mode) { e.mode = mode; e.phi = e.pa; e.t = 0; }
+  e.t += dt / motion;
+  let ta, tb, la, lb, o = 1, tau = .24;
+  const lap = seconds => { e.phi += 100 / (seconds * motion) * dt; };
+  if (mode === "idle") { lap(20); ta = e.phi; tb = e.phi + 50; la = lb = 15; o = .5; }
+  else if (mode === "caret") { ta = caret.bottom; tb = caret.top; la = lb = 11 + tempo * 9; tau = .12; }
+  else { lap(3.6); const x = e.t % 4.2 / 4.2, open = x < .4 ? 0 : Math.sin(Math.PI * (x - .4) / .6) ** 2, apart = 14 + 36 * open; ta = e.phi + apart / 2; tb = e.phi - apart / 2; la = lb = 20; }
+  const f = 1 - Math.exp(-dt / (tau * motion)), g = 1 - Math.exp(-dt / (.25 * motion));
+  const da = near(ta - e.pa) * f, db = near(tb - e.pb) * f;
+  e.pa += da; e.pb += db; e.la += (la - e.la) * g; e.lb += (lb - e.lb) * g; e.o += (o - e.o) * g;
+  const stretch = moved => dt > 0 ? Math.min(12, Math.abs(moved) / dt * .03) : 0;
+  return drawn({ pa: e.pa, pb: e.pb, la: e.la + stretch(da), lb: e.lb + stretch(db), o: e.o });
+}
+function still(e, mode, geo, width, caretX) {
+  if (mode === "idle") { e.pa = edge(geo, width * .3).bottom; e.pb = edge(geo, width * .7).top; e.la = e.lb = 15; e.o = .5; }
+  else if (mode === "working") { const k = edge(geo, width / 2).bottom; e.pa = k + 8; e.pb = k - 8; e.la = e.lb = 22; e.o = 1; }
+  else { const k = edge(geo, caretX); e.pa = k.bottom; e.pb = k.top; e.la = e.lb = 13; e.o = 1; }
+  e.mode = ""; return drawn(e);
+}
+// The page: the composer, its button slot, ripples and the send moment.
+const dock = document.querySelector(".jv-dock"), fx = dock.querySelector(".jv-dock__fx"), rps = dock.querySelector(".jv-dock__rps");
+const field = dock.querySelector("textarea"), go = dock.querySelector(".jv-dock__go"), status = document.querySelector(".jv-cmp__status");
+const stillBox = document.querySelector("[data-still]"), powerBox = document.querySelector("[data-power]");
+const L = { e: rest(), geo: measure(0, 0, 0), width: 0, x: 48, line: 0, tempo: 0, last: 0, text: "" };
+let busy = false, focused = false, typing = 0, done = 0;
+const motion = () => Math.max(.05, parseFloat(getComputedStyle(dock).getPropertyValue("--jv-motion")) || 1);
+const reduced = () => stillBox.checked || matchMedia("(prefers-reduced-motion: reduce)").matches;
+const has = () => !!field.value.trim();
+const mode = () => busy ? "working" : has() || focused ? "caret" : "idle";
+// Reduce Motion stills everything; Low Power Mode (iPhone) stills only the idle lap.
+const moving = () => !reduced() && !(powerBox.checked && mode() === "idle");
+function paint(d) { for (const k of ["pa", "pb", "la", "lb", "pm", "lm", "om", "o"]) fx.style.setProperty("--" + k, d[k].toFixed(3)); }
+const rests = () => paint(still(L.e, mode(), L.geo, L.width, L.x));
+function sync() {
+  const slot = busy && !has() ? "stop" : has() ? "send" : "voice";
+  dock.classList.toggle("is-focus", focused); dock.classList.toggle("is-busy", busy); dock.classList.toggle("has-text", has());
+  go.dataset.slot = slot; go.setAttribute("aria-label", slot === "stop" ? "Stop reply" : slot === "send" ? "Send" : "Voice");
+  status.hidden = !busy;
+  if (!moving()) rests();
+}
+function ripple(side, from, by, ms, delay = 0, wide = false) {
+  const el = document.createElement("i");
+  el.className = "jv-dock__rp is-" + side + (wide ? " is-wide" : ""); el.style.left = from + "px"; rps.appendChild(el);
+  const run = el.animate([{ transform: "translateX(0)", opacity: 0 }, { opacity: .95, offset: .15 }, { transform: "translateX(" + by + "px)", opacity: 0 }], { duration: ms * motion(), delay, easing: "cubic-bezier(.2,.6,.3,1)" });
+  run.onfinish = run.oncancel = () => el.remove();
+}
+function measureDock() { L.width = dock.offsetWidth; L.geo = measure(dock.offsetWidth, dock.offsetHeight, parseFloat(getComputedStyle(dock).borderTopLeftRadius) || 12); if (!moving()) rests(); }
+new ResizeObserver(measureDock).observe(dock);
+function place() {
+  const style = getComputedStyle(field), mirror = document.createElement("div"), mark = document.createElement("span");
+  mirror.style.cssText = "position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;white-space:pre-wrap;overflow-wrap:break-word;box-sizing:border-box";
+  mirror.style.font = style.font; mirror.style.lineHeight = style.lineHeight; mirror.style.padding = style.padding; mirror.style.width = field.clientWidth + "px";
+  mirror.textContent = field.value.slice(0, field.selectionStart ?? field.value.length); mark.textContent = "\u200b"; mirror.appendChild(mark); document.body.appendChild(mirror);
+  const x = Math.max(14, Math.min(dock.clientWidth - 14, field.offsetLeft + Math.min(mark.offsetLeft, field.clientWidth - 4) + 1));
+  const line = Math.round((mark.offsetTop - parseFloat(style.paddingTop)) / (parseFloat(style.lineHeight) || 20));
+  mirror.remove();
+  if (line > L.line && x < L.x - 24 && focused && !busy && moving()) { ripple("b", L.x, x - L.x, 460, 0, true); ripple("t", L.x, x - L.x, 460, 40, true); }
+  L.x = x; L.line = line;
+}
+function grow() { field.style.height = "auto"; field.style.height = Math.min(field.scrollHeight, 96) + "px"; }
+field.addEventListener("input", () => {
+  grow(); const typed = field.value !== L.text && field.value.length > 0 && focused; L.text = field.value; place(); sync();
+  if (!typed || !moving()) return;
+  const now = performance.now(), gap = now - L.last; L.last = now;
+  L.tempo = Math.min(1, L.tempo + (gap < 200 ? .13 : gap < 500 ? .08 : .04));
+  const reach = 46 + L.tempo * 90;
+  ripple("b", L.x, -reach, 520); ripple("b", L.x, reach, 520); ripple("t", L.x, -reach * .8, 520); ripple("t", L.x, reach * .8, 520);
+});
+for (const ev of ["keyup", "click", "select"]) field.addEventListener(ev, () => { place(); if (!moving()) rests(); });
+field.addEventListener("focus", () => { focused = true; sync(); }); field.addEventListener("blur", () => { focused = false; sync(); });
+field.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+function work(seconds) { busy = true; clearTimeout(done); done = setTimeout(() => { busy = false; sync(); }, seconds * 1000); sync(); }
+function send() {
+  if (!has()) return;
+  field.value = ""; L.text = ""; L.line = 0; grow(); place();
+  dock.classList.remove("is-sending"); void dock.offsetWidth; dock.classList.add("is-sending"); setTimeout(() => dock.classList.remove("is-sending"), 700);
+  if (moving()) for (let i = 0; i < 5; i++) { ripple("b", 0, L.width, 480, i * 45); ripple("t", 0, L.width, 480, i * 45 + 20); }
+  work(6);
+}
+go.addEventListener("click", () => { const s = go.dataset.slot; if (s === "send") send(); else if (s === "stop") { clearTimeout(done); busy = false; sync(); } });
+function typeOut(text) {
+  clearInterval(typing); field.value = ""; L.text = ""; field.focus(); let i = 0;
+  typing = setInterval(() => { if (i >= text.length || document.activeElement !== field) return clearInterval(typing); field.value += text[i++]; field.setSelectionRange(field.value.length, field.value.length); field.dispatchEvent(new Event("input")); }, 95);
+}
+document.querySelector(".jv-cmp__bar").addEventListener("click", e => {
+  const b = e.target.closest("[data-do]"); if (!b) return; const what = b.dataset.do;
+  clearInterval(typing);
+  if (what === "idle") { clearTimeout(done); busy = false; field.value = ""; L.text = ""; grow(); field.blur(); sync(); }
+  else if (what === "type") { busy = false; typeOut("Move the planning call to 14:00 and tell the team the room changed"); }
+  else if (what === "send") { if (!has()) { field.value = "Move the planning call to 14:00"; L.text = field.value; } field.focus(); place(); send(); }
+  else if (what === "work") { field.value = ""; L.text = ""; grow(); field.blur(); work(12); }
+});
+stillBox.addEventListener("change", sync); powerBox.addEventListener("change", sync);
+// One frame loop, resting while the page is hidden; still states are painted once instead.
+let last = performance.now();
+(function tick(time) {
+  requestAnimationFrame(tick);
+  const dt = Math.min(.05, (time - last) / 1000); last = time;
+  if (dt <= 0 || document.hidden || !moving()) return;
+  L.tempo = Math.max(0, L.tempo - dt / 3);
+  paint(step(L.e, mode(), edge(L.geo, L.x), L.tempo, dt, motion()));
+})(last);
+measureDock(); sync();
+</script></body></html>

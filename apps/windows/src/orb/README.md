@@ -1,14 +1,18 @@
-# Shared Jarvis orb
+# The Jarvis orb
 
-`JarvisOrb.tsx` presents the shared Jarvis lattice. The idle header and chat globe play local WebP loops rendered by the same painter at 112 and 360 pixels. Listening, thinking, tool activity and playback use a live OffscreenCanvas worker. Reduced motion uses a still image at rest.
-The four files in `shared/` are byte-identical copies from `apps/web/src/`:
-appearance, motion, lattice geometry and canvas painter. They are copied locally
-to keep this package independently buildable without changing root workspaces.
+The Windows app draws the filament orb of the Jarvis design system: a hot core of swirling filaments inside a ball of
+orbiting streaks, with fine dust at the round edge.
 
-Use `npm run check:orb` to compare the copies against this checkout's web source.
-After an intentional shared visual change, use `npm run sync:orb` and review the
-diff. Do not restyle the orb in the Windows screen.
+- `filament-orb.ts` is the painter. It is the design system's `orb2.js`, kept line for line, so the two stay one
+  picture. States: off, idle, connecting, listening, thinking, tool (acting), speaking, reconnecting and error; a change
+  of state blends, nothing cuts. Listening has no lines or spikes: bands of light travel inward. Error does not shake.
+  Colours come from the theme: `--ink`, `--accent`, `--caution` (reconnecting) and `--critical` (error).
+- Under about 52 px the orb drops its guides, and under about 28 px it is close to a glowing dot.
+- `JarvisOrb.tsx` puts the painter on a canvas that fills its parent. It stops while hidden, and with reduced motion it
+  draws one still picture of the state.
+- `ChatOrbStage.tsx` is the voice stage and feeds the orb the live voice level. The widget's mark is
+  `src/WidgetMark.tsx`.
 
-`shared/voice-presentation.ts` contains only the state type needed by the copied
-renderer. It is not a voice implementation and imports no service layer. The
-preview uses the same idle assets as the installed app.
+The app itself sets idle, listening, thinking, tool and speaking today; the other states are drawn but nothing sets them yet.
+The still images of the logo (window, taskbar and tray icons, the title bar and the sign-in screen) are the same orb at
+rest and live in [`public`](../../public/README.md).

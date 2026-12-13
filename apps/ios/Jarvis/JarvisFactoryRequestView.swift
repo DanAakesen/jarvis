@@ -10,9 +10,13 @@ struct JarvisFactoryRequestView: View {
 
     private let collapsedLineLimit = 5
 
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
     private var requestText: some View {
         Text(verbatim: request)
-            .font(.body)
+            .jarvisType(.body)
+            .foregroundStyle(design.palette.ink)
     }
 
     private var toggleTitle: String {
@@ -20,7 +24,7 @@ struct JarvisFactoryRequestView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: theme.spacing.small) {
             requestText
                 .lineLimit(isExpanded ? nil : collapsedLineLimit)
                 .fixedSize(horizontal: false, vertical: true)

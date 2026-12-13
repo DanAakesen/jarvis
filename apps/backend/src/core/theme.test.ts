@@ -29,7 +29,7 @@ async function callTool(tokens: unknown) {
 }
 
 describe('set_theme glow and radius', () => {
-  it.each([['glow', 0], ['radius', 0]])('accepts %s of 0 and stores 0', async (key, value) => {
+  it.each([['glow', 0], ['radius', 0], ['radius', 48]])('accepts %s of %d and stores it', async (key, value) => {
     const answer = await callTool({ [key]: value });
     expect(answer).toMatchObject({ outcome: 'ok', result: { updated: true, tokens: { [key]: value } } });
     expect(written).toEqual([{ appearance: { [key]: value } }]);
@@ -42,7 +42,7 @@ describe('set_theme glow and radius', () => {
     expect(written).toEqual([]);
   });
 
-  it.each([{ glow: 1.5 }, { radius: 25 }])('still refuses %j as out of range', async (tokens) => {
+  it.each([{ glow: 1.5 }, { radius: 49 }])('still refuses %j as out of range', async (tokens) => {
     expect((await callTool(tokens)).outcome).toBe('refused');
     expect(written).toEqual([]);
   });
@@ -52,6 +52,15 @@ describe('set_theme glow and radius', () => {
     const result = await callTool(tokens);
     expect(result).toMatchObject({ outcome: 'ok', result: { updated: true, tokens } });
     expect(written).toEqual([{ appearance: { theme: 'system', frost: 42, density: 'compact', 'surface-sleep': '#122334' } }]);
+  });
+
+  it('resets colour overrides and clears appearance.theme-id when reset is true', async () => {
+    const result = await callTool({ reset: true });
+    expect(result).toMatchObject({
+      outcome: 'ok',
+      result: { updated: true, tokens: { reset: true, accent: null, 'accent-secondary': null, 'surface-tint': null, 'theme-id': null } },
+    });
+    expect(written).toEqual([{ appearance: { accent: null, 'accent-secondary': null, 'surface-tint': null, 'theme-id': null } }]);
   });
 
   it('leaves odd bodies to the schema instead of throwing', () => {

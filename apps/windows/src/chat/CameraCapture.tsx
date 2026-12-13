@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { devicePreferences } from "../ui/device-preferences";
 import { Camera, X } from "@phosphor-icons/react";
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 
 export function CameraCapture({onClose,onPhoto}:{onClose:()=>void;onPhoto:(file:File)=>void}){
   const video=useRef<HTMLVideoElement>(null);

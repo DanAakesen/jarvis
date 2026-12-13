@@ -49,7 +49,7 @@ async function run() {
       assert.equal(prompts,dirty?2:0);
     }
     clearTimeout(timer);
-    console.log("Keep working, leave anyway and clean exit passed.");
+    console.log("Keep open, close anyway and clean exit passed.");
     app.exit(0);
   } catch(error) {
     console.error(error);

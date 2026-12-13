@@ -290,6 +290,7 @@ function reportPendingOperation(
 export const manageModelDeploymentTool: JarvisTool = {
   name: 'manage_model_deployment',
   description: 'List live Foundry models and deployments, or create or delete a deployment when Dan requests it. After Azure accepts a change, list again to check it.',
+  wakeRefusal: (input) => (input?.action === 'list' ? undefined : 'Model deployments can only be changed when Dan asks directly in Chat. Nothing was changed.'),
   // Tool-facing model APIs reject combinators on the root schema (L121); execute
   // enforces the per-action requirements instead.
   inputSchema: {

@@ -27,8 +27,8 @@ struct JarvisChatToolActivityList: View {
     private func groupRow(_ group: ChatToolActivityGroup) -> some View {
         let isExpanded = expanded.contains(group.id)
         let title = displayName(group.toolName)
-        return VStack(alignment: .leading, spacing: 0) {
-            JarvisRowButton(identifier: "\(identifierPrefix).toolGroup.\(group.id)", action: {
+        return JarvisThemeVStack(alignment: .leading, spacing: .compact) {
+            JarvisRowButton(identifier: "\(identifierPrefix).toolGroup.\(group.id)", isCompact: true, action: {
                 JarvisMotion.animate(.default, profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                     if isExpanded { expanded.remove(group.id) } else { expanded.insert(group.id) }
                 }

@@ -61,10 +61,55 @@ private enum PreviewStates {
             JarvisWidgetSamples.entry(home: .offline),
         ]
     }
+    /// Agenda: a populated day, a quiet one, stale, loading, error and offline.
+    static var agenda: [JarvisWidgetEntry] {
+        let quiet = JarvisAgendaWidgetData(generatedAt: JarvisWidgetSamples.now, events: [])
+        return [
+            JarvisWidgetSamples.entry(),
+            JarvisWidgetSamples.entry(agenda: .content(quiet, isStale: false)),
+            JarvisWidgetSamples.entry(agenda: .content(JarvisWidgetSamples.agenda, isStale: true)),
+            JarvisWidgetSamples.entry(agenda: .loading),
+            JarvisWidgetSamples.entry(agenda: .error),
+            JarvisWidgetSamples.entry(agenda: .offline),
+        ]
+    }
 }
 
 /// The `#Preview` timeline closure is a result builder that takes one entry per expression, so each state is listed
 /// as its own expression (an array expression does not conform to `TimelineEntry`).
+#Preview("Up next", as: .systemSmall) { JarvisAgendaSmallWidget() } timeline: {
+    PreviewStates.agenda[0]
+    PreviewStates.agenda[1]
+    PreviewStates.agenda[2]
+    PreviewStates.agenda[3]
+    PreviewStates.agenda[4]
+    PreviewStates.agenda[5]
+}
+
+#Preview("Lock up next", as: .accessoryRectangular) { JarvisLockUpNextWidget() } timeline: {
+    PreviewStates.agenda[0]
+    PreviewStates.agenda[1]
+    PreviewStates.agenda[3]
+}
+
+#Preview("Lock up next inline", as: .accessoryInline) { JarvisLockUpNextWidget() } timeline: {
+    PreviewStates.agenda[0]
+    PreviewStates.agenda[1]
+}
+
+#Preview("Lock tasks", as: .accessoryCircular) { JarvisLockTasksWidget() } timeline: {
+    PreviewStates.notes[0]
+    PreviewStates.notes[3]
+}
+
+#Preview("Lock factory", as: .accessoryRectangular) { JarvisLockFactoryWidget() } timeline: {
+    PreviewStates.factory[0]
+    PreviewStates.factory[4]
+}
+
+#Preview("Lock talk", as: .accessoryCircular) { JarvisLockTalkWidget() } timeline: {
+    PreviewStates.home[0]
+}
 #Preview("Gym steps", as: .systemSmall) { JarvisGymStepsWidget() } timeline: {
     PreviewStates.gym[0]
     PreviewStates.gym[1]

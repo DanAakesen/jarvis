@@ -22,14 +22,15 @@ import {offlineStore,cachedReads} from "./offline-store.mjs";
 import {readQueue} from "./read-queue.mjs";
 const origin = "https://ca-jarvis-backend-rmw7kae3bza6a.gentlewave-c06098a7.swedencentral.azurecontainerapps.io";
 
-export function registerOwnerService({ owns, userData, send, artifacts, resetPanel, panelDecision, sharedTab }) {
+export function registerOwnerService({ owns, userData, send, artifacts, resetPanel, panelDecision, sharedTab, pcHost }) {
   const file = join(userData, "owner-session.dat");
   let session;
   let connected=true;
   function connectivity(value){
     if(connected!==value){connected=value;send("owner:connectivity",value);}
   }
-  const reads=readQueue();
+  // Six reads at a time: a page that asks for twenty at once is served in turn instead of timing out.
+  const reads=readQueue({limit:6});
   const cache=offlineStore(userData,safeStorage,()=>session);
   let transition;
   let micUntil=0, cameraUntil=0;
@@ -49,9 +50,11 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     return session;
   }
   async function request(token, method, path, body, headers = {}, allowed = [], stream = false, signal, queued=false) {
+    // A health query is a read that is posted because of its size.
+    const read=method==="GET"||path==="/health/query";
     const fetchOnce=async()=>{
       if(queued&&session?.token!==token) throw Error("The signed-in account changed.");
-      try {
+      for(let attempt=0;;attempt++) try {
         if(!net.isOnline())throw Error("Offline");
         const result=await fetch(new URL(path, origin), {
           method, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(stream ? 30 * 60_000 : path === "/now/workspace/maps/nearest" ? 50000 : path === "/status" ? 35000 : 25000),...(signal?[signal]:[])]),
@@ -61,9 +64,13 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
         });
         connectivity(true);
         return result;
-      } catch {
-        if(!signal?.aborted)connectivity(false);
-        throw new Error(method === "GET" ? "Jarvis could not reach the server." : "The server could not confirm the change. Refresh before retrying.");
+      } catch(error) {
+        const slow=error?.name==="TimeoutError";
+        // A read that got no answer is asked once more: the first one after a quiet spell is often the slow one.
+        if(read&&!stream&&!attempt&&!signal?.aborted&&net.isOnline())continue;
+        // A slow answer is not a lost connection, so it does not put the app in its offline state.
+        if(!signal?.aborted&&!slow)connectivity(false);
+        throw new Error(!read ? "The server could not confirm the change. Refresh before retrying." : slow ? "Jarvis could not reach the server in time." : "Jarvis could not reach the server.");
       }
     };
     const response=queued?await reads(fetchOnce,signal):await fetchOnce();
@@ -71,17 +78,24 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     if (!response.ok && response.status !== 304 && !allowed.includes(response.status)) {
       if (response.status === 401 && session?.token === token) {
         session = null;
-        clearDevices();
+        // An expired Jarvis session is not a sign-out: the browser keeps its sign-ins for when the owner is back.
+        clearDevices(true);
         await rm(file,{force:true});
       }
-      throw new Error(response.status === 401 ? "Your session has expired. Sign in again." : "Jarvis returned HTTP " + response.status + ".");
+      // The server says in a sentence why it refused a request; that is worth more to the owner than the status code.
+      // 404 and 409 keep the plain wording, which the notes and the activity list look for.
+      let reason = "";
+      if (response.status >= 400 && response.status < 500 && ![401, 404, 409].includes(response.status)) {
+        try { const said = await response.clone().json(); reason = [said?.error, said?.message].find(text => typeof text === "string" && text.length > 3 && text !== "Bad Request")?.slice(0, 300) ?? ""; } catch { /* No sentence in the answer. */ }
+      }
+      throw new Error(response.status === 401 ? "Your session has expired. Sign in again." : reason || "Jarvis returned HTTP " + response.status + ".");
     }
     return response;
   }
   async function ownerRequest(method, path, body, headers, allowed, stream, signal) {
     const owner = await current();
     if (!owner) throw new Error("Sign in to Jarvis to load your data.");
-    return request(owner.token, method, path, body, headers, allowed, stream, signal, method==="GET");
+    return request(owner.token, method, path, body, headers, allowed, stream, signal, method==="GET"||path==="/health/query");
   }
   async function signIn(openBrowser,received) {
     if (!safeStorage.isEncryptionAvailable()) throw new Error("Windows credential storage is unavailable.");
@@ -134,7 +148,9 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     dictation.start(id,language);
   });
   handle("dictation-stop",dictation.stop);
-  const feed=workspaceFeed(ownerRequest,event=>send("owner:workspace-event",event),panelDecision,sharedTab);
+  const feed=workspaceFeed(ownerRequest,event=>send("owner:workspace-event",event),panelDecision,sharedTab,pcHost);
+  handle("pc-settings",()=>pcHost.settings());
+  handle("pc-settings-change",patch=>pcHost.change(patch));
   const voice=createVoiceTransport({origin,owner:current,request:ownerRequest,origins:feed,emit:event=>send("owner:voice-event",event)});
   let choices=[], selectedDisplay, displayUntil=0, selectionEpoch=0;
   handle("display-list",async()=>{
@@ -176,11 +192,11 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
   });
   handle("voice-stop",voice.stop);
   ipcMain.on("owner:voice-frame",(event,frame)=>{if(owns(event))voice.send(frame);});
-  handle("workspace-connect",async lease=>{if(!await current())throw Error("Sign in to connect your workspace.");feed.start(lease);});
+  handle("workspace-connect",async lease=>{if(!await current())throw Error("Sign in to connect your workspace.");await pcHost?.start();feed.start(lease);});
   handle("workspace-disconnect",lease=>feed.stop(lease));
   handle("workspace-snapshot",feed.publish);
   handle("workspace-receipt",feed.ack);
-  handle("prepare-artifact",async (kind,id)=>{
+  handle("prepare-artifact",async (kind,id,theme)=>{
     const start=await current();
     if(!start)throw Error("Sign in to open this artifact.");
     if(kind==="html"){
@@ -188,7 +204,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
       const doc=await (await ownerRequest("GET",route.path)).json();
       if(!isHtmlArtifact(doc)||doc.id.toLowerCase()!==id.toLowerCase())throw Error("The server returned an invalid document.");
       if(start!==await current())throw Error("The account changed.");
-      return {url:artifacts.html(doc.html),title:doc.title};
+      return {url:artifacts.html(doc.html,theme),title:doc.title};
     }
     if(kind==="attachment"){
       const image=await artifacts.loadImage(await attachmentLink(id));
@@ -259,7 +275,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     voice.reset();
     send("owner:media-stop",null);
   }
-  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();chat.reset();feed.stop();artifacts.clear();}
+  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();}
   handle("chat-send",chat.send);
   handle("chat-resume",chat.resume);
   handle("chat-stop",chat.stop);
@@ -300,16 +316,20 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     if(!owner)throw Error("Sign in to load your data.");
     if(operation==="locationOnce")return locateDevice();
     if(operation==="loadLocal"||operation==="saveLocal"){
-      if(owner.name!==input?.owner||!["calendar-edit","chat-edit"].includes(input?.key))throw Error("Local account mismatch.");
+      if(owner.name!==input?.owner||!(["calendar-edit","chat-edit"].includes(input?.key)||/^health:[\w.-]{1,96}$/.test(input?.key)))throw Error("Local account mismatch.");
       return operation==="loadLocal"?cache.load(owner.token,input.key):cache.save(owner.token,input.key,input.value);
     }
     const {method, path, body, headers}=workspaceRequest(operation,input);
     const expectedConflict = ["writeDraft","factoryControl","writePreferences","createNote","saveNote"].includes(operation);
+    // A refused folder change says why (too large, a fixed folder, a count that changed); the page shows that reason as it is.
+    const folderChange = operation==="renameFolder"||operation==="deleteFolder";
+    // So does a refused GitHub action on a Factory task: a missing permission, a guard, a rate limit or GitHub being away.
+    const refusable = folderChange ? [400,404,409,422,503] : operation==="factoryGithubAction" ? [403,404,409,429,502,503] : null;
     const remember=method==="GET"&&cachedReads.has(operation)&&!input?.query&&!input?.before&&!(operation==="history"&&input?.limit===1);
     let response;
     try{
       if(operation==="preferences") await preferences.retry();
-      response=await ownerRequest(method,path,body,headers,expectedConflict ? [409] : []);
+      response=await ownerRequest(method,path,body,headers,refusable ?? (expectedConflict ? [409] : []));
     }catch(error){
       if(remember&&/could not reach the server|could not confirm the change/.test(error.message)){
         const copy=await cache.load(owner.token,path);
@@ -317,6 +337,10 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
         throw Error("Offline. Open this item online once to keep a local copy.");
       }
       throw error;
+    }
+    if (refusable && !response.ok) {
+      const reason=(await response.json().catch(()=>null))?.error;
+      return { refused: { status: response.status, message: typeof reason==="string" ? reason.slice(0,400) : "" } };
     }
     if (response.status === 409) return { conflict: await response.json() };
     const value=response.status===204?null:await response.json();
@@ -345,5 +369,5 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     const res = await ownerRequest("PATCH", "/settings", {settings:{appearance:changes}});
     await res.body?.cancel();
   });
-  return {stopMedia,takeDisplay,canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,browserKey:()=>session?createHash("sha256").update(session.token).digest("hex"):null,close:()=>clearDevices(true)};
+  return {stopMedia,takeDisplay,canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,browserKey:()=>session?createHash("sha256").update(session.ownerKey||session.token).digest("hex"):null,close:()=>clearDevices(true)};
 }

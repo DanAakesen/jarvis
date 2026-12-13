@@ -285,6 +285,20 @@ public enum JarvisStatusReason: Equatable, Sendable {
     case text(String)
 }
 
+public struct JarvisStatusFact: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let value: String
+    public let isMono: Bool
+
+    public init(id: String, label: String, value: String, isMono: Bool = false) {
+        self.id = id
+        self.label = label
+        self.value = value
+        self.isMono = isMono
+    }
+}
+
 public enum JarvisStatusLogic {
     public static let staleAfter: TimeInterval = 5 * 60
     /// Older snapshots used unknown for idle services and kept the actual outcome in lastRuntimeStatus.
@@ -421,6 +435,87 @@ public enum JarvisStatusLogic {
         if let healthProbe = text(details["healthProbe"]), healthProbe != "not_run" {
             return "Runner health " + readable(healthProbe)
         }
+        return nil
+    }
+
+    public static func healthyCount(_ entries: [JarvisStatusEntry], now: Date? = nil) -> Int {
+        entries.filter { displayStatus(for: $0, now: now) == .ok }.count
+    }
+
+    /// Structured key-value facts carried on a status entry's `details` object, excluding internal flags and the
+    /// reason line already shown separately.
+    public static func facts(for entry: JarvisStatusEntry) -> [JarvisStatusFact] {
+        guard let details = entry.details else { return [] }
+        let orderedKeys: [(key: String, label: String, mono: Bool)] = [
+            ("commit", "Commit", true),
+            ("attempts", "Attempts", true),
+            ("region", "Region", false),
+            ("deployment", "Deployment", true),
+            ("catalogue", "Catalogue", false),
+            ("evidence", "Evidence", false),
+            ("outcome", "Outcome", false),
+            ("notes", "Notes", true),
+            ("chunks", "Chunks", true),
+            ("embeddedChunks", "Embedded", true),
+            ("embeddingCoveragePercent", "Coverage", true),
+            ("syncOutcome", "Vault sync", false),
+            ("route", "Route", true),
+            ("statusCode", "HTTP status", true),
+            ("healthProbe", "Health probe", false),
+        ]
+        var result: [JarvisStatusFact] = []
+        for spec in orderedKeys {
+            guard let raw = details[spec.key] else { continue }
+            let rendered: String?
+            switch raw {
+            case .string(let value):
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || (spec.key == "healthProbe" && trimmed == "not_run") {
+                    rendered = nil
+                } else if spec.key == "commit" {
+                    rendered = String(trimmed.prefix(12))
+                } else {
+                    rendered = spec.mono ? trimmed : readable(trimmed)
+                }
+            case .number(let number):
+                if spec.key == "embeddingCoveragePercent" {
+                    rendered = "\(Int(number.rounded()))%"
+                } else if number.rounded() == number {
+                    rendered = String(Int(number))
+                } else {
+                    rendered = String(format: "%.1f", number)
+                }
+            case .bool(let flag):
+                rendered = flag ? "Yes" : "No"
+            case .null, .array, .object:
+                rendered = nil
+            }
+            if let rendered {
+                result.append(JarvisStatusFact(id: spec.key, label: spec.label, value: rendered, isMono: spec.mono))
+            }
+        }
+        return result
+    }
+
+    public static func deployedRevision(in snapshot: JarvisStatusSnapshot) -> (commit: String, checkedAt: String)? {
+        guard let entry = snapshot.entries.first(where: { $0.check == .deployedCommit }),
+              let commit = text(entry.details?["commit"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !commit.isEmpty else { return nil }
+        return (commit: commit, checkedAt: entry.checkedAt)
+    }
+
+    /// Maps a smoke check ID to its corresponding service entry ID when one exists.
+    public static func serviceID(forSmokeID id: String) -> String? {
+        let lower = id.lowercased()
+        if lower == "database" || lower == "db" { return JarvisStatusCheckID.database.rawValue }
+        if lower.hasPrefix("chat") || lower.contains("foundry.chat") { return JarvisStatusCheckID.foundryChat.rawValue }
+        if lower.hasPrefix("voice") || lower.contains("foundry.voice") { return JarvisStatusCheckID.foundryVoice.rawValue }
+        if lower.hasPrefix("embed") { return JarvisStatusCheckID.foundryEmbeddings.rawValue }
+        if lower.hasPrefix("vault") { return JarvisStatusCheckID.vaultIndex.rawValue }
+        if lower.hasPrefix("github") { return JarvisStatusCheckID.githubApp.rawValue }
+        if lower.hasPrefix("google") { return JarvisStatusCheckID.google.rawValue }
+        if lower.hasPrefix("bridge") || lower.hasPrefix("pc_bridge") { return JarvisStatusCheckID.pcBridge.rawValue }
+        if lower.hasPrefix("runner") { return JarvisStatusCheckID.runner.rawValue }
         return nil
     }
 

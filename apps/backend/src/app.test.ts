@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type BuildAppOptions } from './app.js';
 import { loadConfig } from './config.js';
 import type { ConversationStore } from './core/conversation-store.js';
+import { coreModule } from './core/index.js';
+import { createRecipeModule } from './core/recipe-management.js';
 import { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
 import { createLogger } from './logging.js';
 import { createSystemStatusReader } from './system-status.js';
@@ -387,5 +389,105 @@ describe('Fastify backend', () => {
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ error: 'Invalid request' });
     expect(records.join('')).not.toContain('body-secret');
+  });
+  it('serves empty compatibility responses on retired routines and recipes routes with no tools', async () => {
+    const recipeModule = createRecipeModule();
+    expect(recipeModule.tools).toEqual([]);
+    const { app } = fixture({ modules: [recipeModule] });
+    const headers = { authorization: 'Bearer a.b.c' };
+    const id = 'a'.repeat(64);
+
+    const routines = await app.inject({ method: 'GET', url: '/routines', headers });
+    expect(routines.statusCode).toBe(200);
+    expect(routines.headers['cache-control']).toBe('no-store');
+    expect(routines.json()).toEqual({ routines: [] });
+
+    const recipes = await app.inject({ method: 'GET', url: '/recipes', headers });
+    expect(recipes.statusCode).toBe(200);
+    expect(recipes.headers['cache-control']).toBe('no-store');
+    expect(recipes.json()).toEqual({ recipes: [] });
+
+    for (const url of [`/routines/${id}`, `/recipes/${id}`]) {
+      const patch = await app.inject({ method: 'PATCH', url, headers, payload: { name: 'Renamed' } });
+      expect(patch.statusCode).toBe(404);
+      expect(patch.headers['cache-control']).toBe('no-store');
+      expect(patch.json()).toEqual({ error: 'Routine not found' });
+      const del = await app.inject({ method: 'DELETE', url, headers });
+      expect(del.statusCode).toBe(404);
+      expect(del.headers['cache-control']).toBe('no-store');
+      expect(del.json()).toEqual({ error: 'Routine not found' });
+    }
+
+    expect((await app.inject({ method: 'DELETE', url: '/recipes/not-a-valid-id', headers })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/routines' })).statusCode).toBe(401);
+  });
+  it('retires presence tools, routes, agent presence fields, and Away notify fallback while keeping compatibility values', async () => {
+    const toolNames = coreModule.tools.map((tool) => tool.name);
+    expect(toolNames).not.toContain('set_presence_mode');
+    expect(toolNames).not.toContain('set_away_mode');
+
+    const notify = vi.fn(async () => {});
+    const { app } = fixture({
+      modules: [coreModule],
+      auth: async (token) => token === 'agent.b.c'
+        ? { kind: 'jarvis-agent', objectId: 'agent-1', tenantId: config.auth.tenantId }
+        : { objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Dan Aakesen' },
+      settingsStore: { read: async () => ({}), write: async () => {} },
+      ownerInteractions: {
+        notify,
+        requestConfirmation: vi.fn(async () => {}),
+        pendingBrowserConfirmations: () => [],
+      } as unknown as BuildAppOptions['ownerInteractions'],
+      nowFeedStore: {
+        read: async () => ({ running: [], items: [], updatedAt: '2026-10-15T12:00:00.000Z' }),
+        dismiss: async () => false,
+      },
+    });
+    const headers = { authorization: 'Bearer a.b.c' };
+
+    for (const request of [
+      { method: 'GET' as const, url: '/presence' },
+      { method: 'PUT' as const, url: '/presence', payload: { mode: 'away' } },
+      { method: 'POST' as const, url: '/now/present' },
+    ]) {
+      const authed = await app.inject({ ...request, headers });
+      expect(authed.statusCode).toBe(404);
+      expect(authed.json()).toEqual({ error: 'Not found' });
+      expect((await app.inject(request)).statusCode).toBe(401);
+    }
+
+    const nowResponse = await app.inject({ method: 'GET', url: '/now', headers });
+    expect(nowResponse.statusCode).toBe(200);
+    expect(nowResponse.json().awayMode).toBe(false);
+
+    const ownerSettings = await app.inject({ method: 'GET', url: '/settings', headers });
+    expect(ownerSettings.statusCode).toBe(200);
+    expect(ownerSettings.json().settings.personality.modeInstructions).toMatchObject({
+      present: expect.any(String),
+      away: expect.any(String),
+      on_the_move: expect.any(String),
+    });
+
+    const agentSettings = await app.inject({ method: 'GET', url: '/agent/settings', headers: { authorization: 'Bearer agent.b.c' } });
+    expect(agentSettings.statusCode).toBe(200);
+    const agentBody = agentSettings.json();
+    expect(agentBody).not.toHaveProperty('awayMode');
+    expect(agentBody).not.toHaveProperty('mode');
+    expect(agentBody).not.toHaveProperty('changedAt');
+    expect(agentBody.personality).toEqual({ responseStyle: 'concise' });
+
+    const nowEvents: unknown[] = [];
+    const unsubscribe = app.nowEventHub.subscribe((event) => { nowEvents.push(event); });
+    app.eventHub.publish({
+      id: '1',
+      taskId: 'task-1',
+      type: 'state_changed',
+      at: '2026-10-15T12:01:00.000Z',
+      payload: { from: 'Running', to: 'NeedsAttention' },
+    });
+    unsubscribe();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(nowEvents).toContainEqual({ type: 'refresh' });
+    expect(notify).not.toHaveBeenCalled();
   });
 });

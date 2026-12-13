@@ -7,6 +7,8 @@ import UIKit
 /// offsets remain the original Markdown, including while copying, undoing or using the toolbar.
 extension JarvisNoteTextView: NSLayoutManagerDelegate {
     private static let displayedGlyph = NSAttributedString.Key("JarvisNoteDisplayedGlyph")
+    private static let blankLineSize: CGFloat = 8
+    private static let checkboxGap: CGFloat = 6
 
     func formatDocument() {
         guard markedTextRange == nil, !isFormatting else { return }
@@ -15,15 +17,18 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
         let selectedLines = isFirstResponder && selectedRange.location != NSNotFound
             ? ns.lineRange(for: selectedRange) : nil
         let sizeCategory = traitCollection.preferredContentSizeCategory
-        guard source != lastSource || selectedLines != lastSelectedLines || sizeCategory != lastSizeCategory else { return }
+        guard source != lastSource || selectedLines != lastSelectedLines || sizeCategory != lastSizeCategory
+                || findMarks != lastFindMarks else { return }
         isFormatting = true
         defer { isFormatting = false }
         lastSource = source
         lastSelectedLines = selectedLines
         lastSizeCategory = sizeCategory
+        lastFindMarks = findMarks
 
+        let palette = JarvisDesignPalette.current
         let baseFont = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traitCollection)
-        let base: [NSAttributedString.Key: Any] = [.font: baseFont, .foregroundColor: UIColor.label]
+        let base: [NSAttributedString.Key: Any] = [.font: baseFont, .foregroundColor: UIColor(palette.ink)]
         let whole = NSRange(location: 0, length: ns.length)
         textStorage.beginEditing()
         textStorage.setAttributes(base, range: whole)
@@ -33,8 +38,16 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
             let prefix = NSRange(location: start, length: block.prefix.utf16.count)
             let body = NSRange(location: NSMaxRange(prefix), length: block.text.utf16.count)
             let line = NSRange(location: start, length: prefix.length + body.length)
-            start = NSMaxRange(line) + block.ending.utf16.count
-            guard line.length > 0 else { continue }
+            let ending = NSRange(location: NSMaxRange(line), length: block.ending.utf16.count)
+            start = NSMaxRange(ending)
+            guard line.length > 0 else {
+                // A blank line is only a short gap between blocks, until the caret is on it.
+                let caretHere = selectedLines.map { NSIntersectionRange($0, ending).length > 0 } ?? false
+                if ending.length > 0, !caretHere {
+                    textStorage.addAttribute(.font, value: UIFont.systemFont(ofSize: Self.blankLineSize), range: ending)
+                }
+                continue
+            }
             let showMarkup = selectedLines.map { NSIntersectionRange($0, line).length > 0 } ?? false
             if block.isCode {
                 applyCode(to: line, font: baseFont)
@@ -51,7 +64,7 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
                 applyTrait(.traitBold, to: line)
             } else if block.isChecked {
                 textStorage.addAttributes([.strikethroughStyle: NSUnderlineStyle.single.rawValue,
-                                           .foregroundColor: UIColor.secondaryLabel], range: body)
+                                           .foregroundColor: UIColor(palette.inkMuted)], range: body)
             } else if block.prefix.trimmingCharacters(in: .whitespaces) == ">" {
                 applyTrait(.traitItalic, to: body)
             }
@@ -75,10 +88,13 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
                 }
             }
         }
+        styleMarkers(in: ns)
+        applyFindMarks(palette: palette)
         textStorage.endEditing()
         layoutManager.invalidateGlyphs(forCharacterRange: whole, changeInLength: 0, actualCharacterRange: nil)
         typingAttributes = base
         invalidateIntrinsicContentSize()
+        setNeedsDisplay()
     }
 
     private func formatPrefix(_ block: JarvisNoteDocument.Block, range: NSRange) {
@@ -87,12 +103,24 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
             // Keep indentation and the final space. Use the marker's glyph slot for the visual bullet.
             let leading = block.prefix.prefix(while: { $0.isWhitespace }).utf16.count
             let marker = range.location + leading
-            let symbol: UInt16 = block.isChecklist ? (block.isChecked ? 0x2611 : 0x2610) : 0x2022
             let markerRange = NSRange(location: marker, length: 1)
-            let character = String(decoding: [symbol], as: UTF16.self)
             let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traitCollection)
-            let symbolFont = CTFontCreateForString(font as CTFont, character as CFString, CFRange(location: 0, length: 1))
-            textStorage.addAttributes([.font: symbolFont as UIFont, Self.displayedGlyph: Int(symbol)], range: markerRange)
+            if block.isChecklist {
+                // The layout manager draws the box over this slot (JarvisNoteLayoutManager), so the slot is a space made as
+                // wide as the box; no font has to carry a box glyph.
+                let space = (" " as NSString).size(withAttributes: [.font: font]).width
+                textStorage.addAttributes([Self.displayedGlyph: 0x20,
+                                           JarvisNoteLayoutManager.checkbox: block.isChecked,
+                                           .kern: max(0, JarvisNoteLayoutManager.side + Self.checkboxGap - space)], range: markerRange)
+            } else {
+                var chosen = font as CTFont
+                var unit = UniChar(0x2022)
+                var glyph: CGGlyph = 0
+                if !CTFontGetGlyphsForCharacters(chosen, &unit, &glyph, 1) {
+                    chosen = CTFontCreateForString(font as CTFont, "\u{2022}" as CFString, CFRange(location: 0, length: 1))
+                }
+                textStorage.addAttributes([.font: chosen as UIFont, Self.displayedGlyph: 0x2022], range: markerRange)
+            }
             hide(NSRange(location: marker + 1, length: max(0, NSMaxRange(range) - marker - 2)))
         } else if !block.isBullet {
             hide(range)
@@ -109,7 +137,37 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
 
     private func applyCode(to range: NSRange, font: UIFont) {
         textStorage.addAttributes([.font: UIFont.monospacedSystemFont(ofSize: font.pointSize, weight: .regular),
-                                   .backgroundColor: UIColor.secondarySystemFill], range: range)
+                                   .backgroundColor: UIColor(JarvisDesignPalette.current.fillControl)], range: range)
+    }
+
+    /// Comments (`%% … %%`) are faint and slanted; an embedded note (`![[…]]`) is a bold accent token.
+    private func styleMarkers(in text: NSString) {
+        let palette = JarvisDesignPalette.current
+        let full = NSRange(location: 0, length: text.length)
+        if let comments = try? NSRegularExpression(pattern: "%%[^%]*%%") {
+            for match in comments.matches(in: text as String, range: full) {
+                textStorage.addAttribute(.foregroundColor, value: UIColor(palette.inkFaint), range: match.range)
+                applyTrait(.traitItalic, to: match.range)
+            }
+        }
+        if let embeds = try? NSRegularExpression(pattern: "!\\[\\[[^\\]\\n]+\\]\\]") {
+            for match in embeds.matches(in: text as String, range: full) {
+                textStorage.addAttributes([.foregroundColor: UIColor(palette.accentInk),
+                                           .backgroundColor: UIColor(palette.accentSoft)], range: match.range)
+                applyTrait(.traitBold, to: match.range)
+            }
+        }
+    }
+
+    private func applyFindMarks(palette: JarvisDesignPalette) {
+        let length = textStorage.length
+        for range in findMarks.ranges where NSMaxRange(range) <= length {
+            textStorage.addAttribute(.backgroundColor, value: UIColor(palette.accentSoft), range: range)
+        }
+        if let current = findMarks.current, NSMaxRange(current) <= length {
+            textStorage.addAttributes([.backgroundColor: UIColor(palette.accent),
+                                       .foregroundColor: UIColor(palette.onAccent)], range: current)
+        }
     }
 
     private func hide(_ range: NSRange) {

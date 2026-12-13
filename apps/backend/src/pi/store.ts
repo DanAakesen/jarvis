@@ -92,6 +92,8 @@ export interface PiStore {
   dropConversation(owner: string, signal: AbortSignal): Promise<void>;
   markWarm(owner: string, contextHash: string, at: Date, signal: AbortSignal): Promise<void>;
   recordTurn(turn: PiTurnRecord, signal: AbortSignal): Promise<void>;
+  /** Records pushes delivered for an activation after `recordTurn` ran (e.g. a 07:00 check-in or post-wake action receipt). */
+  recordTurnDelivery(activationId: string, addedPushes: number, signal: AbortSignal): Promise<void>;
   /** Spend of the given kinds at or after `from` (UTC month start); failed and cancelled turns count at an estimate when the model had started. */
   spendSince(from: Date, kinds: readonly PiTurnKind[], signal: AbortSignal): Promise<{ readonly costDkk: number; readonly turns: number }>;
   /** The newest turn of the given kinds. */
@@ -111,6 +113,8 @@ export interface PiStore {
   recordProactiveMessageFeedback(owner: string, messageId: string, rating: PiProactiveMessageFeedback['rating'], at: Date, signal: AbortSignal): Promise<boolean>;
   latestProactiveMessageFeedback(owner: string, signal: AbortSignal): Promise<PiProactiveMessageFeedback | undefined>;
   recentMorningCheckIns(owner: string, before: Date, signal: AbortSignal): Promise<readonly string[]>;
+  /** What PI sent Dan in the three days before `before`, the 07:00 check-ins included: newest first, at most 8, 240 characters each (a check-in names several things). */
+  recentOutreach(owner: string, before: Date, signal: AbortSignal): Promise<readonly { readonly at: Date; readonly text: string }[]>;
   /** One look at a standing watch, recorded when the wake records it. The cost is filled in when the wake ends. */
   recordLook(watch: string, runId: string, at: Date, signal: AbortSignal): Promise<void>;
   /** Gives every look of a wake its share of what the wake cost. */
@@ -142,6 +146,18 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       if (row) conversations.set(owner, { ...row, warmedAt: at, contextHash });
     },
     async recordTurn(turn) { turns.push({ ...turn, at: now() }); },
+    async recordTurnDelivery(activationId, addedPushes) {
+      if (!Number.isInteger(addedPushes) || addedPushes <= 0) return;
+      const normalized = activationId.toLowerCase();
+      const index = turns.findIndex(turn => turn.activationId?.toLowerCase() === normalized);
+      if (index < 0) return;
+      const current = turns[index]!;
+      turns[index] = {
+        ...current,
+        pushCount: (current.pushCount ?? 0) + addedPushes,
+        activationResult: current.outcome === 'ok' ? 'push' : current.activationResult,
+      };
+    },
     async spendSince(from, kinds) {
       const inRange = turns.filter(turn => turn.at >= from && kinds.includes(turn.kind));
       return { costDkk: inRange.reduce((sum, turn) => sum + turn.costDkk, 0), turns: inRange.length };
@@ -179,6 +195,13 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       return true;
     },
     async recentMorningCheckIns() { return []; },
+    async recentOutreach(owner, before) {
+      const from = before.getTime() - 3 * 86_400_000;
+      return messages.filter(message => message.ownerObjectId?.toLowerCase() === owner.toLowerCase() && message.text &&
+        message.at.getTime() >= from && message.at <= before)
+        .sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, 8)
+        .map(message => ({ at: message.at, text: Array.from(message.text!).slice(0, 240).join('') }));
+    },
     async latestProactiveMessageFeedback(owner) {
       const latest = [...feedback.values()].filter(entry => entry.owner === owner.toLowerCase())
         .sort((a, b) => b.at.getTime() - a.at.getTime())[0];
