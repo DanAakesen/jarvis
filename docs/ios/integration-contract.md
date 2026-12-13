@@ -53,6 +53,12 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
   ends all send the finish; at a call end it comes before `jarvis.session.ended` or `.failed`. No start is
   sent once the session is ending, and no finish without its start. The events carry no tool name, arguments
   or results. A reconnected session starts at zero. They are side messages: nothing waits on them.
+  A Jarvis tool (`find_tools` and each `call_tool`, such as `weather` or `workspace_command`) is reported while
+  the backend's MCP server is actually running that request, so the pair spans the real work and a refused or
+  failed call still finishes. Calls can overlap (`running` 2), a fast call can start and finish within
+  milliseconds, and the events are sent whatever `jarvis.voice.activity` says, including while Jarvis speaks a
+  note before or between calls. A client that should show work during speech must combine the two itself;
+  the server never delays or drops a tool event for speech.
 - Unknown server events: the relay sends tool activity to every client without an opt-in, because the
   current iPhone (and the Watch through it), Windows and web clients ignore a server event whose `type` they
   do not know. Every client must keep doing so; a new server event that an older build could not ignore
