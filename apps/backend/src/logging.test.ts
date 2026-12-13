@@ -637,6 +637,10 @@ describe('structured log export', () => {
     ['proactive.tibo_stream', { state: 'rate_limited', refusal: 'request', httpStatus: 429, remaining: 0, reset: 12345 }],
     ['proactive.tibo_stream', { state: 'catchup_completed', queries: 3, returned: 2, processed: 1, matched: 1 }],
     ['proactive.tibo_stream', { state: 'checkpoint_error', cause: 'database', sqlNumber: 1205, sqlClass: 13, sqlState: 51, sqlLine: 1 }],
+    ['proactive.tibo_stream', {
+      state: 'stream_counts', openMs: 1_800_000, keepalives: 90, lines: 3, unreadable: 0, ignored: 0, rejected: 1, unknownRules: 0,
+      unmatched: 0, duplicates: 0, eligible: 1, filtered: 1, dropped: 1,
+    }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
