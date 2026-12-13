@@ -9,9 +9,11 @@ import {
   isSafeKeySequence,
 } from './keyboard-actions.js';
 import { confirmToolCall } from './tool-calls.js';
-import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { runFastPathToolCall } from './tool-origin.js';
+import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
-import { windowsTurn } from './windows-origin.js';
+import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { findChatReflexReplay, reflexTurnNote, registerChatReflex, runReflexTurn, startWindowsVoiceFastPath, windowsReflexBudgetMs, type ReflexClassifier } from './reflex.js';
 
 describe('Windows pane operations', () => {
   it('accepts one exact owner/session/tab acknowledgement and cancels abandoned operations', async () => {
@@ -1553,5 +1555,383 @@ describe('Windows pane operations', () => {
     });
     expect(decide).not.toHaveBeenCalled();
     expect(verify).not.toHaveBeenCalled();
+  });
+});
+
+describe('opening a web address Dan wrote, through the Windows Decision fast path with no shared tab', () => {
+  const owner = 'owner';
+  const desktop = { ownerId: owner, clientId: randomUUID(), surface: 'desktop' as const };
+
+  /** The real browser_do tool behind the real fast path, with a synthetic internal browser and Chrome. */
+  function fixture(receipts: { open?: (op: WindowsBrowserRequest) => unknown; inspect?: (op: WindowsBrowserRequest) => unknown } = {}) {
+    const page = (tabId: string, url: string) => ({ tabId, snapshotId: randomUUID(), title: 'Page', url,
+      elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] });
+    const panel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+      if (op.kind === 'open') return receipts.open ? receipts.open(op) : { tabId: op.tabId };
+      if (op.kind === 'inspect') return receipts.inspect ? receipts.inspect(op) : page(op.tabId, 'https://www.youtube.com/');
+      throw Error('No page action may run for a navigation-only open');
+    });
+    const chromeTab = { id: '7', title: 'YouTube', url: 'https://www.youtube.com/', focused: true };
+    const chrome = vi.fn(async (name: string, input: unknown) => {
+      if (name === 'pc_open') return { opened: true, input };
+      if (name === 'pc_browser_tabs') return { tabs: [chromeTab], nextOffset: null };
+      if (name === 'pc_browser_snapshot') return page(chromeTab.id, chromeTab.url);
+      throw Error(`Unexpected ${name}`);
+    });
+    const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
+    const agent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
+    const browserDo = { ...createBrowserAgentModule(agent).tools.find(({ name }) => name === 'browser_do')!, moduleId: 'browser-agent' } as RegisteredTool;
+    const rows: unknown[] = [];
+    const activityEvents: unknown[] = [];
+    const request = (route: '/chat' | '/voice/relay' = '/chat', shared?: { id: string; grant: string }) => ({
+      principal: { objectId: owner },
+      routeOptions: { url: route },
+      compileValidationSchema: () => () => true,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      ...(shared ? { requireSharedScreenContext: true, sharedScreenContext: { screenDescription: 'Shared tab', windowsTab: shared } } : {}),
+      server: {
+        ownerObjectId: owner,
+        workspaceCommands: { snapshot: () => undefined, requestWindowsBrowser: panel, execute: async () => undefined },
+        jarvisTools: {
+          list: () => [browserDo],
+          get: (name: string) => name === 'browser_do' ? browserDo : name.startsWith('pc_')
+            ? { execute: (input: unknown) => chrome(name, input) } : undefined,
+        },
+        toolCallStore: { record: async (row: unknown) => { rows.push(row); } },
+        jarvisActivityHub: { publish: (event: unknown) => { activityEvents.push(event); } },
+        systemHealthDiagnostics: { record: () => undefined },
+      },
+    }) as unknown as FastifyRequest;
+    const offered: Array<Array<{ choice: string; arguments: Readonly<Record<string, unknown>> }>> = [];
+    /** Decision's stand-in: it records the choices it was given and picks one by name, or the main agent. */
+    const decision = (choice: string): ReflexClassifier => ({
+      classify: async (_text, targets) => {
+        offered.push(targets.map(({ choice: id, arguments: args }) => ({ choice: id, arguments: args })));
+        return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false,
+          target: targets.find(({ choice: id }) => id === choice) ?? null };
+      },
+    });
+    return { panel, chrome, decide, request, rows, activityEvents, offered, decision };
+  }
+
+  const chat = (request: FastifyRequest, classifier: ReflexClassifier, text: string, messageId: string, origin: WindowsTurnOrigin | null = desktop) =>
+    windowsTurn.run(origin ?? undefined, () => runReflexTurn(request, classifier, text, messageId, new AbortController().signal, { source: 'chat', budgetMs: windowsReflexBudgetMs }));
+
+  it('opens an explicit web address in a new internal browser tab from Chat (or in the originating unshared tab), tells PI, and never runs it again for the same message', async () => {
+    const { panel, chrome, decide, request, rows, activityEvents, offered, decision } = fixture();
+    const finish = registerChatReflex('9301');
+    const action = await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9301');
+    finish(action);
+    expect(offered[0]).toEqual([
+      { choice: 'open_web_address', arguments: { goal: 'Open https://www.youtube.com/', url: 'https://www.youtube.com/' } },
+    ]);
+    expect(action).toMatchObject({ tool: 'browser_do', outcome: 'ok',
+      result: { status: 'completed', navigated: true, acted: false, result: 'Opened https://www.youtube.com/ in the internal browser; nothing else was done.' } });
+    expect(panel.mock.calls.map(([, op]) => op.kind)).toEqual(['open', 'inspect']);
+    expect(panel.mock.calls[0]?.[1]).toMatchObject({ url: 'https://www.youtube.com/', create: true });
+    expect(decide).not.toHaveBeenCalled();
+    expect(chrome).not.toHaveBeenCalled();
+    expect(rows).toEqual([expect.objectContaining({ tool: 'browser_do', arguments: { redacted: true }, result: { redacted: true }, outcome: 'ok' })]);
+    expect(activityEvents).toContainEqual(expect.objectContaining({ type: 'tool-call-finished', toolName: 'browser_do', outcome: 'ok' }));
+    expect(reflexTurnNote(action)).toMatch(/^\[Already acted on for this message by the fast decision path.*Opened https:\/\/www\.youtube\.com\//u);
+
+    // PI asking again for the same message, even with other arguments, gets the receipt; a read-only look still runs.
+    await expect(findChatReflexReplay('9301', 'browser_do', { goal: 'Open YouTube', url: 'https://www.youtube.com/' }))
+      .resolves.toMatchObject({ outcome: 'refused', result: { fastPath: { outcome: 'ok' } } });
+    await expect(findChatReflexReplay('9301', 'browser_do', { goal: 'Open https://www.youtube.com/', url: 'https://www.youtube.com/' }))
+      .resolves.toMatchObject({ outcome: 'ok' });
+    await expect(findChatReflexReplay('9301', 'browser_do', { goal: 'What is on the page?', mode: 'observe' })).resolves.toBeNull();
+    expect(panel).toHaveBeenCalledTimes(2);
+
+    // From an unshared originating internal browser tab, a www. web address navigates that originating tab (create: false).
+    const unsharedTabId = 'web-' + randomUUID();
+    const browserAction = await chat(request(), decision('open_web_address'), 'Open www.youtube.com', '9301b',
+      { ...desktop, surface: 'browser', tabId: unsharedTabId });
+    expect(browserAction).toMatchObject({ tool: 'browser_do', outcome: 'ok', result: { status: 'completed', tabId: unsharedTabId } });
+    expect(panel.mock.calls[2]?.[1]).toMatchObject({ kind: 'open', tabId: unsharedTabId, url: 'https://www.youtube.com/', create: false });
+  });
+
+  it('opens an explicit web address from Voice in the internal browser, and leaves Chrome requests and compact widget opens to PI', async () => {
+    const { panel, chrome, decide, request, offered, decision } = fixture();
+    const note = await startWindowsVoiceFastPath(request('/voice/relay'), decision('open_web_address'),
+      'Open https://www.youtube.com/', '9302', desktop, new AbortController().signal);
+    expect(offered[0]?.map(({ choice }) => choice)).toEqual(['open_web_address']);
+    expect(panel.mock.calls.map(([, op]) => op.kind)).toEqual(['open', 'inspect']);
+    expect(chrome).not.toHaveBeenCalled();
+    expect(decide).not.toHaveBeenCalled();
+    expect(note).toMatch(/^\[Already acted on.*Opened https:\/\/www\.youtube\.com\/ in the internal browser/u);
+    await expect(findChatReflexReplay('9302', 'browser_do', { goal: 'Open YouTube', url: 'https://www.youtube.com/' }))
+      .resolves.toMatchObject({ outcome: 'refused' });
+
+    // Explicit Chrome requests and compact widget plain opens are never offered on the fast path; widget never routes a plain open to Chrome.
+    await expect(startWindowsVoiceFastPath(request('/voice/relay'), decision('open_web_address'),
+      'Open https://www.youtube.com/ in Chrome', '9302b', desktop, new AbortController().signal)).resolves.toBeUndefined();
+    expect(offered.at(-1)).toEqual([]);
+    await expect(chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9302c',
+      { ...desktop, surface: 'widget' })).resolves.toBeNull();
+    expect(offered.at(-1)).toEqual([]);
+    await expect(chat(request(), decision('open_web_address'), 'Open www.youtube.com', '9302d',
+      { ...desktop, surface: 'widget' })).resolves.toBeNull();
+    expect(offered.at(-1)).toEqual([]);
+    expect(chrome).not.toHaveBeenCalled();
+  });
+
+  it('stops after open and read on consent, sign-in, error, empty and cross-host redirect pages with honest opened_unverified and zero planner or page actions', async () => {
+    const cases: Array<{
+      name: string;
+      snapshot: (tabId: string) => Record<string, unknown>;
+      interstitial?: 'login' | 'consent' | 'error';
+      expectedUrl: string;
+      resultPattern: RegExp;
+      notePattern: RegExp;
+    }> = [
+      {
+        name: 'consent',
+        snapshot: (tabId) => ({
+          tabId, snapshotId: randomUUID(), title: 'Before you continue to YouTube', url: 'https://consent.youtube.com/m',
+          elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }],
+        }),
+        interstitial: 'consent',
+        expectedUrl: 'https://consent.youtube.com/m',
+        resultPattern: /Reached a consent page at https:\/\/consent\.youtube\.com\/m in the internal browser instead; nothing was clicked or changed/u,
+        notePattern: /Reached a consent page at https:\/\/consent\.youtube\.com\/m in the internal browser instead, so completion could not be verified; nothing was clicked or changed/u,
+      },
+      {
+        name: 'sign-in',
+        snapshot: (tabId) => ({
+          tabId, snapshotId: randomUUID(), title: 'Sign in - Google Accounts', url: 'https://accounts.google.com/v3/signin',
+          elements: [{ index: 0, role: 'textbox', name: 'Email or phone', value: '' }],
+        }),
+        interstitial: 'login',
+        expectedUrl: 'https://accounts.google.com/v3/signin',
+        resultPattern: /Reached a sign-in page at https:\/\/accounts\.google\.com\/v3\/signin in the internal browser instead; nothing was clicked or changed/u,
+        notePattern: /Reached a sign-in page at https:\/\/accounts\.google\.com\/v3\/signin in the internal browser instead, so completion could not be verified; nothing was clicked or changed/u,
+      },
+      {
+        name: 'error',
+        snapshot: (tabId) => ({
+          tabId, snapshotId: randomUUID(), title: '404 Not Found', url: 'https://www.youtube.com/missing',
+          elements: [{ index: 0, role: 'heading', name: 'Page Not Found', value: '' }],
+        }),
+        interstitial: 'error',
+        expectedUrl: 'https://www.youtube.com/missing',
+        resultPattern: /Reached an error page at https:\/\/www\.youtube\.com\/missing in the internal browser instead; nothing was clicked or changed/u,
+        notePattern: /Reached an error page at https:\/\/www\.youtube\.com\/missing in the internal browser instead, so completion could not be verified; nothing was clicked or changed/u,
+      },
+      {
+        name: 'empty',
+        snapshot: (tabId) => ({
+          tabId, snapshotId: randomUUID(), title: 'YouTube', url: 'https://www.youtube.com/',
+          elements: [],
+        }),
+        expectedUrl: 'https://www.youtube.com/',
+        resultPattern: /Opened https:\/\/www\.youtube\.com\/ in the internal browser, but the page looked empty or was still loading; nothing was clicked or changed/u,
+        notePattern: /Opened the page in the internal browser \(observed https:\/\/www\.youtube\.com\/\), but completion could not be verified; nothing was clicked or changed/u,
+      },
+      {
+        name: 'cross-host redirect',
+        snapshot: (tabId) => ({
+          tabId, snapshotId: randomUUID(), title: 'Landing', url: 'https://other.example/landing',
+          elements: [{ index: 0, role: 'link', name: 'Continue', value: '' }],
+        }),
+        expectedUrl: 'https://other.example/landing',
+        resultPattern: /Opened https:\/\/www\.youtube\.com\/ in the internal browser, but it showed https:\/\/other\.example\/landing instead; nothing was clicked or changed/u,
+        notePattern: /Opened the page in the internal browser \(observed https:\/\/other\.example\/landing\), but completion could not be verified; nothing was clicked or changed/u,
+      },
+      {
+        name: 'empty cross-host redirect',
+        snapshot: (tabId) => ({
+          tabId, snapshotId: randomUUID(), title: '', url: 'https://other.example/blank',
+          elements: [],
+        }),
+        expectedUrl: 'https://other.example/blank',
+        resultPattern: /Opened https:\/\/www\.youtube\.com\/ in the internal browser, but it showed https:\/\/other\.example\/blank instead; nothing was clicked or changed/u,
+        notePattern: /Opened the page in the internal browser \(observed https:\/\/other\.example\/blank\), but completion could not be verified; nothing was clicked or changed/u,
+      },
+    ];
+
+    for (const [index, item] of cases.entries()) {
+      const { panel, chrome, decide, request, rows, activityEvents, decision } = fixture({
+        inspect: (op) => item.snapshot(op.tabId),
+      });
+      const action = await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', `9320-${index}`);
+      expect(action, item.name).toMatchObject({
+        tool: 'browser_do',
+        outcome: 'ok',
+        result: {
+          status: 'unverified',
+          acted: false,
+          navigated: true,
+          ...(item.interstitial ? { interstitial: item.interstitial } : {}),
+          observed: expect.objectContaining({ url: item.expectedUrl }),
+          result: expect.stringMatching(item.resultPattern),
+        },
+      });
+      expect(panel.mock.calls.map(([, op]) => op.kind), item.name).toEqual(['open', 'inspect']);
+      expect(decide, item.name).not.toHaveBeenCalled();
+      expect(chrome, item.name).not.toHaveBeenCalled();
+      expect(rows, item.name).toEqual([expect.objectContaining({
+        tool: 'browser_do',
+        arguments: { redacted: true },
+        result: { redacted: true, status: 'opened_unverified' },
+        outcome: 'ok',
+      })]);
+      expect(activityEvents, item.name).toContainEqual(expect.objectContaining({
+        type: 'tool-call-finished',
+        toolName: 'browser_do',
+        outcome: 'ok',
+        status: 'opened_unverified',
+      }));
+      expect(reflexTurnNote(action), item.name).toMatch(item.notePattern);
+    }
+
+    // Voice fast path also stops on an interstitial without invoking the planner or clicking.
+    const voice = fixture({
+      inspect: (op) => ({
+        tabId: op.tabId, snapshotId: randomUUID(), title: 'Before you continue', url: 'https://consent.youtube.com/m',
+        elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }],
+      }),
+    });
+    const voiceNote = await startWindowsVoiceFastPath(voice.request('/voice/relay'), voice.decision('open_web_address'),
+      'Open https://www.youtube.com/', '9321', desktop, new AbortController().signal);
+    expect(voice.panel.mock.calls.map(([, op]) => op.kind)).toEqual(['open', 'inspect']);
+    expect(voice.decide).not.toHaveBeenCalled();
+    expect(voice.rows).toEqual([expect.objectContaining({ result: { redacted: true, status: 'opened_unverified' }, outcome: 'ok' })]);
+    expect(voice.activityEvents).toContainEqual(expect.objectContaining({
+      type: 'tool-call-finished', source: 'voice', toolName: 'browser_do', outcome: 'ok', status: 'opened_unverified',
+    }));
+    expect(voiceNote).toMatch(/Reached a consent page at https:\/\/consent\.youtube\.com\/m.*nothing was clicked or changed/u);
+  });
+
+  it('rejects file-like words, embedded/email addresses, bare domains/names, and compound, negated, question or reminder messages without blocking PI via replay', async () => {
+    const { panel, chrome, request, offered, decision } = fixture();
+    const choices = () => offered.at(-1)!.filter(({ choice }) => choice.startsWith('open_web_address')).map(({ choice }) => choice);
+    const rejected = [
+      // Bare site names and bare domains without scheme or www.
+      'Open YouTube', 'Open youtube.com', 'Open youtube.com or vimeo.com', 'What time is it?',
+      // File-like words and 2-label www. names
+      'Open report.pdf', 'Open budget.xlsx', 'Open notes.md', 'Open Node.js',
+      'Open invoice.zip', 'Open clip.mov', 'Open .mov', 'Open www.pdf',
+      // Addresses embedded in email or other words, or with credentials
+      'Open dan@example.com', 'Open mailto:dan@example.com', 'Open foo@www.example.com',
+      'Open prefixhttps://example.org/', 'Open https://user:pass@example.org/',
+      // Compound, negated, question, reminder and Chrome-specific messages
+      'Open https://www.youtube.com/ and click Sign in',
+      'Open https://www.youtube.com/ and search for jazz',
+      'Open https://www.youtube.com/ or https://vimeo.com/',
+      "Don't open https://www.youtube.com/",
+      'Can you open https://www.youtube.com/?',
+      'Open https://www.youtube.com/?',
+      'Open https://www.youtube.com/? page',
+      'Open https://www.dr.dk/nyheder/indland/kæmpe-køer-på-motorvejen-efter-ulykke-ved-køge-bugt-politiet-efterlyser-vidner-til-uheldet-på-e45',
+      'Remind me to open https://www.youtube.com/',
+      'Open https://www.youtube.com/ in Chrome',
+    ];
+    for (const [index, text] of rejected.entries()) {
+      const messageId = `9303-${index}`;
+      const finish = registerChatReflex(messageId);
+      const action = await chat(request(), decision('open_web_address'), text, messageId);
+      finish(action);
+      expect(action, text).toBeNull();
+      expect(choices(), text).toEqual([]);
+      // Because nothing ran on the fast path, #2554 replay never blocks PI from handling the full request.
+      await expect(findChatReflexReplay(messageId, 'browser_do', { goal: text, url: 'https://www.youtube.com/' })).resolves.toBeNull();
+    }
+    // iPhone and web turns keep the old Chrome path; another owner's origin is not this turn's Windows app.
+    await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9304', null);
+    expect(offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { goal: 'Open https://www.youtube.com/' } }]);
+    await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9305', { ...desktop, ownerId: 'someone-else' });
+    expect(choices()).toEqual([]);
+    // A shared tab keeps the #2554 shared-tab route: no new tab is opened beside it.
+    const tabId = 'web-' + randomUUID();
+    await startWindowsVoiceFastPath(request('/voice/relay'), decision('main_agent'), 'Open https://www.youtube.com/', '9306',
+      { ...desktop, surface: 'browser', tabId, grant: randomUUID() }, new AbortController().signal);
+    expect(offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { goal: 'Open https://www.youtube.com/' } }]);
+    await chat(request('/chat', { id: tabId, grant: randomUUID() }), decision('main_agent'), 'Open https://www.youtube.com/', '9307',
+      { ...desktop, surface: 'browser', tabId });
+    expect(choices()).toEqual([]);
+    expect(panel).not.toHaveBeenCalled();
+    expect(chrome).not.toHaveBeenCalled();
+  });
+
+  it('never reports success on a mismatched, missing, denied or refused receipt, mismatched read tab, or failed read', async () => {
+    const cases: Array<[Parameters<typeof fixture>[0], RegExp]> = [
+      [{ open: () => ({ tabId: 'web-' + randomUUID() }) }, /reported navigation in a different tab/u],
+      [{ open: () => undefined }, /did not confirm navigation; the page may have loaded/u],
+      [{ open: () => { throw new ToolFailure('The tab closed before answering.', { outcomeUnknown: true }); } }, /tab closed before answering/u],
+      [{ inspect: () => ({ tabId: 'web-' + randomUUID(), snapshotId: randomUUID(), title: 'Other', url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] }) },
+        /^Opened https:\/\/www\.youtube\.com\/ in the internal browser, but reading the page failed: The internal browser tab did not return a readable page/u],
+      [{ inspect: () => { throw new ToolFailure('The internal browser tab did not return a readable page.'); } },
+        /^Opened https:\/\/www\.youtube\.com\/ in the internal browser, but reading the page failed/u],
+    ];
+    for (const [receipts, message] of cases) {
+      const { decide, request, decision } = fixture(receipts);
+      const action = await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9309');
+      expect(action).toMatchObject({ outcome: 'error', result: { failure: expect.stringMatching(message), outcomeUnknown: true } });
+      expect(reflexTurnNote(action)).toMatch(/If the outcome is not confirmed, say so and check before retrying/u);
+      expect(decide).not.toHaveBeenCalled();
+    }
+    for (const reason of ['Nothing was opened.', 'Permission denied by Windows browser host.']) {
+      const refused = fixture({ open: () => { throw new ToolRefusal(reason); } });
+      const action = await chat(refused.request(), refused.decision('open_web_address'), 'Open https://www.youtube.com/', '9310');
+      expect(action).toMatchObject({ outcome: 'refused', result: { refused: reason } });
+      expect(reflexTurnNote(action)).toMatch(/was refused.*Do not repeat the same browser work blindly/u);
+      expect(refused.decide).not.toHaveBeenCalled();
+    }
+  });
+
+  it('stops intrinsically after open and read on any unshared Windows fast-path call even when the goal fails isNavigationOnlyGoal, while preserving shared-tab and PI calls', async () => {
+    const encodedDrUrl = new URL('https://www.dr.dk/nyheder/indland/kæmpe-køer-på-motorvejen-efter-ulykke-ved-køge-bugt-politiet-efterlyser-vidner-til-uheldet-på-e45').href;
+    expect(`Open ${encodedDrUrl}`.length).toBeGreaterThan(160);
+    const edgeCases = [
+      { name: 'percent-encoded >160 goal', goal: `Open ${encodedDrUrl}`, url: encodedDrUrl, observedUrl: encodedDrUrl },
+      { name: 'normalized trailing ?', goal: 'Open https://www.youtube.com/?', url: 'https://www.youtube.com/?', observedUrl: 'https://www.youtube.com/' },
+      { name: 'compound goal under fast-path authority', goal: 'Open https://www.youtube.com/ and click Sign in', url: 'https://www.youtube.com/', observedUrl: 'https://www.youtube.com/' },
+    ];
+    for (const edge of edgeCases) {
+      const { panel, chrome, decide, request } = fixture({
+        inspect: (op) => ({
+          tabId: op.tabId, snapshotId: randomUUID(), title: 'Loaded Page', url: edge.url,
+          elements: [{ index: 0, role: 'link', name: 'Home', value: '' }],
+        }),
+      });
+      const req = request();
+      const browserDo = req.server.jarvisTools.get('browser_do')!;
+      const result = await windowsTurn.run(desktop, () =>
+        runFastPathToolCall(req, () => browserDo.execute({ goal: edge.goal, url: edge.url }, req, new AbortController().signal)));
+      expect(result, edge.name).toMatchObject({
+        status: 'unverified',
+        acted: false,
+        navigated: true,
+        observed: expect.objectContaining({ url: edge.observedUrl }),
+        result: expect.stringMatching(/stopped before any other steps; nothing was clicked or changed/u),
+      });
+      expect(panel.mock.calls.map(([, op]) => op.kind), edge.name).toEqual(['open', 'inspect']);
+      expect(decide, edge.name).not.toHaveBeenCalled();
+      expect(chrome, edge.name).not.toHaveBeenCalled();
+      expect(req.log.warn, edge.name).toHaveBeenCalledWith(
+        { reason: 'fast_path_stopped', surface: 'internal_browser' },
+        'browser_do.opened_unverified',
+      );
+    }
+
+    // Shared-tab fast-path calls still run the planner/action loop on the shared tab.
+    const sharedTabId = 'web-' + randomUUID();
+    const sharedGrant = randomUUID();
+    const shared = fixture();
+    const sharedReq = shared.request('/chat', { id: sharedTabId, grant: sharedGrant });
+    const sharedBrowserDo = sharedReq.server.jarvisTools.get('browser_do')!;
+    await windowsTurn.run({ ...desktop, surface: 'browser', tabId: sharedTabId }, () =>
+      runFastPathToolCall(sharedReq, () => sharedBrowserDo.execute(
+        { goal: 'Click Home on the shared page' }, sharedReq, new AbortController().signal)));
+    expect(shared.decide).toHaveBeenCalledTimes(1);
+
+    // Standard PI (non-fast-path) calls on an unshared Windows tab still run the planner when the goal is not navigation-only.
+    const pi = fixture();
+    const piReq = pi.request();
+    const piBrowserDo = piReq.server.jarvisTools.get('browser_do')!;
+    await windowsTurn.run(desktop, () =>
+      piBrowserDo.execute({ goal: 'Open https://www.youtube.com/ and click Home', url: 'https://www.youtube.com/' }, piReq, new AbortController().signal));
+    expect(pi.decide).toHaveBeenCalledTimes(1);
   });
 });

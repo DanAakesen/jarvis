@@ -11,6 +11,7 @@ import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
 import { defaultSettings, readSettings } from './settings.js';
 import type { RoleModelSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { isFastPathToolCall } from './tool-origin.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -254,7 +255,8 @@ export interface BrowserTaskResult {
 }
 
 export function isOpenedUnverifiedBrowserResult(value: unknown): boolean {
-  return isRecord(value) && value.status === 'unverified' && value.verification === 'unavailable';
+  return isRecord(value) && value.status === 'unverified' &&
+    (value.verification === 'unavailable' || value.navigated === true);
 }
 
 export interface BrowserAgent {
@@ -1094,17 +1096,41 @@ function isSingleUrlOrDomain(target: string): boolean {
  * (page/site/side/siden), and nothing after it. Anything else goes through the planner and verifier.
  */
 export function isNavigationOnlyGoal(goal: string): boolean {
+  return navigationOnlyTarget(goal) !== undefined;
+}
+
+/** The URL or domain a navigation-only goal names, as written. */
+function navigationOnlyTarget(goal: string): string | undefined {
   const trimmed = goal.trim();
-  if (!trimmed || trimmed.length > 160) return false;
-  if (trimmed.endsWith('?')) return false;
-  if (secretRequest(trimmed)) return false;
-  if (/["'`“”\r\n]/u.test(trimmed)) return false;
+  if (!trimmed || trimmed.length > 160) return undefined;
+  if (trimmed.endsWith('?')) return undefined;
+  if (secretRequest(trimmed)) return undefined;
+  if (/["'`“”\r\n]/u.test(trimmed)) return undefined;
   const withoutTerminalPunctuation = trimmed.replace(/(?<![.!])[.!]$/u, '');
   const match = navigationOnlyGoalPattern.exec(withoutTerminalPunctuation);
-  if (!match) return false;
-  const target = match[1]?.trim() ?? '';
-  if (!target) return false;
-  return isSingleUrlOrDomain(target);
+  const target = match?.[1]?.trim() ?? '';
+  return target && isSingleUrlOrDomain(target) ? target : undefined;
+}
+
+/**
+ * The web address of a whole message that is only a navigation request (the same strict test as isNavigationOnlyGoal),
+ * and only when it is written as a web address: with http:// or https://, or starting with www., and only when the
+ * normalized `Open <url>` goal also passes isNavigationOnlyGoal (for example after percent-encoding or a trailing `?`).
+ * A bare name such as youtube.com, report.pdf or Node.js is left out, because it cannot be told from a file name
+ * without guessing; so is a message with more words, a question, a negation, a request to a named browser or a second
+ * address.
+ */
+export function explicitNavigationAddress(text: string): string | undefined {
+  const target = navigationOnlyTarget(text);
+  if (!target) return undefined;
+  let url: string | undefined;
+  if (/^https?:\/\//iu.test(target)) {
+    url = safeUrl(target);
+  } else if (/^www\./iu.test(target)) {
+    const candidate = safeUrl(`https://${target}`);
+    if (candidate && new URL(candidate).hostname.split('.').length >= 3) url = candidate;
+  }
+  return url && isNavigationOnlyGoal(`Open ${url}`) ? url : undefined;
 }
 
 function normalizeNavigationHost(hostname: string): string {
@@ -1960,16 +1986,19 @@ export function createBrowserAgent(
         };
       }
       if (deadline.aborted) throw deadline.reason;
+      const unsharedWindowsFastOpen = isFastPathToolCall(request) &&
+        panelTask.getStore() !== undefined && !windowsTurn.getStore()?.grant;
       const executor = browserExecutor(request, progress);
       tab = await chooseTab(executor, input, deadline, progress);
-      if (progress.navigatedUrl && isNavigationOnlyGoal(input.goal)) {
+      if (progress.navigatedUrl && (unsharedWindowsFastOpen || isNavigationOnlyGoal(input.goal))) {
         last = { browser: target.label, step: 1, action: 'observe', detail: `Reading the current page in ${target.phrase}.` };
         await publishProgress(request, viewId, last, deadline, created);
         progress.phase = 'reading';
         const snapshot = progress.initialSnapshot ?? await executor.snapshot(tab.id, deadline);
         refuseGmailComputerAccess(snapshot.url, snapshot.title);
         runState.lastSnapshot = snapshot;
-        if (snapshot.tabId === tab.id
+        if (isNavigationOnlyGoal(input.goal)
+            && snapshot.tabId === tab.id
             && snapshot.elements.length > 0
             && navigationMatchesSnapshot(progress.navigatedUrl, snapshot.url)
             && detectBrowserInterstitial(snapshot) === undefined) {
@@ -1987,6 +2016,50 @@ export function createBrowserAgent(
             result: `Opened ${displayUrl} in ${target.phrase}; nothing else was done.`,
           };
         }
+        // An unshared Windows fast-path open only opens and reads, independent of goal recognition: on a sign-in,
+        // consent, error, empty, redirected or unconfirmed-goal page it stops here with what it saw and never plans,
+        // clicks or types.
+        if (unsharedWindowsFastOpen) {
+          if (snapshot.tabId !== tab.id) {
+            throw new ToolFailure(cleanObservedText(`Opened ${cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160)} in ${target.phrase}, but the page read came from another tab, so the open is not confirmed. Check the tab before repeating.`, 490), { outcomeUnknown: true });
+          }
+          const requested = cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160);
+          const seenUrl = cleanObservedText(redactObservedUrl(snapshot.url), 160);
+          const interstitial = detectBrowserInterstitial(snapshot);
+          const mismatch = !navigationMatchesSnapshot(progress.navigatedUrl, snapshot.url);
+          const lead = interstitial === 'login'
+            ? `Reached a sign-in page at ${seenUrl} in ${target.phrase} instead`
+            : interstitial === 'consent'
+              ? `Reached a consent page at ${seenUrl} in ${target.phrase} instead`
+              : interstitial === 'error'
+                ? `Reached an error page at ${seenUrl} in ${target.phrase} instead`
+                : mismatch
+                  ? `Opened ${requested} in ${target.phrase}, but it showed ${seenUrl} instead`
+                  : snapshot.elements.length === 0
+                    ? `Opened ${requested} in ${target.phrase}, but the page looked empty or was still loading`
+                    : `Opened ${seenUrl} in ${target.phrase}, and stopped before any other steps`;
+          const message = cleanObservedText(`${lead}; nothing was clicked or changed. Check the page before repeating.`, 490);
+          request.log.warn({
+            reason: 'fast_path_stopped',
+            surface: 'internal_browser',
+          }, 'browser_do.opened_unverified');
+          last = { browser: target.label, step: 1, action: 'open', detail: message };
+          await publishProgress(request, viewId, { ...last, final: true }, deadline, created);
+          return {
+            status: 'unverified',
+            acted: false,
+            navigated: true,
+            ...(interstitial ? { interstitial } : {}),
+            browser: target.label,
+            tabId: tab.id,
+            steps: 1,
+            observed: formatObservedSnapshot(snapshot),
+            result: message,
+          };
+        }
+      }
+      if (unsharedWindowsFastOpen) {
+        throw new ToolRefusal('The fast decision path can only open an explicit web address in an unshared internal browser tab. Nothing was done.');
       }
       for (let step = 1; step <= stepLimit; step += 1) {
         if (deadline.aborted) throw deadline.reason;

@@ -83,6 +83,21 @@ describe('the confirmation of a failed or refused tool call', () => {
       verification: 'unavailable',
       browser: 'external browser (Chrome)',
     })).toBe('Opened the page in the external browser (Chrome), but completion verification was unavailable. Check the page before repeating.');
+    expect(confirmToolCall('browser_do', 'ok', {
+      status: 'unverified',
+      acted: false,
+      navigated: true,
+      interstitial: 'consent',
+      browser: 'internal browser',
+      observed: { url: 'https://consent.youtube.com/m' },
+    })).toBe('Reached a consent page at https://consent.youtube.com/m in the internal browser instead, so completion could not be verified; nothing was clicked or changed. Check the page before repeating.');
+    expect(confirmToolCall('browser_do', 'ok', {
+      status: 'unverified',
+      acted: false,
+      navigated: true,
+      browser: 'internal browser',
+      observed: { url: 'https://other.example/landing' },
+    })).toBe('Opened the page in the internal browser (observed https://other.example/landing), but completion could not be verified; nothing was clicked or changed. Check the page before repeating.');
     expect(confirmToolCall('browser_do', 'error', {
       error: 'Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command.',
       outcomeUnknown: true,

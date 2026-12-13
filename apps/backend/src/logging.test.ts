@@ -319,6 +319,31 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret|token/iu);
   });
 
+  it('exports only safe reason and surface fields for browser_do.opened_unverified', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const sensitive = {
+      url: 'https://private.example/secret?token=abc',
+      title: 'Private Page',
+      goal: 'Private Goal',
+    };
+    logger.warn({ reason: 'fast_path_stopped', surface: 'internal_browser', ...sensitive }, 'browser_do.opened_unverified');
+    logger.warn({ reason: 'decision_unavailable', surface: 'shared_internal_browser', ...sensitive }, 'browser_do.opened_unverified');
+    logger.warn({ reason: 'private', surface: 'private', ...sensitive }, 'browser_do.opened_unverified');
+    expect(records.map((r) => JSON.parse(r))).toEqual([
+      { level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'browser_do.opened_unverified', reason: 'fast_path_stopped', surface: 'internal_browser' },
+      { level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'browser_do.opened_unverified', reason: 'decision_unavailable', surface: 'shared_internal_browser' },
+      { level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'browser_do.opened_unverified' },
+    ]);
+    expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'browser_do.opened_unverified',
+      properties: { service: 'jarvis-backend', reason: 'fast_path_stopped', surface: 'internal_browser' },
+    }));
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret|token/iu);
+  });
+
   it.each([
     { event: 'image_generation.failed', fields: { reason: 'provider_http_error', status: 429 } },
   ])('exports only safe generation diagnostics for $event', ({ event, fields }) => {
