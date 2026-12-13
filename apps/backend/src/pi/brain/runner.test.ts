@@ -1,4 +1,4 @@
-import { backgroundTurnAllowance } from '@jarvis/contracts';
+import { backgroundTurnAllowance, type XWatchlist } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Writable } from 'node:stream';
@@ -59,6 +59,7 @@ function setup(options: {
   readLooseEnds?: BrainOptions['readLooseEnds'];
   takeLiveSourceContext?: BrainOptions['takeLiveSourceContext'];
   isLiveSourceTextUnavailable?: BrainOptions['isLiveSourceTextUnavailable'];
+  readXWatchlist?: BrainOptions['readXWatchlist'];
   readOwnerContext?: BrainOptions['readOwnerContext'];
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
@@ -105,6 +106,7 @@ function setup(options: {
     ...(options.readLooseEnds ? { readLooseEnds: options.readLooseEnds } : {}),
     ...(options.takeLiveSourceContext ? { takeLiveSourceContext: options.takeLiveSourceContext } : {}),
     ...(options.isLiveSourceTextUnavailable ? { isLiveSourceTextUnavailable: options.isLiveSourceTextUnavailable } : {}),
+    ...(options.readXWatchlist ? { readXWatchlist: options.readXWatchlist } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   const ready = (async () => {
@@ -1222,6 +1224,67 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual([
       'unread:text_unavailable',
     ]);
+  });
+
+  describe('an X watch post whose text was gone before PI could judge it (#2226)', () => {
+    const watchlist: XWatchlist = { watches: [
+      { id: 'w-push', handle: 'pushed', interest: 'Releases', delivery: 'push', enabled: true },
+      { id: 'w-inbox', handle: 'filed', interest: 'Releases', delivery: 'inbox', enabled: true },
+      { id: 'w-off', handle: 'stopped', interest: 'Releases', delivery: 'push', enabled: false },
+    ] };
+    const candidate = (n: number, at: Date, watchId: string, delivery: 'push' | 'inbox' = 'push'): ProactiveEventInput => ({
+      ...event(n, 'x', at.toISOString()), kind: 'watch.matched', dedupeKey: 'x:watched-post:' + (2000000000 + n),
+      summary: 'Post candidate for @' + watchId, detail: { postId: String(2000000000 + n), delivery, watchIds: [watchId], semanticReviewCandidate: true },
+    });
+
+    it('tells the owner once with each link, only for watches still on and set to push, and never twice', async () => {
+      const t = setup({ readXWatchlist: async () => watchlist, isLiveSourceTextUnavailable: item => item.source === 'x' });
+      await t.ready;
+      await t.proactive.settings.patch({ sources: { x: true } });
+      const settles = vi.spyOn(t.queue, 'settle');
+      await t.enqueue(candidate(401, t.now(), 'w-push'));
+      await t.enqueue(candidate(402, t.now(), 'w-push'));
+      await t.enqueue(candidate(403, t.now(), 'w-inbox'));
+      await t.enqueue(candidate(404, t.now(), 'w-off'));
+      await t.enqueue(candidate(405, t.now(), 'w-push', 'inbox'));
+      expect((await t.tick()).outcome).toBe('done');
+      expect(sentToDan(t).map(message => message.text)).toEqual(['I could not read 2 posts from your X watches in time to judge them, so please '
+        + 'look at them yourself: Post candidate for @w-push (https://x.com/i/web/status/2000000401); Post candidate for @w-push (https://x.com/i/web/status/2000000402)']);
+      expect(t.pushes).toHaveLength(1);
+      expect(t.conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
+        notificationTitle: 'Please check these X posts', notificationBody: 'Open Chat for the link.',
+      });
+      const runId = t.gateway.wakes[0]!.runId;
+      expect(settles.mock.calls.flatMap(([items]) => items).map(({ outcome, batchId }) => [outcome, batchId])).toEqual([
+        ['unread:text_unavailable', runId], ['unread:text_unavailable', runId], ['unread:text_unavailable', runId],
+        ['unread:text_unavailable:owner_notified', runId], ['unread:text_unavailable:owner_notified', runId],
+      ]);
+      t.advance(2 * 60 * 60_000);
+      await t.tick();
+      expect(sentToDan(t)).toHaveLength(1);
+      expect(t.gateway.wakes).toHaveLength(1);
+    });
+
+    it('tries a failed notice again without waking PI', async () => {
+      let down = true;
+      const t = setup({ readXWatchlist: async () => watchlist, isLiveSourceTextUnavailable: item => item.source === 'x', failBeforeCommit: () => down });
+      await t.ready;
+      await t.proactive.settings.patch({ sources: { x: true } });
+      const settles = vi.spyOn(t.queue, 'settle');
+      await t.enqueue(candidate(411, t.now(), 'w-push'));
+      expect((await t.tick()).outcome).toBe('done');
+      expect(sentToDan(t)).toHaveLength(0);
+      expect(settles).not.toHaveBeenCalled();
+      down = false;
+      t.advance(MIN_WAKE_GAP_MS);
+      await t.tick();
+      expect(t.gateway.wakes).toHaveLength(1);
+      expect(sentToDan(t).map(message => message.text)).toEqual([
+        'I could not read this post from your X watch in time to judge it, so please look at it yourself: '
+        + 'Post candidate for @w-push (https://x.com/i/web/status/2000000411)',
+      ]);
+      expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['unread:text_unavailable:owner_notified']);
+    });
   });
 
   it('includes quoted post text in X wakes, truncates quoted text to preserve the wake size guard, and never settles live caught-up text as text_unavailable (#2462)', async () => {

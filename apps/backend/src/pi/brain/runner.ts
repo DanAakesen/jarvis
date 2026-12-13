@@ -12,7 +12,7 @@ import {
   afterHoldReceipt, backgroundOutreachDecision, backgroundOutreachReceipt, digestHeldReceipt, isCorrectableHold, outreachRefusalReason, returnedHold,
   type BackgroundOutreachDecision, type EventQueueStore, type OutreachHoldReason, type OutreachRefusalCode,
 } from '../../proactive/events/event-queue.js';
-import { MAX_EVENT_ATTEMPTS, reviewExhausted } from '../../proactive/events/rules.js';
+import { MAX_EVENT_ATTEMPTS, X_UNREAD_NOTICE_PENDING, reviewExhausted } from '../../proactive/events/rules.js';
 import type { PriorityService, ScreenResult } from '../../proactive/events/priority/service.js';
 import {
   eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent,
@@ -79,10 +79,7 @@ function xPostLink(event: QueuedEvent): string | undefined {
  * repeat check cannot take the second for the first (#2527).
  */
 export function heldEventNotice(events: readonly QueuedEvent[]): BrainCommsSend {
-  const shown = new Map(events.map(event => {
-    const summary = Array.from(event.summary.replace(/\s+/gu, ' ').trim()).slice(0, 300).join('');
-    return [event.id, summary && !shouldRedact(summary) ? summary : `a ${event.source} ${event.kind} event (details withheld)`];
-  }));
+  const shown = new Map(events.map(event => [event.id, noticeSummary(event)]));
   const line = (event: QueuedEvent) => {
     const link = xPostLink(event);
     return link ? `${shown.get(event.id)} (${link})` : shown.get(event.id);
@@ -99,6 +96,28 @@ export function heldEventNotice(events: readonly QueuedEvent[]): BrainCommsSend 
       materialHash: materialHash ?? null,
     })),
     followUpIds: [],
+  };
+}
+
+/** What a server notice says about an event: its stored summary, never PI's draft, withheld when it looks like a secret. */
+function noticeSummary(event: QueuedEvent): string {
+  const summary = Array.from(event.summary.replace(/\s+/gu, ' ').trim()).slice(0, 300).join('');
+  return summary && !shouldRedact(summary) ? summary : `a ${event.source} ${event.kind} event (details withheld)`;
+}
+
+/**
+ * The server's notice about X watch posts whose text was gone before PI could judge them (#2226): what Jarvis could not do and each
+ * post's link, built from its verified post id. It says nothing about what a post contains. Every event here has a link.
+ */
+export function unreadXNotice(events: readonly QueuedEvent[]): BrainCommsSend {
+  const posts = events.map(event => `${noticeSummary(event)} (${xPostLink(event)})`).join('; ');
+  return {
+    ...heldEventNotice(events),
+    text: events.length === 1
+      ? `I could not read this post from your X watch in time to judge it, so please look at it yourself: ${posts}`
+      : `I could not read ${events.length} posts from your X watches in time to judge them, so please look at them yourself: ${posts}`,
+    notificationTitle: events.length === 1 ? 'Please check this X post' : 'Please check these X posts',
+    notificationBody: 'Open Chat for the link.',
   };
 }
 
@@ -427,6 +446,7 @@ export function createBrain(options: BrainOptions) {
       else pending.add(action.eventRef);
     }
     const returning: HeldEvent[] = [];
+    const unreadX: QueuedEvent[] = [];
     const settled: { id: string; outcome: string; batchId: string; reopenable: boolean }[] = [];
     const held = heldOutreach(outcome);
     const unnamed = !run.heldEventIds?.length && !run.sent.length && held &&
@@ -457,8 +477,10 @@ export function createBrain(options: BrainOptions) {
       else if (unsaved && event.kind !== 'action.resume') {
         returning.push({ event, held: { reason: unsaved.reason, ...(unsaved.code ? { code: unsaved.code } : {}) } });
       } else if (options.isLiveSourceTextUnavailable?.(event)) {
-        // Transient text cannot be recovered or persisted. Record the gap, never train on it as silence.
-        finish('unread:text_unavailable');
+        // Transient text cannot be recovered or persisted. Record the gap, never train on it as silence. A candidate the owner
+        // wants pushed is named to him with its link instead of ending unseen (#2226).
+        if (lostXCandidate(event)) unreadX.push(event);
+        else finish('unread:text_unavailable');
       } else if (event.kind === 'action.resume' && (run.incomplete?.has(id) || refusal || reason !== 'covered')) {
         if (reviewExhausted(event, at)) await finishUnresolved(event, at, runId);
         else {
@@ -487,6 +509,7 @@ export function createBrain(options: BrainOptions) {
       }
     }
     if (settled.length) await queue.settle(settled, at);
+    await tellOwnerUnreadX(unreadX, at, { batchId: runId });
     const again = returning.filter(({ event }) => event.attempts < MAX_EVENT_ATTEMPTS);
     const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
     for (const { event, held: hold } of again) await queue.retryLater([event.id], retryAt, undefined, backgroundOutreachReceipt('held', hold.reason, hold.code));
@@ -524,6 +547,65 @@ export function createBrain(options: BrainOptions) {
     if (refusal && refusal !== 'duplicate') wake(retryAt);
   }
 
+  /** A post from an X watch the owner wants pushed, which needed PI's judgement and has a verified link (#2226). */
+  const lostXCandidate = (event: QueuedEvent) => event.source === 'x' && event.kind === 'watch.matched' &&
+    event.detail.semanticReviewCandidate === true && event.detail.delivery === 'push' && xPostLink(event) !== undefined;
+
+  /**
+   * The server's one notice, by the ordinary outreach path, about X watch candidates whose post text was gone before PI could judge
+   * them (#2226). Only a post with a watch that is still on and still set to push is named: the rest settle as an unread gap, as
+   * before. A notice that fails waits for another try without PI (`X_UNREAD_NOTICE_PENDING`), until the next day on the daily
+   * limit, and gives up a day after the post arrived. A repeat counts as told.
+   */
+  async function tellOwnerUnreadX(events: readonly QueuedEvent[], at: Date, stamp: { batchId: string } | { noticeWakeId?: string }) {
+    if (!events.length) return;
+    const settle = (items: readonly QueuedEvent[], outcome: string) => items.length
+      ? queue.settle(items.map(({ id }) => ({ id, outcome, ...stamp })), at) : undefined;
+    const later = async (items: readonly QueuedEvent[], retryAt: Date) => {
+      if (!items.length) return;
+      await queue.retryLater(items.map(({ id }) => id), retryAt, undefined, X_UNREAD_NOTICE_PENDING,
+        'noticeWakeId' in stamp ? stamp.noticeWakeId : undefined);
+      wake(retryAt);
+    };
+    const expired = events.filter(event => at.getTime() - event.receivedAt.getTime() >= defaultMaxAgeMs);
+    await settle(expired, 'unread:text_unavailable:notice_failed');
+    let pending = events.filter(event => !expired.includes(event));
+    if (!pending.length) return;
+    let watches: XWatchlist['watches'];
+    try {
+      if (!options.readXWatchlist) { await settle(pending, 'unread:text_unavailable'); return; }
+      ({ watches } = await bounded(options.readXWatchlist(), diagnosticReadMs));
+    } catch {
+      log('warn', { reason: 'x_unread_notice_failed', events: pending.length });
+      await later(pending, new Date(at.getTime() + RETRY_MS));
+      return;
+    }
+    // The owner's current choice decides: a watch turned off or set to Inbox since the post arrived gets no push.
+    const pushed = (event: QueuedEvent) => watches.some(watch => watch.enabled && watch.delivery === 'push' &&
+      Array.isArray(event.detail.watchIds) && event.detail.watchIds.includes(watch.id));
+    await settle(pending.filter(event => !pushed(event)), 'unread:text_unavailable');
+    pending = pending.filter(pushed);
+    // One message holds what fits; the rest follow on the next try.
+    let named = pending;
+    while (named.length > 1 && Array.from(unreadXNotice(named).text).length > MAX_BRAIN_MESSAGE_CHARACTERS) named = named.slice(0, -1);
+    if (!named.length) return;
+    let refusal: string | undefined;
+    try {
+      await options.comms.send(unreadXNotice(named), { runId: named[0]!.id, sent: [], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
+    } catch (error) {
+      refusal = error instanceof BrainCommsRefusal ? error.reason : 'failed';
+    }
+    log(refusal && refusal !== 'duplicate' ? 'warn' : 'info', {
+      reason: refusal && refusal !== 'duplicate' ? 'x_unread_notice_failed' : 'x_unread_notice_sent', events: named.length,
+    });
+    if (refusal === undefined || refusal === 'duplicate') await settle(named, 'unread:text_unavailable:owner_notified');
+    else {
+      await later(named, refusal === 'daily_limit' ? nextCopenhagenDayStart(at)
+        : new Date(at.getTime() + (named[0]!.attempts > MAX_EVENT_ATTEMPTS ? HOUR_MS : RETRY_MS)));
+    }
+    await later(pending.filter(event => !named.includes(event)), new Date(at.getTime() + RETRY_MS));
+  }
+
   /** Never start another model turn to close a failed review or to retry a server notice. */
   async function finishUnresolved(event: QueuedEvent, at: Date, noticeWakeId?: string) {
     const { id } = event;
@@ -549,6 +631,7 @@ export function createBrain(options: BrainOptions) {
       }
       return finish('action unfinished:owner notified');
     }
+    if (event.heldOutreach === X_UNREAD_NOTICE_PENDING) return tellOwnerUnreadX([event], at, noticeWakeId ? { noticeWakeId } : {});
     const held = returnedHold(event.heldOutreach);
     if (held) return tellOwnerHeld([{ event, held }], at, noticeWakeId);
     return finish(isWatchChange(event) ? 'watch unread expired' : 'review exhausted');
