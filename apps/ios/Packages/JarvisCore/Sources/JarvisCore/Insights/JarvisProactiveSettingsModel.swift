@@ -28,6 +28,7 @@ public final class JarvisProactiveSettingsModel {
     }
 
     public struct ReadTicket: Sendable {
+        fileprivate let sessionGeneration: Int
         fileprivate let completedSaves: Int
         fileprivate let savingAtStart: Bool
     }
@@ -69,12 +70,16 @@ public final class JarvisProactiveSettingsModel {
     @ObservationIgnored private var onFailure: (@MainActor (Error) -> Void)?
 
     private var savingInFlight = false
+    @ObservationIgnored private var sessionGeneration = 0
+    @ObservationIgnored private var saveRunID = 0
     @ObservationIgnored private var completedSaves = 0
     @ObservationIgnored private var loadGeneration = 0
     @ObservationIgnored private var textFocused = false
     @ObservationIgnored private var flushRequested = false
     @ObservationIgnored private var debounceTask: Task<Void, Never>?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeTask: Task<Void, Never>?
+    @ObservationIgnored private var checkTask: Task<Void, Never>?
 
     public init(
         debounceDuration: Duration = .milliseconds(800),
@@ -148,10 +153,16 @@ public final class JarvisProactiveSettingsModel {
 
     /// Resets session-scoped state after sign-out or session change.
     public func resetSession() {
+        sessionGeneration += 1
+        saveRunID += 1
         debounceTask?.cancel()
         debounceTask = nil
         saveTask?.cancel()
         saveTask = nil
+        wakeTask?.cancel()
+        wakeTask = nil
+        checkTask?.cancel()
+        checkTask = nil
         savingInFlight = false
         completedSaves = 0
         loadGeneration += 1
@@ -173,13 +184,20 @@ public final class JarvisProactiveSettingsModel {
     // MARK: Stale-read guard
 
     public func beginRead() -> ReadTicket {
-        ReadTicket(completedSaves: completedSaves, savingAtStart: savingInFlight)
+        ReadTicket(
+            sessionGeneration: sessionGeneration,
+            completedSaves: completedSaves,
+            savingAtStart: savingInFlight
+        )
     }
 
     /// Adopts fresh settings from a read only when no save was running or completed since `ticket`.
     @discardableResult
     public func receiveSettings(_ settings: JarvisProactiveConfig, since ticket: ReadTicket, clearAccessLock: Bool = false) -> Bool {
-        guard !ticket.savingAtStart, !savingInFlight, ticket.completedSaves == completedSaves else {
+        guard ticket.sessionGeneration == sessionGeneration,
+              !ticket.savingAtStart,
+              !savingInFlight,
+              ticket.completedSaves == completedSaves else {
             return false
         }
         onSettingsApplied?(settings)
@@ -253,19 +271,26 @@ public final class JarvisProactiveSettingsModel {
     }
 
     private func refreshPassiveStatus() async {
+        let session = sessionGeneration
         let localStatusLoader = statusLoader
         let localBackgroundLoader = backgroundLoader
         if let localStatusLoader {
             do {
-                status = try await localStatusLoader()
+                let latestStatus = try await localStatusLoader()
+                guard !Task.isCancelled, session == sessionGeneration else { return }
+                status = latestStatus
             } catch {
+                guard !Task.isCancelled, session == sessionGeneration else { return }
                 if Self.accessFailure(for: error) != nil { noteError(error) }
             }
         }
         if let localBackgroundLoader {
             do {
-                background = try await localBackgroundLoader()
+                let latestBackground = try await localBackgroundLoader()
+                guard !Task.isCancelled, session == sessionGeneration else { return }
+                background = latestBackground
             } catch {
+                guard !Task.isCancelled, session == sessionGeneration else { return }
                 if Self.accessFailure(for: error) != nil { noteError(error) }
             }
         }
@@ -304,7 +329,9 @@ public final class JarvisProactiveSettingsModel {
         textFocused = focused
         if !focused {
             if savingInFlight {
-                if editor?.isDirty == true { flushRequested = true }
+                if let current = editor, current.isDirty, !current.isFailed {
+                    flushRequested = true
+                }
             } else if editor?.canConfirm == true, editor?.isFailed == false {
                 flush()
             }
@@ -319,7 +346,9 @@ public final class JarvisProactiveSettingsModel {
         textFocused = false
         guard !readOnly, settingsSaver != nil else { return }
         if savingInFlight {
-            if editor?.isDirty == true { flushRequested = true }
+            if let current = editor, current.isDirty, !current.isFailed {
+                flushRequested = true
+            }
             return
         }
         startDrainIfNeeded()
@@ -353,9 +382,10 @@ public final class JarvisProactiveSettingsModel {
         guard !readOnly, !textFocused, let current = editor, current.canConfirm, !current.isFailed else { return }
         let duration = debounceDuration
         let sleep = sleeper
+        let session = sessionGeneration
         debounceTask = Task { @MainActor [weak self] in
             do { try await sleep(duration) } catch { return }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, session == self.sessionGeneration else { return }
             self.debounceTask = nil
             self.startDrainIfNeeded()
         }
@@ -365,73 +395,113 @@ public final class JarvisProactiveSettingsModel {
         guard !readOnly, !savingInFlight, settingsSaver != nil else { return }
         guard let current = editor, current.canConfirm, !current.isFailed else { return }
         savingInFlight = true
+        saveRunID += 1
+        let runID = saveRunID
+        let session = sessionGeneration
         saveTask = Task { @MainActor [weak self] in
-            await self?.drain()
+            await self?.drain(session: session, runID: runID)
         }
     }
 
-    private func drain() async {
+    private func drain(session: Int, runID: Int) async {
+        var shouldScheduleDebounce = false
         defer {
-            savingInFlight = false
-            flushRequested = false
-            saveTask = nil
-        }
-        guard let settingsSaver else { return }
-        var didSave = false
-
-        while !readOnly {
-            guard var current = editor,
-                  !current.isFailed,
-                  (!textFocused || flushRequested),
-                  let patch = current.beginSave() else {
-                break
+            // Only the active run in the current session may clear saving state; an earlier
+            // cancelled session must never clear or overwrite newer work.
+            if session == sessionGeneration, runID == saveRunID {
+                savingInFlight = false
+                flushRequested = false
+                saveTask = nil
+                if shouldScheduleDebounce {
+                    scheduleCommit()
+                }
             }
-            editor = current
-            do {
-                let updated = try await settingsSaver(patch)
-                guard !Task.isCancelled else { return }
-                completedSaves += 1
-                didSave = true
-                onSettingsApplied?(updated)
-                editor?.saveSucceeded(updated)
-                savedAt = Date()
-            } catch {
-                guard !Task.isCancelled else { return }
-                noteError(error)
-                if JarvisInsightsFailure(error) == .conflict,
-                   let settingsLoader {
-                    do {
-                        let latest = try await settingsLoader()
-                        guard !Task.isCancelled else { return }
-                        onSettingsApplied?(latest)
-                        editor?.rebase(onto: latest)
-                        if editor?.isDirty == false {
-                            completedSaves += 1
-                            didSave = true
-                            editor?.saveSucceeded(latest)
-                            savedAt = Date()
-                            continue
+        }
+
+        while !Task.isCancelled, session == sessionGeneration, !readOnly {
+            guard let settingsSaver else { break }
+            var drainingForFlush = flushRequested
+            flushRequested = false
+            var didSaveThisPass = false
+
+            while !Task.isCancelled, session == sessionGeneration, !readOnly {
+                if flushRequested {
+                    drainingForFlush = true
+                    flushRequested = false
+                }
+                guard var current = editor,
+                      !current.isFailed,
+                      (!textFocused || drainingForFlush),
+                      let patch = current.beginSave() else {
+                    break
+                }
+                editor = current
+                do {
+                    let updated = try await settingsSaver(patch)
+                    guard !Task.isCancelled, session == sessionGeneration else { return }
+                    completedSaves += 1
+                    didSaveThisPass = true
+                    onSettingsApplied?(updated)
+                    editor?.saveSucceeded(updated)
+                    savedAt = Date()
+                } catch {
+                    guard !Task.isCancelled, session == sessionGeneration else { return }
+                    noteError(error)
+                    if JarvisInsightsFailure(error) == .conflict,
+                       let settingsLoader {
+                        do {
+                            let latest = try await settingsLoader()
+                            guard !Task.isCancelled, session == sessionGeneration else { return }
+                            onSettingsApplied?(latest)
+                            editor?.rebase(onto: latest)
+                            if editor?.isDirty == false {
+                                completedSaves += 1
+                                didSaveThisPass = true
+                                editor?.saveSucceeded(latest)
+                                savedAt = Date()
+                                continue
+                            }
+                        } catch {
+                            guard !Task.isCancelled, session == sessionGeneration else { return }
+                            if Self.accessFailure(for: error) != nil { noteError(error) }
                         }
+                    }
+                    editor?.saveFailed(error)
+                    // Stop draining on any rejection or error; never auto-retry without explicit user action.
+                    break
+                }
+            }
+
+            if didSaveThisPass {
+                if let statusLoader {
+                    do {
+                        let latestStatus = try await statusLoader()
+                        guard !Task.isCancelled, session == sessionGeneration else { return }
+                        status = latestStatus
                     } catch {
-                        guard !Task.isCancelled else { return }
+                        guard !Task.isCancelled, session == sessionGeneration else { return }
                         if Self.accessFailure(for: error) != nil { noteError(error) }
                     }
                 }
-                editor?.saveFailed(error)
-                // Stop draining on any rejection or error; never auto-retry without explicit user action.
+                await onSettingsChanged?()
+                guard !Task.isCancelled, session == sessionGeneration else { return }
+            }
+
+            // Re-check after post-save awaits so edits made during status reload or onSettingsChanged
+            // are never dropped when cleanup runs, while still respecting failure, focus and read-only.
+            guard !readOnly,
+                  let current = editor,
+                  current.canConfirm,
+                  !current.isFailed else {
                 break
             }
-        }
-
-        if didSave {
-            if let statusLoader {
-                do {
-                    status = try await statusLoader()
-                } catch {
-                    if Self.accessFailure(for: error) != nil { noteError(error) }
-                }
+            if flushRequested {
+                continue
             }
-            await onSettingsChanged?()
+            if !textFocused {
+                shouldScheduleDebounce = true
+            }
+            break
         }
     }
 
@@ -441,31 +511,47 @@ public final class JarvisProactiveSettingsModel {
         guard let wakeSetter, !readOnly, !wakeSaving else { return }
         wakeSaving = true
         wakeFailed = false
+        let session = sessionGeneration
         let localStatusLoader = statusLoader
         let localBackgroundLoader = backgroundLoader
-        Task { @MainActor [weak self] in
+        wakeTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.wakeSaving = false }
+            defer {
+                if session == self.sessionGeneration {
+                    self.wakeSaving = false
+                    self.wakeTask = nil
+                }
+            }
             do {
-                self.background = try await wakeSetter(enabled)
+                let updatedBackground = try await wakeSetter(enabled)
+                guard !Task.isCancelled, session == self.sessionGeneration else { return }
+                self.background = updatedBackground
                 if let localStatusLoader {
-                    do { self.status = try await localStatusLoader() } catch {
+                    do {
+                        let latestStatus = try await localStatusLoader()
+                        guard !Task.isCancelled, session == self.sessionGeneration else { return }
+                        self.status = latestStatus
+                    } catch {
+                        guard !Task.isCancelled, session == self.sessionGeneration else { return }
                         if Self.accessFailure(for: error) != nil { self.noteError(error) }
                     }
                 }
                 await self.onSettingsChanged?()
             } catch {
+                guard !Task.isCancelled, session == self.sessionGeneration else { return }
                 self.noteError(error)
                 // A response can fail after the server saved, so read back before showing a failure.
                 if self.accessFailure == nil, let localBackgroundLoader {
                     do {
                         let latest = try await localBackgroundLoader()
+                        guard !Task.isCancelled, session == self.sessionGeneration else { return }
                         self.background = latest
                         if latest.available, latest.enabled == enabled, latest.allowsProactiveWakes == enabled {
                             await self.onSettingsChanged?()
                             return
                         }
                     } catch {
+                        guard !Task.isCancelled, session == self.sessionGeneration else { return }
                         if Self.accessFailure(for: error) != nil { self.noteError(error) }
                     }
                 }
@@ -478,19 +564,32 @@ public final class JarvisProactiveSettingsModel {
         guard let checkRunner, !readOnly, !checking else { return }
         checking = true
         checkFailed = false
+        let session = sessionGeneration
         let localStatusLoader = statusLoader
-        Task { @MainActor [weak self] in
+        checkTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.checking = false }
+            defer {
+                if session == self.sessionGeneration {
+                    self.checking = false
+                    self.checkTask = nil
+                }
+            }
             do {
                 try await checkRunner()
+                guard !Task.isCancelled, session == self.sessionGeneration else { return }
                 if let localStatusLoader {
-                    do { self.status = try await localStatusLoader() } catch {
+                    do {
+                        let latestStatus = try await localStatusLoader()
+                        guard !Task.isCancelled, session == self.sessionGeneration else { return }
+                        self.status = latestStatus
+                    } catch {
+                        guard !Task.isCancelled, session == self.sessionGeneration else { return }
                         if Self.accessFailure(for: error) != nil { self.noteError(error) }
                     }
                 }
                 await self.onSettingsChanged?()
             } catch {
+                guard !Task.isCancelled, session == self.sessionGeneration else { return }
                 self.noteError(error)
                 self.checkFailed = true
             }

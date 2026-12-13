@@ -319,6 +319,120 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertEqual(model.editor?.state, .idle)
     }
 
+    @MainActor
+    func testLateEditAndFlushDuringPostSaveCallbackDrainsOnceWithNewRevisionAndDoesNotRetryFailure() async {
+        let rev1 = String(repeating: "a", count: 64)
+        let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+        let callbackGate = AsyncGate()
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in },
+            onSettingsChanged: { await callbackGate.enter() }
+        )
+
+        await model.load()
+        await callbackGate.hold()
+
+        // Toggle A (x) and flush; save A completes and drain() suspends inside onSettingsChanged.
+        model.edit { setProactiveSource(&$0, .x, enabled: true) }
+        model.flush()
+        await callbackGate.waitForEntry(1)
+
+        // While onSettingsChanged is held, toggle B (news) and switch tabs / leave (flush).
+        model.edit { setProactiveSource(&$0, .news, enabled: true) }
+        model.flush()
+        await model.load(force: false)
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .x }?.enabled, true)
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .news }?.enabled, true)
+
+        await callbackGate.release()
+        await model.settle()
+
+        var patches = await server.patches
+        let rev2 = await server.revisionHistory[1]
+        let rev3 = await server.revisionHistory[2]
+        XCTAssertEqual(patches.count, 2)
+        XCTAssertEqual(patches[0].expectedRevision, rev1)
+        XCTAssertEqual(patches[0].sources?.map { "\($0.id.rawValue)=\($0.enabled)" }, ["x=true"])
+        XCTAssertEqual(patches[1].expectedRevision, rev2)
+        XCTAssertEqual(patches[1].sources?.map { "\($0.id.rawValue)=\($0.enabled)" }, ["news=true"])
+        XCTAssertEqual(model.editor?.saved.revision, rev3)
+        XCTAssertEqual(model.editor?.state, .saved)
+        XCTAssertEqual(model.editor?.isDirty, false)
+
+        // Now verify a late edit during onSettingsChanged whose save fails is sent once and never auto-retried.
+        await callbackGate.hold()
+        model.edit { setProactiveSource(&$0, .mail, enabled: true) }
+        model.flush()
+        await callbackGate.waitForEntry(3)
+
+        await server.failNextSave(JarvisClientError.httpStatus(400))
+        model.edit { setProactiveSource(&$0, .calendar, enabled: true) }
+        model.flush()
+
+        await callbackGate.release()
+        await model.settle()
+
+        patches = await server.patches
+        let rev4 = await server.revisionHistory[3]
+        XCTAssertEqual(patches.count, 4)
+        XCTAssertEqual(patches[3].expectedRevision, rev4)
+        XCTAssertEqual(patches[3].sources?.map { "\($0.id.rawValue)=\($0.enabled)" }, ["calendar=true"])
+        XCTAssertEqual(model.editor?.state, .failed(.failed))
+
+        // Leaving again must not retry the rejected save.
+        model.flush()
+        await model.settle()
+        let finalCount = await server.patches.count
+        XCTAssertEqual(finalCount, 4)
+    }
+
+    @MainActor
+    func testSessionResetPreventsEarlierDrainCleanupFromClearingNewSession() async {
+        let rev1 = String(repeating: "a", count: 64)
+        let revNew = String(repeating: "e", count: 64)
+        let server = FakeProactiveSettingsServer(config: makeConfig(revision: rev1, enabledSources: []))
+        let model = JarvisProactiveSettingsModel(
+            debounceDuration: .zero,
+            loadSettings: { try await server.load() },
+            saveSettings: { try await server.save($0) },
+            sleep: { _ in }
+        )
+
+        await model.load()
+        await server.hold()
+        model.edit { setProactiveSource(&$0, .x, enabled: true) }
+        model.flush()
+        await server.waitForSave(1)
+
+        // Reset session while old drain is suspended, then start a new save in the new session.
+        model.resetSession()
+        await server.setServerConfig(makeConfig(revision: revNew, enabledSources: []))
+        await model.load()
+        model.edit { setProactiveSource(&$0, .news, enabled: true) }
+        model.flush()
+        await server.waitForSave(2)
+
+        // Release only the earlier cancelled save first and let its defer unwind; it must not clear the new session's saving state.
+        await server.releaseFirst()
+        await Task.yield()
+        await Task.yield()
+        XCTAssertTrue(model.isSaving)
+
+        // Now release the new session's save and verify it completes cleanly.
+        await server.release()
+        await model.settle()
+
+        let patches = await server.patches
+        XCTAssertEqual(patches.count, 2)
+        XCTAssertEqual(patches[1].expectedRevision, revNew)
+        XCTAssertEqual(patches[1].sources?.map { "\($0.id.rawValue)=\($0.enabled)" }, ["news=true"])
+        XCTAssertEqual(model.editor?.state, .saved)
+        XCTAssertEqual(model.draft?.sources.first { $0.id == .news }?.enabled, true)
+    }
+
     private func makeConfig(
         revision: String,
         monthlyBudgetDkk: Int = 50,
@@ -358,6 +472,44 @@ private final class ErrorBox {
     func append(_ error: Error) { errors.append(error) }
 }
 
+private actor AsyncGate {
+    private var holding = false
+    private var entries = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var entryWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    func hold() { holding = true }
+
+    func release() {
+        holding = false
+        let pending = waiters
+        waiters = []
+        pending.forEach { $0.resume() }
+    }
+
+    func waitForEntry(_ count: Int) async {
+        while entries < count {
+            await withCheckedContinuation { entryWaiters.append((count, $0)) }
+        }
+    }
+
+    func enter() async {
+        entries += 1
+        var remaining: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in entryWaiters {
+            if entries >= waiter.target {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        entryWaiters = remaining
+        if holding {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+    }
+}
+
 private actor FakeProactiveSettingsServer {
     private var config: JarvisProactiveConfig
     private(set) var patches: [JarvisProactiveSettingsPatch] = []
@@ -379,6 +531,12 @@ private actor FakeProactiveSettingsServer {
     func setServerConfig(_ updated: JarvisProactiveConfig) {
         config = updated
         revisionHistory.append(updated.revision)
+    }
+
+    func releaseFirst() {
+        guard !gates.isEmpty else { return }
+        let first = gates.removeFirst()
+        first.resume()
     }
 
     func release() {
