@@ -102,10 +102,8 @@ public extension JarvisMarkdownBlock {
         let after = String(text[range.upperBound...])
         let line = before.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).last.map(String.init) ?? ""
         let bareLine = line.range(of: #"^\s*(?:(?:[-*+]|\d+[.)])\s+)?$"#, options: .regularExpression) != nil
-        let head = bareLine ? before : before + "
-"
-        let tail = after.isEmpty || after.first?.isNewline == true ? after : "
-" + after
+        let head = bareLine ? before : before + "\n"
+        let tail = after.isEmpty || after.first?.isNewline == true ? after : "\n" + after
         let replacement = parse(head + embed + tail)
         var result = blocks
         result.replaceSubrange(index...index, with: replacement)

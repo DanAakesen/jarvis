@@ -333,6 +333,8 @@ extension JarvisNotePageView {
     }
 
     func removePicture(_ id: UUID) {
+        // While a newer version is waiting to be merged the note is not changed.
+        guard conflict == nil else { return }
         blocks = JarvisMarkdownBlock.removingPicture(id, from: blocks)
         selections = [:]
         if let activeBlock, !blocks.contains(where: { $0.id == activeBlock }) { self.activeBlock = nil }

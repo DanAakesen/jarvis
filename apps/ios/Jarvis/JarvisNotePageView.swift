@@ -317,7 +317,7 @@ struct JarvisNotePageView: View {
                             // A photo shows as a photo where it was attached, while reading and while editing (#2530).
                             JarvisNotePictureView(
                                 client: client, notePath: baseline?.path, target: picture,
-                                onRemove: conflict == nil ? { removePicture(block.id) } : nil
+                                onRemove: { removePicture(block.id) }
                             )
                             .padding(.horizontal, theme.spacing.large)
                             .padding(.vertical, theme.spacing.xSmall)
