@@ -4,7 +4,6 @@
 export const FOUNDRY_SCOPE = "https://ai.azure.com/.default";
 
 export type CodingAgent = "codex" | "copilot";
-export type CodexToolName = "web_research" | "html_report";
 export type InvocationStatus =
   | "queued" | "running" | "completed" | "failed" | "cancelled" | "needs_attention"
   | "cancelling" | "interrupted" | "paused" | "unknown";
@@ -43,7 +42,6 @@ export interface FoundryClientOptions {
 }
 
 export interface RequestOptions { signal?: AbortSignal; onResponse?: (statusCode: number) => void }
-export interface CodexToolOptions extends RequestOptions { reasoning?: string }
 /** Effective task configuration; the dispatcher resolves overrides before settings defaults. */
 export interface TaskWorkspace {
   repository: string;
@@ -144,25 +142,6 @@ function codexReasoning(reasoning: unknown): string | undefined {
     throw new TypeError("reasoning must be a supported Codex reasoning effort");
   }
   return selectedReasoning;
-}
-
-function codexToolRequest(tool: unknown, query: unknown, model: unknown, reasoning: unknown): JsonObject {
-  if (tool !== "web_research" && tool !== "html_report") {
-    throw new TypeError("tool must be web_research or html_report");
-  }
-  const queryLimit = tool === "html_report" ? 48_000 : 2_000;
-  if (typeof query !== "string" || !query.trim() || query.length > queryLimit) {
-    throw new TypeError(`query must contain 1–${queryLimit} characters`);
-  }
-  const selectedModel = option(model, "model", 100);
-  if (selectedModel === undefined || selectedModel === "gpt-6.1-sol") {
-    throw new TypeError("model must be a supported ChatGPT Codex model");
-  }
-  const selectedReasoning = codexReasoning(reasoning);
-  return {
-    agent: "codex", mode: "codex-tool", tool, query, model: selectedModel,
-    ...(selectedReasoning === undefined ? {} : { reasoning: selectedReasoning }),
-  };
 }
 
 function option(value: unknown, name: string, limit: number): string | undefined {
@@ -302,36 +281,21 @@ export class FoundryClient {
     return this.accepted(body, "renew-codex", undefined, "codex");
   }
 
-  async startCodexTool(request: CodexToolRequest, options?: RequestOptions): Promise<InvocationAccepted>;
-  async startCodexTool(tool: CodexToolName, query: string, model: string, options?: CodexToolOptions): Promise<InvocationAccepted>;
-  async startCodexTool(
-    requestOrTool: CodexToolRequest | CodexToolName,
-    optionsOrQuery: RequestOptions | string = {},
-    model?: string,
-    researchOptions: CodexToolOptions = {},
-  ): Promise<InvocationAccepted> {
-    if (typeof requestOrTool === "string") {
-      if (typeof optionsOrQuery !== "string" || model === undefined) throw new TypeError("Invalid Codex tool request");
-      const body = await this.runtimeRequest(
-        "codex-tool", "protocols/invocations", "POST",
-        codexToolRequest(requestOrTool, optionsOrQuery, model, researchOptions.reasoning), undefined, researchOptions,
-      );
-      return this.accepted(body, "codex-tool", undefined, "codex");
-    }
-    const task = text(requestOrTool.task, "task");
-    if (task.length > 4096 || !/^[A-Za-z0-9_-]{43}$/u.test(requestOrTool.artifactUploadKey)) {
+  async startCodexTool(request: CodexToolRequest, options: RequestOptions = {}): Promise<InvocationAccepted> {
+    const task = text(request.task, "task");
+    if (task.length > 4096 || !/^[A-Za-z0-9_-]{43}$/u.test(request.artifactUploadKey)) {
       throw new TypeError("Invalid Codex tool request");
     }
-    const promptModel = option(requestOrTool.model, "model", 100);
-    const reasoning = codexReasoning(requestOrTool.reasoning);
+    const promptModel = option(request.model, "model", 100);
+    const reasoning = codexReasoning(request.reasoning);
     const body = await this.runtimeRequest("codex-tool", "protocols/invocations", "POST", {
       agent: "codex",
       mode: "codex-tool",
       task,
-      artifact_upload_key: requestOrTool.artifactUploadKey,
+      artifact_upload_key: request.artifactUploadKey,
       ...(promptModel === undefined ? {} : { model: promptModel }),
       ...(reasoning === undefined ? {} : { reasoning }),
-    }, undefined, typeof optionsOrQuery === "string" ? {} : optionsOrQuery);
+    }, undefined, options);
     return this.accepted(body, "codex-tool", undefined, "codex");
   }
 

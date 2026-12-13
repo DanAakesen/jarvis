@@ -111,32 +111,6 @@ export interface StatusEvidenceStore {
   read(): Promise<readonly SystemStatusEntry[]>;
   write(entry: SystemStatusEntry): Promise<void>;
 }
-export const researchSmokeFailureReasons: ReadonlySet<string> = new Set([
-  'research_settings_unavailable',
-  'research_runner_auth',
-  'research_runner_timeout',
-  'research_runner_aborted',
-  'research_runner_transport',
-  'research_runner_protocol',
-  'research_runner_http_400',
-  'research_runner_http_401',
-  'research_runner_http_403',
-  'research_runner_http_404',
-  'research_runner_http_429',
-  'research_runner_http_500',
-  'research_runner_http_502',
-  'research_runner_http_503',
-  'research_runner_http_504',
-  'research_usage_limit',
-  'research_codex_model_unsupported',
-  'research_codex_auth',
-  'research_codex_client_outdated',
-  'research_codex_network',
-  'research_runner_failed',
-  'research_result_missing',
-  'research_result_invalid',
-  'research_unavailable',
-]);
 export const chatAgentFailureReasons: ReadonlySet<string> = new Set([
   'backend_unavailable',
   'catalogue_unavailable',
@@ -302,7 +276,6 @@ const sharedChatFailureReasons = [
   'agent_error', 'timeout', ...chatAgentFailureReasons, ...chatAgentInvocationReasons,
 ] as const;
 const safeSmokeReasons: Partial<Record<SystemSmokeCheckId, ReadonlySet<string>>> = {
-  research: researchSmokeFailureReasons,
   agent_contract: new Set([
     'Tool count exceeds the agent limit.',
     'A tool name is invalid.',
@@ -510,6 +483,9 @@ export function createSystemStatusReader(
     await flush();
     try {
       for (const entry of await store.read()) {
+        // Both retired checks ran research. Their last result says nothing about images or coding jobs.
+        if (entry.id === 'runner' && (entry.details?.smokeCheck === 'research' ||
+            entry.details?.evidence === 'runner-invocation')) continue;
         const local = evidence.get(entry.id);
         if (!local || Date.parse(entry.checkedAt) > Date.parse(local.checkedAt)) remember(entry);
       }
@@ -622,26 +598,16 @@ export function createSystemStatusReader(
     },
     recordSmoke(report) {
       latestSmoke = { ...report, entries: report.entries.map((entry) => safeSmokeEntry(entry, true)) };
-      const evidenceChecks: readonly [
-        SystemStatusSubsystem,
-        SystemSmokeCheckId,
-      ][] = [
-        ['foundry.embeddings', 'foundry.embeddings'],
-        ['runner', 'research'],
-      ];
-      for (const [id, checkId] of evidenceChecks) {
-        const entry = latestSmoke.entries.find(candidate => candidate.id === checkId);
-        if (!entry) continue;
-        this.recordEvidence(id, {
-          status: entry.status,
-          checkedAt: entry.checkedAt,
-          details: {
-            evidence: 'smoke',
-            smokeCheck: checkId,
-            ...(entry.reason ? { reason: entry.reason } : {}),
-          },
-        });
-      }
+      const entry = latestSmoke.entries.find(candidate => candidate.id === 'foundry.embeddings');
+      if (entry) this.recordEvidence('foundry.embeddings', {
+        status: entry.status,
+        checkedAt: entry.checkedAt,
+        details: {
+          evidence: 'smoke',
+          smokeCheck: entry.id,
+          ...(entry.reason ? { reason: entry.reason } : {}),
+        },
+      });
     },
   };
 }
@@ -670,7 +636,7 @@ export function createSystemSmokeReader(
       ]);
       const activeChecks = new Map(probeResults);
       const sourceEntries = new Map(snapshot.entries.map((entry) => [entry.id, entry]));
-      const researchCheckedAt = new Date(now()).toISOString();
+      const checkedAt = new Date(now()).toISOString();
       const entries = systemSmokeCheckIds.map((id) => {
         const active = activeChecks.get(id);
         const source = sourceFor[id] ? sourceEntries.get(sourceFor[id]!) : undefined;
@@ -682,7 +648,7 @@ export function createSystemSmokeReader(
           return {
             id,
             status: isStatus(active.status) ? active.status : 'unknown',
-            checkedAt: researchCheckedAt,
+            checkedAt,
             ...(reason ? { reason } : {}),
             ...(providerCause ? { providerCause } : {}),
           };
@@ -690,7 +656,7 @@ export function createSystemSmokeReader(
         return {
           id,
           status: source?.status ?? 'unknown',
-          checkedAt: source?.checkedAt ?? researchCheckedAt,
+          checkedAt: source?.checkedAt ?? checkedAt,
         };
       });
       const report: SystemSmokeStatus = { checkedAt: new Date(now()).toISOString(), entries };

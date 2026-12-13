@@ -19,7 +19,7 @@ export function createXSearchTool(options: {
       properties: { query: { type: 'string', minLength: 1, maxLength: 512, description: 'Public topic, product or announcement to look up on X.' } } },
     execution: { defaultEffect: 'read' },
     async execute(input, request, signal) {
-      if (!isPiCall(request)) throw new ToolRefusal('X research needs an active Jarvis turn.');
+      if (!isPiCall(request)) throw new ToolRefusal('X search needs an active Jarvis turn.');
       const { query } = input as { query: string };
       const terms = query.trim();
       if (!terms || /[\p{Cc}\p{Cf}]/u.test(terms) || /\S+@\S+\.\S+/u.test(terms) || shouldRedact(terms)) {
@@ -31,7 +31,7 @@ export function createXSearchTool(options: {
       if (wake) {
         if (!grant?.brain) throw new ToolRefusal('This background review has ended.');
         const settings = await options.settings.read();
-        if (settings.paused || !settings.sources.x) throw new ToolRefusal('X research is switched off in Proactive.');
+        if (settings.paused || !settings.sources.x) throw new ToolRefusal('X search is switched off in Proactive.');
       }
       let cache = grant && searches.get(grant);
       if (grant && !cache) { cache = new Map(); searches.set(grant, cache); }
