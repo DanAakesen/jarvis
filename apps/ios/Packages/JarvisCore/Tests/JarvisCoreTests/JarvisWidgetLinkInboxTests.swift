@@ -2,9 +2,10 @@ import Foundation
 import XCTest
 @testable import JarvisCore
 
-@MainActor
+// The main actor sits on the method, not the class: Linux test discovery cannot list a main-actor test class.
 final class JarvisWidgetLinkInboxTests: XCTestCase {
-    func testAControlLinkBeforeTheGateListensIsKeptOnceAndLaterLinksPassStraightOn() throws {
+    @MainActor
+    func testAControlLinkBeforeTheGateListensIsKeptOnceAndLaterLinksPassStraightOn() async throws {
         let inbox = JarvisWidgetLinkInbox()
         var received: [URL] = []
 
