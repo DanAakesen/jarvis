@@ -29,30 +29,58 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         )
     }
 
-    func testPlainProseNeverOpensAWindowButEveryStructuredViewStillDoes() throws {
+    func testPlainProseNeverOpensAWindowButResultsAndProgressStillDo() throws {
         // Dan: plain prose never opens a Voice or Chat window; the refusal tells Jarvis to say it or answer with it.
-        func create(_ renderer: String, _ data: String, actions: String = "") throws -> WorkspaceCommandInterpretation {
-            let json = """
-            {"version":1,"title":"Today","renderer":"\(renderer)","source":{"id":"now","status":"complete"},
-             "data":\(data)\(actions)}
-            """
-            let view = try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))
-            return WorkspaceCommandInterpreter.interpret(command("create", ["viewId": .string("today"), "view": view]))
+        // Results the server already sends as text (agenda, free time, Browser task progress) must still be shown:
+        // refusing progress would stop the browser task.
+        func create(_ renderer: String, _ data: JSONValue, status: String = "complete",
+                    actions: JSONValue? = nil) throws -> WorkspaceCommandInterpretation {
+            var view: [String: JSONValue] = [
+                "version": .number(1), "title": .string("Today"), "renderer": .string(renderer),
+                "source": .object(["id": .string("now"), "status": .string(status)]), "data": data,
+            ]
+            if let actions { view["actions"] = actions }
+            let checked = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(JSONValue.object(view)))
+            return WorkspaceCommandInterpreter.interpret(command("create", ["viewId": .string("today"), "view": checked]))
+        }
+        func text(_ lines: [String], markdown: Bool = false) -> JSONValue {
+            .object(["format": .string(markdown ? "markdown" : "plain"), "content": .string(lines.joined(separator: "\n"))])
         }
         let refusal = WorkspaceCommandInterpretation.refused(
             reason: JarvisWorkspaceLocalization.string(.plainProse, language: .en))
-        XCTAssertEqual(try create("text", #"{"format":"plain","content":"Mild and dry.\nLight wind tonight."}"#), refusal)
-        XCTAssertEqual(try create("text", #"{"format":"markdown","content":"**Mild** and dry.\n\n- Light wind."}"#), refusal)
 
-        let structured = [
-            try create("text", #"{"format":"markdown","content":"| Hour | °C |\n|---|---|\n| 20 | -2 |"}"#),
-            try create("text", #"{"format":"markdown","content":"- Milk\n- Eggs"}"#),
-            try create("text", #"{"format":"markdown","content":"```\nlet a = 1\n```"}"#),
-            try create("text", #"{"format":"plain","content":"Mild."}"#,
-                       actions: #","actions":[{"type":"open-route","route":"/settings"}]"#),
-            try create("list", #"{"items":[{"title":"Passport"}]}"#),
+        let prose = [
+            // An ordinary answer over several lines is still a paragraph.
+            text(["I checked the forecast for you.", "It stays mild and dry through the evening,",
+                  "with a light wind after dark."]),
+            text(["No events in this period."]),
+            text(["**Mild** and dry.", "", "- Light wind."], markdown: true),
         ]
-        for interpretation in structured {
+        for data in prose { XCTAssertEqual(try create("text", data), refusal, "\(data)") }
+
+        let shown: [WorkspaceCommandInterpretation] = [
+            // The calendar agenda: day headings over time-led and ` · ` rows.
+            try create("text", text(["Monday 15 December", "09:00–10:00 · Standup", "12:00–13:00 · Lunch (Cafe)",
+                                     "", "Tuesday 16 December", "All day · Holiday"])),
+            // Free time: a lead-in over date-led rows.
+            try create("text", text(["Free 30-minute slots:", "15 December 2026 at 10:00 to 15 December 2026 at 10:30",
+                                     "15 December 2026 at 14:00 to 15 December 2026 at 14:30"])),
+            // Browser task progress while it runs (a typed partial source), and its final step.
+            try create("text", text(["Browser: Internal browser", "Step 1", "Action: open", "Result: Opening the page."]),
+                       status: "partial"),
+            try create("text", text(["Browser: Internal browser", "Step 3", "Action: click", "Target: Search",
+                                     "Result: The results are open."])),
+            // An incomplete agenda ends with a sentence, and its partial source says so.
+            try create("text", text(["Monday 15 December", "09:00–10:00 · Standup", "",
+                                     "More events may exist than are shown."]), status: "partial"),
+            try create("text", text(["| Hour | C |", "|---|---|", "| 20 | -2 |"], markdown: true)),
+            try create("text", text(["- Milk", "- Eggs"], markdown: true)),
+            try create("text", text(["```", "let a = 1", "```"], markdown: true)),
+            try create("text", text(["Mild."]),
+                       actions: .array([.object(["type": .string("open-route"), "route": .string("/settings")])])),
+            try create("list", .object(["items": .array([.object(["title": .string("Passport")])])])),
+        ]
+        for interpretation in shown {
             guard case .supported(.present) = interpretation else { return XCTFail("\(interpretation)") }
         }
     }

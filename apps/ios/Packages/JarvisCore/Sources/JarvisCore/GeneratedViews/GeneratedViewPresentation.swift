@@ -116,23 +116,58 @@ public enum GeneratedViewRoute: Equatable, Sendable {
 }
 
 extension GeneratedView {
-    /// A text view that is only sentences: no table, list, code block or picture and no action, so a window adds
-    /// nothing to it. Dan: plain prose never opens a Voice or Chat window; it is said or given as an ordinary answer.
-    /// Every other view, a short one included, is still shown.
+    /// A text view that is only sentences, so a window adds nothing to it. Dan: plain prose never opens a Voice or Chat
+    /// window; it is said or given as an ordinary answer. Every other view is still shown, and so is a text view that
+    /// carries one of the signals the server already sends for a result (#2498):
+    /// - a typed source status other than complete: work under way (Browser task progress), a partial or unavailable
+    ///   result, which an update keeps current;
+    /// - an action, or Markdown structure (a table, a list of two or more items, a code block, a picture);
+    /// - rows in the shapes the server writes for results: at least two rows of `label: value` (Browser task, Sync),
+    ///   lines that start with a date or time (agenda, free time) or fields joined by ` · ` (all-day events), with
+    ///   only short headings between them (a day, "Step 2").
+    /// A paragraph, however many lines it wraps over, has none of these and is prose.
     public var isPlainProse: Bool {
-        guard case .text(let envelope) = self, envelope.actions?.isEmpty ?? true else { return false }
-        let text = envelope.data.content
-        guard envelope.data.format == .markdown else { return true }
+        guard case .text(let envelope) = self, envelope.actions?.isEmpty ?? true,
+              envelope.source.status == .complete else { return false }
+        let lines = envelope.data.content.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        if envelope.data.format == .markdown, Self.hasMarkdownStructure(lines) { return false }
+        return !Self.isResultRows(lines)
+    }
+
+    private static func hasMarkdownStructure(_ lines: [String]) -> Bool {
         var listItems = 0
-        for raw in text.split(whereSeparator: \.isNewline) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("```") || line.hasPrefix("~~~") || line.contains("![") { return false }
-            if line.hasPrefix("|"), line.dropFirst().contains("|") { return false }
+        for line in lines {
+            if line.hasPrefix("```") || line.hasPrefix("~~~") || line.contains("![") { return true }
+            if line.hasPrefix("|"), line.dropFirst().contains("|") { return true }
             if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("+ ")
                 || line.range(of: #"^\d{1,3}[.)] "#, options: .regularExpression) != nil {
                 listItems += 1
             }
         }
-        return listItems < 2
+        return listItems >= 2
+    }
+
+    /// Two or more result rows, with nothing between them but short headings, and no more headings than rows.
+    private static func isResultRows(_ lines: [String]) -> Bool {
+        var rows = 0
+        var headings = 0
+        for line in lines {
+            if isResultRow(line) {
+                rows += 1
+            } else if line.count <= 60, line.last.map({ !".!?…".contains($0) }) ?? false {
+                headings += 1
+            } else {
+                return false
+            }
+        }
+        return rows >= 2 && headings <= rows
+    }
+
+    private static func isResultRow(_ line: String) -> Bool {
+        line.first?.isNumber == true
+            || line.contains(" · ")
+            || line.range(of: #"^[^\s:][^:]{0,39}:\s+\S"#, options: .regularExpression) != nil
     }
 }

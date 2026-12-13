@@ -2,13 +2,17 @@ import JarvisCore
 import SwiftUI
 
 /// The captions under the state line (`.jv-cc`): the current line large and in ink, the earlier ones small and
-/// faint, bottom aligned, fading out over 34 pt at the top. Speaker names stay in the accessibility label only.
+/// faint. A few lines follow the state line (and a window above it) directly instead of sinking to the bottom of a
+/// tall area; once they fill it, the newest stays in view at the bottom and the top fades out over 34 pt. Speaker
+/// names stay in the accessibility label only.
 struct VoiceCaptionsView: View {
     let model: VoiceScreenModel
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @State private var follow = ChatFollowState()
+    /// The lines are taller than their area, so it scrolls and fades at the top.
+    @State private var overflows = false
 
     private static let latestID = "caption.latest"
 
@@ -45,8 +49,8 @@ struct VoiceCaptionsView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
+            // No bottom anchor for alignment: lines shorter than the area sit at its top, under the state line.
             .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(.bottom, for: .alignment)
             .defaultScrollAnchor(follow.shouldFollow ? .bottom : nil, for: .sizeChanges)
             .onScrollPhaseChange { _, new in
                 if follow.scrollPhaseChanged(.init(new)) {
@@ -58,6 +62,9 @@ struct VoiceCaptionsView: View {
                 _ = updated.viewportChanged(from: old, to: new)
                 if updated != follow { follow = updated }
             }
+            .onScrollGeometryChange(for: Bool.self) { $0.contentSize.height > $0.containerSize.height + 1 } action: {
+                _, value in overflows = value
+            }
             .onChange(of: model.captionEntries) { _, _ in
                 if follow.shouldFollow { proxy.scrollTo(Self.latestID, anchor: .bottom) }
             }
@@ -66,7 +73,7 @@ struct VoiceCaptionsView: View {
         .frame(minHeight: VoiceDesign.captionsHeight, maxHeight: .infinity)
         .mask {
             VStack(spacing: 0) {
-                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                LinearGradient(colors: [overflows ? .clear : .black, .black], startPoint: .top, endPoint: .bottom)
                     .frame(height: VoiceDesign.captionFade)
                 Color.black
             }
