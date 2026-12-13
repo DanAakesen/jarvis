@@ -65,7 +65,7 @@ async function serverLookup(input: AppleMapsSearch, request: FastifyRequest, sig
     ...(input.bufferMinutes !== undefined ? { bufferMinutes: input.bufferMinutes } : {}),
   }, signal);
   if (!found) return { source: 'server' as const, matches: 0, reason: 'no_matches' as const, presentation: 'No route to show.' };
-  chatTravel.getStore()?.lookups.set(randomUUID(), { search: input, seconds: found.route.durationSeconds, name: found.route.to.name,
+  chatTravel.getStore()?.lookups.set(randomUUID(), { search: input, seconds: found.route.durationSeconds,
     ...(found.route.to.address ? { address: found.route.to.address } : {}),
     ...(found.route.leaveBy ? { departure: found.route.leaveBy } : {}) });
   return { source: 'server' as const, matches: 1, ...found, presentation: 'Open the route in Apple Maps with mapsUrl.' };
@@ -115,7 +115,8 @@ export const appleMapsTool: JarvisTool = {
     let detailsUnconfirmed = false;
     if (receipt.matches > 0) {
       if (turn && search && !search.nearby && !search.nearest) {
-        // Only this lookup's own upload, matched by ordinal: PI names the place the card shows, with no picture or coordinates.
+        // Only this lookup's own upload, by ordinal. Names and addresses go to PI only beside the card that shows them, and the
+        // turn keeps none of them: a later check rereads the phone's temporary card. No picture or coordinates.
         const shared = await request.server.mapPlaces(lookupId, signal);
         const card = shared?.length === receipt.matches ? shared : undefined;
         detailsUnconfirmed = !card;
@@ -126,9 +127,7 @@ export const appleMapsTool: JarvisTool = {
           routes.push({ ordinal: index + 1, mode: search.mode ?? 'driving', durationSeconds,
             ...(search.arriveBy ? { arriveBy: search.arriveBy, leaveBy: leaveBy(Date.parse(search.arriveBy), durationSeconds, search.bufferMinutes) } : {}) });
         }
-        const only = card?.length === 1 ? places[0] : undefined;
-        turn.lookups.set(lookupId, { search, ...(only ? { name: only.name, ...(only.address ? { address: only.address } : {}) } : {}),
-          ...(only && routes[0] ? { seconds: routes[0].durationSeconds } : {}) });
+        turn.lookups.set(lookupId, { search, ...(card?.length === 1 && routes[0] ? { seconds: routes[0].durationSeconds } : {}) });
       }
       try {
         display = await present({ lookupId, ...('query' in input ? { request: input } : {}) }, receipt, voice, request, signal);
@@ -139,8 +138,9 @@ export const appleMapsTool: JarvisTool = {
       }
     }
     const [place] = places;
+    const shown = display.cardDisplay === 'attached';
     return { source: 'iphone', ...receipt, ...(receipt.matches > 1 ? { lookupId } : {}), ...display,
-      ...(places.length ? receipt.matches === 1 ? { place: { name: place!.name, ...(place!.address ? { address: place!.address } : {}) } } : { places } : {}),
+      ...(shown && places.length ? receipt.matches === 1 ? { place: { name: place!.name, ...(place!.address ? { address: place!.address } : {}) } } : { places } : {}),
       ...(routes.length ? receipt.matches === 1 ? { route: routes[0] } : { routes } : {}),
       ...(detailsUnconfirmed ? { details: 'The phone has not shared the place or timing yet. Do not guess them.' } : {}) };
   },

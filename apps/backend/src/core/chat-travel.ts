@@ -2,8 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AppleMapsSearch } from '@jarvis/contracts';
 import type { FastifyInstance } from 'fastify';
 
-/** One lookup of this turn. A single match keeps its resolved name and address, so a drive binds to the place the owner saw. */
-export interface TurnLookup { search: AppleMapsSearch; seconds?: number; departure?: string; name?: string; address?: string }
+/** One lookup of this turn. Only a server route keeps its resolved address; a phone lookup's places stay on its temporary card. */
+export interface TurnLookup { search: AppleMapsSearch; seconds?: number; departure?: string; address?: string }
 
 const same = (left: string | undefined, right: string) => left !== undefined && left.trim().toLowerCase() === right.trim().toLowerCase();
 
@@ -16,7 +16,7 @@ export class ChatTravel {
   private async drive(app: FastifyInstance, id: string, lookup: TurnLookup, destination: string) {
     const { search } = lookup;
     if (search.searchOnly || search.mode === 'walking') return undefined;
-    const samePlace = [search.query, lookup.name, lookup.address].some(text => same(text, destination));
+    const samePlace = [search.query, lookup.address].some(text => same(text, destination));
     if (samePlace && lookup.seconds !== undefined) return lookup.seconds;
     // A lookup for the right time alone cannot identify the destination. A late upload must name it, unless the query did.
     const places = await app.mapPlaces(id);
@@ -44,25 +44,6 @@ export class ChatTravel {
       };
     }
     return undefined;
-  }
-
-  /**
-   * The driving seconds of this turn's route from an event's own place to the destination the owner named for afterwards.
-   * The route must start at that place: a drive from anywhere else does not time this leg.
-   */
-  async onward(app: FastifyInstance, origin: string, destination: string) {
-    for (const [id, lookup] of [...this.lookups].reverse()) {
-      if (!same(lookup.search.origin, origin)) continue;
-      const seconds = await this.drive(app, id, lookup, destination);
-      if (seconds) return seconds;
-    }
-    return undefined;
-  }
-
-  /** Whether this turn routed from the event's place to `location`: that place is where the owner goes afterwards, not the event's. */
-  routedOnwardTo(origin: string, location: string) {
-    return [...this.lookups.values()].some(lookup => same(lookup.search.origin, origin) && !lookup.search.searchOnly &&
-      [lookup.search.query, lookup.name, lookup.address].some(text => same(text, location)));
   }
 }
 
