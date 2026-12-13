@@ -94,23 +94,6 @@ struct JarvisFactoryTaskDetailView: View {
                 .environment(\.locale, language.locale)
                 .task(id: sheet.id) { await loadPullRequestDetails(sheet) }
             }
-            .confirmationDialog(
-                pendingDeliveryAction?.confirmationTitle ?? "Confirm Factory action",
-                isPresented: Binding(
-                    get: { pendingDeliveryAction != nil },
-                    set: { if !$0 { pendingDeliveryAction = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let action = pendingDeliveryAction {
-                    Button(action.confirmationTitle, role: action.kind == "merge" ? .destructive : nil) {
-                        Task { await performDeliveryAction(action) }
-                    }
-                }
-                Button(copy.text(.cancel), role: .cancel) { pendingDeliveryAction = nil }
-            } message: {
-                Text("The action applies only to the current pull request head. Refresh status if it has changed.")
-            }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("factory.taskDetail")
     }
@@ -369,11 +352,21 @@ struct JarvisFactoryTaskDetailView: View {
                 textButton("Run again", disabled: deliveryActionBusy, identifier: "factory.check.rerun.\(runId)") {
                     pendingDeliveryAction = FactoryDeliveryAction(kind: "rerun", headSha: sha, runId: runId)
                 }
+                .modifier(deliveryConfirmation { $0.kind == "rerun" && $0.runId == runId })
             }
         }
         .frame(minHeight: theme.size.touchTarget)
         .overlay(alignment: .bottom) { JarvisDivider() }
         .accessibilityElement(children: .contain)
+    }
+
+    /// The confirmation of a pull request action, put on the button that asked for it so it opens by that button. On the
+    /// whole page it could open far from it (build 188).
+    private func deliveryConfirmation(_ asks: @escaping (FactoryDeliveryAction) -> Bool) -> FactoryDeliveryConfirmation {
+        FactoryDeliveryConfirmation(
+            pending: $pendingDeliveryAction, asks: asks, cancelTitle: copy.text(.cancel),
+            perform: { action in Task { await performDeliveryAction(action) } }
+        )
     }
 
     private func textButton(_ title: String, disabled: Bool, identifier: String, action: @escaping () -> Void) -> some View {
@@ -402,6 +395,7 @@ struct JarvisFactoryTaskDetailView: View {
                     isDisabled: deliveryActionBusy,
                     isEmphasised: true
                 ) { pendingDeliveryAction = FactoryDeliveryAction(kind: "merge", headSha: sha) }
+                .modifier(deliveryConfirmation { $0.kind == "merge" })
             }
             JarvisLabelledButton(title: "Reviews", systemImage: "text.bubble", identifier: "factory.pullRequest.reviews") {
                 openPullRequestDetails(FactoryPRDetailSheet(view: "reviews", title: "Pull request reviews"))
@@ -1260,6 +1254,31 @@ private struct FactoryPRDetailSheet: Identifiable, Equatable {
     let title: String
 
     var id: String { "\(view)-\(runId.map(String.init) ?? "all")" }
+}
+
+private struct FactoryDeliveryConfirmation: ViewModifier {
+    @Binding var pending: FactoryDeliveryAction?
+    let asks: (FactoryDeliveryAction) -> Bool
+    let cancelTitle: String
+    let perform: (FactoryDeliveryAction) -> Void
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            pending?.confirmationTitle ?? "Confirm Factory action",
+            isPresented: Binding(
+                get: { pending.map(asks) ?? false },
+                set: { if !$0 { pending = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let action = pending {
+                Button(action.confirmationTitle, role: action.kind == "merge" ? .destructive : nil) { perform(action) }
+            }
+            Button(cancelTitle, role: .cancel) { pending = nil }
+        } message: {
+            Text("The action applies only to the current pull request head. Refresh status if it has changed.")
+        }
+    }
 }
 
 private struct FactoryDeliveryAction {

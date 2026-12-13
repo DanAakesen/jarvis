@@ -56,18 +56,6 @@ struct JarvisCalendarEditorBox: View {
                 model.setNewEventCalendar(info)
             }
         }
-        .confirmationDialog(deleteTitle, isPresented: $confirmsDelete, titleVisibility: .visible) {
-            Button(deleteTitle, role: .destructive) { Task { await session.delete() } }
-            Button("Cancel", role: .cancel) {}
-        }
-        .confirmationDialog(
-            "Discard the unsaved changes?", isPresented: $confirmsDiscardDraft, titleVisibility: .visible
-        ) {
-            Button("Discard changes", role: .destructive) { model.closeEditorDiscarding() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("The copy kept on this phone is deleted. The event in the calendar does not change.")
-        }
     }
 
     private var deleteTitle: String {
@@ -673,6 +661,11 @@ struct JarvisCalendarEditorBox: View {
                                      isDestructive: true, isCompact: true) {
                     if session.isRepeating { confirmsDelete = true } else { Task { await session.delete() } }
                 }
+                // On the button, so the choice opens by it rather than at the middle of the editor (build 188).
+                .confirmationDialog(deleteTitle, isPresented: $confirmsDelete, titleVisibility: .visible) {
+                    Button(deleteTitle, role: .destructive) { Task { await session.delete() } }
+                    Button("Cancel", role: .cancel) {}
+                }
             }
             if session.isSaving {
                 Text("Saving").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
@@ -681,6 +674,14 @@ struct JarvisCalendarEditorBox: View {
             if session.draftStored {
                 JarvisTextButton(title: "Discard changes", identifier: "calendar.editor.discardDraft") {
                     confirmsDiscardDraft = true
+                }
+                .confirmationDialog(
+                    "Discard the unsaved changes?", isPresented: $confirmsDiscardDraft, titleVisibility: .visible
+                ) {
+                    Button("Discard changes", role: .destructive) { model.closeEditorDiscarding() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("The copy kept on this phone is deleted. The event in the calendar does not change.")
                 }
                 JarvisTextButton(title: "Close", identifier: "calendar.editor.keep") {
                     model.closeEditorKeepingDraft()

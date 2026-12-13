@@ -272,11 +272,14 @@ struct JarvisNoteReaderView: View {
         .sheet(isPresented: $connectionsPresented) {
             connectionsSheet
         }
-        .confirmationDialog(copy[.deleteNoteTitle], isPresented: $deletePresented, titleVisibility: .visible) {
-            Button(copy[.deleteNote], role: .destructive) { Task { await delete() } }
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text(copy[.deleteNoteMessage])
+        // More sits in the header; the choice opens at the bottom edge, by Close and Edit, within reach (build 188).
+        .jarvisBottomChoice { anchor in
+            anchor.confirmationDialog(copy[.deleteNoteTitle], isPresented: $deletePresented, titleVisibility: .visible) {
+                Button(copy[.deleteNote], role: .destructive) { Task { await delete() } }
+                Button(copy.cancel, role: .cancel) {}
+            } message: {
+                Text(copy[.deleteNoteMessage])
+            }
         }
     }
 

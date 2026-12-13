@@ -235,6 +235,11 @@ private struct JarvisXWatchEditor: View {
                     if !isNew {
                         JarvisLabelledButton(title: "Remove entry", systemImage: "trash", isDisabled: mustRefresh,
                             isDestructive: true) { confirmRemove = true }
+                        // On the button, so the choice opens by it (build 188).
+                        .confirmationDialog(original.handle == nil ? "Remove this topic?" : "Remove this person?", isPresented: $confirmRemove, titleVisibility: .visible) {
+                            Button("Remove", role: .destructive) { Task { await save(removing: true) } }
+                            Button("Cancel", role: .cancel) {}
+                        }
                     }
                 }
                 .jarvisPadding(.large)
@@ -254,10 +259,6 @@ private struct JarvisXWatchEditor: View {
                         Task { await save(removing: false) }
                     }
                 }.sharedBackgroundVisibility(.hidden)
-            }
-            .confirmationDialog(original.handle == nil ? "Remove this topic?" : "Remove this person?", isPresented: $confirmRemove, titleVisibility: .visible) {
-                Button("Remove", role: .destructive) { Task { await save(removing: true) } }
-                Button("Cancel", role: .cancel) {}
             }
         }
         .interactiveDismissDisabled(working)

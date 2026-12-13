@@ -389,19 +389,20 @@ struct JarvisTodayScreen: View {
                         })
                         .disabled(deletingPin != nil || pinAction?.path == path)
                         .accessibilityIdentifier("today.pin." + path)
+                        // On the tile whose menu asked for it, so it opens there (build 188).
+                        .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
+                            get: { pendingPinDeletion?.path == path }, set: { if !$0 { pendingPinDeletion = nil } }
+                        ), titleVisibility: .visible, presenting: pendingPinDeletion) { note in
+                            Button(strings[.deleteNote], role: .destructive) { Task { await deletePin(note) } }
+                            Button(strings.cancel, role: .cancel) {}
+                        } message: { note in
+                            Text(JarvisNoteTitle.title(content: note.content, path: note.path) + "\n" + strings[.deleteNoteMessage])
+                        }
                     }
                 }
                 if let pinError {
                     Text(pinError).font(JarvisFont.font(size: 12)).foregroundStyle(design.palette.inkMuted)
                 }
-            }
-            .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
-                get: { pendingPinDeletion != nil }, set: { if !$0 { pendingPinDeletion = nil } }
-            ), titleVisibility: .visible, presenting: pendingPinDeletion) { note in
-                Button(strings[.deleteNote], role: .destructive) { Task { await deletePin(note) } }
-                Button(strings.cancel, role: .cancel) {}
-            } message: { note in
-                Text(JarvisNoteTitle.title(content: note.content, path: note.path) + "\n" + strings[.deleteNoteMessage])
             }
         }
     }
