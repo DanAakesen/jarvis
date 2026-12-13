@@ -1059,8 +1059,6 @@ type BrowserRunPhase = 'starting' | 'opening' | 'listing_tabs' | 'reading' | 'de
 
 interface BrowserRunProgress {
   navigatedUrl?: string;
-  /** The internal browser tab whose open receipt named it, so a later read failure cannot hide the open. */
-  navigatedTabId?: string;
   initialSnapshot?: BrowserSnapshot;
   phase: BrowserRunPhase;
   inFlight?: 'open' | 'act' | undefined;
@@ -1242,10 +1240,7 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
           }
           if (creating) panel!.createdTabId = tabId;
           panel!.navigated = true;
-          if (progress) {
-            progress.navigatedUrl = url;
-            progress.navigatedTabId = tabId;
-          }
+          if (progress) progress.navigatedUrl = url;
         }
         if (progress) progress.phase = 'reading';
         const page = await snapshot(tabId, signal);
@@ -1867,17 +1862,28 @@ export function createBrowserAgent(
     };
     let stepLimitError: ToolFailure | undefined;
     let formattedOutcomeError: ToolFailure | undefined;
+    /** Where the page was last seen, when that differs from what was asked for: evidence, never a claim of success. */
+    const lastSeen = (): string => {
+      const seen = runState.lastSnapshot;
+      if (!seen || !progress.navigatedUrl) return '';
+      const seenUrl = cleanObservedText(redactObservedUrl(seen.url), 160);
+      const kind = detectBrowserInterstitial(seen);
+      if (kind) return ` (last seen on ${kind === 'login' ? 'a sign-in' : kind === 'consent' ? 'a consent' : 'an error'} page at ${seenUrl})`;
+      return navigationMatchesSnapshot(progress.navigatedUrl, seen.url) ? '' : ` (last seen at ${seenUrl})`;
+    };
     const postSideEffectMessage = (error: unknown): string | undefined => {
       if (!progress.navigatedUrl && !runState.acted) return undefined;
-      if (error instanceof ToolRefusal || error === stepLimitError || error === formattedOutcomeError) return undefined;
+      // A refusal after only a navigation stays a refusal; after a real page action it must carry what already happened.
+      if (error instanceof ToolRefusal && !runState.acted) return undefined;
+      if (error === stepLimitError || error === formattedOutcomeError) return undefined;
       const displayUrl = progress.navigatedUrl
         ? cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160)
         : undefined;
-      const donePart = displayUrl && runState.acted
+      const donePart = (displayUrl && runState.acted
         ? `Opened ${displayUrl} in ${target.phrase} and already ran page actions`
         : displayUrl
           ? `Opened ${displayUrl} in ${target.phrase}`
-          : `Already ran page actions in ${target.phrase}`;
+          : `Already ran page actions in ${target.phrase}`) + lastSeen();
       if (signal.aborted) {
         return cleanObservedText(`${donePart}, then stopped by Dan before later steps finished. Check the page before repeating.`, 490);
       }
@@ -1895,7 +1901,7 @@ export function createBrowserAgent(
               : progress.phase === 'acting'
                 ? 'a follow-up page action failed'
                 : 'a follow-up step failed';
-      const detail = error instanceof ToolFailure
+      const detail = error instanceof ToolFailure || error instanceof ToolRefusal
         ? error.message
         : 'it did not complete.';
       const repeatNote = /check the (?:page|tab) before repeating/iu.test(detail)
@@ -2110,23 +2116,27 @@ export function createBrowserAgent(
       }
       throw new ToolRefusal(`The browser task in ${target.phrase} stopped after ${stepLimit} steps without verified completion.`);
     } catch (error) {
-      // An open the browser acknowledged stays reported as opened, unverified, when the first read or decision then fails.
-      const tabId = progress.navigatedTabId ?? tab?.id;
-      const reason = !progress.navigatedUrl || runState.acted || !tabId || signal.aborted || deadline.aborted
-        ? undefined
-        : progress.phase === 'reading' && error instanceof ToolFailure && !error.outcomeUnknown
-          ? 'first_read_failed'
-          : progress.phase === 'deciding' && error instanceof BrowserDecisionUnavailable ? 'decision_unavailable' : undefined;
-      if (reason && tabId && progress.navigatedUrl) {
-        const displayUrl = cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160);
+      // Decision could not choose the first step on a page that was opened and observed: the open stands, unverified, with
+      // what was actually seen. A failed first read stays the outcome-unknown failure below, which already says it opened.
+      const seen = runState.lastSnapshot;
+      if (progress.navigatedUrl && !runState.acted && previousActions.length === 0 && tab && seen &&
+          !signal.aborted && !deadline.aborted && progress.phase === 'deciding' && error instanceof BrowserDecisionUnavailable) {
+        const displayUrl = cleanObservedText(redactObservedUrl(seen.url), 160);
+        const interstitial = detectBrowserInterstitial(seen);
+        const lead = interstitial === 'login'
+          ? `Reached a sign-in page at ${displayUrl} in ${target.phrase} instead`
+          : interstitial === 'consent'
+            ? `Reached a consent page at ${displayUrl} in ${target.phrase} instead`
+            : interstitial === 'error'
+              ? `Reached an error page at ${displayUrl} in ${target.phrase} instead`
+              : `Opened ${displayUrl} in ${target.phrase}`;
         const rest = isNavigationOnlyGoal(input.goal) ? '' : ' The rest of the request was not done.';
-        const message = cleanObservedText(`Opened ${displayUrl} in ${target.phrase}, but ${reason === 'first_read_failed'
-          ? 'reading the page failed' : 'the next step could not be decided'}, so the page was not checked; nothing was clicked or changed.${rest} Check the page before repeating.`, 490);
+        const message = cleanObservedText(`${lead}, but the next step could not be decided, so completion was not checked; nothing was clicked or changed.${rest} Check the page before repeating.`, 490);
         request.log.warn({
-          reason,
+          reason: 'decision_unavailable',
           surface: panelTask.getStore() ? (windowsTurn.getStore()?.grant ? 'shared_internal_browser' : 'internal_browser') : 'chrome',
         }, 'browser_do.opened_unverified');
-        last = { ...last, action: 'open', detail: message };
+        last = { ...last, detail: message };
         if (created.value) {
           await publishProgress(request, viewId, { ...last, final: true }, AbortSignal.timeout(1_000), created).catch(() => {});
         }
@@ -2135,9 +2145,11 @@ export function createBrowserAgent(
           verification: 'unavailable',
           acted: false,
           navigated: true,
+          ...(interstitial ? { interstitial } : {}),
           browser: target.label,
-          tabId,
-          steps: Math.max(1, last.step),
+          tabId: tab.id,
+          steps: 1,
+          observed: formatObservedSnapshot(seen),
           result: message,
         };
       }

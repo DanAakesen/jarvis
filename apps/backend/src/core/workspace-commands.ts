@@ -22,7 +22,7 @@ import type { BackendModule } from '../modules.js';
 import { archiveVoiceWindow, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
-import { isJarvisToolCall } from './tool-origin.js';
+import { isFastPathToolCall, isJarvisToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const commandTimeoutMs = 10_000;
@@ -408,8 +408,12 @@ export class WorkspaceCommandBroker {
     }
 
     if (command.operation === 'control') {
-      // Only what the receiving screen advertised in its current revision; the client checks the revision again.
-      const context = recipients.length === 1 ? recipients[0]!.snapshot?.controlContext : undefined;
+      // Only the Windows app that started this turn, and only what its screen advertised in its current revision; the
+      // client checks the revision again.
+      if (!originating) {
+        throw new ToolRefusal('Only the Windows app screen that started this turn can be controlled this way, so nothing was opened or selected.');
+      }
+      const context = originating.snapshot?.controlContext;
       if (!context || context.revision !== command.revision) {
         throw new ToolRefusal('The screen changed since it was read, so nothing was opened or selected. Read the current screen before choosing again.');
       }
@@ -737,10 +741,16 @@ export function isWorkspaceReflexOperation(args: Readonly<Record<string, unknown
     args.operation === 'conversation' && ['show', 'hide'].includes(String(args.action)) ||
     args.operation === 'session' && ['voice', 'camera'].includes(String(args.action)) ||
     args.operation === 'layout' ||
-    // Moving the owner's own app to a page or an item its screen advertised is reversible UI state (#2553).
-    args.operation === 'navigate' || args.operation === 'control' ||
     args.operation === 'context-panel' && (args.action === 'close' ||
       args.action === 'open' && args.view === undefined);
+}
+
+/**
+ * What the Decision fast path may also do on a Windows turn: move the owner's own app to a page, or act on an item its
+ * screen advertised (#2553). Both are reversible UI state; ordinary direct owner calls keep the narrower list above.
+ */
+export function isWorkspaceFastPathOperation(args: Readonly<Record<string, unknown>>): boolean {
+  return isWorkspaceReflexOperation(args) || args.operation === 'navigate' || args.operation === 'control';
 }
 
 const maxExplainedProblemCharacters = 356;
@@ -792,9 +802,10 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
           request.principal.objectId.toLowerCase() !== request.server.ownerObjectId.toLowerCase()) {
         throw new ToolRefusal('Workspace commands are available only to Jarvis and the signed-in workspace owner. Nothing was changed or shown.');
       }
+      const windowsFastPath = isFastPathToolCall(request) && windowsTurn.getStore() !== undefined;
       if (typeof input !== 'object' || input === null ||
-          !isWorkspaceReflexOperation(input as Record<string, unknown>)) {
-        throw new ToolRefusal('A browser session can only control existing windows, pages, advertised screen items, the conversation, the session and the layout. Creating or updating views is done by Jarvis. Nothing was changed or shown.');
+          !(windowsFastPath ? isWorkspaceFastPathOperation : isWorkspaceReflexOperation)(input as Record<string, unknown>)) {
+        throw new ToolRefusal('A browser session can only control existing windows, the conversation, the session and the layout. Creating, updating or navigating views is done by Jarvis. Nothing was changed or shown.');
       }
     }
     const guidance = appleMapsGuidance(input) ?? proseViewGuidance(input);

@@ -3,7 +3,8 @@ import type { FastifyRequest } from 'fastify';
 import { workspaceSettingsSections, type WorkspaceSnapshot } from '@jarvis/contracts';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
-import { isWorkspaceReflexOperation } from './workspace-commands.js';
+import { isWorkspaceFastPathOperation } from './workspace-commands.js';
+import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
 import {
   isJevFailure,
@@ -144,10 +145,26 @@ export async function findChatReflexReplay(
   const entry = chatReflexFlights.get(messageId);
   if (!entry) return null;
   const action = await entry.result;
-  if (!action || action.tool !== tool ||
-      action.argumentsFingerprint !== fingerprintArguments(replayArguments(tool, arguments_))) return null;
-  return { tool: action.tool, result: action.result, outcome: action.outcome, note: action.note };
+  if (!action) return null;
+  if (action.tool === tool &&
+      action.argumentsFingerprint === fingerprintArguments(replayArguments(tool, arguments_))) {
+    return { tool: action.tool, result: action.result, outcome: action.outcome, note: action.note };
+  }
+  // Browser work the fast path already did, or may have done, for this message is not run again with other arguments:
+  // the caller gets that receipt instead. Only a read-only look at the page still runs.
+  if (browserTools.has(tool) && browserTools.has(action.tool) && action.outcome !== 'refused' &&
+      record(arguments_)?.mode !== 'observe') {
+    return {
+      tool,
+      outcome: 'refused',
+      result: { refused: `Not repeated: the fast path already ran ${action.tool} for this message (${action.outcome}).`, fastPath: { outcome: action.outcome, result: action.result } },
+      note: `Not repeated, so nothing new was done by this call. ${action.note} Tell Dan this outcome; if it is not confirmed, say so and ask before trying again.`,
+    };
+  }
+  return null;
 }
+
+const browserTools = new Set(['browser_do', 'browser_do_shared']);
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -233,7 +250,8 @@ export function createJevReflexClassifier(
 
       const choices: Record<string, string> = { main_agent: 'Use the main Jarvis agent.' };
       for (const target of targets) {
-        choices[target.choice] = `${target.description ?? target.tool.name} with arguments ${JSON.stringify(target.arguments)}`;
+        // The command ID is minted per choice and means nothing to Decision; leave it out of every choice.
+        choices[target.choice] = `${target.description ?? target.tool.name} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`;
       }
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       const questions: Record<string, unknown> = {
@@ -257,7 +275,7 @@ export function createJevReflexClassifier(
         },
         needs_confirmation: {
           type: 'noul',
-          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel is reversible UI state and needs no confirmation.',
+          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, and opening, selecting or resuming an item its screen lists are reversible UI state and need no confirmation.',
         },
       };
       if (context) {
@@ -439,7 +457,7 @@ export async function executeReflexAction(
     request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
   );
   try {
-    const execute = () => target.tool.execute(target.arguments, request, signal);
+    const execute = () => runFastPathToolCall(request, () => target.tool.execute(target.arguments, request, signal));
     result = /^[1-9][0-9]{0,18}$/u.test(messageId) &&
         BigInt(messageId) <= 9223372036854775807n
       ? await withConfirmationTurn(messageId, execute)
@@ -645,7 +663,7 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
 }
 
 export function workspaceReflexSafe(target: ReflexTarget): boolean {
-  return target.tool.name === 'workspace_command' && isWorkspaceReflexOperation(target.arguments);
+  return target.tool.name === 'workspace_command' && isWorkspaceFastPathOperation(target.arguments);
 }
 
 export interface WindowsReflexOptions {
@@ -926,7 +944,13 @@ export const windowsReflexBudgetMs = 1_500;
  * repeating it. A refusal did nothing, so PI simply handles the message.
  */
 export function reflexTurnNote(action: ReflexActionResult | null): string | undefined {
-  if (!action || action.outcome === 'refused') return undefined;
+  if (!action) return undefined;
+  if (action.outcome === 'refused') {
+    // A browser refusal can come after the page was already opened, so PI hears it rather than starting over blind.
+    if (!browserTools.has(action.tool)) return undefined;
+    return `[The fast decision path tried ${action.tool} for this message and it was refused: ${action.note} ` +
+      'Do not repeat the same browser work blindly; check the page or ask Dan before trying again.]';
+  }
   return `[Already acted on for this message by the fast decision path, before this turn: ${action.note} ` +
     'Do not repeat it or redo it another way. Tell Dan the outcome as the receipt states it, and only handle any part of his request it did not cover. ' +
     'If the outcome is not confirmed, say so and check before retrying.]';

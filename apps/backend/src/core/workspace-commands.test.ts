@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ToolFailure } from './tool-registry.js';
-import { isWorkspaceReflexOperation, registerWorkspaceCommandRoutes, workspaceCommandTool, WorkspaceCommandBroker } from './workspace-commands.js';
+import type { FastifyRequest } from 'fastify';
+import { isWorkspaceFastPathOperation, isWorkspaceReflexOperation, registerWorkspaceCommandRoutes, workspaceCommandTool, WorkspaceCommandBroker } from './workspace-commands.js';
+import { windowsTurn } from './windows-origin.js';
+import { runFastPathToolCall } from './tool-origin.js';
 
 describe('a workspace command that may already have been applied', () => {
   const owner = 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef';
@@ -238,32 +241,54 @@ describe('context-aware control of the focused Windows screen', () => {
   const control = (revision: string, ref: string, action: 'open' | 'select' | 'resume') =>
     ({ commandId: randomUUID(), operation: 'control', revision, ref, action }) as const;
 
+  const clientId = randomUUID();
+  const origin = { clientId, ownerId: owner, surface: 'desktop' as const };
+
   function screen() {
     const received: { commandId: string }[] = [];
     const broker = new WorkspaceCommandBroker();
-    const tab = broker.connect(owner, (...[, data]) => { received.push((data as { command: { commandId: string } }).command); return true; });
+    const tab = broker.connect(owner, (...[, data]) => { received.push((data as { command: { commandId: string } }).command); return true; }, false, clientId);
     broker.updateSnapshot(owner, tab.sessionId, {
       windows: [], contextPanelOpen: false, device: { kind: 'desktop' }, controlContext,
-    });
+    }, clientId);
+    // A newer, unrelated tab with the same refs must never receive the command.
+    const other = broker.connect(owner, (...[, data]) => { received.push((data as { command: { commandId: string } }).command); return true; });
+    broker.updateSnapshot(owner, other.sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'desktop' }, controlContext });
     return { broker, tab, received };
   }
 
-  it('never sends a stale revision or an item and action the screen did not advertise, and says nothing was opened', async () => {
+  it('never sends a stale revision, an unadvertised item or action, or a command outside the originating Windows app', async () => {
     const { broker, received } = screen();
     for (const command of [control('r-1', 't1', 'open'), control('r-2', 't9', 'open'), control('r-2', 'n1', 'open')]) {
-      await expect(broker.execute(owner, command, new AbortController().signal)).rejects.toThrow(/nothing was opened or selected/u);
+      await expect(windowsTurn.run(origin, () => broker.execute(owner, command, new AbortController().signal)))
+        .rejects.toThrow(/nothing was opened or selected/u);
     }
+    await expect(broker.execute(owner, control('r-2', 't1', 'open'), new AbortController().signal))
+      .rejects.toThrow(/Only the Windows app screen that started this turn/u);
     expect(received).toEqual([]);
-    expect(isWorkspaceReflexOperation(control('r-2', 't1', 'open'))).toBe(true);
   });
 
-  it('sends an advertised pair and reports it applied only on the tab’s acknowledgement', async () => {
+  it('sends an advertised pair only to the originating app and reports it applied only on its acknowledgement', async () => {
     const { broker, tab, received } = screen();
     const command = control('r-2', 'n1', 'resume');
-    const pending = broker.execute(owner, command, new AbortController().signal);
+    const pending = windowsTurn.run(origin, () => broker.execute(owner, command, new AbortController().signal));
     expect(received).toEqual([expect.objectContaining({ operation: 'control', revision: 'r-2', ref: 'n1', action: 'resume' })]);
     broker.acknowledge(owner, tab.sessionId, command.commandId, false, 'stale revision', 'refused');
     await expect(pending).rejects.toThrow('stale revision');
+  });
+
+  it('keeps ordinary direct owner calls to the old list: page navigation and control only for the Windows fast path', async () => {
+    expect(isWorkspaceReflexOperation(control('r-2', 't1', 'open'))).toBe(false);
+    expect(isWorkspaceReflexOperation({ operation: 'navigate', page: 'notes' })).toBe(false);
+    expect(isWorkspaceFastPathOperation(control('r-2', 't1', 'open'))).toBe(true);
+    const request = { headers: {}, agentPrincipal: null, principal: { objectId: owner }, server: { ownerObjectId: owner } } as unknown as FastifyRequest;
+    const navigate = { commandId: randomUUID(), operation: 'navigate', page: 'notes' };
+    const refused = /can only control existing windows, the conversation, the session and the layout/u;
+    await expect(workspaceCommandTool.execute(navigate, request, new AbortController().signal)).rejects.toThrow(refused);
+    await expect(windowsTurn.run(origin, () => workspaceCommandTool.execute(control('r-2', 't1', 'open'), request, new AbortController().signal)))
+      .rejects.toThrow(refused);
+    await expect(runFastPathToolCall(request, () => workspaceCommandTool.execute(navigate, request, new AbortController().signal)))
+      .rejects.toThrow(refused);
   });
 });
 
@@ -303,7 +328,24 @@ describe('the Decision fast path on a Windows turn', () => {
     expect(windows).not.toContainEqual({ operation: 'navigate', page: 'health' });
     const ran = { tool: 'workspace_command', arguments: {}, result: {}, note: 'Reflex already did open "Pay rent" (ok): Done.' };
     expect(reflexTurnNote({ ...ran, outcome: 'refused' })).toBeUndefined();
+    expect(reflexTurnNote({ ...ran, tool: 'browser_do', outcome: 'refused' })).toMatch(/was refused.*Do not repeat the same browser work blindly/u);
     expect(reflexTurnNote(null)).toBeUndefined();
     expect(reflexTurnNote({ ...ran, outcome: 'ok' })).toMatch(/Reflex already did open "Pay rent".*Do not repeat it/u);
+  });
+});
+
+describe('browser work the fast path already did for a message', () => {
+  it('is never run again with other arguments: the caller gets the receipt and a no-repeat note, while a read-only look still runs', async () => {
+    const { findChatReflexReplay, registerChatReflex } = await import('./reflex.js');
+    const messageId = '9100';
+    const finish = registerChatReflex(messageId);
+    const note = 'Reflex already did browser_do (error): Already ran page actions in the shared internal browser tab, but choosing the next step failed: BLOCKED. Check the page before repeating.';
+    finish({ tool: 'browser_do', arguments: { goal: 'Click Continue then pay' }, result: { failure: 'x', outcomeUnknown: true }, outcome: 'error', note });
+    const replay = await findChatReflexReplay(messageId, 'browser_do_shared', { goal: 'Pay', url: 'https://example.org/' });
+    expect(replay).toMatchObject({ outcome: 'refused', result: { fastPath: { outcome: 'error' } } });
+    expect(replay?.note).toContain(note);
+    expect(replay?.note).toMatch(/^Not repeated, so nothing new was done by this call\./u);
+    await expect(findChatReflexReplay(messageId, 'browser_do', { goal: 'What is on the page?', mode: 'observe' })).resolves.toBeNull();
+    await expect(findChatReflexReplay(messageId, 'browser_do', { goal: 'Click Continue then pay' })).resolves.toMatchObject({ outcome: 'error', note });
   });
 });

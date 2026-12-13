@@ -5,7 +5,7 @@ import {
   detectBrowserInterstitial, isNavigationOnlyGoal, navigationMatchesSnapshot,
   type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel,
 } from './browser-agent.js';
-import { ToolRefusal } from './tool-registry.js';
+import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const live = () => new AbortController().signal;
 const snapshot = { tabId: 'tab_1', snapshotId: '2ed79a11-b638-5283-84d6-a362ee8fc50f', title: 'Wikipedia', url: 'https://en.wikipedia.org/', elements: [] } as BrowserSnapshot;
@@ -62,42 +62,56 @@ describe('a browser task that cannot start says why and what to do', () => {
   });
 });
 
-describe('an open the browser acknowledged is kept when the first read or decision then fails', () => {
+describe('a browser task keeps what already happened when Decision then stops it', () => {
   const owner = '11111111-2222-4333-8444-555555555555';
-  const idle: BrowserJevPlanner = { decide: async () => null };
   const text: BrowserTextModel = { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) };
   const url = 'https://example.org/';
-  const tab = { id: 'tab_1', title: 'Example', url, focused: true };
 
-  function run(snapshotResult: unknown, goal: string) {
+  function run(tools: Record<string, unknown>, planner: BrowserJevPlanner, input: { goal: string; url?: string }) {
     const warnings: unknown[] = [];
-    const tools: Record<string, unknown> = {
-      pc_open: { opened: true }, pc_browser_tabs: { tabs: [tab], nextOffset: null }, pc_browser_snapshot: snapshotResult,
-    };
     const request = {
       log: { info: () => undefined, warn: (fields: unknown) => warnings.push(fields) }, agentPrincipal: null, principal: { objectId: owner },
       server: { ownerObjectId: owner, workspaceCommands: { execute: async () => undefined }, jarvisTools: { get: (name: string) => ({ execute: async () => tools[name] }) } },
     } as unknown as FastifyRequest;
-    return { warnings, result: createBrowserAgent(idle, text).runTask({ goal, url }, request, live()) };
+    return { warnings, result: createBrowserAgent(planner, text).runTask(input, request, live()) };
   }
-
-  it('the first page read fails: opened, unverified, nothing clicked, with a content-free reason', async () => {
-    const { result, warnings } = run({ broken: true }, 'Open example.org');
-    await expect(result).resolves.toMatchObject({
-      status: 'unverified', verification: 'unavailable', acted: false, navigated: true, tabId: 'tab_1',
-      result: expect.stringMatching(/^Opened https:\/\/example\.org\/ .*reading the page failed.*nothing was clicked or changed\. Check the page before repeating\.$/u),
-    });
-    expect(warnings).toContainEqual({ reason: 'first_read_failed', surface: 'chrome' });
+  const page = (pageUrl: string, title: string) => ({
+    ...snapshot, tabId: 'tab_1', url: pageUrl, title, elements: [{ index: 0, role: 'button', name: 'Continue', value: '' }],
+  });
+  const opened = (seen: unknown) => ({
+    pc_open: { opened: true }, pc_browser_tabs: { tabs: [{ id: 'tab_1', title: 'Example', url, focused: true }], nextOffset: null }, pc_browser_snapshot: seen,
   });
 
-  it('Decision gives no next step after the open: still opened, never reported as refused, and the rest is said to be undone', async () => {
-    const page = { ...snapshot, tabId: 'tab_1', url, title: 'Example', elements: [] };
-    const { result, warnings } = run(page, 'Open example.org and click Docs');
+  it('no first step after an observed open: opened, unverified, with the observed page and nothing clicked', async () => {
+    const { result, warnings } = run(opened(page(url, 'Example')), { decide: async () => null }, { goal: 'Open example.org and click Docs', url });
     await expect(result).resolves.toMatchObject({
-      status: 'unverified', acted: false, navigated: true,
-      result: expect.stringContaining('the next step could not be decided, so the page was not checked; nothing was clicked or changed. The rest of the request was not done.'),
+      status: 'unverified', verification: 'unavailable', acted: false, navigated: true, observed: { url },
+      result: 'Opened https://example.org/ in the external browser (Chrome), but the next step could not be decided, so completion was not checked; nothing was clicked or changed. The rest of the request was not done. Check the page before repeating.',
     });
     expect(warnings).toContainEqual({ reason: 'decision_unavailable', surface: 'chrome' });
+  });
+
+  it('names the sign-in page it actually reached instead of claiming the requested page', async () => {
+    const { result } = run(opened(page('https://example.org/login', 'Sign in')), { decide: async () => null }, { goal: 'Open example.org and click Docs', url });
+    await expect(result).resolves.toMatchObject({
+      status: 'unverified', interstitial: 'login',
+      result: expect.stringMatching(/^Reached a sign-in page at https:\/\/example\.org\/login in the external browser \(Chrome\) instead,/u),
+    });
+  });
+
+  it('a real click followed by a refusal is reported as possibly done, with the refusal, never as a plain refusal', async () => {
+    const decisions = [{ operation: 'click', targetIndex: 0, confidence: 1 }, { operation: 'blocked', confidence: 1 }] as const;
+    const tools = {
+      pc_browser_tabs: { tabs: [{ id: 'tab_1', title: 'Checkout', url, focused: true }], nextOffset: null },
+      pc_browser_snapshot: page(url, 'Checkout'),
+      pc_browser_act: { acted: true, action: 'click' },
+    };
+    let calls = 0;
+    const { result } = run(tools, { decide: async () => decisions[Math.min(decisions.length - 1, (calls += 1) - 1)]! }, { goal: 'Click Continue then pay' });
+    const error = await result.then(() => undefined, (failure: unknown) => failure);
+    expect(error).toBeInstanceOf(ToolFailure);
+    expect(error).toMatchObject({ outcomeUnknown: true });
+    expect((error as ToolFailure).message).toMatch(/^Already ran page actions in the external browser \(Chrome\), but choosing the next step failed: BLOCKED: .* Check the page before repeating\.$/u);
   });
 });
 

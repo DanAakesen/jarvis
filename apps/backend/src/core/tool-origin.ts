@@ -12,6 +12,21 @@ export function runModelToolCall<T>(request: FastifyRequest, run: () => Promise<
   return modelToolCall.run(request, run);
 }
 
+// The Decision fast path runs one chosen action on the owner's own Chat or Voice request. It is not a model call, and
+// it may do slightly more than a direct owner call (move a Windows turn's app to a page or an advertised item).
+const fastPathToolCall = new AsyncLocalStorage<FastifyRequest>();
+
+/** Runs the one action the Decision fast path chose for this owner request. */
+export function runFastPathToolCall<T>(request: FastifyRequest, run: () => Promise<T>): Promise<T> {
+  return fastPathToolCall.run(request, run);
+}
+
+/** True only inside the fast path's own action on the authenticated owner's request. */
+export function isFastPathToolCall(request: FastifyRequest): boolean {
+  if (!request.principal || fastPathToolCall.getStore() !== request) return false;
+  return request.principal.objectId.toLowerCase() === request.server.ownerObjectId.toLowerCase();
+}
+
 /** True for Jarvis' agent identity, or for a model-issued call made on behalf of the authenticated workspace owner. */
 export function isJarvisToolCall(request: FastifyRequest): boolean {
   if (request.agentPrincipal) return true;
