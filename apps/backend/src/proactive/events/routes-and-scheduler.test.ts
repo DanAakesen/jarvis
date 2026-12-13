@@ -173,6 +173,10 @@ describe('owner wake log', () => {
     expect(wake.outcomes).toMatchObject([{ code: 'unverified', count: 2 }, { code: 'write_failed' }, { code: 'task' },
       { code: 'quiet', reason: 'unchanged' }, { code: 'exhausted' }, { code: 'unfinished' }, { code: 'asked' }]);
     expect(JSON.stringify({ facts, wake })).not.toContain('private');
+    // The server's notice about an X post it could not read in time (#2226) never shows as an unknown outcome.
+    expect(wakeLogEntry({ ...row, events: ['unread:text_unavailable:owner_notified', 'unread:text_unavailable:owner_already_notified',
+      'unread:text_unavailable:notice_failed', 'x unread notice pending', 'unread:text_unavailable'].map(outcome => ({ outcome })) })
+      .outcomes.map(item => item.code)).toEqual(['unread_told', 'unread_told_before', 'unread_notice_failed', 'notice_pending', 'unread']);
   });
 });
 

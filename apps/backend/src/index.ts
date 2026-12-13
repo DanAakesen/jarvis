@@ -2277,6 +2277,9 @@ try {
           isLiveSourceTextUnavailable: (event) =>
             event.source === 'x' && event.kind === 'watch.matched' &&
             typeof event.detail.postId === 'string' && liveXContext.textUnavailable(event.detail.postId),
+          wasLiveSourceTextPresented: (event) =>
+            event.source === 'x' && event.kind === 'watch.matched' &&
+            typeof event.detail.postId === 'string' && liveXContext.textPresented(event.detail.postId),
           decisionLog: createDecisionLog({ area: piArea }), extras: watches, owner: config.auth.ownerObjectId,
           timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(), logger,
           priority: createPriorityService({
