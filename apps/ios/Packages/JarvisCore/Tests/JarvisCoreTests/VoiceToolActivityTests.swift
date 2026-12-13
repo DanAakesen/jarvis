@@ -44,4 +44,32 @@ final class VoiceToolActivityTests: XCTestCase {
         activity.reset()
         XCTAssertFalse(activity.isRunning(at: start))
     }
+
+    func testAQuickToolIsShownAsWorkingForAMomentAndNothingThatDidNotStartIs() {
+        // #2498 test 11: a 150 ms weather lookup is seen; a long workspace step shows until it finishes.
+        let start = Date(timeIntervalSince1970: 1_000)
+        let moment = start.addingTimeInterval(VoiceToolActivity.minimumShown)
+        var activity = VoiceToolActivity()
+        activity.started("weather", running: 1, at: start)
+        activity.finished("weather", running: 0, at: start.addingTimeInterval(0.15))
+        let after = start.addingTimeInterval(0.2)
+        XCTAssertFalse(activity.isRunning(at: after))
+        XCTAssertTrue(activity.isShown(at: after))
+        XCTAssertEqual(activity.shownChangesAt(after), moment)
+        XCTAssertFalse(activity.isShown(at: moment))
+        XCTAssertNil(activity.shownChangesAt(moment))
+
+        activity.started("workspace", running: 1, at: start.addingTimeInterval(5))
+        XCTAssertTrue(activity.isShown(at: start.addingTimeInterval(9)))
+        activity.finished("workspace", running: 0, at: start.addingTimeInterval(9.7))
+        XCTAssertFalse(activity.isShown(at: start.addingTimeInterval(9.7)))
+
+        // A start that arrives after its own finish shows nothing, and a reset clears a moment at once.
+        activity.finished("late", running: 0, at: start.addingTimeInterval(10))
+        activity.started("late", running: 1, at: start.addingTimeInterval(10))
+        XCTAssertFalse(activity.isShown(at: start.addingTimeInterval(10)))
+        activity.started("ended", running: 1, at: start.addingTimeInterval(11))
+        activity.reset()
+        XCTAssertFalse(activity.isShown(at: start.addingTimeInterval(11)))
+    }
 }

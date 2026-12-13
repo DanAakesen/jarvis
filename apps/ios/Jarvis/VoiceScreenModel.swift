@@ -57,8 +57,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var camera: VoiceCameraCapture?
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
-    /// True while Jarvis runs a tool for the current turn, so the orb can act (#2323): from the relay's
-    /// `jarvis.voice.tool.started` and `.finished` through `VoiceToolActivity`, which also lets a lost finish lapse.
+    /// True while Jarvis runs a tool for the current turn, so the orb acts (#2323) and the state line says Working
+    /// (#2498): from the relay's `jarvis.voice.tool.started` and `.finished` through `VoiceToolActivity`, which also
+    /// lets a lost finish lapse and keeps a quick tool on screen for a moment.
     private(set) var isRunningTool = false
     private var toolActivity = VoiceToolActivity()
     private var toolLapseTask: Task<Void, Never>?
@@ -237,9 +238,16 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         connectionPresentationState == .lost || connectionPresentationState == .retrying
     }
 
+    /// A tool runs: the state line and the minimised bar say Working, also while Jarvis already speaks.
+    var showsWorking: Bool {
+        VoiceOrbPresentation.showsWorking(voiceState, isRunningTool: isRunningTool, isAudioReady: isAudioReady,
+                                          isMuted: isMuted)
+    }
+
     var statusText: String {
         if case .reconnecting = voiceState { return JarvisVoiceLocalization.string(.reconnecting) }
         if voiceState == .failed || microphoneDenied { return JarvisVoiceLocalization.string(.offline) }
+        if showsWorking { return JarvisVoiceLocalization.string(.acting) }
         switch voiceState {
         case .idle, .connecting:
             return JarvisVoiceLocalization.string(.connecting)
@@ -939,13 +947,15 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         refreshToolActivity()
     }
 
-    /// Shows acting while a tool runs and looks again when a lost finish would lapse, so acting never sticks.
+    /// Shows acting while a tool runs and looks again when a lost finish would lapse or a quick tool's moment ends, so
+    /// acting never sticks.
     private func refreshToolActivity() {
         guard screenshotState == nil else { return }
-        isRunningTool = toolActivity.isRunning(at: Date())
+        let now = Date()
+        isRunningTool = toolActivity.isShown(at: now)
         toolLapseTask?.cancel()
         toolLapseTask = nil
-        guard isRunningTool, let lapse = toolActivity.lapsesAt() else { return }
+        guard isRunningTool, let lapse = toolActivity.shownChangesAt(now) else { return }
         toolLapseTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(max(0, lapse.timeIntervalSinceNow) + 0.5))
             guard !Task.isCancelled else { return }

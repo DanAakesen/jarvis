@@ -114,3 +114,25 @@ public enum GeneratedViewRoute: Equatable, Sendable {
         }
     }
 }
+
+extension GeneratedView {
+    /// A text view that is only sentences: no table, list, code block or picture and no action, so a window adds
+    /// nothing to it. Dan: plain prose never opens a Voice or Chat window; it is said or given as an ordinary answer.
+    /// Every other view, a short one included, is still shown.
+    public var isPlainProse: Bool {
+        guard case .text(let envelope) = self, envelope.actions?.isEmpty ?? true else { return false }
+        let text = envelope.data.content
+        guard envelope.data.format == .markdown else { return true }
+        var listItems = 0
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") || line.hasPrefix("~~~") || line.contains("![") { return false }
+            if line.hasPrefix("|"), line.dropFirst().contains("|") { return false }
+            if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("+ ")
+                || line.range(of: #"^\d{1,3}[.)] "#, options: .regularExpression) != nil {
+                listItems += 1
+            }
+        }
+        return listItems < 2
+    }
+}

@@ -45,7 +45,7 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
   GPT-Live upstream sends `session.input_transcript.delta`, `session.delegation.created`,
   `session.output_transcript.delta` and `session.output_audio.delta`; this route does not
   send Realtime `speech_started` / `speech_stopped` or `response.done`.
-- Tool activity, for the orb's acting state. While PI runs a tool on a delegated turn the relay sends
+- Tool activity, for the orb's acting state and the state line's "Working" (also while Jarvis speaks). While PI runs a tool on a delegated turn the relay sends
   `{"type":"jarvis.voice.tool.started","toolCallId":"tool_<32 hex>","running":1}` and later exactly one
   `{"type":"jarvis.voice.tool.finished","toolCallId":"<the same id>","running":0}`. `running` is how many
   tools are still running after that event, so the client shows acting while the last tool event's `running`
@@ -189,6 +189,7 @@ The [workspace routes](../../apps/backend/src/core/now.ts) serve all clients:
 - `GET /now/events`: `workspace-ready` issues a connection `sessionId`; `workspace-command` and `workspace-cancel` carry work. Register and acknowledge with that session ID or get 409 once stale.
 - `POST /now/workspace/state`: flat `{sessionId,windows,contextPanelOpen,device?,frame?,view?}` (not a `snapshot` wrapper). Up to 32 windows, each with `viewId` and `title`. Device kind: `desktop`, `phone`, or `tablet`. Success 204; invalid 400. Unless a turn binds an origin, the newest snapshot selects the active client.
 - `POST /now/workspace/commands/:commandId/ack`: `{sessionId,applied,outcome?,reason?}` before `expiresAt`. Outcomes: `refused` or `error`; reason: 1–300 characters. Success or identical repeat 204; non-pending 404. Up to eight pending commands. IDs deduplicate by payload; targets are `active`, `desktop`, `phone` or `all`.
+- The iPhone never opens plain prose as a window: a `create` or `update` whose view is a `text` view of only sentences (no table, list, code block, picture or action) is acknowledged `refused` with the reason "Plain text is not shown as a window. Say it, or give it as the answer in Chat.", so PI says the text or gives it as its answer. A stored Chat block of that kind is shown as ordinary answer text and cannot be opened as a window.
 - A foreground iPhone advertises `appleMaps`, `appleMapsNearby` and `appleMapsNearest`. Receipts give match count, narration status, optional reason and origin (`precise_iphone` or `provided_address`). Nearby matches include `nearbyRadiusMeters`; a successful nearest lookup returns one match with `nearest: true`. Results stay in phone memory for five minutes; Refresh reruns the saved lookup. Attachment does not prove display.
 - With `preciseLocation`, `current-location` returns a `locationReceipt` with coordinates, accuracy in metres, observation time and optional address. Denied permission, reduced accuracy or a missing fresh fix returns unavailable.
 

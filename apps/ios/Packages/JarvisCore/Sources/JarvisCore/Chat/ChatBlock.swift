@@ -109,7 +109,14 @@ public struct ChatBlock: Equatable, Sendable, Identifiable {
 
     public var canOpenWindow: Bool {
         if case .unsupported = content { return false }
-        return true
+        return !isPlainProse
+    }
+
+    /// Only sentences (`GeneratedView.isPlainProse`): shown in full as an ordinary answer, never as a window. Also for
+    /// a transcript stored before this rule, so its text stays readable and nothing is lost.
+    public var isPlainProse: Bool {
+        if case .view(let view) = content { return view.isPlainProse }
+        return false
     }
 
     public init(

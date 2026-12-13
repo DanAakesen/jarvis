@@ -29,6 +29,34 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         )
     }
 
+    func testPlainProseNeverOpensAWindowButEveryStructuredViewStillDoes() throws {
+        // Dan: plain prose never opens a Voice or Chat window; the refusal tells Jarvis to say it or answer with it.
+        func create(_ renderer: String, _ data: String, actions: String = "") throws -> WorkspaceCommandInterpretation {
+            let json = """
+            {"version":1,"title":"Today","renderer":"\(renderer)","source":{"id":"now","status":"complete"},
+             "data":\(data)\(actions)}
+            """
+            let view = try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))
+            return WorkspaceCommandInterpreter.interpret(command("create", ["viewId": .string("today"), "view": view]))
+        }
+        let refusal = WorkspaceCommandInterpretation.refused(
+            reason: JarvisWorkspaceLocalization.string(.plainProse, language: .en))
+        XCTAssertEqual(try create("text", #"{"format":"plain","content":"Mild and dry.\nLight wind tonight."}"#), refusal)
+        XCTAssertEqual(try create("text", #"{"format":"markdown","content":"**Mild** and dry.\n\n- Light wind."}"#), refusal)
+
+        let structured = [
+            try create("text", #"{"format":"markdown","content":"| Hour | °C |\n|---|---|\n| 20 | -2 |"}"#),
+            try create("text", #"{"format":"markdown","content":"- Milk\n- Eggs"}"#),
+            try create("text", #"{"format":"markdown","content":"```\nlet a = 1\n```"}"#),
+            try create("text", #"{"format":"plain","content":"Mild."}"#,
+                       actions: #","actions":[{"type":"open-route","route":"/settings"}]"#),
+            try create("list", #"{"items":[{"title":"Passport"}]}"#),
+        ]
+        for interpretation in structured {
+            guard case .supported(.present) = interpretation else { return XCTFail("\(interpretation)") }
+        }
+    }
+
     func testArrangeWithoutAViewIsRefused() {
         guard case .refused = WorkspaceCommandInterpreter.interpret(command("arrange", ["viewIds": .array([])])) else {
             return XCTFail("expected a refusal")

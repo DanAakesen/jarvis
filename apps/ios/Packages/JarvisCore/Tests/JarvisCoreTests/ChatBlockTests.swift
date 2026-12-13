@@ -87,6 +87,23 @@ final class ChatBlockTests: XCTestCase {
         XCTAssertEqual(envelope.data.items.map(\.title), ["Passport"])
     }
 
+    func testAProseBlockIsAnOrdinaryAnswerAndNeverAWindowEvenInAnOlderTranscript() throws {
+        func block(_ renderer: String, _ data: String) throws -> ChatBlock {
+            try decode(ChatBlock.self, """
+            {"version":1,"id":"\(UUID().uuidString)","type":"view","title":"Today",
+             "source":{"label":"Jarvis","issuedAt":"2026-11-16T16:02:00Z"},"summary":"Mild and dry.",
+             "data":{"view":{"version":1,"title":"Today","renderer":"\(renderer)","source":{"id":"now","status":"complete"},
+                             "data":\(data)}}}
+            """)
+        }
+        let prose = try block("text", #"{"format":"plain","content":"Mild and dry. Light wind tonight."}"#)
+        XCTAssertTrue(prose.isPlainProse)
+        XCTAssertFalse(prose.canOpenWindow)
+        let list = try block("list", #"{"items":[{"title":"Passport"}]}"#)
+        XCTAssertFalse(list.isPlainProse)
+        XCTAssertTrue(list.canOpenWindow)
+    }
+
     private func mapsBlock(request: String? = nil, type: String = "view", status: String = "complete") throws -> ChatBlock {
         let query = request.map { ",\"request\":\($0)" } ?? ""
         return try decode(ChatBlock.self, """

@@ -180,7 +180,7 @@
 "voice.voiceStopped" = "Voice stopped";
 "voice.startVoiceAgain" = "Start voice again";
 "voice.disableVideo" = "Disable video";
-"voice.acting" = "Acting";
+"voice.acting" = "Working";
 "voice.cameraStarting" = "Starting the camera";
 "voice.cameraNotAllowed" = "Jarvis cannot use the camera";
 "voice.cameraNotAllowedBody" = "Allow the camera for Jarvis in Settings, then come back.";

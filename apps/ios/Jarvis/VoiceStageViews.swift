@@ -46,6 +46,8 @@ struct VoiceStateLine: View {
     var isWaiting = false
     /// The looping icon for the state (listening, thinking, speaking, connecting); nil keeps the plain dot.
     var live: JarvisLiveIcon.Kind?
+    /// A tool runs: the moving wrench of a running tool in Chat stands in for the state's icon.
+    var isWorking = false
     var isAnimated = true
 
     @Environment(\.jarvisDesign) private var design
@@ -61,7 +63,9 @@ struct VoiceStateLine: View {
 
     var body: some View {
         HStack(spacing: VoiceDesign.stateGap) {
-            if let live {
+            if isWorking {
+                JarvisToolActivityIcon(kind: .generic, status: .running)
+            } else if let live {
                 JarvisLiveIcon(kind: live, size: VoiceDesign.stateLiveIcon, isAnimated: isAnimated)
             } else {
                 Circle()

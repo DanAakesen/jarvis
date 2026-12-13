@@ -12,9 +12,17 @@ struct VoiceContentSlot: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var isExpanded: Bool
+    /// The height a single short window needs (its content and the Close row), so the stage closes up around it;
+    /// nil when the window fills its slot (expanded, several windows, or content that scrolls).
+    @Binding var contentHeight: CGFloat?
     @State private var summaryHeight: CGFloat?
 
     private var hasVisuals: Bool { runtime.voiceVisuals?.selectedID != nil }
+
+    private var neededHeight: CGFloat? {
+        guard hasVisuals, !isExpanded, let summaryHeight else { return nil }
+        return summaryHeight + VoiceDesign.pagerHeight
+    }
 
     var body: some View {
         Group {
@@ -23,13 +31,13 @@ struct VoiceContentSlot: View {
                     setExpanded(!isExpanded)
                 }
                 // A single short text result leaves room for captions above the panel.
-                .frame(height: isExpanded ? maximumHeight
-                       : min(maximumHeight, summaryHeight.map { $0 + VoiceDesign.pagerHeight } ?? maximumHeight))
+                .frame(height: isExpanded ? maximumHeight : min(maximumHeight, neededHeight ?? maximumHeight))
                 .onPreferenceChange(VoiceSummaryHeight.self) { summaryHeight = $0 }
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
         .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: hasVisuals)
+        .onChange(of: neededHeight, initial: true) { _, height in contentHeight = height }
         .onChange(of: hasVisuals, initial: true) { _, visible in
             isPresent = visible
             if !visible { setExpanded(false) }

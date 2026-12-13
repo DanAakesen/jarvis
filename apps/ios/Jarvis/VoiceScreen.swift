@@ -39,6 +39,10 @@ struct VoiceScreenView: View {
     /// The control row's measured block (its gap above, the row and its margin to the bottom safe area), so the
     /// stage, captions included, ends above it at any text size (#2436).
     @State private var controlsBlock: CGFloat?
+    /// The height a short window needs, so the stage closes up around it; nil while a window fills its slot.
+    @State private var windowContentHeight: CGFloat?
+    /// The state line as laid out, taller at large text, so the window under it never overlaps it.
+    @State private var stateLineHeight: CGFloat?
 
     var body: some View {
         GeometryReader { geometry in
@@ -162,13 +166,17 @@ struct VoiceScreenView: View {
         model.isCaptionsEnabled && !isError && !expandedWindow
     }
 
-    /// The stage uses the height down to the controls, so a tall phone shows no empty band above them.
+    /// The stage uses the height down to the controls, so a tall phone shows no empty band above them, and closes up
+    /// around a short window instead of leaving a gap under it. The camera and photo windows fill their slot.
     private func stageLayout(size: CGSize, insets: EdgeInsets) -> VoiceStageLayout {
-        .fitting(
-            hasWindow: windowPresent || showsVideoWindow || photoWindowData != nil,
+        let fillsSlot = showsVideoWindow || photoWindowData != nil
+        return .fitting(
+            hasWindow: windowPresent || fillsSlot,
             captionsVisible: model.isCaptionsEnabled,
             availableHeight: Double(size.height - controlsTopClearance(insets: insets) - VoiceDesign.columnTopInset),
-            maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset)
+            maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset),
+            windowContentHeight: windowPresent && !fillsSlot ? windowContentHeight.map(Double.init) : nil,
+            stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight
         )
     }
 
@@ -258,10 +266,10 @@ struct VoiceScreenView: View {
         case .listening:
             if !model.isAudioReady { return voice(.openingMicrophone) }
             if model.isMuted { return voice(.microphoneMuted) }
-            return voice(model.isRunningTool ? .acting : .listening)
-        case .thinking: return voice(model.isRunningTool ? .acting : .thinking)
-        // Speaking keeps priority over a running tool, on the orb and in the words.
-        case .speaking: return voice(.speaking)
+            return voice(model.showsWorking ? .acting : .listening)
+        case .thinking: return voice(model.showsWorking ? .acting : .thinking)
+        // The orb follows the speech, but the words say Working while a tool still runs, so the work is seen (#2498).
+        case .speaking: return voice(model.showsWorking ? .acting : .speaking)
         case .reconnecting: return voice(.reconnecting) + "…"
         case .failed: return voice(.voiceStopped)
         case .ended: return voice(.ended)
@@ -276,6 +284,7 @@ struct VoiceScreenView: View {
     private var stateTone: VoiceTone {
         if isError { return .critical }
         if isReconnecting || (model.voiceState == .listening && model.isMuted) { return .caution }
+        if model.showsWorking { return .accent }
         switch model.voiceState {
         case .thinking, .speaking: return .accent
         default: return .neutral
@@ -345,11 +354,13 @@ struct VoiceScreenView: View {
                     cameraNote: model.isCameraEnabled || model.isCameraStarting
                         ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
                     tone: stateTone,
-                    isWaiting: !fixtureMode && model.voiceState == .thinking,
+                    isWaiting: !fixtureMode && (model.voiceState == .thinking || model.showsWorking),
                     live: isError ? nil : JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
                                                                    isMuted: model.isMuted),
+                    isWorking: !isError && model.showsWorking,
                     isAnimated: !fixtureMode
                 )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stateLineHeight = $0 }
                 .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
                 .contentShape(Rectangle())
                 .gesture(minimizeGesture)
@@ -425,13 +436,15 @@ struct VoiceScreenView: View {
                     language: language,
                     maximumHeight: maximum,
                     isPresent: $windowPresent,
-                    isExpanded: $expandedWindow
+                    isExpanded: $expandedWindow,
+                    contentHeight: $windowContentHeight
                 )
                 Spacer(minLength: 0)
             }
             .padding(.top, expandedWindow ? 0 : CGFloat(layout.windowTop))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .jarvisAnimation(VoiceScreenMetrics.panelMotion, value: expandedWindow)
+            .jarvisAnimation(VoiceDesign.stageAnimation, value: layout)
         }
     }
 
@@ -787,8 +800,10 @@ struct VoiceMiniBar: View {
     private var stateLine: some View {
         let palette = design.palette
         return HStack(spacing: VoiceDesign.miniStateGap) {
-            if let kind = JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
-                                                     isMuted: model.isMuted) {
+            if model.showsWorking {
+                JarvisToolActivityIcon(kind: .generic, status: .running)
+            } else if let kind = JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
+                                                            isMuted: model.isMuted) {
                 JarvisLiveIcon(kind: kind, size: VoiceDesign.miniLiveIcon, isAnimated: !model.isPreview)
             } else {
                 Circle().fill(model.isMuted ? palette.caution : palette.inkFaint)

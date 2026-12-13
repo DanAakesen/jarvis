@@ -55,6 +55,11 @@ public enum WorkspaceCommandInterpreter {
             }
             do {
                 let view = try decoder.decode(GeneratedView.self, from: JSONEncoder().encode(value))
+                // Dan: plain prose never opens a window, in Voice or Chat. The refusal tells Jarvis to say it or give it
+                // as an ordinary answer instead, so nothing is lost and nothing is shown twice.
+                if view.isPlainProse {
+                    return .refused(reason: JarvisWorkspaceLocalization.string(.plainProse, language: language))
+                }
                 return .supported(.present(viewId: viewId, view: view))
             } catch {
                 return .error(reason: JarvisWorkspaceLocalization.string(.validationFailed, language: language))

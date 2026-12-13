@@ -126,11 +126,7 @@ final class JarvisDraftStoreTests: XCTestCase {
     func testARefusedDraftStaysHeldThroughAReopenAndIsSentOnlyOnceEditedOrRetried() async throws {
         // #2530: the server refused a note's text. The draft keeps the refused text, so a page that opens it again, a
         // restart and the background resend all leave it alone; an edit sends it once, with its photo once.
-        let refusedText = "# A
-
-Refused text
-
-![[photo.jpg]]"
+        let refusedText = "# A\n\nRefused text\n\n![[photo.jpg]]"
         let store = JarvisDraftStore(directory: directory, account: "a")
         try store.write(try noteRecord(refusedText))
         let server = FakeNotesServer(note: VaultNote(path: "Inbox/a.md", content: "old", sha: "v1", url: ""))

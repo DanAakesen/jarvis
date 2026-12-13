@@ -19,6 +19,21 @@ final class VoiceOrbPresentationTests: XCTestCase {
         XCTAssertEqual(VoiceOrbPresentation.orbState(for: .listening, isHidden: true), .off)
     }
 
+    func testTheStateLineSaysWorkingWhileAToolRunsAlsoOnceJarvisSpeaks() {
+        // #2498 test 11: the workspace step ran while Jarvis said it was pulling the weather up.
+        func working(_ state: VoiceSessionState, tool: Bool = true, ready: Bool = true, muted: Bool = false) -> Bool {
+            VoiceOrbPresentation.showsWorking(state, isRunningTool: tool, isAudioReady: ready, isMuted: muted)
+        }
+        XCTAssertTrue(working(.speaking))
+        XCTAssertTrue(working(.thinking))
+        XCTAssertTrue(working(.listening))
+        XCTAssertFalse(working(.speaking, tool: false))
+        XCTAssertFalse(working(.listening, muted: true))
+        XCTAssertFalse(working(.listening, ready: false))
+        let stopped: [VoiceSessionState] = [.idle, .connecting, .reconnecting(attempt: 1), .failed, .ended]
+        for state in stopped { XCTAssertFalse(working(state), "\(state)") }
+    }
+
     func testTheOrbFollowsPlaybackWhileSpeakingAndTheMicrophoneWhileListening() {
         XCTAssertEqual(VoiceOrbPresentation.audioLevel(for: .speaking, isMuted: false, playback: 0.4, capture: 0.9), 0.4)
         XCTAssertEqual(VoiceOrbPresentation.audioLevel(for: .listening, isMuted: false, playback: 0.4, capture: 0.9), 0.9)
@@ -62,6 +77,44 @@ final class VoiceOrbPresentationTests: XCTestCase {
         let columnTop = behind.orbDiameter + behind.orbBottomMargin + VoiceStageLayout.columnGap
             + VoiceStageLayout.stateHeight + VoiceStageLayout.columnGap + VoiceStageLayout.columnTopInset
         XCTAssertGreaterThanOrEqual(columnTop, behind.windowTop + behind.windowHeight)
+    }
+
+    func testAShortWindowClosesTheStageUpAroundItInsteadOfLeavingAGap() {
+        let tall = 700.0, widest = 361.0, content = 150.0
+        // Captions off: the window keeps its height, the orb above takes the room up to its size without a window,
+        // and what is left is the same above the orb and below the window.
+        let base = VoiceStageLayout.make(hasWindow: true, captionsVisible: false)
+        let off = VoiceStageLayout.fitting(hasWindow: true, captionsVisible: false, availableHeight: tall,
+                                           maximumOrbDiameter: widest, windowContentHeight: content)
+        XCTAssertEqual(off.windowHeight, content)
+        XCTAssertEqual(off.orbDiameter, VoiceStageLayout.make(hasWindow: false, captionsVisible: false).orbDiameter)
+        let below = tall + VoiceStageLayout.columnTopInset - off.windowTop - off.windowHeight
+        XCTAssertEqual(below, off.orbTopMargin - base.orbTopMargin, accuracy: 0.001)
+        // The window still starts as far under the state line as drawn.
+        let stateBottom = VoiceStageLayout.columnTopInset + off.orbTopMargin + off.orbDiameter + off.orbBottomMargin
+            + VoiceStageLayout.columnGap + VoiceStageLayout.stateHeight
+        let drawnGap = base.windowTop - (VoiceStageLayout.columnTopInset + base.orbTopMargin + base.orbDiameter
+            + base.orbBottomMargin + VoiceStageLayout.columnGap + VoiceStageLayout.stateHeight)
+        XCTAssertEqual(off.windowTop - stateBottom, drawnGap, accuracy: 0.001)
+
+        // Captions on: the state line and captions follow right under the window; the dimmed orb fits behind it.
+        let on = VoiceStageLayout.fitting(hasWindow: true, captionsVisible: true, availableHeight: tall,
+                                          maximumOrbDiameter: widest, windowContentHeight: 200)
+        XCTAssertEqual(on.windowHeight, 200)
+        XCTAssertEqual(VoiceStageLayout.columnTopInset + on.orbTopMargin + on.orbDiameter + on.orbBottomMargin,
+                       on.windowTop + on.windowHeight, accuracy: 0.001)
+
+        // Content taller than the slot fills it as before, and a taller state line (large text) moves the window down.
+        XCTAssertEqual(
+            VoiceStageLayout.fitting(hasWindow: true, captionsVisible: false, availableHeight: tall,
+                                     maximumOrbDiameter: widest, windowContentHeight: 2_000),
+            VoiceStageLayout.fitting(hasWindow: true, captionsVisible: false, availableHeight: tall,
+                                     maximumOrbDiameter: widest)
+        )
+        let large = VoiceStageLayout.fitting(hasWindow: true, captionsVisible: false, availableHeight: tall,
+                                             maximumOrbDiameter: widest, stateLineHeight: 44)
+        XCTAssertEqual(large.windowTop, base.windowTop + 24)
+        XCTAssertEqual(large.windowTop + large.windowHeight, tall + VoiceStageLayout.columnTopInset, accuracy: 0.001)
     }
 
     func testAPhoneAsShortAsTheDesignKeepsTheDesignSizes() {
