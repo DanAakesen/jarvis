@@ -15,8 +15,59 @@ export interface BudgetSnapshot {
   currency: string;
 }
 
+/** A check that read nothing to compare: the budget does not cover today, or Azure has posted no cost this month yet. */
+export type BudgetSkip = 'outside_budget_period' | 'no_costs';
+
 export interface BudgetReader {
-  read(signal: AbortSignal, at: Date): Promise<BudgetSnapshot | null>;
+  read(signal: AbortSignal, at: Date): Promise<BudgetSnapshot | BudgetSkip>;
+}
+
+/**
+ * Which step of the budget check failed, as a fixed code for the log (#2518). Never Azure's text, an amount, a currency
+ * or an identifier. `token`: no identity token. `budget_*`: reading or understanding the budget resource. `cost_*`: the
+ * month-to-date cost query, its answer, a paged answer or a missing column. `unexpected_*`: a cost row whose UTC usage
+ * date is outside this month, whose currency is not the budget's, or whose amount is not a number. `alert_record`:
+ * saving the reached threshold.
+ */
+export const budgetCheckFailures = [
+  'token', 'budget_read', 'budget_response', 'budget_unsupported', 'budget_period', 'budget_amount',
+  'cost_query', 'cost_response', 'cost_paged', 'cost_columns',
+  'unexpected_date', 'unexpected_currency', 'unexpected_amount', 'alert_record',
+] as const;
+export type BudgetCheckFailure = typeof budgetCheckFailures[number];
+
+/** How a check that worked ended, for the log; no amounts. */
+export const budgetCheckOutcomes = [
+  'outside_budget_period', 'no_costs', 'below_threshold', 'alert_recorded', 'alert_already_recorded', 'month_changed',
+] as const;
+export type BudgetCheckOutcome = typeof budgetCheckOutcomes[number];
+
+/**
+ * A failed step. An HTTP refusal carries kind `http` and its status; a thrown cause (timeout, transport, identity) is kept
+ * as `cause` so the log can report its kind.
+ */
+export class BudgetCheckError extends Error {
+  readonly reason: BudgetCheckFailure;
+  readonly kind?: 'http';
+  readonly statusCode?: number;
+
+  constructor(reason: BudgetCheckFailure, options: { statusCode?: number; cause?: unknown } = {}) {
+    super('Azure budget check failed: ' + reason, options.cause === undefined ? undefined : { cause: options.cause });
+    this.name = 'BudgetCheckError';
+    this.reason = reason;
+    if (options.statusCode !== undefined) {
+      this.kind = 'http';
+      this.statusCode = options.statusCode;
+    }
+  }
+}
+
+async function step<T>(reason: BudgetCheckFailure, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    throw error instanceof BudgetCheckError ? error : new BudgetCheckError(reason, { cause: error });
+  }
 }
 
 interface ArmBudgetReaderOptions {
@@ -76,63 +127,67 @@ export function createArmBudgetReader({
     async read(signal, at) {
       const timeout = AbortSignal.timeout(requestTimeoutMs);
       const boundedSignal = AbortSignal.any([signal, timeout]);
-      const token = await getToken(armScope, boundedSignal);
-      if (!token.trim() || /[\r\n]/u.test(token)) throw new Error('Azure budget identity token unavailable');
-      const response = await fetcher(url, {
+      const token = await step('token', () => getToken(armScope, boundedSignal));
+      if (!token.trim() || /[\r\n]/u.test(token)) throw new BudgetCheckError('token');
+      const response = await step('budget_read', () => fetcher(url, {
         headers: { Authorization: ['Bear', 'er'].join('') + ' ' + token, Accept: 'application/json' },
         redirect: 'error',
         signal: boundedSignal,
-      });
+      }));
       if (response.redirected || !response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        throw Object.assign(new Error('Azure budget request failed'), { kind: 'http', statusCode: response.status });
+        throw new BudgetCheckError('budget_read', { statusCode: response.status });
       }
-      const result = await readJson(response);
-      if (!object(result) || !object(result.properties)) throw new Error('Azure budget response was incomplete');
+      const result = await step('budget_response', () => readJson(response));
+      if (!object(result) || !object(result.properties)) throw new BudgetCheckError('budget_response');
       const properties = result.properties;
       if (properties.timeGrain !== 'Monthly' || properties.category !== 'Cost' || !object(properties.timePeriod)) {
-        throw new Error('Azure budget period was unsupported');
+        throw new BudgetCheckError('budget_unsupported');
       }
       const start = Date.parse(String(properties.timePeriod.startDate));
       const end = properties.timePeriod.endDate == null ? Infinity : Date.parse(String(properties.timePeriod.endDate));
       if (!Number.isFinite(start) || Number.isNaN(end) || end < start || !Number.isFinite(at.getTime())) {
-        throw new Error('Azure budget period was invalid');
+        throw new BudgetCheckError('budget_period');
       }
-      if (at.getTime() < start || at.getTime() > end) return null;
+      if (at.getTime() < start || at.getTime() > end) return 'outside_budget_period';
       const currency = object(properties.currentSpend) ? properties.currentSpend.unit : undefined;
       const amount = properties.amount;
       if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0 ||
           typeof currency !== 'string' || !/^[A-Z]{3}$/u.test(currency)) {
-        throw new Error('Azure budget amount or currency unavailable');
+        throw new BudgetCheckError('budget_amount');
       }
       const month = at.toISOString().slice(0, 7);
       const from = month + '-01T00:00:00Z';
       const scope = resourceId.slice(0, resourceId.toLowerCase().indexOf('/providers/'));
-      const costs = await queryAzureActualCost(scope, from, at.toISOString(), token, fetcher, boundedSignal,
-        'Daily', object(properties.filter) ? properties.filter : undefined);
-      if (costs.status === 204) return null;
+      const costs = await step('cost_query', () => queryAzureActualCost(scope, from, at.toISOString(), token, fetcher,
+        boundedSignal, 'Daily', object(properties.filter) ? properties.filter : undefined));
+      if (costs.status === 204) return 'no_costs';
       if (!costs.ok || costs.redirected) {
-        await costs.body?.cancel();
-        throw new Error('Azure month-to-date costs unavailable: ' + costs.status);
+        await costs.body?.cancel().catch(() => undefined);
+        throw new BudgetCheckError('cost_query', { statusCode: costs.status });
       }
-      const resultRows = await readJson(costs);
+      const resultRows = await step('cost_response', () => readJson(costs));
       const data = object(resultRows) ? resultRows.properties : null;
-      if (!object(data) || data.nextLink || !Array.isArray(data.rows) || !Array.isArray(data.columns)) {
-        throw new Error('Incomplete month-to-date costs');
+      if (!object(data) || !Array.isArray(data.rows) || !Array.isArray(data.columns)) {
+        throw new BudgetCheckError('cost_response');
       }
-      if (!data.rows.length) return null;
+      if (data.nextLink) throw new BudgetCheckError('cost_paged');
+      if (!data.rows.length) return 'no_costs';
       const names = data.columns.map(column => object(column) ? column.name : null);
       const cost = names.findIndex(name => typeof name === 'string' && /^(PreTaxCost|Cost|totalCost|CostInBillingCurrency)$/iu.test(name));
       const day = names.indexOf('UsageDate');
       const unit = names.indexOf('Currency');
+      if (cost < 0 || day < 0 || unit < 0) throw new BudgetCheckError('cost_columns');
       const firstDay = Number(month.replace('-', '') + '01');
       const lastDay = Number(at.toISOString().slice(0, 10).replaceAll('-', ''));
       let currentSpend = 0;
       for (const row of data.rows) {
-        if (!Array.isArray(row) || !Number.isInteger(row[day]) || row[day] < firstDay || row[day] > lastDay ||
-            row[unit] !== currency || typeof row[cost] !== 'number' || !Number.isFinite(row[cost])) {
-          throw new Error('Unexpected date, currency or amount in month-to-date costs');
+        if (!Array.isArray(row)) throw new BudgetCheckError('cost_response');
+        if (!Number.isInteger(row[day]) || row[day] < firstDay || row[day] > lastDay) {
+          throw new BudgetCheckError('unexpected_date');
         }
+        if (row[unit] !== currency) throw new BudgetCheckError('unexpected_currency');
+        if (typeof row[cost] !== 'number' || !Number.isFinite(row[cost])) throw new BudgetCheckError('unexpected_amount');
         currentSpend += row[cost];
       }
       return { amount, month, currency, currentSpend };
@@ -145,10 +200,12 @@ export async function recordBudgetThresholdIfReached(
   alerts: AlertActivityStore,
   signal: AbortSignal,
   now: () => Date = () => new Date(),
-): Promise<boolean> {
+): Promise<BudgetCheckOutcome> {
   const current = now();
   const budget = await reader.read(signal, current);
-  if (!budget || budget.month !== now().toISOString().slice(0, 7) || budget.currentSpend / budget.amount < 0.8) return false;
+  if (typeof budget === 'string') return budget;
+  if (budget.month !== now().toISOString().slice(0, 7)) return 'month_changed';
+  if (budget.currentSpend / budget.amount < 0.8) return 'below_threshold';
   const monthLabel = new Intl.DateTimeFormat('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' }).format(current);
   const spend = new Intl.NumberFormat('en-GB', { maximumFractionDigits: 2 }).format(budget.currentSpend);
   const alert: ActivityAlert = {
@@ -157,13 +214,14 @@ export async function recordBudgetThresholdIfReached(
     title: `${monthLabel} Azure budget · ${budget.currency} ${spend} of ${budget.amount} (80% reached)`,
     link: null,
   };
-  return alerts.record(alert);
+  return await step('alert_record', () => alerts.record(alert)) ? 'alert_recorded' : 'alert_already_recorded';
 }
 
 export function startBudgetAlertMonitor(
   reader: BudgetReader,
   alerts: AlertActivityStore,
   onError: (error: unknown) => void,
+  onChecked: (outcome: BudgetCheckOutcome) => void,
   intervalMs = 6 * 60 * 60_000,
 ): () => Promise<void> {
   let stopped = false;
@@ -175,7 +233,7 @@ export function startBudgetAlertMonitor(
     controller = new AbortController();
     const activeController = controller;
     running = recordBudgetThresholdIfReached(reader, alerts, activeController.signal)
-      .then(() => undefined)
+      .then(outcome => { if (!activeController.signal.aborted) onChecked(outcome); })
       .catch((error: unknown) => { if (!activeController.signal.aborted) onError(error); })
       .finally(() => {
         if (controller === activeController) controller = undefined;
