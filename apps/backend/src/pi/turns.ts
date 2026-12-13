@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { calendarDiscovery, type CalendarDiscovery } from '../proactive/sources/calendar-reader.js';
 import type { RemoteMcpStatus } from './remote-mcp.js';
 import type { PiActivationType } from './situation.js';
 import type { PiProactiveEvidence } from './store.js';
@@ -135,6 +136,8 @@ export interface PiActionRun {
 export type PiReplayCheck = 'on' | 'no_id' | 'id_reused';
 
 export interface PiTurnGrant {
+  readonly calendarDiscovery: CalendarDiscovery;
+  chatTravel?: import('../core/chat-travel.js').ChatTravel;
   readonly turn: string;
   readonly ownerObjectId: string;
   readonly sessionId: string;
@@ -185,12 +188,12 @@ export interface PiTurnGrant {
   readonly identities: { readonly asked: Map<string, string>; reused: boolean };
   /** Successful chat pushes from message_dan, recorded by the wake itself. */
   readonly pushes: { count: number };
-  /** MCP requests the model made in this turn, counted when a request ENTERS the server (results are written only after a tool returns). */
-  readonly requests: { count: number };
+  /** MCP requests entered and replies ready, including discovery, replays and refusals that produce no tool result. */
+  readonly requests: { count: number; completed: number };
 }
 
 export interface PiTurnRegistry {
-  open(input: Omit<PiTurnGrant, 'turn' | 'discovered' | 'results' | 'receipts' | 'remote' | 'azure' | 'actions' | 'actionRuns' | 'remoteTools' | 'identities' | 'pushes' | 'requests'>): PiTurnGrant;
+  open(input: Omit<PiTurnGrant, 'calendarDiscovery' | 'turn' | 'discovered' | 'results' | 'receipts' | 'remote' | 'azure' | 'actions' | 'actionRuns' | 'remoteTools' | 'identities' | 'pushes' | 'requests'>): PiTurnGrant;
   resolve(turn: unknown): PiTurnGrant | undefined;
   resolveActivation(id: unknown): PiTurnGrant | undefined;
   /** The live grant of a brain wake, by run id. Brain-only tools prove they run inside a real wake with it. */
@@ -224,10 +227,10 @@ export function createPiTurnRegistry(): PiTurnRegistry {
       if (grants.size >= maxOpenTurns) throw new Error('Too many open PI turns');
       const turn = `jt-${randomBytes(16).toString('base64url')}`;
       const grant: PiTurnGrant = {
-        ...input, turn, discovered: new Set(), results: [], receipts: [], remote: { unverified: 0 },
+        ...input, turn, calendarDiscovery: calendarDiscovery.getStore() ?? {}, discovered: new Set(), results: [], receipts: [], remote: { unverified: 0 },
         azure: { catalogue: 'not_searched', attempts: 0, undiscoveredRefusals: 0 },
         actions: { count: 0 }, actionRuns: [], remoteTools: new Map(), identities: { asked: new Map(), reused: false },
-        pushes: { count: 0 }, requests: { count: 0 },
+        pushes: { count: 0 }, requests: { count: 0, completed: 0 },
       };
       grants.set(turn, grant);
       return grant;

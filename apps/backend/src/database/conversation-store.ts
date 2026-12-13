@@ -505,6 +505,9 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       if (Array.isArray(input.evidence) && input.evidence.some(entry => entry.label.length > 400)) {
         throw new TypeError('Invalid proactive evidence label');
       }
+      // pi_message.run_id is char(36). SQL Server refuses a longer parameter as a malformed request, which says nothing about the
+      // cause (#2527), so the store names it before any SQL runs.
+      if (input.runId.length < 1 || input.runId.length > 36) throw new TypeError('Invalid proactive run id');
       const delivery = input.replyNotification;
       if (delivery &&
           (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
@@ -584,7 +587,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           WHERE receipt.owner_object_id = @owner
             AND receipt.run_id = @run AND receipt.text_hash = @hash;
 
-          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%' AND action_receipt = 0 THEN 1 END) AS sent_today,
+          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%'
+            AND run_id NOT LIKE N'legacy-tasks:%' AND action_receipt = 0 THEN 1 END) AS sent_today,
             MAX(CASE WHEN text_hash = @hash THEN 1 ELSE 0 END) AS duplicate_today
           FROM dbo.pi_message
           WHERE owner_object_id = @owner AND at >= @dayStart;

@@ -92,9 +92,7 @@ See [Azure pricing](https://azure.microsoft.com/en-us/pricing/details/azure-open
 for public rates. Account pricing and the context-tier billing threshold are not
 verified here.
 
-The `codexToolModel` parameter sets `JARVIS_CODEX_TOOL_MODEL` for research tools
-whose model is not supplied by settings. Its default is `gpt-6.2-sol`. For image
-generation, the backend reads the global **Image prompts** role on every request.
+For image generation, the backend reads the global **Image prompts** role on every request.
 It defaults to `gpt-6-luna`. Codex selects the image rendering model separately.
 
 Foundry resource names use the 14-digit UTC timestamp (`yyyyMMddHHmmss`) in
@@ -275,7 +273,7 @@ Leaving the variable unset or `false` removes the references and keeps Maps iPho
 
 ## Web search setup
 
-The `search_web` tool looks things up through Tavily. The deploy always adds one Key Vault reference, the secret `tavily-api-key`, to the backend as `TAVILY_API_KEY` (the reference is unconditional, so **the secret must exist in the vault before you deploy**, or the deploy fails). Store it from a protected file with `az keyvault secret set --vault-name <vault> --name tavily-api-key --file <file> --output none`, then delete the file. An empty or invalid key does not stop the backend: it starts and `search_web` reports that search is unavailable. Jarvis stops calling Tavily once it has used 800 provider credits in a UTC month or 100 in a UTC day (a basic search costs one credit; the free Tavily plan gives 1,000 a month); change the limits with the optional environment variables `JARVIS_WEB_SEARCH_MONTHLY_CREDIT_CAP` and `JARVIS_WEB_SEARCH_DAILY_CREDIT_CAP`. To rotate, write the new key to `tavily-api-key` and restart the backend revision.
+The `search_web` tool looks things up through Tavily. The deploy always adds one Key Vault reference, the secret `tavily-api-key`, to the backend as `TAVILY_API_KEY` (the reference is unconditional, so **the secret must exist in the vault before you deploy**, or the deploy fails). Store it from a protected file with `az keyvault secret set --vault-name <vault> --name tavily-api-key --file <file> --output none`, then delete the file. An empty or invalid key does not stop the backend: it starts and `search_web` reports that search is unavailable. Jarvis stops calling Tavily once it has used 2,000 provider credits in a UTC month or 150 in a UTC day (a basic search costs one credit; pay-as-you-go applies after Tavily's 1,000 free monthly credits); change the limits with the optional environment variables `JARVIS_WEB_SEARCH_MONTHLY_CREDIT_CAP` and `JARVIS_WEB_SEARCH_DAILY_CREDIT_CAP`. To rotate, write the new key to `tavily-api-key` and restart the backend revision.
 
 ## Azure access through PI
 

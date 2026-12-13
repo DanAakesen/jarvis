@@ -1,5 +1,12 @@
 import {isAppleMapsQuery} from '@jarvis/contracts';
+import { EventEmitter, once } from 'node:events';
 import type {FastifyInstance} from 'fastify';
+
+declare module 'fastify' {
+  interface FastifyInstance {
+    mapTravelSeconds(lookupId: string, signal?: AbortSignal, destination?: string): Promise<(number | undefined)[] | undefined>;
+  }
+}
 
 export interface SharedMapPlace {
   name:string;
@@ -33,6 +40,19 @@ const cardSchema={
 
 export function registerMapHandoff(app:FastifyInstance){
   const records=new Map<string,{card:SharedMapCard;timer:NodeJS.Timeout}>();
+  const ready = new EventEmitter();
+  // The phone acknowledges first, then renders and uploads the preview. Older phones may never upload.
+  app.decorate('mapTravelSeconds', async (lookupId: string, signal?: AbortSignal, destination?: string) => {
+    const key = app.ownerObjectId + '/' + lookupId;
+    if (signal && !records.has(key)) {
+      try { await once(ready, key, { signal: AbortSignal.any([signal, AbortSignal.timeout(3_000)]) }); }
+      catch { signal.throwIfAborted(); return undefined; }
+    }
+    const card = records.get(key)?.card;
+    if (!card || card.expiresAt <= Date.now()) return undefined;
+    return card.places.map(place => !destination || [place.name, place.address].some(text =>
+      text.trim().toLowerCase() === destination.toLowerCase()) ? place.travelSeconds : undefined);
+  });
   function expire(key:string){
     const entry=records.get(key);
     if(entry)clearTimeout(entry.timer);
@@ -73,6 +93,7 @@ export function registerMapHandoff(app:FastifyInstance){
     const timer=setTimeout(()=>expire(key),deadline-now);
     timer.unref();
     records.set(key,{card:{...card,expiresAt:deadline},timer});
+    ready.emit(key);
     app.workspaceCommands.mapReady(owner,lookupId);
     return reply.code(204).send();
   });

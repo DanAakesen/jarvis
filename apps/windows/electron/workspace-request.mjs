@@ -127,7 +127,12 @@ export function workspaceRequest(operation, input={}) {
         {method:"POST",path:"/proactive/items/"+input.id+"/conversation"};
     case "findingFeedback":
       if(!uuid.test(input.id)||!["seen","useful","wrong","dismiss","snooze","fewer","undo_fewer"].includes(input.action))throw Error("Invalid feedback.");
-      return {method:"POST",path:"/proactive/items/"+input.id+"/feedback",body:{action:input.action,...(input.action==="snooze"?{snoozeUntil:input.snoozeUntil}:{})}};
+      if(input.action==="snooze"){
+        if(input.preset==="tomorrow"&&input.snoozeUntil===undefined)return {method:"POST",path:"/proactive/items/"+input.id+"/feedback",body:{action:"snooze",preset:"tomorrow"}};
+        if(typeof input.snoozeUntil==="string"&&input.preset===undefined)return {method:"POST",path:"/proactive/items/"+input.id+"/feedback",body:{action:"snooze",snoozeUntil:input.snoozeUntil}};
+        throw Error("Invalid snooze.");
+      }
+      return {method:"POST",path:"/proactive/items/"+input.id+"/feedback",body:{action:input.action}};
     case "runProactive":return {method:"POST",path:"/proactive/runs"};
     case "inboxItems": {
       if(input.scope!==undefined&&!['work','personal'].includes(input.scope))throw new Error("Invalid inbox scope.");

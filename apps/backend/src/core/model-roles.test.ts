@@ -13,7 +13,6 @@ describe('model roles across providers', () => {
     expect(roles.chat.model).toBe('gpt-6.1-terra');
     expect(roles.vision.model).toBe('gpt-6.1-terra');
     expect(roles.image.model).toBe('gpt-6-luna');
-    expect(roles.research.model).toBe('gpt-6.2-sol');
     expect(codex.model).toBe(roles.codex.model);
     expect(roles.copilot.model).toBe('gpt-6.2-sol');
     expect(validateSettingsPatch({ roles: { copilot: { model: 'default' } } })?.roles?.copilot?.model).toBe('gpt-6.2-sol');
@@ -22,7 +21,6 @@ describe('model roles across providers', () => {
     expect(validateSettingsPatch({ codex: { model: 'default' } })?.codex?.model).toBe('gpt-6.2-sol');
     expect(validateSettingsPatch({ roles: { codex: { model: 'default' } } })?.roles?.codex?.model).toBe('gpt-6.2-sol');
     expect(roles.codex.model).toBe('gpt-6.2-sol');
-    expect(modelsForRole(empty, 'research')).toContain('gpt-6.2-sol');
     expect(modelsForRole(empty, 'image')).toContain('gpt-6-luna');
     expect(modelsForRole(empty, 'vision')).toEqual([]);
     expect(chooseApprovalModel(empty, routineModel)).toBeUndefined();
@@ -43,7 +41,7 @@ describe('model roles across providers', () => {
 
   it('offers a priced Terra for vision and excludes retired models and task-only Astra from defaults', () => {
     expect(modelsForRole(catalogue, 'vision')).toContain(defaultRoleModels.vision);
-    for (const role of ['research', 'image', 'codex', 'copilot'] as const) {
+    for (const role of ['image', 'codex', 'copilot'] as const) {
       const options = modelsForRole(catalogue, role);
       expect(options).not.toContain('gpt-6.2-astra');
       expect(options).not.toContain('gpt-6.1-sol');

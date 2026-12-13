@@ -264,7 +264,6 @@ export const defaultRoleModels: Readonly<Record<ModelRole, string>> = Object.fre
   chat: 'gpt-6.1-terra',
   vision: 'gpt-6.1-terra',
   image: 'gpt-6-luna',
-  research: 'gpt-6.2-sol',
   voice: 'gpt-live-1',
   embedding: 'text-embedding-3-small',
   codex: 'gpt-6.2-sol',
@@ -301,7 +300,7 @@ const roleCapabilities: Partial<Record<ModelRole, readonly ModelCapability[]>> =
 };
 
 export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): string[] {
-  if (role === 'codex' || role === 'research' || role === 'image') return [...codexModels];
+  if (role === 'codex' || role === 'image') return [...codexModels];
   if (role === 'copilot') return [...copilotModels];
   if (role === 'voice') {
     return gptLiveModels.filter((model) =>
@@ -326,7 +325,7 @@ export function reasoningForModel(
   role: ModelRole,
   model: string,
 ): readonly ReasoningEffort[] {
-  if (role === 'codex' || role === 'research' || role === 'image') {
+  if (role === 'codex' || role === 'image') {
     return codexModels.includes(model as typeof codexModels[number]) ? reasoningEfforts : [];
   }
   if (role === 'copilot') {

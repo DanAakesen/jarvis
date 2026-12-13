@@ -1,8 +1,10 @@
+import { useReflow } from "../design/useReflow";
+import { usePageState, usePageTopic } from "../design/PageMemory";
 import { Roll } from "../design/Roll";
 import { tick } from "../design/motion";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { DateInput, TimeInput } from "../design/DateInput";
-import { ArrowLeft, ArrowUpRight, Bell, Check, CheckCircle, FileText, MagnifyingGlass, PencilSimple, Plus, PushPin, X } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowUpRight, Briefcase, House, CalendarBlank, Flag, Bell, Check, CheckCircle, FileText, MagnifyingGlass, PencilSimple, Plus, PushPin, X } from "@phosphor-icons/react";
 import { formatDate, localDate, type Library, type Scope, type Task } from "./useLibrary";
 import { DeleteRecord, ListState, MoveButtons, Seg, useChange, VaultFresh, type RecordPane } from "./DesktopParts";
 import { weekStrip } from "./task-week.mjs";
@@ -23,14 +25,24 @@ export function dueText(task: Task, today: string) {
   const day = task.due === localDate(-1) ? "Yesterday" : task.due === localDate(1) ? "Tomorrow" : formatDate(task.due);
   return task.time ? day + " · " + task.time : day;
 }
+// Keep vault markup intact for editing. Rows show only the readable label of a wiki-link.
+const name = (task: Task) => task.title.replace(/\[\[([^|\]]+)(?:\|([^\]]+))?\]\]/g, (_, path, label) => label || path.split("/").at(-1))
+  .replace(/\*\*|__|`/g, "");
+function TaskScope({ value }: { value: string }) {
+  const Icon = value === "Work" ? Briefcase : House;
+  return <span className="jv-task-scope" data-scope={value}><Icon weight="duotone" size={14} aria-hidden="true" />{value}</span>;
+}
+function Priority({ task }: { task: Task }) {
+  if (task.priority === "Normal") return null;
+  return <Flag size={13} weight="fill" className={task.priority === "High" ? "is-critical" : "is-caution"} aria-label={task.priority + " priority"} />;
+}
 /** What stands beside the list while no task is open: the next task to do, large, and the few after it. */
 function NextUp({ rows, today, scope, open, toggle, source, listOf }: { rows: Task[]; today: string; scope: Scope; open: (id: string) => void; toggle: (id: string) => void; source: (noteId: string) => string; listOf: (task: Task) => string }) {
   const ranks: Record<string, number> = { High: 0, Medium: 1, Normal: 2 };
   const queue = rows.filter(task => !task.done).sort((a, b) => (a.due || "9999").localeCompare(b.due || "9999") || (a.time || "99").localeCompare(b.time || "99") || (ranks[a.priority] ?? 2) - (ranks[b.priority] ?? 2));
   const first = queue[0], late = (task: Task) => !!task.due && task.due < today;
-  const name = (task: Task) => task.title.replace(/\*\*|__|`/g, "");
   if (!first) return <section className="jv-panel jv-lib-detail jv-next" aria-label="Next task"><div className="jv-empty jv-next__clear"><CheckCircle weight="fill" aria-hidden="true" /><strong>All clear</strong>
-    <span>{rows.length ? "Every " + (scope === "All" ? "" : scope.toLowerCase() + " ") + "task is done." : "No tasks here yet. Add one under the list."}</span></div></section>;
+    <span>{rows.length ? "Every task here is done." : "No tasks here yet. Add one under the list."}</span></div></section>;
   return <section className="jv-panel jv-lib-detail jv-next" aria-label="Next task">
     <header className="jv-panel__head"><h3>Next up</h3><span className="jv-sub">{queue.length} open{scope === "All" ? "" : " in " + scope}</span></header>
     <div className="jv-panel__body jv-panel__body--flush jv-scroll">
@@ -38,16 +50,15 @@ function NextUp({ rows, today, scope, open, toggle, source, listOf }: { rows: Ta
         <button type="button" className="jv-check" role="checkbox" aria-checked={false} aria-label={"Complete task: " + first.title} onClick={event => tick(event.currentTarget, true, () => toggle(first.id))}><Check weight="bold" aria-hidden="true" /></button>
         <button type="button" className="jv-next__open" aria-label={"Open task: " + first.title} onClick={() => open(first.id)}>
           <span className="jv-task__title">{name(first)}</span>
-          <span className="jv-next__meta"><span className={"jv-task__meta" + (late(first) ? " is-late" : "")}>{late(first) ? "Overdue · " : ""}{dueText(first, today)}</span><span className="jv-chip">{listOf(first)}</span>
+          <span className="jv-next__meta"><span className={"jv-task__meta" + (late(first) ? " is-late" : "")}>{late(first) ? "Overdue · " : ""}{dueText(first, today)}</span><TaskScope value={listOf(first)} />
             {first.priority !== "Normal" && <span className="jv-chip">{first.priority} priority</span>}<span className="jv-task__src jv-trunc"><FileText aria-hidden="true" />{source(first.noteId)}</span></span>
         </button>
       </div>
       {queue.length > 1 && <div role="group" aria-label="After that"><div className="jv-ghead"><span>After that</span></div>
         {queue.slice(1, 6).map(task => <div className="jv-task" key={task.id}>
-          <span className={"jv-prio" + (task.priority === "High" ? " is-high" : task.priority === "Medium" ? " is-medium" : "")} title={task.priority + " priority"} />
           <button type="button" className="jv-check" role="checkbox" aria-checked={false} aria-label={"Complete task: " + task.title} onClick={event => tick(event.currentTarget, true, () => toggle(task.id))}><Check weight="bold" aria-hidden="true" /></button>
           <button type="button" className="jv-task__open" aria-label={"Open task: " + task.title} onClick={() => open(task.id)}>
-            <span className="jv-task__title jv-trunc">{name(task)}</span><span className="jv-grow" /><span className={"jv-task__meta" + (late(task) ? " is-late" : "")}>{dueText(task, today)}</span></button>
+            <Priority task={task} /><span className="jv-task__title jv-trunc">{name(task)}</span><span className="jv-grow" /><TaskScope value={listOf(task)} /><span className={"jv-task__meta" + (late(task) ? " is-late" : "")}>{dueText(task, today)}</span></button>
         </div>)}
         {queue.length > 6 && <p className="jv-lib-note">{queue.length - 6} more in the list.</p>}</div>}
     </div>
@@ -78,7 +89,7 @@ export function TaskDetail({ library, task, existing, showSource, pane }: { libr
   }
   // A task that is not saved yet is dropped when it is closed; in the pane a saved one stays open on its page.
   const close = !existing ? tasks.discard : pane?.close ?? tasks.close;
-  return <form className="jv-panel jv-lib-detail" aria-label={existing ? task.title || "Task" : "New task"} inert={library.saving || undefined}
+  return <form className="jv-panel jv-lib-detail jv-task-detail" aria-label={existing ? task.title || "Task" : "New task"} inert={library.saving || undefined}
     onSubmit={event => { event.preventDefault(); submit(); }}
     onKeyDown={event => {
       if (event.nativeEvent.isComposing) return;
@@ -91,13 +102,14 @@ export function TaskDetail({ library, task, existing, showSource, pane }: { libr
     <header className="jv-panel__head">
       {pane?.back && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={pane.back.label} title={pane.back.label} onClick={pane.back.go}><ArrowLeft size={14} aria-hidden="true" /></button>}
       <h3>{existing ? "Task" : "New task"}</h3>
-      {existing && <span className="jv-sub jv-trunc">from the note {sourceName}</span>}
+      {existing && <TaskScope value={library.taskScope(task)} />}
       <span className="jv-grow" />
-      {existing && !task.done && <button type="button" className="jv-btn jv-btn--sm" aria-pressed={pinned} aria-label={pinned ? "Unpin task" : "Pin task"} onClick={() => library.pinTask(task)}>
-        <PushPin size={13} weight={pinned ? "fill" : "regular"} aria-hidden="true" />{pinned ? "Unpin" : "Pin"}</button>}
+      {existing && !task.done && <button type="button" className={"jv-icon-btn jv-icon-btn--sm" + (pinned ? " is-on" : "")} title={pinned ? "Unpin task" : "Pin task"} aria-pressed={pinned} aria-label={pinned ? "Unpin task" : "Pin task"} onClick={() => library.pinTask(task)}>
+        <PushPin size={13} weight={pinned ? "fill" : "regular"} aria-hidden="true" /></button>}
       {existing && <button type="button" className="jv-btn jv-btn--sm" aria-label={task.done ? "Reopen task" : "Complete task"}
-        onClick={() => library.remote ? library.toggleTask(task.id) : tasks.change({ ...task, done: !task.done })}>
-        <Check size={13} weight="bold" aria-hidden="true" />{task.done ? "Reopen" : "Complete"}</button>}
+        disabled={stale || changed} title={stale ? "Reopen the updated task" : changed ? "Save your edits first" : undefined}
+        onClick={() => library.toggleTask(task.id)}>
+        <Check size={13} weight="bold" aria-hidden="true" /><span>{task.done ? "Reopen" : "Complete"}</span></button>}
       {existing && <DeleteRecord kind="task" title={task.title} library={library} />}
       {pane && existing && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={pane.open.label} title={pane.open.label} onClick={pane.open.go}><ArrowUpRight size={14} aria-hidden="true" /></button>}
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Close task" title="Close task" onClick={close}><X size={14} aria-hidden="true" /></button>
@@ -105,17 +117,20 @@ export function TaskDetail({ library, task, existing, showSource, pane }: { libr
     <div className="jv-panel__body jv-scroll">
       {stale && <div className="jv-lib-conflict" role="alert"><p>The original task changed or was removed.</p>
         <button type="button" className="jv-btn jv-btn--sm" onClick={library.copyTask}>Keep as a new task</button></div>}
-      <input ref={title} className="jv-titlein record-name" aria-label="Task title" value={task.title} required maxLength={400} placeholder="What needs doing?"
+      <label className="jv-task-name">
+        <input ref={title} className="jv-titlein record-name" aria-label="Task title" value={task.title} required maxLength={400} placeholder="What needs doing?"
         onChange={event => tasks.change({ ...task, title: event.target.value })}
         onFocus={event => { titleBeforeTyping.current = event.currentTarget.value; }}
         onBlur={() => tasks.finishTitle(titleBeforeTyping.current)} />
+        {task.title && <span aria-hidden="true">{name(task)}</span>}
+      </label>
       <div className="jv-form">
         {library.remote ? <>
           <span className="jv-form__label">Scope</span>
           <Seg label="Scope" value={task.scope ?? "Personal"} options={["Personal", "Work"]} onChange={scope => tasks.change({ ...task, scope })} />
           {existing && <><span className="jv-form__label">Source note</span>
-            <div className="jv-row"><span className="jv-chip jv-trunc"><FileText aria-hidden="true" />{sourceName}</span>
-              <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => showSource(task.noteId)}>Open source note</button></div></>}
+            <button type="button" className="jv-link jv-task-source" aria-label="Open source note" title={sourceName} onClick={() => showSource(task.noteId)}>
+              <FileText size={14} /><span className="jv-trunc">{sourceName}</span><ArrowUpRight size={13} /></button></>}
         </> : <>
           <label className="jv-form__label" htmlFor={ids + "source"}>Source note</label>
           <div className="jv-row"><select id={ids + "source"} className="jv-select" value={task.noteId} onChange={event => tasks.change({ ...task, noteId: event.target.value })}>
@@ -160,9 +175,11 @@ export function TaskDetail({ library, task, existing, showSource, pane }: { libr
 export function TasksDesktop({ library, showSource }: { library: Library; showSource: (id: string) => void }) {
   const { tasks, notes, scope, setScope, taskScope, toggleTask } = library;
   const { anchor, draft, query } = tasks;
+  const list = useReflow<HTMLElement>(tasks.items, ".jv-task");
   const today = localDate();
-  const [day, setDay] = useState("");
-  const [allDone, setAllDone] = useState(false);
+  const [day, setDay] = usePageState("day", "");
+  usePageTopic([scope, day, draft?.title].filter(Boolean).join(" · "));
+  const [allDone, setAllDone] = usePageState("done", false);
   const [ordering, setOrdering] = useState(false);
   const [adding, setAdding] = useState("");
   const order = useChange();
@@ -177,19 +194,20 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
   });
   function add() {
     const title = adding.trim().slice(0, 400);
-    if (!title) { library.newTask(); return; }
     quick.current = title;
-    library.suggestTask(title, /^\d{4}-/.test(day) ? day : null, scope);
+    library.suggestTask(title, day === "undated" ? "" : /^\d{4}-/.test(day) ? day : null, scope);
     setAdding("");
   }
 
   const needle = query.trim().toLowerCase();
   const scoped = tasks.rows.filter(task => scope === "All" || taskScope(task) === scope);
-  const tiles = weekStrip(scoped, today);
-  const open = scoped.filter(task => !task.done).length;
-  const filtered = scoped
-    .filter(task => [task.title, sourceName(task.noteId)].some(text => text.toLowerCase().includes(needle)))
-    .filter(task => !day || (day === "overdue" ? !task.done && !!task.due && task.due < today : task.due === day))
+  const matching = scoped.filter(task => [task.title, sourceName(task.noteId)].some(text => text.toLowerCase().includes(needle)));
+  const active = matching.filter(task => !task.done);
+  const open = active.length;
+  const tiles = [...weekStrip(matching, today), { key: "undated", date: "", today: false, count: active.filter(t => !t.due).length, foot: "" }];
+  const matchesDay = (task: Task, key: string) => key === "undated" ? !task.due : key === "overdue" ? !!task.due && task.due < today : task.due === key;
+  const filtered = matching
+    .filter(task => !day || !task.done && matchesDay(task, day))
     .sort((a, b) => a.due.localeCompare(b.due) || a.time.localeCompare(b.time));
   if (library.prefs.taskSort === "priority") {
     const ranks: Record<string, number> = { High: 0, Medium: 1, Normal: 2 };
@@ -204,21 +222,28 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
   }
   const pending = [...tasks.edits.values()].filter(edit => edit.draft.id !== draft?.id);
   const chosen = tiles.find(tile => tile.key === day);
-  const chosenName = !chosen ? "" : chosen.key === "overdue" ? "overdue" : "due " + (chosen.today ? "today" : dayLabel(chosen.date));
+  const chosenName = !chosen ? "" : chosen.key === "undated" ? "without a date" : chosen.key === "overdue" ? "overdue" : "due " + (chosen.today ? "today" : dayLabel(chosen.date));
 
   function row(task: Task, pinnedIds?: string[]) {
     const selected = task.id === anchor?.id, late = !task.done && !!task.due && task.due < today;
     return <div className={"jv-task" + (selected ? " is-selected" : "")} key={task.id} data-done={task.done}>
-      <span className={"jv-prio" + (task.priority === "High" ? " is-high" : task.priority === "Medium" ? " is-medium" : "")} title={task.priority + " priority"} />
       <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} aria-label={`${task.done ? "Reopen" : "Complete"} task: ${task.title}`} onClick={event => tick(event.currentTarget, !task.done, () => { void toggleTask(task.id); })}>
         <Check weight="bold" aria-hidden="true" /></button>
       <button type="button" className="jv-task__open" data-record-id={task.id} aria-current={selected || undefined} aria-label={`Open task: ${task.title}`} onClick={() => tasks.open(task.id)}>
-        <span className="jv-task__title jv-trunc">{task.title.replace(/\*\*|__|`/g, "")}</span>
-        {task.priority !== "Normal" && <span className="jv-sr">{task.priority} priority</span>}
-        {library.taskPinned(task) && <PushPin className="jv-task__pin" weight="fill" aria-hidden="true" />}
-        <span className="jv-task__src jv-trunc jv-grow"><FileText aria-hidden="true" />{sourceName(task.noteId)}</span>
-        <span className="jv-chip">{taskScope(task)}</span>
-        <span className={"jv-task__meta" + (late ? " is-late" : "")}>{task.priority === "High" && !!task.due && !!task.time && !task.done && <Bell aria-label="Reminder set" />}{late && <span className="jv-sr">Overdue, </span>}{dueText(task, today)}</span>
+        <span className="jv-task-summary">
+          <span className="jv-row">
+            <Priority task={task} />
+            <span className="jv-task__title jv-trunc" title={name(task)}>{name(task)}</span>
+            {library.taskPinned(task) && <PushPin className="jv-task__pin" weight="fill" aria-hidden="true" />}
+          </span>
+          <span className="jv-row"><TaskScope value={taskScope(task)} />
+            <span className="jv-task__src jv-trunc" title={sourceName(task.noteId)}><span className="jv-trunc">{sourceName(task.noteId)}</span></span>
+          </span>
+        </span>
+        {task.due && <span className={"jv-task__meta" + (late ? " is-late" : "")}>
+          {task.priority === "High" && !!task.time && !task.done ? <Bell aria-label="Reminder set" /> : <CalendarBlank aria-hidden="true" />}
+          {late && <span className="jv-sr">Overdue, </span>}{dueText(task, today)}
+        </span>}
       </button>
       {pinnedIds && <MoveButtons name={task.title} ids={pinnedIds} index={pinnedIds.indexOf(library.taskPinId(task))} disabled={order.busy} onChange={reorder} />}
     </div>;
@@ -234,18 +259,31 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
       <label className="jv-field jv-lib-search"><MagnifyingGlass size={14} aria-hidden="true" />
         <input type="search" placeholder="Search tasks" aria-label="Search tasks" value={query} onChange={event => tasks.setQuery(event.target.value)} /></label>
     </header>
-    <section className="jv-panel jv-lib-strip" aria-label="Open tasks in the next seven days">
-      <div className="jv-kpis">{tiles.map(tile => <button type="button" key={tile.key} aria-pressed={day === tile.key}
-        className={"jv-kpi jv-wday" + (tile.today ? " is-now" : "") + (tile.count ? "" : " is-none") + (tile.key === "overdue" && tile.count ? " is-bad" : "")}
-        title={day === tile.key ? "Show every day" : "Show only these tasks"} onClick={() => setDay(day === tile.key ? "" : tile.key)}>
-        <span className="jv-kpi__label">{tile.key === "overdue" ? "Overdue" : dayLabel(tile.date) + (tile.today ? " · today" : "")}</span>
-        <span className="jv-kpi__value"><span className="num-lg"><Roll>{tile.count}</Roll></span><span className="jv-unit">{tile.count === 1 ? "task" : "tasks"}</span></span>
-        <span className="jv-kpi__foot"><span>{tile.foot || " "}</span></span>
-      </button>)}</div>
+    <section className="jv-panel jv-lib-strip" aria-label="Open tasks by due date">
+      <div className="jv-agenda">{tiles.map(tile => {
+        const due = active.filter(task => matchesDay(task, tile.key));
+        const work = due.filter(task => taskScope(task) === "Work").length;
+        const first = due.filter(t => t.time).sort((a, b) => a.time.localeCompare(b.time))[0] ?? due[0];
+        const label = tile.key === "overdue" ? "Overdue" : tile.key === "undated" ? "No date" : tile.today ? "Today" : dayLabel(tile.date);
+        const info = label + " · " + work + " work · " + (due.length - work) + " personal";
+        return <button type="button" key={tile.key} aria-pressed={day === tile.key} data-day={tile.key} aria-label={info}
+          className={"jv-wday" + (tile.today ? " is-now" : "") + (tile.count ? "" : " is-none") + (tile.key === "overdue" && tile.count ? " is-bad" : "")}
+          title={(day === tile.key ? "Show every day" : info) + (first ? "\n" + due.slice(0, 5).map(name).join("\n") : "")}
+          onClick={() => setDay(day === tile.key ? "" : tile.key)}>
+          <span className="jv-wday__label">{label}{!!tile.count && <b><Roll>{tile.count}</Roll></b>}</span>
+          <span className="jv-wday__load" aria-hidden="true" style={{ width: Math.min(100, due.length * 18) + "%" }}>
+            {!!work && <i data-scope="Work" style={{ flexGrow: work }} />}
+            {work < due.length && <i data-scope="Personal" style={{ flexGrow: due.length - work }} />}
+          </span>
+          <span className="jv-trunc">{first ? tile.key === "overdue" ? tile.foot : (first.time ? first.time + " " : "") + name(first) : "–"}</span>
+        </button>;
+      })}</div>
     </section>
     <div className={"jv-lib-cols" + (draft ? " has-detail" : "")}>
-      <section className="jv-panel jv-lib-list" aria-label="Tasks">
+      <section ref={list} className="jv-panel jv-lib-list" aria-label="Tasks">
         <div className="jv-panel__body jv-panel__body--flush jv-scroll">
+          {chosen && <div className="jv-row jv-day-choice"><span>Open tasks {chosenName}</span><span className="jv-grow" />
+            <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setDay("")}>Show every day<X size={12}/></button></div>}
           {order.error && <p className="jv-lib-note" role="alert">{order.error}</p>}
           {!!pending.length && <><div className="jv-ghead"><span>Unsaved changes</span><span className="jv-count">{pending.length}</span></div>
             {pending.map(edit => <div className="jv-task" key={edit.draft.id}><PencilSimple className="jv-task__pin" aria-hidden="true" />
@@ -267,7 +305,7 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
           })}
           {!filtered.length && <ListState library={library}>
             <div className="jv-empty"><CheckCircle aria-hidden="true" /><strong>{needle ? "No matching tasks" : chosen ? "No tasks " + chosenName : "No tasks in this view"}</strong>
-              {chosen && <button type="button" className="jv-btn jv-btn--sm" onClick={() => setDay("")}>Show every day</button>}</div>
+</div>
           </ListState>}
         </div>
         <form className="jv-panel__foot jv-lib-add" onSubmit={event => { event.preventDefault(); add(); }}>
@@ -277,7 +315,7 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
         </form>
       </section>
       {draft ? <TaskDetail key={draft.id} library={library} task={draft} existing={!!anchor} showSource={showSource} />
-        : <NextUp rows={scoped} today={today} scope={scope} open={id => tasks.open(id)} toggle={id => { void toggleTask(id); }} source={sourceName} listOf={taskScope} />}
+        : <NextUp rows={filtered} today={today} scope={scope} open={id => tasks.open(id)} toggle={id => { void toggleTask(id); }} source={sourceName} listOf={taskScope} />}
     </div>
   </div>;
 }

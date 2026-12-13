@@ -6,15 +6,15 @@ import { layoutFlow } from "./flow";
 export const groupColour = (rank: number) => rank < 4 ? "var(--data-" + [1, 2, 3, 5][rank] + ")" : "var(--data-6)";
 const key = (colour: string) => ({ "--c": colour }) as React.CSSProperties;
 
-function useWidth() {
-  const host = useRef<HTMLDivElement>(null), [width, setWidth] = useState(0);
+function usePlotSize() {
+  const host = useRef<HTMLDivElement>(null), [size, setSize] = useState({ width: 0, height: 0 });
   useEffect(() => {
     const el = host.current; if (!el) return;
-    const watch = new ResizeObserver(() => setWidth(el.clientWidth));
+    const watch = new ResizeObserver(() => setSize({ width: el.clientWidth, height: el.clientHeight }));
     watch.observe(el);
     return () => watch.disconnect();
   }, []);
-  return [host, width] as const;
+  return [host, size.width, size.height] as const;
 }
 
 export type Bucket = { at: number; label: string; tick: string; total: number; parts: number[] };
@@ -25,12 +25,13 @@ export type CostType = "stacked" | "grouped" | "line" | "area";
 /** Cost per interval with a value axis, gridlines and the unit: stacked or grouped bars, a line per group, or a
  *  stacked area. Every interval is a button: it reads out its exact values on hover or focus and selects its interval
  *  when pressed. */
-export function CostChart({ buckets, series, unit, format, selected, onSelect, height = 232, label, type = "stacked" }: {
+export function CostChart({ buckets, series, unit, format, selected, onSelect, label, type = "stacked" }: {
   type?: CostType; buckets: Bucket[]; series: { name: string; colour: string }[]; unit: string; format: (value: number) => string;
-  selected: number | null; onSelect: (at: number | null) => void; height?: number; label: string;
+  selected: number | null; onSelect: (at: number | null) => void; label: string;
 }) {
   const id = useId();
-  const [host, width] = useWidth(), [at, setAt] = useState<number | null>(null);
+  const [host, width, plotHeight] = usePlotSize(), [at, setAt] = useState<number | null>(null);
+  const height = plotHeight || 232;
   const count = buckets.length;
   const apart = type === "grouped" || type === "line", used = series.map((_, part) => part).filter(part => buckets.some(b => b.parts[part] > 0));
   const top = Math.max(...buckets.flatMap(b => apart ? b.parts : [b.total]), 0);
@@ -53,7 +54,7 @@ export function CostChart({ buckets, series, unit, format, selected, onSelect, h
       {(type === "stacked" || type === "grouped") && buckets.map((b, i) => {
         let base = 0;
         const wide = type === "grouped" ? bar / Math.max(1, used.length) : bar;
-        return <g key={b.at} opacity={(selected === null || selected === b.at) && (at === null || at === i) ? 1 : .5}>{b.parts.map((v, part) => {
+        return <g key={i} opacity={(selected === null || selected === b.at) && (at === null || at === i) ? 1 : .5}>{b.parts.map((v, part) => {
           const from = type === "grouped" ? 0 : base, x = cx(i) - bar / 2 + (type === "grouped" ? used.indexOf(part) * wide : 0), w = Math.max(1, type === "grouped" && wide > 3 ? wide - 1 : wide);
           base += v;
           return v > 0 && <rect key={part} className="jv-mark" x={x} width={w} y={y(from + v)} height={Math.max(1, y(from) - y(from + v) - (from && bar > 3 ? 1.5 : 0))} rx={Math.min(2, w / 2)} fill={series[part].colour} />;
@@ -64,7 +65,7 @@ export function CostChart({ buckets, series, unit, format, selected, onSelect, h
         const under = (i: number) => type === "area" ? used.slice(0, n).reduce((sum, below) => sum + buckets[i].parts[below], 0) : 0;
         const line = buckets.map((b, i) => (i ? "L" : "M") + cx(i).toFixed(1) + " " + y(under(i) + b.parts[part]).toFixed(1)).join("");
         const back = buckets.map((_, k) => "L" + cx(count - 1 - k).toFixed(1) + " " + y(under(count - 1 - k)).toFixed(1)).join("");
-        return <g key={part} className="jv-stroke">
+        return <g key={part + "-" + buckets.length} className="jv-stroke">
           {type === "area" && <path d={line + back + "Z"} fill={series[part].colour} opacity={.26} />}
           <path d={line} fill="none" stroke={series[part].colour} strokeWidth={1.75} strokeLinejoin="round" strokeLinecap="round" />
           {(at !== null || count === 1) && <circle className="jv-dot-mark" cx={cx(at ?? 0)} cy={y(under(at ?? 0) + buckets[at ?? 0].parts[part])} r={3.5} fill={series[part].colour} />}
@@ -89,9 +90,9 @@ export function FlowChart({ paths, heads, unit, format, colour, label }: {
   paths: { keys: string[]; value: number }[]; heads: string[]; unit: string; format: (value: number) => string; colour: (name: string) => string; label: string;
 }) {
   const id = useId();
-  const [host, width] = useWidth();
-  const body = 228, head = 22, node = 6, room = 190;
-  const flow = useMemo(() => layoutFlow(paths, body), [paths]);
+  const [host, width, plotHeight] = usePlotSize();
+  const head = 22, body = Math.max(100, plotHeight - head), node = 6, room = 190;
+  const flow = useMemo(() => layoutFlow(paths, body), [paths, body]);
   const columns = heads.length;
   const x = (column: number) => columns < 2 ? 0 : column * Math.max(0, width - room - node) / (columns - 1);
   // Names sit beside their node; where nodes are thinner than a line of text the names move down so none overlap.

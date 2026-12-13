@@ -6,32 +6,6 @@ from pathlib import Path
 import sys
 
 MAX_REPORT_BYTES = 64 * 1024
-RESEARCH_FAILURE_REASONS = frozenset({
-    "research_settings_unavailable",
-    "research_runner_auth",
-    "research_runner_timeout",
-    "research_runner_aborted",
-    "research_runner_transport",
-    "research_runner_protocol",
-    "research_runner_http_400",
-    "research_runner_http_401",
-    "research_runner_http_403",
-    "research_runner_http_404",
-    "research_runner_http_429",
-    "research_runner_http_500",
-    "research_runner_http_502",
-    "research_runner_http_503",
-    "research_runner_http_504",
-    "research_usage_limit",
-    "research_codex_model_unsupported",
-    "research_codex_auth",
-    "research_codex_client_outdated",
-    "research_codex_network",
-    "research_runner_failed",
-    "research_result_missing",
-    "research_result_invalid",
-    "research_unavailable",
-})
 CHAT_AGENT_FAILURE_REASONS = frozenset({
     "backend_unavailable",
     "catalogue_unavailable",
@@ -196,7 +170,6 @@ SHARED = (
     frozenset({"agent_error", "timeout"}) | CHAT_AGENT_FAILURE_REASONS | CHAT_AGENT_INVOCATION_REASONS
 )
 SAFE_REASONS = {
-    "research": RESEARCH_FAILURE_REASONS,
     "chat_canary": {"agent_error", "timeout", "acceptance_check_failed", "rate_limit_exceeded"},
     "chat_identity": SHARED | {"catalogue_unavailable", "identity_reply"},
     "chat_capabilities": SHARED | {
@@ -211,7 +184,7 @@ SAFE_REASONS = {
     "chat_plain_approval": SHARED | {"catalogue_unavailable", "plain_approval_failed"},
 }
 CHECK_IDS = frozenset(SAFE_REASONS) | {
-    "google", "github_app", "vault", "foundry.embeddings", "research", "pc_bridge", "agent_contract",
+    "google", "github_app", "vault", "foundry.embeddings", "pc_bridge", "agent_contract",
 }
 NONBLOCKING = {"pc_bridge", "chat_identity", "chat_no_timestamp"}
 

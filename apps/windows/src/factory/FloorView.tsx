@@ -1,3 +1,5 @@
+import { usePageState } from "../design/PageMemory";
+import { PanelGrid, PanelSlot, type PageLayout } from "../design/PanelLayout";
 import { Roll } from "../design/Roll";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, GitMerge, Robot, Stack, Timer, Wallet, Warning } from "@phosphor-icons/react";
@@ -76,7 +78,7 @@ function Track({ row, index }: { row: FloorRow; index: number }) {
 }
 
 /** The Floor: every task on the line as one row through the real steps, the selected task beside what was shipped. */
-export function FloorView({ account, project, query, tick, onOpen, onReleases }: { account: string | null; project: Project; query: string; tick: number; onOpen: (id: string) => void; onReleases: () => void }) {
+export function FloorView({ describe, layout, account, project, query, tick, onOpen, onReleases }: { describe: (task: string) => void; layout: PageLayout; account: string | null; project: Project; query: string; tick: number; onOpen: (id: string) => void; onReleases: () => void }) {
   const floor = useFloor(account, project.id);
   const shipped = useWorkspaceRead(account, "factoryReleases", { projectId: project.id }, sampleReleases, validReleases);
   useFactoryRefresh(floor.refresh);
@@ -90,7 +92,7 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
   const rows = useMemo(() => floorRows(floor.tasks ?? [], floor.statuses), [floor.tasks, floor.statuses]);
   const search = query.trim().toLowerCase();
   const shown = rows.filter(({ task }) => !search || task.title.toLowerCase().includes(search) || String(task.issueNumber ?? "") === search.replace(/^#/, ""));
-  const [chosen, setChosen] = useState("");
+  const [chosen, setChosen] = usePageState("floor." + project.id, "");
   // The menu of a row (right click, the context-menu key or Shift+F10). An action selects the task and is carried out by its panel below, which shows the result.
   const [menu, setMenu] = useState<{ row: FloorRow; anchor: HTMLElement; point: { x: number; y: number } } | null>(null);
   const [ask, setAsk] = useState<{ id: string; action: string; n: number } | null>(null), [linkError, setLinkError] = useState("");
@@ -98,6 +100,10 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
   const canLink = !!window.jarvisWindow && /^[-\w.]+\/[-\w.]+$/.test(project.repo);
   const selected = shown.find(row => row.task.id === chosen) ?? shown.find(row => row.ball !== "wait" && row.ball !== "ok") ?? shown[0];
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [selected?.task.id]);
+  useEffect(() => {
+    describe(selected ? "Task " + selected.task.id + " · " + selected.task.title : "");
+    return () => describe("");
+  }, [describe, selected?.task.id, selected?.task.title]);
 
   const count = (test: (row: FloorRow) => boolean) => rows.filter(test).length;
   const working = rows.filter(row => row.ball === "run");
@@ -107,8 +113,8 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
   const more = floor.capped ? "+" : "";
   const merged = shipped.data?.pullRequests.filter(pull => pull.state === "merged").slice(0, 30) ?? [];
 
-  return <div className="jv-floorview">
-    <section className="jv-panel" aria-label="The line now"><div className="jv-kpis">
+  return <PanelGrid layout={layout} className="jv-floorview">
+    <PanelSlot title="The line now" w={12}><section className="jv-panel" aria-label="The line now"><div className="jv-kpis">
       <div className="jv-kpi"><div className="jv-kpi__label"><Stack aria-hidden="true" />On the line<span className="jv-grow" />{floor.at && <span className={"jv-fresh" + (floor.error ? " is-stale" : "")} title={floor.error}>{window.jarvisWindow ? "GitHub " + clock(floor.at) : "Sample data"}</span>}</div>
         <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{rows.length + more}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>{count(row => row.step === "working")} coding · {count(row => row.step === "queued")} queued</span></div></div>
@@ -124,9 +130,9 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
       {costs.length > 0 && <div className="jv-kpi"><div className="jv-kpi__label"><Wallet aria-hidden="true" />Cost on the line</div>
         <div className="jv-kpi__value"><span className="num-lg">{costs.reduce((sum, cost) => sum + cost, 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span><span className="jv-unit">kr</span></div>
         <div className="jv-kpi__foot"><span>The tasks shown here, all attempts</span></div></div>}
-    </div></section>
+    </div></section></PanelSlot>
 
-    <section className="jv-panel jv-floorpanel" aria-label="Active tasks">
+    <PanelSlot title="Active tasks" w={12}><section className="jv-panel jv-floorpanel" aria-label="Active tasks">
       <header className={"jv-panel__head" + (floor.loading && floor.tasks ? refreshLine : "")}><h3>Active tasks</h3><span className="jv-sub">from start to merged · furthest along first</span><span className="jv-grow" />
         <span className="jv-legend">{(["run", "wait", "you", "bad"] as const).map(ball => <span key={ball}><i className={"jv-key is-" + ball} />{ball === "wait" ? "Waiting on GitHub" : ballNames[ball]}</span>)}</span></header>
       {!floor.tasks ? <FactoryState read={floor} what="the tasks on the line" /> : <div className="jv-floor">
@@ -152,7 +158,7 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
         </div>
         {(floor.capped || rows.length > reportRows) && <footer className="jv-panel__foot"><span>{floor.capped ? "Showing the newest 50 tasks of each state. " : ""}{rows.length > reportRows ? "Rows after the first " + reportRows + " show the task record only." : ""}</span></footer>}
       </div>}
-    </section>
+    </section></PanelSlot>
 
     {linkError && <p className="jv-fac-note is-bad" role="alert">{linkError}</p>}
     {menu && (() => {
@@ -166,9 +172,9 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
       </Menu>;
     })()}
     <div className="jv-floor__lower">
-      {selected ? <FactoryDetail key={selected.task.id} account={account} id={selected.task.id} onOpen={() => onOpen(selected.task.id)} ask={ask?.id === selected.task.id ? ask : undefined} />
-        : <section className="jv-panel jv-ftask" aria-label="Selected task"><div className="jv-empty"><CaretRight aria-hidden="true" /><strong>No task selected</strong><span>Select a task on the line to steer it and follow its events.</span></div></section>}
-      <section className="jv-panel jv-shipped" aria-label="Shipped">
+      <PanelSlot title="Selected task" w={8}>{selected ? <FactoryDetail key={selected.task.id} account={account} id={selected.task.id} onOpen={() => onOpen(selected.task.id)} ask={ask?.id === selected.task.id ? ask : undefined} />
+        : <section className="jv-panel jv-ftask" aria-label="Selected task"><div className="jv-empty"><CaretRight aria-hidden="true" /><strong>No task selected</strong><span>Select a task on the line to steer it and follow its events.</span></div></section>}</PanelSlot>
+      <PanelSlot title="Shipped" w={4}><section className="jv-panel jv-shipped" aria-label="Shipped">
         <header className={"jv-panel__head" + (shipped.loading && shipped.data ? refreshLine : "")}><h3>Shipped</h3><span className="jv-sub">merged pull requests</span><span className="jv-grow" /><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onReleases}>Releases</button></header>
         {!shipped.data ? <FactoryState read={shipped} what="the merged pull requests" /> : <div className={"jv-scroll" + (shipped.loading ? refreshDim : "")}>
           {merged.map(pull => {
@@ -180,7 +186,7 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
           {!merged.length && <div className="jv-empty"><GitMerge aria-hidden="true" /><strong>Nothing merged yet</strong></div>}
         </div>}
         <footer className="jv-panel__foot"><span>The release is the one built from the same commit.</span></footer>
-      </section>
+      </section></PanelSlot>
     </div>
-  </div>;
+  </PanelGrid>;
 }

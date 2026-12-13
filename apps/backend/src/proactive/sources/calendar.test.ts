@@ -20,6 +20,7 @@ it('reads the busy agenda and later trips in two requests without losing a trip 
     ...Array.from({ length: 50 }, (_, i) => event('meeting-' + i, 'Meeting', i / 2, i / 2 + 0.5)),
     event('already-started', 'Train', 47, 49),
     event('departure', 'Flight', 48, 50),
+    { ...event('drive', 'Drive to terminal', 51, 52), transparency: 'transparent' },
     event('outside-week', 'Flight', 168, 170),
   ];
   const google = createFakeGoogle({ seed, down: new Set(), now: () => NOW, timeZone: TIME_ZONE, owner: OWNER });
@@ -28,17 +29,18 @@ it('reads the busy agenda and later trips in two requests without losing a trip 
   const travel = await travelSource.read(context());
   expect(agenda.facts).toHaveLength(40);
   expect.soft(google.requests().filter(call => call.endsWith('/calendars/primary/events'))).toHaveLength(2);
-  expect(travel.facts.map(fact => fact.ref)).toEqual(['travel-event:departure']);
+  expect(travel.facts.map(fact => fact.ref)).toEqual(['travel-event:departure', 'travel-event:drive']);
   const nextPoll = await travelSource.read({ ...context(), now: new Date(NOW.getTime() + hour / 4) });
-  expect(nextPoll.facts.map(fact => fact.ref)).toEqual(['travel-event:outside-week']);
+  expect(nextPoll.facts.map(fact => fact.ref)).toEqual(['travel-event:drive', 'travel-event:outside-week']);
   google.assertServed();
 });
 
-it('finishes a short page with the same query and authorization, and caps processed events locally', async () => {
+it('finishes a short page with the same query and authorization, and keeps the last meeting after cancelled records', async () => {
   let token = 'first';
   const calls: { auth: string | null; query: Record<string, string> }[] = [];
   const google = createGoogleApiClient({ tokens: { getToken: async () => token }, fetch: async (input, options) => {
     const url = new URL(String(input));
+    if (url.pathname.endsWith('/calendarList')) return Response.json({ items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] });
     calls.push({ auth: new Headers(options?.headers).get('Authorization'), query: Object.fromEntries(url.searchParams) });
     if (url.searchParams.get('pageToken')) return Response.json({ items: [
       event('b', 'B', 2, 3),
@@ -49,9 +51,9 @@ it('finishes a short page with the same query and authorization, and caps proces
     return Response.json({ items: [event('a', 'A', 0, 1)], nextPageToken: 'second-page' });
   } });
   const source = createCalendarSource(google);
-  expect((await source.read(context())).facts.map(fact => fact.ref)).toEqual(['calendar-event:a', 'calendar-event:b']);
+  expect((await source.read(context())).facts.map(fact => fact.ref)).toEqual(['calendar-event:a', 'calendar-event:b', 'calendar-event:outside-limit']);
   const [first, second] = calls.splice(0);
-  expect(first).toMatchObject({ auth: 'Bearer first', query: { maxResults: '50' } });
+  expect(first).toMatchObject({ auth: 'Bearer first', query: { maxResults: '100' } });
   expect(first?.query).not.toHaveProperty('pageToken');
   expect(second).toEqual({ auth: 'Bearer first', query: { ...first?.query, pageToken: 'second-page' } });
   await source.read(context());

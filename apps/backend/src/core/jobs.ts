@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
+  backgroundJobKinds,
   isBackgroundJob,
   isBackgroundJobDetails,
   type BackgroundJob,
@@ -14,7 +15,6 @@ import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import type {
   BackgroundJobStore,
   BackgroundJobDismissalResult,
-  ResearchJobRetryInput,
   StoredBackgroundJobDetails,
 } from '../database/background-job-store.js';
 
@@ -27,11 +27,6 @@ function bounded(text: string, maximum: number): string {
     return code >= 32 && code !== 127;
   }).join('');
   return clean.length > maximum ? `${clean.slice(0, maximum - 1).trimEnd()}\u2026` : clean;
-}
-
-export interface BackgroundJobStartOptions {
-  retryInput?: ResearchJobRetryInput;
-  retryOf?: string;
 }
 
 export function workspaceResultDelivery(error: unknown): BackgroundJobResultDelivery {
@@ -60,8 +55,6 @@ export interface BackgroundJobHandle {
 interface TrackedJob {
   job: BackgroundJob;
   steps: BackgroundJobStep[];
-  retryInput?: ResearchJobRetryInput;
-  retryJobId?: string;
   cancel?: () => void;
   finishedAt?: number;
   pending: Promise<void>;
@@ -87,13 +80,8 @@ export class BackgroundJobRegistry {
     steps: number,
     cancel?: () => void,
     detail?: string,
-    options: BackgroundJobStartOptions = {},
   ): Promise<BackgroundJobHandle> {
-    const retryOf = options.retryOf?.toLowerCase();
-    if ((options.retryInput && kind !== 'research') ||
-        (retryOf && (!jobIdPattern.test(retryOf) || !options.retryInput || kind !== 'research'))) {
-      throw new TypeError('Invalid background job retry options');
-    }
+    if (!backgroundJobKinds.includes(kind)) throw new TypeError('Invalid background job kind');
     const at = new Date(this.now()).toISOString();
     const jobId = randomUUID();
     const job: BackgroundJob = {
@@ -107,16 +95,7 @@ export class BackgroundJobRegistry {
       startedAt: at,
       updatedAt: at,
     };
-    if (retryOf && !this.store) {
-      const source = this.jobs.get(retryOf);
-      if (!source || source.job.kind !== 'research' || source.job.status !== 'failed' ||
-          !source.retryInput || source.retryJobId) {
-        throw new ToolRefusal('This research job can no longer be retried.');
-      }
-    }
-    const created = await this.store?.create(job, options.retryInput, retryOf) ?? true;
-    if (!created) throw new ToolRefusal('This research job can no longer be retried.');
-    if (retryOf && !this.store) this.jobs.get(retryOf)!.retryJobId = jobId;
+    await this.store?.create(job);
     const initialStep: BackgroundJobStep = {
       status: job.status,
       step: job.step,
@@ -126,7 +105,6 @@ export class BackgroundJobRegistry {
     const tracked: TrackedJob = {
       job,
       steps: [initialStep],
-      ...(options.retryInput ? { retryInput: options.retryInput } : {}),
       ...(cancel ? { cancel } : {}),
       pending: Promise.resolve(),
     };
@@ -149,11 +127,10 @@ export class BackgroundJobRegistry {
       steps: tracked.steps.slice(-100),
       ...(tracked.job.status === 'failed' && tracked.job.detail ? { error: tracked.job.detail } : {}),
       ...(tracked.job.viewId ? { resultWindow: tracked.job.viewId } : {}),
-      retryable: tracked.job.kind === 'research' && tracked.job.status === 'failed' &&
-        tracked.retryInput !== undefined && tracked.retryJobId === undefined,
+      retryable: false,
     };
     if (!isBackgroundJobDetails(details)) throw new Error('Background job details are invalid');
-    return { details, ...(tracked.retryInput ? { retryInput: tracked.retryInput } : {}) };
+    return { details };
   }
 
   private handle(tracked: TrackedJob): BackgroundJobHandle {
@@ -206,19 +183,17 @@ export class BackgroundJobRegistry {
     return operation.then(() => changed);
   }
 
-  async recentFailures(from: Date, to: Date, signal: AbortSignal): Promise<{ count: number; retryable: boolean } | undefined> {
+  async recentFailures(from: Date, to: Date, signal: AbortSignal): Promise<{ count: number } | undefined> {
     if (this.store) return this.store.recentFailures?.(from, to, signal);
     signal.throwIfAborted();
     this.prune();
     let count = 0;
-    let retryable = false;
     for (const tracked of this.jobs.values()) {
       const at = Date.parse(tracked.job.updatedAt);
       if (tracked.job.status !== 'failed' || at < from.getTime() || at > to.getTime()) continue;
       count = Math.min(1_000, count + 1);
-      retryable ||= tracked.job.kind === 'research' && tracked.retryInput !== undefined && tracked.retryJobId === undefined;
     }
-    return { count, retryable };
+    return { count };
   }
 
   async list(): Promise<BackgroundJob[]> {
@@ -425,10 +400,10 @@ function describeJob(job: BackgroundJob, now: number): Record<string, unknown> {
   };
 }
 
-/** Lets Jarvis answer "how is the research going?" from the same state the shell's job tabs show. */
+/** Lets Jarvis answer "how is the job going?" from the same state the shell's job tabs show. */
 export const listJobsTool: JarvisTool = {
   name: 'list_jobs',
-  description: 'List Jarvis background jobs (research, images, HTML apps) shown in the job tabs: running jobs with ' +
+  description: 'List Jarvis background jobs (images, HTML apps) shown in the job tabs: running jobs with ' +
     'progress and current step, and jobs finished in the last 30 days (done with their result window, failed with ' +
     'the reason, or cancelled). Use it whenever Dan asks about a running or recent background task.',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
@@ -451,7 +426,7 @@ export const listJobsTool: JarvisTool = {
 
 export const getJobTool: JarvisTool = {
   name: 'get_job',
-  description: 'Get a background job by jobId, including its bounded step history, failure reason, result window, and retry availability. Use when Dan asks how one background job went or why it failed.',
+  description: 'Get a background job by jobId, including its bounded step history, failure reason and result window. Use when Dan asks how one background job went or why it failed.',
   inputSchema: {
     type: 'object',
     properties: { jobId: jobIdSchema },
@@ -469,7 +444,7 @@ export const getJobTool: JarvisTool = {
 };
 
 function matchingJobs(jobs: readonly BackgroundJob[], query: string): BackgroundJob[] {
-  const words = query.toLowerCase().split(/\s+/u).filter((word) => word.length > 1 && word !== 'research');
+  const words = query.toLowerCase().split(/\s+/u).filter((word) => word.length > 1);
   if (words.length === 0) return [...jobs];
   return jobs.filter((job) => {
     const title = job.title.toLowerCase();
@@ -477,7 +452,7 @@ function matchingJobs(jobs: readonly BackgroundJob[], query: string): Background
   });
 }
 
-/** Cancels a running job by id or by words from its title ("stop the Ignite research"). */
+/** Cancels a running job by id or by words from its title ("stop the image job"). */
 export const cancelJobTool: JarvisTool = {
   name: 'cancel_job',
   description: 'Cancel a running background job. Pass jobId from list_jobs, or query with words from its title ' +

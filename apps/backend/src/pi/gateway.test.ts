@@ -8,7 +8,7 @@ import { buildPiContext, buildPiEnvironment } from './context.js';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from './errors.js';
 import { personalContextNote } from './prompt.js';
-import { createPiGateway, createUnconfiguredPiAgent } from './gateway.js';
+import { createPiGateway, createUnconfiguredPiAgent, type PiToolActivity } from './gateway.js';
 import { runPiSmoke } from './smoke.js';
 import { chatTurnKinds, createMemoryPiStore } from './store.js';
 import { createPiTurnRegistry } from './turns.js';
@@ -29,7 +29,7 @@ const tool = frame({ type: 'response.output_item.added', item: { type: 'mcp_call
 interface Call { method: string | undefined; url: string; body: Record<string, unknown> | undefined; headers: Record<string, string> }
 const turnOf = (call: Call) => /\[Turn (jt-[A-Za-z0-9_-]{22})/u.exec((call.body!.input as Array<{ content: string }>)[0]!.content)![1]!;
 
-function setup(replies: Array<(call: Call) => Response | Promise<Response>>, overrides: Partial<Parameters<typeof createPiGateway>[0]> = {}) {
+function setup(replies: Array<(call: Call, signal: AbortSignal) => Response | Promise<Response>>, overrides: Partial<Parameters<typeof createPiGateway>[0]> = {}) {
   const store = createMemoryPiStore(() => new Date('2026-11-15T16:00:00Z'));
   const registry = createPiTurnRegistry();
   let activationSequence = 0;
@@ -75,7 +75,7 @@ function setup(replies: Array<(call: Call) => Response | Promise<Response>>, ove
     if (init.method === 'DELETE') return cleanupReply(init.signal!);
     if (url.includes('/conversations')) { conversations += 1; return Response.json({ id: `conv_${conversations}` }); }
     if (url.includes('/cancel')) return cancelReply();
-    return replies.shift()!(call);
+    return replies.shift()!(call, init.signal!);
   }) as typeof fetch;
   const gateway = createPiGateway({
     projectEndpoint: 'https://acct.services.ai.azure.com/api/projects/proj', agentName: 'jarvis-pi', owner, monthlyCapDkk: 1, timeZone: 'Europe/Copenhagen',
@@ -269,6 +269,33 @@ describe('PI gateway', () => {
     ]);
   });
 
+  it('tells a caller each tool call started and finished once, even when no done event comes or the stream breaks', async () => {
+    const call = (id: string) => ({ type: 'mcp_call', id, name: 'call_tool', server_label: 'jarvis', arguments: '{"name":"private"}' });
+    const added = (id: string) => frame({ type: 'response.output_item.added', item: call(id) });
+    const { gateway } = setup([
+      () => sse(added('m1'), added('m2'), frame({ type: 'response.output_item.done', item: { ...call('m1'), output: 'private result' } }),
+        delta('Lunch is in.'), tool, completed(5, 0, 5)),
+      () => sse(added('m3')),
+    ]);
+    const activity: PiToolActivity[] = [];
+    const turn = async () => {
+      const chunks: ConversationAgentChunk[] = [];
+      for await (const chunk of gateway.stream(
+        { messageId: '42', sessionId: '7', text: 'add lunch', onToolActivity: event => activity.push(event) }, 'Bearer x', new AbortController().signal,
+      )) chunks.push(chunk);
+      return chunks;
+    };
+    expect(await turn()).toContain('Lunch is in.');
+    // m1 by its own done event, m2 by the reply text that followed it, the call without an id by the end of the response.
+    expect(activity).toEqual([
+      { state: 'started', id: 'item:m1' }, { state: 'started', id: 'item:m2' }, { state: 'finished', id: 'item:m1' },
+      { state: 'finished', id: 'item:m2' }, { state: 'started', id: 'call:1' }, { state: 'finished', id: 'call:1' },
+    ]);
+    activity.length = 0;
+    await expect(turn()).rejects.toThrow();
+    expect(activity).toEqual([{ state: 'started', id: 'item:m3' }, { state: 'finished', id: 'item:m3' }]);
+  });
+
   it('reads the provider\'s own report of reach servers: listed tools and call results, with plain labels only', async () => {
     const logs: Array<[string, Record<string, unknown>]> = [];
     const listed = frame({ type: 'response.output_item.done', item: { type: 'mcp_list_tools', server_label: 'github', tools: [{}, {}, {}] } });
@@ -322,14 +349,78 @@ describe('PI gateway', () => {
   });
 
   it('returns a failed brain wake with what was billed instead of throwing, and never retries it', async () => {
-    const { gateway, store, calls } = setup([() => sse(delta('Looking'), frame({ type: 'response.failed', response: {} }))]);
-    const result = await gateway.runBrain({ runId: 'run-2', body: 'WAKE' }, new AbortController().signal);
+    const runId = '00000000-0000-4000-8000-000000000032';
+    const log = vi.fn();
+    const failed = frame({ type: 'response.failed', response: { error: { code: 'private_label' } } });
+    const { gateway, store, calls } = setup([() => sse(delta('Looking'), failed)], { log });
+    const result = await gateway.runBrain({ runId, body: 'WAKE' }, new AbortController().signal);
+    expect(log).toHaveBeenCalledWith('pi.stream_failed', expect.objectContaining({ reqId: runId, reason: 'foundry_response_failed' }));
+    expect(log).toHaveBeenCalledWith('pi.brain_run', expect.objectContaining({ activationId: runId, errorDetail: 'other' }));
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private_label');
     expect(result).toMatchObject({ ok: false, outcome: 'failed', estimated: true });
     expect(result.error).toMatchObject({ code: 'pi_failed' });
     expect(result.costDkk).toBeGreaterThan(0);
     expect(store.turns.at(-1)).toMatchObject({ kind: 'brain', outcome: 'failed', inputTokens: 18_000 });
     expect(calls.filter(call => call.url.includes('/responses'))).toHaveLength(1);
     expect(calls.at(-1)).toMatchObject({ method: 'DELETE', url: expect.stringContaining('/conversations/conv_1?') });
+  });
+
+  it('distinguishes the 60s headers limit from a wake deadline even when the log sink throws', async () => {
+    vi.useFakeTimers();
+    try {
+      const runId = '00000000-0000-4000-8000-000000000033';
+      const log = vi.fn(() => { throw new Error('test sink'); });
+      const { gateway, calls } = setup([
+        (_, signal) => new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))),
+      ], { log });
+      const run = gateway.runBrain({ runId, body: 'private' }, new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await run).toMatchObject({ outcome: 'failed', estimated: false, costDkk: 0 });
+      expect(calls.map(call => call.method)).toEqual(['POST', 'POST', 'DELETE']);
+      expect(log).toHaveBeenCalledWith('pi.brain_run', expect.objectContaining({
+        activationId: runId, stage: 'response_headers', headersReceived: false, sawModelActivity: false,
+        round: 1, attempt: 1, mcpRequests: 0, mcpCompleted: 0, errorDetail: 'connect_timeout', cancelConfirmed: false,
+      }));
+      expect(JSON.stringify(log.mock.calls)).not.toMatch(/private|firstEventMs/u);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['cancelled', 'completed'])('freezes in-flight MCP counts at the 240s limit and checks the cancellation status (%s)', async status => {
+    const runId = '00000000-0000-4000-8000-000000000034';
+    const log = vi.fn();
+    const started = Promise.withResolvers<void>();
+    const deadline = new AbortController();
+    const realTimeout = AbortSignal.timeout;
+    const clock = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 240_000 ? deadline.signal : realTimeout(ms));
+    try {
+      const { gateway, registry, setCancel, calls } = setup([call => {
+        const grant = registry.resolve(turnOf(call))!;
+        grant.requests.count++;
+        setCancel(() => {
+          grant.requests.completed++; // A late reply during cancellation must not mask the stall.
+          return Response.json({ status, output: [] });
+        });
+        return new Response(new ReadableStream({
+          start(controller) {
+            const created = frame({ type: 'response.created', response: { id: 'private-response' } });
+            controller.enqueue(new TextEncoder().encode(created + tool));
+          },
+          pull() { started.resolve(); },
+        }, { highWaterMark: 0 }));
+      }], { log });
+      const run = gateway.runBrain({ runId, body: 'private' }, new AbortController().signal);
+      await started.promise;
+      deadline.abort(new DOMException('test deadline', 'TimeoutError'));
+      expect(await run).toMatchObject({ outcome: 'timeout', estimated: true, usage: { inputTokens: 18_000, outputTokens: 0 } });
+      expect(calls.map(call => call.method)).toEqual(['POST', 'POST', 'POST', 'DELETE']);
+      expect(log).toHaveBeenCalledWith('pi.brain_run', expect.objectContaining({
+        activationId: runId, stage: 'stream', headersReceived: true, firstEventMs: expect.any(Number), sawModelActivity: true,
+        round: 1, attempt: 1, mcpRequests: 1, mcpCompleted: 0, tools: 0, errorDetail: 'brain_deadline', cancelConfirmed: status === 'cancelled',
+      }));
+      const confirmations = log.mock.calls.filter(([event]) => event === 'pi.stream_cancelled');
+      expect(confirmations).toEqual(status === 'cancelled' ? [['pi.stream_cancelled', { reqId: runId, round: 1, attempt: 1 }]] : []);
+      expect(JSON.stringify(log.mock.calls)).not.toContain('private');
+    } finally { clock.mockRestore(); }
   });
 
   it('deletes the scratch conversation when the wake is cancelled, even with an aborted turn signal', async () => {

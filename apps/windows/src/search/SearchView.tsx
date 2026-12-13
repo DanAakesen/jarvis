@@ -1,3 +1,4 @@
+import { usePageState, usePageTopic } from "../design/PageMemory";
 import { Loading } from "../design/Loading";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, CheckCircle, FileText, MagnifyingGlass, Minus, NotePencil, PencilSimple, Plus, WarningCircle, X } from "@phosphor-icons/react";
@@ -16,7 +17,7 @@ import { openMarkdown } from "../../shared/vault-note.mjs";
 import { layoutBrain, rankMatches } from "./brain-layout.mjs";
 import "../design/search.css";
 
-type Props = { pane?: PaneSize; library: Library; reduced: boolean; account: string | null; navigate: (section: "tasks" | "notes") => void };
+type Props = { onDetail?: (open: boolean) => void; pane?: PaneSize; library: Library; reduced: boolean; account: string | null; navigate: (section: "tasks" | "notes") => void };
 /** The colours of the folders, in the approved order: the largest folder takes the first. */
 const palette: [number, number, number][] = [[242, 154, 58], [120, 199, 253], [183, 75, 33], [63, 125, 240], [241, 233, 220], [142, 245, 119], [102, 146, 122]];
 /** The top-level folder of a path in the vault. */
@@ -41,12 +42,13 @@ function snippet(body: string, terms: string[]) {
 
 /** Search: the vault as a round cloud of notes and tasks, grouped by its top-level folders, with the search field under it.
  *  A query turns the cloud to the matches and lists them by folder on the right, above the selected item. */
-export function SearchView({ pane, library, reduced, account, navigate }: Props) {
+export function SearchView({ onDetail, pane, library, reduced, account, navigate }: Props) {
   const read = useWorkspaceRead<Graph>(account, "graph", {}, previewGraph, validGraph);
-  const [text, setText] = useState(""), [query, setQuery] = useState("");
-  const [showNotes, setShowNotes] = useState(true), [showTasks, setShowTasks] = useState(true), folder = "";
-  const [selected, setSelected] = useState(""), [off, setOff] = useState<ReadonlySet<string>>(new Set());
-  const [detail, setDetail] = useState<Detail>(), [width, setWidth] = useState(40), [limit, setLimit] = useState(80), [texts, setTexts] = useState<Record<string, string>>({});
+  const [text, setText] = usePageState("text", ""), [query, setQuery] = usePageState("query", "");
+  const [showNotes, setShowNotes] = usePageState("notes", true), [showTasks, setShowTasks] = usePageState("tasks", true), folder = "";
+  const [selected, setSelected] = usePageState("selection", ""), [off, setOff] = usePageState<ReadonlySet<string>>("groups", new Set());
+  const [detail, setDetail] = useState<Detail>(), [width, setWidth] = useState(40), [limit, setLimit] = usePageState("limit", 80), [texts, setTexts] = useState<Record<string, string>>({});
+  useEffect(() => { onDetail?.(!!detail); }, [detail, onDetail]);
   const canvas = useRef<GraphCloudHandle>(null);
   // The width of the right panel, dragged at its left edge and remembered.
   const [side, setSideState] = useState(() => { try { return Number(localStorage.getItem("jarvis.windows.search.side")) || 360; } catch { return 360; } });
@@ -55,7 +57,10 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
     const timer = setTimeout(() => setQuery(text.trim()), text.trim() ? 160 : 0);
     return () => clearTimeout(timer);
   }, [text]);
-  useEffect(() => { setDetail(undefined); setLimit(80); }, [query, folder, account]);
+  const previous = useRef(query);
+  useEffect(() => {
+    if (previous.current !== query) { setDetail(undefined); setLimit(80); setSelected(""); previous.current = query; }
+  }, [query, setSelected, setLimit]);
   useEffect(() => { setTexts({}); }, [account, library.revision]);
 
   const graph = read.data;
@@ -106,11 +111,15 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
   const matches = useMemo(() => brain && query && !pending ? rankMatches(brain, ids, query) : null, [brain, wave, pending]);
   const matchIds = useMemo(() => matches && brain ? new Set(matches.map(i => brain.nodes[i].id)) : null, [matches, brain]);
   // A new set of results selects its best match.
-  useEffect(() => { setSelected(matches?.length && brain ? brain.nodes[matches[0]].id : ""); }, [wave, pending]);
+  useEffect(() => {
+    if (pending || !brain || !query) return;
+    setSelected(id => matchIds?.has(id) ? id : matches?.length ? brain.nodes[matches[0]].id : "");
+  }, [matches, matchIds, brain, query, pending, setSelected]);
 
   const node = brain && selected ? brain.nodes[brain.index.get(selected) ?? -1] : undefined;
   const chosenTask = selected.startsWith("task:") ? library.tasks.items.find(task => "task:" + task.id === selected) : undefined;
   const chosenNote = !chosenTask && node ? library.notes.items.find(note => note.id === node.path) ?? { id: node.path, title: node.title, folder: node.directory, body: "", pinned: false } : undefined;
+  usePageTopic(chosenTask?.title || chosenNote?.title || query);
   function openNote(note: Pick<Note, "id" | "folder">) { library.setFolder(note.folder); library.notes.setQuery(""); void library.notes.open(note.id); navigate("notes"); }
   function openTask(task: Task) { library.setScope("All"); library.tasks.setQuery(""); library.tasks.open(task.id); navigate("tasks"); }
   function open(id: string) {

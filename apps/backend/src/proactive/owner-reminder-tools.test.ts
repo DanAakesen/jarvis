@@ -37,6 +37,15 @@ function ownerRequest(): FastifyRequest {
 }
 
 describe('owner_reminders delivery evidence', () => {
+  it('lets wakes read reminders without changing the owner schedule', async () => {
+    const tool = createOwnerReminderTool({ ownerObjectId: owner, store: createMemoryOwnerReminderStore(), vault: vault() as never, now: () => now });
+    const wake = { ...ownerRequest(), jarvisPi: 'wake', agentPrincipal: { kind: 'jarvis-agent' } } as unknown as FastifyRequest;
+    const signal = AbortSignal.timeout(1_000);
+    await expect(tool.execute({ operation: 'read' }, wake, signal)).resolves.toMatchObject({ operation: 'read' });
+    await expect(tool.execute({ operation: 'create', task: taskTitle, fireAt: '2026-11-20T10:05:00.000Z' }, wake, signal))
+      .rejects.toThrow(/background/iu);
+  });
+
   it('confirms only persistence at creation, not device delivery', async () => {
     const store = createMemoryOwnerReminderStore();
     const tool = createOwnerReminderTool({

@@ -1,3 +1,5 @@
+import type { ReminderActions } from './reminder-actions.js';
+import { reminderFields } from '../push/notification-kind.js';
 import { automaticReminderNotificationId, type AutomaticReminderReceipts } from '../database/automatic-reminder-receipts.js';
 import type { ApprovalNotificationServices } from '../push/approval-notifications.js';
 import { buildPushPayload, reminderBatch, type ReminderResult, type AutomaticReminderOccurrence, type SystemPushOutcome, type SystemPushRequest } from './push-delivery.js';
@@ -5,6 +7,7 @@ import { buildPushPayload, reminderBatch, type ReminderResult, type AutomaticRem
 export async function sendAutomaticReminders(
   owner: string, services: Pick<ApprovalNotificationServices, 'store' | 'sender'>, receipts: AutomaticReminderReceipts,
   request: SystemPushRequest, occurrences: readonly AutomaticReminderOccurrence[], now: Date, signal: AbortSignal,
+  actions?: Pick<ReminderActions, 'prepare'>,
 ): Promise<SystemPushOutcome | undefined> {
   const devices = new Map((await services.store.list(owner)).map(device => [device.registrationId.toLowerCase(), device]));
   const claim = await receipts.claim(occurrences, [...devices.keys()], now);
@@ -45,8 +48,12 @@ export async function sendAutomaticReminders(
     const scoped = reminderBatch(request, rows.map(row => byId.get(row.reminderId)!), now);
     const { itemId, kind } = scoped;
     const { title, body } = JSON.parse(buildPushPayload(scoped, now).toString('utf8'));
-    const payload = Buffer.from(JSON.stringify({ aps: { alert: { title, body }, sound: 'default',
-      category: 'jarvis.proactive', 'thread-id': 'jarvis.proactive' }, proactiveItemID: itemId, kind }));
+    // Never attach a single-task action to a legacy batch, even on a retry after an upgrade.
+    const single = rows.length === 1 ? scoped.automaticOccurrences?.[0] : undefined;
+    const actionId = device.reminderActions && device.showActions && single?.targetHash
+      ? await actions?.prepare(single.id, itemId, single.targetHash) : undefined;
+    const payload = Buffer.from(JSON.stringify({ aps: { alert: { title, body }, ...reminderFields(device, actionId) },
+      proactiveItemID: itemId, kind, ...(actionId ? { reminderActionID: actionId } : {}) }));
     const result = await services.sender.send(device.deviceToken, payload, now.getTime() + 3_600_000,
       AbortSignal.any([signal, AbortSignal.timeout(6000)]), notificationId).catch(() => undefined);
     if (result?.submitted === false) {

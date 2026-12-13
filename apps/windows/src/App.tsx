@@ -496,6 +496,11 @@ export function App() {
     chat.dispatch({ type: "voice", active: true });
     if (!chat.busy) chat.dispatch({ type: "capture", input: "voice" });
   };
+  // The bar of a call in the mini bar opens the widget on Chat, where the call has its voice screen.
+  const openVoice = () => {
+    select("chat");
+    openChat();
+  };
   const dockTo = (value: Edge) => {
     if (window.jarvisWindow) window.jarvisWindow.dockTo?.(value);
     else {
@@ -865,7 +870,7 @@ export function App() {
                   </> : native && !appearance.account ? (
                     <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost jv-grow" onClick={openChat}>Sign in to ask Jarvis</button>
                   ) : (
-                    <ChatComposer bar chat={chat} reduced={reduced} full={false} composer={barField} onVoice={voiceFromBar} />
+                    <ChatComposer bar chat={chat} reduced={reduced} full={false} composer={barField} onVoice={voiceFromBar} onOpenVoice={openVoice} />
                   )}
                   {!panelOpen && <>
                     <u aria-hidden="true" />

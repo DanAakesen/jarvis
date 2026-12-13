@@ -17,7 +17,6 @@ export { modelRoles, researchDepths };
 export const roleLabels: Record<ModelRole, { label: string }> = {
   chat: { label: 'Chat' },
   vision: { label: 'Vision' },
-  research: { label: 'Research' },
   image: { label: 'Image prompts' },
   voice: { label: 'Voice' },
   embedding: { label: 'Embeddings' },
