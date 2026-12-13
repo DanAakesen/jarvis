@@ -80,6 +80,8 @@ export function createLiveXContext(now: () => number = Date.now) {
   const pending = new Map<string, { text: string; quotedText?: string; expiresAt: number; expiry: NodeJS.Timeout }>();
   // Semantic candidates whose latest review wake had no text. Without it, relevance cannot be judged.
   const withoutText = new Set<string>();
+  // Semantic candidates whose latest review wake was given their text: the positive record that a review could read the post (#2226).
+  const withText = new Set<string>();
   function discard(id: string) {
     const entry = pending.get(id);
     if (entry) clearTimeout(entry.expiry);
@@ -100,10 +102,10 @@ export function createLiveXContext(now: () => number = Date.now) {
       const entry = live(id);
       if (semanticReview && mark) {
         withoutText.delete(id);
-        if (!entry) {
-          withoutText.add(id);
-          if (withoutText.size > 1_024) withoutText.delete(withoutText.values().next().value!);
-        }
+        withText.delete(id);
+        const marked = entry ? withText : withoutText;
+        marked.add(id);
+        if (marked.size > 1_024) marked.delete(marked.values().next().value!);
       }
       if (entry) {
         const payload: LiveXPayload = entry.quotedText
@@ -145,6 +147,8 @@ export function createLiveXContext(now: () => number = Date.now) {
     peek(events: readonly Pick<QueuedEvent, 'source' | 'kind' | 'detail'>[]): string[] { return render(events, false); },
     /** True when a wake reviewed this candidate without its text, so no finding may cite it. */
     textUnavailable(id: string) { return withoutText.has(id); },
-    clear() { for (const id of pending.keys()) discard(id); withoutText.clear(); },
+    /** True when the latest real review wake of this candidate was given its text. */
+    textPresented(id: string) { return withText.has(id); },
+    clear() { for (const id of pending.keys()) discard(id); withoutText.clear(); withText.clear(); },
   };
 }

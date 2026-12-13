@@ -1,4 +1,4 @@
-import { backgroundTurnAllowance } from '@jarvis/contracts';
+import { backgroundTurnAllowance, type XWatchlist } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Writable } from 'node:stream';
@@ -59,6 +59,8 @@ function setup(options: {
   readLooseEnds?: BrainOptions['readLooseEnds'];
   takeLiveSourceContext?: BrainOptions['takeLiveSourceContext'];
   isLiveSourceTextUnavailable?: BrainOptions['isLiveSourceTextUnavailable'];
+  readXWatchlist?: BrainOptions['readXWatchlist'];
+  wasLiveSourceTextPresented?: BrainOptions['wasLiveSourceTextPresented'];
   readOwnerContext?: BrainOptions['readOwnerContext'];
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
@@ -105,6 +107,8 @@ function setup(options: {
     ...(options.readLooseEnds ? { readLooseEnds: options.readLooseEnds } : {}),
     ...(options.takeLiveSourceContext ? { takeLiveSourceContext: options.takeLiveSourceContext } : {}),
     ...(options.isLiveSourceTextUnavailable ? { isLiveSourceTextUnavailable: options.isLiveSourceTextUnavailable } : {}),
+    ...(options.readXWatchlist ? { readXWatchlist: options.readXWatchlist } : {}),
+    ...(options.wasLiveSourceTextPresented ? { wasLiveSourceTextPresented: options.wasLiveSourceTextPresented } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   const ready = (async () => {
@@ -1222,6 +1226,173 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual([
       'unread:text_unavailable',
     ]);
+  });
+
+  describe('an X watch post whose failed look read it and whose retry could not (#2226)', () => {
+    const watchlist: XWatchlist = { watches: [
+      { id: 'w-push', handle: 'pushed', interest: 'Releases', delivery: 'push', enabled: true },
+      { id: 'w-inbox', handle: 'filed', interest: 'Releases', delivery: 'inbox', enabled: true },
+    ] };
+    const postId = (n: number) => String(2000000000 + n);
+    const candidate = (n: number, at: Date, watchId: string): ProactiveEventInput => ({
+      ...event(n, 'x', at.toISOString()), kind: 'watch.matched', dedupeKey: 'x:watched-post:' + postId(n),
+      summary: 'Post candidate for @' + watchId, detail: { postId: postId(n), delivery: 'push', watchIds: [watchId], semanticReviewCandidate: true },
+    });
+    const quietAll = (body: string) => ({ text: JSON.stringify({
+      quiet: Object.fromEntries([...body.matchAll(/^- ([\da-f-]{36}) \|/gmu)].map(m => [m[1], 'no_action'])) }) });
+    /** The real live text context on the test clock; `looks` scripts each wake: fail, quiet, or close nothing. */
+    async function live(looks: readonly ('fail' | 'failQuiet' | 'quiet' | 'silent')[], extra: { failBeforeCommit?: () => boolean } = {}) {
+      // Called only after `t` exists: the first offer or wake is below.
+      const liveX = createLiveXContext(() => t.now().getTime());
+      const has = (item: QueuedEvent) => typeof item.detail.postId === 'string';
+      const t = setup({
+        ...extra,
+        readXWatchlist: async () => watchlist, takeLiveSourceContext: liveX.take,
+        isLiveSourceTextUnavailable: item => has(item) && liveX.textUnavailable(item.detail.postId as string),
+        wasLiveSourceTextPresented: item => has(item) && liveX.textPresented(item.detail.postId as string),
+        decide: async ({ body }) => {
+          const look = looks[t.gateway.wakes.length - 1] ?? 'quiet';
+          return look === 'fail' ? { text: '', fail: true } : look === 'failQuiet' ? { ...quietAll(body), fail: true }
+            : look === 'silent' ? { text: 'Looked.' } : quietAll(body);
+        },
+      });
+      await t.ready;
+      await t.proactive.settings.patch({ sources: { x: true } });
+      const arrive = async (n: number, watchId: string) => { liveX.offer(postId(n), 'Post text ' + n); await t.enqueue(candidate(n, t.now(), watchId)); };
+      const settles = vi.spyOn(t.queue, 'settle');
+      const outcomes = () => settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome));
+      const notices = () => sentToDan(t).filter(message => message.text.includes('from your X watch'));
+      return { t, liveX, arrive, settles, outcomes, notices };
+    }
+    const expire = (t: ReturnType<typeof setup>) => t.advance(16 * 60_000);
+
+    it('names a post on a push watch once, after its look read it and failed and its retry could not read it', async () => {
+      const { t, arrive, settles, notices } = await live(['fail', 'quiet']);
+      await arrive(401, 'w-push');
+      await arrive(402, 'w-inbox');
+      expect((await t.tick()).outcome).toBe('failed');
+      expect(t.gateway.wakes[0]!.body).toContain('Post text 401');
+      expect(settles).not.toHaveBeenCalled();
+      expire(t);
+      await t.tick();
+      expect(t.gateway.wakes).toHaveLength(2);
+      expect(t.gateway.wakes[1]!.body).toContain('its source text is unavailable');
+      expect(notices().map(message => message.text)).toEqual(['I could not read this post from your X watch in time to judge it, so please '
+        + 'look at it yourself: Post candidate for @w-push (https://x.com/i/web/status/2000000401)']);
+      expect(t.conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
+        notificationTitle: 'Please check this X post', notificationBody: 'Open Chat for the link.',
+      });
+      // The Inbox watch's post read and failed the same way, but the owner chose no push for it.
+      const runId = t.gateway.wakes[1]!.runId;
+      expect(settles.mock.calls.flatMap(([items]) => items).map(({ outcome, batchId }) => [outcome, batchId])).toEqual([
+        ['unread:text_unavailable', runId], ['unread:text_unavailable:owner_notified', runId],
+      ]);
+      t.advance(2 * 60 * 60_000);
+      await t.tick();
+      expect(notices()).toHaveLength(1);
+      expect(t.gateway.wakes).toHaveLength(2);
+    });
+
+    it('stays quiet for a late first look, a look that read the post and finished, and a quiet judgement', async () => {
+      // Late first look that fails: the text was gone before any review read it, so the failure proves nothing about the post.
+      const late = await live(['fail']);
+      await late.arrive(411, 'w-push');
+      expire(late.t);
+      expect((await late.t.tick()).outcome).toBe('failed');
+      expect(late.outcomes()).toEqual(['unread:text_unavailable']);
+      // A look that read the post and finished without a decision, then a retry without the text: no failed look, no notice.
+      const finished = await live(['silent']);
+      await finished.arrive(412, 'w-push');
+      await finished.t.tick();
+      finished.t.advance(2 * 60 * 60_000);
+      await finished.t.tick();
+      expect(finished.t.gateway.wakes).toHaveLength(2);
+      expect(finished.outcomes()).toEqual(['unread:text_unavailable']);
+      // PI read the post and judged it quiet: the judgement stands.
+      const quiet = await live(['quiet']);
+      await quiet.arrive(413, 'w-push');
+      await quiet.t.tick();
+      expect(quiet.outcomes()).toEqual(['background_outreach:quiet:no_action']);
+      // PI read the post and judged it quiet, then its wake failed: the explicit judgement still stands and no notice follows.
+      const failedQuiet = await live(['failQuiet', 'quiet']);
+      await failedQuiet.arrive(414, 'w-push');
+      expect((await failedQuiet.t.tick()).outcome).toBe('failed');
+      expire(failedQuiet.t);
+      await failedQuiet.t.tick();
+      expect(failedQuiet.outcomes()).toEqual(['background_outreach:quiet:no_action']);
+      expect(failedQuiet.t.gateway.wakes).toHaveLength(1);
+      for (const run of [late, finished, quiet, failedQuiet]) expect(run.notices()).toEqual([]);
+    });
+
+    it('tries a failed notice again without waking PI, and never records it as delivered before it is', async () => {
+      let down = false;
+      const { t, arrive, outcomes, notices } = await live(['fail', 'quiet'], { failBeforeCommit: () => down });
+      await arrive(421, 'w-push');
+      await t.tick();
+      expire(t);
+      down = true;
+      await t.tick();
+      expect(t.gateway.wakes).toHaveLength(2);
+      expect(notices()).toEqual([]);
+      expect(outcomes()).toEqual([]);
+      down = false;
+      t.advance(MIN_WAKE_GAP_MS);
+      await t.tick();
+      expect(t.gateway.wakes).toHaveLength(2);
+      expect(notices()).toHaveLength(1);
+      expect(outcomes()).toEqual(['unread:text_unavailable:owner_notified']);
+    });
+
+    it('keeps two posts held by the daily limit in one notice after a restart, without PI', async () => {
+      const { t, arrive, outcomes, notices } = await live(['fail', 'quiet']);
+      await arrive(432, 'w-push');
+      await arrive(431, 'w-push');
+      await t.tick();
+      for (let i = 0; i < 8; i += 1) await t.comms.send({ text: 'Earlier message ' + i }, { runId: randomUUID(), sent: [], wrote: [], looked: [] }, signal());
+      expire(t);
+      await t.tick();
+      expect(t.gateway.wakes).toHaveLength(2);
+      expect(notices()).toEqual([]);
+      expect(outcomes()).toEqual([]);
+      const pushes = t.pushes.length;
+      // A new process: no live text, the same queue and Chat store.
+      const restarted = createBrain({
+        queue: t.queue, gateway: t.gateway, proactive: t.proactive, piStore: t.piStore, comms: t.comms,
+        decisionLog: createDecisionLog({ area: createPiArea({ vault: t.vault }) }), owner, timeZone: 'Europe/Copenhagen', now: t.now,
+        readXWatchlist: async () => watchlist,
+      });
+      t.advance(14 * 60 * 60_000);
+      restarted.wake();
+      await restarted.tick(signal());
+      expect(t.gateway.wakes).toHaveLength(2);
+      expect(notices().map(message => message.text)).toEqual(['I could not read 2 posts from your X watches in time to judge them, so please '
+        + 'look at them yourself: Post candidate for @w-push (https://x.com/i/web/status/2000000431); Post candidate for @w-push (https://x.com/i/web/status/2000000432)']);
+      expect(t.pushes.length - pushes).toBe(1);
+      expect(outcomes()).toEqual(['unread:text_unavailable:owner_notified', 'unread:text_unavailable:owner_notified']);
+    });
+
+    it('finds a notice whose save committed but whose answer was lost, and never stores a second one', async () => {
+      const { t, arrive, outcomes, notices } = await live(['fail', 'quiet']);
+      const store = t.conversations.store;
+      const save = store.addProactiveMessage;
+      let lose = true;
+      store.addProactiveMessage = async input => {
+        const saved = await save(input);
+        if (lose && input.text.includes('from your X watch')) { lose = false; throw new Error('answer lost'); }
+        return saved;
+      };
+      await arrive(441, 'w-push');
+      await t.tick();
+      expire(t);
+      await t.tick();
+      expect(notices()).toHaveLength(1);
+      expect(outcomes()).toEqual([]);
+      t.advance(MIN_WAKE_GAP_MS);
+      await t.tick();
+      expect(notices()).toHaveLength(1);
+      expect(t.gateway.wakes).toHaveLength(2);
+      expect(outcomes()).toEqual(['unread:text_unavailable:owner_notified']);
+    });
   });
 
   it('includes quoted post text in X wakes, truncates quoted text to preserve the wake size guard, and never settles live caught-up text as text_unavailable (#2462)', async () => {
