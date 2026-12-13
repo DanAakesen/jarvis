@@ -811,9 +811,9 @@ describe('PI situational state', () => {
   });
 
   it.each([
-    ['facts', 2],
-    ['no facts', 0],
-  ])('treats a later change as non-baseline after a first observation with %s that could not be projected', async (_label, firstCount) => {
+    { firstCount: 2, fail: false }, { firstCount: 0, fail: false },
+    { firstCount: 2, fail: true }, { firstCount: 0, fail: true },
+  ])('reports a change outside the full projection (initial items $firstCount, failed read $fail)', async ({ firstCount, fail }) => {
     let clock = new Date(at);
     const { full, store, proactive, service } = await setupFullContext(() => clock);
     const fact = (index: number, text = `Synthetic item ${index}`) => ({
@@ -821,38 +821,56 @@ describe('PI situational state', () => {
       label: 'Synthetic itinerary', text, observedAt: clock.toISOString(),
     });
     let facts = Array.from({ length: firstCount }, (_, index) => fact(index));
-    const queued: { source: string; kind: string }[] = [];
-    const poller = createSourceChangePoller({
+    const queue = createMemoryEventQueueStore();
+    // Other processed events for this source do not establish a successful observation.
+    const earlier = await queue.enqueue({ source: 'travel', kind: 'observation.unavailable',
+      dedupeKey: 'earlier', summary: 'Earlier failure', occurredAt: clock }, clock);
+    await queue.settle([{ id: earlier.id, outcome: 'silence' }], clock);
+    let unavailable = false;
+    const start = () => createSourceChangePoller({
       sources: [{ id: 'travel', label: 'Travel', async read() {
+        if (unavailable) throw new Error('Unavailable');
         return { source: 'travel', state: 'ok', reason: null, observedAt: clock.toISOString(), facts };
       } }],
-      sink: { enqueue: async (event) => { queued.push(event); } },
-      queue: createMemoryEventQueueStore(),
+      sink: { enqueue: async (event) => { await queue.enqueue(event, clock); } },
+      queue,
       now: () => clock,
       settings: async () => defaultProactiveSettings(),
       observe: (source, result, abort) => service.observe(source, result, abort),
     });
     const advance = () => { clock = new Date(clock.getTime() + 60_000); };
 
+    const poller = start();
     await poller.poll();
     const afterFirst = store.records.get(owner)!;
     expect(afterFirst.state.refs).toEqual(full.refs);
     expect(afterFirst.state.facts).toEqual(full.facts);
     expect(afterFirst.state.sources.find(({ id }) => id === 'travel')).toMatchObject({ state: 'missing', observedAt: null });
     expect(afterFirst.authoritativeRefs.filter(({ source }) => source === 'travel')).toHaveLength(firstCount);
-    expect(queued).toHaveLength(0);
+    expect(await queue.hasSource('travel', 'observation.baseline')).toBe(firstCount === 0);
+    expect(await queue.hasWork(clock)).toBe(false);
+
+    if (fail) {
+      advance();
+      unavailable = true;
+      await poller.poll();
+      unavailable = false;
+      const receipts = store.records.get(owner)!.authoritativeRefs.filter(ref => ref.source === 'travel');
+      expect(receipts.filter(ref => ref.invalidatedAt === clock.toISOString() && ref.staleReason === 'read_failed')).toHaveLength(firstCount);
+    }
+    await poller.stop();
+    const restarted = start();
+    advance();
+    // Even identical facts are fresh evidence after a failed observation.
+    if (!firstCount) facts = [fact(0)];
+    else if (!fail) facts[0] = fact(0, 'Synthetic item 0 changed');
+    await restarted.poll();
+    const due = await queue.peekDue(clock, 10);
+    expect(due).toMatchObject([{ source: 'travel', kind: 'observation.changed' }]);
 
     advance();
-    facts = firstCount > 0
-      ? facts.map((entry, index) => index === 0 ? fact(0, 'Synthetic item 0 changed') : entry)
-      : [fact(0)];
-    await poller.poll();
-    expect(queued).toHaveLength(1);
-    expect(queued[0]).toMatchObject({ source: 'travel', kind: 'observation.changed' });
-
-    advance();
-    await poller.poll();
-    expect(queued).toHaveLength(1);
+    await restarted.poll();
+    expect(await queue.peekDue(clock, 10)).toEqual(due);
     const finalState = store.records.get(owner)!.state;
     expect(finalState.refs).toEqual(full.refs);
     expect(finalState.facts).toEqual(full.facts);

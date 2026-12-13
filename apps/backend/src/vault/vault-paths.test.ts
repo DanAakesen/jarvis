@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { VaultIndexStore } from '../database/memory-store.js';
 import { blobSha } from '../inbox/note.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
+import { readVaultTasks } from '../proactive/todo-discovery.js';
+import { createWatchTaskCapture } from './watch-task-capture.js';
 import { taskLineVersion } from '../proactive/todo-file.js';
 import { createMemoryProactiveTodoReceiptStore } from '../proactive/todo-store.js';
 import { createProactiveTodoWriter } from '../proactive/todo-writer.js';
@@ -86,6 +88,19 @@ describe('vault paths', () => {
     expect(vault.files.get(VAULT_TASK_LIST_PATHS.personal)).toContain('(proactive) Pack the gym bag');
   });
 
+  it('returns a saved Watch task after a lost reply even when the owner has since ticked it', async () => {
+    const submissionId = '00000000-0000-4000-8000-000000000001';
+    const client = memoryVault({ [VAULT_TASK_LIST_PATHS.personal]: '- [x] Modified 🆔 ' + submissionId + '\n' });
+    const writer = createTaskWriter({ ...taskWriteHelpers, client, log: vi.fn(), onWrite: vi.fn() });
+    const complete = vi.fn();
+    const capture = createWatchTaskCapture({ writer, shouldRedact: () => false,
+      store: { get: async () => null, reserve: async (_owner, _id, value) => value, complete } });
+    await expect(capture('owner', { submissionId, submittedAt: '2026-11-20T10:00:00Z', timeZone: 'UTC', mode: 'manual',
+      fields: { text: 'Original' } }, signal)).resolves.toMatchObject({ done: true, text: 'Modified', commit: null });
+    expect(complete).toHaveBeenCalledOnce();
+    expect(client.write).not.toHaveBeenCalled();
+  });
+
   it('renames legacy Task inbox notes once on sync, preserves content, and migrates path-keyed state', async () => {
     const dentistLine = '- [ ] Call the dentist 📅 2026-11-20 🆔 abc123';
     const personalBody = `# Task inbox\n\n${dentistLine}\n`;
@@ -146,10 +161,9 @@ describe('vault paths', () => {
 
   it('merges a legacy Task inbox note into an existing Personal tasks note without overwriting or duplicating tasks', async () => {
     const sharedLine = '- [ ] Pay rent 📅 2026-11-20';
-    const legacyOnlyLine = '- [ ] Buy milk 🆔 m999';
     const targetOnlyLine = '- [ ] Book flights';
     const vault = memoryVault({
-      [LEGACY_VAULT_TASK_LIST_PATHS.personal]: `# Inbox\n\n${sharedLine}\n${legacyOnlyLine}\nKeep receipt in folder.\n`,
+      [LEGACY_VAULT_TASK_LIST_PATHS.personal]: `# Inbox\n\n${sharedLine}\nKeep receipt in folder.\n`,
       [VAULT_TASK_LIST_PATHS.personal]: `# Personal tasks\n\n${targetOnlyLine}\n${sharedLine}\n`,
     });
     const module = createVaultModule({
@@ -166,7 +180,6 @@ describe('vault paths', () => {
     expect(merged.startsWith('# Personal tasks\n')).toBe(true);
     expect(merged).not.toContain('# Inbox');
     expect(merged).toContain(targetOnlyLine);
-    expect(merged).toContain(legacyOnlyLine);
     expect(merged).toContain('Keep receipt in folder.');
     expect(merged.match(/Pay rent/gu)).toHaveLength(1);
   });
@@ -179,10 +192,12 @@ describe('vault paths', () => {
       [VAULT_TASK_LIST_PATHS.personal]: targetBody,
     });
     const logs: Array<{ event: string; fields: VaultLogFields }> = [];
+    const notice = vi.fn(async () => {});
     const module = createVaultModule({
       client: vault as never,
       indexStore: indexStoreFake(),
       memoryStore: { getSourceMessage: vi.fn() },
+      onTaskListConflict: notice,
       log: (event, fields) => { logs.push({ event, fields }); },
     });
 
@@ -196,47 +211,43 @@ describe('vault paths', () => {
     expect(vault.files.get(LEGACY_VAULT_TASK_LIST_PATHS.personal)).toBe(legacyBody);
     expect(vault.files.get(VAULT_TASK_LIST_PATHS.personal)).toBe(targetBody);
     const writeLogs = logs.filter(({ event }) => event === 'vault.write');
-    expect(writeLogs).toEqual([{ event: 'vault.write', fields: { outcome: 'refused', folder: 'Personal' } }]);
+    expect(notice).toHaveBeenCalledOnce();
+    expect(notice).toHaveBeenCalledWith(LEGACY_VAULT_TASK_LIST_PATHS.personal, VAULT_TASK_LIST_PATHS.personal, signal);
+    expect(writeLogs).toEqual([{ event: 'vault.write', fields: { outcome: 'refused', folder: 'Personal', reason: 'unmatched_legacy_task' } }]);
   });
 
-  it('preserves repeated plain lines and indented identical sub-tasks under separate parents during merge', async () => {
-    const legacyBody = [
-      '# Task inbox',
-      '',
-      '- [ ] Check meter',
-      '- [ ] Check meter',
-      '- [ ] Parent alpha',
-      '  - [ ] Review checklist',
-      '- [ ] Parent beta',
-      '  - [ ] Review checklist',
-      '',
-    ].join('\n');
-    const targetBody = '# Personal tasks\n\n- [ ] Check meter\n- [ ] Review checklist\n';
-    const vault = memoryVault({
-      [LEGACY_VAULT_TASK_LIST_PATHS.personal]: legacyBody,
-      [VAULT_TASK_LIST_PATHS.personal]: targetBody,
-    });
+  it('bounds a failed legacy notice independently of the rename and changing current note', async () => {
+    const vault = memoryVault({ [LEGACY_VAULT_TASK_LIST_PATHS.personal]: '- [ ] Old', [VAULT_TASK_LIST_PATHS.personal]: '# Current' });
+    const notice = vi.fn(async () => { throw new Error('Offline'); });
+    const reasons: unknown[] = [];
     const module = createVaultModule({
-      client: vault as never,
-      indexStore: indexStoreFake(),
-      memoryStore: { getSourceMessage: vi.fn() },
+      client: vault as never, indexStore: indexStoreFake(), memoryStore: { getSourceMessage: vi.fn() },
+      onTaskListConflict: notice, log: (_, fields) => { if (fields.outcome === 'error') reasons.push(fields.reason); },
     });
+    for (let i = 0; i < 5; i++) {
+      vault.files.set(VAULT_TASK_LIST_PATHS.personal, '# Current ' + i);
+      await module.synchronize(signal);
+    }
+    expect(notice).toHaveBeenCalledTimes(3);
+    expect(reasons).toEqual(Array(3).fill('notice_failed'));
+    expect(vault.move).not.toHaveBeenCalled();
+  });
 
+  it('keeps stale and reparented lines in their old note, outside tasks and wake reads', async () => {
+    const legacy = '# Inbox\n- [ ] Checked\n- [ ] Deleted\n- [ ] Parent\n  - [ ] Child\n';
+    const current = '# Personal tasks\n- [x] Checked\n- [ ] Parent\n- [ ] Other\n';
+    const vault = memoryVault({
+      [LEGACY_VAULT_TASK_LIST_PATHS.personal]: legacy,
+      [VAULT_TASK_LIST_PATHS.personal]: current,
+    });
+    const module = createVaultModule({ client: vault as never, indexStore: indexStoreFake(), memoryStore: { getSourceMessage: vi.fn() } });
     await module.synchronize(signal);
-
-    expect(vault.move).toHaveBeenCalledTimes(1);
-    expect(vault.files.has(LEGACY_VAULT_TASK_LIST_PATHS.personal)).toBe(false);
-    expect(vault.files.get(VAULT_TASK_LIST_PATHS.personal)).toBe([
-      '# Personal tasks',
-      '',
-      '- [ ] Check meter',
-      '- [ ] Review checklist',
-      '- [ ] Check meter',
-      '- [ ] Parent alpha',
-      '  - [ ] Review checklist',
-      '- [ ] Parent beta',
-      '  - [ ] Review checklist',
-      '',
-    ].join('\n'));
+    expect(vault.move).not.toHaveBeenCalled();
+    expect(vault.files.get(LEGACY_VAULT_TASK_LIST_PATHS.personal)).toBe(legacy);
+    expect(vault.files.get(VAULT_TASK_LIST_PATHS.personal)).toBe(current);
+    for (const all of [false, true]) {
+      const tasks = await readVaultTasks(vault, signal, all);
+      expect(tasks.filter(task => !task.done).map(task => task.text)).toEqual(['Parent', 'Other']);
+    }
   });
 });

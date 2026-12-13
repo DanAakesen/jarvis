@@ -1,4 +1,4 @@
-import { isPiWake, piWakeSource } from '../core/pi-authority.js';
+import { isPiWake } from '../core/pi-authority.js';
 import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
@@ -137,7 +137,7 @@ function parseInput(value: unknown): ReminderInput | undefined {
 }
 
 async function ownerMessage(request: FastifyRequest, ownerObjectId: string, signal: AbortSignal): Promise<{ id: string; text: string }> {
-  if (isPiWake(request)) return { id: piWakeSource(request).sessionId, text: '' };
+  if (isPiWake(request)) throw new ToolRefusal('A background check can only read reminders. Nothing was changed.');
   const direct = request.jarvisConversationMessage;
   const authorized = request.principal?.objectId.toLowerCase() === ownerObjectId.toLowerCase() ||
     request.agentPrincipal !== null && request.agentPrincipal !== undefined;
@@ -286,6 +286,7 @@ export function createOwnerReminderTool(options: {
 }): JarvisTool {
   return {
     name: 'owner_reminders',
+    wakeRefusal: input => input.operation === 'read' ? undefined : 'A background check can only read reminders. Nothing was changed.',
     execution: {
       defaultEffect: 'unclassified',
       operation: { field: 'operation', effects: { read: 'read', create: 'action', update: 'action', snooze: 'action', cancel: 'action' } },

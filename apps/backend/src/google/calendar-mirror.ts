@@ -10,6 +10,7 @@ export const WORK_MIRROR_BACKFILL_KEY = 'calendar.work_mirror_backfill';
 export const WORK_MIRROR_CLEANUP_KEY = 'calendar.work_mirror_cleanup';
 export const WORK_MIRROR_PROPERTY = 'jarvisWorkMirror';
 export const WORK_MIRROR_OPT_OUT_VALUE = 'off';
+export const WORK_MIRROR_CLEARED = 'cleared';
 export const WORK_MIRROR_FREE_REFUSAL = 'Free events cannot be added to the work calendar. Mark the event as busy first.';
 export const WORK_MIRROR_INELIGIBLE_REFUSAL = 'This event cannot be mirrored to the work calendar.';
 const PRIMARY_CALENDAR_CACHE_TTL_MS = 60 * 60_000;
@@ -164,7 +165,7 @@ export async function readWorkMirrorEmail(settingsStore?: SettingsStore | null):
 }
 
 /**
- * Records a change or clear of `calendar.workMirrorEmail` in durable cleanup state so any retired address is removed
+ * Records a change or clear of `calendar.workMirrorEmail` so invitations Jarvis added can be removed
  * from upcoming events in a restart-safe pass (and stays excluded from guest guards until that pass completes), and
  * resets backfill completion whenever the configured address changes so switching A -> B -> A re-mirrors A.
  * Returns `true` when background cleanup or backfill should run.
@@ -298,17 +299,34 @@ export function isActiveEvent(event: Json): boolean {
   return event.status !== 'cancelled';
 }
 
-/** True when the event carries the private opt-out property keeping it out of the work calendar. */
-export function isWorkMirrorOptedOut(event: Json | undefined): boolean {
+/** Distinguish an owner opt-out, a proven invitation and Jarvis clearing its own invitation. */
+export function workMirrorMark(event: Json | undefined): unknown {
   const ext = isRecord(event?.extendedProperties) ? event.extendedProperties : undefined;
   const priv = isRecord(ext?.private) ? ext.private : undefined;
-  return priv?.[WORK_MIRROR_PROPERTY] === WORK_MIRROR_OPT_OUT_VALUE;
+  return priv?.[WORK_MIRROR_PROPERTY];
 }
 
-/** Merges `jarvisWorkMirror` (`'off'` to opt out, `null` to clear on PATCH) into `extendedProperties.private` without dropping other keys. */
+function invitationMark(email: string): string {
+  return 'added:' + mirrorEmailHash(email);
+}
+
+export function addedMirrorInvitation(event: Json, email: string): boolean {
+  return workMirrorMark(event) === invitationMark(email);
+}
+
+export function isWorkMirrorOptedOut(event: Json | undefined): boolean {
+  const mark = workMirrorMark(event);
+  if (mark === WORK_MIRROR_OPT_OUT_VALUE) return true;
+  // A hand removal in Google leaves our private mark behind. Respect it even before the next sync.
+  if (typeof mark !== 'string' || !mark.startsWith('added:')) return false;
+  return !Array.isArray(event?.attendees) || !event.attendees.some(attendee =>
+    isRecord(attendee) && typeof attendee.email === 'string' && invitationMark(attendee.email) === mark);
+}
+
+/** Set the private opt-out or invitation proof, or clear it on PATCH. Preserve the other fields in the write. */
 export function withWorkMirrorExtendedProperty(
   existingExtendedProperties: unknown,
-  value: typeof WORK_MIRROR_OPT_OUT_VALUE | null,
+  value: string | null,
 ): { private: Record<string, unknown> } {
   const ext = isRecord(existingExtendedProperties) ? existingExtendedProperties : undefined;
   const priv = isRecord(ext?.private) ? ext.private : undefined;
@@ -365,6 +383,20 @@ export function withMirrorAttendee(existingAttendees: unknown, mirrorEmail: stri
   const existing = Array.isArray(existingAttendees) ? existingAttendees.filter(isRecord) : [];
   if (existing.some((attendee) => isMirrorAttendee(attendee, mirrorEmail))) return existing;
   return [...existing, { email: mirrorEmail }];
+}
+
+// Only cleanup may exchange the proven invitation for a new one, in one conditional write.
+export function pendingMirrorSwap(event: Json | undefined, retiring: readonly string[]): boolean {
+  return !!event && retiring.some(email => addedMirrorInvitation(event, email) && hasMirrorAttendee(event, email));
+}
+
+// Write the proof with the invitation itself. An address the owner already supplied earns no proof.
+export function mirrorInvitation(event: Json, email: string): Json {
+  if (hasMirrorAttendee(event, email)) return {};
+  return {
+    attendees: withMirrorAttendee(event.attendees, email),
+    extendedProperties: withWorkMirrorExtendedProperty(event.extendedProperties, invitationMark(email)),
+  };
 }
 
 /** Returns attendees with the mirror address(es) removed, preserving all other attendees intact. */
@@ -689,26 +721,34 @@ export async function runWorkCalendarMirrorBackfill(options: {
         if (options.signal.aborted) return partialResult('aborted');
         const id = typeof item.id === 'string' && item.id ? item.id : undefined;
         // Already-cleaned or ineligible events never count toward the per-pass cap.
-        if (!id || !hasMirrorAttendee(item, oldEmail) || !isOwnerOrganised(item) || !isActiveEvent(item) ||
+        if (!id || !addedMirrorInvitation(item, oldEmail) || !hasMirrorAttendee(item, oldEmail) || !isOwnerOrganised(item) || !isActiveEvent(item) ||
             isRecurringOccurrence(item) || !isUpcomingEvent(item, startedAt, options.timeZone, { trustedFutureSeries: true })) {
           skipped += 1;
           continue;
         }
+        if (typeof item.etag !== 'string' || !item.etag) return partialResult('error');
         if (patchesSent >= maxPatches) return partialResult('capped');
         if (patchesSent > 0 && patchDelayMs > 0) {
           await sleepFn(patchDelayMs, options.signal);
           if (options.signal.aborted) return partialResult('aborted');
         }
+        // Replace a retired invitation in one conditional change so the other guests get just one update.
+        const nextEmail = check.mirrorEmail;
+        const replace = nextEmail && !hasMirrorAttendee(item, nextEmail) &&
+          canMirrorExistingEvent(item, startedAt, options.timeZone, { trustedFutureSeries: true });
+        const attendees = withoutMirrorAttendee(item.attendees, oldEmail);
         try {
           await options.google.request('calendar', `/calendars/primary/events/${encodeURIComponent(id)}?sendUpdates=all`, {
             method: 'PATCH',
             signal: options.signal,
-            ...(typeof item.etag === 'string' && item.etag ? { ifMatch: item.etag } : {}),
-            body: {
-              attendees: withoutMirrorAttendee(item.attendees, oldEmail),
-            },
+            ifMatch: item.etag,
+            body: replace ? {
+              ...mirrorInvitation({ attendees }, nextEmail),
+              ...mirrorVisibilityField(item, privateVisibility),
+            } : { attendees, extendedProperties: withWorkMirrorExtendedProperty(undefined, WORK_MIRROR_CLEARED) },
           });
           removed += 1;
+          if (replace) mirrored += 1;
           patchesSent += 1;
         } catch (error) {
           if (options.signal.aborted) return partialResult('aborted');
@@ -748,6 +788,8 @@ export async function runWorkCalendarMirrorBackfill(options: {
 
   if (check.mirrorEmail) {
     const mirrorEmail = check.mirrorEmail;
+    // The cleanup loop has retired addresses since the initial settings read.
+    const { retiringEmails } = await readWorkMirrorSettings(options.settingsStore);
     const emailHash = mirrorEmailHash(mirrorEmail);
     const pendingAt = nowFn().toISOString();
     await withMirrorStateLock(options.settingsStore, async () => {
@@ -782,11 +824,12 @@ export async function runWorkCalendarMirrorBackfill(options: {
         if (options.signal.aborted) return partialResult('aborted');
         const id = typeof item.id === 'string' && item.id ? item.id : undefined;
         // Already-mirrored or ineligible events never count toward the per-pass cap.
-        if (!id || hasMirrorAttendee(item, mirrorEmail) ||
+        if (!id || hasMirrorAttendee(item, mirrorEmail) || pendingMirrorSwap(item, retiringEmails) ||
             !canMirrorExistingEvent(item, startedAt, options.timeZone, { trustedFutureSeries: true })) {
           skipped += 1;
           continue;
         }
+        if (typeof item.etag !== 'string' || !item.etag) return partialResult('error');
         if (patchesSent >= maxPatches) return partialResult('capped');
         if (patchesSent > 0 && patchDelayMs > 0) {
           await sleepFn(patchDelayMs, options.signal);
@@ -796,9 +839,9 @@ export async function runWorkCalendarMirrorBackfill(options: {
           await options.google.request('calendar', `/calendars/primary/events/${encodeURIComponent(id)}?sendUpdates=all`, {
             method: 'PATCH',
             signal: options.signal,
-            ...(typeof item.etag === 'string' && item.etag ? { ifMatch: item.etag } : {}),
+            ifMatch: item.etag,
             body: {
-              attendees: withMirrorAttendee(item.attendees, mirrorEmail),
+              ...mirrorInvitation(item, mirrorEmail),
               ...mirrorVisibilityField(item, privateVisibility),
             },
           });

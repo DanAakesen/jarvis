@@ -12,11 +12,13 @@ import type {
 interface ReminderDatabaseRow {
   id: string;
   reminder_key: string;
+  original_key: string | null;
+  snooze_target: string | null;
   deadline_alert_key: string | null;
   fire_at: Date | string;
   due_at: Date | string;
   title: string;
-  state: ReminderState;
+  state: ReminderState | 'snoozed';
   reason: string | null;
   verify_attempts: number;
   send_attempts: number;
@@ -27,7 +29,7 @@ interface ReminderDatabaseRow {
   updated_at: Date | string;
 }
 
-const columns = `id, reminder_key, deadline_alert_key, fire_at, due_at, title, state, reason,
+const columns = `id, reminder_key, original_key, snooze_target, deadline_alert_key, fire_at, due_at, title, state, reason,
   verify_attempts, send_attempts, item_id, sent_day_key, planned_run_id, created_at, updated_at`;
 const insertedColumns = columns.split(',').map((column) => `inserted.${column.trim()}`).join(', ');
 
@@ -39,11 +41,13 @@ function mapRow(row: ReminderDatabaseRow): ReminderRow {
   return {
     id: row.id.toLowerCase(),
     reminderKey: row.reminder_key,
+    ...(row.original_key && row.snooze_target ? { originalKey: row.original_key, snoozeTarget: row.snooze_target } : {}),
     deadlineAlertKey: row.deadline_alert_key,
     fireAt: date(row.fire_at),
     dueAt: date(row.due_at),
     title: row.title,
-    state: row.state,
+    // Older workers skip this SQL state. To this ticker the follow-up is pending.
+    state: row.state === 'snoozed' ? 'pending' : row.state,
     reason: row.reason,
     verifyAttempts: row.verify_attempts,
     sendAttempts: row.send_attempts,
@@ -92,14 +96,14 @@ export function createProactiveReminderStore(
           .input('owner', sql.UniqueIdentifier, owner)
           .input('cutoff', sql.DateTime2, new Date(now.getTime() - 30 * 24 * 60 * 60_000))
           .query(`DELETE dbo.proactive_reminders
-            WHERE owner_object_id = @owner AND state <> N'pending' AND created_at < @cutoff;
+            WHERE owner_object_id = @owner AND state NOT IN (N'pending',N'snoozed') AND created_at < @cutoff;
             SELECT @@ROWCOUNT AS purged;`);
         purged = cleanup.recordset[0]?.purged ?? 0;
 
         const pending = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .query<{ count: number }>(`SELECT COUNT(*) AS count FROM dbo.proactive_reminders WITH (UPDLOCK, HOLDLOCK)
-            WHERE owner_object_id = @owner AND state = N'pending';`);
+            WHERE owner_object_id = @owner AND state IN (N'pending',N'snoozed');`);
         let pendingCount = pending.recordset[0]?.count ?? 0;
 
         for (const candidate of candidates) {
@@ -150,7 +154,7 @@ export function createProactiveReminderStore(
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
         .query<{ fire_at: Date | string | null }>(`SELECT MIN(fire_at) AS fire_at FROM dbo.proactive_reminders
-          WHERE owner_object_id = @owner AND state = N'pending';`);
+          WHERE owner_object_id = @owner AND state IN (N'pending',N'snoozed');`);
       const fireAt = recordset[0]?.fire_at;
       return fireAt === null || fireAt === undefined ? null : date(fireAt);
     },
@@ -161,7 +165,7 @@ export function createProactiveReminderStore(
         .input('now', sql.DateTime2, now)
         .input('limit', sql.Int, limit)
         .query<ReminderDatabaseRow>(`SELECT TOP (@limit) ${columns} FROM dbo.proactive_reminders
-          WHERE owner_object_id = @owner AND state = N'pending' AND fire_at <= @now
+          WHERE owner_object_id = @owner AND state IN (N'pending',N'snoozed') AND fire_at <= @now
           ORDER BY due_at ASC;`);
       return recordset.map(mapRow);
     },
@@ -170,7 +174,7 @@ export function createProactiveReminderStore(
         .input('owner', sql.UniqueIdentifier, owner)
         .input('dayKey', sql.Char(10), dayKey)
         .query<{ count: number }>(`SELECT COUNT(*) AS count FROM dbo.proactive_reminders
-          WHERE owner_object_id = @owner AND sent_day_key = @dayKey;`);
+          WHERE owner_object_id = @owner AND sent_day_key = @dayKey AND snooze_target IS NULL;`);
       return recordset[0]?.count ?? 0;
     },
     async updatePending(id, update, expectedFireAt) {
@@ -192,7 +196,7 @@ export function createProactiveReminderStore(
       });
       const { rowsAffected } = await request.query(`UPDATE dbo.proactive_reminders
         SET ${assignments.join(', ')}, updated_at = SYSUTCDATETIME()
-        WHERE owner_object_id = @owner AND id = @id AND state = N'pending'
+        WHERE owner_object_id = @owner AND id = @id AND state IN (N'pending',N'snoozed')
           AND (@expectedFireAt IS NULL OR fire_at = @expectedFireAt);`);
       return (rowsAffected[0] ?? 0) > 0;
     },

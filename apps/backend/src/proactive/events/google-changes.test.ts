@@ -8,7 +8,7 @@ import { createGoogleChanges } from './google-changes.js';
 import { groupKey } from './priority/signals.js';
 import { isOwnerEvent, type ProactiveEventInput } from './types.js';
 import type { SettingsStore } from '../../core/settings.js';
-import { WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../../google/calendar-mirror.js';
+import { mirrorEmailHash, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../../google/calendar-mirror.js';
 import { workDeclinedRule } from '../../pi/brain/wake.js';
 
 function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<string, unknown>>) {
@@ -273,7 +273,9 @@ describe('Google proactive synchronization', () => {
 
   it('mirrors eligible upcoming events on calendar sync, stays silent on add/accept/tentative, and wakes once on work decline', async () => {
     const mirrorEmail = 'work@example.com';
+    let retiring: string[] = [];
     const settingsStore: SettingsStore = {
+      readInternal: async () => JSON.stringify({ pendingEmails: retiring }),
       read: async () => ({
         [WORK_MIRROR_EMAIL_KEY]: JSON.stringify(mirrorEmail),
         [WORK_MIRROR_PRIVATE_KEY]: 'true',
@@ -317,6 +319,8 @@ describe('Google proactive synchronization', () => {
       { nextSyncToken: 't5', items: [{ ...baseEvent, etag: 'v5', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'declined' }] }] },
       // Repeated sync while still declined: does not re-emit event.work_declined.
       { nextSyncToken: 't6', items: [{ ...baseEvent, etag: 'v6', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'declined' }] }] },
+      // An older event had the attendee and has no provenance marker. The owner removes it in Google.
+      { nextSyncToken: 'removed', items: [{ ...baseEvent, etag: 'removed', attendees: [guestWithDetails] }] },
       // Opt-out of previously mirrored event (mirror attendee removed + jarvisWorkMirror=off): sync must not re-mirror it.
       { nextSyncToken: 't7', items: [{ ...baseEvent, etag: 'v7', visibility: 'private', attendees: [guestWithDetails], extendedProperties: { private: { jarvisWorkMirror: 'off' } } }] },
     ];
@@ -367,7 +371,8 @@ describe('Google proactive synchronization', () => {
     expect(syncFields).toContain('extendedProperties(private)');
     expect(patches).toEqual([{
       path: '/calendars/primary/events/dentist?sendUpdates=all',
-      body: { attendees: [guestWithDetails, { email: mirrorEmail }], visibility: 'private' },
+      body: { attendees: [guestWithDetails, { email: mirrorEmail }], visibility: 'private',
+        extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(mirrorEmail) } } },
     }]);
     expect(warn).not.toHaveBeenCalledWith('calendar', 'work_mirror_failed');
     events.length = 0;
@@ -393,8 +398,44 @@ describe('Google proactive synchronization', () => {
     await poll('calendar', 'initial', new AbortController().signal);
     expect(events.filter((e) => e.kind === 'event.work_declined')).toHaveLength(0);
 
-    // Sync after opting out the previously mirrored event does not re-mirror it.
+    // A manual removal becomes a private opt-out without changing guests or notifying them.
     await poll('calendar', 'initial', new AbortController().signal);
-    expect(patches).toHaveLength(1);
+    expect(patches[1]).toEqual({ path: '/calendars/primary/events/dentist?sendUpdates=none',
+      body: { extendedProperties: { private: { jarvisWorkMirror: 'off' } } } });
+    await poll('calendar', 'initial', new AbortController().signal);
+    expect(patches).toHaveLength(2);
+
+    // Prior snapshots still show a guest when Free or a quick off/on removes the invitation.
+    const invite = { email: mirrorEmail };
+    const seen = { ...baseEvent, etag: 'seen', attendees: [invite] };
+    const cleared = { ...baseEvent, attendees: [], extendedProperties: { private: { jarvisWorkMirror: 'cleared' } } };
+    const sync = async (...items: unknown[]) => {
+      syncResponses.push({ nextSyncToken: 'next-' + step, items });
+      await poll('calendar', 'initial', new AbortController().signal);
+    };
+    await sync(seen, { ...seen, id: 'toggle' });
+    await sync({ ...baseEvent, etag: 'free', transparency: 'transparent', attendees: [] },
+      { ...cleared, id: 'toggle', etag: 'cleaned' });
+    expect(patches.slice(2)).toEqual([expect.objectContaining({ path: '/calendars/primary/events/toggle?sendUpdates=all' })]);
+    await sync({ ...cleared, etag: 'busy', transparency: 'opaque' });
+    expect(patches[3]?.body).toMatchObject({ attendees: [invite] });
+
+    // A hand-add after Free leaves the cleared mark. Seeing that guest again makes a later removal an opt-out.
+    await sync({ ...cleared, etag: 'free-again', transparency: 'transparent' });
+    await sync({ ...cleared, etag: 'manual', attendees: [invite] });
+    await sync({ ...cleared, etag: 'manual-removal' });
+    expect(patches.slice(4)).toEqual([{ path: '/calendars/primary/events/dentist?sendUpdates=none',
+      body: { extendedProperties: { private: { jarvisWorkMirror: 'off' } } } }]);
+
+    // The old proof blocks adding the new address only until cleanup finishes.
+    const other = 'retiring@example.test';
+    const swap = { ...baseEvent, id: 'swap', etag: 'pending', attendees: [{ email: other }],
+      extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(other) } } };
+    retiring = [other];
+    await sync(swap);
+    expect(patches).toHaveLength(5);
+    retiring = [];
+    await sync({ ...swap, etag: 'later' });
+    expect(patches[5]?.body).toMatchObject({ attendees: [{ email: other }, invite] });
   });
 });

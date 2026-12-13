@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createProactiveScheduler } from '../scheduler.js';
 import { registerProactiveRoutes, type ProactiveRouteOptions } from '../routes.js';
 import { createMemoryProactiveStore } from '../store.js';
+import { wakeFacts, wakeLogEntry } from '../wake-log.js';
 import { createMemoryOutreachStore } from './outreach-store.js';
 import { createEventPath } from './wiring.js';
 import type { PiSituationService } from '../../pi/situation.js';
@@ -97,6 +98,53 @@ describe('X source status', () => {
       await store.settings.patch({ sources: { x: false } });
       expect(await readX()).toMatchObject({ enabled: false, state: 'disabled', reason: null });
     } finally { await app.close(); }
+  });
+});
+
+describe('owner wake log', () => {
+  it('reads a bounded private page including a reflection without any Inbox or Chat delivery', async () => {
+    const url = '/proactive/wakes';
+    for (const [caller, expected] of [[null, 401], ['99999999-9999-4999-8999-999999999999', 403]] as const) {
+      const { app } = await build(caller);
+      try { expect((await app.inject({ url })).statusCode).toBe(expected); } finally { await app.close(); }
+    }
+    const { app, store } = await build();
+    const read = vi.spyOn(store, 'recentWakes');
+    try {
+      await store.spend.record({ runId: OWNER, month: '2026-11', inputTokens: 0, outputTokens: 0, estimatedDkk: 0,
+        createdAt: NOW, wake: { trigger: 'reflection', ok: true, profile: true } });
+      for (const query of ['?limit=0', '?limit=51', '?limit=2&limit=1', '?owner=other']) {
+        expect((await app.inject({ url: url + query })).statusCode).toBe(400);
+      }
+      expect(read).not.toHaveBeenCalled();
+      const page = await app.inject({ url });
+      expect(page.headers['cache-control']).toBe('private, no-store');
+      expect(page.json().wakes).toMatchObject([{ at: NOW.toISOString(), trigger: 'reflection', outcomes: [{ code: 'profile' }], messages: [] }]);
+      expect(read).toHaveBeenCalledWith(20);
+      read.mockRejectedValueOnce(new Error('private data'));
+      const failed = await app.inject({ url: url + '?limit=50' });
+      expect(failed.statusCode).toBe(503);
+      expect(failed.json()).toEqual({ error: 'wake_log_unavailable' });
+      expect(read).toHaveBeenLastCalledWith(50);
+    } finally { await app.close(); }
+  });
+
+  it('only credits confirmed writes and keeps untrusted strings out of facts and outcome lines', () => {
+    const row = { id: OWNER, at: NOW, eventCount: 1, source: 'private source', scheduled: false,
+      turnOutcome: 'ok', result: 'action', facts: null, messages: [], actions: [], events: [] };
+    expect(wakeLogEntry(row)).toMatchObject({ trigger: 'event', outcomes: [{ code: 'unknown' }] });
+    expect(wakeLogEntry({ ...row, running: true, result: 'silence' }).outcomes.map(item => item.code)).toEqual(['running']);
+    expect(wakeLogEntry({ ...row, result: 'silence' }).outcomes[0]?.code).toBe('quiet');
+    const facts = wakeFacts('mail', true, { runId: OWNER, wrote: [], looked: [],
+      sent: [{ messageId: '4', needs: 'unsure', text: 'private question', title: 'private title' }] }, 1);
+    const wake = wakeLogEntry({ ...row, facts, actions: [
+      { tool: 'calendar_create_event', certainty: 'unconfirmed' }, { tool: 'private', certainty: 'reported' },
+      { tool: 'vault_task_create', certainty: 'failed' }, { tool: 'vault_task_create', certainty: 'confirmed' },
+    ], events: ['background_outreach:quiet:unchanged', 'digest chose silence:private', 'review exhausted',
+      'action unfinished:owner notified'].map(outcome => ({ outcome })) });
+    expect(wake.outcomes).toMatchObject([{ code: 'unverified', count: 2 }, { code: 'write_failed' }, { code: 'task' },
+      { code: 'quiet', reason: 'unchanged' }, { code: 'exhausted' }, { code: 'unfinished' }, { code: 'asked' }]);
+    expect(JSON.stringify({ facts, wake })).not.toContain('private');
   });
 });
 
