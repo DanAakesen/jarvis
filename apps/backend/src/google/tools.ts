@@ -1,6 +1,6 @@
 import { byStart, calendarFailure, calendarPattern, ICloudCalendar } from '../icloud/calendar.js';
 import { isCloud, isCloudEvent } from '../icloud/caldav.js';
-import { CalendarError, type ICloudCredentials } from '../icloud/credentials.js';
+import { CalendarError } from '../icloud/credentials.js';
 import { calendarLocalTime, localDateTimeUtc, validDateParts } from '../calendar-time.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -124,8 +124,7 @@ const createEventSchema = {
 };
 
 interface GoogleOptions {
-  readonly iCloudCredentials?: ICloudCredentials;
-  readonly iCloudFetch?: typeof fetch;
+  readonly iCloud?: ICloudCalendar;
   readonly timeZone: string;
   readonly now?: () => Date;
   readonly pendingActions?: PendingGoogleActions;
@@ -378,6 +377,7 @@ async function calendarTarget(
   scope: 'instance' | 'series' | undefined,
   signal: AbortSignal,
 ): Promise<{ id: string; event: Record<string, unknown>; selectedWasOccurrence: boolean }> {
+  if (/^pc_[a-f0-9]{20}_/u.test(eventId)) throw new ToolRefusal('PI can change only primary Google calendar events.');
   const get = async (id: string) => requiredEvent(await google.request(
     'calendar', `/calendars/primary/events/${encodeURIComponent(id)}`, { signal },
   ));
@@ -901,11 +901,11 @@ function confirmationResult(
 
 export function createGoogleModule(
   google: GoogleApiClient,
-  { timeZone, now = () => new Date(), pendingActions = new PendingGoogleActions(), settingsStore, iCloudCredentials, iCloudFetch }: GoogleOptions,
+  { timeZone, now = () => new Date(), pendingActions = new PendingGoogleActions(), settingsStore, iCloud }: GoogleOptions,
 ): BackendModule {
   try { new Intl.DateTimeFormat('en-GB', { timeZone }); }
   catch { throw new TypeError('Google Calendar time zone is invalid'); }
-  const cloud = new ICloudCalendar(iCloudCredentials, timeZone, now, iCloudFetch);
+  const cloud = iCloud ?? new ICloudCalendar(undefined, timeZone, now);
   const wakeWrites = calendarWakeWrites(settingsStore);
   const mirrorSettingsFor = (request: FastifyRequest) => readWorkMirrorSettingsSafe(
     settingsStore ?? request.server?.settingsStore,
@@ -921,7 +921,7 @@ export function createGoogleModule(
   const tools: JarvisTool[] = [
     {
       name: 'calendar_today_agenda',
-      description: 'Read Dan’s Google Calendar events for today in his configured local time zone. Read-only and safe for a quick reflex answer.',
+      description: 'Read Dan’s personal calendar events for today in his configured local time zone. Read-only and safe for a quick reflex answer.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       sensitive: true,
       reflexSafe: true,
@@ -961,6 +961,7 @@ export function createGoogleModule(
         const mirror = await readScope(request);
         if (input?.eventId !== undefined) {
           const eventId = string(input.eventId, 'eventId', 1, 1024).replace(/^calendar-event:/u, '');
+          if (isCloudEvent(eventId) || isCloud(eventId)) throw new ToolRefusal('Use the event reference from a personal calendar search.');
           try {
             const calendars = await discoverCalendars(google, signal, mirror.guardEmails);
             const found = await personalEvent(google, calendars, eventId);
@@ -998,7 +999,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_next_event',
-      description: 'Find Dan’s next non-declined Google Calendar event starting after now, or after an explicit timezone-aware ISO date-time. Searches up to 60 days ahead. Read-only and safe for a quick reflex answer.',
+      description: 'Find Dan’s next non-declined personal calendar event starting after now, or after an explicit timezone-aware ISO date-time. Searches up to 60 days ahead. Read-only and safe for a quick reflex answer.',
       inputSchema: {
         type: 'object',
         properties: { after: dateTimeSchema },
@@ -1021,7 +1022,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_find_free_slots',
-      description: 'Find open intervals in Dan’s Google Calendar. Use when Dan asks when he is free. Supply ISO 8601 start/end times with explicit time zones and a required slot length in minutes.',
+      description: 'Find open intervals across Dan’s personal calendars. Use when Dan asks when he is free. Supply ISO 8601 start/end times with explicit time zones and a required slot length in minutes.',
       inputSchema: {
         type: 'object',
         properties: {

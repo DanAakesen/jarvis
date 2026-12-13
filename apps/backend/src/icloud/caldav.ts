@@ -5,17 +5,20 @@ import { CalendarError, type Account } from './credentials.js';
 const cloudPrefix = 'icloud:';
 export const isCloud = (id?: string) => id?.startsWith(cloudPrefix) === true;
 export const cloudCalendarPattern = 'icloud:[A-Za-z0-9_-]{16}';
-// PI wake citations preserve only word characters and hyphens. Keep the provider marker
-// and calendar hash intact even when a tool copies a citation back as an event ID.
+// The app carries an iCloud calendar hash. PI qualifies the same resource suffix itself.
 export const isCloudEvent = (id: string) => id.startsWith('icloud_');
-const eventPattern = /^icloud_([A-Za-z0-9_-]{16})_([0-9TZ]{8,16})?_([A-Za-z0-9_-]{1,59})$/u;
+export function resourceParts(id: string) {
+  const match = /^([0-9TZ]{8,16})?_([A-Za-z0-9_-]{1,59})$/u.exec(id);
+  if (!match) throw new CalendarError(400, 'Invalid iCloud event ID.');
+  return { occurrence: match[1], file: match[2]! };
+}
 export function eventKey(calendarId: string, file: string, occurrence = '') {
   return ['icloud', calendarId.slice(cloudPrefix.length), occurrence, file].join('_');
 }
 export function eventParts(id: string) {
-  const match = eventPattern.exec(id);
+  const match = /^icloud_([A-Za-z0-9_-]{16})_(.+)$/u.exec(id);
   if (!match) throw new CalendarError(400, 'Invalid iCloud event ID.');
-  return { calendarId: cloudPrefix + match[1], occurrence: match[2], file: match[3]! };
+  return { calendarId: cloudPrefix + match[1], ...resourceParts(match[2]!) };
 }
 export const strongTag = /^"[\x21\x23-\x7e]{1,180}"$/u;
 export interface Collection {
@@ -34,6 +37,7 @@ const xml = new XMLParser({
 });
 
 interface Properties {
+  owner?: { href: string };
   'current-user-principal'?: { href: string };
   'calendar-home-set'?: { href: string };
   'supported-calendar-component-set'?: { comp?: { '@_name': string }[] };
@@ -83,6 +87,10 @@ async function boundedText(response: Response) {
 export class CalDav {
   constructor(private readonly account: Account, private readonly fetcher: typeof fetch) {}
 
+  matches(address: string) {
+    return this.account.account.toLowerCase() === address.toLowerCase();
+  }
+
   private async request(url: URL, method: string, signal: AbortSignal, headers: Record<string, string>, body?: string) {
     const { account, appPassword } = this.account;
     const response = await this.fetcher(url, {
@@ -119,15 +127,20 @@ export class CalDav {
     const [user] = await this.rows(principal, signal, 0, '<c:calendar-home-set/>');
     const home = trusted(user && props(user)['calendar-home-set']?.href, principal);
     const rows = await this.rows(home, signal, 1, '<d:resourcetype/><d:displayname/><a:calendar-color/>' +
-      '<d:current-user-privilege-set/><c:supported-calendar-component-set/>');
+      '<d:owner/><d:current-user-privilege-set/><c:supported-calendar-component-set/>');
+    const seen = new Set<string>();
     return rows.flatMap((row) => {
       const p = props(row);
       const types = p.resourcetype;
       if (!types || types.calendar === undefined || types.subscribed !== undefined) return [];
+      // The principal can be on a different Apple shard. A writable share alone proves nothing.
+      if (!p.owner?.href || trusted(p.owner.href, home).pathname.replace(/\/$/u, '') !== principal.pathname.replace(/\/$/u, '')) return [];
       const supported = p['supported-calendar-component-set']?.comp;
       if (supported && !supported.some((item) => item['@_name'] === 'VEVENT')) return [];
       const url = trusted(row.href, home);
       if (!url.pathname.endsWith('/')) url.pathname += '/';
+      if (seen.has(url.pathname)) return [];
+      seen.add(url.pathname);
       const rights = p['current-user-privilege-set']?.privilege ?? [];
       const has = (key: string) => rights.some((value) => Object.hasOwn(value, key));
       const readOnly = !(has('all') || has('write') ||

@@ -580,17 +580,26 @@ Home and Calendar read the owner’s calendars through `GET /calendar/events`. W
 - The same event id can exist on two calendars. Send the event’s `calendarId` with every later read or write: `calendarId` as a query parameter on `GET` and `DELETE /calendar/events/:id`, and as a body field on `POST` and `PATCH`. Without it the call uses `primary`. An event cannot be moved to another calendar. The calendar rejects a write to a read-only calendar and the answer is `403`.
 - `GET /calendar/events/:id` also returns `calendarId`, `transparency`, `reminders` (`{ useDefault, minutes: [..] }`, when set) and `noteId` (when linked).
 
-**iCloud connection (owner only).** The Calendar API is registered with the Google module. It reads an optional Key Vault secret on demand. The clients do not need EventKit or a CalDAV client.
+**iCloud connection (owner only).** The Calendar API is registered with the Google module. Settings shows status only. The server reads the optional `icloud-calendar` Key Vault secret on demand. Clients do not collect credentials or need EventKit or a CalDAV client.
+
+After `az login` in the deployment subscription, run the appropriate command from the repo root in a private Windows PowerShell console. The first connects or replaces the account. The second removes it.
+
+```powershell
+.\infra\setup-icloud.ps1
+.\infra\setup-icloud.ps1 -Remove
+```
+
+The script reads the deployed vault name or accepts `-VaultName`. Use an account with permission to set or delete that secret. Type the Apple account and a new app-specific password at the hidden prompts. Discovery lists the owned calendars on the PC. A failed verification changes nothing. After removal, revoke the password at Apple too. A soft-deleted secret may require recovery before reconnection. Allow a minute for the server to refresh.
 
 | Request | Response |
 | --- | --- |
 | `GET /calendar/icloud` | `200 { state }`. Values are `not_connected` (missing secret), `connected` (successful discovery), `needs_sign_in` (invalid stored pair or Apple 401) and `unavailable` (temporary failure). |
-| `PUT /calendar/icloud` | JSON `{ account: string, appPassword: string }` up to 1 KiB. Send the Apple account and a four-group app-specific password in the body only. Verifies by discovering calendars. Invalid input returns 400, invalid sign-in 403. The read-only vault adapter returns 501 after verification and leaves any existing connection unchanged. A writable adapter returns `200 { state: "connected" }` after saving. |
-| `DELETE /calendar/icloud` | The read-only adapter returns 501. A writable adapter returns `200 { state: "not_connected" }` after removing the stored pair. This never deletes events or revokes the password at Apple. |
+| `PUT /calendar/icloud` | JSON `{ account: string, appPassword: string }` up to 1 KiB. Verification only. Invalid input returns 400, invalid sign-in 403 and failed discovery 503. Successful verification returns 501 and leaves the stored connection unchanged. |
+| `DELETE /calendar/icloud` | Returns 501. The server cannot remove the secret or revoke the password. |
 
 Errors have shape `{ error: string }`. The server never echoes the pair. Do not display a successful connection on 501.
 
-**iCloud event rules.** Treat both IDs as opaque. An iCloud calendar has the prefix `icloud:` and an event ID starts with `icloud_` and includes the calendar hash. Always send both for a detail read, change or deletion. A missing or mismatched calendar ID returns 400. Subscribed feeds are excluded from discovery and all reads. Connection and list reads can reuse discovery for up to 60 seconds. Writes recheck access.
+**iCloud event rules.** Treat both IDs as opaque. An iCloud calendar has the prefix `icloud:` and an event ID starts with `icloud_` and includes the calendar hash. Always send both for a detail read, change or deletion. A missing or mismatched calendar ID returns 400. Only calendars with the signed-in principal as DAV owner are included. Subscriptions and calendars owned by others are excluded. PI reads the same owned calendars when available and writes only to Google primary. Connection and list reads can reuse discovery for up to 60 seconds. Writes recheck access.
 
 - A mixed range returns Google results with `iCloud: "unavailable"` and `failedCalendarIds` when an iCloud calendar fails. An iCloud-only outage returns 503. Each calendar returns up to 200 events and signals more with `truncated`. A skipped resource (unsupported name, malformed event or unresolved time zone) leaves the other events visible and returns `truncated: true` with `incompleteCalendarIds: string[]` naming the affected calendars. Show the partial results with an incomplete notice.
 

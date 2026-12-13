@@ -1,7 +1,7 @@
 import ICAL from 'ical.js';
 import { calendarLocalTime, localDateTimeUtc } from '../calendar-time.js';
 import type { Appointment } from '../google/calendar-edit-routes.js';
-import { eventKey, strongTag, unavailable, type Collection } from './caldav.js';
+import { eventKey, strongTag, unavailable, type CalDav, type Collection } from './caldav.js';
 import { CalendarError } from './credentials.js';
 
 type Time = InstanceType<typeof ICAL.Time>;
@@ -41,7 +41,7 @@ function parse(text: string) {
 }
 
 export function readEvents(resource: Resource, calendar: Collection, timeZone: string,
-  window?: { from: Date; to: Date; query?: string | undefined }, occurrence?: string) {
+  window?: { from: Date; to: Date; query?: string | undefined }, occurrence?: string, personal?: Pick<CalDav, 'matches'>) {
   const { master, blocked } = parse(resource.text);
   const etag = strongTag.test(resource.etag ?? '') ? resource.etag : undefined;
   const events: Record<string, unknown>[] = [];
@@ -55,6 +55,26 @@ export function readEvents(resource: Resource, calendar: Collection, timeZone: s
     if (window?.query && ![item.summary, item.location, item.description, ...item.attendees.map((p) => p.toICALString())]
       .some((value) => value?.toLowerCase().includes(window.query!.toLowerCase()))) return;
     const allDay = startDate.isDate;
+    if (allDay !== endDate.isDate || end < start || !Number.isFinite(+start) || !Number.isFinite(+end)) throw unavailable();
+    const originalStartTime = original && (original.isDate
+      ? { date: original.toString() } : { dateTime: instant(original, seriesZone).toISOString(), timeZone: seriesZone });
+    const free = item.component.getFirstPropertyValue('transp') === 'TRANSPARENT';
+    if (personal) {
+      // The shared reader qualifies these resource-local IDs and deduplicates copies by UID and slot.
+      if (item.summary && typeof item.summary !== 'string') throw unavailable();
+      const self = item.attendees.find(p => personal.matches(String(p.getFirstValue()).replace(/^mailto:/iu, '')));
+      const answer = String(self?.getParameter('partstat') ?? 'NEEDS-ACTION').toLowerCase();
+      events.push({
+        id: (original?.toICALString() ?? '') + '_' + resource.file, iCalUID: master.uid,
+        summary: item.summary || '(No title)', location: item.location, description: item.description,
+        start: allDay ? { date: startDate.toString() } : { dateTime: start.toISOString() },
+        end: allDay ? { date: endDate.toString() } : { dateTime: end.toISOString() },
+        transparency: free ? 'transparent' : 'opaque', status: 'confirmed',
+        ...(self ? { attendees: [{ self: true, responseStatus: answer === 'needs-action' ? 'needsAction' : answer }] } : {}),
+        ...(original ? { recurringEventId: '_' + resource.file, originalStartTime } : {}),
+      });
+      return;
+    }
     const id = eventKey(calendar.id, resource.file, original?.toICALString());
     events.push({
       id, source: 'icloud', calendarId: calendar.id, readOnly: calendar.readOnly || blocked || !etag,
@@ -63,9 +83,8 @@ export function readEvents(resource: Resource, calendar: Collection, timeZone: s
       end: allDay ? endDate.toString() : end.toISOString(),
       ...(!allDay ? { startLocal: calendarLocalTime(start, timeZone), endLocal: calendarLocalTime(end, timeZone) } : {}),
       ...(item.location ? { location: item.location } : {}),
-      transparency: item.component.getFirstPropertyValue('transp') === 'TRANSPARENT' ? 'free' : 'busy',
-      ...(original ? { recurringEventId: eventKey(calendar.id, resource.file), originalStartTime: original.isDate
-        ? { date: original.toString() } : { dateTime: instant(original, seriesZone).toISOString(), timeZone: seriesZone } } : {}),
+      transparency: free ? 'free' : 'busy',
+      ...(original ? { recurringEventId: eventKey(calendar.id, resource.file), originalStartTime } : {}),
       ...(!window ? {
         ...(item.description ? { description: item.description } : {}),
         ...(!original && master.isRecurring() ? { recurrence: master.component.getAllProperties()

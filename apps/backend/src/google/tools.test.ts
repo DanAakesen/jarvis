@@ -2,6 +2,10 @@ import type { FastifyRequest } from 'fastify';
 import pino from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { vaultCredentials, type Account, type ICloudCredentials } from '../icloud/credentials.js';
+import { ICloudCalendar } from '../icloud/calendar.js';
+import { calendarDiscovery } from '../proactive/sources/calendar-reader.js';
+import { defaultProactiveSettings } from '../proactive/store.js';
+import { readWakeSources } from '../pi/brain/wake-sources.js';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
@@ -2609,7 +2613,7 @@ describe('work calendar mirror', () => {
 describe('iCloud in the owner Calendar API', () => {
   const config = loadConfig({});
   const owner = { authorization: 'Bearer test.owner.fixture' };
-  const pair = { account: 'fixture@example.invalid', appPassword: 'fake-test-only-pass' };
+  const pair = { account: 'fixture', appPassword: 'fake-test-only-pass' };
   const window = '?from=2026-03-26T00:00:00Z&to=2026-04-02T00:00:00Z';
   const base = '/calendar/events';
   const connect = '/calendar/icloud';
@@ -2620,7 +2624,7 @@ describe('iCloud in the owner Calendar API', () => {
       ['daily', hold('daily', 'DTSTART;TZID=Europe/Copenhagen:20260328T090000\nDTEND;TZID=Europe/Copenhagen:20260328T100000\nRRULE:FREQ=DAILY;COUNT=3')],
       ['holiday', hold('holiday', 'DTSTART;VALUE=DATE:20260329\nDTEND;VALUE=DATE:20260331')],
     ]);
-    const state = { stored: undefined as Account | undefined, down: false, revoked: false, race: false, unsafe: false, discoveries: 0, elapsed: 0 };
+    const state = { stored: undefined as Account | undefined, down: false, slow: false, revoked: false, race: false, unsafe: false, discoveries: 0, elapsed: 0 };
     const writes: string[] = [];
     let version = 1;
     const multi = (rows: string) => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${rows}</d:multistatus>`, { status: 207 });
@@ -2629,6 +2633,7 @@ describe('iCloud in the owner Calendar API', () => {
     const server: typeof fetch = async (input, init) => {
       const request = new Request(input, init);
       const url = new URL(request.url);
+      if (state.slow) return new Promise<Response>(() => {});
       if (state.down) throw new Error(pair.appPassword);
       if (request.headers.get('authorization') !== 'Basic ' + Buffer.from(pair.account + ':' + pair.appPassword).toString('base64') || state.revoked) {
         return new Response(pair.appPassword, { status: 401 });
@@ -2636,12 +2641,14 @@ describe('iCloud in the owner Calendar API', () => {
       if (request.method === 'PROPFIND') {
         if (url.pathname === '/') {
           state.discoveries++;
-          return multi(row('/', `<d:current-user-principal><d:href>${state.unsafe ? 'https://other.invalid' : ''}/principal/</d:href></d:current-user-principal>`));
+          return multi(row('/', `<d:current-user-principal><d:href>${state.unsafe ? 'http://caldav.icloud.com' : ''}/principal/</d:href></d:current-user-principal>`));
         }
-        if (url.pathname === '/principal/') return multi(row(url.pathname, '<c:calendar-home-set><d:href>https://p01-caldav.icloud.com/home/</d:href></c:calendar-home-set>'));
-        return multi(row('/home/feed/', '<d:resourcetype><c:calendar/><c:subscribed/></d:resourcetype>') +
+        if (url.pathname === '/principal/') return multi(row(url.pathname, '<c:calendar-home-set><d:href>/home/</d:href></c:calendar-home-set>'));
+        const owner = '<d:owner><d:href>/principal/</d:href></d:owner>';
+        return multi(row('/home/feed/', owner + '<d:resourcetype><c:calendar/><c:subscribed/></d:resourcetype>') +
+          row('/home/other/', '<d:owner><d:href>/other/</d:href></d:owner><d:resourcetype><c:calendar/></d:resourcetype>') +
           ['family', 'shared'].map((name) => row(`/home/${name}/`, `<d:displayname>${name}</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
-          <d:current-user-privilege-set><d:privilege><d:${name === 'family' ? 'write' : 'read'}/></d:privilege></d:current-user-privilege-set>`)).join(''));
+          ${owner}<d:current-user-privilege-set><d:privilege><d:${name === 'family' ? 'write' : 'read'}/></d:privilege></d:current-user-privilege-set>`)).join(''));
       }
       const etag = `"v${version}"`;
       if (request.method === 'REPORT') {
@@ -2660,14 +2667,14 @@ describe('iCloud in the owner Calendar API', () => {
       version++;
       return new Response(null, { status: 204 });
     };
-    const module = createGoogleModule(google.client, {
-      timeZone: 'Europe/Copenhagen', now: () => new Date(now().getTime() + state.elapsed), iCloudFetch: server,
-      iCloudCredentials: store ?? {
-        read: async () => state.stored,
-        async saveVerified(value) { state.stored = value; },
-        async remove() { state.stored = undefined; },
-      },
-    });
+    const clock = () => new Date(now().getTime() + state.elapsed);
+    const iCloud = new ICloudCalendar(store ?? {
+      read: async () => state.stored,
+      async saveVerified(value) { state.stored = value; },
+      async remove() { state.stored = undefined; },
+    }, 'Europe/Copenhagen', clock, server);
+    const module = createGoogleModule({ ...google.client, calendarProviders: [iCloud] },
+      { timeZone: 'Europe/Copenhagen', now: clock, iCloud });
     const app = buildApp(config, pino({ level: 'silent' }), {
       modules: [coreModule, module], auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
     });
@@ -2678,7 +2685,7 @@ describe('iCloud in the owner Calendar API', () => {
       expect(result.iCloud).toBe('connected');
       return result.calendars;
     };
-    return { app, google, module, files, state, writes, get, calendars };
+    return { app, google, module, files, state, writes, get, calendars, iCloud };
   }
 
   it('verifies before saving, isolates sign-in errors and removes the account', async ({ onTestFinished }) => {
@@ -2710,10 +2717,60 @@ describe('iCloud in the owner Calendar API', () => {
     expect((await app.inject({ method: 'DELETE', url: connect, headers: owner })).statusCode).toBe(501);
   });
 
+  it('keeps Google wake text byte-identical within budget on absent, failed or stalled iCloud discovery', async ({ onTestFinished }) => {
+    const { app, state, files, iCloud } = fixture();
+    onTestFinished(() => app.close());
+    const google = scriptedGoogle({ events: [event('visit', 'Existing visit', '10:00', '11:00')] });
+    const counts: Json[] = [];
+    const wake = async (providers: ICloudCalendar[]) => (await readWakeSources([], {
+      now: now(), admittedWake: true, settings: defaultProactiveSettings(), signal: AbortSignal.timeout(12_000),
+    }, undefined, undefined, { ...google.client, calendarProviders: providers, calendarCounts: value => counts.push(value) })).join('\n');
+    const baseline = await wake([]);
+    expect(baseline).toContain('Existing visit');
+    expect(await wake([iCloud])).toEqual(baseline);
+    state.stored = pair;
+    state.elapsed += 61_000;
+    files.set('other', hold('Other visit', 'DTSTART:20261123T150000Z\nDTEND:20261123T160000Z'));
+    expect(await wake([iCloud])).toContain('Other visit');
+    state.down = true;
+    state.elapsed += 61_000;
+    expect(await wake([iCloud])).toEqual(baseline);
+    state.slow = true;
+    state.elapsed += 61_000;
+    expect(await wake([iCloud])).toEqual(baseline);
+    expect(counts.filter(value => value.calendarsSkipped)).toEqual([{ calendarsSkipped: 1 }, { calendarsSkipped: 1 }]);
+  }, 4_000);
+
+  it('checks iCloud before writing, with one discovery and no iCloud writes even when a read fails', async ({ onTestFinished }) => {
+    const { app, files, state, iCloud, writes: appleWrites } = fixture();
+    onTestFinished(() => app.close());
+    state.stored = pair;
+    files.set('visit', hold('Visit', 'DTSTART:20261123T090000Z\nDTEND:20261123T110000Z'));
+    const { call, calls } = tools({ calendarProviders: [iCloud] });
+    const booking = { subject: 'Visit', startDateTime: '2026-11-23T09:00:00Z', endDateTime: '2026-11-23T11:00:00Z' };
+    await calendarDiscovery.run({}, async () => {
+      expect(await call('calendar_next_event', {})).toMatchObject({ result: { event: { subject: 'Visit' } } });
+      state.elapsed += 61_000;
+      expect(await call('calendar_find_free_slots', { ...booking, durationMinutes: 30 })).toMatchObject({ result: { slots: [] } });
+      expect(await call('calendar_create_event', booking, null, 'wake')).toMatchObject({
+        outcome: 'refused', result: { refused: expect.stringContaining('already on the calendar') },
+      });
+      expect(writes(calls)).toEqual([]);
+      state.down = true;
+      expect(await call('calendar_today_agenda', {})).toEqual(await tools().call('calendar_today_agenda', {}));
+      expect(await call('calendar_create_event', { ...booking, subject: 'Missing' }, null, 'wake')).toMatchObject({ result: { status: 'completed' } });
+    });
+    expect(state.discoveries).toBe(1);
+    expect(writes(calls).map(c => c.path)).toEqual(['/calendars/primary/events']);
+    expect(appleWrites).toEqual([]);
+  });
+
   it('reads one week through DST with one shared discovery, opens the occurrence and keeps Google available during an outage', async ({ onTestFinished }) => {
     const { app, get, calendars, state, module, writes } = fixture();
     onTestFinished(() => app.close());
-    const [main, family, shared] = await calendars();
+    const listed = await calendars();
+    expect(listed).toHaveLength(3);
+    const [main, family, shared] = listed;
     expect(main.source).toBe('google');
     expect(family).toMatchObject({ name: 'family', source: 'icloud', readOnly: false });
     expect(shared.readOnly).toBe(true);
@@ -2732,14 +2789,15 @@ describe('iCloud in the owner Calendar API', () => {
     expect(writes).toEqual([]);
     const tool = module.tools.find((item) => item.name === 'calendar_list_events')!;
     const agenda = await tool.execute({ start: '2026-03-26', end: '2026-04-01' }, {} as FastifyRequest, AbortSignal.timeout(5000));
-    expect(agenda).toMatchObject({ events: expect.arrayContaining([expect.objectContaining({ id: occurrence.id })]) });
-    const reference = 'calendar-event:' + occurrence.id;
-    expect(occurrence.id).toMatch(/^[\w-]{1,120}$/u);
+    const id = (agenda as { events: Json[] }).events.find(e => e.start === occurrence.start)!.id;
+    expect(id).toMatch(/^pc_[\w-]{1,117}$/u);
+    const reference = 'calendar-event:' + id;
     expect(await tool.execute({ eventId: reference }, {} as FastifyRequest, AbortSignal.timeout(5000))).toMatchObject({
-      event: { id: occurrence.id, source: 'icloud' },
+      event: { id, start: occurrence.start },
     });
-    const remove = module.tools.find((item) => item.name === 'calendar_delete_event')!;
-    await expect(remove.execute({ eventId: reference }, {} as FastifyRequest, AbortSignal.timeout(5000))).rejects.toThrow('iCloud');
+    expect(await tools().call('calendar_delete_event', { eventId: reference })).toMatchObject({
+      outcome: 'refused', result: { refused: expect.stringContaining('primary Google') },
+    });
     state.down = true;
     state.elapsed += 61_000;
     expect(await get('/calendar/calendars')).toMatchObject({ iCloud: 'unavailable', calendars: [{ source: 'google' }] });
@@ -2757,7 +2815,7 @@ describe('iCloud in the owner Calendar API', () => {
       'END:STANDARD', 'END:VTIMEZONE', 'BEGIN:VEVENT', 'UID:apple',
       'DTSTART;TZID="Fixture Standard Time":20260329T120000', 'DTEND;TZID="Fixture Standard Time":20260329T130000',
       'DTSTAMP:20260101T000000Z', 'LAST-MODIFIED:20260101T000000Z', 'DESCRIPTION:Before',
-      'LOCATION:Park', structured + 'URL:https://example.invalid/day', 'X-FIXTURE;FLAG="A":one\\ntwo',
+      'LOCATION:Park', structured + 'URL:https://caldav.icloud.com/day', 'X-FIXTURE;FLAG="A":one\\ntwo',
       'END:VEVENT', 'END:VCALENDAR', '',
     ].join('\r\n');
     files.set('apple', original);
@@ -2800,7 +2858,7 @@ describe('iCloud in the owner Calendar API', () => {
     const { app, calendars, get, files, writes } = fixture();
     onTestFinished(() => app.close());
     const [, family] = await calendars();
-    for (const extra of ['BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\nEND:VALARM', 'ATTENDEE:mailto:guest@example.invalid']) {
+    for (const extra of ['BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\nEND:VALARM', 'ATTENDEE:urn:uuid:fixture']) {
       files.set('busy', hold('busy', 'DTSTART:20260329T110000Z\nDTEND:20260329T120000Z\n' + extra));
       const page = await get(base + window + '&calendarIds=' + family.id);
       const row = page.events.find((item: Json) => item.subject === 'busy');
@@ -2845,7 +2903,7 @@ describe('iCloud in the owner Calendar API', () => {
     const details = { subject: 'Swim', allDay: false, start: '2026-03-28T09:00:00+01:00', end: '2026-03-28T10:00:00+01:00', calendarId: family.id };
     const post = (body: Json) => app.inject({ method: 'POST', url: base, headers: owner, payload: { ...details, id, ...body } });
     expect((await post({ calendarId: shared.id })).statusCode).toBe(403);
-    expect((await post({ attendees: ['guest@example.invalid'] })).statusCode).toBe(400);
+    expect((await post({ attendees: ['fixture'] })).statusCode).toBe(400);
     expect((await post({ workMirror: true })).statusCode).toBe(400);
     const created = await post({});
     expect(created.statusCode).toBe(201);

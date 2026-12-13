@@ -26,7 +26,7 @@ export function parseAccount(value: unknown): Account {
 
 export function vaultCredentials(client: Pick<SecretClient, 'getSecret'>): ICloudCredentials {
   const unavailable = async (): Promise<never> => {
-    throw new CalendarError(501, 'Saving or removing the iCloud connection is not available yet.');
+    throw new CalendarError(501, 'Manage the iCloud connection from the PC setup script.');
   };
   return {
     async read(signal) {
