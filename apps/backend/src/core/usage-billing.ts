@@ -40,6 +40,7 @@ export function createUsageBilling(options: {
   const azure = createUsageCache({
     ...azureUsageCache, now: clock, onRefreshFailed: options.onRefreshFailed,
     unavailableReason: 'Azure did not answer just now. Try again in a few minutes.',
+    throttledReason: 'Azure is limiting cost queries just now. Try again in a few minutes.',
   });
   const github = createUsageCache({
     ...githubUsageCache, now: clock, onRefreshFailed: options.onRefreshFailed,
