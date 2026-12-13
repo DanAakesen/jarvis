@@ -7,11 +7,11 @@ import { capabilityIndex } from './capability-index.js';
 import {
   appearanceBuiltInThemeAccents, appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
   calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
-  memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
+  memorySettingsBounds, memorySettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
-  AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
+  AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, TimeoutSettings,
 } from '@jarvis/contracts';
 import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
@@ -55,7 +55,6 @@ export interface Settings {
   voice: {
     minimizeWindowsOnVoiceStart: boolean;
   };
-  research: ResearchSettings;
   timeouts: TimeoutSettings;
   memory: MemorySettings;
   calendar: CalendarSettings;
@@ -150,7 +149,6 @@ export const defaultSettings: Settings = {
   voice: {
     minimizeWindowsOnVoiceStart: false,
   },
-  research: { depth: 'quick', maxSources: 50, timeoutSeconds: 305 },
   timeouts: {
     toolTimeoutSeconds: 30,
     longToolTimeoutSeconds: 320,
@@ -198,8 +196,6 @@ export const settingsOptions = {
   themeDensities: appearanceFieldSchemas.density.enum!,
   reasoningEfforts,
   personalityResponseStyles: ['concise', 'balanced', 'detailed'],
-  researchDepths,
-  researchSettings: researchSettingsBounds,
   timeoutSettings: timeoutSettingsBounds,
   memorySettings: memorySettingsBounds,
   projectVisibilities: ['private', 'public'],
@@ -229,11 +225,6 @@ const settingKeys = {
   },
   voice: {
     minimizeWindowsOnVoiceStart: 'voice.minimize_windows_on_voice_start',
-  },
-  research: {
-    depth: 'research.depth',
-    maxSources: 'research.max_sources',
-    timeoutSeconds: 'research.timeout_seconds',
   },
   timeouts: {
     toolTimeoutSeconds: 'timeouts.tool_timeout_seconds',
@@ -342,19 +333,6 @@ function validSetting(
   }
   if (area === 'voice') {
     if (key === 'minimizeWindowsOnVoiceStart') return typeof value === 'boolean';
-  }
-  if (area === 'research') {
-    if (key === 'depth') return isOption(value, researchDepths);
-    if (key === 'maxSources') {
-      return typeof value === 'number' && Number.isSafeInteger(value) &&
-        value >= researchSettingsBounds.maxSources.minimum &&
-        value <= researchSettingsBounds.maxSources.maximum;
-    }
-    if (key === 'timeoutSeconds') {
-      return typeof value === 'number' && Number.isSafeInteger(value) &&
-        value >= researchSettingsBounds.timeoutSeconds.minimum &&
-        value <= researchSettingsBounds.timeoutSeconds.maximum;
-    }
   }
   if (area === 'timeouts') {
     if (!Object.hasOwn(timeoutSettingsBounds, key)) return false;
@@ -538,10 +516,6 @@ const settingsPatchSchema = {
             minimizeWindowsOnVoiceStart: { type: 'boolean' },
           },
         },
-        research: {
-          type: 'object', minProperties: 1, additionalProperties: true,
-          properties: researchSettingsSchema.properties,
-        },
         timeouts: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: timeoutSettingsSchema.properties,
@@ -560,7 +534,8 @@ const settingsPatchSchema = {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: { model: boundedModelSchema },
         },
-        roles: rolesSchema,
+        // Accept the obsolete client key without advertising it in the fields PI reads.
+        roles: { ...rolesSchema, patternProperties: { '^research$': true } },
         global: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: {
@@ -1057,7 +1032,6 @@ export async function buildAgentSettingsPayload(
     identityContractVersion: identityContract.version,
     compositionRevision: identityCompositionRevision(settings.identity, settings.aboutMe, settings.personality),
     memory: settings.memory,
-    research: { timeoutSeconds: settings.research.timeoutSeconds },
     capabilityInstructions: capabilityInstructions(
       settings.memory,
       app.jarvisTools.get('proactive_recent_items') !== undefined,
@@ -1145,18 +1119,32 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     };
   });
 
+  // Older clients require every role before showing any model settings.
+  // Keep the retired values on this HTTP boundary only, never in the store or PI tools.
+  async function clientSettings(settings: Settings, catalogue: ModelCatalogue) {
+    const options = settingsOptionsForCatalogue(catalogue);
+    return {
+      settings: {
+        ...settings,
+        roles: { ...settings.roles, research: { model: 'retired', reasoningEffort: 'none' } },
+        research: { depth: 'quick', maxSources: 50, timeoutSeconds: 305 },
+      },
+      options: {
+        ...options,
+        roles: { ...options.roles, research: { models: ['retired'], reasoningEffortsByModel: { retired: ['none'] } } },
+        researchDepths, researchSettings: researchSettingsBounds,
+      },
+      credentials: await app.credentialStatusStore?.list() ?? [],
+    };
+  }
+
   app.get('/settings', async (request, reply) => {
     if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
     const catalogue = await app.modelCatalogue.read();
-    const credentials = await app.credentialStatusStore?.list() ?? [];
-    return {
-      settings: await readSettings(app.settingsStore, catalogue),
-      options: settingsOptionsForCatalogue(catalogue),
-      credentials,
-    };
+    return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue);
   });
 
   app.get('/settings/profile-history', async (request, reply) => {
@@ -1206,14 +1194,6 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
               ...memorySettingsSchema,
               required: Object.keys(defaultSettings.memory),
             },
-            research: {
-              type: 'object',
-              properties: {
-                timeoutSeconds: researchSettingsSchema.properties.timeoutSeconds,
-              },
-              required: ['timeoutSeconds'],
-              additionalProperties: false,
-            },
             capabilityInstructions: { type: 'string', maxLength: CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS },
             timeouts: {
               ...timeoutSettingsSchema,
@@ -1241,7 +1221,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
           },
           required: [
             'model', 'reasoningEffort', 'roles', 'identity', 'aboutMe', 'identityContractVersion',
-            'compositionRevision', 'memory', 'research', 'timeouts',
+            'compositionRevision', 'memory', 'timeouts',
             'personality', 'capabilityInstructions',
           ],
           additionalProperties: false,
@@ -1335,15 +1315,6 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       if (xPostCap !== undefined && typeof xPostCap !== 'number') {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
-      const research = (request.body as {
-        settings?: { research?: Record<string, unknown> };
-      } | undefined)?.settings?.research;
-      if (research && typeof research === 'object' && !Array.isArray(research)) {
-        const numericSettings = ['maxSources', 'timeoutSeconds'];
-        if (numericSettings.some((key) => research[key] !== undefined && typeof research[key] !== 'number')) {
-          return reply.code(400).send({ error: 'Invalid setting value' });
-        }
-      }
       const timeouts = (request.body as {
         settings?: { timeouts?: Record<string, unknown> };
       } | undefined)?.settings?.timeouts;
@@ -1370,6 +1341,19 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     const body = request.body as { settings?: unknown; initializeAppearance?: LegacyAppearance; expectedXWatches?: XWatch[] };
     const catalogue = await app.modelCatalogue.read();
     const current = await readSettings(app.settingsStore, catalogue);
+    const input = body.settings;
+    if (isObject(input)) {
+      const legacy = Object.hasOwn(input, 'research') || (isObject(input.roles) && Object.hasOwn(input.roles, 'research'));
+      delete input.research;
+      if (isObject(input.roles) && Object.hasOwn(input.roles, 'research')) {
+        delete input.roles.research;
+        if (!Object.keys(input.roles).length) delete input.roles;
+      }
+      if (legacy && !Object.keys(input).length) {
+        if (!body.initializeAppearance) return clientSettings(current, catalogue);
+        body.settings = undefined;
+      }
+    }
     const patch = body.settings === undefined && body.initializeAppearance ? {} : validateSettingsPatch(body.settings, catalogue, current);
     if (!patch) return reply.code(400).send({ error: 'Invalid setting value' });
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
@@ -1386,12 +1370,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
     if (workMirrorChanged) await app.onCalendarWorkMirrorChanged?.(app.backgroundJobs);
-    const credentials = await app.credentialStatusStore?.list() ?? [];
-    return {
-      settings: await readSettings(app.settingsStore, catalogue),
-      options: settingsOptionsForCatalogue(catalogue),
-      credentials,
-    };
+    return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue);
   });
 }
 

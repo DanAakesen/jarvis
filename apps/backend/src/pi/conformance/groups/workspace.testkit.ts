@@ -3,9 +3,7 @@ import { expect } from 'vitest';
 import type { GeneratedView, WorkspacePin } from '@jarvis/contracts';
 import { createHtmlViewModule } from '../../../core/html-view.js';
 import { createImageGenerationModule } from '../../../core/image-generation.js';
-import { createHtmlResearchModule } from '../../../core/research.js';
 import { createWeatherModule } from '../../../core/weather.js';
-import { createWebResearchModule } from '../../../core/web-research.js';
 import { createMemoryWebSearchStore, createWebSearchModule, type WebSearchProvider } from '../../../core/web-search.js';
 import { createWorkspacePinsModule } from '../../../core/workspace-pins.js';
 import { createWorkspacesModule } from '../../../core/workspaces.js';
@@ -15,7 +13,7 @@ import type { WorkspaceItemsStore } from '../../../database/workspace-items-stor
 import type { WorkspacePinStore } from '../../../database/workspace-pin-store.js';
 import type { BackendModule } from '../../../modules.js';
 import type { GroupFactory, ToolCase } from '../types.testkit.js';
-import { createFoundryStub, createImageRunnerStub, createOpenMeteoStub, htmlDocument } from './workspace-services.testkit.js';
+import { createImageRunnerStub, createOpenMeteoStub, htmlDocument } from './workspace-services.testkit.js';
 import { InMemoryHtmlArtifacts, InMemoryImageArtifacts, InMemoryWorkspaceItems, InMemoryWorkspacePins } from './workspace-stores.testkit.js';
 
 /**
@@ -74,18 +72,17 @@ export const workspaceGroup: GroupFactory = (context) => {
   const images = new InMemoryImageArtifacts(blobAccount);
   const pins = new InMemoryWorkspacePins();
   const openMeteo = createOpenMeteoStub();
-  const foundry = createFoundryStub();
   const imageRunner = createImageRunnerStub(images);
 
-  const page = (key: keyof typeof saved, title: string, body: string, itemKind: 'html_app' | 'research', summary: string, createdAt: string) => {
-    html.seed(owner, { id: saved[key], title, html: htmlDocument(title, body), sources: itemKind === 'research' ? sources : [], createdAt });
-    items.seed(owner, { id: `${itemKind}:${saved[key]}`, kind: itemKind, sourceId: saved[key], title, promptSummary: summary, createdAt });
+  const page = (key: keyof typeof saved, title: string, body: string, summary: string, createdAt: string) => {
+    html.seed(owner, { id: saved[key], title, html: htmlDocument(title, body), sources: key === 'ignite' ? sources : [], createdAt });
+    items.seed(owner, { id: `html_app:${saved[key]}`, kind: 'html_app', sourceId: saved[key], title, promptSummary: summary, createdAt });
   };
-  page('spending', 'Monthly spending overview', '<p>Groceries 3,200 kr. Transport 640 kr.</p>', 'html_app', 'Where the money went in November', '2026-11-20T09:00:00.000Z');
-  page('ignite', 'Research: Microsoft Ignite announcements', '<p>Agents, Foundry and security were the themes.</p>', 'research', 'What did Microsoft announce at Ignite this year?', '2026-11-19T09:00:00.000Z');
-  page('training', 'Weekly training log', '<p>Monday: bench press 5x5.</p>', 'html_app', 'My weekly training log as a small app', '2026-11-12T09:00:00.000Z');
-  page('folioScratch', 'Folio scratch page', '<p>Scratch.</p>', 'html_app', 'Scratch page for the folio tools', '2026-11-11T09:00:00.000Z');
-  page('workspacesScratch', 'Workspaces scratch page', '<p>Scratch.</p>', 'html_app', 'Scratch page for the workspaces tools', '2026-11-10T09:00:00.000Z');
+  page('spending', 'Monthly spending overview', '<p>Groceries 3,200 kr. Transport 640 kr.</p>', 'Where the money went in November', '2026-11-20T09:00:00.000Z');
+  page('ignite', 'Microsoft Ignite announcements', '<p>Agents, Foundry and security were the themes.</p>', 'What did Microsoft announce at Ignite this year?', '2026-11-19T09:00:00.000Z');
+  page('training', 'Weekly training log', '<p>Monday: bench press 5x5.</p>', 'My weekly training log as a small app', '2026-11-12T09:00:00.000Z');
+  page('folioScratch', 'Folio scratch page', '<p>Scratch.</p>', 'Scratch page for the folio tools', '2026-11-11T09:00:00.000Z');
+  page('workspacesScratch', 'Workspaces scratch page', '<p>Scratch.</p>', 'Scratch page for the workspaces tools', '2026-11-10T09:00:00.000Z');
   images.seed(owner, saved.bicycle);
   items.seed(owner, {
     id: `image:${saved.bicycle}`, kind: 'image', sourceId: saved.bicycle, title: 'A red bicycle leaning on a brick wall',
@@ -114,11 +111,11 @@ export const workspaceGroup: GroupFactory = (context) => {
   const searchCases: readonly ToolCase[] = [
     { label: 'lists what is saved, pinned items first', arguments: {}, check: (result) => {
       const found = (result as { items: { id: string; kind: string; pinned: boolean }[] }).items;
-      expect(found.map((item) => item.id)).toEqual(expect.arrayContaining([`research:${saved.ignite}`, `image:${saved.bicycle}`, `knowledge_graph:${saved.garden}`]));
+      expect(found.map((item) => item.id)).toEqual(expect.arrayContaining([`html_app:${saved.ignite}`, `image:${saved.bicycle}`, `knowledge_graph:${saved.garden}`]));
       expect(found.findIndex((item) => !item.pinned)).toBeGreaterThanOrEqual(0);
     } },
     { label: 'finds the Ignite report by a word of its title', arguments: { q: 'Ignite' }, check: (result) => {
-      expect((result as { items: { id: string }[] }).items.map((item) => item.id)).toEqual([`research:${saved.ignite}`]);
+      expect((result as { items: { id: string }[] }).items.map((item) => item.id)).toEqual([`html_app:${saved.ignite}`]);
     } },
     { label: 'filters by kind', arguments: { kind: 'image' }, check: (result) => {
       const found = (result as { items: { id: string; kind: string }[] }).items;
@@ -128,9 +125,9 @@ export const workspaceGroup: GroupFactory = (context) => {
   ];
 
   const openCases: readonly ToolCase[] = [
-    { label: 'reopens a research report by a phrase', arguments: { query: 'Ignite research' }, check: (result) => {
-      expect(result).toMatchObject({ id: `research:${saved.ignite}`, kind: 'research', opened: true });
-      expect(shown.html({ viewId: `research-${saved.ignite.replaceAll('-', '')}` })).toMatchObject({ artifactId: saved.ignite });
+    { label: 'reopens an HTML report by a phrase', arguments: { query: 'Ignite announcements' }, check: (result) => {
+      expect(result).toMatchObject({ id: `html_app:${saved.ignite}`, kind: 'html_app', opened: true });
+      expect(shown.html({ viewId: `html-${saved.ignite.replaceAll('-', '')}` })).toMatchObject({ artifactId: saved.ignite });
     } },
     { label: 'reopens a generated image by id', arguments: { id: `image:${saved.bicycle}` }, check: (result) => {
       expect(result).toMatchObject({ id: `image:${saved.bicycle}`, kind: 'image', opened: true });
@@ -203,7 +200,7 @@ export const workspaceGroup: GroupFactory = (context) => {
         expect((result as { html: string }).html).toContain('Groceries 3,200 kr');
       } },
       { label: 'reads an app by the id of its window', arguments: { viewId: viewIdOf(saved.ignite) }, check: (result) => {
-        expect(result).toMatchObject({ artifactId: saved.ignite, title: 'Research: Microsoft Ignite announcements', sources });
+        expect(result).toMatchObject({ artifactId: saved.ignite, title: 'Microsoft Ignite announcements', sources });
       } },
       { label: 'reads an earlier version', arguments: { artifactId: saved.spending, version: 1 }, check: (result) => {
         expect(result).toMatchObject({ artifactId: saved.spending, version: 1 });
@@ -269,16 +266,14 @@ export const workspaceGroup: GroupFactory = (context) => {
 
   return {
     id: 'workspace',
-    covers: ['workspaces', 'workspacePins', 'htmlView', 'weather', 'imageGeneration', 'webResearch', 'webSearch', 'htmlResearch'],
+    covers: ['workspaces', 'workspacePins', 'htmlView', 'weather', 'imageGeneration', 'webSearch'],
     modules: [
       rememberApp(createWorkspacesModule(items as unknown as WorkspaceItemsStore, html as unknown as WorkspaceHtmlArtifactStore, images as unknown as WorkspaceArtifactStore)),
       createWorkspacePinsModule(pins as unknown as WorkspacePinStore),
       createHtmlViewModule(html as unknown as WorkspaceHtmlArtifactStore, items as unknown as WorkspaceItemsStore),
       createWeatherModule(html, openMeteo.fetch, items as unknown as WorkspaceItemsStore),
       createImageGenerationModule({ runner: imageRunner, selectModel: async () => ({ model: 'gpt-6-luna', reasoningEffort: 'none' }), artifacts: images as unknown as WorkspaceArtifactStore, workspaceItems: items as unknown as WorkspaceItemsStore }),
-      createWebResearchModule(() => foundry.client, 'test-model'),
       createWebSearchModule({ provider: searchProvider, store: createMemoryWebSearchStore(), monthlyCreditCap: 100 }),
-      createHtmlResearchModule(() => foundry.client, 'test-model', html, {}, items as unknown as WorkspaceItemsStore),
     ],
     appOptions: { workspaceHtmlArtifacts: html },
     cases,

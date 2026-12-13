@@ -26,7 +26,7 @@ import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { workspaceResultDelivery } from './jobs.js';
 
-const itemIdPattern = '^(?:research|html_app|image|knowledge_graph):[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$';
+const itemIdPattern = '^(?:html_app|image|knowledge_graph):[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$';
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -59,7 +59,6 @@ function graphView(item: WorkspaceItem, payload: { query: string; highlight: rea
 
 function viewId(item: WorkspaceItem, sourceId: string): string {
   if (item.kind === 'knowledge_graph') return `knowledge-graph-${sourceId.replaceAll('-', '')}`;
-  if (item.kind === 'research') return `research-${sourceId.replaceAll('-', '')}`;
   return `${item.kind === 'image' ? 'image' : 'html'}-${sourceId.replaceAll('-', '')}`;
 }
 
@@ -75,7 +74,7 @@ async function openItem(
   const ownerObjectId = request.server.ownerObjectId;
   const { item, sourceId, payload } = await store.get(ownerObjectId, id, signal);
   let view: Record<string, unknown>;
-  if (item.kind === 'research' || item.kind === 'html_app') {
+  if (item.kind === 'html_app') {
     await htmlArtifacts.read(sourceId, ownerObjectId, signal);
     view = {
       version: 1,
@@ -155,7 +154,7 @@ function workspaceItemTools(
   const tools: JarvisTool[] = [
     {
       name: 'workspaces_search',
-      description: 'Search saved research reports, HTML apps, generated images, and knowledge graph views in Workspaces. Use when Dan asks to find or list something he saved earlier.',
+      description: 'Search saved HTML apps and reports, generated images, and knowledge graph views in Workspaces. Use when Dan asks to find or list something he saved earlier.',
       inputSchema: workspaceItemsSearchToolSchema,
       sensitive: true,
       async execute(input, request, signal) {
@@ -167,7 +166,7 @@ function workspaceItemTools(
     },
     {
       name: 'workspaces_open',
-      description: 'Reopen a saved Workspaces item by id or a unique search phrase, such as “Ignite research”. Use when Dan asks to open or pull up a saved item again.',
+      description: 'Reopen a saved Workspaces item by id or a unique search phrase, such as “garden plan”. Use when Dan asks to open or pull up a saved item again.',
       inputSchema: workspaceItemOpenToolSchema,
       sensitive: true,
       async execute(input, request, signal) {
@@ -261,14 +260,19 @@ export function createWorkspacesModule(
       const isOwner = (request: FastifyRequest) =>
         request.principal?.objectId.toLowerCase() === app.ownerObjectId.toLowerCase();
 
-      for (const path of itemPaths) app.get<{ Querystring: WorkspaceItemsSearch }>(path, {
+      // Retired Reports filter on installed clients. Keep it out of the tools and never query old rows.
+      for (const path of itemPaths) app.get<{ Querystring: Omit<WorkspaceItemsSearch, 'kind'> & {
+        kind?: WorkspaceItemsSearch['kind'] | 'research';
+      } }>(path, {
         schema: { querystring: workspaceItemsSearchSchema, response: { 200: workspaceItemsSearchResponseSchema } },
       }, async (request, reply) => {
         if (!isOwner(request)) return reply.code(403).send({ error: 'Forbidden' });
         const lifecycle = requestLifecycle(request, reply);
         try {
           reply.header('Cache-Control', 'private, no-store');
-          return { items: await store.search(app.ownerObjectId, request.query, lifecycle.signal) };
+          const { kind, ...filters } = request.query;
+          if (kind === 'research') return { items: [] };
+          return { items: await store.search(app.ownerObjectId, kind ? { ...filters, kind } : filters, lifecycle.signal) };
         } catch {
           if (lifecycle.signal.aborted) return reply.code(499).send({ error: 'Request cancelled' });
           request.log.warn('folio.search_failed');
@@ -327,8 +331,7 @@ export function createWorkspacesModule(
               const stored = await app.backgroundJobs.details(jobId);
               const job = stored?.details.job;
               if (!job || job.status !== 'done' || !job.resultId ||
-                  !(job.kind === 'research' && job.resultId === `research:${jobId}` ||
-                    job.kind === 'html_app' && /^html_app:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(job.resultId))) {
+                  job.kind !== 'html_app' || !/^html_app:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(job.resultId)) {
                 throw new WorkspaceItemNotFound();
               }
               const { item } = await openItem(

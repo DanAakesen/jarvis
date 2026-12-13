@@ -16,9 +16,9 @@ import { WorkspacePinLimitExceeded } from '../../../database/workspace-pin-store
 
 const anyUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const artifactUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
-const itemIdPattern = /^(research|html_app|image|knowledge_graph):([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/u;
+const itemIdPattern = /^(html_app|image|knowledge_graph):([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/u;
 const viewIdPattern = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u;
-const searchStopWords = new Set(['a', 'again', 'an', 'and', 'find', 'for', 'get', 'jarvis', 'open', 'pull', 'report', 'research', 'the', 'up']);
+const searchStopWords = new Set(['a', 'again', 'an', 'and', 'find', 'for', 'get', 'jarvis', 'open', 'pull', 'report', 'the', 'up']);
 
 const oneLine = (value: string) => Array.from(value, (character) => {
   const code = character.charCodeAt(0);
@@ -53,7 +53,6 @@ interface HtmlRow {
   readonly history: { version: number; title: string; html: string; sources: HtmlArtifactSource[] }[];
 }
 
-/** Serves both `WorkspaceHtmlArtifactStore` and the research module's `HtmlArtifactStore`, which share one SQL table. */
 export class InMemoryHtmlArtifacts {
   private readonly rows = new Map<string, HtmlRow>();
 
@@ -216,7 +215,7 @@ export class InMemoryWorkspaceItems {
     const matches = (row: ItemRow, term: string) => {
       const needle = term.toLowerCase();
       return row.title.toLowerCase().includes(needle) || row.promptSummary.toLowerCase().includes(needle) ||
-        ((row.kind === 'research' || row.kind === 'html_app') && this.html.titlesOf(row.sourceId).some((title) => title.toLowerCase().includes(needle)));
+        (row.kind === 'html_app' && this.html.titlesOf(row.sourceId).some((title) => title.toLowerCase().includes(needle)));
     };
     return [...this.rows.values()]
       .filter((row) => row.owner === owner.toLowerCase() && (filters.kind === undefined || row.kind === filters.kind) &&

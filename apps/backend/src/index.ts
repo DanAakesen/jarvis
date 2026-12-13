@@ -193,12 +193,8 @@ import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
 import { chooseMealPhotoModel, createMealPhotoEstimator } from './health/nutrition/photo-estimate.js';
 import { createScreenVisionModule, ScreenVisionService } from './vision/screen.js';
 import { createVisionWatchModule, VisionWatchService } from './vision/watch.js';
-import { createWebResearchModule } from './core/web-research.js';
 import { createMemoryWebSearchStore, createTavilyProvider, createWebSearchModule } from './core/web-search.js';
 import { createWebSearchStore } from './database/web-search-store.js';
-import { createResearchSmokeProbe, researchSmokeFailureReason } from './core/research-smoke.js';
-import { createHtmlResearchModule } from './core/research.js';
-import { HtmlArtifactStore } from './database/html-artifact-store.js';
 import { createConfirmationStore } from './database/confirmation-store.js';
 import { createOwnerInteractionService } from './core/owner-interactions.js';
 import { createAzureWatchTranscriber, SPEECH_AUTH_SCOPE } from './voice/watch-transcription.js';
@@ -342,7 +338,6 @@ try {
   const settingsStore = database ? createSettingsStore(database.pool) : undefined;
   const readXWatchlist = settingsStore ? async () => (await readSettings(settingsStore)).xWatchlist : undefined;
   const reflectionCursor = database ? createProfileReflectionCursorStore(database.pool, config.auth.ownerObjectId) : undefined;
-  const htmlArtifactStore = database ? new HtmlArtifactStore(database.pool) : undefined;
   const workspaceHtmlArtifactStore = database ? new WorkspaceHtmlArtifactStore(database.pool) : undefined;
   const workspaceItemsStore = database ? new WorkspaceItemsStore(database.pool) : undefined;
   const workspacePinStore = database ? new WorkspacePinStore(database.pool) : undefined;
@@ -937,14 +932,6 @@ try {
     }
     return client;
   };
-  const recordRunnerResult = (status: 'ok' | 'down', error?: unknown) => recordStatusEvidence('runner', {
-    status,
-    checkedAt: new Date().toISOString(),
-    details: { evidence: 'runner-invocation', ...(status === 'down' ? { reason: researchSmokeFailureReason(error) } : {}) },
-  });
-  const webResearchModule = database && credential && config.foundryEndpoints && config.foundryRunnerAgentName
-    ? createWebResearchModule(() => clientFor(config.foundryRunnerAgentName!), config.codexToolModel, { onResult: recordRunnerResult })
-    : undefined;
   // Without a key the module still registers: the tool then reports itself unavailable and the backend starts as usual.
   const webSearchModule = createWebSearchModule({
     provider: config.webSearch.tavilyApiKey ? createTavilyProvider({ apiKey: config.webSearch.tavilyApiKey }) : undefined,
@@ -952,15 +939,6 @@ try {
     monthlyCreditCap: config.webSearch.monthlyCreditCap,
     dailyCreditCap: config.webSearch.dailyCreditCap,
   });
-  const htmlResearchModule = htmlArtifactStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName
-    ? createHtmlResearchModule(
-      () => clientFor(config.foundryRunnerAgentName!),
-      config.codexToolModel,
-      htmlArtifactStore,
-      { onResult: recordRunnerResult },
-      workspaceItemsStore,
-    )
-    : undefined;
   const sandboxHeartbeat = database && config.foundryEndpoints
     ? new SandboxHeartbeat(createSandboxHeartbeatStore(database.pool, eventHub, alertNotifier), clientFor, {
       onDecision: (decision) => logger.info(decision, 'sandbox_heartbeat.decision'),
@@ -1448,9 +1426,7 @@ try {
     vault: vaultModule,
     inbox: inboxModule,
     pi: piModule,
-    webResearch: webResearchModule,
     webSearch: webSearchModule,
-    htmlResearch: htmlResearchModule,
     google: googleModule,
     googleDrive: googleDriveModule,
     githubWebhook: githubWebhookModule,
@@ -1575,16 +1551,6 @@ try {
         details: { configured: true },
       };
     },
-    research: createResearchSmokeProbe({
-      configured: Boolean(webResearchModule && config.foundryRunnerAgentName),
-      clientFor: () => clientFor(config.foundryRunnerAgentName!),
-      selectModel: async () => {
-        const selected = settingsStore
-          ? (await readSettings(settingsStore, await modelCatalogue.read())).roles.research
-          : undefined;
-        return selected ?? { model: config.codexToolModel, reasoningEffort: 'none' };
-      },
-    }),
     agent_contract: async () => {
       const app = runtime.app;
       if (!app) return { status: 'down' as const, reason: 'Agent contract could not be checked.' };
@@ -1704,11 +1670,12 @@ try {
       };
     },
     runner: async () => {
-      const configured = Boolean(webResearchModule);
+      const configured = Boolean(database && credential && config.foundryEndpoints && config.foundryRunnerAgentName);
       return {
-        status: configured ? 'ok' : 'down',
+        status: configured ? 'unknown' : 'down',
         details: {
           configured,
+          healthProbe: 'not_run',
           activeSessions: sandboxHeartbeat?.trackedSessionCount() ?? 0,
         },
       };

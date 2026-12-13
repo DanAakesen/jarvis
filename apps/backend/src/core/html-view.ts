@@ -57,9 +57,9 @@ const updateHtmlViewSchema = {
 const invalidHtmlReason = 'The HTML app must be a valid HTML document that starts with <!doctype html> and has no HTML parse errors, at most 512 KB, with up to 50 HTTPS sources and no base element or script src.';
 const uuid = new RegExp(artifactIdPattern, 'iu');
 
-/** `html-<hex>` and `research-<hex>` windows carry their artifact id (a report is saved under its job id). */
+/** `html-<hex>` windows carry their artifact id. */
 function artifactIdFromView(viewId: unknown): string | undefined {
-  const compact = typeof viewId === 'string' ? /^(?:html|research)-([0-9a-f]{32})$/iu.exec(viewId)?.[1] : undefined;
+  const compact = typeof viewId === 'string' ? /^html-([0-9a-f]{32})$/iu.exec(viewId)?.[1] : undefined;
   if (compact === undefined) return undefined;
   const id = compact.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, '$1-$2-$3-$4-$5');
   return uuid.test(id) ? id.toLowerCase() : undefined;
@@ -242,7 +242,7 @@ function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModul
         try {
           await request.server.workspaceCommands.execute(ownerId, command, signal);
         } catch (error) {
-          // The page refuses an update for a window that is not open: open the app the way weather and research do.
+          // The page refuses an update for a window that is not open: open the app the way weather does.
           if (!(error instanceof ToolRefusal) || !request.server.workspaceCommands.isConnected(ownerId)) throw error;
           await request.server.workspaceCommands.execute(ownerId, { ...command, commandId: randomUUID(), operation: 'create' }, signal);
           opened = true;

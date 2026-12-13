@@ -89,8 +89,8 @@ it('stores CarPlay HTML creation and edits on the same expandable transcript row
 });
 
 describe('read_html_view by window id', () => {
-  it.each(['html', 'research'])('finds the saved artifact behind a %s window the broker has not seen', async (prefix) => {
-    const answer = await callTool('read_html_view', { viewId: `${prefix}-${compactId}` });
+  it('finds the saved artifact behind an HTML window the broker has not seen', async () => {
+    const answer = await callTool('read_html_view', { viewId: `html-${compactId}` });
     expect(answer).toMatchObject({ outcome: 'ok', result: { artifactId, version: 1 } });
   });
 });

@@ -92,9 +92,7 @@ See [Azure pricing](https://azure.microsoft.com/en-us/pricing/details/azure-open
 for public rates. Account pricing and the context-tier billing threshold are not
 verified here.
 
-The `codexToolModel` parameter sets `JARVIS_CODEX_TOOL_MODEL` for research tools
-whose model is not supplied by settings. Its default is `gpt-6.2-sol`. For image
-generation, the backend reads the global **Image prompts** role on every request.
+For image generation, the backend reads the global **Image prompts** role on every request.
 It defaults to `gpt-6-luna`. Codex selects the image rendering model separately.
 
 Foundry resource names use the 14-digit UTC timestamp (`yyyyMMddHHmmss`) in

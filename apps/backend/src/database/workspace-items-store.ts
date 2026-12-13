@@ -2,9 +2,9 @@ import sql from 'mssql';
 import { isWorkspaceItem, type WorkspaceItem, type WorkspaceItemKind, type WorkspaceItemPatch, type WorkspaceItemsSearch } from '@jarvis/contracts';
 import { databaseReadRequest } from './wake-retry.js';
 
-const itemIdPattern = /^(research|html_app|image|knowledge_graph):([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/u;
+const itemIdPattern = /^(html_app|image|knowledge_graph):([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/u;
 const ownerIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
-const searchStopWords = new Set(['a', 'again', 'an', 'and', 'find', 'for', 'get', 'jarvis', 'open', 'pull', 'report', 'research', 'the', 'up']);
+const searchStopWords = new Set(['a', 'again', 'an', 'and', 'find', 'for', 'get', 'jarvis', 'open', 'pull', 'report', 'the', 'up']);
 
 export interface WorkspaceGraphPayload {
   readonly query: string;
@@ -144,7 +144,7 @@ export class WorkspaceItemsStore {
     const termFilters = terms.map((term, index) => {
       request.input(`term${index}`, sql.NVarChar(250), `%${escapedLike(term)}%`);
       return `(title LIKE @term${index} ESCAPE N'\\' OR prompt_summary LIKE @term${index} ESCAPE N'\\'
-        OR (kind IN (N'research', N'html_app') AND EXISTS (
+        OR (kind = N'html_app' AND EXISTS (
           SELECT 1 FROM dbo.workspace_html_artifact_versions AS version
           WHERE version.artifact_id = item.source_id AND version.title LIKE @term${index} ESCAPE N'\\'
         )))`;
@@ -154,6 +154,7 @@ export class WorkspaceItemsStore {
         prompt_summary, created_at, pinned, payload_json
       FROM dbo.workspace_items AS item
       WHERE owner_object_id = @owner
+        AND kind IN (N'html_app', N'image', N'knowledge_graph')
         AND (@kind IS NULL OR kind = @kind)
         AND (@before IS NULL OR created_at < @before)
         AND ${matchTerms}

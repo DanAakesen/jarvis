@@ -1181,13 +1181,6 @@ function registerVoiceRoute(
       speak: (text) => sendCommentary(text, null),
     });
 
-    request.announceResearchCompletion = (result) => {
-      if (result.status === 'failed') sendCommentary(failureCopy.research_failed.voice, null);
-      else if (typeof result.summary === 'string' && result.summary.trim()) {
-        sendCommentary(result.summary.trim().slice(0, 1_800), null);
-      }
-    };
-
     const limitTimer = setInterval(() => {
       if (termination.isEnding) return;
       const reason: SessionEndReason | undefined = limits.due(piBusy || pendingDelegation !== undefined);
