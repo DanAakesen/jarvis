@@ -1,9 +1,11 @@
 import { expect, it } from 'vitest';
-import { createGoogleApiClient } from '../../google/api-client.js';
+import { ToolFailure } from '../../core/tool-registry.js';
+import { createGoogleApiClient, GoogleApiError, type GoogleApiClient } from '../../google/api-client.js';
 import { createFakeGoogle, type FakeEvent } from '../../pi/conformance/groups/google-fake.testkit.js';
 import { googleSeed, NOW, OWNER, TIME_ZONE } from '../../pi/conformance/groups/google-seed.testkit.js';
 import { defaultProactiveSettings } from '../store.js';
 import { createCalendarSource } from './calendar.js';
+import { calendarDiscovery, discoverCalendars, personalRange } from './calendar-reader.js';
 import { createTravelSource } from './travel.js';
 
 const context = () => ({ now: NOW, signal: AbortSignal.timeout(5_000), settings: defaultProactiveSettings() });
@@ -73,4 +75,46 @@ it('excludes the owner work mirror address from attendeeCount while keeping real
   expect(result.facts.map((fact) => fact.ref)).toEqual(['calendar-event:solo', 'calendar-event:with-guest']);
   expect(result.facts[0]?.text).not.toContain('attendees');
   expect(result.facts[1]?.text).toContain('1 attendees');
+});
+
+it('tracks coverage completeness across cached discovery and range reads and refuses partial coverage in strict mode', async () => {
+  const signal = AbortSignal.timeout(5_000);
+  const window = { from: NOW, to: new Date(NOW.getTime() + 8 * hour) };
+  let providerState: 'not_connected' | 'unavailable' | 'connected' = 'not_connected';
+  let staleSecondary = false;
+  const google: GoogleApiClient = {
+    calendarProviders: [{
+      bestEffort: true,
+      discover: async () => providerState === 'connected'
+        ? { state: 'connected', calendars: () => [{ key: 'icloud:home', exact: async () => undefined, range: async () => ({ events: [], incomplete: false, truncated: false }) }] }
+        : { state: providerState },
+    }],
+    async request(_api, path) {
+      if (path.startsWith('/users/me/calendarList')) {
+        return { items: [
+          { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+          { id: 'family@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' },
+        ] };
+      }
+      if (staleSecondary && path.includes('family%40')) throw new GoogleApiError('forbidden', 403);
+      return { items: [] };
+    },
+  };
+
+  await calendarDiscovery.run({}, async () => {
+    const clean = await discoverCalendars(google, signal, [], undefined, { strict: true });
+    expect(clean.complete).toBe(true);
+    expect((await personalRange(google, clean, window, undefined, { strict: true })).complete).toBe(true);
+
+    staleSecondary = true;
+    expect((await personalRange(google, clean, window)).complete).toBe(false);
+    await expect(personalRange(google, clean, window, undefined, { strict: true })).rejects.toBeInstanceOf(ToolFailure);
+    staleSecondary = false;
+
+    providerState = 'unavailable';
+    const degraded = await discoverCalendars(google, signal, []);
+    expect(degraded.complete).toBe(false);
+    await expect(discoverCalendars(google, signal, [], undefined, { strict: true })).rejects.toBeInstanceOf(ToolFailure);
+    await expect(personalRange(google, degraded, window, undefined, { strict: true })).rejects.toBeInstanceOf(ToolFailure);
+  });
 });

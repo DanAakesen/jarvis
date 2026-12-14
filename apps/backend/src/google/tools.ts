@@ -12,6 +12,7 @@ import { isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import {
   calendarDiscovery, calendarViewPath, discoverCalendars, incompleteCalendar, occurrenceKey, personalEvent, personalRange,
+  type CalendarReadOptions,
 } from '../proactive/sources/calendar-reader.js';
 import { chatTravel } from '../core/chat-travel.js';
 import { calendarWakeWrites } from './calendar-wake-writes.js';
@@ -916,8 +917,10 @@ export function createGoogleModule(
   // The active and retiring work identities must be known before discovering shared calendars.
   const readScope = (request: FastifyRequest) => readWorkMirrorSettings(settingsStore ?? request.server?.settingsStore)
     .catch(() => incompleteCalendar(google));
-  const calendarsFor = async (request: FastifyRequest, signal: AbortSignal) =>
-    discoverCalendars(google, signal, (await readScope(request)).guardEmails);
+  const calendarsFor = async (request: FastifyRequest, signal: AbortSignal, options?: CalendarReadOptions) => {
+    signal.throwIfAborted();
+    return discoverCalendars(google, signal, (await readScope(request)).guardEmails, undefined, options);
+  };
   const tools: JarvisTool[] = [
     {
       name: 'calendar_today_agenda',
@@ -1046,15 +1049,19 @@ export function createGoogleModule(
         }
         validateWindow(start, end, 31);
         try {
-          const { copies: listed } = await personalRange(google, await calendarsFor(_request, signal), { from: start, to: end });
+          const selection = await calendarsFor(_request, signal, { strict: true });
+          const { copies: listed, complete } = await personalRange(google, selection, { from: start, to: end }, undefined, { strict: true });
+          if (!complete) return incompleteCalendar(google);
           const events = listed
             .filter((event) => event.transparency !== 'transparent' && event.status !== 'cancelled' && !declinedByDan(event))
-            .map((event) => ({
-              start: googleDateTime(event.start, timeZone),
-              end: googleDateTime(event.end, timeZone),
-            }))
-            .filter((event): event is { start: Date; end: Date } =>
-              event.start !== undefined && event.end !== undefined && event.end > event.start)
+            .map((event) => {
+              const eventStart = googleDateTime(event.start, timeZone);
+              const eventEnd = googleDateTime(event.end, timeZone);
+              if (eventStart === undefined || eventEnd === undefined || eventEnd <= eventStart) {
+                return incompleteCalendar(google);
+              }
+              return { start: eventStart, end: eventEnd };
+            })
             .sort((left, right) => left.start.getTime() - right.start.getTime());
           const free: { start: Date; end: Date }[] = [];
           let cursor = start.getTime();

@@ -56,6 +56,11 @@ export interface CalendarProvider {
 
 export type CalendarCounts = Partial<Record<'primaryOnly' | 'calendarsSkipped' | 'calendarsTried' | 'incompleteReads' | 'duplicatesRefused' | 'legsSkipped' | 'retries', number>>;
 
+export interface CalendarReadOptions {
+  /** Refuse partial discovery, skipped calendars, truncated/incomplete pages or malformed events. */
+  strict?: boolean;
+}
+
 export function incompleteCalendar(google: GoogleApiClient): never {
   google.calendarCounts?.({ incompleteReads: 1 });
   // An error leaves a wake's job open for reconciliation. A refusal would close it.
@@ -91,7 +96,7 @@ async function googleCalendars(get: Get, work: readonly string[]) {
       if (error instanceof GoogleApiError && (error.kind === 'forbidden' || (error.kind === 'rejected' && error.statusCode === 400))) return undefined;
       throw error;
     }
-    if (!Array.isArray(result.items)) throw new Error('Invalid calendar list');
+    if (!record(result) || !Array.isArray(result.items)) throw new Error('Invalid calendar list');
     for (const raw of result.items) {
       const row = record(raw);
       if (!row || typeof row.id !== 'string' || !row.id) throw new Error('Invalid calendar');
@@ -135,7 +140,7 @@ function googleCollection(get: Get, id: string): PersonalCalendar {
       let cursor: string | undefined;
       do {
         const page = await get(calendarViewPath(from, to, 100, query, cursor, id, true));
-        if (!Array.isArray(page.items) || page.items.length > 100) throw new Error('Invalid calendar page');
+        if (!record(page) || !Array.isArray(page.items) || page.items.length > 100) throw new Error('Invalid calendar page');
         events.push(...page.items);
         cursor = token(page);
         if (!cursor) return { events, incomplete: false, truncated: false };
@@ -147,7 +152,9 @@ function googleCollection(get: Get, id: string): PersonalCalendar {
   };
 }
 
-function readFailure(google: GoogleApiClient, error: unknown): never {
+function readFailure(google: GoogleApiClient, error: unknown, signal?: AbortSignal): never {
+  if (signal?.aborted) throw signal.reason;
+  if (error instanceof ToolFailure) throw error;
   if (error instanceof GoogleApiError && error.kind !== 'unavailable' && error.kind !== 'throttled') throw error;
   return incompleteCalendar(google);
 }
@@ -169,26 +176,50 @@ export interface CalendarDiscovery {
 }
 export const calendarDiscovery = new AsyncLocalStorage<CalendarDiscovery>();
 
-async function discoverProvider(entry: NonNullable<CalendarDiscovery['current']>, provider: CalendarProvider,
-  signal: AbortSignal, work: readonly string[]) {
+async function discoverProvider(
+  entry: NonNullable<CalendarDiscovery['current']>,
+  provider: CalendarProvider,
+  signal: AbortSignal,
+  work: readonly string[],
+  strict: boolean,
+) {
+  const owned = !entry.providers.has(provider);
   const pending = entry.providers.get(provider) ?? provider.discover(signal, work);
-  entry.providers.set(provider, pending);
+  if (owned) entry.providers.set(provider, pending);
   try {
     const result = await pending;
-    if (result.state === 'connected') return { bind: result.calendars, bestEffort: provider.bestEffort };
-    if (result.state !== 'not_connected') throw new Error('Calendar unavailable');
+    if (signal.aborted) throw signal.reason;
+    if (result.state === 'connected') return { complete: true as const, bind: result.calendars, bestEffort: provider.bestEffort };
+    if (result.state === 'not_connected') {
+      if (entry.providers.get(provider) === pending) entry.providers.delete(provider);
+      return { complete: true as const };
+    }
+    throw new Error('Calendar unavailable');
   } catch (error) {
+    if (signal.aborted) {
+      if (owned && entry.providers.get(provider) === pending) entry.providers.delete(provider);
+      throw signal.reason;
+    }
+    // A slow or failed provider can recover later. Retry just that provider on the next read.
+    if (entry.providers.get(provider) === pending) entry.providers.delete(provider);
     if (!provider.bestEffort) throw error;
-    entry.google.calendarCounts?.({ calendarsSkipped: 1 });
+    if (!strict) entry.google.calendarCounts?.({ calendarsSkipped: 1 });
+    return { complete: false as const };
   }
-  // A slow provider can finish in the background. Retry just that provider on the next read.
-  if (entry.providers.get(provider) === pending) entry.providers.delete(provider);
-  return undefined;
 }
 
-export async function discoverCalendars(google: GoogleApiClient, signal: AbortSignal, work: readonly string[], pinned?: Get) {
+export async function discoverCalendars(
+  google: GoogleApiClient,
+  signal: AbortSignal,
+  work: readonly string[],
+  pinned?: Get,
+  options?: CalendarReadOptions,
+) {
+  signal.throwIfAborted();
+  const strict = options?.strict === true;
   try {
     const session = pinned ? undefined : await google.openReadSession?.('calendar', signal);
+    signal.throwIfAborted();
     const get = pinned ?? session?.get ?? ((path: string) => google.request('calendar', path, { method: 'GET', signal }));
     const scope = pinned ? undefined : calendarDiscovery.getStore();
     const key = JSON.stringify([session?.grantKey ?? session?.cacheKey, work]);
@@ -203,23 +234,26 @@ export async function discoverCalendars(google: GoogleApiClient, signal: AbortSi
     }
     const enabled = (google.calendarProviders ?? []).filter(provider => !pinned || provider.pollChanges !== false);
     const [secondary, ...providers] = await Promise.all([
-      entry.secondary, ...enabled.map(provider => discoverProvider(entry, provider, signal, work)),
+      entry.secondary, ...enabled.map(provider => discoverProvider(entry, provider, signal, work, strict)),
     ] as const).catch(error => {
       if (scope?.current === entry) delete scope.current;
       throw error;
     });
+    signal.throwIfAborted();
+    const complete = secondary !== undefined && providers.every(provider => provider.complete);
+    if (strict && !complete) return incompleteCalendar(google);
     const calendars = ['primary', ...(secondary ?? [])].map(id => googleCollection(get, id));
     const optional = new Set<PersonalCalendar>();
     for (const provider of providers) {
-      if (!provider) continue;
+      if (!provider.bind) continue;
       for (const calendar of provider.bind(signal)) {
         calendars.push(calendar);
         if (provider.bestEffort) optional.add(calendar);
       }
     }
     if (new Set(calendars.map(c => c.key)).size !== calendars.length) throw new Error('Ambiguous calendar');
-    return { calendars, optional };
-  } catch (error) { return readFailure(google, error); }
+    return { calendars, optional, complete, signal };
+  } catch (error) { return readFailure(google, error, signal); }
 }
 
 type Selection = Awaited<ReturnType<typeof discoverCalendars>>;
@@ -240,17 +274,20 @@ function qualify(key: string, event: Row): Row {
     ...(typeof event.recurringEventId === 'string' ? { recurringEventId: calendarRef(key, event.recurringEventId) } : {}) };
 }
 
-export async function personalEvent(google: GoogleApiClient, { calendars, optional }: Selection, ref: string) {
+export async function personalEvent(google: GoogleApiClient, { calendars, optional, signal }: Selection, ref: string) {
+  signal.throwIfAborted();
   const source = /^pc_[a-f0-9]{20}_/u.exec(ref)?.[0] ?? '';
   const calendar = calendars.find(c => prefix(c.key) === source);
   const id = ref.slice(source.length);
   if (!calendar || !id || id === '.' || id === '..') return incompleteCalendar(google);
   try {
     const event = await calendar.exact(id);
+    signal.throwIfAborted();
     if (event && event.id !== id) throw new Error('Invalid event');
     return event && qualify(calendar.key, event);
   } catch (error) {
-    if (!optional.has(calendar)) return readFailure(google, error);
+    if (signal.aborted) throw signal.reason;
+    if (!optional.has(calendar)) return readFailure(google, error, signal);
     // Missing is an explicit result from exact(). A failed lookup cannot settle a linked job.
     return incompleteCalendar(google);
   }
@@ -263,34 +300,71 @@ export function occurrenceKey(event: Row) {
   return JSON.stringify([event.iCalUID, occurrence]);
 }
 
-export async function personalRange(google: GoogleApiClient, { calendars, optional }: Selection, window: Window, thread?: string) {
+export async function personalRange(
+  google: GoogleApiClient,
+  { calendars, optional, complete: discoveredComplete, signal }: Selection,
+  window: Window,
+  thread?: string,
+  options?: CalendarReadOptions,
+) {
+  signal.throwIfAborted();
+  const strict = options?.strict === true;
+  if (strict && !discoveredComplete) return incompleteCalendar(google);
   const copies: Row[] = [];
   const starts = new Map<Row, number>();
   let threadFound = false;
+  let complete = discoveredComplete;
   try {
     for (let i = 0; i < calendars.length; i += 4) {
+      signal.throwIfAborted();
       const batch = calendars.slice(i, i + 4);
       google.calendarCounts?.({ calendarsTried: batch.length });
       const pages = await Promise.all(batch.map(async calendar => {
         const [match, range] = await Promise.allSettled([thread && calendar.hasThread?.(thread), calendar.range(window)]);
+        if (signal.aborted) throw signal.reason;
         if (match.status === 'fulfilled' && match.value) threadFound = true;
         for (const result of [range, match]) {
-          if (result.status === 'rejected' && !optional.has(calendar) && !isStaleCalendar(calendar, result.reason)) throw result.reason;
+          if (result.status !== 'rejected') continue;
+          if (strict) {
+            if (calendar.key === 'primary' || (result.reason instanceof GoogleApiError && result.reason.kind === 'credentials-expired')) {
+              throw result.reason;
+            }
+            throw new Error('Incomplete calendar');
+          }
+          if (!optional.has(calendar) && !isStaleCalendar(calendar, result.reason)) throw result.reason;
         }
+        if (match.status === 'rejected') complete = false;
         if (range.status === 'rejected') {
+          complete = false;
           google.calendarCounts?.({ calendarsSkipped: 1 });
           return [];
         }
         const page = range.value;
+        if (!record(page) || !Array.isArray(page.events)) {
+          if (strict || !optional.has(calendar)) throw new Error('Invalid calendar page');
+          complete = false;
+          google.calendarCounts?.({ incompleteReads: 1 });
+          return [];
+        }
         if (page.incomplete || page.truncated) {
-          if (!optional.has(calendar)) throw new Error('Incomplete calendar');
+          if (strict || !optional.has(calendar)) throw new Error('Incomplete calendar');
+          complete = false;
           google.calendarCounts?.({ incompleteReads: 1 });
         }
-        return page.events.filter(e => e.status !== 'cancelled').flatMap(e => {
+        return page.events.flatMap(raw => {
+          const e = record(raw);
+          if (!e) {
+            if (strict || !optional.has(calendar)) throw new Error('Invalid calendar event');
+            complete = false;
+            google.calendarCounts?.({ incompleteReads: 1 });
+            return [];
+          }
+          if (e.status === 'cancelled') return [];
           const start = eventInstant(e.start);
           const end = eventInstant(e.end);
           if (!start || !end || start.allDay !== end.allDay || start.date > end.date) {
-            if (!optional.has(calendar)) throw new Error('Invalid event time');
+            if (strict || !optional.has(calendar)) throw new Error('Invalid event time');
+            complete = false;
             google.calendarCounts?.({ incompleteReads: 1 });
             return [];
           }
@@ -309,8 +383,8 @@ export async function personalRange(google: GoogleApiClient, { calendars, option
       seen.add(key);
       return true;
     }).sort((a, b) => starts.get(a)! - starts.get(b)!);
-    return { events, copies, threadFound };
-  } catch (error) { return readFailure(google, error); }
+    return { events, copies, threadFound, complete };
+  } catch (error) { return readFailure(google, error, signal); }
 }
 
 export interface CalendarEvent {
