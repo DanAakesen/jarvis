@@ -52,9 +52,19 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         var subscribers: [UUID: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
     }
 
+    private struct PendingDelayedAck {
+        let sessionID: String
+        let messageID: String
+        let saved: [String: Any]
+        let initialFrames: [Data]
+        let subscriberID: UUID
+        var continuation: AsyncThrowingStream<Data, any Error>.Continuation?
+    }
+
     let base: any HTTPTransport
     private var history: [[String: Any]] = []
     private var recoverableTurn: SyntheticRecoverableTurn?
+    private var pendingDelayedAck: PendingDelayedAck?
     private var activeUserMessageID: String = "42"
     private var postTurnCount = 0
     private var listeners: [UUID: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
@@ -68,8 +78,11 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
     private var toolsObserver: ChatFixtureCompletionObserver?
     private var failureObserver: ChatFixtureCompletionObserver?
     private var streamObserver: ChatFixtureCompletionObserver?
+    private var bgAckObserver: ChatFixtureCompletionObserver?
+    private var bgAckAndCompleteObserver: ChatFixtureCompletionObserver?
     private var bgAdvanceObserver: ChatFixtureCompletionObserver?
     private var bgCompleteObserver: ChatFixtureCompletionObserver?
+    private var bgCompleteAndEvictObserver: ChatFixtureCompletionObserver?
     private var bgEvictObserver: ChatFixtureCompletionObserver?
     private var globalObservers: [ChatFixtureCompletionObserver] = []
     private var toolCount = 0
@@ -179,7 +192,6 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         if !ProcessInfo.processInfo.arguments.contains("--ui-test-chat-background-tool") {
             saved["toolCalls"] = [["id": "tool-\(userID)", "tool": "repo_read", "outcome": "ok"]]
         }
-        history.append(saved)
         var initialFrames: [Data] = [event("user", saved)]
         if ProcessInfo.processInfo.arguments.contains("--ui-test-chat-background-tool") {
             initialFrames.append(event("progress", ["phase": "tools"]))
@@ -192,13 +204,30 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             ]))
             initialFrames.append(event("commentary", ["text": "Starting synthetic background check."]))
         }
+        let subscriberID = UUID()
+        if ProcessInfo.processInfo.arguments.contains("--ui-test-chat-delayed-ack") {
+            let body = AsyncThrowingStream<Data, any Error> { continuation in
+                pendingDelayedAck = PendingDelayedAck(
+                    sessionID: "12",
+                    messageID: userID,
+                    saved: saved,
+                    initialFrames: initialFrames,
+                    subscriberID: subscriberID,
+                    continuation: continuation
+                )
+                continuation.onTermination = { _ in
+                    Task { await self.handleDelayedAckStreamTermination(subscriberID) }
+                }
+            }
+            return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
+        }
+        history.append(saved)
         recoverableTurn = SyntheticRecoverableTurn(
             sessionID: "12",
             messageID: userID,
             isActive: true,
             frames: initialFrames
         )
-        let subscriberID = UUID()
         let body = AsyncThrowingStream<Data, any Error> { continuation in
             for frame in initialFrames { continuation.yield(frame) }
             recoverableTurn?.subscribers[subscriberID] = continuation
@@ -480,15 +509,63 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         streamObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.stream-chat-feedback") { [weak self] in
             Task { await self?.appendReplyText() }
         }
+        bgAckObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.bg-tool-ack") { [weak self] in
+            Task { await self?.deliverDelayedAck() }
+        }
+        bgAckAndCompleteObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.bg-tool-ack-and-complete") { [weak self] in
+            Task { await self?.deliverDelayedAckAndComplete() }
+        }
         bgAdvanceObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.bg-tool-advance") { [weak self] in
             Task { await self?.advanceBackgroundToolTurn() }
         }
         bgCompleteObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.bg-tool-complete") { [weak self] in
             Task { await self?.completeBackgroundToolTurn() }
         }
+        bgCompleteAndEvictObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.bg-tool-complete-and-evict") { [weak self] in
+            Task { await self?.completeAndEvictBackgroundToolTurn() }
+        }
         bgEvictObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.bg-tool-evict") { [weak self] in
             Task { await self?.evictRecoverableTurn() }
         }
+    }
+
+    private func deliverDelayedAckAndComplete() {
+        deliverDelayedAck()
+        advanceBackgroundToolTurn()
+        completeBackgroundToolTurn()
+    }
+
+    private func completeAndEvictBackgroundToolTurn() {
+        advanceBackgroundToolTurn()
+        completeBackgroundToolTurn()
+        evictRecoverableTurn()
+    }
+
+    private func deliverDelayedAck() {
+        guard let pending = pendingDelayedAck else { return }
+        pendingDelayedAck = nil
+        history.append(pending.saved)
+        var subscribers: [UUID: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
+        if let continuation = pending.continuation {
+            subscribers[pending.subscriberID] = continuation
+            for frame in pending.initialFrames {
+                continuation.yield(frame)
+            }
+        }
+        recoverableTurn = SyntheticRecoverableTurn(
+            sessionID: pending.sessionID,
+            messageID: pending.messageID,
+            isActive: true,
+            frames: pending.initialFrames,
+            subscribers: subscribers
+        )
+    }
+
+    private func handleDelayedAckStreamTermination(_ id: UUID) {
+        if pendingDelayedAck?.subscriberID == id {
+            pendingDelayedAck?.continuation = nil
+        }
+        removeTurnSubscriber(id)
     }
 
     private func advanceBackgroundToolTurn() {

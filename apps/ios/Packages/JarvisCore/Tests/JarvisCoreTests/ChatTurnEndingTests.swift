@@ -375,4 +375,154 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         )
         XCTAssertFalse(rejected.pendingSubmissionRecovery)
     }
+
+    func testRecoveryLedgerIsolatesSessionEpochsAndRejectsStaleCallbacks() {
+        var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
+        let epoch1Turn = ActiveChatTurn(sessionId: "12", messageId: "42")
+        let epoch1Submission = UUID()
+
+        XCTAssertTrue(ledger.beginPreAckSubmission(id: epoch1Submission, epoch: 1))
+        XCTAssertTrue(ledger.remember(epoch1Turn, epoch: 1))
+        XCTAssertTrue(ledger.markPendingSubmission(sessionID: "12", payload: "old draft", epoch: 1))
+        XCTAssertTrue(ledger.hasPreAckSubmission)
+        XCTAssertTrue(ledger.hasPendingSubmissionRecovery)
+
+        // Synchronous activation on epoch 2 clears all epoch 1 state immediately before any async reset runs.
+        XCTAssertTrue(ledger.activate(epoch: 2))
+        XCTAssertEqual(ledger.activeEpoch, 2)
+        XCTAssertFalse(ledger.isCurrent(epoch: 1))
+        XCTAssertTrue(ledger.isCurrent(epoch: 2))
+        XCTAssertNil(ledger.rememberedTurn)
+        XCTAssertNil(ledger.pendingSubmission)
+        XCTAssertNil(ledger.pendingSubmissionSessionID)
+        XCTAssertFalse(ledger.hasPreAckSubmission)
+
+        // Epoch 2 records its own live state.
+        let epoch2Turn = ActiveChatTurn(sessionId: "24", messageId: "84")
+        let epoch2Submission = UUID()
+        XCTAssertTrue(ledger.beginPreAckSubmission(id: epoch2Submission, epoch: 2))
+        XCTAssertTrue(ledger.remember(epoch2Turn, epoch: 2))
+
+        // Late callbacks from epoch 1 cannot overwrite or clear epoch 2.
+        XCTAssertFalse(ledger.remember(epoch1Turn, epoch: 1))
+        XCTAssertFalse(ledger.clearRememberedTurn(epoch: 1))
+        XCTAssertFalse(ledger.markPendingSubmission(sessionID: "12", payload: "stale", epoch: 1))
+        XCTAssertFalse(ledger.clearPendingSubmission(epoch: 1))
+        XCTAssertFalse(ledger.beginPreAckSubmission(id: UUID(), epoch: 1))
+        XCTAssertFalse(ledger.finishPreAckSubmission(id: epoch1Submission, epoch: 1))
+        XCTAssertFalse(ledger.finishPreAckSubmission(id: epoch2Submission, epoch: 1))
+        XCTAssertEqual(ledger.rememberedTurn, epoch2Turn)
+        XCTAssertTrue(ledger.hasPreAckSubmission)
+
+        // Releasing pre-ack on epoch 2 ends only the matching submission ID.
+        XCTAssertFalse(ledger.finishPreAckSubmission(id: UUID(), epoch: 2))
+        XCTAssertTrue(ledger.hasPreAckSubmission)
+        XCTAssertTrue(ledger.finishPreAckSubmission(id: epoch2Submission, epoch: 2))
+        XCTAssertFalse(ledger.hasPreAckSubmission)
+        XCTAssertEqual(ledger.rememberedTurn, epoch2Turn)
+
+        // Explicit reset clears epoch 2 without downgrading the active epoch.
+        ledger.reset(toEpoch: 1)
+        XCTAssertEqual(ledger.activeEpoch, 2)
+        XCTAssertNil(ledger.rememberedTurn)
+    }
+
+    func testDispatchedSubmissionHistoryReconciliationAndStrictSessionIsolation() throws {
+        func makePage(_ rows: [[String: Any]]) throws -> ChatHistoryPage {
+            let data = try JSONSerialization.data(withJSONObject: ["messages": rows])
+            return try JSONDecoder().decode(ChatHistoryPage.self, from: data)
+        }
+        func makeRow(
+            _ id: String,
+            sessionID: String,
+            role: String,
+            text: String,
+            interrupted: Bool = false,
+            replyToTurnID: String? = nil
+        ) -> [String: Any] {
+            var item: [String: Any] = [
+                "id": id,
+                "sessionId": sessionID,
+                "channel": "chat",
+                "language": "en",
+                "role": role,
+                "text": text,
+                "at": "2026-11-22T12:00:00Z",
+                "interrupted": interrupted,
+                "toolCalls": [],
+                "attachments": [],
+            ]
+            item["replyToTurnId"] = replyToTurnID
+            return item
+        }
+
+        let priorIDs: Set<String> = ["10", "11"]
+        let submitted = "Check my calendar tomorrow"
+
+        // 1. Confirmed complete in target session.
+        let completePage = try makePage([
+            makeRow("10", sessionID: "12", role: "dan", text: submitted),
+            makeRow("11", sessionID: "12", role: "jarvis", text: "Earlier reply", replyToTurnID: "10"),
+            makeRow("42", sessionID: "12", role: "dan", text: submitted),
+            makeRow("45", sessionID: "12", role: "jarvis", text: "You have two meetings.", replyToTurnID: "42"),
+        ])
+        XCTAssertEqual(
+            completePage.dispatchedSubmissionStatus(
+                sessionID: "12",
+                submittedText: submitted,
+                priorMessageIDs: priorIDs
+            ),
+            .confirmedComplete(userMessageID: "42")
+        )
+
+        // 2. Accepted user message without a finished reply (interrupted fragment does not confirm completion).
+        let acceptedOnlyPage = try makePage([
+            makeRow("42", sessionID: "12", role: "dan", text: submitted),
+            makeRow("43", sessionID: "12", role: "jarvis", text: "Partial...", interrupted: true, replyToTurnID: "42"),
+        ])
+        XCTAssertEqual(
+            acceptedOnlyPage.dispatchedSubmissionStatus(
+                sessionID: "12",
+                submittedText: submitted,
+                priorMessageIDs: priorIDs
+            ),
+            .acceptedWithoutReply(userMessageID: "42")
+        )
+
+        // 3. Matching text in an unrelated session or only pre-existing prior IDs stays .absent for session "12".
+        let unrelatedSessionPage = try makePage([
+            makeRow("10", sessionID: "12", role: "dan", text: submitted),
+            makeRow("90", sessionID: "99", role: "dan", text: submitted),
+            makeRow("91", sessionID: "99", role: "jarvis", text: "Other session reply", replyToTurnID: "90"),
+        ])
+        XCTAssertEqual(
+            unrelatedSessionPage.dispatchedSubmissionStatus(
+                sessionID: "12",
+                submittedText: submitted,
+                priorMessageIDs: priorIDs
+            ),
+            .absent
+        )
+
+        // 4. Active-turn selection strictly isolates sessionID by default and never attaches an unrelated first session.
+        let otherTurn = ActiveChatTurn(sessionId: "99", messageId: "90")
+        XCTAssertNil(ActiveChatTurnSelection.select(turns: [otherTurn], forSessionID: "12"))
+        XCTAssertEqual(ActiveChatTurnSelection.select(turns: [otherTurn], forSessionID: nil), otherTurn)
+
+        // 5. Draft restoration after .absent never clobbers later user edits.
+        var untouchedDraft = ComposerDraft()
+        untouchedDraft.replace(with: submitted)
+        _ = untouchedDraft.consume()
+        let consumedRevision = untouchedDraft.revision
+        XCTAssertTrue(untouchedDraft.restore(submitted, revision: consumedRevision))
+        XCTAssertEqual(untouchedDraft.text, submitted)
+
+        var editedDraft = ComposerDraft()
+        editedDraft.replace(with: submitted)
+        _ = editedDraft.consume()
+        let editedConsumedRevision = editedDraft.revision
+        editedDraft.replace(with: "Newer message typed while away")
+        XCTAssertFalse(editedDraft.restore(submitted, revision: editedConsumedRevision))
+        XCTAssertEqual(editedDraft.text, "Newer message typed while away")
+    }
 }

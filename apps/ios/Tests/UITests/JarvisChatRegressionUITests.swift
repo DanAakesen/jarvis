@@ -472,6 +472,158 @@ final class JarvisChatRegressionUITests: XCTestCase {
         )
     }
 
+    func testImmediateBackgroundBeforeDelayedAckCompletesOffscreenOnce() {
+        launch([
+            "--ui-test-navigation",
+            "--ui-test-chat-feedback",
+            "--ui-test-chat-background-tool",
+            "--ui-test-chat-delayed-ack",
+            "--screenshot-screen=chat",
+        ])
+
+        let dock = app.descendants(matching: .any)["chat.dock"]
+        XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
+
+        let input = app.textViews["chat.input"]
+        focusChatInput(input)
+        input.typeText("Background before ack check")
+        let sendButton = app.buttons["chat.send"]
+        XCTAssertTrue(sendButton.waitForExistence(timeout: 5), "Send button did not enable")
+        sendButton.tap()
+
+        let turnStatus = app.buttons["chat.turn.status"]
+        XCTAssertTrue(turnStatus.waitForExistence(timeout: 6), "Pre-ack turn status did not appear")
+
+        // Immediately background the app BEFORE the server delivers `event: user`.
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(
+            waitUntil(timeout: 6) { self.app.state != .runningForeground },
+            "App did not enter background before delayed ack"
+        )
+        postDarwinNotification("com.jarvis.uitests.bg-tool-ack-and-complete")
+        app.activate()
+        XCTAssertTrue(
+            waitUntil(timeout: 8) { self.app.state == .runningForeground },
+            "App did not return to foreground after delayed ack and offscreen completion"
+        )
+
+        let finalReply = reply(id: "45")
+        XCTAssertTrue(
+            waitForReply(finalReply, containing: "Background synthetic tool complete (submissions: 1).", timeout: 10),
+            "Delayed-ack offscreen reply did not appear or submitted more than once"
+        )
+        let persistedTools = app.buttons["chat.tools.45"]
+        XCTAssertTrue(
+            persistedTools.waitForExistence(timeout: 6),
+            "Completed tool rows were not attached to saved reply 45 after pre-ack backgrounding"
+        )
+        persistedTools.tap()
+        XCTAssertTrue(
+            app.descendants(matching: .any)["chat.45.tool.00000000-0000-4000-8000-000000000001"].waitForExistence(timeout: 6),
+            "First completed tool did not appear under reply 45"
+        )
+        XCTAssertTrue(
+            app.descendants(matching: .any)["chat.45.tool.00000000-0000-4000-8000-000000000002"].waitForExistence(timeout: 6),
+            "Second completed tool did not appear under reply 45"
+        )
+        assertClearsDock(finalReply, dock: dock, context: "delayed-ack offscreen reply")
+        assertJumpArrowStaysHidden(context: "delayed-ack offscreen reply")
+    }
+
+    func testFastTabSwitchBeforeAckBlocksDuplicateSendAndRecoversAfterEviction404() {
+        launch([
+            "--ui-test-navigation",
+            "--ui-test-today",
+            "--ui-test-chat-feedback",
+            "--ui-test-chat-background-tool",
+            "--ui-test-chat-delayed-ack",
+            "--screenshot-screen=chat",
+        ])
+
+        let dock = app.descendants(matching: .any)["chat.dock"]
+        let transcript = app.scrollViews["chat.transcript"]
+        XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
+
+        let input = app.textViews["chat.input"]
+        focusChatInput(input)
+        input.typeText("Fast tab switch pre-ack check")
+        let sendButton = app.buttons["chat.send"]
+        XCTAssertTrue(sendButton.waitForExistence(timeout: 5), "Send button did not enable")
+        sendButton.tap()
+
+        let turnStatus = app.buttons["chat.turn.status"]
+        XCTAssertTrue(turnStatus.waitForExistence(timeout: 6), "Pre-ack turn status did not appear")
+
+        if hasKeyboardFocus(input) {
+            dismissKeyboardByInteractiveScroll(input: input, transcript: transcript, requireJumpArrow: false)
+            _ = waitUntil(timeout: 4) { !self.hasKeyboardFocus(input) }
+        }
+
+        // Fast tab switch away and right back BEFORE server acknowledgement.
+        let todayTab = app.descendants(matching: .any)["navigation.today"]
+        let chatTab = app.descendants(matching: .any)["navigation.chat"]
+        XCTAssertTrue(todayTab.waitForExistence(timeout: 6), "Today tab did not appear")
+        todayTab.tap()
+        XCTAssertTrue(waitUntil(timeout: 6) { !dock.exists }, "Chat did not unmount on Today switch")
+        XCTAssertTrue(chatTab.waitForExistence(timeout: 6), "Chat tab did not appear")
+        chatTab.tap()
+        XCTAssertTrue(dock.waitForExistence(timeout: 8), "Recreated Chat dock did not appear")
+
+        // Recreated Chat must show pending/reconnecting state and refuse a duplicate Send while pre-ack is in flight.
+        XCTAssertTrue(
+            turnStatus.waitForExistence(timeout: 6),
+            "Recreated Chat did not show pending status while awaiting shared pre-ack submission"
+        )
+        let recreatedInput = app.textViews["chat.input"]
+        focusChatInput(recreatedInput)
+        recreatedInput.typeText("x")
+        XCTAssertFalse(
+            sendButton.exists,
+            "Composer enabled Send for a duplicate POST while shared pre-ack submission was still in flight"
+        )
+        let stopButton = app.buttons["chat.stop"]
+        XCTAssertTrue(stopButton.exists && !stopButton.isEnabled, "Stop/busy slot should stay disabled pre-ack")
+        recreatedInput.typeText(XCUIKeyboardKey.delete.rawValue)
+
+        // Release delayed ack: recreated Chat must immediately reattach mid-tool without waiting for SSE completion.
+        postDarwinNotification("com.jarvis.uitests.bg-tool-ack")
+        XCTAssertTrue(
+            waitUntil(timeout: 8) { stopButton.exists && stopButton.isEnabled },
+            "Recreated Chat did not reattach immediately after delayed pre-ack arrived"
+        )
+        let commentary = reply(id: "update-0")
+        XCTAssertTrue(
+            waitForReply(commentary, containing: "Starting synthetic background check.", timeout: 8),
+            "Reattached mid-tool stream did not show initial commentary after delayed ack"
+        )
+
+        if hasKeyboardFocus(recreatedInput) {
+            dismissKeyboardByInteractiveScroll(input: recreatedInput, transcript: transcript, requireJumpArrow: false)
+            _ = waitUntil(timeout: 4) { !self.hasKeyboardFocus(recreatedInput) }
+        }
+
+        // Leave Chat again, finish offscreen, and evict the server turn so reattach hits 404 turn_not_found.
+        todayTab.tap()
+        XCTAssertTrue(waitUntil(timeout: 6) { !dock.exists }, "Chat did not unmount before eviction")
+        postDarwinNotification("com.jarvis.uitests.bg-tool-complete-and-evict")
+        chatTab.tap()
+        XCTAssertTrue(dock.waitForExistence(timeout: 8), "Chat dock did not return after eviction")
+
+        let finalReply = reply(id: "45")
+        XCTAssertTrue(
+            waitForReply(finalReply, containing: "Background synthetic tool complete (submissions: 1).", timeout: 10),
+            "Stale 404 eviction did not reconcile completed offscreen reply from history with single submission"
+        )
+        XCTAssertTrue(
+            waitUntil(timeout: 5) { !stopButton.exists },
+            "Stop button stayed visible after eviction history confirmation"
+        )
+        XCTAssertFalse(
+            app.buttons["Retry"].exists,
+            "Completed eviction history reconciliation should not offer Retry"
+        )
+    }
+
     func testManualScrollBackToBottomClearsArrowAndResumesFollowing() {
         launch([
             "--ui-test-navigation",
