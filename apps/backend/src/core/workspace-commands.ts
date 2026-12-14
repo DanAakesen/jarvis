@@ -31,7 +31,9 @@ import {
   buildValidatedWindowsShowDataV2Command,
   isWorkspaceV2OnlyCommand,
   precheckWindowsShowDataV2Request,
+  readBoundWindowsControlV2ContextFromConnections,
   v2RecordSignature,
+  type WorkspaceControlContextV2,
   type WindowsControlV2BindOptions,
   type WindowsControlV2Binding,
   type WindowsControlV2Receipt,
@@ -598,6 +600,11 @@ export class WorkspaceCommandBroker {
     return this.waitFor(promise, signal);
   }
 
+  /** Returns the broker's current clock timestamp in epoch milliseconds. */
+  currentTimeMs(): number {
+    return this.now();
+  }
+
   /**
    * Server-only version 2 Windows control binding (#2563). Pins the authenticated originating Windows
    * connection, its exact SSE session ID, and its current v2 control-context revision before async lookups.
@@ -608,6 +615,18 @@ export class WorkspaceCommandBroker {
   ): WindowsV2Result<WindowsControlV2Binding> {
     const ownerConnections = origin ? this.connections.get(origin.ownerId)?.values() ?? [] : [];
     return bindWindowsControlV2FromConnections(ownerConnections, origin, this.now(), options);
+  }
+
+  /**
+   * Re-reads the live version 2 control context for a bound Windows session after async lookups,
+   * verifying exact client, session, freshness, version 2, and revision.
+   */
+  readBoundWindowsControlV2Context(
+    binding: WindowsControlV2Binding,
+    options?: WindowsControlV2ValidationOptions,
+  ): WindowsV2Result<WorkspaceControlContextV2> {
+    const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
+    return readBoundWindowsControlV2ContextFromConnections(ownerConnections, binding, this.now(), options);
   }
 
   /** Validates a server-resolved version 2 `control` request against the live bound Windows connection without dispatching. */

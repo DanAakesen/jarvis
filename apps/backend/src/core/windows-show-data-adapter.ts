@@ -1,0 +1,360 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyRequest } from 'fastify';
+import {
+  isWorkspaceCommand,
+  type WorkspaceControlShowDataCapability,
+} from '@jarvis/contracts';
+import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import {
+  WindowsShowDataError,
+  assertSnapshotSupportsShowData,
+  resolveWindowsShowData,
+  validateWindowsDataRequest,
+  type WindowsCapabilitySnapshotV2,
+  type WindowsDataRequest,
+  type WindowsShowDataCommand,
+  type WindowsShowDataTopicCapability,
+} from './windows-show-data.js';
+import { assertValidTimeZone } from './windows-show-data-time.js';
+import {
+  createTrustedCalendarAvailability,
+  createTrustedWindowsNotePath,
+  type WindowsShowDataV2PrecheckRequest,
+  type WindowsShowDataV2Receipt,
+  type WindowsShowDataV2Request,
+  type WorkspaceControlContextV2,
+} from './workspace-control-v2.js';
+
+export interface WindowsShowDataAdapterOptions {
+  /** Actual owner IANA time zone (for example `Europe/Copenhagen`). Required for DST-accurate day ranges. */
+  readonly timeZone: string;
+  /** Optional explicit Windows turn origin; defaults to `windowsTurn.getStore()` and must match it if active. */
+  readonly origin?: WindowsTurnOrigin;
+  /** Optional exact SSE session ID expected for the originating Windows client. */
+  readonly expectedSessionId?: string;
+  /** Optional maximum age in milliseconds for the originating Windows screen snapshot. */
+  readonly maxSnapshotAgeMs?: number;
+  /** Optional clock override for deterministic tests; defaults to the broker's clock. */
+  readonly now?: () => Date;
+  /** Optional command ID generator for deterministic tests; defaults to `randomUUID`. */
+  readonly createCommandId?: () => string;
+}
+
+export interface WindowsShowDataAdapterResult {
+  readonly receipt: WindowsShowDataV2Receipt;
+  readonly answer: string;
+}
+
+/**
+ * Translates a contract-validated `@jarvis/contracts` v2 `WorkspaceControlContext` into the resolver's
+ * `WindowsCapabilitySnapshotV2` shape without mutating resolver files or fabricating unadvertised capabilities.
+ * Both `version` and `showData` are optional on `WorkspaceControlContext`; this fails closed when either is missing.
+ */
+export function buildResolverShowDataSnapshot(
+  context: WorkspaceControlContextV2,
+): WindowsCapabilitySnapshotV2 | undefined {
+  if (context.version !== 2 || !Array.isArray(context.showData) || context.showData.length === 0) {
+    return undefined;
+  }
+  const capabilities: WindowsShowDataTopicCapability[] = context.showData.map(
+    (entry: WorkspaceControlShowDataCapability): WindowsShowDataTopicCapability => {
+      switch (entry.topic) {
+        case 'steps':
+        case 'sleep':
+        case 'usage':
+          return {
+            topic: entry.topic,
+            ...(entry.periods ? { periods: entry.periods } : {}),
+          };
+        case 'training':
+          return {
+            topic: 'training',
+            ...(entry.periods ? { periods: entry.periods } : {}),
+            ...(entry.muscle === true ? { muscles: true } : {}),
+          };
+        case 'tasks':
+          return {
+            topic: 'tasks',
+            ...(entry.periods ? { periods: entry.periods } : {}),
+            ...(entry.scopes ? { scopes: entry.scopes } : {}),
+            ...(entry.filters ? { filters: entry.filters } : {}),
+          };
+        case 'calendar':
+          return {
+            topic: 'calendar',
+            ...(entry.periods ? { periods: entry.periods } : {}),
+            ...(entry.filters ? { filters: entry.filters } : {}),
+          };
+        case 'note':
+          // The wire contract advertises `{ topic: 'note' }` with no extra keys; the resolver expects `notePath: true`.
+          return { topic: 'note', notePath: true };
+      }
+    },
+  );
+  return { version: 2, showData: capabilities };
+}
+
+function toBrokerPrecheckRequest(input: WindowsDataRequest): WindowsShowDataV2PrecheckRequest {
+  switch (input.topic) {
+    case 'steps':
+    case 'sleep':
+    case 'usage':
+      return {
+        topic: input.topic,
+        ...(input.period !== undefined ? { period: input.period } : {}),
+      };
+    case 'training':
+      return {
+        topic: 'training',
+        ...(input.period !== undefined ? { period: input.period } : {}),
+        ...(input.muscle !== undefined ? { muscle: input.muscle } : {}),
+      };
+    case 'tasks':
+      if (input.filter === 'overdue') {
+        return {
+          topic: 'tasks',
+          filter: 'overdue',
+          ...(input.scope !== undefined ? { scope: input.scope } : {}),
+        };
+      }
+      return {
+        topic: 'tasks',
+        ...(input.period !== undefined ? { period: input.period } : {}),
+        ...(input.scope !== undefined ? { scope: input.scope } : {}),
+      };
+    case 'calendar':
+      if (input.filter === 'free') {
+        return {
+          topic: 'calendar',
+          period: input.period,
+          filter: 'free',
+        };
+      }
+      return {
+        topic: 'calendar',
+        ...(input.period !== undefined ? { period: input.period } : {}),
+      };
+    case 'note':
+      return { topic: 'note' };
+  }
+}
+
+function toTrustedBrokerShowDataRequest(
+  command: WindowsShowDataCommand,
+  commandId: string,
+  timeZone: string,
+  nowMs: number,
+): WindowsShowDataV2Request {
+  switch (command.topic) {
+    case 'steps':
+    case 'sleep':
+    case 'usage':
+      return {
+        commandId,
+        topic: command.topic,
+        period: command.period,
+      };
+    case 'training':
+      return {
+        commandId,
+        topic: 'training',
+        period: command.period,
+        ...(command.muscle !== undefined ? { muscle: command.muscle } : {}),
+      };
+    case 'tasks':
+      if (command.filter === 'overdue') {
+        return {
+          commandId,
+          topic: 'tasks',
+          filter: 'overdue',
+          ...(command.scope !== undefined ? { scope: command.scope } : {}),
+        };
+      }
+      return {
+        commandId,
+        topic: 'tasks',
+        ...(command.period !== undefined ? { period: command.period } : {}),
+        ...(command.scope !== undefined ? { scope: command.scope } : {}),
+      };
+    case 'calendar':
+      if (command.filter === 'free') {
+        let trustedAvailability;
+        try {
+          trustedAvailability = createTrustedCalendarAvailability(command.availability, {
+            period: command.period,
+            expectedTimeZone: timeZone,
+            nowMs,
+          });
+        } catch (error) {
+          throw new ToolRefusal(
+            error instanceof Error
+              ? error.message
+              : 'Verified personal calendar availability could not be validated, so nothing was shown.',
+          );
+        }
+        return {
+          commandId,
+          topic: 'calendar',
+          period: command.period,
+          filter: 'free',
+          availability: trustedAvailability,
+        };
+      }
+      return {
+        commandId,
+        topic: 'calendar',
+        period: command.period,
+      };
+    case 'note': {
+      let trustedPath;
+      try {
+        trustedPath = createTrustedWindowsNotePath(command.notePath);
+      } catch {
+        throw new ToolRefusal('The resolved note path did not pass contract validation, so nothing was shown.');
+      }
+      return {
+        commandId,
+        topic: 'note',
+        notePath: trustedPath,
+      };
+    }
+  }
+}
+
+/**
+ * Server-only adapter wiring `resolveWindowsShowData` to `WorkspaceCommandBroker` (#2563).
+ *
+ * Enforces:
+ * 1. Authenticated originating owner Windows turn (never PI or non-Windows).
+ * 2. Live v2 Windows snapshot with real `showData` capabilities BEFORE any data access.
+ * 3. Authoritative server resolution with explicit owner `timeZone` and live v2 `snapshot`.
+ * 4. Post-async recheck of client, session, freshness, revision, and `assertSnapshotSupportsShowData` on fresh context.
+ * 5. Fresh `commandId`, shared `@jarvis/contracts` `isWorkspaceCommand` verification, single bound dispatch with no replay/fallback,
+ *    and confirmed `applied: true` receipt from the exact originating session before returning `{ receipt, answer }`.
+ */
+export async function resolveAndDispatchWindowsShowData(
+  request: FastifyRequest,
+  input: WindowsDataRequest,
+  signal: AbortSignal,
+  options: WindowsShowDataAdapterOptions,
+): Promise<WindowsShowDataAdapterResult> {
+  if (signal.aborted) {
+    throw new ToolFailure('Workspace command was cancelled.');
+  }
+
+  let actualOwnerZone: string;
+  try {
+    actualOwnerZone = assertValidTimeZone(options.timeZone);
+  } catch {
+    throw new ToolRefusal('The owner time zone is invalid, so nothing was shown.');
+  }
+
+  const activeOrigin = windowsTurn.getStore();
+  const origin = options.origin ?? activeOrigin;
+  if (!origin) {
+    throw new ToolRefusal('Only an authenticated Windows turn can run version 2 show-data commands.');
+  }
+  if (activeOrigin && (activeOrigin.ownerId !== origin.ownerId || activeOrigin.clientId !== origin.clientId)) {
+    throw new ToolRefusal('The Windows turn origin does not match the active request, so nothing was shown.');
+  }
+
+  const ownerObjectId = request.server?.ownerObjectId;
+  if (
+    !ownerObjectId ||
+    request.agentPrincipal ||
+    !request.principal ||
+    request.principal.objectId.toLowerCase() !== ownerObjectId.toLowerCase() ||
+    origin.ownerId.toLowerCase() !== ownerObjectId.toLowerCase()
+  ) {
+    throw new ToolRefusal('Version 2 Windows show-data requires an authenticated owner turn, so nothing was shown.');
+  }
+
+  const broker = request.server.workspaceCommands;
+  if (!broker) {
+    throw new ToolRefusal('The workspace command broker is unavailable, so nothing was shown.');
+  }
+
+  // Validate and normalize input first so model-supplied notePath/availability are rejected immediately.
+  const validatedInput = validateWindowsDataRequest(input);
+
+  // Bind originating authenticated Windows client and require live v2 + real showData BEFORE any data access.
+  const bound = broker.bindWindowsControlV2(origin, {
+    ...(options.expectedSessionId !== undefined ? { expectedSessionId: options.expectedSessionId } : {}),
+    ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
+  });
+  if (!bound.ok) {
+    throw new ToolRefusal(bound.reason);
+  }
+  const binding = bound.value;
+  const initialSnapshot = buildResolverShowDataSnapshot(binding.controlContext);
+  if (!initialSnapshot) {
+    throw new ToolRefusal('The originating Windows app does not advertise version 2 show-data capabilities, so nothing was shown.');
+  }
+
+  const precheck = broker.precheckWindowsShowDataV2(
+    binding,
+    toBrokerPrecheckRequest(validatedInput),
+    options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : undefined,
+  );
+  if (!precheck.ok) {
+    throw new ToolRefusal(precheck.reason);
+  }
+
+  const nowDate = options.now ?? (() => new Date(broker.currentTimeMs()));
+  const resolved = await resolveWindowsShowData(request, validatedInput, signal, {
+    timeZone: actualOwnerZone,
+    snapshot: initialSnapshot,
+    now: nowDate,
+  });
+
+  if (signal.aborted) {
+    throw new ToolFailure('Workspace command was cancelled.');
+  }
+
+  // Recheck exact originating client, SSE session, freshness, version 2, and revision on fresh context after async resolution.
+  const fresh = broker.readBoundWindowsControlV2Context(
+    binding,
+    options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : undefined,
+  );
+  if (!fresh.ok) {
+    throw new ToolRefusal(fresh.reason);
+  }
+  const freshSnapshot = buildResolverShowDataSnapshot(fresh.value);
+  if (!freshSnapshot) {
+    throw new ToolRefusal('The originating Windows app no longer advertises version 2 show-data capabilities, so nothing was shown.');
+  }
+  try {
+    assertSnapshotSupportsShowData(freshSnapshot, resolved.command);
+  } catch (error) {
+    if (error instanceof WindowsShowDataError && error.code === 'capability_unavailable') {
+      throw new ToolRefusal('The originating Windows screen no longer advertises that view, so nothing was shown.');
+    }
+    throw error;
+  }
+
+  // Mint commandId and verify the complete wire payload via shared @jarvis/contracts validator.
+  const commandId = (options.createCommandId ?? randomUUID)();
+  const wireCandidate = { commandId, ...resolved.command };
+  if (!isWorkspaceCommand(wireCandidate)) {
+    throw new ToolRefusal('The resolved Windows show-data command failed shared wire contract validation, so nothing was shown.');
+  }
+
+  const trustedRequest = toTrustedBrokerShowDataRequest(
+    resolved.command,
+    commandId,
+    actualOwnerZone,
+    nowDate().getTime(),
+  );
+
+  // Single-session dispatch with no replay/fallback; throws unless exact originating session confirms applied receipt.
+  const receipt = await broker.dispatchWindowsShowDataV2(binding, trustedRequest, signal, {
+    ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
+    expectedTimeZone: actualOwnerZone,
+  });
+
+  return {
+    receipt,
+    answer: resolved.answer,
+  };
+}

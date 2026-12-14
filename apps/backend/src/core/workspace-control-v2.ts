@@ -552,6 +552,21 @@ function resolveBoundLiveContext(
   return live;
 }
 
+/**
+ * Re-reads the live version 2 control context for an existing bound Windows session, verifying that
+ * the originating client, exact SSE session, snapshot freshness, version 2, and revision still match.
+ */
+export function readBoundWindowsControlV2ContextFromConnections(
+  connections: Iterable<WindowsControlV2ConnectionView>,
+  binding: WindowsControlV2Binding,
+  nowMs: number,
+  options: WindowsControlV2ValidationOptions = {},
+): WindowsV2Result<WorkspaceControlContextV2> {
+  const live = resolveBoundLiveContext(connections, binding, nowMs, options.maxSnapshotAgeMs);
+  if (!live.ok) return live;
+  return { ok: true, value: structuredClone(live.value.context) };
+}
+
 function resolveCommandId(candidate: unknown): WindowsV2Result<string> {
   if (candidate === undefined) return { ok: true, value: randomUUID() };
   if (typeof candidate !== 'string' || !commandIdPattern.test(candidate)) {
