@@ -13,6 +13,7 @@ import { tiboCheckpointCauses, tiboRejectionKeys, tiboStreamStates } from './pro
 import { outreachRefusalCodes } from './proactive/events/event-queue.js';
 import { budgetCheckFailures, budgetCheckOutcomes } from './operations/budget-alert.js';
 import { azureUsageFailures, azureUsagePeriods } from './operations/azure-cost.js';
+import { foundryJsonCompletionFailureReasons } from './core/approval-interpreter-foundry.js';
 
 // This is the external export boundary, replaced by an offline sink in tests.
 export interface TelemetrySink {
@@ -141,6 +142,7 @@ const events = new Set([
   'voice.activity_published',
   'credentials.codex_renewal', 'dispatcher.start_failed',
   'tool.invalid_arguments', 'tool.execution_failed', 'decision.provider_unavailable', 'approval.interpreted',
+  'foundry.json_completion_failed',
   'factory.issue_create_outcome_uncertain',
   'factory.board_phase', 'factory.board_read_timing', 'factory.board_invalidated',
   'system.smoke_check',
@@ -244,6 +246,7 @@ const boardInvalidationOrigins = new Set(['task_event', 'github_webhook']);
 const approvalFamilies = new Set(['calendar', 'mail', 'factory', 'github', 'vault_export']);
 const approvalVerdicts = new Set(['approve', 'decline', 'neither']);
 const approvalPaths = new Set(['fast', 'model', 'failed']);
+const foundryJsonCompletionReasons = new Set<string>(foundryJsonCompletionFailureReasons);
 /** Why a PI turn failed, in our own words: the only vocabulary `pi.stream_failed` and `pi.stream_retry` may carry as a reason. */
 const piStreamReasons = new Set([
   'foundry_response_failed', 'stream_ended_without_completed', 'stream_broke', 'approval_or_function_call_item',
@@ -538,6 +541,16 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.family === 'string' && approvalFamilies.has(input.family)) fields.family = input.family;
     if (typeof input.verdict === 'string' && approvalVerdicts.has(input.verdict)) fields.verdict = input.verdict;
     if (typeof input.path === 'string' && approvalPaths.has(input.path)) fields.path = input.path;
+    return fields;
+  }
+  if (input.msg === 'foundry.json_completion_failed') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.reason === 'string' && foundryJsonCompletionReasons.has(input.reason)) fields.reason = input.reason;
+    if (typeof input.statusCode === 'number' && Number.isInteger(input.statusCode) &&
+        input.statusCode >= 100 && input.statusCode <= 599) fields.statusCode = input.statusCode;
+    if (typeof input.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(input.model)) {
+      fields.model = input.model;
+    }
     return fields;
   }
   if (input.msg === 'tool.invalid_arguments') {

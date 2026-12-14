@@ -3,6 +3,7 @@ import { Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { ownerSessionAuditReasons } from './auth/session/audit.js';
 import { browserVerificationFailureReasons } from './core/browser-agent.js';
+import { foundryJsonCompletionFailureReasons } from './core/approval-interpreter-foundry.js';
 import {
   createLogger, createTelemetry, errorClassName, isRegisteredLogEvent, safeErrorFields, safeHistoricalLogFields,
 } from './logging.js';
@@ -1181,6 +1182,39 @@ describe('structured log export', () => {
     expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({
       message: 'approval.interpreted', properties: { service: 'jarvis-backend' },
     }));
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
+  it('exports only allowlisted reason, statusCode and model for foundry.json_completion_failed', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    expect(isRegisteredLogEvent('foundry.json_completion_failed')).toBe(true);
+    for (const reason of foundryJsonCompletionFailureReasons) {
+      logger.warn({
+        reason, statusCode: 400, model: 'gpt-6-luna',
+        prompt: 'private-prompt', reply: 'private-reply', proposal: 'private-proposal',
+        body: 'private-body', token: 'private-token', error: new Error('private-error'),
+      }, 'foundry.json_completion_failed');
+      const expected = { reason, statusCode: 400, model: 'gpt-6-luna' };
+      expect(JSON.parse(records.at(-1)!)).toEqual({
+        level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'foundry.json_completion_failed', ...expected,
+      });
+      expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({
+        message: 'foundry.json_completion_failed', properties: { service: 'jarvis-backend', ...expected },
+      }));
+    }
+    logger.warn({
+      reason: 'private-reason', statusCode: 99, model: 'bad model name',
+    }, 'foundry.json_completion_failed');
+    expect(JSON.parse(records.at(-1)!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'foundry.json_completion_failed',
+    });
+    expect(safeHistoricalLogFields({
+      msg: 'foundry.json_completion_failed', reason: 'http_error', statusCode: 400, model: 'gpt-6-luna',
+      body: 'private-body', prompt: 'private-prompt',
+    })).toEqual({ reason: 'http_error', statusCode: 400, model: 'gpt-6-luna' });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
