@@ -567,6 +567,21 @@ export function readBoundWindowsControlV2ContextFromConnections(
   return { ok: true, value: structuredClone(live.value.context) };
 }
 
+/**
+ * Re-reads a cloned live `WorkspaceSnapshot` for an existing bound Windows v2 session, verifying that
+ * the originating client, exact SSE session, snapshot freshness, version 2, and revision still match.
+ */
+export function readBoundWindowsControlV2SnapshotFromConnections(
+  connections: Iterable<WindowsControlV2ConnectionView>,
+  binding: WindowsControlV2Binding,
+  nowMs: number,
+  options: WindowsControlV2ValidationOptions = {},
+): WindowsV2Result<WorkspaceSnapshot> {
+  const live = resolveBoundLiveContext(connections, binding, nowMs, options.maxSnapshotAgeMs);
+  if (!live.ok) return live;
+  return { ok: true, value: structuredClone(live.value.connection.snapshot!) };
+}
+
 function resolveCommandId(candidate: unknown): WindowsV2Result<string> {
   if (candidate === undefined) return { ok: true, value: randomUUID() };
   if (typeof candidate !== 'string' || !commandIdPattern.test(candidate)) {

@@ -33,6 +33,10 @@ export interface WindowsShowDataAdapterOptions {
   readonly origin?: WindowsTurnOrigin;
   /** Optional exact SSE session ID expected for the originating Windows client. */
   readonly expectedSessionId?: string;
+  /** Optional exact v2 control-context revision expected from the originating Windows client. */
+  readonly expectedRevision?: string;
+  /** Optional explicit wire target (`'desktop'` only when validated by the caller). */
+  readonly target?: 'desktop';
   /** Optional maximum age in milliseconds for the originating Windows screen snapshot. */
   readonly maxSnapshotAgeMs?: number;
   /** Optional clock override for deterministic tests; defaults to the broker's clock. */
@@ -287,6 +291,9 @@ export async function resolveAndDispatchWindowsShowData(
     throw new ToolRefusal(bound.reason);
   }
   const binding = bound.value;
+  if (options.expectedRevision !== undefined && binding.revision !== options.expectedRevision) {
+    throw new ToolRefusal('The Windows screen changed since it was read, so nothing was shown.');
+  }
   const initialSnapshot = buildResolverShowDataSnapshot(binding.controlContext);
   if (!initialSnapshot) {
     throw new ToolRefusal('The originating Windows app does not advertise version 2 show-data capabilities, so nothing was shown.');
@@ -335,17 +342,24 @@ export async function resolveAndDispatchWindowsShowData(
 
   // Mint commandId and verify the complete wire payload via shared @jarvis/contracts validator.
   const commandId = (options.createCommandId ?? randomUUID)();
-  const wireCandidate = { commandId, ...resolved.command };
+  const wireCandidate = {
+    commandId,
+    ...(options.target === 'desktop' ? { target: 'desktop' as const } : {}),
+    ...resolved.command,
+  };
   if (!isWorkspaceCommand(wireCandidate)) {
     throw new ToolRefusal('The resolved Windows show-data command failed shared wire contract validation, so nothing was shown.');
   }
 
-  const trustedRequest = toTrustedBrokerShowDataRequest(
+  const baseTrustedRequest = toTrustedBrokerShowDataRequest(
     resolved.command,
     commandId,
     actualOwnerZone,
     nowDate().getTime(),
   );
+  const trustedRequest: WindowsShowDataV2Request = options.target === 'desktop'
+    ? { ...baseTrustedRequest, target: 'desktop' }
+    : baseTrustedRequest;
 
   // Single-session dispatch with no replay/fallback; throws unless exact originating session confirms applied receipt.
   const receipt = await broker.dispatchWindowsShowDataV2(binding, trustedRequest, signal, {

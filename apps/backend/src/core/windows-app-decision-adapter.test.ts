@@ -1,0 +1,1114 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { FastifyRequest } from 'fastify';
+import {
+  isWorkspaceCommand,
+  isWorkspaceSnapshot,
+  type WorkspaceCommand,
+  type WorkspaceControlShowDataCapability,
+  type WorkspaceControlTargetEntry,
+  type WorkspaceSnapshot,
+} from '@jarvis/contracts';
+import {
+  DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
+  bridgeShowDataPlanToResolverRequest,
+  bridgeWindowsShowDataModeToIntent,
+  executeWindowsAppDecisionOutcome,
+  measureDecisionRequest,
+  prepareWindowsAppDecisionRequest,
+  runWindowsAppDecisionTurn,
+} from './windows-app-decision-adapter.js';
+import {
+  WINDOWS_APP_DECISION_QUESTION_PREFIX,
+  WINDOWS_APP_DECISION_STATE_KEY,
+  type ReflexDecisionRequestShape,
+  type WindowsAppShowDataPlanOutcome,
+} from './windows-app-decision.js';
+import { WindowsShowDataError } from './windows-show-data.js';
+import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { WorkspaceCommandBroker } from './workspace-commands.js';
+
+const OWNER_ID = '00000000-0000-4000-8000-000000000001';
+const CLIENT_ID = '11111111-1111-4111-8111-111111111111';
+const OWNER_ZONE = 'Europe/Copenhagen';
+
+const fullShowDataCapabilities: readonly WorkspaceControlShowDataCapability[] = [
+  { topic: 'steps', periods: ['today', 'week', 'month'] },
+  { topic: 'sleep', periods: ['week', 'month', 'last_month'] },
+  { topic: 'training', periods: ['week', 'month', 'last_month'], muscle: true },
+  { topic: 'tasks', periods: ['today', 'tomorrow'], scopes: ['all', 'personal', 'work'], filters: ['overdue'] },
+  { topic: 'calendar', periods: ['today', 'tomorrow', 'week', 'month', 'last_month'], filters: ['free'] },
+  { topic: 'usage', periods: ['week', 'month', 'last_month'] },
+  { topic: 'note' },
+];
+
+function makeBaseDecisionRequest(
+  text: string,
+  options?: {
+    readonly legacyControlChoices?: number;
+    readonly voice?: boolean;
+  },
+): ReflexDecisionRequestShape {
+  const targetCriteria: Record<string, string> = {
+    main_agent: 'Use the main Jarvis agent.',
+    open_tasks: 'Open the Tasks page with arguments {"operation":"navigate","page":"notes"}',
+    open_calendar: 'Open the Calendar page with arguments {"operation":"navigate","page":"calendar"}',
+  };
+  const legacyCount = options?.legacyControlChoices ?? 0;
+  for (let i = 1; i <= legacyCount; i += 1) {
+    targetCriteria[`win_ctrl_${i}`] =
+      `Select control ${i} "Control label ${i} — detailed workspace card item for realistic prompt sizing" with arguments {"operation":"control","revision":"rev-40","ref":"ctrl_${i}","action":"select"}`;
+  }
+  return {
+    model: 'jev-latest',
+    state: {
+      text: text.trim(),
+      situation:
+        "Dan is speaking or typing directly to Jarvis in Jarvis's own chat or voice interface, so his requests are addressed to Jarvis unless he is clearly talking to someone else.",
+      ...(options?.voice ? { already_executed: [] } : {}),
+    },
+    questions: {
+      addressed: {
+        type: 'noul',
+        instructions: 'Is Dan directly addressing Jarvis with this turn?',
+      },
+      intent: {
+        type: 'choice',
+        instructions: 'Classify the requested intent.',
+        criteria: {
+          action: 'Dan asks Jarvis to perform an action.',
+          question: 'Dan asks Jarvis for information or an answer.',
+          other: 'No clear request is present.',
+        },
+      },
+      target: {
+        type: 'choice',
+        instructions: 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request.',
+        criteria: targetCriteria,
+      },
+      needs_confirmation: {
+        type: 'noul',
+        instructions: 'Would the requested action have an external effect or require explicit confirmation?',
+      },
+      ...(options?.voice
+        ? {
+            complete_command: {
+              type: 'noul',
+              instructions: 'Does the latest stable transcript contain a new, complete command not already listed as executed?',
+            },
+          }
+        : {}),
+    },
+  };
+}
+
+function makeRichV2Snapshot(options?: {
+  readonly revision?: string;
+  readonly surface?: string;
+  readonly targetCount?: number;
+  readonly recentCount?: number;
+  readonly showData?: readonly WorkspaceControlShowDataCapability[];
+  readonly includeDraftWindow?: boolean;
+  readonly draftBody?: string;
+  readonly toggleChecked?: boolean;
+}): WorkspaceSnapshot {
+  const revision = options?.revision ?? 'rev-1';
+  const surface = options?.surface ?? 'home';
+  const targetCount = options?.targetCount ?? 6;
+  const recentCount = options?.recentCount ?? 2;
+  const targets: WorkspaceControlTargetEntry[] = [
+    {
+      ref: 'sw_dark',
+      label: 'Dark mode',
+      actions: ['enable', 'disable'],
+      checked: options?.toggleChecked ?? false,
+    },
+    {
+      ref: 'draft_body',
+      label: 'Reply draft to Alex',
+      actions: ['append', 'replace', 'save'],
+    },
+    {
+      ref: 'widget_steps',
+      label: 'Steps widget',
+      actions: ['grow', 'shrink', 'move-before', 'move-after', 'save'],
+    },
+    {
+      ref: 'widget_sleep',
+      label: 'Sleep widget',
+      actions: ['grow', 'shrink', 'move-before', 'move-after', 'save'],
+    },
+    {
+      ref: 'nav_tasks',
+      label: 'Go to Tasks page',
+      actions: ['select'],
+    },
+    {
+      ref: 'row_note_1',
+      label: 'Weekly planning note',
+      actions: ['open'],
+    },
+  ];
+  for (let i = targets.length + 1; i <= targetCount; i += 1) {
+    targets.push({
+      ref: `ctrl_${i}`,
+      label: `Workspace control ${i} — realistic home dashboard tile or list row label`,
+      actions: i % 3 === 0 ? ['select', 'open'] : ['select'],
+    });
+  }
+  const recent: WorkspaceControlTargetEntry[] = [];
+  for (let i = 1; i <= recentCount; i += 1) {
+    recent.push({
+      ref: `recent_${i}`,
+      label: `Recent workspace item ${i} — opened earlier today`,
+      actions: ['resume'],
+    });
+  }
+
+  const snapshot: WorkspaceSnapshot = {
+    contextPanelOpen: false,
+    view: { page: 'home' },
+    device: { kind: 'desktop' },
+    windows: options?.includeDraftWindow
+      ? [
+          {
+            viewId: 'win-mail-draft-1',
+            title: 'Reply to Alex',
+            state: 'open',
+            front: true,
+            selection: options.draftBody ?? 'See you at 14:00 tomorrow.',
+          },
+        ]
+      : [],
+    controlContext: {
+      version: 2,
+      revision,
+      surface,
+      targets: targets.slice(0, targetCount),
+      recent,
+      showData: [...(options?.showData ?? fullShowDataCapabilities)],
+    },
+  };
+  expect(isWorkspaceSnapshot(snapshot)).toBe(true);
+  return snapshot;
+}
+
+function makeV1Snapshot(): WorkspaceSnapshot {
+  const snapshot: WorkspaceSnapshot = {
+    contextPanelOpen: false,
+    view: { page: 'home' },
+    device: { kind: 'desktop' },
+    windows: [],
+    controlContext: {
+      revision: 'rev-v1',
+      surface: 'home',
+      targets: [{ ref: 'nav_tasks', label: 'Go to Tasks page', actions: ['select'] }],
+      recent: [],
+    },
+  };
+  expect(isWorkspaceSnapshot(snapshot)).toBe(true);
+  return snapshot;
+}
+
+interface TestHarness {
+  readonly broker: WorkspaceCommandBroker;
+  readonly origin: WindowsTurnOrigin;
+  readonly sessionId: string;
+  readonly sentCommands: WorkspaceCommand[];
+  readonly toolCalls: Array<{ readonly name: string; readonly args: Record<string, unknown> }>;
+  readonly injectCalls: string[];
+  readonly request: FastifyRequest;
+  setNow(epochMs: number): void;
+  setAutoAck(mode: 'apply' | 'decline' | 'none'): void;
+}
+
+function createTestHarness(options?: {
+  readonly snapshot?: WorkspaceSnapshot;
+  readonly initialNowMs?: number;
+  readonly healthResult?: unknown;
+  readonly freeSlotsResult?: unknown;
+  readonly onFreeSlotsCall?: () => Promise<void> | void;
+  readonly notesSearchResult?: unknown;
+}): TestHarness {
+  let nowMs = options?.initialNowMs ?? Date.parse('2026-03-29T10:00:00.000Z');
+  const broker = new WorkspaceCommandBroker(() => nowMs);
+  const sentCommands: WorkspaceCommand[] = [];
+  const toolCalls: Array<{ readonly name: string; readonly args: Record<string, unknown> }> = [];
+  const injectCalls: string[] = [];
+  let ackMode: 'apply' | 'decline' | 'none' = 'apply';
+  let sessionId = '';
+
+  const connected = broker.connect(
+    OWNER_ID,
+    (event, data) => {
+      if (event !== 'workspace-command') return true;
+      const frame = data as { command: WorkspaceCommand };
+      // Verify EVERY dispatched command against the real shared @jarvis/contracts JS validator.
+      expect(isWorkspaceCommand(frame.command)).toBe(true);
+      sentCommands.push(frame.command);
+      if (ackMode === 'apply') {
+        queueMicrotask(() => {
+          broker.acknowledge(
+            OWNER_ID,
+            sessionId,
+            frame.command.commandId,
+            true,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            CLIENT_ID,
+          );
+        });
+      } else if (ackMode === 'decline') {
+        queueMicrotask(() => {
+          broker.acknowledge(
+            OWNER_ID,
+            sessionId,
+            frame.command.commandId,
+            false,
+            'Client refused the command.',
+            undefined,
+            undefined,
+            undefined,
+            CLIENT_ID,
+          );
+        });
+      }
+      return true;
+    },
+    false,
+    CLIENT_ID,
+  );
+  sessionId = connected.sessionId;
+  const snapshot = options?.snapshot ?? makeRichV2Snapshot();
+  expect(broker.updateSnapshot(OWNER_ID, sessionId, snapshot, CLIENT_ID)).toBe(true);
+
+  const origin: WindowsTurnOrigin = {
+    ownerId: OWNER_ID,
+    clientId: CLIENT_ID,
+    surface: 'chat',
+  };
+
+  const tools = new Map<string, { execute: (args: Record<string, unknown>, req: FastifyRequest, sig: AbortSignal) => Promise<unknown> }>([
+    [
+      'health_query',
+      {
+        execute: async (args) => {
+          toolCalls.push({ name: 'health_query', args });
+          return options?.healthResult ?? {
+            items: [{ metric_date: '2026-03-29', value: 9420 }],
+            total: 1,
+            limit: 200,
+            offset: 0,
+            hasMore: false,
+          };
+        },
+      },
+    ],
+    [
+      'calendar_find_free_slots',
+      {
+        execute: async (args) => {
+          toolCalls.push({ name: 'calendar_find_free_slots', args });
+          if (options?.onFreeSlotsCall) await options.onFreeSlotsCall();
+          return options?.freeSlotsResult ?? {
+            timeZone: OWNER_ZONE,
+            slots: [
+              { start: '2026-03-29T08:00:00.000Z', end: '2026-03-29T09:30:00.000Z', minutes: 90 },
+              { start: '2026-03-29T12:00:00.000Z', end: '2026-03-29T13:00:00.000Z', minutes: 60 },
+            ],
+          };
+        },
+      },
+    ],
+  ]);
+
+  const request = {
+    principal: { objectId: OWNER_ID },
+    headers: { authorization: 'Bearer test-owner-token' },
+    server: {
+      ownerObjectId: OWNER_ID,
+      workspaceCommands: broker,
+      jarvisTools: {
+        list: () => [],
+        get: (name: string) => tools.get(name),
+      },
+      hasRoute: ({ url }: { method: string; url: string }) => url === '/notes',
+      inject: async (opts: { method: string; url: string }) => {
+        injectCalls.push(`${opts.method} ${opts.url}`);
+        return {
+          statusCode: 200,
+          json: () =>
+            options?.notesSearchResult ?? {
+              hasMore: false,
+              notes: [
+                {
+                  path: 'Personal/Project Alpha.md',
+                  title: 'Project Alpha',
+                  updatedAt: '2026-03-28T16:30:00.000Z',
+                },
+              ],
+            },
+        };
+      },
+    },
+  } as unknown as FastifyRequest;
+
+  return {
+    broker,
+    origin,
+    sessionId,
+    sentCommands,
+    toolCalls,
+    injectCalls,
+    request,
+    setNow: (epochMs: number) => {
+      nowMs = epochMs;
+    },
+    setAutoAck: (mode: 'apply' | 'decline' | 'none') => {
+      ackMode = mode;
+    },
+  };
+}
+
+function noul(value: number) {
+  return { type: 'noul' as const, noul: value };
+}
+
+function choice(selected: string, confidence = 0.96, probabilities?: Record<string, number>) {
+  return {
+    type: 'choice' as const,
+    choice: selected,
+    confidence,
+    ...(probabilities ? { probabilities } : {}),
+  };
+}
+
+/** Builds a complete native Decision response envelope (`{ answers }`) filling neutral defaults for asked questions. */
+function makeNativeDecisionResponse(
+  preparedRequest: ReflexDecisionRequestShape,
+  overrides: Record<string, unknown>,
+): { readonly answers: Record<string, unknown> } {
+  const answers: Record<string, unknown> = {
+    addressed: noul(0.99),
+    intent: choice('action', 0.96),
+    target: choice('main_agent', 0.95),
+    needs_confirmation: noul(0.02),
+  };
+  for (const [key, q] of Object.entries(preparedRequest.questions)) {
+    if (key in answers) continue;
+    const question = q as { type: 'noul' | 'choice'; criteria?: Record<string, string> };
+    if (question.type === 'noul') {
+      answers[key] = noul(key === 'win_app_single_action' ? 0.98 : 0.02);
+    } else if (question.criteria) {
+      const fallback = 'none' in question.criteria
+        ? 'none'
+        : 'unspecified' in question.criteria
+          ? 'unspecified'
+          : Object.keys(question.criteria)[0]!;
+      answers[key] = choice(fallback, 0.95);
+    }
+  }
+  return { answers: { ...answers, ...overrides } };
+}
+
+describe('windows-app-decision-adapter', () => {
+  describe('40-control native Decision request size measurement & bounding', () => {
+    it('measures realistic 40-control + 10-recent screens and enforces bounded request sizes', () => {
+      const snapshot40 = makeRichV2Snapshot({
+        revision: 'rev-40',
+        targetCount: 40,
+        recentCount: 10,
+        includeDraftWindow: true,
+        draftBody: 'Hi Alex, let us meet tomorrow at 14:00 to review the deployment checklist.',
+      });
+      const text = 'Replace "14:00" with "15:30" in the reply draft to Alex';
+      const harness = createTestHarness({ snapshot: snapshot40 });
+
+      const baseWithoutLegacyControls = makeBaseDecisionRequest(text, { legacyControlChoices: 0 });
+      const baseWith40LegacyControls = makeBaseDecisionRequest(text, { legacyControlChoices: 40 });
+
+      const cleanPrep = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, baseWithoutLegacyControls, { text }),
+      );
+      const duplicateLegacyPrep = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, baseWith40LegacyControls, { text }),
+      );
+
+      expect(cleanPrep.status).toBe('eligible');
+      expect(duplicateLegacyPrep.status).toBe('eligible');
+      if (cleanPrep.status !== 'eligible' || duplicateLegacyPrep.status !== 'eligible') return;
+
+      // Every choice question stays within the Decision provider 64-option ceiling.
+      expect(cleanPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
+      expect(duplicateLegacyPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
+      // Both fit well under the default 160 KiB bound, and omitting duplicate legacy v1 control targets saves substantial bytes.
+      expect(cleanPrep.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
+      expect(duplicateLegacyPrep.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
+      expect(duplicateLegacyPrep.metrics.baseBytes).toBeGreaterThan(cleanPrep.metrics.baseBytes);
+      expect(cleanPrep.metrics.augmentedBytes).toBeLessThan(duplicateLegacyPrep.metrics.augmentedBytes);
+
+      // Verify exact byte helper agrees with serialized JSON UTF-8 length.
+      const remeasured = measureDecisionRequest(cleanPrep.request, cleanPrep.metrics.baseBytes);
+      expect(remeasured.augmentedBytes).toBe(Buffer.byteLength(JSON.stringify(cleanPrep.request), 'utf8'));
+
+      // Tight ceiling fails closed BEFORE any Decision provider call.
+      const tooLarge = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, baseWithoutLegacyControls, {
+          text,
+          maxRequestBytes: 4096,
+        }),
+      );
+      expect(tooLarge.status).toBe('error');
+      if (tooLarge.status === 'error') {
+        expect(tooLarge.error.code).toBe('failed');
+        expect(tooLarge.error.reason).toBe('decision_request_too_large');
+        expect(tooLarge.error.terminal).toBe(true);
+        expect(tooLarge.error.retryable).toBe(false);
+        expect(tooLarge.error.fallbackToPi).toBe(false);
+      }
+    });
+  });
+
+  describe('single-call end-to-end v2 control commands', () => {
+    it('dispatches toggle enable once via single Decision call and confirms applied receipt', async () => {
+      const harness = createTestHarness();
+      const text = 'Turn on Dark mode';
+      const base = makeBaseDecisionRequest(text);
+
+      const sender = vi.fn(async (req: ReflexDecisionRequestShape) =>
+        makeNativeDecisionResponse(req, {
+          win_app_route: choice('control', 0.98),
+          win_app_control_action: choice('enable', 0.97),
+          win_app_control_target: choice('t_0', 0.97),
+        }),
+      );
+
+      const result = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(harness.request, base, sender, new AbortController().signal, {
+          text,
+          timeZone: OWNER_ZONE,
+          commandTarget: 'desktop',
+          createCommandId: () => 'cmd-toggle-1',
+        }),
+      );
+
+      expect(result.decisionCalls).toBe(1);
+      expect(sender).toHaveBeenCalledTimes(1);
+      expect(result.outcome.kind).toBe('control_applied');
+      if (result.outcome.kind === 'control_applied') {
+        expect(result.outcome.receipt.applied).toBe(true);
+        expect(result.outcome.receipt.sessionId).toBe(harness.sessionId);
+        expect(result.outcome.receipt.commandId).toBe('cmd-toggle-1');
+        expect(result.outcome.observedState).toEqual({ checked: false, alreadyInRequestedState: false });
+      }
+      expect(harness.sentCommands).toHaveLength(1);
+      expect(harness.sentCommands[0]).toEqual({
+        commandId: 'cmd-toggle-1',
+        operation: 'control',
+        target: 'desktop',
+        revision: 'rev-1',
+        ref: 'sw_dark',
+        action: 'enable',
+      });
+    });
+
+    it('stages draft replace from real snapshot selection without implicit save and refuses implicit save', async () => {
+      const harness = createTestHarness({
+        snapshot: makeRichV2Snapshot({
+          includeDraftWindow: true,
+          draftBody: 'See you at 14:00 tomorrow.',
+        }),
+      });
+
+      const replaceText = 'Replace the selected draft text with "See you at 15:30 tomorrow."';
+      const replaceResult = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(replaceText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('replace', 0.97),
+              win_app_control_target: choice('t_1', 0.97),
+              win_app_match_source: choice('snapshot_selection', 0.97),
+              win_app_text_start: choice('quote_0', 0.97),
+              win_app_explicit_save: noul(0.05),
+            }),
+          new AbortController().signal,
+          { text: replaceText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-replace-1' },
+        ),
+      );
+
+      expect(replaceResult.decisionCalls).toBe(1);
+      expect(replaceResult.outcome.kind).toBe('control_applied');
+      expect(harness.sentCommands).toHaveLength(1);
+      expect(harness.sentCommands[0]).toMatchObject({
+        commandId: 'cmd-replace-1',
+        operation: 'control',
+        ref: 'draft_body',
+        action: 'replace',
+        match: 'See you at 14:00 tomorrow.',
+        text: 'See you at 15:30 tomorrow.',
+      });
+
+      // Implicit save without explicit save confidence >= 0.9 must be refused with zero dispatch and zero PI fallback.
+      const implicitSaveText = 'Update the draft';
+      const implicitSaveResult = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(implicitSaveText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.96),
+              win_app_control_action: choice('save', 0.95),
+              win_app_control_target: choice('t_1', 0.95),
+              win_app_explicit_save: noul(0.4),
+            }),
+          new AbortController().signal,
+          { text: implicitSaveText, timeZone: OWNER_ZONE },
+        ),
+      );
+
+      expect(implicitSaveResult.outcome.kind).toBe('error');
+      if (implicitSaveResult.outcome.kind === 'error') {
+        expect(implicitSaveResult.outcome.code).toBe('refused');
+        expect(implicitSaveResult.outcome.reason).toBe('implicit_save_refused');
+        expect(implicitSaveResult.outcome.terminal).toBe(true);
+        expect(implicitSaveResult.outcome.retryable).toBe(false);
+        expect(implicitSaveResult.outcome.fallbackToPi).toBe(false);
+        expect(implicitSaveResult.outcome.dispatched).toBe(false);
+      }
+      expect(harness.sentCommands).toHaveLength(1);
+    });
+
+    it('dispatches layout move-before with validated visible sibling', async () => {
+      const harness = createTestHarness();
+      const text = 'Move Steps widget before Sleep widget';
+      const result = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(text),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('move-before', 0.97),
+              win_app_control_target: choice('t_2', 0.97),
+              win_app_relative_target: choice('t_3', 0.97),
+            }),
+          new AbortController().signal,
+          { text, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-move-1' },
+        ),
+      );
+
+      expect(result.outcome.kind).toBe('control_applied');
+      expect(harness.sentCommands).toHaveLength(1);
+      expect(harness.sentCommands[0]).toEqual({
+        commandId: 'cmd-move-1',
+        operation: 'control',
+        revision: 'rev-1',
+        ref: 'widget_steps',
+        action: 'move-before',
+        relativeRef: 'widget_sleep',
+      });
+    });
+  });
+
+  describe('single-call end-to-end show-data bridge & resolver', () => {
+    it('bridges pure show -> view (no tool read), query -> data, and mixed answer+show -> data preserving separatePiAnalysisRequested', async () => {
+      // 1) Pure show -> intent: 'view', skips health_query tool read
+      const showHarness = createTestHarness();
+      const showText = 'Show my steps today';
+      const showRes = await windowsTurn.run(showHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          showHarness.request,
+          makeBaseDecisionRequest(showText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('action', 0.97),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('steps', 0.98),
+              win_app_data_mode: choice('show', 0.97),
+              win_app_data_period: choice('today', 0.97),
+              win_app_pi_analysis: noul(0.05),
+            }),
+          new AbortController().signal,
+          { text: showText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-show-1' },
+        ),
+      );
+
+      expect(showRes.decisionCalls).toBe(1);
+      expect(showRes.outcome.kind).toBe('show_data_applied');
+      if (showRes.outcome.kind === 'show_data_applied') {
+        expect(showRes.outcome.mode).toBe('show');
+        expect(showRes.outcome.intent).toBe('view');
+        expect(showRes.outcome.mixedAnswerAndShow).toBe(false);
+        expect(showRes.outcome.separatePiAnalysisRequested).toBe(false);
+      }
+      expect(showHarness.toolCalls).toHaveLength(0);
+      expect(showHarness.sentCommands).toHaveLength(1);
+
+      // 2) Mixed answer+show: mode='show' + base intent='question' + separatePiAnalysisRequested=true -> intent: 'data' (reads tool!)
+      const mixedHarness = createTestHarness();
+      const mixedText = 'Show my steps today and explain why I am behind my goal';
+      const mixedRes = await windowsTurn.run(mixedHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          mixedHarness.request,
+          makeBaseDecisionRequest(mixedText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.94),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('steps', 0.98),
+              win_app_data_mode: choice('show', 0.96),
+              win_app_data_period: choice('today', 0.97),
+              win_app_pi_analysis: noul(0.92),
+            }),
+          new AbortController().signal,
+          { text: mixedText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-mixed-1' },
+        ),
+      );
+
+      expect(mixedRes.decisionCalls).toBe(1);
+      expect(mixedRes.outcome.kind).toBe('show_data_applied');
+      if (mixedRes.outcome.kind === 'show_data_applied') {
+        expect(mixedRes.outcome.mode).toBe('show');
+        expect(mixedRes.outcome.intent).toBe('data');
+        expect(mixedRes.outcome.mixedAnswerAndShow).toBe(true);
+        expect(mixedRes.outcome.separatePiAnalysisRequested).toBe(true);
+        expect(mixedRes.outcome.answer).toContain('9,420');
+      }
+      expect(mixedHarness.toolCalls).toHaveLength(1);
+      expect(mixedHarness.toolCalls[0]?.name).toBe('health_query');
+      expect(mixedHarness.sentCommands).toHaveLength(1);
+
+      // 3) Pure bridge helper unit check
+      expect(bridgeWindowsShowDataModeToIntent('query')).toEqual({ intent: 'data', mixedAnswerAndShow: true });
+      expect(bridgeWindowsShowDataModeToIntent('show', { baseIntent: 'question' })).toEqual({
+        intent: 'data',
+        mixedAnswerAndShow: true,
+      });
+      expect(bridgeWindowsShowDataModeToIntent('show', { baseIntent: 'action', separatePiAnalysisRequested: false })).toEqual({
+        intent: 'view',
+        mixedAnswerAndShow: false,
+      });
+    });
+
+    it('resolves calendar free slots on EU spring-forward DST day (23h day) and strips only validated wrappers', async () => {
+      // 2026-03-29 in Europe/Copenhagen: clocks spring forward 02:00 CET -> 03:00 CEST (23-hour day: 2026-03-28T23:00Z .. 2026-03-29T22:00Z).
+      const harness = createTestHarness({
+        initialNowMs: Date.parse('2026-03-29T07:00:00.000Z'),
+      });
+      const text = 'When am I free for 45 minutes today?';
+
+      const result = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(text),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.96),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('calendar', 0.98),
+              win_app_data_mode: choice('query', 0.97),
+              win_app_data_period: choice('today', 0.97),
+              win_app_data_filter: choice('free', 0.97),
+              win_app_free_duration_state: choice('exact', 0.97),
+              win_app_free_duration_hours: choice('h_0', 0.97),
+              win_app_free_duration_minutes: choice('m_45', 0.97),
+            }),
+          new AbortController().signal,
+          {
+            text,
+            timeZone: OWNER_ZONE,
+            commandTarget: 'desktop',
+            createCommandId: () => 'cmd-free-dst-1',
+          },
+        ),
+      );
+
+      expect(result.decisionCalls).toBe(1);
+      expect(result.outcome.kind).toBe('show_data_applied');
+      expect(harness.toolCalls).toHaveLength(1);
+      expect(harness.toolCalls[0]?.name).toBe('calendar_find_free_slots');
+      expect(harness.sentCommands).toHaveLength(1);
+      expect(harness.sentCommands[0]).toMatchObject({
+        commandId: 'cmd-free-dst-1',
+        operation: 'show-data',
+        target: 'desktop',
+        topic: 'calendar',
+        period: 'today',
+        filter: 'free',
+        availability: {
+          timeZone: OWNER_ZONE,
+          start: '2026-03-28T23:00:00.000Z',
+          end: '2026-03-29T22:00:00.000Z',
+          minimumMinutes: 45,
+          slots: [
+            { start: '2026-03-29T08:00:00.000Z', end: '2026-03-29T09:30:00.000Z' },
+            { start: '2026-03-29T12:00:00.000Z', end: '2026-03-29T13:00:00.000Z' },
+          ],
+        },
+      });
+    });
+
+    it('resolves authoritative notePath server-side from unquoted title span (never model-supplied path)', async () => {
+      const harness = createTestHarness();
+      const text = 'Open my Project Alpha note';
+
+      const result = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(text),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('note', 0.98),
+              win_app_data_mode: choice('show', 0.97),
+              win_app_note_mode: choice('title_span', 0.97),
+              win_app_note_title_start: choice('tok_2', 0.97),
+              win_app_note_title_end: choice('tok_3', 0.97),
+            }),
+          new AbortController().signal,
+          { text, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-note-1' },
+        ),
+      );
+
+      expect(result.outcome.kind).toBe('show_data_applied');
+      expect(harness.injectCalls).toHaveLength(1);
+      expect(harness.injectCalls[0]).toContain('/notes?query=');
+      expect(harness.sentCommands).toHaveLength(1);
+      expect(harness.sentCommands[0]).toEqual({
+        commandId: 'cmd-note-1',
+        operation: 'show-data',
+        topic: 'note',
+        notePath: 'Personal/Project Alpha.md',
+      });
+    });
+  });
+
+  describe('wrapper validation and modifier preservation', () => {
+    it('rejects invalid operation/target wrappers, unsupported modifiers, and model-supplied notePath/availability', () => {
+      const basePlan: WindowsAppShowDataPlanOutcome = {
+        kind: 'show-data',
+        mode: 'show',
+        request: { operation: 'show-data', target: 'desktop', topic: 'steps', period: 'today' },
+        revision: 'rev-1',
+        surface: 'home',
+        commandFingerprint: 'fp-1',
+        separatePiAnalysisRequested: false,
+      };
+
+      const valid = bridgeShowDataPlanToResolverRequest(basePlan);
+      expect(valid).toEqual({
+        resolverInput: { topic: 'steps', period: 'today', intent: 'view' },
+        intent: 'view',
+        mixedAnswerAndShow: false,
+        target: 'desktop',
+      });
+
+      // Invalid structural operation wrapper must fail, never be stripped.
+      expect(() =>
+        bridgeShowDataPlanToResolverRequest({
+          ...basePlan,
+          request: { operation: 'navigate', topic: 'steps', period: 'today' } as unknown as WindowsAppShowDataPlanOutcome['request'],
+        }),
+      ).toThrow(WindowsShowDataError);
+
+      // Invalid structural target wrapper must fail, never be stripped.
+      expect(() =>
+        bridgeShowDataPlanToResolverRequest({
+          ...basePlan,
+          request: { operation: 'show-data', target: 'phone', topic: 'steps', period: 'today' } as unknown as WindowsAppShowDataPlanOutcome['request'],
+        }),
+      ).toThrow(WindowsShowDataError);
+
+      // Unsupported extra modifier must fail closed, never be silently dropped.
+      expect(() =>
+        bridgeShowDataPlanToResolverRequest({
+          ...basePlan,
+          request: {
+            operation: 'show-data',
+            topic: 'steps',
+            period: 'today',
+            groupBy: 'hour',
+          } as unknown as WindowsAppShowDataPlanOutcome['request'],
+        }),
+      ).toThrow(WindowsShowDataError);
+
+      // Model-supplied notePath or availability must be rejected.
+      expect(() =>
+        bridgeShowDataPlanToResolverRequest({
+          ...basePlan,
+          request: { topic: 'note', notePath: 'Personal/Secret.md' } as unknown as WindowsAppShowDataPlanOutcome['request'],
+        }),
+      ).toThrow(WindowsShowDataError);
+
+      expect(() =>
+        bridgeShowDataPlanToResolverRequest({
+          ...basePlan,
+          request: {
+            operation: 'show-data',
+            topic: 'calendar',
+            period: 'today',
+            filter: 'free',
+            availability: { timeZone: OWNER_ZONE, start: '2026-03-29T00:00:00.000Z', end: '2026-03-29T23:00:00.000Z', slots: [] },
+          } as unknown as WindowsAppShowDataPlanOutcome['request'],
+        }),
+      ).toThrow(WindowsShowDataError);
+    });
+  });
+
+  describe('v1 isolation, staleness, terminal error cases, and once-only dispatch', () => {
+    it('leaves v1 Windows clients completely unaugmented with zero data access and zero dispatch', async () => {
+      const harness = createTestHarness({ snapshot: makeV1Snapshot() });
+      const text = 'Show my steps today';
+      const base = makeBaseDecisionRequest(text);
+      const sender = vi.fn(async (req: ReflexDecisionRequestShape) => {
+        expect(WINDOWS_APP_DECISION_STATE_KEY in req.state).toBe(false);
+        expect(Object.keys(req.questions).some((k) => k.startsWith(WINDOWS_APP_DECISION_QUESTION_PREFIX))).toBe(false);
+        return { answers: { addressed: noul(0.99), intent: choice('action', 0.96), target: choice('main_agent', 0.95), needs_confirmation: noul(0.02) } };
+      });
+
+      const result = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(harness.request, base, sender, new AbortController().signal, {
+          text,
+          timeZone: OWNER_ZONE,
+        }),
+      );
+
+      expect(result.prepared.status).toBe('ineligible');
+      if (result.prepared.status === 'ineligible') {
+        expect(result.prepared.reason).toBe('v1_client');
+      }
+      expect(result.decisionCalls).toBe(1);
+      expect(result.outcome).toEqual({
+        kind: 'noncommand',
+        reason: 'v1_client',
+        dispatched: false,
+        fallbackToPi: true,
+      });
+      expect(harness.toolCalls).toHaveLength(0);
+      expect(harness.sentCommands).toHaveLength(0);
+    });
+
+    it('returns terminal stale error with zero data access and zero dispatch when screen revision changes or session reconnects', async () => {
+      const harness = createTestHarness();
+      const text = 'Show my steps today';
+      const prepared = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, makeBaseDecisionRequest(text), { text }),
+      );
+      expect(prepared.status).toBe('eligible');
+      if (prepared.status !== 'eligible') return;
+
+      // Screen advances to rev-2 before execution.
+      expect(
+        harness.broker.updateSnapshot(OWNER_ID, harness.sessionId, makeRichV2Snapshot({ revision: 'rev-2' }), CLIENT_ID),
+      ).toBe(true);
+
+      const response = makeNativeDecisionResponse(prepared.request, {
+        win_app_route: choice('show_data', 0.98),
+        win_app_data_topic: choice('steps', 0.98),
+        win_app_data_mode: choice('query', 0.97),
+        win_app_data_period: choice('today', 0.97),
+      });
+
+      const outcome = await windowsTurn.run(harness.origin, () =>
+        executeWindowsAppDecisionOutcome(harness.request, prepared, response, new AbortController().signal, {
+          timeZone: OWNER_ZONE,
+        }),
+      );
+
+      expect(outcome.kind).toBe('error');
+      if (outcome.kind === 'error') {
+        expect(outcome.code).toBe('stale');
+        expect(outcome.terminal).toBe(true);
+        expect(outcome.retryable).toBe(false);
+        expect(outcome.fallbackToPi).toBe(false);
+        expect(outcome.dispatched).toBe(false);
+      }
+      expect(harness.toolCalls).toHaveLength(0);
+      expect(harness.sentCommands).toHaveLength(0);
+    });
+
+    it('blocks dispatch with terminal stale error if screen changes during async free-slot lookup', async () => {
+      const midFlight: { broker?: WorkspaceCommandBroker; sessionId: string } = { sessionId: '' };
+      const harness = createTestHarness({
+        initialNowMs: Date.parse('2026-03-29T07:00:00.000Z'),
+        onFreeSlotsCall: () => {
+          midFlight.broker?.updateSnapshot(
+            OWNER_ID,
+            midFlight.sessionId,
+            makeRichV2Snapshot({ revision: 'rev-after-async' }),
+            CLIENT_ID,
+          );
+        },
+      });
+      midFlight.broker = harness.broker;
+      midFlight.sessionId = harness.sessionId;
+
+      const text = 'When am I free today?';
+      const result = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(text),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('calendar', 0.98),
+              win_app_data_mode: choice('query', 0.97),
+              win_app_data_period: choice('today', 0.97),
+              win_app_data_filter: choice('free', 0.97),
+              win_app_free_duration_state: choice('unspecified', 0.97),
+            }),
+          new AbortController().signal,
+          { text, timeZone: OWNER_ZONE },
+        ),
+      );
+
+      expect(harness.toolCalls).toHaveLength(1);
+      expect(harness.sentCommands).toHaveLength(0);
+      expect(result.outcome.kind).toBe('error');
+      if (result.outcome.kind === 'error') {
+        expect(result.outcome.code).toBe('stale');
+        expect(result.outcome.terminal).toBe(true);
+        expect(result.outcome.retryable).toBe(false);
+        expect(result.outcome.fallbackToPi).toBe(false);
+        expect(result.outcome.dispatched).toBe(false);
+      }
+    });
+
+    it('returns terminal unsupported, ambiguous, and confirmation-required errors with zero PI retries', async () => {
+      const harness = createTestHarness();
+
+      // Unsupported: tasks overdue + today conflict
+      const unsupportedText = 'Show my overdue tasks for today';
+      const unsupportedRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(unsupportedText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('show_data', 0.97),
+              win_app_data_topic: choice('tasks', 0.97),
+              win_app_data_mode: choice('show', 0.96),
+              win_app_data_period: choice('today', 0.96),
+              win_app_data_filter: choice('overdue', 0.96),
+            }),
+          new AbortController().signal,
+          { text: unsupportedText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(unsupportedRes.outcome.kind).toBe('error');
+      if (unsupportedRes.outcome.kind === 'error') {
+        expect(unsupportedRes.outcome.code).toBe('unsupported');
+        expect(unsupportedRes.outcome.terminal).toBe(true);
+        expect(unsupportedRes.outcome.retryable).toBe(false);
+        expect(unsupportedRes.outcome.fallbackToPi).toBe(false);
+      }
+
+      // Ambiguous: narrow margin between two control targets
+      const ambiguousText = 'Open it';
+      const ambiguousRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(ambiguousText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.96),
+              win_app_control_action: choice('select', 0.96),
+              win_app_control_target: choice('t_4', 0.85, { t_4: 0.51, t_5: 0.44 }),
+            }),
+          new AbortController().signal,
+          { text: ambiguousText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(ambiguousRes.outcome.kind).toBe('error');
+      if (ambiguousRes.outcome.kind === 'error') {
+        expect(ambiguousRes.outcome.code).toBe('ambiguous');
+        expect(ambiguousRes.outcome.terminal).toBe(true);
+        expect(ambiguousRes.outcome.fallbackToPi).toBe(false);
+      }
+
+      // Confirmation required
+      const confirmText = 'Delete the draft and send it';
+      const confirmRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(confirmText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              needs_confirmation: noul(0.95),
+              win_app_requires_confirmation: noul(0.95),
+              win_app_route: choice('control', 0.96),
+              win_app_control_action: choice('save', 0.96),
+              win_app_control_target: choice('t_1', 0.96),
+              win_app_explicit_save: noul(0.96),
+            }),
+          new AbortController().signal,
+          { text: confirmText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(confirmRes.outcome.kind).toBe('error');
+      if (confirmRes.outcome.kind === 'error') {
+        expect(confirmRes.outcome.code).toBe('refused');
+        expect(confirmRes.outcome.reason).toBe('confirmation_required');
+        expect(confirmRes.outcome.terminal).toBe(true);
+        expect(confirmRes.outcome.fallbackToPi).toBe(false);
+      }
+
+      expect(harness.toolCalls).toHaveLength(0);
+      expect(harness.sentCommands).toHaveLength(0);
+    });
+
+    it('enforces once-only dispatch per command fingerprint and never retries after refusal', async () => {
+      const harness = createTestHarness();
+      harness.setAutoAck('decline');
+      const text = 'Turn on Dark mode';
+      const prepared = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, makeBaseDecisionRequest(text), { text }),
+      );
+      expect(prepared.status).toBe('eligible');
+      if (prepared.status !== 'eligible') return;
+
+      const response = makeNativeDecisionResponse(prepared.request, {
+        win_app_route: choice('control', 0.98),
+        win_app_control_action: choice('enable', 0.97),
+        win_app_control_target: choice('t_0', 0.97),
+      });
+      const attempted = new Set<string>();
+
+      const first = await windowsTurn.run(harness.origin, () =>
+        executeWindowsAppDecisionOutcome(harness.request, prepared, response, new AbortController().signal, {
+          timeZone: OWNER_ZONE,
+          attemptedCommandFingerprints: attempted,
+          createCommandId: () => 'cmd-once-1',
+        }),
+      );
+      expect(first.kind).toBe('error');
+      if (first.kind === 'error') {
+        expect(first.terminal).toBe(true);
+        expect(first.retryable).toBe(false);
+        expect(first.fallbackToPi).toBe(false);
+      }
+      expect(harness.sentCommands).toHaveLength(1);
+
+      // Re-attempting with the same fingerprint tracker must refuse immediately with ZERO second dispatch.
+      const second = await windowsTurn.run(harness.origin, () =>
+        executeWindowsAppDecisionOutcome(harness.request, prepared, response, new AbortController().signal, {
+          timeZone: OWNER_ZONE,
+          attemptedCommandFingerprints: attempted,
+          createCommandId: () => 'cmd-once-2',
+        }),
+      );
+      expect(second.kind).toBe('error');
+      if (second.kind === 'error') {
+        expect(second.code).toBe('refused');
+        expect(second.reason).toBe('duplicate_attempt');
+        expect(second.dispatched).toBe(false);
+        expect(second.fallbackToPi).toBe(false);
+      }
+      expect(harness.sentCommands).toHaveLength(1);
+    });
+  });
+});

@@ -32,6 +32,7 @@ import {
   isWorkspaceV2OnlyCommand,
   precheckWindowsShowDataV2Request,
   readBoundWindowsControlV2ContextFromConnections,
+  readBoundWindowsControlV2SnapshotFromConnections,
   v2RecordSignature,
   type WorkspaceControlContextV2,
   type WindowsControlV2BindOptions,
@@ -627,6 +628,18 @@ export class WorkspaceCommandBroker {
   ): WindowsV2Result<WorkspaceControlContextV2> {
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     return readBoundWindowsControlV2ContextFromConnections(ownerConnections, binding, this.now(), options);
+  }
+
+  /**
+   * Re-reads a cloned live `WorkspaceSnapshot` for a bound version 2 Windows session,
+   * verifying exact client, session, freshness, version 2, and revision.
+   */
+  readBoundWindowsControlV2Snapshot(
+    binding: WindowsControlV2Binding,
+    options?: WindowsControlV2ValidationOptions,
+  ): WindowsV2Result<WorkspaceSnapshot> {
+    const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
+    return readBoundWindowsControlV2SnapshotFromConnections(ownerConnections, binding, this.now(), options);
   }
 
   /** Validates a server-resolved version 2 `control` request against the live bound Windows connection without dispatching. */
