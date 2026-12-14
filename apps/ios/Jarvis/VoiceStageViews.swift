@@ -313,12 +313,12 @@ struct VoiceWindowPager: View {
                 }
             }
         } else {
-            HStack(spacing: JarvisDesignTokens.spaceSM) {
+            HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
                 secondaryButton.fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: JarvisDesignTokens.spaceSM)
+                Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
                 if count > 1 {
                     dots
-                    Spacer(minLength: JarvisDesignTokens.spaceSM)
+                    Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
                 }
                 closeButton.fixedSize(horizontal: true, vertical: false)
             }
@@ -326,15 +326,15 @@ struct VoiceWindowPager: View {
     }
 
     private var stackedRow: some View {
-        VStack(spacing: JarvisDesignTokens.spaceXS) {
+        VStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
             if count > 1 { dots }
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: JarvisDesignTokens.spaceSM) {
+                HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
                     if secondaryTitle != nil { secondaryButton }
-                    Spacer(minLength: JarvisDesignTokens.spaceSM)
+                    Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
                     closeButton
                 }
-                VStack(spacing: JarvisDesignTokens.spaceXS) {
+                VStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
                     if secondaryTitle != nil {
                         secondaryButton.frame(maxWidth: .infinity, alignment: .leading)
                     }

@@ -427,12 +427,12 @@ private struct ChartRenderer: View {
     ) -> some View {
         let palette = design.palette
         return ViewThatFits(in: .horizontal) {
-            HStack(alignment: .bottom, spacing: JarvisDesignTokens.spaceMD) {
+            HStack(alignment: .bottom, spacing: CGFloat(JarvisDesignTokens.Space.s3)) {
                 hourlyPrimaryStat(hourly, selected: selected)
-                Spacer(minLength: JarvisDesignTokens.spaceSM)
+                Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
                 hourlyRangeStats(hourly, selected: selected, alignTrailing: true)
             }
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.spaceXS) {
+            VStack(alignment: .leading, spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
                 hourlyPrimaryStat(hourly, selected: selected)
                 hourlyRangeStats(hourly, selected: selected, alignTrailing: false)
             }
@@ -453,7 +453,7 @@ private struct ChartRenderer: View {
                 selectedHourlyIndex = nil
             } label: {
                 VStack(alignment: .leading, spacing: GeneratedWorkspaceMetrics.hourlyStatRowGap) {
-                    HStack(spacing: JarvisDesignTokens.spaceXS) {
+                    HStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
                         Circle()
                             .fill(palette.accent)
                             .frame(
@@ -481,7 +481,7 @@ private struct ChartRenderer: View {
             .accessibilityIdentifier("voice.chart.selected")
         } else if let current = hourly.currentPoint {
             VStack(alignment: .leading, spacing: GeneratedWorkspaceMetrics.hourlyStatRowGap) {
-                HStack(spacing: JarvisDesignTokens.spaceXS) {
+                HStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
                     Text(text(.chartNow))
                         .font(JarvisFont.font(.caption))
                         .foregroundStyle(palette.inkMuted)
@@ -529,7 +529,7 @@ private struct ChartRenderer: View {
                     )
                 }
             } else {
-                HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceSM) {
+                HStack(alignment: .firstTextBaseline, spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
                     hourlyStatPair(
                         label: text(.chartLow),
                         value: hourly.format(hourly.low.value, locale: language.locale),
@@ -560,7 +560,7 @@ private struct ChartRenderer: View {
     ) -> some View {
         let palette = design.palette
         return VStack(alignment: alignment, spacing: GeneratedWorkspaceMetrics.hourlyStatRowGap) {
-            HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceXS) {
+            HStack(alignment: .firstTextBaseline, spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
                 Text(label)
                     .font(JarvisFont.font(.caption))
                     .foregroundStyle(palette.inkMuted)
@@ -576,7 +576,7 @@ private struct ChartRenderer: View {
 
     private func hourlyStatPair(label: String, value: String, time: String?) -> some View {
         let palette = design.palette
-        return HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceXS) {
+        return HStack(alignment: .firstTextBaseline, spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
             Text(label)
                 .font(JarvisFont.font(.caption))
                 .foregroundStyle(palette.inkMuted)
@@ -799,16 +799,16 @@ private struct ChartRenderer: View {
     private func hourlyValuesGrid(_ hourly: GeneratedHourlyTemperatureChart) -> some View {
         let palette = design.palette
         let columns = Array(
-            repeating: GridItem(.flexible(), spacing: JarvisDesignTokens.spaceMD, alignment: .leading),
+            repeating: GridItem(.flexible(), spacing: CGFloat(JarvisDesignTokens.Space.s3), alignment: .leading),
             count: GeneratedWorkspaceMetrics.hourlyValuesColumns
         )
-        return LazyVGrid(columns: columns, alignment: .leading, spacing: JarvisDesignTokens.spaceXS) {
-            ForEach(hourly.points) { point in
-                HStack(spacing: JarvisDesignTokens.spaceXS) {
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
+            ForEach(hourly.points, id: \.index) { point in
+                HStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
                     Text(point.timeLabel)
                         .font(JarvisFont.font(.micro, mono: true))
                         .foregroundStyle(palette.inkMuted)
-                    Spacer(minLength: JarvisDesignTokens.spaceXS)
+                    Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s1))
                     Text(hourly.format(point.value, locale: language.locale))
                         .font(JarvisFont.font(.numSM))
                         .foregroundStyle(palette.ink)
