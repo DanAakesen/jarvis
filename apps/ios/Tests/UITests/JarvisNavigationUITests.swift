@@ -661,18 +661,75 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertFalse(folderBack.frame.intersects(plusButton.frame), "Folder Back and + must not overlap")
         picture("notes-nested-folder-back")
 
-        // 2. Pushed open note (`JarvisNotePageView`): floating Back on the left above Pin/More, returns to folder.
-        tapElement("notes.note.Work/Projects/release.md")
+        // 2. Pushed long dark note (`JarvisNotePageView`): Back sits low on the left, aligned horizontally with the
+        // frosted formatting + Pin/More toolbar just above the bottom tab bar, with clean end clearance on scroll and
+        // smooth keyboard-up/keyboard-down transitions.
+        let longNoteRow = element("notes.note.Work/Projects/long-handbook.md")
+        XCTAssertTrue(longNoteRow.waitForExistence(timeout: 10), "Synthetic long note missing in Work/Projects")
+        tapElement("notes.note.Work/Projects/long-handbook.md")
         let noteBack = element("note.back")
+        let noteToolbar = element("note.toolbar")
         let notePin = element("note.pin")
+        let noteMore = element("note.more")
+        let noteScroll = element("note.scroll")
+        let noteBody = app.textViews.matching(identifier: "editor.body").firstMatch
+        let tabToday = element("navigation.today")
         XCTAssertTrue(noteBack.waitForExistence(timeout: 10), "Floating Back missing on opened note")
+        XCTAssertTrue(noteToolbar.waitForExistence(timeout: 10), "Frosted formatting toolbar missing on opened note")
         XCTAssertTrue(notePin.waitForExistence(timeout: 10), "Pin action missing in open-note bottom bar")
-        XCTAssertTrue(element("note.more").exists, "More menu missing in open-note bottom bar")
+        XCTAssertTrue(noteMore.waitForExistence(timeout: 10), "More menu missing in open-note bottom bar")
+        XCTAssertTrue(noteScroll.waitForExistence(timeout: 10), "Scroll view missing on opened note")
+        XCTAssertTrue(noteBody.waitForExistence(timeout: 10), "Body editor missing on opened note")
+
+        // Back aligns on the same low row as the toolbar and Pin/More right above the bottom tab bar (never floating high).
         XCTAssertLessThan(noteBack.frame.midX, bounds.midX, "Open-note Back must sit on the left: \(noteBack.frame)")
-        XCTAssertLessThanOrEqual(noteBack.frame.maxY, notePin.frame.minY + 1,
-                                 "Open-note Back must float above its bottom bar: \(noteBack.frame) vs \(notePin.frame)")
-        XCTAssertFalse(noteBack.frame.intersects(notePin.frame), "Open-note Back must not overlap Pin")
+        XCTAssertEqual(noteBack.frame.midY, noteToolbar.frame.midY, accuracy: 6,
+                       "Open-note Back must align on the same row as the formatting toolbar: \(noteBack.frame) vs \(noteToolbar.frame)")
+        XCTAssertEqual(noteBack.frame.midY, notePin.frame.midY, accuracy: 6,
+                       "Open-note Back must align with Pin: \(noteBack.frame) vs \(notePin.frame)")
+        XCTAssertEqual(noteBack.frame.midY, noteMore.frame.midY, accuracy: 6,
+                       "Open-note Back must align with More: \(noteBack.frame) vs \(noteMore.frame)")
+        XCTAssertFalse(noteBack.frame.intersects(noteToolbar.frame),
+                       "Open-note Back must not overlap the formatting toolbar: \(noteBack.frame) vs \(noteToolbar.frame)")
+        XCTAssertLessThanOrEqual(noteBack.frame.maxY, tabToday.frame.minY + 2,
+                                 "Open-note Back must sit above the bottom tab bar: \(noteBack.frame) vs \(tabToday.frame)")
+        XCTAssertLessThanOrEqual(tabToday.frame.minY - noteToolbar.frame.maxY, 24,
+                                 "Open-note toolbar must sit close above the bottom tab bar: \(noteToolbar.frame) vs \(tabToday.frame)")
+        XCTAssertTrue(noteToolbar.frame.insetBy(dx: -2, dy: -2).contains(notePin.frame),
+                      "Pin must sit inside the open-note toolbar: \(notePin.frame) in \(noteToolbar.frame)")
+        XCTAssertTrue(noteToolbar.frame.insetBy(dx: -2, dy: -2).contains(noteMore.frame),
+                      "More must sit inside the open-note toolbar: \(noteMore.frame) in \(noteToolbar.frame)")
+        for tool in ["note.tool.undo", "note.tool.redo", "note.tool.linkNote"] {
+            let button = element(tool)
+            XCTAssertTrue(button.exists, "Formatting tool \(tool) must be available with keyboard down")
+            XCTAssertTrue(noteToolbar.frame.insetBy(dx: -2, dy: -2).contains(button.frame),
+                          "Formatting tool \(tool) must stay inside note.toolbar: \(button.frame) in \(noteToolbar.frame)")
+        }
         picture("notes-open-note-back")
+
+        // Scroll to the end of the long dark note and verify bottom end clearance above the single-row toolbar.
+        let initialBodyMaxY = noteBody.frame.maxY
+        XCTAssertGreaterThan(initialBodyMaxY, noteToolbar.frame.minY,
+                             "Synthetic long note must overflow the initial viewport before scrolling")
+        for _ in 0..<12 where noteBody.frame.maxY > noteToolbar.frame.minY + 2 {
+            noteScroll.swipeUp()
+        }
+        XCTAssertLessThan(noteBody.frame.maxY, initialBodyMaxY - 120, "Long note must scroll cleanly")
+        XCTAssertLessThanOrEqual(noteBody.frame.maxY, noteToolbar.frame.minY + 2,
+                                 "Final note line must scroll clear above the bottom toolbar: \(noteBody.frame) vs \(noteToolbar.frame)")
+        picture("notes-open-note-scrolled-end")
+
+        // Keyboard up: focusing the body swaps smoothly to the keyboard bar; Hide keyboard restores the single-row bar.
+        noteBody.tap()
+        let hideKeyboard = element("note.keyboard.hide")
+        XCTAssertTrue(hideKeyboard.waitForExistence(timeout: 8), "Keyboard bar Hide button missing when editing")
+        XCTAssertTrue(element("note.tool.undo").exists, "Formatting tools must stay available with keyboard up")
+        picture("notes-open-note-keyboard-up")
+        hideKeyboard.tap()
+        XCTAssertTrue(noteBack.waitForExistence(timeout: 8), "Single-row Back did not return after hiding keyboard")
+        XCTAssertTrue(noteToolbar.waitForExistence(timeout: 8), "Single-row toolbar did not return after hiding keyboard")
+        XCTAssertEqual(noteBack.frame.midY, noteToolbar.frame.midY, accuracy: 6,
+                       "Back must stay aligned with toolbar after dismissing keyboard")
 
         tapElement("note.back")
         XCTAssertTrue(element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10),
@@ -777,6 +834,50 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 5) { !editorToolbar.exists && self.screen(.today).exists },
                       "Reopened note after Discard must dismiss cleanly on Back")
         XCTAssertFalse(discard.exists, "Clean Back after Discard must not show a discard confirmation")
+    }
+
+    /// Verifies the open-note single-row Back + frosted formatting + Pin/More toolbar under large Dynamic Type and
+    /// Appearance material settings over a long dark synthetic note.
+    func testNotesOpenNoteToolbarLargeTextAndAppearance() {
+        launch([
+            "--ui-test-navigation", "--ui-test-today",
+            "--screenshot-notes-fixture",
+            "--appearance-material=device-profile-a",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL",
+        ])
+        let bounds = app.frame
+        openFromWheel("navigation.notes", picture: nil)
+        XCTAssertTrue(screen(.notes).waitForExistence(timeout: 15), "Notes did not open from More")
+        XCTAssertTrue(element("notes.scroll").waitForExistence(timeout: 15), "Notes list did not load")
+        tapElement("notes.folder.Work")
+        XCTAssertTrue(element("notes.folder.Work/Projects").waitForExistence(timeout: 10), "Work folder did not open")
+        tapElement("notes.folder.Work/Projects")
+        XCTAssertTrue(element("notes.note.Work/Projects/long-handbook.md").waitForExistence(timeout: 10),
+                      "Synthetic long note did not appear in Work/Projects")
+        tapElement("notes.note.Work/Projects/long-handbook.md")
+
+        let noteBack = element("note.back")
+        let noteToolbar = element("note.toolbar")
+        let notePin = element("note.pin")
+        let noteMore = element("note.more")
+        let tabToday = element("navigation.today")
+        XCTAssertTrue(noteBack.waitForExistence(timeout: 10), "Floating Back missing under large Dynamic Type")
+        XCTAssertTrue(noteToolbar.waitForExistence(timeout: 10), "Formatting toolbar missing under large Dynamic Type")
+        XCTAssertTrue(notePin.waitForExistence(timeout: 10), "Pin missing under large Dynamic Type")
+        XCTAssertTrue(noteMore.waitForExistence(timeout: 10), "More missing under large Dynamic Type")
+        XCTAssertLessThan(noteBack.frame.midX, bounds.midX, "Back must stay on the left at large text")
+        XCTAssertEqual(noteBack.frame.midY, noteToolbar.frame.midY, accuracy: 8,
+                       "Back and toolbar must stay aligned on one row at large text")
+        XCTAssertFalse(noteBack.frame.intersects(noteToolbar.frame),
+                       "Back and toolbar must not overlap at large text")
+        XCTAssertLessThanOrEqual(noteToolbar.frame.maxY, tabToday.frame.minY + 2,
+                                 "Toolbar must remain above the bottom tab bar at large text")
+        XCTAssertTrue(noteToolbar.frame.insetBy(dx: -2, dy: -2).contains(notePin.frame),
+                      "Pin must not clip out of note.toolbar at large text")
+        XCTAssertTrue(noteToolbar.frame.insetBy(dx: -2, dy: -2).contains(noteMore.frame),
+                      "More must not clip out of note.toolbar at large text")
+        XCTAssertTrue(element("note.tool.undo").exists, "Formatting tools must remain available at large text")
+        picture("notes-open-note-large-text")
     }
 
     /// Real touch-swipe regression for Calendar vertical scrolling starting on event items (#2498): verifies that slow

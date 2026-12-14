@@ -67,42 +67,64 @@ struct JarvisNoteKeyboardBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            ScrollView(.horizontal) {
-                HStack(spacing: 0) {
-                    ForEach(layout.bar) { tool in
-                        toolButton(tool)
-                    }
-                    barButton(title: "Customise tools", systemImage: "wrench.adjustable", isLit: false, identifier: "note.tools.customise", action: onCustomise)
-                }
-                .padding(.horizontal, NoteSpace.s1)
-            }
-            .scrollIndicators(.hidden)
-            .frame(height: JarvisShellMetrics.floatingBarHeight)
-            .background { JarvisFloatingBarChrome() }
+            Self.toolStrip(
+                layout: layout, lit: lit, palette: design.palette,
+                onTool: onTool, onCustomise: onCustomise
+            )
+            .frame(maxWidth: .infinity, minHeight: JarvisShellMetrics.floatingBarHeight)
             .clipShape(Capsule())
+            .background { JarvisFloatingBarChrome() }
             Button(action: onHide) {
                 Image(systemName: JarvisNoteGlyph.hideKeyboard)
                     .font(JarvisFont.font(size: 15, weight: .regular))
                     .foregroundStyle(design.palette.inkMuted)
-                    .frame(width: JarvisShellMetrics.floatingBarHeight, height: JarvisShellMetrics.floatingBarHeight)
+                    .frame(
+                        minWidth: JarvisShellMetrics.floatingBarHeight,
+                        minHeight: JarvisShellMetrics.floatingBarHeight
+                    )
                     .background { JarvisFloatingBarChrome() }
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Hide keyboard")
             .accessibilityIdentifier("note.keyboard.hide")
         }
+        .environment(\.jarvisInsideFloatingSurface, true)
         .padding(.horizontal, NoteSpace.s3)
         .padding(.bottom, NoteSpace.s2)
     }
 
-    private func toolButton(_ tool: JarvisNoteTool) -> some View {
-        barButton(title: tool.title, systemImage: tool.systemImage, isLit: lit.contains(tool),
-                  identifier: "note.tool." + tool.rawValue) { onTool(tool) }
+    static func toolStrip(
+        layout: JarvisNoteToolLayout,
+        lit: Set<JarvisNoteTool>,
+        palette: JarvisDesignPalette,
+        onTool: @escaping (JarvisNoteTool) -> Void,
+        onCustomise: @escaping () -> Void
+    ) -> some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 0) {
+                ForEach(layout.bar) { tool in
+                    barButton(
+                        title: tool.title, systemImage: tool.systemImage,
+                        isLit: lit.contains(tool), palette: palette,
+                        identifier: "note.tool." + tool.rawValue
+                    ) { onTool(tool) }
+                }
+                barButton(
+                    title: "Customise tools", systemImage: "wrench.adjustable",
+                    isLit: false, palette: palette,
+                    identifier: "note.tools.customise", action: onCustomise
+                )
+            }
+            .padding(.horizontal, NoteSpace.s1)
+        }
+        .scrollIndicators(.hidden)
     }
 
-    private func barButton(title: String, systemImage: String, isLit: Bool, identifier: String, action: @escaping () -> Void) -> some View {
-        let palette = design.palette
-        return Button(action: action) {
+    private static func barButton(
+        title: String, systemImage: String, isLit: Bool,
+        palette: JarvisDesignPalette, identifier: String, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
             Image(systemName: systemImage)
                 .font(JarvisFont.font(size: 15, weight: .regular))
                 .foregroundStyle(isLit ? palette.accentInk : palette.inkMuted)
