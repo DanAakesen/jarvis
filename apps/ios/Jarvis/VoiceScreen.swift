@@ -474,6 +474,19 @@ struct VoiceScreenView: View {
             ?? max(0, VoiceDesign.controlBottom - insets.bottom) + VoiceDesign.controlSize + VoiceDesign.controlGap
     }
 
+    /// Allows local CC toggling only in the synthetic Simulator Voice weather fixture while keeping mic, add, and End
+    /// non-interactive in fixture mode and leaving live UI unchanged.
+    private var allowsFixtureCaptionsToggle: Bool {
+#if targetEnvironment(simulator) && DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        return fixtureMode
+            && arguments.contains("--screenshot-voice-fixture")
+            && arguments.contains("--screenshot-voice-weather")
+#else
+        return false
+#endif
+    }
+
     private func controlsLayer(insets: EdgeInsets) -> some View {
         let live = model.controlsLookLive
         let dimmed = showsPlus
@@ -488,6 +501,7 @@ struct VoiceScreenView: View {
                 identifier: "voice.captions"
             ) { model.toggleCaptions() }
             .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
+            .allowsHitTesting(!fixtureMode || allowsFixtureCaptionsToggle)
 
             VoiceRoundButton(
                 title: voice(model.isMuted ? .unmute : .mute),
@@ -496,6 +510,7 @@ struct VoiceScreenView: View {
                 isEnabled: live,
                 identifier: "voice.mic"
             ) { Task { await model.toggleMute() } }
+            .allowsHitTesting(!fixtureMode)
 
             VoiceRoundButton(
                 title: voice(.add),
@@ -504,15 +519,16 @@ struct VoiceScreenView: View {
                 isEnabled: live,
                 identifier: "voice.add"
             ) { showsPlus.toggle() }
+            .allowsHitTesting(!fixtureMode)
 
             VoiceEndButton(title: voice(.end), isEnabled: model.canEnd, action: endVoice)
+                .allowsHitTesting(!fixtureMode)
         }
         .padding(.top, VoiceDesign.controlGap)
         .padding(.bottom, max(0, VoiceDesign.controlBottom - insets.bottom))
         // The page margin at the sides, so CC and End never reach the screen edges at large text (#2449).
         .padding(.horizontal, theme.spacing.large)
         .frame(maxWidth: .infinity)
-        .allowsHitTesting(!fixtureMode)
         .offset(y: hasEntered ? 0 : VoiceDesign.controlsRise)
         .opacity(hasEntered ? 1 : 0)
         .jarvisAnimation(VoiceDesign.entranceAnimation.delay(VoiceDesign.entranceStagger), value: hasEntered)

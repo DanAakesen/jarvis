@@ -524,17 +524,41 @@ final class JarvisNavigationUITests: XCTestCase {
         picture("design-voice-weather-large-values")
 
         // Toggle CC off and back on while values are expanded, then collapse back to compact unclipped chart.
-        let ccButton = element("voice.captions")
+        let ccButton = app.buttons["voice.captions"].firstMatch
         XCTAssertTrue(ccButton.waitForExistence(timeout: 5), "CC toggle button missing at AccessibilityL")
+        XCTAssertTrue(ccButton.isEnabled, "CC toggle button must be enabled at AccessibilityL")
+        XCTAssertTrue(ccButton.isHittable, "CC toggle button must be hittable in synthetic Voice weather fixture")
+        XCTAssertTrue(ccButton.isSelected, "CC toggle button must start selected when captions are on")
         ccButton.tap()
-        XCTAssertTrue(waitUntil(timeout: 4) { !largeCaption.exists },
-                      "Captions must hide when toggling CC off at AccessibilityL")
+        XCTAssertTrue(
+            waitUntil(timeout: 4) {
+                !largeCaption.exists && !largeCompactScroll.exists && !largeHistoryToggle.exists && !ccButton.isSelected
+            },
+            "Captions and history toggle must hide and CC deselect when toggling CC off at AccessibilityL"
+        )
+        XCTAssertTrue(expandedValues.exists, "Expanded values must stay open when toggling CC off at AccessibilityL")
+        XCTAssertTrue(ccButton.isHittable, "CC toggle button must stay hittable after toggling captions off")
         ccButton.tap()
-        XCTAssertTrue(largeCaption.waitForExistence(timeout: 5),
-                      "Captions must return when toggling CC back on at AccessibilityL")
+        XCTAssertTrue(
+            waitUntil(timeout: 5) {
+                ccButton.isSelected && largeCaption.exists && largeCompactScroll.exists && largeHistoryToggle.exists
+            },
+            "Captions and history toggle must return when toggling CC back on at AccessibilityL"
+        )
+        XCTAssertGreaterThanOrEqual(largeCompactScroll.frame.height, 44,
+                                    "Compact captions must restore readable height after toggling CC back on at AccessibilityL")
+        XCTAssertLessThanOrEqual(largeCompactScroll.frame.maxY, largeEnd.frame.minY + 4,
+                                 "Restored captions must stay above Voice controls at AccessibilityL")
+        XCTAssertTrue(largeHistoryToggle.isHittable,
+                      "Earlier caption history toggle must remain hittable after toggling CC back on at AccessibilityL")
+        XCTAssertTrue(expandedValues.exists, "Expanded values must remain open after CC off/on round-trip")
         largeValues.tap()
         XCTAssertTrue(waitUntil(timeout: 5) { !expandedValues.exists },
                       "Chart values did not collapse at AccessibilityL")
+        XCTAssertTrue(largeChart.waitForExistence(timeout: 5),
+                      "Hourly forecast chart must remain reachable after collapsing values at AccessibilityL")
+        XCTAssertTrue(largeCaption.exists && largeHistoryToggle.isHittable,
+                      "Captions and history toggle must remain reachable after collapsing values at AccessibilityL")
     }
 
     /// Verifies Accessibility Large hourly weather chart with CC off reclaims orb area to keep the chart, axes,
