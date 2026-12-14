@@ -87,7 +87,12 @@ extension JarvisNotesArea {
                 if !groups.isEmpty { noteGroupsSection(groups).jarvisTypeBoundary() }
             }
             .padding(.horizontal, theme.spacing.large)
-            .padding(.bottom, NoteSpace.s6)
+            .padding(
+                .bottom,
+                showsNotesFloatingActions
+                    ? theme.size.touchTarget + theme.spacing.small + CGFloat(NoteSpace.s6)
+                    : CGFloat(NoteSpace.s6)
+            )
         }
         .refreshable { await loadSelectedTab(force: true) }
         .task(id: "\(selectedFolder)|\(graph == nil && failedReads.contains(.graph))") { await loadFallbackDirectories() }
@@ -403,7 +408,12 @@ extension JarvisNotesArea {
                 { self.toast = nil; action() }
             })
             .padding(.horizontal, theme.spacing.large)
-            .padding(.bottom, NoteSpace.s2)
+            .padding(
+                .bottom,
+                showsNotesFloatingActions
+                    ? theme.size.touchTarget + theme.spacing.small + CGFloat(NoteSpace.s2)
+                    : CGFloat(NoteSpace.s2)
+            )
             .transition(.opacity)
             .task(id: toast.id) {
                 try? await Task.sleep(for: .seconds(6))

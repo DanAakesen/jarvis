@@ -893,17 +893,33 @@ final class JarvisNavigationUITests: XCTestCase {
         // 1. Notes Library root vs nested folders: floating Back above the Notes bar on the left, none at root.
         // Opening Notes also refreshes the fixture's pinned note preferences into JarvisSharedNotes for Home.
         openFromWheel("navigation.notes", picture: nil)
-        XCTAssertTrue(screen(.notes).waitForExistence(timeout: 15), "Notes did not open from More")
-        XCTAssertTrue(element("notes.scroll").waitForExistence(timeout: 15), "Notes list did not load")
+        guard screen(.notes).waitForExistence(timeout: 15) else {
+            attachTree("notes-not-open")
+            XCTFail("Notes did not open from More")
+            return
+        }
+        let notesScroll = element("notes.scroll")
+        guard notesScroll.waitForExistence(timeout: 15) else {
+            attachTree("notes-scroll-missing")
+            XCTFail("Notes list did not load")
+            return
+        }
         XCTAssertFalse(element("notes.folder.up").exists, "Folder Back must not appear at the vault root")
         XCTAssertTrue(element("notes.tags").waitForExistence(timeout: 5), "Tags button must appear at the vault root")
         XCTAssertTrue(element("notes.plus").waitForExistence(timeout: 5), "Floating + must appear on Notes")
 
-        tapElement("notes.folder.Work")
-        XCTAssertTrue(element("notes.folder.Work/Projects").waitForExistence(timeout: 10), "Work folder did not open")
-        tapElement("notes.folder.Work/Projects")
-        XCTAssertTrue(element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10),
-                      "Nested Work/Projects folder did not open")
+        guard revealAndTapNotesRow("notes.folder.Work", in: notesScroll, bounds: bounds) else { return }
+        guard element("notes.folder.Work/Projects").waitForExistence(timeout: 10) else {
+            attachTree("work-folder-did-not-open")
+            XCTFail("Work folder did not open. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
+        guard revealAndTapNotesRow("notes.folder.Work/Projects", in: notesScroll, bounds: bounds) else { return }
+        guard element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10) else {
+            attachTree("work-projects-did-not-open")
+            XCTFail("Nested Work/Projects folder did not open. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
 
         let folderBackMatches = app.buttons.matching(identifier: "notes.folder.up")
         XCTAssertEqual(folderBackMatches.count, 1, "Nested folder must show exactly one Back button (no duplicate chevron)")
@@ -922,20 +938,24 @@ final class JarvisNavigationUITests: XCTestCase {
         // 2. Pushed long pinned note (`JarvisNotePageView`): compact header, single-row Back + formatting + Pin/More
         // just above the bottom tab bar, end clearance on scroll, keyboard-up/down, and Linked notes via More.
         let longNotePath = "Work/Projects/long-handbook.md"
-        let longNoteRow = element("notes.note.\(longNotePath)")
-        XCTAssertTrue(longNoteRow.waitForExistence(timeout: 10), "Synthetic long note missing in Work/Projects")
-        tapElement("notes.note.\(longNotePath)")
-        verifyOpenNoteSurface(route: "notes", expectedLocation: "long-handbook.md", expectedLinkCount: 2,
-                              aboveTabBar: true, bounds: bounds)
+        guard revealAndTapNotesRow("notes.note.\(longNotePath)", in: notesScroll, bounds: bounds) else { return }
+        guard verifyOpenNoteSurface(route: "notes", expectedLocation: "long-handbook.md", expectedLinkCount: 2,
+                                    aboveTabBar: true, bounds: bounds) else { return }
 
         tapElement("note.back")
-        XCTAssertTrue(element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10),
-                      "Open-note Back must return to the nested folder the note was opened from")
+        guard element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10) else {
+            attachTree("note-back-to-folder-failed")
+            XCTFail("Open-note Back must return to the nested folder the note was opened from. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
 
         // Step up one folder at a time: Work/Projects -> Work -> root (Back disappears).
         tapElement("notes.folder.up")
-        XCTAssertTrue(element("notes.folder.Work/Projects").waitForExistence(timeout: 5),
-                      "Folder Back must move up one level to Work")
+        guard element("notes.folder.Work/Projects").waitForExistence(timeout: 5) else {
+            attachTree("folder-back-to-work-failed")
+            XCTFail("Folder Back must move up one level to Work. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
         XCTAssertTrue(element("notes.folder.up").exists, "Folder Back must stay visible in Work")
         tapElement("notes.folder.up")
         XCTAssertTrue(waitUntil(timeout: 5) { !self.element("notes.folder.up").exists },
@@ -944,19 +964,30 @@ final class JarvisNavigationUITests: XCTestCase {
 
         // 3. Return to Home and open the EXACT SAME pinned long note (`JarvisNoteEditSheet`).
         tapIcon("today")
-        XCTAssertTrue(screen(.today).waitForExistence(timeout: 10), "Home did not reopen from Notes")
+        guard screen(.today).waitForExistence(timeout: 10) else {
+            attachTree("home-not-reopened")
+            XCTFail("Home did not reopen from Notes")
+            return
+        }
         let homeScroll = element("today.list")
-        XCTAssertTrue(homeScroll.waitForExistence(timeout: 10), "Home scroll container did not appear")
+        guard homeScroll.waitForExistence(timeout: 10) else {
+            attachTree("home-scroll-missing")
+            XCTFail("Home scroll container did not appear")
+            return
+        }
         let pinnedIdentifier = "today.pin.\(longNotePath)"
         let pinnedTile = revealPinnedTile(pinnedIdentifier, in: homeScroll, bounds: bounds)
-        XCTAssertTrue(pinnedTile.waitForExistence(timeout: 10), "Synthetic pinned long note tile did not appear on Home")
-        XCTAssertTrue(pinnedTile.isHittable, "Synthetic pinned long note tile must be hittable on Home")
+        guard pinnedTile.waitForExistence(timeout: 10), pinnedTile.isHittable else {
+            attachTree("home-pinned-note-missing")
+            XCTFail("Synthetic pinned long note tile missing or not hittable on Home (exists=\(pinnedTile.exists), hittable=\(pinnedTile.isHittable), frame=\(pinnedTile.frame))")
+            return
+        }
         XCTAssertTrue(pinnedTile.label.localizedCaseInsensitiveContains("Synthetic long handbook"),
                       "Synthetic pinned note tile must be populated with its note title: \(pinnedTile.label)")
         pinnedTile.tap()
 
-        verifyOpenNoteSurface(route: "home", expectedLocation: "long-handbook.md", expectedLinkCount: 2,
-                              aboveTabBar: false, bounds: bounds)
+        guard verifyOpenNoteSurface(route: "home", expectedLocation: "long-handbook.md", expectedLinkCount: 2,
+                                    aboveTabBar: false, bounds: bounds) else { return }
         let baselineBodies = editorBodyTexts()
         XCTAssertFalse(baselineBodies.isEmpty, "Note body editor must expose baseline text")
         XCTAssertTrue(baselineBodies.joined(separator: "\n").contains("Section 1: Synthetic rollout check"),
@@ -1051,8 +1082,9 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertFalse(discard.exists, "Clean Back after Save must not show a discard confirmation")
     }
 
+    @discardableResult
     private func verifyOpenNoteSurface(route: String, expectedLocation: String, expectedLinkCount: Int,
-                                       aboveTabBar: Bool, bounds: CGRect) {
+                                       aboveTabBar: Bool, bounds: CGRect) -> Bool {
         let noteLocation = element("note.location")
         let noteFreshness = element("note.freshness")
         let noteBack = element("note.back")
@@ -1062,16 +1094,20 @@ final class JarvisNavigationUITests: XCTestCase {
         let noteScroll = element("note.scroll")
         let noteBody = app.textViews.matching(identifier: "editor.body").firstMatch
 
-        XCTAssertTrue(noteLocation.waitForExistence(timeout: 10), "[\(route)] Compact header location missing")
+        guard noteLocation.waitForExistence(timeout: 10),
+              noteBack.waitForExistence(timeout: 10),
+              noteToolbar.waitForExistence(timeout: 10),
+              noteScroll.waitForExistence(timeout: 10),
+              noteBody.waitForExistence(timeout: 10) else {
+            attachTree("\(route)-open-note-prerequisites-missing")
+            XCTFail("[\(route)] Open-note surface did not appear (location=\(noteLocation.exists), back=\(noteBack.exists), toolbar=\(noteToolbar.exists), scroll=\(noteScroll.exists), body=\(noteBody.exists))")
+            return false
+        }
         XCTAssertTrue(noteLocation.label.contains(expectedLocation),
                       "[\(route)] Header location must show file path: \(noteLocation.label)")
         XCTAssertTrue(noteFreshness.waitForExistence(timeout: 10), "[\(route)] Header freshness missing")
-        XCTAssertTrue(noteBack.waitForExistence(timeout: 10), "[\(route)] Floating Back missing on opened note")
-        XCTAssertTrue(noteToolbar.waitForExistence(timeout: 10), "[\(route)] Frosted formatting toolbar missing")
         XCTAssertTrue(notePin.waitForExistence(timeout: 10), "[\(route)] Pin action missing in open-note bottom bar")
         XCTAssertTrue(noteMore.waitForExistence(timeout: 10), "[\(route)] More menu missing in open-note bottom bar")
-        XCTAssertTrue(noteScroll.waitForExistence(timeout: 10), "[\(route)] Scroll view missing on opened note")
-        XCTAssertTrue(noteBody.waitForExistence(timeout: 10), "[\(route)] Body editor missing on opened note")
 
         // Old divergent modal chrome must not reappear on either route.
         XCTAssertFalse(element("sheet.cancel").exists, "[\(route)] Duplicate top Close (sheet.cancel) must not exist")
@@ -1151,6 +1187,7 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertTrue(connectionsDone.waitForExistence(timeout: 5), "[\(route)] Linked notes Done button missing")
         connectionsDone.tap()
         XCTAssertTrue(waitUntil(timeout: 5) { !connectionsSheet.exists }, "[\(route)] Linked notes sheet did not close")
+        return true
     }
 
     /// Verifies the unified open-note single-row Back + frosted formatting + Pin/More toolbar under large Dynamic Type
@@ -1166,31 +1203,62 @@ final class JarvisNavigationUITests: XCTestCase {
         let longNotePath = "Work/Projects/long-handbook.md"
 
         openFromWheel("navigation.notes", picture: nil)
-        XCTAssertTrue(screen(.notes).waitForExistence(timeout: 15), "Notes did not open from More")
-        XCTAssertTrue(element("notes.scroll").waitForExistence(timeout: 15), "Notes list did not load")
-        tapElement("notes.folder.Work")
-        XCTAssertTrue(element("notes.folder.Work/Projects").waitForExistence(timeout: 10), "Work folder did not open")
-        tapElement("notes.folder.Work/Projects")
-        XCTAssertTrue(element("notes.note.\(longNotePath)").waitForExistence(timeout: 10),
-                      "Synthetic long note did not appear in Work/Projects")
-        tapElement("notes.note.\(longNotePath)")
-        verifyLargeTextOpenNoteChrome(route: "notes", aboveTabBar: true, bounds: bounds)
+        guard screen(.notes).waitForExistence(timeout: 15) else {
+            attachTree("notes-xl-not-open")
+            XCTFail("Notes did not open from More")
+            return
+        }
+        let notesScroll = element("notes.scroll")
+        guard notesScroll.waitForExistence(timeout: 15) else {
+            attachTree("notes-xl-scroll-missing")
+            XCTFail("Notes list did not load")
+            return
+        }
+        guard revealAndTapNotesRow("notes.folder.Work", in: notesScroll, bounds: bounds) else { return }
+        guard element("notes.folder.Work/Projects").waitForExistence(timeout: 10) else {
+            attachTree("work-folder-xl-did-not-open")
+            XCTFail("Work folder did not open at large text. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
+        guard revealAndTapNotesRow("notes.folder.Work/Projects", in: notesScroll, bounds: bounds) else { return }
+        guard element("notes.note.\(longNotePath)").waitForExistence(timeout: 10) else {
+            attachTree("long-note-xl-missing")
+            XCTFail("Synthetic long note did not appear in Work/Projects at large text. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
+        guard revealAndTapNotesRow("notes.note.\(longNotePath)", in: notesScroll, bounds: bounds) else { return }
+        guard verifyLargeTextOpenNoteChrome(route: "notes", aboveTabBar: true, bounds: bounds) else { return }
 
         tapElement("note.back")
-        XCTAssertTrue(element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10),
-                      "Open-note Back must return to Work/Projects at large text")
+        guard element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10) else {
+            attachTree("note-back-xl-failed")
+            XCTFail("Open-note Back must return to Work/Projects at large text. \(notesListDiagnostics(scroll: notesScroll))")
+            return
+        }
         tapIcon("today")
-        XCTAssertTrue(screen(.today).waitForExistence(timeout: 10), "Home did not open at large text")
+        guard screen(.today).waitForExistence(timeout: 10) else {
+            attachTree("home-xl-not-open")
+            XCTFail("Home did not open at large text")
+            return
+        }
         let homeScroll = element("today.list")
-        XCTAssertTrue(homeScroll.waitForExistence(timeout: 10), "Home list missing at large text")
+        guard homeScroll.waitForExistence(timeout: 10) else {
+            attachTree("home-xl-list-missing")
+            XCTFail("Home list missing at large text")
+            return
+        }
         let pinnedTile = revealPinnedTile("today.pin.\(longNotePath)", in: homeScroll, bounds: bounds)
-        XCTAssertTrue(pinnedTile.waitForExistence(timeout: 10), "Pinned long note missing on Home at large text")
-        XCTAssertTrue(pinnedTile.isHittable, "Pinned long note must be hittable on Home at large text")
+        guard pinnedTile.waitForExistence(timeout: 10), pinnedTile.isHittable else {
+            attachTree("home-xl-pinned-missing")
+            XCTFail("Pinned long note missing or not hittable on Home at large text (exists=\(pinnedTile.exists), hittable=\(pinnedTile.isHittable), frame=\(pinnedTile.frame))")
+            return
+        }
         pinnedTile.tap()
-        verifyLargeTextOpenNoteChrome(route: "home", aboveTabBar: false, bounds: bounds)
+        _ = verifyLargeTextOpenNoteChrome(route: "home", aboveTabBar: false, bounds: bounds)
     }
 
-    private func verifyLargeTextOpenNoteChrome(route: String, aboveTabBar: Bool, bounds: CGRect) {
+    @discardableResult
+    private func verifyLargeTextOpenNoteChrome(route: String, aboveTabBar: Bool, bounds: CGRect) -> Bool {
         let noteLocation = element("note.location")
         let noteBack = element("note.back")
         let noteToolbar = element("note.toolbar")
@@ -1198,11 +1266,17 @@ final class JarvisNavigationUITests: XCTestCase {
         let noteMore = element("note.more")
         let noteScroll = element("note.scroll")
         let noteBody = app.textViews.matching(identifier: "editor.body").firstMatch
-        XCTAssertTrue(noteLocation.waitForExistence(timeout: 10), "[\(route)] Header location missing at large text")
-        XCTAssertTrue(noteBack.waitForExistence(timeout: 10), "[\(route)] Floating Back missing under large Dynamic Type")
-        XCTAssertTrue(noteToolbar.waitForExistence(timeout: 10), "[\(route)] Formatting toolbar missing under large Dynamic Type")
-        XCTAssertTrue(notePin.waitForExistence(timeout: 10), "[\(route)] Pin missing under large Dynamic Type")
-        XCTAssertTrue(noteMore.waitForExistence(timeout: 10), "[\(route)] More missing under large Dynamic Type")
+        guard noteLocation.waitForExistence(timeout: 10),
+              noteBack.waitForExistence(timeout: 10),
+              noteToolbar.waitForExistence(timeout: 10),
+              notePin.waitForExistence(timeout: 10),
+              noteMore.waitForExistence(timeout: 10),
+              noteScroll.waitForExistence(timeout: 10),
+              noteBody.waitForExistence(timeout: 10) else {
+            attachTree("\(route)-open-note-xl-prerequisites-missing")
+            XCTFail("[\(route)] Open-note chrome missing at large text (location=\(noteLocation.exists), back=\(noteBack.exists), toolbar=\(noteToolbar.exists), pin=\(notePin.exists), more=\(noteMore.exists), scroll=\(noteScroll.exists), body=\(noteBody.exists))")
+            return false
+        }
         XCTAssertFalse(element("sheet.cancel").exists, "[\(route)] Top Close must not appear at large text")
         XCTAssertFalse(element("editor.linkedNotes").exists, "[\(route)] Persistent Linked notes bar must not appear at large text")
         XCTAssertLessThan(noteBack.frame.midX, bounds.midX, "[\(route)] Back must stay on the left at large text")
@@ -1226,6 +1300,7 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertLessThanOrEqual(noteBody.frame.maxY, noteToolbar.frame.minY + 2,
                                  "[\(route)] End of long note must clear toolbar at large text")
         picture("\(route)-open-note-large-text")
+        return true
     }
 
     /// Real touch-swipe regression for Calendar vertical scrolling starting on event items (#2498): verifies that slow
@@ -1722,6 +1797,116 @@ final class JarvisNavigationUITests: XCTestCase {
             _ = waitUntil(timeout: 0.4) { tile.exists && tile.isHittable && tile.frame.maxY <= bounds.maxY - 120 }
         }
         return tile
+    }
+
+    /// Scrolls `notes.scroll` only when needed so `identifier` is genuinely visible above the floating Notes bar,
+    /// verifies it is hittable at an unobstructed point clear of the floating Back and `+` buttons, and performs one
+    /// real tap. Rows already visible beside `+` (such as `notes.folder.Work` at standard text size) are tapped directly
+    /// without scrolling away, preserving regression coverage against bottom-overlay hit-testing regressions.
+    private func revealAndTapNotesRow(
+        _ identifier: String,
+        in scroll: XCUIElement,
+        bounds: CGRect,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> Bool {
+        let row = element(identifier)
+        _ = row.waitForExistence(timeout: 5)
+
+        let scrollFrame = scroll.frame.height > 0 ? scroll.frame : bounds
+        let topLimit = max(scrollFrame.minY + 12, bounds.minY + 104)
+        let tabBar = element("notes.tab.notes")
+        let barTop = tabBar.exists ? tabBar.frame.minY - 10 : bounds.maxY - 140
+        let plus = element("notes.plus")
+        let plusFrame = plus.exists ? plus.frame : .zero
+        let back = element("notes.folder.up")
+        let backFrame = back.exists ? back.frame : .zero
+
+        func unobstructedTapPoint(for frame: CGRect) -> CGPoint? {
+            guard frame.width > 0, frame.height > 0,
+                  frame.minY >= topLimit, frame.maxY <= barTop else { return nil }
+            let plusGuard = plusFrame.isEmpty ? .null : plusFrame.insetBy(dx: -4, dy: -4)
+            let backGuard = backFrame.isEmpty ? .null : backFrame.insetBy(dx: -4, dy: -4)
+            let candidateXs = [
+                frame.minX + min(60, frame.width * 0.25),
+                frame.midX,
+                frame.minX + frame.width * 0.35,
+            ]
+            for x in candidateXs {
+                let candidate = CGPoint(x: x, y: frame.midY)
+                if bounds.contains(candidate),
+                   !plusGuard.contains(candidate),
+                   !backGuard.contains(candidate) {
+                    return candidate
+                }
+            }
+            return nil
+        }
+
+        let safeBottom = max(topLimit + 80, barTop - 48)
+        for _ in 0..<8 {
+            if row.exists, row.isHittable, let tapPoint = unobstructedTapPoint(for: row.frame) {
+                point(tapPoint.x, tapPoint.y).tap()
+                return true
+            }
+            let currentFrame = row.exists ? row.frame : .zero
+            let scrollDownToRevealLowerRow = !row.exists || currentFrame.isEmpty || currentFrame.minY >= topLimit
+            if scrollDownToRevealLowerRow {
+                let startY = max(topLimit + 60, safeBottom - 40)
+                dragVertically(
+                    from: CGPoint(x: bounds.midX, y: startY),
+                    deltaY: -260,
+                    within: scrollFrame,
+                    safeBottom: safeBottom
+                )
+            } else {
+                let startY = min(safeBottom - 60, topLimit + 60)
+                dragVertically(
+                    from: CGPoint(x: bounds.midX, y: startY),
+                    deltaY: 260,
+                    within: scrollFrame,
+                    safeBottom: safeBottom
+                )
+            }
+            _ = waitUntil(timeout: 0.4) {
+                row.exists && row.isHittable && unobstructedTapPoint(for: row.frame) != nil
+            }
+        }
+
+        if row.exists, row.isHittable, let tapPoint = unobstructedTapPoint(for: row.frame) {
+            point(tapPoint.x, tapPoint.y).tap()
+            return true
+        }
+
+        attachTree("notes-row-unreachable-\(identifier)")
+        XCTFail(
+            "Notes row '\(identifier)' was not visibly unobstructed and hittable "
+                + "(exists=\(row.exists), hittable=\(row.isHittable), frame=\(row.frame), "
+                + "topLimit=\(topLimit), barTop=\(barTop), plus=\(plusFrame), back=\(backFrame)). "
+                + notesListDiagnostics(scroll: scroll),
+            file: file,
+            line: line
+        )
+        return false
+    }
+
+    private func notesListDiagnostics(scroll: XCUIElement) -> String {
+        let trail = element("notes.folder.trail")
+        let plus = element("notes.plus")
+        let back = element("notes.folder.up")
+        let tab = element("notes.tab.notes")
+        let rows = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'notes.folder.' OR identifier BEGINSWITH 'notes.note.'")
+        )
+        let rowSummaries = (0..<min(rows.count, 8)).map { index -> String in
+            let item = rows.element(boundBy: index)
+            return "\(item.identifier)@\(item.frame)(hittable=\(item.isHittable))"
+        }
+        return "scroll=\(scroll.frame), trail=\(trail.exists ? trail.label : "root"), "
+            + "plus=\(plus.exists ? "\(plus.frame)" : "none"), "
+            + "back=\(back.exists ? "\(back.frame)" : "none"), "
+            + "tab=\(tab.exists ? "\(tab.frame)" : "none"), "
+            + "rows=[\(rowSummaries.joined(separator: ", "))]"
     }
 
     private func copenhagenDayIdentifier(_ date: Date) -> String {

@@ -148,7 +148,21 @@ struct JarvisNotesArea: View {
                             .background { JarvisScreenBackground() }
                     }
                 }
-                .overlay(alignment: .bottom) { toastOverlay }
+                .overlay(alignment: .bottomLeading) {
+                    if showsNotesFloatingActions, !selectedFolder.isEmpty {
+                        notesFolderBackButton.jarvisTypeBoundary()
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if showsNotesFloatingActions {
+                        notesNewNoteOverlayButton.jarvisTypeBoundary()
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if toast != nil {
+                        toastOverlay.jarvisTypeBoundary()
+                    }
+                }
                 .jarvisMotion(.base, value: toast?.id)
             },
             decorate: { page in
