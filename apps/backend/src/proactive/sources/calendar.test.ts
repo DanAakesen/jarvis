@@ -118,3 +118,26 @@ it('tracks coverage completeness across cached discovery and range reads and ref
     await expect(personalRange(google, degraded, window, undefined, { strict: true })).rejects.toBeInstanceOf(ToolFailure);
   });
 });
+
+it('treats equal all-day bounds as incomplete while keeping zero-length timed markers complete', async () => {
+  const signal = AbortSignal.timeout(5_000);
+  const window = { from: NOW, to: new Date(NOW.getTime() + 8 * hour) };
+  let items: Record<string, unknown>[] = [];
+  const google: GoogleApiClient = {
+    async request(_api, path) {
+      if (path.startsWith('/users/me/calendarList')) {
+        return { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] };
+      }
+      return { items };
+    },
+  };
+  await calendarDiscovery.run({}, async () => {
+    const discovered = await discoverCalendars(google, signal, [], undefined, { strict: true });
+    items = [{ id: 'marker', summary: 'Ping', start: { dateTime: '2026-11-23T09:00:00+01:00' }, end: { dateTime: '2026-11-23T09:00:00+01:00' } }];
+    expect((await personalRange(google, discovered, window, undefined, { strict: true }))).toMatchObject({ events: [], complete: true });
+
+    items = [{ id: 'bad-day', summary: 'Broken', start: { date: '2026-11-23' }, end: { date: '2026-11-23' } }];
+    expect(await personalRange(google, discovered, window)).toMatchObject({ events: [], complete: false });
+    await expect(personalRange(google, discovered, window, undefined, { strict: true })).rejects.toBeInstanceOf(ToolFailure);
+  });
+});

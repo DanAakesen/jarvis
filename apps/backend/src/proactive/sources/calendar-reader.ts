@@ -368,7 +368,13 @@ export async function personalRange(
             google.calendarCounts?.({ incompleteReads: 1 });
             return [];
           }
-          if (+start.date === +end.date) return [];
+          if (+start.date === +end.date) {
+            if (!start.allDay) return [];
+            if (strict) throw new Error('Invalid event time');
+            complete = false;
+            google.calendarCounts?.({ incompleteReads: 1 });
+            return [];
+          }
           const event = qualify(calendar.key, e);
           starts.set(event, start.date.getTime());
           return [event];
