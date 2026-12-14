@@ -838,6 +838,7 @@ describe('GPT-Live authoritative client events', () => {
         reflexClassifier: {
           classify: async (_text, targets) => {
             order.push('decision');
+            await later(30);
             return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
               target: targets.find(({ choice }) => choice === 'open_web_address') ?? null };
           },
@@ -862,7 +863,9 @@ describe('GPT-Live authoritative client events', () => {
         if (frame.kind === 'cancel') return true;
         frames.push(frame);
         order.push(frame.kind);
-        setImmediate(() => relay.broker.windowsBrowser.receipt(relay.owner, connection.sessionId, frame.id, frame.tabId, true,
+        // Decision takes 30 ms and the open 40 ms of relay time; the read answers at once.
+        const answer = (receipt: () => void) => frame.kind === 'open' ? clock.setTimeout(receipt, 40) : setImmediate(receipt);
+        answer(() => relay.broker.windowsBrowser.receipt(relay.owner, connection.sessionId, frame.id, frame.tabId, true,
           frame.kind === 'open' ? { tabId: frame.tabId } : { tabId: frame.tabId, snapshotId: crypto.randomUUID(), title: 'Orca',
             url: 'https://orca.dev/', elements: [{ index: 0, role: 'link', name: 'Docs', value: '' }] }));
         return true;
@@ -888,9 +891,27 @@ describe('GPT-Live authoritative client events', () => {
       const entries = logs.flatMap(chunk => chunk.split('\n').filter(Boolean)).map(line => JSON.parse(line) as Record<string, unknown>);
       expect(entries.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ source: 'voice-final', executed: true, completedTurn: true,
         decisionMs: expect.any(Number), actionMs: expect.any(Number) });
-      expect(entries.find(({ msg }) => msg === 'voice.fast_path_turn')).toMatchObject({ outcome: 'ok', transcriptToDoneMs: expect.any(Number) });
+      // Timed on the relay's own clock from when Decision started, so it is exactly Decision plus the open: a regression to
+      // mixing the relay clock with the process clock, or to timing only the handover to speech, changes these numbers.
+      expect(entries.find(({ msg }) => msg === 'voice.fast_path_turn')).toMatchObject({ outcome: 'ok', transcriptToFirstTextMs: 70,
+        transcriptToDoneMs: 70 });
       expect(entries.some(({ msg }) => msg === 'voice.pi_turn')).toBe(false);
       expect(JSON.stringify(entries).toLowerCase()).not.toContain('orca.dev');
+    });
+
+    it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {
+      const logs: string[] = [];
+      const relay = await startRelay(storeFor('721'), {
+        async *stream() { await later(45); yield 'The build is green.'; },
+      }, logs);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      say(relay, 'build-input', 'Check the build', 0, 100);
+      delegate(relay, 'delegate-build', 100);
+      await until(() => commentary(relay).length > 0, 'PI answer');
+      const entries = logs.flatMap(chunk => chunk.split('\n').filter(Boolean)).map(line => JSON.parse(line) as Record<string, unknown>);
+      expect(entries.find(({ msg }) => msg === 'voice.pi_turn')).toMatchObject({ outcome: 'ok', transcriptToFirstTextMs: 45,
+        transcriptToDoneMs: 45 });
+      expect(entries.some(({ msg }) => msg === 'voice.fast_path_turn')).toBe(false);
     });
 
     it('leaves the running PI turn alone when Dan speaks without delegating', async () => {

@@ -540,6 +540,8 @@ function registerVoiceRoute(
 
     const piTurns = createPiVoiceTurns({
       agent: piAgent,
+      // The relay's clock stamps each turn's start, so the turn's timings must be read from the same clock.
+      now: () => clock.now(),
       signal: controller.signal,
       speak: (text, delegationId) => sendCommentary(text, delegationId ?? null),
       // A side message: sent as it happens, never waited on, and nothing in the audio path waits for it.
@@ -761,7 +763,9 @@ function registerVoiceRoute(
       }, 'voice.pi_turn_started');
       const captureSignal = AbortSignal.any([signal, controller.signal]);
       if (group.windowsOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
-      // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up.
+      // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up. A turn it answers is
+      // timed from here, so its log covers Decision, the open and the read rather than only the handover to speech.
+      const fastPathStartedAt = clock.now();
       const fastPathRun = group.windowsOrigin && app.reflexClassifier
         ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, group.windowsOrigin, captureSignal)
         : undefined;
@@ -790,7 +794,7 @@ function registerVoiceRoute(
         ...(group.windowsOrigin ? { windowsOrigin: group.windowsOrigin } : {}),
         ...(fastPath ? { fastPath } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
-        startedAt: clock.now(),
+        startedAt: fastPath?.reply ? fastPathStartedAt : clock.now(),
       });
     };
 

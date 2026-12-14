@@ -30,7 +30,10 @@ export interface PiVoiceTurn {
    */
   readonly fastPath?: import('../core/reflex.js').WindowsFastPathOutcome;
   readonly visualContext?: import('../core/visual-context.js').VisualContext;
-  /** `performance.now()` when the final transcript arrived, so the log can say how long Dan waited. */
+  /**
+   * When the turn started, read from the same clock as `now` (the relay passes its own), so the log can say how long Dan waited.
+   * A turn the fast path answered starts when Decision started; any other turn when PI is handed the request.
+   */
   readonly startedAt: number;
 }
 
