@@ -70,7 +70,9 @@ const vaguePortionPattern = /\b(?:a\s+(?:bit|little|splash|dash|handful|pinch|fe
 const danishClausePattern = /\b(?:jeg|vi|fik|spiste|drak|havde|gem|tilføj|registrer|pr\.?|hver|på|stk\.?|stykket|og|med|til|fra|en|et|den|det|denne|dette|min|mit|mine|halv|halvt|halvanden|halvdelen|hel|hele|skiver?|portioner?)\b/iu;
 const englishToTarget = /^\s+(?:lunch|dinner|breakfast|snack|diary|morgenmad|frokost|aftensmad|dagbog|my|the|this|that|today|yesterday|go|eat|drink|log|add|save|have|be|make|take|it|me)\b/iu;
 const englishToPrefix = /\b(?:ready|easy|good|able|want|need|going|trying)\s*$/iu;
-const numericToPrefix = /(?:^|[.!?;,\n]\s*|\b(?:log|logge|add|save|gem|tilføj|registrer|had|ate|drank|have|got|spiste|drak|fik|havde|also|også|and|og|with|med|plus|just|kun|only|okay|ok|yes|ja|well|sorry|meant|actually|faktisk|jeg|vi)\s+)$/iu;
+const englishToClausePrefix = /\b(?:i|we|you|my|the|this|that|add|save|had|have|has|ate|drank|want|need|going|trying|ready|easy|good|able|can|could|would|should|will|please)\b/iu;
+const danishNumericToPrefix = /(?:^|[.!?;,\n]\s*|\b(?:log|logge|gem|tilføj|registrer|spiste|drak|fik|havde|også|og|med|plus|kun|okay|ok|ja|undskyld|mente|faktisk|jeg|vi)\s+)$/iu;
+const danishPluralUnitWord = /^(?:portioner|bøtter|flasker|pakker|kasser|dåser|poser|kartoner|glas|beholdere|bægre|skiver|barer|stykker|stk\.?)$/iu;
 
 const servingRateWord = String.raw`(?:servings?|portioner|portions?|bars?|barer|cans?|dåser?|bottles?|flasker?|tubs?|bøtter?|packs?|packages?|pakker?|boxes?|kasser?|bags?|poser?|pieces?|stykker?|scoops?|biscuits?|cookies?|gummies?|gummy|yoghurter|yoghurts?|yogurts?|eggs?|æg|slices?|skiver?|cups?|bægre|bæger|units?|stk\.?)`;
 const ratePrefix = String.raw`(?:\b(?:per|pr\.?)\s+|(?:\s+|(?<=\b(?:kcal|calories|cal|kj|kilojoules?)|\d\s*g))\/\s*)`;
@@ -137,9 +139,12 @@ const nonCountPrefix = /\b(?:at|kl\.?|klokken|meal|måltid|day|dag|item|nr\.?|no
 const nonCountSuffix = /^\s*(?::\d{2}\b|(?:am|pm|o'clock)\b|(?:kcal|calories|cal|kj|kilojoules?|mg|µg|ug|mcg|g|grams?|gram|kg|ml|cl|dl|l|liters?|litres?|%|kr\.?|dkk|eur|usd)\b)/iu;
 const packageSizeAfter = new RegExp(`^\\s+(?:[\\p{L}-]+\\s+){0,1}${packageNoun}\\b`, 'iu');
 const consumptionVerb = /\b(?:ate|drank|had|finished|consumed|eaten|spiste|drak|fik|tømte)\b/iu;
-const inquiryPattern = /\b(?:what(?:['’]s|\s+is)?|hvad|how\s+(?:many|much)|hvor\s+(?:mange|meget))\b/iu;
+const requestOrConsumptionVerb = /\b(?:log|logge|save|add|gem|tilføj|registrer|ate|drank|had|finished|consumed|eaten|spiste|drak|fik|tømte)\b/iu;
+const inquiryPattern = /\b(?:what(?:['’]s|\s+is)?|hvad|how\s+(?:many|much)|hvor\s+(?:mange|meget))\b|^\s*(?:is|are|was|were|does|do|has|have|er|var|har)\b/iu;
 const purchasePattern = /\b(?:bought|buy|purchased|købte|købe)\b/iu;
-const portionSubjectPattern = /\b(?:portion(?:en)?|serving|amount|mængde(?:n)?)\s+(?:is|was|er|var)\s*$/iu;
+const ownerPortionSubjectPattern = /\b(?:my|our|min|mit)\s+(?:portion|serving|amount|mængde)\s+(?:is|was|er|var)\s*$/iu;
+const labelDefinitionSubjectPattern = /\b(?:(?:a|an|one|each|per|en|et|hver)\s+(?:serving|portion)|(?:serving|portion)\s+size|(?:^|[.!?;,\n]\s*)(?:serving|portion(?:en)?))\s+(?:is|was|er|var)\s*$/iu;
+const definitionPredicateAfter = /^\s+(?:size\b|(?:is|was|are|er|var|has|have|contains|har|indeholder)\b)/iu;
 const packageSubjectPattern = new RegExp(`\\b${packageNoun}\\s+(?:is|er)\\s+(?:(?:a|an|en|et)\\s+)?$`, 'iu');
 const indefinitePredicatePattern = /\b(?:it['’]s|it\s+is|this\s+is|that['’]s|that\s+is|det\s+er|is|er)\s+(?:a|an|en|et)\s+$/iu;
 const barePredicatePattern = /\b(?:it['’]s|it\s+is|this\s+is|that['’]s|that\s+is|det\s+er)\s*$/iu;
@@ -212,16 +217,17 @@ function isDanishNumericTo(
   after: string,
   danishClause: boolean,
   rateStems: ReadonlySet<string> = new Set(),
-  isKnownUnitWord = false,
 ): boolean {
   if (englishToPrefix.test(before) || englishToTarget.test(after)) return false;
+  const clauseBefore = before.slice(Math.max(0, before.search(/[^.!?;,\n]*$/u)));
+  if (englishToClausePrefix.test(clauseBefore)) return false;
   const wordMatch = /^\s+([\p{L}-]+)/u.exec(after);
   if (!wordMatch) return false;
-  if (!numericToPrefix.test(before)) return false;
-  if (danishClause || isKnownUnitWord) return true;
+  if (!danishNumericToPrefix.test(before)) return false;
   const nextWord = wordMatch[1]!.toLowerCase();
-  const danishPlural = nextWord.endsWith('er') && nextWord.length > 4 && !nextWord.endsWith('liter') && !nextWord.endsWith('bæger') && !nextWord.endsWith('beholder');
-  return matchesRateStem(nextWord, rateStems) || danishPlural || /[æøå]/u.test(nextWord);
+  if (danishPluralUnitWord.test(nextWord)) return true;
+  if (danishClause) return true;
+  return (isPluralWord(nextWord) && matchesRateStem(nextWord, rateStems)) || /[æøå]/u.test(nextWord);
 }
 
 function isVagueCountAfter(after: string, rateStems: ReadonlySet<string>): boolean {
@@ -252,7 +258,7 @@ function matchesTargetOrRate(word: string, targetHints: ReadonlySet<string>, rat
   return rateStems ? matchesRateStem(word, rateStems) : false;
 }
 
-function extractForeignWordsAfter(after: string, targetHints: ReadonlySet<string>, rateStems?: ReadonlySet<string>): boolean {
+function scanFoodWordsAfter(after: string): string[] {
   const head = (after.split(/[.,!?;:\n\d()]/u, 1)[0] ?? '').trim();
   const partitive = /^(?:of|af)\s+(?:(?:a|an|the|this|that|my|our|your|his|her|their|en|et|den|det|denne|dette|min|mit|mine)\s+)?(.*)$/iu.exec(head);
   const scan = partitive ? partitive[1]! : head;
@@ -264,12 +270,12 @@ function extractForeignWordsAfter(after: string, targetHints: ReadonlySet<string
     foodWords.push(word);
     if (foodWords.length >= 2) break;
   }
-  return foodWords.length > 0 && !foodWords.some(w => matchesTargetOrRate(w, targetHints, rateStems));
+  return foodWords;
 }
 
-function extractForeignWordsBefore(before: string, targetHints: ReadonlySet<string>, rateStems?: ReadonlySet<string>): boolean {
-  const tail = before.replace(/[\s(:=-]+$/u, '');
-  const seg = tail.split(/[.,!?;:\n\d]/u).pop() ?? '';
+function scanFoodWordsBefore(before: string): string[] {
+  const tail = before.replace(/[\s,(:=-]+$/u, '');
+  const seg = tail.split(/[.!?;:\n\d]/u).pop() ?? '';
   const words = seg.toLowerCase().match(/[\p{L}-]+/gu) ?? [];
   const foodWords: string[] = [];
   for (let i = words.length - 1; i >= 0; i -= 1) {
@@ -279,7 +285,7 @@ function extractForeignWordsBefore(before: string, targetHints: ReadonlySet<stri
     foodWords.push(word);
     if (foodWords.length >= 2) break;
   }
-  return foodWords.length > 0 && !foodWords.some(w => matchesTargetOrRate(w, targetHints, rateStems));
+  return foodWords;
 }
 
 function governsForeignFood(
@@ -289,15 +295,18 @@ function governsForeignFood(
   rateStems?: ReadonlySet<string>,
 ): boolean {
   if (!targetHints || targetHints.size === 0) return false;
-  return extractForeignWordsAfter(after, targetHints, rateStems) || extractForeignWordsBefore(before, targetHints, rateStems);
+  const afterWords = scanFoodWordsAfter(after);
+  if (afterWords.length > 0) return !afterWords.some(w => matchesTargetOrRate(w, targetHints, rateStems));
+  const beforeWords = scanFoodWordsBefore(before);
+  return beforeWords.length > 0 && !beforeWords.some(w => matchesTargetOrRate(w, targetHints, rateStems));
 }
 
 function splitMealClauses(text: string): string[] {
-  const rough = text.split(/[.!?;,\n]+/u);
+  const rough = text.split(/[.!?;\n]+/u);
   const out: string[] = [];
+  const boundary = /(?:,\s*)?(?:\b(?:(?:and|og)\s+)?(?:also|også)\b|\b(?:and|og)\s+(?=(?:log|logge|add|save|gem|tilføj|registrer|i\s+(?:had|ate|drank)|jeg\s+(?:fik|spiste|drak))\b))|,\s*(?=(?:log|logge|add|save|gem|tilføj|registrer|please\s+(?:log|add|save)|can\s+you|could\s+you|kan\s+du|i\s+(?:had|ate|drank)|jeg\s+(?:fik|spiste|drak))\b)/iu;
   for (const part of rough) {
-    const sub = part.split(/\b(?:(?:and|og)\s+)?(?:also|også)\b|\b(?:and|og)\s+(?=(?:log|logge|add|save|gem|tilføj|registrer|i\s+(?:had|ate|drank)|jeg\s+(?:fik|spiste|drak))\b)/iu);
-    for (const s of sub) {
+    for (const s of part.split(boundary)) {
       const trimmed = s.trim();
       if (trimmed) out.push(trimmed);
     }
@@ -333,8 +342,11 @@ function sentenceAround(text: string, start: number, end: number): { readonly se
 function isPackageCapacity(nonRate: string, start: number, end: number, allowPredicatePortion = false): boolean {
   const { sentence, clauseBefore } = sentenceAround(nonRate, start, end);
   if (wholePackPattern.test(sentence)) return false;
-  if (portionSubjectPattern.test(clauseBefore)) return false;
-  if (inquiryPattern.test(sentence) || purchasePattern.test(clauseBefore)) return true;
+  if (inquiryPattern.test(sentence)) return true;
+  if (sentence.includes('?') && !requestOrConsumptionVerb.test(sentence)) return true;
+  if (ownerPortionSubjectPattern.test(clauseBefore)) return false;
+  if (labelDefinitionSubjectPattern.test(clauseBefore)) return true;
+  if (purchasePattern.test(clauseBefore)) return true;
   if (packageSubjectPattern.test(clauseBefore) || indefinitePredicatePattern.test(clauseBefore)) return true;
   if (parentheticalPackageBefore.test(clauseBefore) || partitiveCapacity.test(clauseBefore)) return true;
   if (!allowPredicatePortion && barePredicatePattern.test(clauseBefore)) return true;
@@ -574,11 +586,10 @@ export function extractPortionEvidence(text: string, options: ExtractPortionOpti
     const qual = m[2] ?? '';
     const qty = parseLocaleNumber(m[3]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, m[4]!);
-    if (fraction !== null && fraction > 0 && fraction < 1 && canon) {
+    if (fraction !== null && fraction > 0 && fraction < 1 && canon &&
+        !governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) {
       used.push([s, e]);
-      if (!governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) {
-        masses.push({ dimension: canon.dimension, value: canon.value * fraction, perItem: false, packageFraction: fraction });
-      }
+      masses.push({ dimension: canon.dimension, value: canon.value * fraction, perItem: false, packageFraction: fraction });
     }
   }
   // 1b. Fractional package with parenthetical size ("half a bottle (500ml)", "halvdelen af flasken (500ml)", "half of this (500ml)").
@@ -590,11 +601,10 @@ export function extractPortionEvidence(text: string, options: ExtractPortionOpti
     const qual = m[2] ?? '';
     const qty = parseLocaleNumber(m[3]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, m[4]!);
-    if (fraction !== null && fraction > 0 && fraction < 1 && canon) {
+    if (fraction !== null && fraction > 0 && fraction < 1 && canon &&
+        !governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) {
       used.push([s, e]);
-      if (!governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) {
-        masses.push({ dimension: canon.dimension, value: canon.value * fraction, perItem: false, packageFraction: fraction });
-      }
+      masses.push({ dimension: canon.dimension, value: canon.value * fraction, perItem: false, packageFraction: fraction });
     }
   }
   // 2. Multiplied / per-item mass ("2 x 150 g", "80 g hver").
@@ -604,9 +614,10 @@ export function extractPortionEvidence(text: string, options: ExtractPortionOpti
     const count = parseLocaleNumber(m[1]!, false);
     const qty = parseLocaleNumber(m[2]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, m[3]!);
-    if (!overlaps(s, e) && count !== null && count > 0 && canon) {
+    if (!overlaps(s, e) && count !== null && count > 0 && canon &&
+        !governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) {
       used.push([s, e]);
-      if (!governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) masses.push({ dimension: canon.dimension, value: canon.value, perItem: true, explicitCount: count });
+      masses.push({ dimension: canon.dimension, value: canon.value, perItem: true, explicitCount: count });
     }
   }
   for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d])(${num})\\s*(${massUnit})\\s+(?:each|hver|apiece|a\\s+piece|stk\\.?|stykket)(?![\\p{L}\\d])`, 'giu'))) {
@@ -614,9 +625,10 @@ export function extractPortionEvidence(text: string, options: ExtractPortionOpti
     const e = s + m[0].length;
     const qty = parseLocaleNumber(m[1]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, m[2]!);
-    if (!overlaps(s, e) && canon) {
+    if (!overlaps(s, e) && canon &&
+        !governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) {
       used.push([s, e]);
-      if (!governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) masses.push({ dimension: canon.dimension, value: canon.value, perItem: true });
+      masses.push({ dimension: canon.dimension, value: canon.value, perItem: true });
     }
   }
   // 3. Direct mass/volume (excluding foreign foods, package capacity descriptions, and unconsumed fractions in the same sentence).
@@ -624,13 +636,13 @@ export function extractPortionEvidence(text: string, options: ExtractPortionOpti
     const s = m.index!;
     const e = s + m[0].length;
     if (overlaps(s, e)) continue;
-    used.push([s, e]);
     if (governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints) || isPackageCapacity(nonRate, s, e, allowPredicatePortion)) continue;
     const sentStart = Math.max(0, nonRate.slice(0, s).search(/[^.!?\n]*$/u));
     if (hasUnconsumedFraction(nonRate.slice(sentStart, s), used, sentStart)) return { kind: 'conflict' };
     const qty = parseLocaleNumber(m[1]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, m[2]!);
     if (canon) {
+      used.push([s, e]);
       const whole = wholePackPattern.test(sentenceAround(nonRate, s, e).sentence);
       masses.push({ dimension: canon.dimension, value: canon.value, perItem: false, ...(whole ? { packageFraction: 1 } : {}) });
     }
@@ -659,9 +671,9 @@ export function extractPortionEvidence(text: string, options: ExtractPortionOpti
     const tok = normWs(m[1]!).toLowerCase();
     const noun = m[2]!.toLowerCase();
     const before = nonRate.slice(Math.max(0, s - 24), s);
-    if (governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) continue;
+    if (definitionPredicateAfter.test(nonRate.slice(e)) || governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) continue;
     const parsed = /^(?:a|an|en|et)$/u.test(tok) ? (!isPluralWord(noun) ? 1 : null)
-      : tok === 'to' ? (isDanishNumericTo(before, ` ${noun}`, danishClause, new Set(), true) ? 2 : null)
+      : tok === 'to' ? (isDanishNumericTo(before, ` ${noun}`, danishClause) ? 2 : null)
       : parseCountToken(tok);
     if (parsed !== null && parsed > 0) {
       used.push([s, e]);
@@ -686,10 +698,10 @@ export function extractPortionEvidence(text: string, options: ExtractPortionOpti
     const qual = m[2] ?? '';
     const pkgWord = m[3]!;
     const before = nonRate.slice(Math.max(0, s - 24), s);
-    if (governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) continue;
-    addPkg(tok === 'to' ? (isDanishNumericTo(before, ` ${pkgWord}`, danishClause, new Set(), true) ? 2 : null) : parseCountToken(tok), s, e);
+    if (definitionPredicateAfter.test(nonRate.slice(e)) || governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) continue;
+    addPkg(tok === 'to' ? (isDanishNumericTo(before, ` ${pkgWord}`, danishClause) ? 2 : null) : parseCountToken(tok), s, e);
   }
-  for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d])(${subUnitFractionPattern})\\s+(?:(?:of|af)\\s+)?(?:it|this|that|det|den)\\b|\\bhalvdelen\\b`, 'giu'))) {
+  for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d])(${subUnitFractionPattern})\\s+(?:(?:of|af)\\s+)?(?:it|this|that|det|den|denne|dette)\\b|\\bhalvdelen\\b(?!\\s+af\\b)`, 'giu'))) {
     const s = m.index!;
     const e = s + m[0].length;
     if (overlaps(s, e)) continue;
@@ -795,10 +807,10 @@ function quoteMatchesEvidence(quoted: PortionEvidence, evidence: PortionEvidence
   return quoted.kind === 'package' && evidence.kind === 'mass_vol' && evidence.packageFraction !== undefined && approx(quoted.count, evidence.packageFraction);
 }
 
-function textMentionsTarget(text: string, targetHints: ReadonlySet<string>): boolean {
-  if (targetHints.size === 0) return false;
+function textMentionsTarget(text: string, targetHints: ReadonlySet<string>, rateStems?: ReadonlySet<string>): boolean {
+  if (targetHints.size === 0 && (!rateStems || rateStems.size === 0)) return false;
   for (const word of text.toLowerCase().match(/[\p{L}-]+/gu) ?? []) {
-    if (isFoodCandidate(word) && matchesTargetOrRate(word, targetHints)) return true;
+    if (isFoodCandidate(word) && matchesTargetOrRate(word, targetHints, rateStems)) return true;
   }
   return false;
 }
@@ -869,14 +881,18 @@ export function groundedLabelNutrients(sourceText: string, nutrients: LabelNutri
 
   const rateNouns = matched.map(e => (e.key.kind === 'serving' ? e.key.noun : undefined)).filter((n): n is string => Boolean(n));
   const rateStems = new Set(rateNouns.map(stemNoun));
-  const scopedNonRate = isolateTargetClauses(rawNonRate, targetHints, rateStems);
+  const nonGenericRateStems = new Set([...rateStems].filter(s => !nonFoodWords.has(s)));
+  const servingHints = textMentionsTarget(rawNonRate, candidateHints, nonGenericRateStems)
+    ? new Set([...candidateHints, ...nonGenericRateStems])
+    : undefined;
+  const scopedNonRate = isolateTargetClauses(rawNonRate, servingHints, nonGenericRateStems);
   if (basis?.portionQuote !== undefined && !quoteAppearsIn(basis.portionQuote, scopedNonRate)) return false;
   const singleRate = approx(targetKey.amount, 1) && rateNouns.length > 0;
-  const counts = extractItemCounts(rawNonRate, rateNouns, singleRate, danishClause, targetHints);
+  const counts = extractItemCounts(scopedNonRate, rateNouns, singleRate, danishClause, servingHints);
   if (counts.length !== 1) return false;
   const count = counts[0]!;
   if (basis?.portionQuote !== undefined) {
-    const qCounts = extractItemCounts(basis.portionQuote, rateNouns, singleRate, danishClause, targetHints);
+    const qCounts = extractItemCounts(basis.portionQuote, rateNouns, singleRate, danishClause, servingHints);
     if (qCounts.length !== 1 || !approx(qCounts[0]!, count)) return false;
   }
   if (requested && ((requested.kind !== 'serving' && requested.kind !== 'package') || !approx(requested.count, count))) return false;

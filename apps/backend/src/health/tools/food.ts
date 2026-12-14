@@ -607,9 +607,20 @@ export function healthFoodTool(
             const initialPortion = resolveEffectivePhotoPortion(
               photoTarget.ownerTurns, photoTarget.targetHints, photoTarget.isPendingReply,
             );
-            if (initialPortion.kind === 'uncertain' || initialPortion.kind === 'conflict') {
+            if (initialPortion.kind === 'uncertain') {
               pendingPhotoPortions.delete(pendingKey);
               return needsEstimate;
+            }
+            if (initialPortion.kind === 'conflict') {
+              // Fail closed without vision when any bound turn is uncertain or the conflict is target-independent.
+              // If the conflict only arose from an unresolved brand/flavor qualifier not yet in mealName, let
+              // verified photo product metadata supply finalHints below.
+              const hasBoundUncertainty = photoTarget.ownerTurns.some(turn => hasUncertainPortion(turn.text));
+              const unhinted = resolveEffectivePhotoPortion(photoTarget.ownerTurns, new Set(), photoTarget.isPendingReply);
+              if (hasBoundUncertainty || unhinted.kind === 'uncertain' || unhinted.kind === 'conflict') {
+                pendingPhotoPortions.delete(pendingKey);
+                return needsEstimate;
+              }
             }
             const facts = await readVerifiedPhotoLabel(request, owner, photoTarget.attachment, signal, clock);
             if (!facts) return needsEstimate;

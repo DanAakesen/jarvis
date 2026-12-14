@@ -42,23 +42,29 @@ retain the `daily` namespace.
     package fraction/size and denominator to one consistent source column and dimension, and
     checking any `portionQuote` verbatim against the target-scoped non-rate owner text (never
     Jarvis replies). Core invariant: absence of portion evidence is distinct from present but
-    ambiguous, conflicting, or unbound evidence — an unconsumed sub-unit fraction or conflicting
-    amount returns a mismatch and never silently defaults a single-unit item to 100%. Package
-    capacity descriptions (`It's a 500ml bottle`, `The bottle is 500ml`, `What's in this 1kg
-    skyr?`, `This tub is 1kg, what's in it?`, `I bought 1kg skyr`), container-of-item phrases
-    (`a bowl/pack of biscuits`, `a box of bars`), vague household measures (`a spoonful`, `2 of
-    these`), rate-noun repetition (`Log biscuits, 120 kcal per 2 biscuits`), foreign-meal
-    weights and counts in either order (`200g chicken` / `chicken 200g`, `water (500ml)`, `2
-    eggs` when logging skyr, a shake, or a protein bar) and English prepositional `to` (`to
-    lunch`, `Add to favorites`) never substantiate a consumed quantity. Polite question requests
+    ambiguous, conflicting, or unbound evidence — only positively accepted evidence marks a span
+    consumed, so an unbound or foreign sub-unit fraction (`half of my vanilla/opened 500ml bottle`
+    when the verified product metadata does not match that qualifier) stays unconsumed, returns a
+    conflict (`needs_estimate`), and never silently defaults a single-unit item to 100%. Package
+    capacity descriptions and yes/no capacity questions (`It's a 500ml bottle`, `The bottle is
+    500ml`, `Is this 1kg?`, `Is the tub 1kg?`, `Er bøtten 1kg?`, `What's in this 1kg skyr?`,
+    `This tub is 1kg, what's in it?`, `I bought 1kg skyr`), label serving/package definitions (`A
+    serving is 250g`, `One tub is 1kg`), container-of-item phrases (`a bowl/pack of biscuits`, `a
+    box of bars`), vague household measures (`a spoonful`, `2 of these`), rate-noun repetition
+    (`Log biscuits, 120 kcal per 2 biscuits`), foreign-meal weights and counts in either order or
+    comma-delimited appositives (`200g chicken` / `chicken 200g` / `chicken, 200g`, `water
+    (500ml)`, `2 eggs` when logging skyr, a shake, or a protein bar) and English prepositional or
+    infinitive `to` (`to lunch`, `Add to favorites`, `I had to pack`, `Add to tracker`, `I had to
+    enter this`, `Log to pack`) never substantiate a consumed quantity. Polite question requests
     (`Can you log 250ml of this?`, `Kan du logge 250ml af denne?`), natural tails (`250g
     thanks`, `I had 250g from the tub`, `Jeg fik 250g fra bøtten`, `I drank 250ml this morning,
-    log it`), fractional package phrases with possessives, qualifiers or parentheses (`half of
-    my 500ml bottle`, `halvdelen af min 500ml flaske`, `half a bottle (500ml)`, `half of my 1kg
-    tub`), predicate portion replies to `needs_portion` (`That's 250g`, `Det er 250g`, `My
-    portion is 250g`) and contextual Danish numeric `to` (`Log to proteinbarer, 200 kcal per
-    bar`, `To proteinbarer`, `Log to æg, 70 kcal per æg`, `To bøtter/flasker/dåser`) work
-    without a closed Danish noun list.
+    log it`), fractional package phrases with possessives, verified-product qualifiers or
+    parentheses (`half of my 500ml bottle`, `halvdelen af min 500ml flaske`, `half a bottle
+    (500ml)`, `half of my 1kg tub`), target comma amounts (`skyr, 200g`), predicate portion
+    replies to `needs_portion` (`That's 250g`, `Det er 250g`, `My portion is 250g`) and
+    contextual Danish numeric `to` with Danish clause/prefix or Danish plural unit/rate-stem nouns
+    (`Log to proteinbarer, 200 kcal per bar`, `To proteinbarer`, `Log to æg, 70 kcal per æg`, `To
+    bøtter/flasker/dåser`) work without a closed Danish noun list.
   - **Photo label verification and session binding:** Current and recent fresh owner
     product-label photos (10-minute non-future eligibility window) are verified once through the
     structured [label photo reader](photo-label.ts) (reusing `ImageJsonModel`,
