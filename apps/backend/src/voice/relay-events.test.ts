@@ -951,22 +951,30 @@ describe('GPT-Live authoritative client events', () => {
       }, lease);
       const frames: WindowsBrowserFrame[] = [];
       const tabUrls = new Map<string, string>([[tabId, 'https://www.youtube.com/']]);
+      const scrollSnapshotId = crypto.randomUUID();
+      let scrollInspectCount = 0;
       relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, (frame) => {
         if (frame.kind === 'cancel') return true;
         frames.push(frame);
         if (frame.kind === 'open') tabUrls.set(frame.tabId, frame.url);
         if (frame.kind === 'act') scrolled = true;
+        const isScrollInspect = frame.kind === 'inspect' && frame.tabId === tabId && frames.length > 4;
+        if (isScrollInspect) scrollInspectCount += 1;
         setImmediate(() => relay.broker.windowsBrowser.receipt(
           relay.owner, connection.sessionId, frame.id, frame.tabId, true,
           frame.kind === 'open'
             ? { tabId: frame.tabId }
             : frame.kind === 'act'
-              ? { acted: true, action: 'scroll', beforeScrollY: 0, afterScrollY: 640, scrolled: true }
+              ? { acted: true, action: 'scroll' }
               : {
-                tabId: frame.tabId, snapshotId: crypto.randomUUID(), title: 'Page',
+                tabId: frame.tabId,
+                snapshotId: isScrollInspect && scrollInspectCount === 1 ? scrollSnapshotId : crypto.randomUUID(),
+                title: 'Page',
                 url: tabUrls.get(frame.tabId) ?? 'https://www.youtube.com/',
-                scrollY: scrolled ? 640 : 0, maxScrollY: 2000, viewportHeight: 800,
-                elements: [{ index: 0, role: 'link', name: 'Home', value: '' }],
+                elements: [
+                  { index: 0, role: 'scroll area', name: 'Page', value: scrolled ? 'more above and below' : 'more below' },
+                  { index: 1, role: 'link', name: 'Home', value: '' },
+                ],
               },
         ));
         return true;
@@ -996,14 +1004,18 @@ describe('GPT-Live authoritative client events', () => {
       expect(drFrames[0]).toMatchObject({ kind: 'open', url: 'https://www.dr.dk/', create: true });
       expect(drFrames[0]!.tabId).not.toBe(tabId);
 
-      // 3. "Scroll down on the page" on the still-shared tab -> 1 scroll act + 2 inspects, zero redundant re-share.
+      // 3. "Scroll down on the page" on the still-shared tab -> 1 scroll act on root "Page" scroll area + 2 inspects, zero redundant re-share.
       const beforeScroll = frames.length;
       say(relay, 't58-scroll', 'Scroll down on the page', 600, 720);
       delegate(relay, 'del-t58-scroll', 720);
       await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-scroll'), 'shared-tab voice scroll');
       const scrollFrames = frames.slice(beforeScroll);
       expect(scrollFrames.map(f => f.kind)).toEqual(['inspect', 'act', 'inspect']);
-      expect(scrollFrames[1]).toMatchObject({ kind: 'act', tabId, input: { action: 'scroll', direction: 'down' } });
+      expect(scrollFrames[1]).toMatchObject({
+        kind: 'act',
+        tabId,
+        input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: scrollSnapshotId },
+      });
       expect(inputs).toHaveLength(1);
     }, 20_000);
 

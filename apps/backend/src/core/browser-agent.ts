@@ -18,6 +18,7 @@ import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
 import { defaultSettings, readSettings } from './settings.js';
 import type { RoleModelSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { internalBrowserActionUnavailableMessage } from './windows-browser.js';
 import { isFastPathToolCall } from './tool-origin.js';
 import {
   isJevFailure,
@@ -83,16 +84,6 @@ export interface BrowserSnapshot {
   readonly title: string;
   readonly url: string;
   readonly elements: readonly BrowserElement[];
-  readonly scrollY?: number;
-  readonly maxScrollY?: number;
-  readonly viewportHeight?: number;
-}
-
-export interface BrowserActReceipt {
-  readonly beforeScrollY?: number;
-  readonly afterScrollY?: number;
-  readonly maxScrollY?: number;
-  readonly scrolled?: boolean;
 }
 
 export type BrowserOperation =
@@ -166,7 +157,7 @@ export interface BrowserExecutor {
   openUrl(url: string, signal: AbortSignal): Promise<void>;
   listTabs(signal: AbortSignal): Promise<readonly BrowserTab[]>;
   snapshot(tabId: string, signal: AbortSignal): Promise<BrowserSnapshot>;
-  act(input: BrowserActionInput, signal: AbortSignal): Promise<BrowserActReceipt | void>;
+  act(input: BrowserActionInput, signal: AbortSignal): Promise<void>;
 }
 
 export type BrowserActionInput =
@@ -583,6 +574,35 @@ function readChoice(answer: unknown): { choice: string; confidence: number } | u
   return { choice: answer.choice, confidence: answer.confidence };
 }
 
+type ScrollDirectionHint = 'more below' | 'more above' | 'more above and below';
+
+function isScrollAreaElement(element: Pick<BrowserElement, 'role'>): boolean {
+  return element.role.trim().toLowerCase() === 'scroll area';
+}
+
+function isRootPageScrollArea(element: Pick<BrowserElement, 'role' | 'name'>): boolean {
+  return isScrollAreaElement(element) && element.name.trim().toLowerCase() === 'page';
+}
+
+/** Root page scroll target is reserved as the first indexed element only when explicitly tagged as scroll area "Page". */
+function rootPageScrollArea(elements: readonly BrowserElement[]): BrowserElement | undefined {
+  const first = elements[0];
+  return first && isRootPageScrollArea(first) ? first : undefined;
+}
+
+function scrollDirectionHint(value: string): ScrollDirectionHint | undefined {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'more below' || normalized === 'more above' || normalized === 'more above and below') {
+    return normalized;
+  }
+  return undefined;
+}
+
+function scrollDirectionAllowed(hint: ScrollDirectionHint | undefined, direction: 'up' | 'down'): boolean {
+  if (!hint || hint === 'more above and below') return true;
+  return direction === 'down' ? hint === 'more below' : hint === 'more above';
+}
+
 function createJevQuestions(
   elements: readonly BrowserElement[],
   selectionValues: readonly string[],
@@ -590,13 +610,41 @@ function createJevQuestions(
   focusedTextValues: readonly string[],
   internalBrowser?: { readonly shared: boolean },
 ): Record<string, unknown> {
-  const elementChoices = Object.fromEntries([
+  const nonScrollElements = elements.filter((element) => !isScrollAreaElement(element));
+  const scrollAreaElements = elements.filter(isScrollAreaElement);
+  const nonScrollChoices = Object.fromEntries([
     ['none', 'No suitable observed element.'],
-    ...elements.map(({ index, role, name }) => [
+    ...nonScrollElements.map(({ index, role, name }) => [
       `element_${index}`,
       `${role} named "${name}". Choose only an element that matches the requested action.`,
     ]),
   ]);
+  const scrollChoices = scrollAreaElements.length > 0
+    ? Object.fromEntries([
+      ['none', 'No specific scroll area chosen; scrolls the "Page" scroll area only if one is listed.'],
+      ...scrollAreaElements.map(({ index, name, value }) => {
+        const hint = scrollDirectionHint(value);
+        const hintText = hint ? ` (${hint})` : '';
+        const scope = isRootPageScrollArea({ role: 'scroll area', name })
+          ? 'Native page-only scroll target.'
+          : 'Inner scroll-only region.';
+        return [
+          `element_${index}`,
+          `scroll area named "${name}"${hintText}. ${scope} Scroll only — never click, type, select, or wait on it.`,
+        ];
+      }),
+    ])
+    : Object.fromEntries([
+      ['none', 'No specific observed element; scroll the page itself.'],
+      ...elements.map(({ index, role, name }) => [
+        `element_${index}`,
+        `${role} named "${name}". Choose only an element that matches the requested action.`,
+      ]),
+    ]);
+  const canScrollUpHint = scrollAreaElements.length === 0 ||
+    scrollAreaElements.some((element) => scrollDirectionAllowed(scrollDirectionHint(element.value), 'up'));
+  const canScrollDownHint = scrollAreaElements.length === 0 ||
+    scrollAreaElements.some((element) => scrollDirectionAllowed(scrollDirectionHint(element.value), 'down'));
   const selectionChoices = Object.fromEntries([
     ['none', 'No quoted selection value is available.'],
     ...selectionValues.map((value, index) => [`selection_${index}`, `Select the exact user-provided value "${value}".`]),
@@ -629,18 +677,32 @@ function createJevQuestions(
         select: internalBrowser && !internalBrowser.shared
           ? 'Unavailable in an unshared internal browser tab.'
           : 'Choose a quoted option in a matching observed control.',
-        scroll_up: 'Scroll upward on the page or a matching observed element.',
-        scroll_down: 'Scroll downward on the page or a matching observed element.',
+        scroll_up: scrollAreaElements.length > 0
+          ? canScrollUpHint
+            ? 'Scroll upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below").'
+            : 'Scroll upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.'
+          : 'Scroll upward on the page or a matching observed element.',
+        scroll_down: scrollAreaElements.length > 0
+          ? canScrollDownHint
+            ? 'Scroll downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below").'
+            : 'Scroll downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.'
+          : 'Scroll downward on the page or a matching observed element.',
         wait: 'Wait briefly for a page change.',
         done: 'The requested goal appears complete.',
         blocked: 'The goal is unsafe, ambiguous, or cannot be performed.',
       },
     },
-    target_click: { type: 'choice', instructions: 'Choose the observed target for click, or none.', criteria: elementChoices },
-    target_type: { type: 'choice', instructions: 'Choose the observed target for type, or none.', criteria: elementChoices },
-    target_select: { type: 'choice', instructions: 'Choose the observed target for select, or none.', criteria: elementChoices },
-    target_scroll: { type: 'choice', instructions: 'Choose a specific observed element to scroll, or none to scroll the page itself.', criteria: elementChoices },
-    target_wait: { type: 'choice', instructions: 'Choose an observed target for wait, or none.', criteria: elementChoices },
+    target_click: { type: 'choice', instructions: 'Choose the observed target for click (never a scroll area), or none.', criteria: nonScrollChoices },
+    target_type: { type: 'choice', instructions: 'Choose the observed target for type (never a scroll area), or none.', criteria: nonScrollChoices },
+    target_select: { type: 'choice', instructions: 'Choose the observed target for select (never a scroll area), or none.', criteria: nonScrollChoices },
+    target_scroll: {
+      type: 'choice',
+      instructions: scrollAreaElements.length > 0
+        ? 'Choose the matching observed scroll area (use "Page" for page-level scrolling, or a named inner scroll area for a panel/list), honoring its direction hint, or none.'
+        : 'Choose a specific observed element to scroll, or none to scroll the page itself.',
+      criteria: scrollChoices,
+    },
+    target_wait: { type: 'choice', instructions: 'Choose an observed target for wait (never a scroll area), or none.', criteria: nonScrollChoices },
     selection_value: { type: 'choice', instructions: 'Choose the exact quoted user-provided value to select, or none.', criteria: selectionChoices },
     key_sequence: {
       type: 'choice',
@@ -807,7 +869,11 @@ export function createJevBrowserPlanner(
       }
       const targetMatch = /^element_(\d{1,3})$/u.exec(target.choice);
       const targetIndex = targetMatch ? Number(targetMatch[1]) : -1;
-      if (!input.snapshot.elements.some((element) => element.index === targetIndex)) {
+      const targetElement = input.snapshot.elements.find((element) => element.index === targetIndex);
+      if (!targetElement) {
+        return { failure: 'invalid_answer' };
+      }
+      if (selectedOperation !== 'scroll_up' && selectedOperation !== 'scroll_down' && isScrollAreaElement(targetElement)) {
         return { failure: 'invalid_answer' };
       }
 
@@ -1052,40 +1118,13 @@ export function createFoundryBrowserTextModel(
   };
 }
 
-function validOptionalScrollMetric(value: unknown): boolean {
-  return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 10_000_000);
-}
-
 function validateSnapshot(value: unknown, tabId: string): value is BrowserSnapshot {
   return isRecord(value) && value.tabId === tabId &&
     typeof value.snapshotId === 'string' && typeof value.title === 'string' &&
     typeof value.url === 'string' && Array.isArray(value.elements) && value.elements.length <= 100 &&
-    validOptionalScrollMetric(value.scrollY) &&
-    validOptionalScrollMetric(value.maxScrollY) &&
-    validOptionalScrollMetric(value.viewportHeight) &&
     value.elements.every((element, index) => isRecord(element) &&
       element.index === index && typeof element.role === 'string' &&
       typeof element.name === 'string' && typeof element.value === 'string');
-}
-
-function parseScrollReceipt(value: unknown): BrowserActReceipt | undefined {
-  if (!isRecord(value)) return undefined;
-  const beforeScrollY = typeof value.beforeScrollY === 'number' && Number.isFinite(value.beforeScrollY) && value.beforeScrollY >= 0
-    ? value.beforeScrollY : undefined;
-  const afterScrollY = typeof value.afterScrollY === 'number' && Number.isFinite(value.afterScrollY) && value.afterScrollY >= 0
-    ? value.afterScrollY : undefined;
-  const maxScrollY = typeof value.maxScrollY === 'number' && Number.isFinite(value.maxScrollY) && value.maxScrollY >= 0
-    ? value.maxScrollY : undefined;
-  const scrolled = typeof value.scrolled === 'boolean' ? value.scrolled : undefined;
-  if (beforeScrollY === undefined && afterScrollY === undefined && maxScrollY === undefined && scrolled === undefined) {
-    return undefined;
-  }
-  return {
-    ...(beforeScrollY === undefined ? {} : { beforeScrollY }),
-    ...(afterScrollY === undefined ? {} : { afterScrollY }),
-    ...(maxScrollY === undefined ? {} : { maxScrollY }),
-    ...(scrolled === undefined ? {} : { scrolled }),
-  };
 }
 
 function validateTabs(value: unknown): value is { tabs: BrowserTab[]; nextOffset: number | null } {
@@ -1176,25 +1215,56 @@ function elementsDiffer(before: readonly BrowserElement[], after: readonly Brows
   return false;
 }
 
-/** Recognizes a single directional scroll goal ("Scroll down on the page", "Rul op") with no second clause. */
-function singleDirectionalScrollGoal(goal: string): 'up' | 'down' | undefined {
+const singleNamedScrollPattern = new RegExp([
+  '^(?:(?:scroll|page)\\s+(?<dir>down|up)(?:\\s+(?:a\\s+(?:bit|little|little\\s+bit|notch)|further|more))?',
+  '\\s+(?:in|on)\\s+(?:the\\s+|this\\s+)?(?<region>.+?)(?:\\s+(?:for\\s+me|please|now))*|',
+  '(?:rul|scroll)\\s+(?<dirDa>ned|nedad|op|opad)(?:\\s+(?:lidt|mere|videre))?',
+  '\\s+(?:i|på)\\s+(?:den\\s+|det\\s+)?(?<regionDa>.+?)(?:\\s+(?:for\\s+mig|venligst|tak|nu|lige))*)$',
+].join(''), 'iu');
+
+/** Recognizes a single directional scroll goal ("Scroll down on the page", "Scroll down in Comments", "Rul op") with no second clause. */
+function matchesSingleScrollGoal(goal: string, direction: 'up' | 'down', target?: BrowserElement): boolean {
   const trimmed = goal.trim();
-  if (!trimmed || trimmed.length > 160 || /[\r\n]/u.test(trimmed)) return undefined;
+  if (!trimmed || trimmed.length > 160 || /[\r\n]/u.test(trimmed)) return false;
   const cleaned = trimmed
     .replace(spokenHesitationPattern, ' ')
     .replace(/\s+/gu, ' ')
     .replace(spokenActionLeadPattern, '')
     .replace(/(?<![.!?])[.!?]$/u, '')
     .trim();
-  if (!cleaned || multiClauseSeparatorPattern.test(cleaned)) return undefined;
-  const match = singleScrollPattern.exec(cleaned);
-  if (!match?.groups) return undefined;
-  const dir = match.groups.dir?.toLowerCase();
-  if (dir === 'up' || dir === 'down') return dir;
-  const dirDa = match.groups.dirDa?.toLowerCase();
-  if (dirDa === 'op' || dirDa === 'opad') return 'up';
-  if (dirDa === 'ned' || dirDa === 'nedad') return 'down';
-  return undefined;
+  if (!cleaned || multiClauseSeparatorPattern.test(cleaned)) return false;
+  const pageMatch = singleScrollPattern.exec(cleaned);
+  if (pageMatch?.groups) {
+    const dir = pageMatch.groups.dir?.toLowerCase();
+    const dirDa = pageMatch.groups.dirDa?.toLowerCase();
+    const parsed = dir === 'up' || dir === 'down'
+      ? dir
+      : dirDa === 'op' || dirDa === 'opad'
+        ? 'up'
+        : dirDa === 'ned' || dirDa === 'nedad'
+          ? 'down'
+          : undefined;
+    if (parsed === direction) return true;
+  }
+  if (!target || !isScrollAreaElement(target) || isRootPageScrollArea(target)) return false;
+  const namedMatch = singleNamedScrollPattern.exec(cleaned);
+  if (!namedMatch?.groups) return false;
+  const dir = namedMatch.groups.dir?.toLowerCase();
+  const dirDa = namedMatch.groups.dirDa?.toLowerCase();
+  const parsed = dir === 'up' || dir === 'down'
+    ? dir
+    : dirDa === 'op' || dirDa === 'opad'
+      ? 'up'
+      : dirDa === 'ned' || dirDa === 'nedad'
+        ? 'down'
+        : undefined;
+  if (parsed !== direction) return false;
+  const rawRegion = namedMatch.groups.region ?? namedMatch.groups.regionDa ?? '';
+  const region = normalizeControlName(rawRegion)
+    .replace(/\s+(?:scroll\s+area|panel|pane|area|section|region|list|feed|box|container|omr[åa]de|sektion|liste)$/u, '')
+    .trim();
+  const targetName = normalizeControlName(target.name);
+  return region.length > 0 && targetName.length > 0 && region === targetName;
 }
 
 /** True when a single-clause click goal names the exact observed control being clicked (e.g. "Click Tillad alle"). */
@@ -1408,7 +1478,6 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
             { outcomeUnknown: true },
           );
         }
-        return parseScrollReceipt(result);
       },
     };
   }
@@ -1456,7 +1525,6 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
           { outcomeUnknown: true },
         );
       }
-      return parseScrollReceipt(result);
     },
   };
 }
@@ -1873,6 +1941,7 @@ export function createBrowserAgent(
       const actionLabel = operationLabel(decision);
       let targetLabel: string | undefined;
       let clickedTarget: BrowserElement | undefined;
+      let scrollTarget: BrowserElement | undefined;
       let action: BrowserActionInput;
       if (decision.operation === 'keys') {
         if (internalOrigin) {
@@ -1910,18 +1979,59 @@ export function createBrowserAgent(
         if (decision.targetIndex !== undefined) {
           const target = snapshot.elements.find(({ index }) => index === decision.targetIndex);
           if (!target) throw new ToolRefusal('The selected browser element is no longer in the current page snapshot.');
+          scrollTarget = target;
           targetLabel = `${cleanDisplay(target.role)} "${cleanDisplay(target.name)}"`;
+          if (isScrollAreaElement(target)) {
+            const hint = scrollDirectionHint(target.value);
+            if (!scrollDirectionAllowed(hint, direction)) {
+              const edge = direction === 'down' ? 'bottom' : 'top';
+              return {
+                tabId: tab.id,
+                step,
+                operation: decision.operation,
+                target: targetLabel,
+                completed: true,
+                outcome: 'not_completed',
+                observed: formatObservedSnapshot(snapshot),
+                detail: `${targetLabel} in ${browserTargetFor().phrase} is already at the ${edge} (${hint}); nothing was scrolled.`,
+              };
+            }
+          }
           if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
           action = { ...snapshotAction(snapshot, tab.id, target.index, 'scroll'), direction };
         } else if (internalOrigin) {
-          targetLabel = 'page';
-          if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
-          action = { tabId: tab.id, snapshotId: snapshot.snapshotId, action: 'scroll', direction };
+          const rootScroll = rootPageScrollArea(snapshot.elements);
+          if (rootScroll) {
+            scrollTarget = rootScroll;
+            targetLabel = `${cleanDisplay(rootScroll.role)} "${cleanDisplay(rootScroll.name)}"`;
+            const hint = scrollDirectionHint(rootScroll.value);
+            if (!scrollDirectionAllowed(hint, direction)) {
+              const edge = direction === 'down' ? 'bottom' : 'top';
+              return {
+                tabId: tab.id,
+                step,
+                operation: decision.operation,
+                target: targetLabel,
+                completed: true,
+                outcome: 'not_completed',
+                observed: formatObservedSnapshot(snapshot),
+                detail: `${targetLabel} in ${browserTargetFor().phrase} is already at the ${edge} (${hint}); nothing was scrolled.`,
+              };
+            }
+            if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
+            action = { ...snapshotAction(snapshot, tab.id, rootScroll.index, 'scroll'), direction };
+          } else {
+            // Never infer an arbitrary first element is the root scroll area; send page-level scroll without elementIndex.
+            targetLabel = 'page';
+            if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
+            action = { tabId: tab.id, snapshotId: snapshot.snapshotId, action: 'scroll', direction };
+          }
         } else {
           const fallback = snapshot.elements[0];
           if (!fallback) {
             throw new ToolRefusal('Jev did not select an observed browser element. Please clarify the goal.');
           }
+          scrollTarget = fallback;
           targetLabel = 'page';
           if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
           action = { ...snapshotAction(snapshot, tab.id, fallback.index, 'scroll'), direction };
@@ -1932,6 +2042,9 @@ export function createBrowserAgent(
         }
         const target = snapshot.elements.find(({ index }) => index === decision.targetIndex);
         if (!target) throw new ToolRefusal('The selected browser element is no longer in the current page snapshot.');
+        if (isScrollAreaElement(target)) {
+          throw new ToolRefusal('A scroll area can only be scrolled; click, type, select, and wait are not allowed on it.');
+        }
         targetLabel = `${cleanDisplay(target.role)} "${cleanDisplay(target.name)}"`;
         if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
 
@@ -1987,7 +2100,27 @@ export function createBrowserAgent(
         runtime.state.progress.phase = 'acting';
         if (!signal.aborted) runtime.state.progress.inFlight = 'act';
       }
-      const actReceipt = await executor.act(action, signal);
+      try {
+        await executor.act(action, signal);
+      } catch (error) {
+        if (internalOrigin && (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') &&
+            error instanceof ToolRefusal && error.message === internalBrowserActionUnavailableMessage) {
+          if (runtime?.state) runtime.state.progress.inFlight = undefined;
+          const direction = decision.operation === 'scroll_up' ? 'up' : 'down';
+          const edge = direction === 'down' ? 'bottom' : 'top';
+          return {
+            tabId: tab.id,
+            step,
+            operation: decision.operation,
+            ...(targetLabel ? { target: targetLabel } : {}),
+            completed: true,
+            outcome: 'not_completed',
+            observed: formatObservedSnapshot(snapshot),
+            detail: `Could not scroll ${direction} on ${targetLabel ?? 'the page'} in ${browserTargetFor().phrase} because it is already at the ${edge} or not scrollable. Sharing is unchanged and nothing was scrolled.`,
+          };
+        }
+        throw error;
+      }
       if (runtime?.state) {
         runtime.state.progress.inFlight = undefined;
         runtime.state.acted = true;
@@ -1997,41 +2130,19 @@ export function createBrowserAgent(
       if (runtime?.state && !runtime.state.progress.navigatedUrl && runtime.previousActions.length === 0) {
         if (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') {
           const direction = decision.operation === 'scroll_up' ? 'up' : 'down';
-          if (singleDirectionalScrollGoal(input.goal) === direction) {
+          if (matchesSingleScrollGoal(input.goal, direction, scrollTarget)) {
             runtime.state.progress.phase = 'reading';
             const postSnapshot = await executor.snapshot(tab.id, signal);
             refuseGmailComputerAccess(postSnapshot.url, postSnapshot.title);
             runtime.state.lastSnapshot = postSnapshot;
             const observed = formatObservedSnapshot(postSnapshot);
-            const beforeY = actReceipt?.beforeScrollY ?? snapshot.scrollY;
-            const afterY = actReceipt?.afterScrollY ?? postSnapshot.scrollY;
             const targetField = targetLabel ? { target: targetLabel } : {};
-            if (beforeY !== undefined && afterY !== undefined) {
-              const moved = direction === 'down' ? afterY > beforeY : afterY < beforeY;
-              return moved
-                ? {
-                  tabId: tab.id, step, operation: decision.operation, ...targetField,
-                  completed: true, outcome: 'completed', verification: 'verified', observed,
-                  detail: `Scrolled ${direction} in ${surfacePhrase} and verified the scroll position changed.`,
-                }
-                : {
-                  tabId: tab.id, step, operation: decision.operation, ...targetField,
-                  completed: true, outcome: 'not_completed', observed,
-                  detail: `Sent one scroll ${direction} command in ${surfacePhrase}, but the page scroll position did not move (it may already be at the ${direction === 'down' ? 'bottom' : 'top'} or inside a separate scrollable area). I did not scroll again.`,
-                };
-            }
-            if (actReceipt?.scrolled === true) {
+            if (internalOrigin && scrollTarget && isScrollAreaElement(scrollTarget)) {
+              // Confirmed Windows client contract: acted:true + action:"scroll" is returned only after >= 1px movement.
               return {
                 tabId: tab.id, step, operation: decision.operation, ...targetField,
                 completed: true, outcome: 'completed', verification: 'verified', observed,
-                detail: `Scrolled ${direction} in ${surfacePhrase} and the browser confirmed movement.`,
-              };
-            }
-            if (actReceipt?.scrolled === false) {
-              return {
-                tabId: tab.id, step, operation: decision.operation, ...targetField,
-                completed: true, outcome: 'not_completed', observed,
-                detail: `Sent one scroll ${direction} command in ${surfacePhrase}, but the page did not move (it may already be at the ${direction === 'down' ? 'bottom' : 'top'}). I did not scroll again.`,
+                detail: `Scrolled ${direction} on ${targetLabel} in ${surfacePhrase} and confirmed movement.`,
               };
             }
             if (postSnapshot.url !== snapshot.url || elementsDiffer(snapshot.elements, postSnapshot.elements)) {
@@ -2044,7 +2155,7 @@ export function createBrowserAgent(
             return {
               tabId: tab.id, step, operation: decision.operation, ...targetField,
               completed: true, outcome: 'unverified', observed,
-              detail: `Sent one scroll ${direction} command in ${surfacePhrase} and the browser confirmed it, but this client snapshot does not report scroll position so movement could not be independently verified. I did not scroll again.`,
+              detail: `Sent one scroll ${direction} command in ${surfacePhrase} and the browser confirmed it, but this client snapshot does not report a scroll area so movement could not be independently verified. I did not scroll again.`,
             };
           }
         } else if (decision.operation === 'click' && clickedTarget && matchesSingleNamedClickGoal(input.goal, clickedTarget)) {

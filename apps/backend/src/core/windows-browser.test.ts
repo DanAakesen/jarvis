@@ -2859,36 +2859,54 @@ describe('the real Windows Chat turn for a web destination', () => {
       .rejects.toThrow(/not shared/iu);
     expect(cookieOps.filter((op) => op.kind === 'act')).toHaveLength(0);
 
-    // 5. Single directional scroll ("Scroll down on the page" / "Rul ned") on a shared tab.
-    const runScrollCase = async (mode: 'moved' | 'boundary' | 'no_telemetry' | 'revoked') => {
+    // 5. Confirmed scroll area contract (root "Page", inner scroll areas, direction hints, action_unavailable, non-scroll refusal, legacy absence).
+    const runScrollCase = async (options: {
+      goal: string;
+      elements: Array<{ index: number; role: string; name: string; value: string }>;
+      decision: { operation: 'scroll_down' | 'scroll_up' | 'click'; targetIndex?: number; confidence: number };
+      actOutcome?: 'ok' | 'action_unavailable' | 'sharing_ended';
+    }) => {
       const sTab = 'web-' + randomUUID();
       const sGrant = randomUUID();
       const sOrigin = { ownerId: config.auth.ownerObjectId, clientId: randomUUID(), surface: 'browser' as const, tabId: sTab };
       const sOps: WindowsBrowserRequest[] = [];
-      let scrolled = false;
+      const firstSnapshotId = randomUUID();
+      let inspectCount = 0;
+      const channel = new WindowsBrowserChannel();
+      channel.connect(config.auth.ownerObjectId, sOrigin.clientId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        sOps.push(frame);
+        setImmediate(() => {
+          if (frame.kind === 'act') {
+            if (options.actOutcome === 'action_unavailable') {
+              channel.receipt(config.auth.ownerObjectId, sOrigin.clientId, frame.id, frame.tabId, false, { reason: 'action_unavailable' });
+              return;
+            }
+            if (options.actOutcome === 'sharing_ended') {
+              channel.receipt(config.auth.ownerObjectId, sOrigin.clientId, frame.id, frame.tabId, false, { reason: 'sharing_ended' });
+              return;
+            }
+            channel.receipt(config.auth.ownerObjectId, sOrigin.clientId, frame.id, frame.tabId, true, { acted: true, action: 'scroll' });
+            return;
+          }
+          inspectCount += 1;
+          channel.receipt(config.auth.ownerObjectId, sOrigin.clientId, frame.id, frame.tabId, true, {
+            tabId: sTab,
+            snapshotId: inspectCount === 1 ? firstSnapshotId : randomUUID(),
+            title: 'DR',
+            url: 'https://www.dr.dk/',
+            elements: options.elements,
+          });
+        });
+        return true;
+      });
       const sReq = {
         principal: { objectId: config.auth.ownerObjectId },
         server: {
           ownerObjectId: config.auth.ownerObjectId,
           workspaceCommands: {
-            requestWindowsBrowser: async (_o: unknown, op: WindowsBrowserRequest) => {
-              sOps.push(op);
-              if (mode === 'revoked') throw new ToolRefusal('The shared tab permission was revoked.');
-              if (op.kind === 'act') {
-                scrolled = true;
-                return mode === 'moved'
-                  ? { acted: true, action: 'scroll', beforeScrollY: 0, afterScrollY: 640, maxScrollY: 2000, scrolled: true }
-                  : mode === 'boundary'
-                    ? { acted: true, action: 'scroll', beforeScrollY: 2000, afterScrollY: 2000, maxScrollY: 2000, scrolled: false }
-                    : { acted: true, action: 'scroll' };
-              }
-              return {
-                tabId: sTab, snapshotId: randomUUID(), title: 'DR', url: 'https://www.dr.dk/',
-                ...(mode === 'moved' ? { scrollY: scrolled ? 640 : 0, maxScrollY: 2000, viewportHeight: 800 } : {}),
-                ...(mode === 'boundary' ? { scrollY: 2000, maxScrollY: 2000, viewportHeight: 800 } : {}),
-                elements: [{ index: 0, role: 'link', name: 'Nyheder', value: '' }],
-              };
-            },
+            requestWindowsBrowser: (o: typeof sOrigin, op: WindowsBrowserRequest, signal: AbortSignal) =>
+              channel.request(o.ownerId, o.clientId, op, signal, sGrant),
             execute: async () => undefined,
           },
           jarvisTools: { get: vi.fn() },
@@ -2899,29 +2917,227 @@ describe('the real Windows Chat turn for a web destination', () => {
         log: { info: vi.fn(), warn: vi.fn() },
       } as unknown as FastifyRequest;
       const scrollAgent = createBrowserAgent(
-        { decide: async () => ({ operation: 'scroll_down', confidence: 0.95 }) },
+        { decide: async () => options.decision },
         { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
       );
       const run = () => windowsTurn.run(sOrigin, () =>
-        scrollAgent.runSharedTask({ goal: mode === 'boundary' ? 'Rul ned på siden' : 'Scroll down on the page', screenDescription: 'DR' }, sReq, new AbortController().signal));
-      return { run, sOps };
+        scrollAgent.runSharedTask({ goal: options.goal, screenDescription: 'DR' }, sReq, new AbortController().signal));
+      return { run, sOps, firstSnapshotId, channel, sOrigin, sTab, sGrant };
     };
 
-    const moved = await runScrollCase('moved');
-    await expect(moved.run()).resolves.toMatchObject({ status: 'completed', acted: true, steps: 1 });
-    expect(moved.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
-    expect(moved.sOps[1]).toMatchObject({ kind: 'act', input: { action: 'scroll', direction: 'down' } });
+    // 5a. Root "Page" scroll area at index 0 (ordinary index, same snapshotId), existing acted:true receipt confirms >=1px movement.
+    const rootScroll = await runScrollCase({
+      goal: 'Scroll down on the page',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95 },
+    });
+    await expect(rootScroll.run()).resolves.toMatchObject({ status: 'completed', acted: true, steps: 1 });
+    expect(rootScroll.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(rootScroll.sOps[1]).toMatchObject({
+      kind: 'act',
+      input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: rootScroll.firstSnapshotId },
+    });
 
-    const boundary = await runScrollCase('boundary');
-    await expect(boundary.run()).resolves.toMatchObject({ status: 'not_completed', acted: true, steps: 1 });
-    expect(boundary.sOps.filter((op) => op.kind === 'act')).toHaveLength(1);
+    // 5b. Named inner scroll region ("Comments") uses its own index & same snapshotId.
+    const innerScroll = await runScrollCase({
+      goal: 'Scroll down in Comments',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'scroll area', name: 'Comments', value: 'more above and below' },
+        { index: 2, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'scroll_down', targetIndex: 1, confidence: 0.94 },
+    });
+    await expect(innerScroll.run()).resolves.toMatchObject({ status: 'completed', acted: true, steps: 1 });
+    expect(innerScroll.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(innerScroll.sOps[1]).toMatchObject({
+      kind: 'act',
+      input: { action: 'scroll', direction: 'down', elementIndex: 1, snapshotId: innerScroll.firstSnapshotId },
+    });
 
-    const noTelemetry = await runScrollCase('no_telemetry');
-    await expect(noTelemetry.run()).resolves.toMatchObject({ status: 'unverified', acted: true, steps: 1 });
-    expect(noTelemetry.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    // 5c. Direction hint prevents impossible move ("more above" blocks scroll_down; "more below" blocks scroll_up) with 0 act calls.
+    const hintBlockedDown = await runScrollCase({
+      goal: 'Rul ned på siden',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more above' },
+        { index: 1, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95 },
+    });
+    await expect(hintBlockedDown.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
+    expect(hintBlockedDown.sOps.map((op) => op.kind)).toEqual(['inspect']);
 
-    const revoked = await runScrollCase('revoked');
-    await expect(revoked.run()).rejects.toThrow(/revoked/iu);
-    expect(revoked.sOps.filter((op) => op.kind === 'act')).toHaveLength(0);
+    const hintBlockedUp = await runScrollCase({
+      goal: 'Scroll up on the page',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'scroll_up', confidence: 0.95 },
+    });
+    await expect(hintBlockedUp.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
+    expect(hintBlockedUp.sOps.map((op) => op.kind)).toEqual(['inspect']);
+
+    // 5d. Edge action_unavailable returns not_completed (acted: false) and is NEVER treated as share revocation.
+    const edgeUnavailable = await runScrollCase({
+      goal: 'Scroll down on the page',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95 },
+      actOutcome: 'action_unavailable',
+    });
+    await expect(edgeUnavailable.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
+    expect(edgeUnavailable.sOps.map((op) => op.kind)).toEqual(['inspect', 'act']);
+
+    // 5e. True sharing_ended stays a ToolRefusal (share revocation boundary preserved).
+    const revoked = await runScrollCase({
+      goal: 'Scroll down on the page',
+      elements: [{ index: 0, role: 'scroll area', name: 'Page', value: 'more below' }],
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95 },
+      actOutcome: 'sharing_ended',
+    });
+    await expect(revoked.run()).rejects.toThrow(/Sharing ended/iu);
+
+    // 5f. Non-scroll actions on a scroll area are refused server-side with 0 act calls.
+    const clickScrollArea = await runScrollCase({
+      goal: 'Click Page',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'click', targetIndex: 0, confidence: 0.95 },
+    });
+    await expect(clickScrollArea.run()).rejects.toThrow(/scroll area can only be scrolled/iu);
+    expect(clickScrollArea.sOps.filter((op) => op.kind === 'act')).toHaveLength(0);
+
+    // 5g. Never infer first arbitrary element is root: legacy snapshot (link at index 0) and locked-root inner region (Comments at index 0) send no elementIndex.
+    const legacyScroll = await runScrollCase({
+      goal: 'Scroll down on the page',
+      elements: [{ index: 0, role: 'link', name: 'Nyheder', value: '' }],
+      decision: { operation: 'scroll_down', confidence: 0.95 },
+    });
+    await expect(legacyScroll.run()).resolves.toMatchObject({ status: 'unverified', acted: true, steps: 1 });
+    expect(legacyScroll.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(legacyScroll.sOps[1]).toMatchObject({ kind: 'act', input: { action: 'scroll', direction: 'down' } });
+    expect((legacyScroll.sOps[1] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('elementIndex');
+
+    const lockedRoot = await runScrollCase({
+      goal: 'Scroll down on the page',
+      elements: [{ index: 0, role: 'scroll area', name: 'Comments', value: 'more below' }],
+      decision: { operation: 'scroll_down', confidence: 0.95 },
+      actOutcome: 'action_unavailable',
+    });
+    await expect(lockedRoot.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
+    expect((lockedRoot.sOps[1] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('elementIndex');
+
+    // 5h. Direct Chat Decision fast path (POST /conversation/sessions/:id/turns) executes root "Page" scroll area directly and passes fastPathNote to PI.
+    const directScrollOps: WindowsBrowserRequest[] = [];
+    const directSnapshotId = randomUUID();
+    let directInspects = 0;
+    const directTab = 'web-' + randomUUID();
+    const directGrant = randomUUID();
+    const directOwner = config.auth.ownerObjectId;
+    const directLogger = createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
+      write(_chunk, _encoding, done) { done(); },
+    }));
+    const directPiInputs: ConversationAgentInput[] = [];
+    const directPiAgent: ConversationAgent = {
+      async *stream(input) {
+        directPiInputs.push(input);
+        yield 'Scrolled down.';
+      },
+    };
+    const directApp = buildApp(config, directLogger, {
+      modules: [
+        createConversationModule(),
+        createBrowserAgentModule(createBrowserAgent(
+          { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.96 }) },
+          { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+        )),
+      ],
+      auth: async () => ({ objectId: directOwner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      conversationStore: {
+        getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        addMessage: async (m: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => ({ id: 'm-' + randomUUID(), ...m, at: new Date() }),
+        getDanMessagesAfter: async () => [],
+        readRecentUserMessages: async () => [],
+      } as unknown as ConversationStore,
+      piAgent: directPiAgent,
+      reflexClassifier: {
+        classify: async (_text, targets) => ({
+          addressed: true,
+          intent: 'action',
+          confidence: 0.95,
+          needsConfirmation: false,
+          wholeRequest: true,
+          target: targets.find(({ tool }) => tool.name === 'browser_do') ?? null,
+        }),
+      },
+      toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+    });
+    apps.push(directApp);
+    const directLease = randomUUID();
+    const directConn: { sessionId: string } = directApp.workspaceCommands.connect(directOwner, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        setImmediate(() => directApp.workspaceCommands.acknowledge(directOwner, directConn.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, directLease);
+    directApp.workspaceCommands.updateSnapshot(directOwner, directConn.sessionId, {
+      device: { kind: 'desktop' }, windows: [{ viewId: directTab, title: 'DR' }], contextPanelOpen: false,
+    } as WorkspaceSnapshot, directLease);
+    directApp.workspaceCommands.windowsBrowser.connect(directOwner, directConn.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      directScrollOps.push(frame);
+      setImmediate(() => {
+        if (frame.kind === 'act') {
+          directApp.workspaceCommands.windowsBrowser.receipt(
+            directOwner, directConn.sessionId, frame.id, frame.tabId, true,
+            { acted: true, action: 'scroll' },
+          );
+          return;
+        }
+        directInspects += 1;
+        directApp.workspaceCommands.windowsBrowser.receipt(
+          directOwner, directConn.sessionId, frame.id, frame.tabId, true,
+          {
+            tabId: directTab,
+            snapshotId: directInspects === 1 ? directSnapshotId : randomUUID(),
+            title: 'DR',
+            url: 'https://www.dr.dk/',
+            elements: [
+              { index: 0, role: 'scroll area', name: 'Page', value: directInspects === 1 ? 'more below' : 'more above and below' },
+              { index: 1, role: 'link', name: 'Nyheder', value: '' },
+            ],
+          },
+        );
+      });
+      return true;
+    });
+    const res = await directApp.inject({
+      method: 'POST',
+      url: '/conversation/sessions/758/turns',
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+      payload: {
+        text: 'Scroll down on the page',
+        windowsOrigin: { sessionId: directConn.sessionId, surface: 'browser', tabId: directTab },
+        sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: directTab, grant: directGrant } },
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(directScrollOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(directScrollOps[1]).toMatchObject({
+      kind: 'act',
+      tabId: directTab,
+      input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: directSnapshotId },
+    });
+    expect(directPiInputs).toHaveLength(1);
+    expect(directPiInputs[0]?.fastPathNote).toContain('Already acted on for this message by the fast decision path');
+    expect(directPiInputs[0]?.fastPathNote).toContain('(ok): Completed the browser task in the shared internal browser tab.');
   });
 });
