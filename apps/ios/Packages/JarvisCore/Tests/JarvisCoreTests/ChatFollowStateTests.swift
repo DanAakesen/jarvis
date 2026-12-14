@@ -599,6 +599,7 @@ final class ChatFollowStateTests: XCTestCase {
         }
 
         // Physical resting bottom: visibleRect.maxY == contentHeight + bottomInset -> offsetY == 3000 + 210 - 874 == 2336.
+        let initialEmpty = insetViewport(offsetY: -110, contentHeight: 0)
         let restingBottom = insetViewport(offsetY: 2_336)
         XCTAssertEqual(restingBottom.top, 0, accuracy: 0.001)
         XCTAssertEqual(restingBottom.bottom, 2_446, accuracy: 0.001)
@@ -607,7 +608,9 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertTrue(restingBottom.isAtBottom)
 
         var state = ChatFollowState()
-        XCTAssertFalse(state.viewportChanged(from: nil, to: restingBottom))
+        XCTAssertFalse(state.viewportChanged(from: initialEmpty, to: restingBottom))
+        XCTAssertEqual(state.lastViewport, restingBottom)
+        XCTAssertTrue(state.isFollowing)
         XCTAssertFalse(state.shouldShowJumpToLatest)
 
         // User scrolls up to read history -> arrow appears and follow pauses.
@@ -643,6 +646,15 @@ final class ChatFollowStateTests: XCTestCase {
 
     func testInsetScrollGeometryShortListStaysAtBottomWithoutJumpArrow() {
         // Short conversation (contentHeight 400 < containerHeight 554, even though 400 + bottomInset 210 > 554).
+        let initialEmpty = ChatFollowState.Viewport(
+            contentOffsetY: -110,
+            contentSizeHeight: 0,
+            topInset: 110,
+            bottomInset: 210,
+            containerHeight: 554,
+            visibleOriginY: -110,
+            visibleHeight: 874
+        )
         let shortAtTop = ChatFollowState.Viewport(
             contentOffsetY: -110,
             contentSizeHeight: 400,
@@ -658,7 +670,9 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertTrue(shortAtTop.isAtBottom)
 
         var state = ChatFollowState()
-        XCTAssertFalse(state.viewportChanged(from: nil, to: shortAtTop))
+        XCTAssertFalse(state.viewportChanged(from: initialEmpty, to: shortAtTop))
+        XCTAssertEqual(state.lastViewport, shortAtTop)
+        XCTAssertTrue(state.isFollowing)
         XCTAssertFalse(state.shouldShowJumpToLatest)
     }
 }
