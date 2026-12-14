@@ -47,6 +47,11 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
         /// The request was dispatched while suspending/backgrounding and failed with an ambiguous transport error
         /// before `event: user` arrived. Never auto-resend; reconcile via active turns and history on next activation.
         case deferRecoveryUntilActive(sessionID: String?)
+        /// The request was already dispatched and failed with an ambiguous transport error before `event: user`
+        /// arrived while observation was not yet marked suspended (for example an `.inactive` socket drop racing
+        /// `.background` or a transient foreground drop). Never restore `failedTurn` or replay `POST /turns`;
+        /// reconcile immediately via active turns and history, and surface an unconfirmed notice if still unknown.
+        case verifyDispatchedSubmission(sessionID: String?)
         /// Definite pre-acceptance failure; restore the draft and allow the owner to retry.
         case failedBeforeAcceptance
         /// Stream dropped after acceptance; verify history before surfacing an unconfirmed-turn notice.
@@ -228,11 +233,13 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
         }
 
         if hasDispatchedSubmission &&
-            (isObservationSuspended || taskCancelled || error is CancellationError) &&
             Self.isAmbiguousHandoffTransportFailure(error: error, taskCancelled: taskCancelled) {
             pendingSubmissionRecovery = true
             pendingSubmissionSessionID = submissionSessionID
-            return .deferRecoveryUntilActive(sessionID: submissionSessionID)
+            if isObservationSuspended || taskCancelled || error is CancellationError {
+                return .deferRecoveryUntilActive(sessionID: submissionSessionID)
+            }
+            return .verifyDispatchedSubmission(sessionID: submissionSessionID)
         }
 
         switch ending {

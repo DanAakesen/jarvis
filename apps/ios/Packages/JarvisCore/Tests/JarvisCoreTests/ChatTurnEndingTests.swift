@@ -222,7 +222,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.beginActiveTurnLookup(), .remembered(turn))
         let reattachToken2 = coordinator.beginReattach(turn: turn)!
         coordinator.endActiveTurnLookup()
-        let stopped = JarvisChatClientError.serverEvent(code: "cancelled", message: "Reply stopped.")
+        let stopped = JarvisChatClientError.serverEvent(code: "stopped", message: "Reply stopped.")
         XCTAssertEqual(
             coordinator.recordReattachFailure(error: stopped, taskCancelled: false, token: reattachToken2),
             .stopped
@@ -329,5 +329,39 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         let page = try JSONDecoder().decode(ChatHistoryPage.self, from: data)
         XCTAssertEqual(coordinator.reconcileHistoryConfirmation(page: page), turn)
         XCTAssertNil(coordinator.rememberedTurn)
+    }
+
+    func testAmbiguousTransportDropAfterDispatchBeforeSuspensionVerifiesWithoutPostReplay() {
+        let ambiguousErrors: [any Error] = [
+            JarvisClientError.networkFailure,
+            JarvisClientError.timedOut,
+            JarvisChatClientError.streamEnded,
+        ]
+        for error in ambiguousErrors {
+            var coordinator = ChatTurnObservationCoordinator()
+            let token = coordinator.beginSubmission(sessionID: "12")
+            coordinator.markSubmissionDispatched(sessionID: "12", token: token)
+            XCTAssertEqual(
+                coordinator.recordSubmissionFailure(error: error, taskCancelled: false, token: token),
+                .verifyDispatchedSubmission(sessionID: "12")
+            )
+            XCTAssertTrue(coordinator.finishObservation(token: token))
+            XCTAssertTrue(coordinator.pendingSubmissionRecovery)
+            XCTAssertTrue(coordinator.needsRecoveryOnResume)
+        }
+
+        // Definite server rejection after dispatch never ran the turn, so restoring the draft stays safe.
+        var rejected = ChatTurnObservationCoordinator()
+        let rejectedToken = rejected.beginSubmission(sessionID: "12")
+        rejected.markSubmissionDispatched(sessionID: "12", token: rejectedToken)
+        XCTAssertEqual(
+            rejected.recordSubmissionFailure(
+                error: JarvisClientError.httpStatus(400),
+                taskCancelled: false,
+                token: rejectedToken
+            ),
+            .failedBeforeAcceptance
+        )
+        XCTAssertFalse(rejected.pendingSubmissionRecovery)
     }
 }

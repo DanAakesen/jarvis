@@ -1190,6 +1190,7 @@ final class JarvisChatModel: ObservableObject {
             return
         }
 
+        var priorServerMessageIDs = Set(messages.filter { $0.sessionID != "local" }.map(\.id))
         do {
             var attachmentIDs: [String] = []
             if !attachments.isEmpty { statusLine = JarvisChatLocalization.string(.thinkingAttachments, language: appLanguage) }
@@ -1221,6 +1222,7 @@ final class JarvisChatModel: ObservableObject {
                 )
             }
             let revision = await sharedDraft?.revision(for: submission)
+            priorServerMessageIDs = Set(messages.filter { $0.sessionID != "local" }.map(\.id))
             lifecycle.markSubmissionDispatched(sessionID: sessionID, token: token)
             let events = try await client.sendTurn(
                 sessionId: sessionID,
@@ -1238,7 +1240,13 @@ final class JarvisChatModel: ObservableObject {
             _ = await refreshHistory(.afterTurn)
         } catch {
             discardOptimisticMessage()
-            await handleSubmissionFailure(error, token: token, retry: retry, draftRevision: draftRevision)
+            await handleSubmissionFailure(
+                error,
+                token: token,
+                retry: retry,
+                draftRevision: draftRevision,
+                priorServerMessageIDs: priorServerMessageIDs
+            )
         }
     }
 
@@ -1276,7 +1284,8 @@ final class JarvisChatModel: ObservableObject {
         _ error: any Error,
         token: ChatTurnObservationCoordinator.ObservationToken,
         retry: FailedTurn,
-        draftRevision: UUID?
+        draftRevision: UUID?,
+        priorServerMessageIDs: Set<String> = []
     ) async {
         endSendHandoffBackgroundTask()
         let action = lifecycle.recordSubmissionFailure(
@@ -1306,6 +1315,10 @@ final class JarvisChatModel: ObservableObject {
         case .deferRecoveryUntilActive(let sessionID):
             streamingText = ""
             turnRecovery?.markPendingSubmissionRecovery(sessionID: sessionID)
+        case .verifyDispatchedSubmission(let sessionID):
+            streamingText = ""
+            turnRecovery?.markPendingSubmissionRecovery(sessionID: sessionID)
+            await resolveAmbiguousDispatchedSubmission(priorServerMessageIDs: priorServerMessageIDs)
         case .failedBeforeAcceptance:
             var failed = retry
             if let draftRevision, pendingAttachments.isEmpty,
@@ -1321,6 +1334,25 @@ final class JarvisChatModel: ObservableObject {
             turnRecovery?.clearRememberedTurn(matching: turn)
             await resolveUnconfirmedTurn(turn, shouldDiscoverActive: false)
         }
+    }
+
+    /// Reconciles an ambiguous transport drop after `POST /turns` was dispatched without ever replaying the POST.
+    private func resolveAmbiguousDispatchedSubmission(priorServerMessageIDs: Set<String>) async {
+        guard !lifecycle.isObservationSuspended else { return }
+        await reattachActiveTurnIfNeeded()
+        guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return }
+        if lifecycle.isSending {
+            turnRecovery?.clearPendingSubmissionRecovery()
+            return
+        }
+        let page = await refreshHistory(.afterTurn)
+        guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return }
+        _ = consumePendingSubmissionRecovery()
+        if let page, page.messages.contains(where: { !priorServerMessageIDs.contains($0.id) }) {
+            dismissTurnNotice()
+            return
+        }
+        turnNotice = chatCopy(.turnUnconfirmed)
     }
 
     private func handleReattachFailure(

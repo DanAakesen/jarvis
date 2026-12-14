@@ -1,6 +1,7 @@
 import MapKit
 import JarvisCore
 import SwiftUI
+import UIKit
 
 enum WorkspaceConnectionStatus: Equatable {
     case unavailable
@@ -54,8 +55,14 @@ final class WorkspaceRuntime: ObservableObject {
     private var lastPresentedViewId: String?
     private var trustedBlobHost: String?
     private var sessionGeneration = 0
+    private var streamGeneration = 0
+    private var isRunActive = false
+    private var keepStreamOpenInBackground = false
+    private var streamTask: Task<Void, Never>?
+    private var backgroundSuspendTask: Task<Void, Never>?
+    private var backgroundSuspendTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var phoneCommands = WorkspacePhoneCommandCoordinator()
     private var deviceLookups: [String: Task<Void, Never>] = [:]
-    private var acknowledgedLocationCommands: [String: Int64] = [:]
     private var isVoiceToolWorkActive = false
     weak var mapVoice: VoiceScreenModel? {
         didSet {
@@ -79,49 +86,185 @@ final class WorkspaceRuntime: ObservableObject {
     }
 
     func run() async {
-        guard let workspaceClient else { return }
+        guard workspaceClient != nil else { return }
         let generation = sessionGeneration
-        defer { if generation == sessionGeneration { cancelDeviceLookups() } }
+        isRunActive = true
+        startStreamIfNeeded()
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        await withTaskCancellationHandler {
+            for await _ in stream {}
+        } onCancel: {
+            continuation.finish()
+        }
+        if generation == sessionGeneration {
+            isRunActive = false
+            stopStream()
+            cancelBackgroundSuspend()
+            cancelDeviceLookups()
+        }
+    }
+
+    /// Refuses any in-flight foreground phone-dependent commands (`current-location`, `apple-maps`) before pausing
+    /// `/now/events` on backgrounding, so the backend receives a clean refusal rather than `outcomeUnknown`.
+    func suspendForBackground(keepStreamOpen: Bool) {
+        keepStreamOpenInBackground = keepStreamOpen
+        let nowMilliseconds = Int64(Date().timeIntervalSince1970 * 1_000)
+        let pending = phoneCommands.suspendForBackground(nowMilliseconds: nowMilliseconds)
+        for command in pending {
+            deviceLookups.removeValue(forKey: command.commandId)?.cancel()
+        }
+        guard !pending.isEmpty else {
+            if !keepStreamOpen && backgroundSuspendTask == nil { stopStream() }
+            return
+        }
+        guard let workspaceClient else {
+            if !keepStreamOpen { stopStream() }
+            return
+        }
+        let generation = sessionGeneration
+        backgroundSuspendTask?.cancel()
+        beginBackgroundSuspendTask()
+        backgroundSuspendTask = Task { [weak self] in
+            defer { self?.finishBackgroundSuspend(generation: generation) }
+            for command in pending {
+                guard !Task.isCancelled, self?.sessionGeneration == generation else { break }
+                try? await workspaceClient.acknowledge(
+                    commandId: command.commandId,
+                    expiresAtMilliseconds: command.expiresAtMilliseconds,
+                    applied: false,
+                    outcome: .refused,
+                    reason: command.inactiveRefusalReason
+                )
+            }
+            if let self,
+               self.sessionGeneration == generation,
+               self.phoneCommands.isBackgrounded,
+               !self.keepStreamOpenInBackground {
+                self.stopStream()
+            }
+        }
+    }
+
+    func resumeFromBackground() {
+        keepStreamOpenInBackground = false
+        phoneCommands.resumeFromBackground()
+        startStreamIfNeeded()
+    }
+
+    private func startStreamIfNeeded() {
+        guard isRunActive,
+              streamTask == nil,
+              workspaceClient != nil,
+              !phoneCommands.isBackgrounded || keepStreamOpenInBackground else {
+            return
+        }
+        let sessionGen = sessionGeneration
+        streamGeneration += 1
+        let streamGen = streamGeneration
+        connectionStatus = .connecting
+        streamTask = Task { [weak self] in
+            await self?.runEventLoop(sessionGeneration: sessionGen, streamGeneration: streamGen)
+        }
+    }
+
+    private func stopStream() {
+        streamGeneration += 1
+        streamTask?.cancel()
+        streamTask = nil
+    }
+
+    private func beginBackgroundSuspendTask() {
+        endBackgroundSuspendTask()
+        backgroundSuspendTaskID = UIApplication.shared.beginBackgroundTask(
+            withName: "jarvis.workspace.background.refuse"
+        ) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.backgroundSuspendTask?.cancel()
+                self.backgroundSuspendTask = nil
+                if self.phoneCommands.isBackgrounded && !self.keepStreamOpenInBackground {
+                    self.stopStream()
+                }
+                self.endBackgroundSuspendTask()
+            }
+        }
+    }
+
+    private func finishBackgroundSuspend(generation: Int) {
+        if generation == sessionGeneration {
+            backgroundSuspendTask = nil
+        }
+        endBackgroundSuspendTask()
+    }
+
+    private func cancelBackgroundSuspend() {
+        backgroundSuspendTask?.cancel()
+        backgroundSuspendTask = nil
+        endBackgroundSuspendTask()
+    }
+
+    private func endBackgroundSuspendTask() {
+        guard backgroundSuspendTaskID != .invalid else { return }
+        let taskID = backgroundSuspendTaskID
+        backgroundSuspendTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
+    }
+
+    private func runEventLoop(sessionGeneration generation: Int, streamGeneration streamGen: Int) async {
+        guard let workspaceClient else { return }
+        defer {
+            if generation == sessionGeneration && streamGen == streamGeneration {
+                cancelDeviceLookups()
+                streamTask = nil
+            }
+        }
         do {
             for try await event in workspaceClient.events() {
-                guard !Task.isCancelled, generation == sessionGeneration else { return }
+                guard !Task.isCancelled, generation == sessionGeneration, streamGen == streamGeneration else { return }
                 switch event {
                 case .workspaceReady(_, let host):
                     trustedBlobHost = host
                     do {
                         try await registerCurrentSnapshot()
-                        guard !Task.isCancelled, generation == sessionGeneration else { return }
+                        guard !Task.isCancelled, generation == sessionGeneration, streamGen == streamGeneration else { return }
                         connectionStatus = .connected
                     } catch {
-                        guard !Task.isCancelled, generation == sessionGeneration else { return }
+                        guard !Task.isCancelled, generation == sessionGeneration, streamGen == streamGeneration else { return }
                         updateConnectionStatus(for: error)
                     }
                 case .workspaceCommand(let command, let expiresAtMilliseconds, let host):
-                    if command.operation == "apple-maps" || command.operation == "current-location" {
+                    if WorkspacePhoneCommandKind(operation: command.operation) != nil {
                         startDeviceLookup(command, expiresAt: expiresAtMilliseconds, using: workspaceClient)
                     } else {
                         await handle(command, expiresAtMilliseconds: expiresAtMilliseconds, trustedBlobHost: host)
                     }
                 case .workspaceCancel(let id):
+                    _ = phoneCommands.cancel(commandId: id)
                     deviceLookups.removeValue(forKey: id)?.cancel()
                 case .connectionInterrupted:
+                    phoneCommands.connectionInterrupted()
                     cancelDeviceLookups()
                     connectionStatus = .reconnecting
                 case .pendingConfirmationsChanged, .activityChanged, .factoryBoardChanged, .chatToolActivity, .unknown:
                     break
                 }
             }
-            guard !Task.isCancelled, generation == sessionGeneration else { return }
+            guard !Task.isCancelled, generation == sessionGeneration, streamGen == streamGeneration else { return }
             connectionStatus = .offline
         } catch {
-            guard !Task.isCancelled, generation == sessionGeneration else { return }
+            guard !Task.isCancelled, generation == sessionGeneration, streamGen == streamGeneration else { return }
             updateConnectionStatus(for: error)
         }
     }
 
     func resetSession() {
+        stopStream()
+        cancelBackgroundSuspend()
         cancelDeviceLookups()
+        phoneCommands.reset()
         JarvisAppleMapsStore.shared.clear()
+        isRunActive = false
+        keepStreamOpenInBackground = false
         sessionGeneration += 1
         workspaceClient = client.map { JarvisWorkspaceClient(client: $0) }
         knownViews.removeAll()
@@ -307,84 +450,160 @@ final class WorkspaceRuntime: ObservableObject {
     private func cancelDeviceLookups() {
         for lookup in deviceLookups.values { lookup.cancel() }
         deviceLookups.removeAll()
-        acknowledgedLocationCommands.removeAll()
+        phoneCommands.connectionInterrupted()
     }
 
     private func startDeviceLookup(_ command: WorkspaceCommand, expiresAt: Int64, using client: JarvisWorkspaceClient) {
-        let id = command.commandId
-        let nowMilliseconds = Date().timeIntervalSince1970 * 1_000
-        let remaining = (Double(expiresAt) - nowMilliseconds) / 1_000
-        acknowledgedLocationCommands = acknowledgedLocationCommands.filter { Double($0.value) > nowMilliseconds }
-        guard deviceLookups[id] == nil, acknowledgedLocationCommands[id] == nil, remaining > 0 else { return }
-        deviceLookups[id] = Task {
-            let deadline = Task {
-                do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
-                deviceLookups.removeValue(forKey: id)?.cancel()
+        let nowMilliseconds = Int64(Date().timeIntervalSince1970 * 1_000)
+        switch phoneCommands.begin(
+            command: command,
+            expiresAtMilliseconds: expiresAt,
+            nowMilliseconds: nowMilliseconds,
+            isAppActive: UIApplication.shared.applicationState == .active
+        ) {
+        case .ignore:
+            return
+        case .refuseImmediately(let pending, let reason):
+            Task {
+                try? await client.acknowledge(
+                    commandId: pending.commandId,
+                    expiresAtMilliseconds: pending.expiresAtMilliseconds,
+                    applied: false,
+                    outcome: .refused,
+                    reason: reason
+                )
             }
-            defer {
-                deadline.cancel()
-                if !Task.isCancelled { deviceLookups[id] = nil }
-            }
-            do {
-                if command.operation == "current-location" {
-                    try await acknowledgeCurrentLocation(command, expiresAt: expiresAt, using: client)
-                    if !Task.isCancelled { acknowledgedLocationCommands[id] = expiresAt }
-                    return
+            return
+        case .startLookup(let pending):
+            let id = pending.commandId
+            let remaining = (Double(expiresAt) - Double(nowMilliseconds)) / 1_000
+            deviceLookups[id] = Task {
+                let deadline = Task {
+                    do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+                    _ = phoneCommands.cancel(commandId: id)
+                    deviceLookups.removeValue(forKey: id)?.cancel()
                 }
-                guard UIApplication.shared.applicationState == .active else {
-                    try await client.acknowledge(commandId: id, expiresAtMilliseconds: expiresAt, applied: false,
-                        outcome: .refused, reason: "Open Jarvis on the iPhone to search Apple Maps.")
-                    return
-                }
-                guard let lookup = try await JarvisAppleMapsStore.shared.resolve(lookupId: id, command: command) else {
-                    try await client.acknowledge(commandId: id, expiresAtMilliseconds: expiresAt, applied: false,
-                        outcome: .refused, reason: "The phone could not read the Apple Maps request.")
-                    return
-                }
-                guard lookup.status != .unavailable else {
-                    try await client.acknowledge(commandId: id, expiresAtMilliseconds: expiresAt, applied: false,
-                        outcome: .error, reason: "Apple Maps is unavailable on the phone.")
-                    return
-                }
-                let spoken: Bool
-                if command.fields["speakResult"] == .bool(true), let mapVoice {
-                    spoken = await mapVoice.speakAppleMaps(lookup.result)
-                } else {
-                    spoken = false
-                }
-                try Task.checkCancellation()
-                let receipt = WorkspaceMapReceipt(matches: lookup.result.places.count, spoken: spoken, reason: lookup.status,
-                                                  nearbyRadiusMeters: lookup.result.nearbyRadiusMeters, nearest: lookup.result.nearest,
-                                                  origin: lookup.result.origin)
-                try await client.acknowledge(commandId: id, expiresAtMilliseconds: expiresAt, applied: true, mapReceipt: receipt)
-                if !lookup.result.places.isEmpty, let deadline = JarvisAppleMapsStore.shared.expiration(for: id) {
-                    // The conversation stores the lookup ID. The picture and ranked matches share the phone cache lifetime.
-                    Task {
-                        if let bytes = try? await makeSharedMapPreview(lookup.result),
-                           JarvisAppleMapsStore.shared.result(for: id) != nil {
-                            try? await client.publishMapCard(lookupId: id, result: lookup.result, jpeg: bytes, expiresAt: deadline)
-                        }
+                defer {
+                    deadline.cancel()
+                    if !Task.isCancelled {
+                        _ = phoneCommands.cancel(commandId: id)
+                        deviceLookups[id] = nil
                     }
                 }
-            } catch {
-                if !Task.isCancelled, let error = error as? JarvisWorkspaceClientError, error == .staleConnection {
-                    updateConnectionStatus(for: error)
+                do {
+                    if pending.kind == .currentLocation {
+                        try await acknowledgeCurrentLocation(command, expiresAt: expiresAt, using: client)
+                        return
+                    }
+                    guard UIApplication.shared.applicationState == .active else {
+                        try await acknowledgePhoneCommand(
+                            id: id,
+                            expiresAt: expiresAt,
+                            using: client,
+                            applied: false,
+                            outcome: .refused,
+                            reason: pending.inactiveRefusalReason
+                        )
+                        return
+                    }
+                    guard let lookup = try await JarvisAppleMapsStore.shared.resolve(lookupId: id, command: command) else {
+                        try await acknowledgePhoneCommand(
+                            id: id,
+                            expiresAt: expiresAt,
+                            using: client,
+                            applied: false,
+                            outcome: .refused,
+                            reason: "The phone could not read the Apple Maps request."
+                        )
+                        return
+                    }
+                    guard lookup.status != .unavailable else {
+                        try await acknowledgePhoneCommand(
+                            id: id,
+                            expiresAt: expiresAt,
+                            using: client,
+                            applied: false,
+                            outcome: .error,
+                            reason: "Apple Maps is unavailable on the phone."
+                        )
+                        return
+                    }
+                    let spoken: Bool
+                    if command.fields["speakResult"] == .bool(true), let mapVoice {
+                        spoken = await mapVoice.speakAppleMaps(lookup.result)
+                    } else {
+                        spoken = false
+                    }
+                    try Task.checkCancellation()
+                    let receipt = WorkspaceMapReceipt(matches: lookup.result.places.count, spoken: spoken, reason: lookup.status,
+                                                      nearbyRadiusMeters: lookup.result.nearbyRadiusMeters, nearest: lookup.result.nearest,
+                                                      origin: lookup.result.origin)
+                    let sent = try await acknowledgePhoneCommand(
+                        id: id,
+                        expiresAt: expiresAt,
+                        using: client,
+                        applied: true,
+                        mapReceipt: receipt
+                    )
+                    if sent, !lookup.result.places.isEmpty, let deadline = JarvisAppleMapsStore.shared.expiration(for: id) {
+                        // The conversation stores the lookup ID. The picture and ranked matches share the phone cache lifetime.
+                        Task {
+                            if let bytes = try? await makeSharedMapPreview(lookup.result),
+                               JarvisAppleMapsStore.shared.result(for: id) != nil {
+                                try? await client.publishMapCard(lookupId: id, result: lookup.result, jpeg: bytes, expiresAt: deadline)
+                            }
+                        }
+                    }
+                } catch {
+                    if !Task.isCancelled, let error = error as? JarvisWorkspaceClientError, error == .staleConnection {
+                        updateConnectionStatus(for: error)
+                    }
                 }
             }
         }
     }
 
+    @discardableResult
+    private func acknowledgePhoneCommand(
+        id: String,
+        expiresAt: Int64,
+        using client: JarvisWorkspaceClient,
+        applied: Bool,
+        outcome: WorkspaceCommandOutcome? = nil,
+        reason: String? = nil,
+        mapReceipt: WorkspaceMapReceipt? = nil,
+        locationReceipt: WorkspaceLocationReceipt? = nil
+    ) async throws -> Bool {
+        try Task.checkCancellation()
+        guard phoneCommands.claimForAcknowledgement(commandId: id) != nil else { return false }
+        try await client.acknowledge(
+            commandId: id,
+            expiresAtMilliseconds: expiresAt,
+            applied: applied,
+            outcome: outcome,
+            reason: reason,
+            mapReceipt: mapReceipt,
+            locationReceipt: locationReceipt
+        )
+        return true
+    }
+
     private func acknowledgeCurrentLocation(_ command: WorkspaceCommand, expiresAt: Int64, using client: JarvisWorkspaceClient) async throws {
         func refuse(_ reason: String) async throws {
-            try Task.checkCancellation()
-            try await client.acknowledge(commandId: command.commandId, expiresAtMilliseconds: expiresAt, applied: false,
-                                         outcome: .refused, reason: reason)
+            try await acknowledgePhoneCommand(
+                id: command.commandId,
+                expiresAt: expiresAt,
+                using: client,
+                applied: false,
+                outcome: .refused,
+                reason: reason
+            )
         }
         guard command.requestsCurrentLocation else {
             try await refuse("The iPhone could not read the current location request.")
             return
         }
-        let inactiveReason = "Open Jarvis on the iPhone to get your current location."
+        let inactiveReason = WorkspacePhoneCommandKind.currentLocation.inactiveRefusalReason
         guard UIApplication.shared.applicationState == .active else {
             try await refuse(inactiveReason)
             return
@@ -396,8 +615,13 @@ final class WorkspaceRuntime: ObservableObject {
                 try await refuse(inactiveReason)
                 return
             }
-            try await client.acknowledge(commandId: command.commandId, expiresAtMilliseconds: expiresAt, applied: true,
-                                         locationReceipt: fix)
+            try await acknowledgePhoneCommand(
+                id: command.commandId,
+                expiresAt: expiresAt,
+                using: client,
+                applied: true,
+                locationReceipt: fix
+            )
         } catch let failure as JarvisPreciseLocation.Failure {
             try await refuse(failure.message)
         }

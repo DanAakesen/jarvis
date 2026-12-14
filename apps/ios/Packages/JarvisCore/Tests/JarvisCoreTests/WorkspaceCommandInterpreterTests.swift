@@ -290,6 +290,62 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
             XCTAssertEqual(payload, ["matches": .number(1), "spoken": .bool(false), "nearest": .bool(true), "originSource": .string(expected)])
         }
     }
+
+    func testPhoneCommandCoordinatorRefusesInFlightPhoneCommandsOnBackgroundWithoutDoubleAck() {
+        var coordinator = WorkspacePhoneCommandCoordinator()
+        let now: Int64 = 10_000
+        let expires: Int64 = 40_000
+
+        // Non-phone workspace commands are not foreground device lookups.
+        XCTAssertEqual(
+            coordinator.begin(command: command("navigate", ["page": .string("home")]),
+                              expiresAtMilliseconds: expires, nowMilliseconds: now, isAppActive: true),
+            .ignore
+        )
+
+        // Foreground phone-dependent commands start lookups and are tracked until settled.
+        let locCmd = WorkspaceCommand(commandId: "loc-1", operation: "current-location", fields: ["target": .string("phone")])
+        let mapCmd = WorkspaceCommand(commandId: "map-1", operation: "apple-maps", fields: ["target": .string("phone")])
+        let expectedLoc = PendingPhoneCommand(commandId: "loc-1", kind: .currentLocation, expiresAtMilliseconds: expires)
+        let expectedMap = PendingPhoneCommand(commandId: "map-1", kind: .appleMaps, expiresAtMilliseconds: expires)
+        XCTAssertEqual(
+            coordinator.begin(command: locCmd, expiresAtMilliseconds: expires, nowMilliseconds: now, isAppActive: true),
+            .startLookup(expectedLoc)
+        )
+        XCTAssertEqual(
+            coordinator.begin(command: mapCmd, expiresAtMilliseconds: expires, nowMilliseconds: now, isAppActive: true),
+            .startLookup(expectedMap)
+        )
+
+        // Entering background drains unexpired phone commands for explicit refusal before /now/events closes.
+        let drained = coordinator.suspendForBackground(nowMilliseconds: now + 1_000)
+        XCTAssertEqual(drained, [expectedLoc, expectedMap])
+        XCTAssertTrue(coordinator.isBackgrounded)
+        XCTAssertTrue(coordinator.pendingCommands.isEmpty)
+        // Cancelled local lookups cannot double-acknowledge after background refusal claimed them.
+        XCTAssertNil(coordinator.claimForAcknowledgement(commandId: "loc-1"))
+        XCTAssertNil(coordinator.claimForAcknowledgement(commandId: "map-1"))
+
+        // Commands arriving while backgrounded are immediately refused rather than starting foreground lookups.
+        let lateLoc = WorkspaceCommand(commandId: "loc-2", operation: "current-location", fields: ["target": .string("phone")])
+        let expectedLate = PendingPhoneCommand(commandId: "loc-2", kind: .currentLocation, expiresAtMilliseconds: expires)
+        XCTAssertEqual(
+            coordinator.begin(command: lateLoc, expiresAtMilliseconds: expires, nowMilliseconds: now + 2_000, isAppActive: true),
+            .refuseImmediately(expectedLate, reason: expectedLate.inactiveRefusalReason)
+        )
+
+        // Returning to foreground restores phone-command lookups and normal single-ack claiming.
+        coordinator.resumeFromBackground()
+        XCTAssertFalse(coordinator.isBackgrounded)
+        let freshLoc = WorkspaceCommand(commandId: "loc-3", operation: "current-location", fields: ["target": .string("phone")])
+        let expectedFresh = PendingPhoneCommand(commandId: "loc-3", kind: .currentLocation, expiresAtMilliseconds: expires)
+        XCTAssertEqual(
+            coordinator.begin(command: freshLoc, expiresAtMilliseconds: expires, nowMilliseconds: now + 3_000, isAppActive: true),
+            .startLookup(expectedFresh)
+        )
+        XCTAssertEqual(coordinator.claimForAcknowledgement(commandId: "loc-3"), expectedFresh)
+        XCTAssertNil(coordinator.claimForAcknowledgement(commandId: "loc-3"))
+    }
 }
 
 final class GeneratedViewPresentationTests: XCTestCase {

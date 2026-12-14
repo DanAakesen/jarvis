@@ -378,6 +378,9 @@ struct ContentView: View {
                         shell.query = String(argument.dropFirst("--screenshot-search=".count))
                     }
 #endif
+                    if scenePhase == .background {
+                        workspaceRuntime.suspendForBackground(keepStreamOpen: voiceModel.isSessionActive)
+                    }
                     await workspaceRuntime.run()
                 }
                 .onChange(of: voiceModel.returnToChatRequested, initial: true) { _, _ in
@@ -386,6 +389,9 @@ struct ContentView: View {
                 .onChange(of: voiceModel.isSessionActive) { wasActive, isActive in
                     if wasActive && !isActive && !voiceModel.showsConnectionRecovery {
                         workspaceRuntime.endVoiceVisuals()
+                    }
+                    if wasActive && !isActive && scenePhase == .background {
+                        workspaceRuntime.suspendForBackground(keepStreamOpen: false)
                     }
                 }
                 .onChange(of: workspaceRuntime.requestedNavigation) { _, _ in
@@ -487,8 +493,12 @@ struct ContentView: View {
             .environment(\.jarvisWorkspaceRuntime, workspaceRuntime)
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
+                    workspaceRuntime.resumeFromBackground()
                     returnToChatAfterVoiceIfNeeded()
                 } else {
+                    if phase == .background {
+                        workspaceRuntime.suspendForBackground(keepStreamOpen: voiceModel.isSessionActive)
+                    }
                     proactiveSettingsModel.flush()
                     var transaction = Transaction()
                     transaction.disablesAnimations = true
