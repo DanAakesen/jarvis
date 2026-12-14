@@ -40,7 +40,7 @@ function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | un
     case 'pane_unavailable':
       return new ToolFailure('The internal browser pane is currently unavailable.');
     case 'tab_unavailable':
-      return new ToolRefusal('That internal browser tab is no longer available.');
+      return new ToolRefusal('That internal browser tab is no longer available, so nothing was opened there. Do not open a new tab instead unless Dan asks for one.');
     case 'invalid_address':
       return new ToolRefusal('The internal browser rejected that web address.');
     case 'action_unavailable':

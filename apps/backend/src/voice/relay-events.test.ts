@@ -886,8 +886,9 @@ describe('GPT-Live authoritative client events', () => {
       expect(decide).not.toHaveBeenCalled();
       expect(frames.map(({ kind, tabId: frameTab, grant: frameGrant, ...rest }) => ({ kind, frameTab, frameGrant,
         ...('url' in rest ? { url: rest.url, create: rest.create } : {}) }))).toEqual([
-        { kind: 'open', frameTab: shared ? tabId : frames[0]!.tabId, frameGrant: shared ? grant : undefined, url: 'https://orca.dev/', create: !shared },
-        { kind: 'inspect', frameTab: shared ? tabId : frames[0]!.tabId, frameGrant: shared ? grant : undefined },
+        // From the desktop, the tab the app lists as last selected is reused, unshared (#2553); a shared tab keeps its grant.
+        { kind: 'open', frameTab: tabId, frameGrant: shared ? grant : undefined, url: 'https://orca.dev/', create: false },
+        { kind: 'inspect', frameTab: tabId, frameGrant: shared ? grant : undefined },
       ]);
       const entries = logs.flatMap(chunk => chunk.split('\n').filter(Boolean)).map(line => JSON.parse(line) as Record<string, unknown>);
       expect(entries.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ source: 'voice-final', executed: true, replyReady: true,
@@ -1035,6 +1036,77 @@ describe('GPT-Live authoritative client events', () => {
       relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: 'AAE=', windowsOrigin: tab(first),
         windowsTabGrant: crypto.randomUUID() }));
       expect(await closed).toBe(1008);
+    }, 30_000);
+
+    it('opens a plain request in the shared tab, then after an unshare in the last-selected tab without the grant, as the live context changes (#2553)', async () => {
+      let count = 0;
+      const store = {
+        ...storeFor('722'),
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => ({
+          id: `722${count += 1}`, sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date(),
+        } as ConversationMessage),
+      } as unknown as ConversationStore;
+      const browserAgent = createBrowserAgent({ decide: vi.fn(async () => ({ operation: 'done' as const, confidence: 1 })) },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
+      const relay = await startRelay(store, { async *stream() { yield 'PI answered.'; } }, undefined, {
+        reflexClassifier: { classify: async (_text, targets) => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false,
+          wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_address') ?? null }) },
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        modules: [createBrowserAgentModule(browserAgent)],
+      });
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      const lease = crypto.randomUUID(), selected = 'web-' + crypto.randomUUID(), other = 'web-' + crypto.randomUUID();
+      const connection: { sessionId: string } = relay.broker.connect(relay.owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, data.command.commandId, true));
+        }
+        return true;
+      }, false, lease);
+      // The app lists the tab Dan last selected first among its web tabs.
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, { device: { kind: 'desktop' },
+        windows: [{ viewId: selected, title: 'Start' }, { viewId: other, title: 'Docs' }], contextPanelOpen: true }, lease);
+      const frames: WindowsBrowserFrame[] = [];
+      relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        frames.push(frame);
+        setImmediate(() => relay.broker.windowsBrowser.receipt(relay.owner, connection.sessionId, frame.id, frame.tabId, true,
+          frame.kind === 'open' ? { tabId: frame.tabId } : { tabId: frame.tabId, snapshotId: crypto.randomUUID(), title: 'Orca',
+            url: 'https://orca.dev/', elements: [{ index: 0, role: 'link', name: 'Docs', value: '' }] }));
+        return true;
+      });
+      const results = () => relay.received.filter(event => event.type === 'jarvis.voice.windows.context.result');
+      const update = async (revision: number, windowsOrigin: Record<string, unknown>, windowsTabGrant?: string) => {
+        const before = results().length;
+        relay.browser.send(JSON.stringify({ type: 'jarvis.voice.windows.context', revision, windowsOrigin, ...(windowsTabGrant ? { windowsTabGrant } : {}) }));
+        await until(() => results().length > before, `context result ${revision}`);
+        expect(results().at(-1)).toMatchObject({ revision, applied: true });
+      };
+      const open = async (id: string, from: number) => {
+        const before = commentary(relay).length;
+        say(relay, `${id}-input`, 'Open Orca', from, from + 100);
+        delegate(relay, id, from + 100);
+        await until(() => commentary(relay).length > before, `fast-path answer ${id}`);
+        expect(commentary(relay).at(-1)).toMatchObject({ content: 'Opened Orca.' });
+        return frames.splice(0).map(({ kind, tabId, grant, ...rest }) => ({ kind, tabId, grant, ...('create' in rest ? { create: rest.create } : {}) }));
+      };
+      const [grant, next] = [crypto.randomUUID(), crypto.randomUUID()];
+      const tab = (tabId: string) => ({ sessionId: connection.sessionId, surface: 'browser', tabId });
+
+      // Handshake: the shared tab is bound, then its grant arrives; a plain open stays in that tab under the share.
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: 'AAE=', windowsOrigin: tab(other) }));
+      await update(1, tab(other), grant);
+      expect(await open('shared', 0)).toEqual([
+        { kind: 'open', tabId: other, grant, create: false }, { kind: 'inspect', tabId: other, grant }]);
+      // Dan unshares and hides the panel: the next plain open reuses the tab the app lists as last selected, unshared.
+      await update(2, { sessionId: connection.sessionId, surface: 'desktop' });
+      expect(await open('hidden', 300)).toEqual([
+        { kind: 'open', tabId: selected, grant: undefined, create: false }, { kind: 'inspect', tabId: selected, grant: undefined }]);
+      // He shares the selected tab: the open goes there under the new grant; the old grant never comes back.
+      await update(3, tab(selected), next);
+      expect(await open('reshared', 600)).toEqual([
+        { kind: 'open', tabId: selected, grant: next, create: false }, { kind: 'inspect', tabId: selected, grant: next }]);
+      await expect(relay.broker.windowsBrowser.request(relay.owner, connection.sessionId, { kind: 'inspect', tabId: other },
+        new AbortController().signal, grant)).rejects.toThrow(/Sharing ended/u);
     }, 30_000);
 
     it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {
