@@ -49,6 +49,7 @@ struct JarvisCalendarEditorBox: View {
         .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1))
         .environment(\.calendar, session.calendar)
         .environment(\.timeZone, session.calendar.timeZone)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("calendar.editor")
         .task(id: session.occurrence.id) { await session.load() }
         .sheet(isPresented: $showsCalendarPicker) {

@@ -972,9 +972,13 @@ final class JarvisNavigationUITests: XCTestCase {
 
         // 2. Tap-to-open still opens the inline editor cleanly.
         point(checkUp.frame.midX, checkUp.frame.midY).tap()
-        XCTAssertTrue(element("calendar.editor").waitForExistence(timeout: 5), "Tapping an event must still open its editor")
-        tapElement("calendar.editor.done")
-        XCTAssertTrue(waitUntil(timeout: 5) { !self.element("calendar.editor").exists }, "Event editor did not close on Done")
+        guard element("calendar.editor").waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.editor-open")
+            return XCTFail("Tapping an event must still open its editor")
+        }
+        guard dismissCalendarEditor(in: "calendar.days", step: "checkup", failureMessage: "Event editor did not close on Done") else {
+            return
+        }
 
         // 3. Deliberate hold-then-drag moves an editable event without opening the editor or paging sideways.
         scrollEventIntoView(checkUp, scrollFrame: scrollFrame, safeBottom: safeBottom)
@@ -988,13 +992,18 @@ final class JarvisNavigationUITests: XCTestCase {
         // 4. Holding an empty slot still opens new-event creation.
         if let createPoint = emptyGridPoint(avoiding: dayEvents, scrollFrame: scrollFrame, minY: scrollFrame.minY + 60, maxY: safeBottom - 40) {
             point(createPoint.x, createPoint.y).press(forDuration: 0.6)
-            XCTAssertTrue(element("calendar.editor").waitForExistence(timeout: 5), "Holding an empty slot must open new-event creation")
-            if element("calendar.editor.discard").exists {
-                tapElement("calendar.editor.discard")
-            } else {
-                tapElement("calendar.editor.done")
+            guard element("calendar.editor").waitForExistence(timeout: 5) else {
+                attachTree("missing-calendar.editor-create")
+                return XCTFail("Holding an empty slot must open new-event creation")
             }
-            XCTAssertTrue(waitUntil(timeout: 5) { !self.element("calendar.editor").exists }, "New-event editor did not dismiss")
+            guard dismissCalendarEditor(
+                in: "calendar.days",
+                preferring: "calendar.editor.discard",
+                step: "new-event",
+                failureMessage: "New-event editor did not dismiss"
+            ) else {
+                return
+            }
         }
 
         // 5. Horizontal paging + read-only event (Company update, Wed) + overlapping events (Market / Swim class, Sat).
@@ -1037,9 +1046,17 @@ final class JarvisNavigationUITests: XCTestCase {
                     // Tapping a read-only event still opens its details and closes cleanly via calendar.editor.done.
                     scrollEventIntoView(readOnly, scrollFrame: scrollFrame, safeBottom: safeBottom)
                     point(readOnly.frame.midX, readOnly.frame.midY).tap()
-                    XCTAssertTrue(element("calendar.editor").waitForExistence(timeout: 5), "Tapping a read-only event must open its details")
-                    tapElement("calendar.editor.done")
-                    XCTAssertTrue(waitUntil(timeout: 5) { !self.element("calendar.editor").exists }, "Read-only event details did not close on Done")
+                    guard element("calendar.editor").waitForExistence(timeout: 5) else {
+                        attachTree("missing-calendar.editor-readonly")
+                        return XCTFail("Tapping a read-only event must open its details")
+                    }
+                    guard dismissCalendarEditor(
+                        in: "calendar.days",
+                        step: "readonly",
+                        failureMessage: "Read-only event details did not close on Done"
+                    ) else {
+                        return
+                    }
                     checkedReadOnly = true
                 }
             }
@@ -1075,10 +1092,10 @@ final class JarvisNavigationUITests: XCTestCase {
                 withVelocity: XCUIGestureVelocity(900),
                 thenHoldForDuration: 0.1
             )
-            XCTAssertTrue(
-                waitUntil(timeout: 3) { heads.firstMatch.identifier != currentFirst },
-                "Horizontal paging swipe \(page) did not advance the 5-day window"
-            )
+            guard waitUntil(timeout: 3, { heads.firstMatch.identifier != currentFirst }) else {
+                attachTree("calendar-page-stuck-\(page)")
+                return XCTFail("Horizontal paging swipe \(page) did not advance the 5-day window")
+            }
         }
         XCTAssertTrue(checkedReadOnly, "Fixture sweep must verify scrolling and move-blocking on a read-only event")
         XCTAssertTrue(checkedOverlapping, "Fixture sweep must verify scrolling on an overlapping event block")
@@ -1086,10 +1103,16 @@ final class JarvisNavigationUITests: XCTestCase {
         // 6. Agenda view: real vertical touch swipe starting inside a visible event row scrolls with no accidental open.
         tapElement("calendar.mode.agenda")
         let agenda = element("calendar.agenda")
-        XCTAssertTrue(agenda.waitForExistence(timeout: 10), "Calendar Agenda view did not open")
+        guard agenda.waitForExistence(timeout: 10) else {
+            attachTree("missing-calendar.agenda")
+            return XCTFail("Calendar Agenda view did not open")
+        }
         let agendaEvents = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.agenda.event.'"))
-        XCTAssertTrue(agendaEvents.firstMatch.waitForExistence(timeout: 5), "Synthetic Agenda events did not load")
+        guard agendaEvents.firstMatch.waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.agenda.events")
+            return XCTFail("Synthetic Agenda events did not load")
+        }
         let agendaFrame = agenda.frame
         if let agendaRow = visibleElement(
             in: agendaEvents,
@@ -1114,20 +1137,34 @@ final class JarvisNavigationUITests: XCTestCase {
         }
         if let tappableAgenda = visibleElement(in: agendaEvents, within: agendaFrame, safeBottom: agendaFrame.maxY - 140) {
             point(tappableAgenda.frame.midX, tappableAgenda.frame.midY).tap()
-            XCTAssertTrue(element("calendar.editor").waitForExistence(timeout: 5), "Tapping an Agenda event must open its editor")
-            tapElement("calendar.editor.done")
-            XCTAssertTrue(waitUntil(timeout: 5) { !self.element("calendar.editor").exists }, "Agenda event editor did not close")
+            guard element("calendar.editor").waitForExistence(timeout: 5) else {
+                attachTree("missing-calendar.editor-agenda")
+                return XCTFail("Tapping an Agenda event must open its editor")
+            }
+            guard dismissCalendarEditor(
+                in: "calendar.agenda",
+                step: "agenda",
+                failureMessage: "Agenda event editor did not close"
+            ) else {
+                return
+            }
         }
 
         // 7. Month view: vertical touch swipe starting inside a day cell/event pill does not open an editor, and tap still opens.
         tapElement("calendar.mode.month")
         let month = element("calendar.month")
-        XCTAssertTrue(month.waitForExistence(timeout: 10), "Calendar Month view did not open")
+        guard month.waitForExistence(timeout: 10) else {
+            attachTree("missing-calendar.month")
+            return XCTFail("Calendar Month view did not open")
+        }
         let monthDays = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.month.day.'"))
         let monthEvents = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.month.event.'"))
-        XCTAssertTrue(monthDays.firstMatch.waitForExistence(timeout: 5), "Month day cells did not load")
+        guard monthDays.firstMatch.waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.month.days")
+            return XCTFail("Month day cells did not load")
+        }
         let monthFrame = month.frame
         if let dayCell = visibleElement(in: monthDays, within: monthFrame, safeBottom: monthFrame.maxY - 140) {
             dragVertically(
@@ -1141,10 +1178,63 @@ final class JarvisNavigationUITests: XCTestCase {
         if monthEvents.firstMatch.waitForExistence(timeout: 5),
            let monthRow = visibleElement(in: monthEvents, within: monthFrame, safeBottom: monthFrame.maxY - 140) {
             point(monthRow.frame.midX, monthRow.frame.midY).tap()
-            XCTAssertTrue(element("calendar.editor").waitForExistence(timeout: 5), "Tapping a Month event must open its editor")
-            tapElement("calendar.editor.done")
-            XCTAssertTrue(waitUntil(timeout: 5) { !self.element("calendar.editor").exists }, "Month event editor did not close")
+            guard element("calendar.editor").waitForExistence(timeout: 5) else {
+                attachTree("missing-calendar.editor-month")
+                return XCTFail("Tapping a Month event must open its editor")
+            }
+            guard dismissCalendarEditor(
+                in: "calendar.month",
+                step: "month",
+                failureMessage: "Month event editor did not close"
+            ) else {
+                return
+            }
         }
+    }
+
+    /// Dismisses an open inline calendar editor, scrolling the enclosing calendar scroll view if an inline Agenda or
+    /// Month editor's footer sits beneath the floating bar, and fails early with an accessibility tree dump on error.
+    private func dismissCalendarEditor(
+        in scrollIdentifier: String,
+        preferring preferredButtonIdentifier: String = "calendar.editor.done",
+        step: String,
+        failureMessage: String
+    ) -> Bool {
+        let preferred = element(preferredButtonIdentifier)
+        let fallback = element("calendar.editor.done")
+        let target: XCUIElement
+        let targetIdentifier: String
+        if preferred.waitForExistence(timeout: preferredButtonIdentifier == "calendar.editor.done" ? 5 : 2) {
+            target = preferred
+            targetIdentifier = preferredButtonIdentifier
+        } else if preferredButtonIdentifier != "calendar.editor.done", fallback.waitForExistence(timeout: 5) {
+            target = fallback
+            targetIdentifier = "calendar.editor.done"
+        } else {
+            attachTree("missing-\(preferredButtonIdentifier)-\(step)")
+            XCTFail("\(failureMessage): missing \(preferredButtonIdentifier) button")
+            return false
+        }
+        let scroll = element(scrollIdentifier)
+        let safeBottom = scroll.exists ? scroll.frame.maxY - 140 : app.frame.maxY - 140
+        for _ in 0..<4 {
+            if target.isHittable, !target.frame.isEmpty, target.frame.maxY <= safeBottom { break }
+            if scroll.exists {
+                scroll.swipeUp(velocity: .slow)
+            } else {
+                app.swipeUp(velocity: .slow)
+            }
+            _ = waitUntil(timeout: 0.4) {
+                target.isHittable && !target.frame.isEmpty && target.frame.maxY <= safeBottom
+            }
+        }
+        target.tap()
+        guard waitUntil(timeout: 5, { !self.element("calendar.editor").exists }) else {
+            attachTree("stuck-calendar.editor-\(step)-after-\(targetIdentifier)")
+            XCTFail(failureMessage)
+            return false
+        }
+        return true
     }
 
     private func dragVertically(from start: CGPoint, deltaY: CGFloat, within scrollFrame: CGRect, safeBottom: CGFloat) {
