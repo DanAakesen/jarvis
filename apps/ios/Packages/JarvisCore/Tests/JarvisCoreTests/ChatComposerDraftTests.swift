@@ -131,4 +131,86 @@ final class ChatComposerDraftTests: XCTestCase {
             .resignFirstResponder(clearBinding: true)
         )
     }
+
+    func testFocusSyncInvalidatesQueuedFocusSyncOnSynchronousBeginEditingBeforeExplicitBlur() throws {
+        var sync = ComposerFocusSync(isFocused: false)
+        // A tap makes UITextView first responder and unrelated updateUIView passes queue .syncBindingFocused.
+        let firstQueuedFocus = try XCTUnwrap(sync.scheduleReconcile(
+            wantsFocus: false,
+            isDisabled: false,
+            isFirstResponder: true
+        ))
+        XCTAssertEqual(firstQueuedFocus.action, .syncBindingFocused)
+        let staleQueuedFocus = try XCTUnwrap(sync.scheduleReconcile(
+            wantsFocus: false,
+            isDisabled: false,
+            isFirstResponder: true
+        ))
+        XCTAssertEqual(staleQueuedFocus.action, .syncBindingFocused)
+        XCTAssertFalse(sync.isCurrent(firstQueuedFocus))
+        XCTAssertTrue(sync.isCurrent(staleQueuedFocus))
+
+        // Synchronous textViewDidBeginEditing lands before the queued block, syncing focus = true,
+        // and then an explicit blur (send / handoff / dictation / in-call) flips wantsFocus = false
+        // before the next updateUIView runs.
+        sync.didSyncFocused()
+        XCTAssertFalse(
+            sync.isCurrent(staleQueuedFocus),
+            "Synchronous beginEditing must invalidate an earlier queued .syncBindingFocused so stale delivery cannot overwrite an explicit blur"
+        )
+
+        // Next updateUIView sees the explicit blur and resigns across repeated updates until UIKit ends editing.
+        let resignRequest = try XCTUnwrap(sync.scheduleReconcile(
+            wantsFocus: false,
+            isDisabled: false,
+            isFirstResponder: true
+        ))
+        XCTAssertEqual(resignRequest.action, .resignFirstResponder(clearBinding: false))
+        let repeatedResignRequest = try XCTUnwrap(sync.scheduleReconcile(
+            wantsFocus: false,
+            isDisabled: false,
+            isFirstResponder: true
+        ))
+        XCTAssertEqual(repeatedResignRequest.action, .resignFirstResponder(clearBinding: false))
+        XCTAssertFalse(sync.isCurrent(resignRequest))
+        XCTAssertTrue(sync.isCurrent(repeatedResignRequest))
+    }
+
+    func testFocusSyncInvalidatesQueuedBlurSyncOnSynchronousEndEditingBeforeProgrammaticFocus() throws {
+        var sync = ComposerFocusSync(isFocused: false)
+        sync.didSyncFocused()
+
+        // Ending editing during updateUIView queues a deferred .syncBindingBlurred.
+        sync.didEndEditing(duringUpdate: true)
+        let staleQueuedBlur = try XCTUnwrap(sync.scheduleReconcile(
+            wantsFocus: true,
+            isDisabled: false,
+            isFirstResponder: false
+        ))
+        XCTAssertEqual(staleQueuedBlur.action, .syncBindingBlurred)
+        XCTAssertTrue(sync.isCurrent(staleQueuedBlur))
+
+        // Synchronous textViewDidEndEditing lands before the queued block, syncing focus = false,
+        // and a newer programmatic focus flips wantsFocus = true before the next updateUIView.
+        sync.didEndEditing(duringUpdate: false)
+        XCTAssertFalse(
+            sync.isCurrent(staleQueuedBlur),
+            "Synchronous endEditing must invalidate an earlier queued .syncBindingBlurred so stale delivery cannot undo a newer programmatic focus"
+        )
+
+        // Next updateUIView honours the newer programmatic focus and becomes first responder.
+        let focusRequest = try XCTUnwrap(sync.scheduleReconcile(
+            wantsFocus: true,
+            isDisabled: false,
+            isFirstResponder: false
+        ))
+        XCTAssertEqual(focusRequest.action, .becomeFirstResponder)
+        XCTAssertTrue(sync.isCurrent(focusRequest))
+
+        // Once first responder matches wantsFocus, a no-op reconcile invalidates any earlier queued request.
+        XCTAssertNil(
+            sync.scheduleReconcile(wantsFocus: true, isDisabled: false, isFirstResponder: true)
+        )
+        XCTAssertFalse(sync.isCurrent(focusRequest))
+    }
 }

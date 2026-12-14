@@ -77,7 +77,6 @@ struct JarvisComposerTextInput: UIViewRepresentable {
         var isDetached = false
         private var editorRevision: UUID
         private var isReconcilingText = false
-        private var focusRequest = 0
         private var focusSync: ComposerFocusSync
 
         init(parent: JarvisComposerTextInput) {
@@ -197,18 +196,15 @@ struct JarvisComposerTextInput: UIViewRepresentable {
         }
 
         func scheduleFocusUpdate(for view: JarvisComposerTextView) {
-            focusRequest &+= 1
-            let action = focusSync.reconcile(
+            guard let request = focusSync.scheduleReconcile(
                 wantsFocus: parent.isFocused.wrappedValue,
                 isDisabled: parent.isDisabled,
                 isFirstResponder: view.isFirstResponder
-            )
-            guard action != .none else { return }
-            let request = focusRequest
+            ) else { return }
             // UIKit delegate callbacks must not write SwiftUI focus state during updateUIView.
             DispatchQueue.main.async { [weak self, weak view] in
-                guard let self, let view, !self.isDetached, request == self.focusRequest else { return }
-                switch action {
+                guard let self, let view, !self.isDetached, self.focusSync.isCurrent(request) else { return }
+                switch request.action {
                 case .none:
                     break
                 case .becomeFirstResponder:

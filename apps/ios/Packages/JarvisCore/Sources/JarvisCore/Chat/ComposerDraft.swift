@@ -70,27 +70,63 @@ public struct ComposerFocusSync: Equatable, Sendable {
         case syncBindingBlurred
     }
 
+    public struct Request: Equatable, Sendable {
+        public let token: UInt64
+        public let action: Action
+
+        public init(token: UInt64, action: Action) {
+            self.token = token
+            self.action = action
+        }
+    }
+
     private var lastSyncedFocus: Bool
     private var pendingResign = false
     private var pendingSyncBlur = false
+    private var generation: UInt64 = 0
 
     public init(isFocused: Bool = false) {
         self.lastSyncedFocus = isFocused
     }
 
-    /// Record that UIKit began editing and SwiftUI's focus binding is now `true`.
+    /// Record that UIKit began editing and SwiftUI's focus binding is now `true`,
+    /// invalidating any earlier queued focus request so stale delivery cannot overwrite a later blur.
     public mutating func didSyncFocused() {
+        generation &+= 1
         lastSyncedFocus = true
         pendingResign = false
         pendingSyncBlur = false
     }
 
-    /// Record that UIKit ended editing. When `duringUpdate` is true, SwiftUI's binding cannot be
-    /// written synchronously, so keep it from re-focusing until the deferred blur sync lands.
+    /// Record that UIKit ended editing and invalidate any earlier queued focus request.
+    /// When `duringUpdate` is true, SwiftUI's binding cannot be written synchronously, so keep it
+    /// from re-focusing until the deferred blur sync lands.
     public mutating func didEndEditing(duringUpdate: Bool) {
+        generation &+= 1
         lastSyncedFocus = false
         pendingResign = false
         pendingSyncBlur = duringUpdate
+    }
+
+    /// Reconcile SwiftUI state with UIKit and mint a request token, invalidating any earlier queued request.
+    public mutating func scheduleReconcile(
+        wantsFocus: Bool,
+        isDisabled: Bool,
+        isFirstResponder: Bool
+    ) -> Request? {
+        generation &+= 1
+        let action = reconcile(
+            wantsFocus: wantsFocus,
+            isDisabled: isDisabled,
+            isFirstResponder: isFirstResponder
+        )
+        guard action != .none else { return nil }
+        return Request(token: generation, action: action)
+    }
+
+    /// Returns `true` only if no newer reconcile or delegate transition has invalidated `request`.
+    public func isCurrent(_ request: Request) -> Bool {
+        request.token == generation
     }
 
     /// Decide how `updateUIView` or `onWindowReady` should reconcile SwiftUI state with UIKit.
