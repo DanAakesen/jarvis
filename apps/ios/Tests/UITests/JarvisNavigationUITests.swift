@@ -649,21 +649,31 @@ final class JarvisNavigationUITests: XCTestCase {
         // 3. Return to Home and open a pinned note into JarvisNoteEditorSheet.
         tapIcon("today")
         XCTAssertTrue(screen(.today).waitForExistence(timeout: 10), "Home did not reopen from Notes")
-        let pinnedTile = element("today.pin.Work/Planning agenda.md")
-        for _ in 0..<5 where !pinnedTile.exists || !pinnedTile.isHittable {
-            element("today.scroll").swipeUp(velocity: .fast)
-        }
+        let homeScroll = element("today.list")
+        XCTAssertTrue(homeScroll.waitForExistence(timeout: 10), "Home scroll container did not appear")
+        let pinnedIdentifier = "today.pin.Work/Planning agenda.md"
+        let pinnedTile = revealPinnedTile(pinnedIdentifier, in: homeScroll, bounds: bounds)
         XCTAssertTrue(pinnedTile.waitForExistence(timeout: 10), "Synthetic pinned note tile did not appear on Home")
-        tapElement("today.pin.Work/Planning agenda.md")
+        XCTAssertTrue(pinnedTile.isHittable, "Synthetic pinned note tile must be hittable on Home")
+        XCTAssertTrue(pinnedTile.label.localizedCaseInsensitiveContains("Planning agenda"),
+                      "Synthetic pinned note tile must be populated with its note title: \(pinnedTile.label)")
+        pinnedTile.tap()
 
         let editorBack = element("editor.back")
         let editorToolbar = element("editor.toolbar")
         let linkedNotes = element("editor.linkedNotes")
+        let editorBody = app.textViews.matching(identifier: "editor.body").firstMatch
         XCTAssertTrue(editorBack.waitForExistence(timeout: 10), "Floating Back missing in open-note editor")
         XCTAssertTrue(editorToolbar.waitForExistence(timeout: 10), "Formatting toolbar missing in open-note editor")
         XCTAssertTrue(linkedNotes.waitForExistence(timeout: 10), "Linked notes missing in open-note editor")
+        XCTAssertTrue(editorBody.waitForExistence(timeout: 10), "Note body editor missing in open-note editor")
         XCTAssertTrue(element("sheet.confirm").exists, "Save checkmark must remain intact in open-note editor")
         XCTAssertTrue(element("sheet.close").exists, "Close button must remain intact in open-note editor")
+
+        let baselineBodies = editorBodyTexts()
+        XCTAssertFalse(baselineBodies.isEmpty, "Note body editor must expose baseline text")
+        XCTAssertTrue(baselineBodies.joined(separator: "\n").contains("For Monday 13:00"),
+                      "Opened pinned note must show its synthetic body text")
 
         XCTAssertLessThan(editorBack.frame.midX, bounds.midX, "Editor Back must float on the left: \(editorBack.frame)")
         XCTAssertLessThanOrEqual(editorBack.frame.maxY, linkedNotes.frame.minY + 1,
@@ -680,15 +690,23 @@ final class JarvisNavigationUITests: XCTestCase {
         }
         picture("notes-editor-sheet-toolbar")
 
-        // Untouched Back dismisses cleanly back to Home.
+        // Untouched Back dismisses cleanly back to Home without prompting.
         tapElement("editor.back")
         XCTAssertTrue(waitUntil(timeout: 5) { !editorToolbar.exists && self.screen(.today).exists },
                       "Clean Back in open-note editor must return to Home")
 
-        // Dirty edit: Back must ask before discarding (no silent save, no lost draft).
-        tapElement("today.pin.Work/Planning agenda.md")
+        // Dirty edit: Keep editing preserves the draft, Discard returns without persisting.
+        let reopenPinnedTile = revealPinnedTile(pinnedIdentifier, in: homeScroll, bounds: bounds)
+        XCTAssertTrue(reopenPinnedTile.isHittable, "Pinned note tile must remain hittable before dirty edit")
+        reopenPinnedTile.tap()
         XCTAssertTrue(editorToolbar.waitForExistence(timeout: 10), "Open-note editor did not reopen")
+        XCTAssertTrue(editorBody.waitForExistence(timeout: 5), "Note body missing on reopen")
         tapElement("editor.heading")
+        XCTAssertTrue(waitUntil(timeout: 5) { self.editorBodyTexts() != baselineBodies },
+                      "Tapping Heading must update the open-note body text")
+        let dirtyBodies = editorBodyTexts()
+        XCTAssertTrue(dirtyBodies.last?.hasSuffix("## ") == true,
+                      "Heading tap must insert the markdown heading prefix: \(dirtyBodies)")
         XCTAssertTrue(editorBack.waitForExistence(timeout: 5), "Editor Back must remain reachable after formatting")
         tapElement("editor.back")
         let keepEditing = app.buttons["Keep editing"]
@@ -698,11 +716,41 @@ final class JarvisNavigationUITests: XCTestCase {
         keepEditing.tap()
         XCTAssertTrue(waitUntil(timeout: 5) { !keepEditing.exists }, "Discard sheet did not close on Keep editing")
         XCTAssertTrue(editorToolbar.exists, "Keep editing must leave the open-note editor open with the draft")
+        XCTAssertEqual(editorBodyTexts(), dirtyBodies, "Keep editing must preserve the unsaved body text")
+
         tapElement("editor.back")
         XCTAssertTrue(discard.waitForExistence(timeout: 5), "Second dirty Back must still confirm discard")
         discard.tap()
         XCTAssertTrue(waitUntil(timeout: 5) { !editorToolbar.exists && self.screen(.today).exists },
                       "Confirming Discard must return to Home")
+
+        // Reopening confirms Discard did not persist the edit and Back is clean again.
+        let verifyTile = revealPinnedTile(pinnedIdentifier, in: homeScroll, bounds: bounds)
+        XCTAssertTrue(verifyTile.isHittable, "Pinned note tile must remain hittable after Discard")
+        verifyTile.tap()
+        XCTAssertTrue(editorToolbar.waitForExistence(timeout: 10), "Open-note editor did not reopen after Discard")
+        XCTAssertTrue(editorBody.waitForExistence(timeout: 5), "Note body missing after Discard")
+        XCTAssertEqual(editorBodyTexts(), baselineBodies, "Discarded edit must not persist when reopening the note")
+        tapElement("editor.back")
+        XCTAssertTrue(waitUntil(timeout: 5) { !editorToolbar.exists && self.screen(.today).exists },
+                      "Reopened note after Discard must dismiss cleanly on Back")
+        XCTAssertFalse(discard.exists, "Clean Back after Discard must not show a discard confirmation")
+    }
+
+    private func editorBodyTexts() -> [String] {
+        let bodies = app.textViews.matching(identifier: "editor.body")
+        return (0..<bodies.count).map { (bodies.element(boundBy: $0).value as? String) ?? "" }
+    }
+
+    private func revealPinnedTile(_ identifier: String, in scroll: XCUIElement, bounds: CGRect) -> XCUIElement {
+        let tile = element(identifier)
+        _ = tile.waitForExistence(timeout: 5)
+        for _ in 0..<6 {
+            if tile.exists && tile.isHittable && tile.frame.maxY <= bounds.maxY - 120 { break }
+            scroll.swipeUp(velocity: .default)
+            _ = waitUntil(timeout: 0.4) { tile.exists && tile.isHittable && tile.frame.maxY <= bounds.maxY - 120 }
+        }
+        return tile
     }
 
     private func copenhagenDayIdentifier(_ date: Date) -> String {

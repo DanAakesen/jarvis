@@ -212,7 +212,15 @@ struct ContentView: View {
         }
         .task { await JarvisAppCache.bindIfNeeded() }
         .task(id: scenePhase == .active) {
-            guard scenePhase == .active, !fixtureMode, let notesClient else { return }
+            guard scenePhase == .active, let notesClient else { return }
+            if fixtureMode {
+#if targetEnvironment(simulator)
+                if ContentView.launchArguments.contains("--screenshot-notes-pinned") {
+                    await JarvisSharedNotes.shared.refresh(notesClient)
+                }
+#endif
+                return
+            }
             while !Task.isCancelled {
                 await JarvisSharedNotes.shared.refresh(notesClient)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }

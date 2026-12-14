@@ -115,12 +115,12 @@ struct JarvisTodayScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicators(.hidden)
+        .accessibilityIdentifier("today.list")
         .jarvisPageHeader {
             JarvisHomeHeader(title: dateTitle, freshnessText: freshnessText, freshnessState: freshnessState,
                              language: language)
         }
         .environment(\.timeZone, calendar.timeZone)
-        .accessibilityIdentifier("today.list")
         .refreshable {
             async let pins: Void = model.refreshPinnedNotes(force: true)
             healthSyncState = await onSyncAppleHealth?()
