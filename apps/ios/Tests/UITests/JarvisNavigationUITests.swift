@@ -1438,18 +1438,19 @@ final class JarvisNavigationUITests: XCTestCase {
             return XCTFail("Synthetic Agenda events did not load")
         }
         let agendaFrame = agenda.frame
+        let agendaSafeBottom = calendarSafeBottom(for: agendaFrame)
         if let agendaRow = visibleElement(
             in: agendaEvents,
             within: agendaFrame,
             minMidY: agendaFrame.minY + 180,
-            safeBottom: agendaFrame.maxY - 140
-        ) ?? visibleElement(in: agendaEvents, within: agendaFrame, safeBottom: agendaFrame.maxY - 140) {
+            safeBottom: agendaSafeBottom
+        ) ?? visibleElement(in: agendaEvents, within: agendaFrame, safeBottom: agendaSafeBottom) {
             let beforeAgendaY = agendaRow.frame.minY
             dragVertically(
                 from: CGPoint(x: agendaRow.frame.midX, y: agendaRow.frame.midY),
                 deltaY: -180,
                 within: agendaFrame,
-                safeBottom: agendaFrame.maxY - 140
+                safeBottom: agendaSafeBottom
             )
             XCTAssertTrue(
                 waitUntil(timeout: 3) { beforeAgendaY - agendaRow.frame.minY > 40 },
@@ -1459,19 +1460,22 @@ final class JarvisNavigationUITests: XCTestCase {
         } else {
             XCTFail("No visible synthetic Agenda event row found for scroll check")
         }
-        if let tappableAgenda = visibleElement(in: agendaEvents, within: agendaFrame, safeBottom: agendaFrame.maxY - 140) {
-            point(tappableAgenda.frame.midX, tappableAgenda.frame.midY).tap()
-            guard element("calendar.editor").waitForExistence(timeout: 5) else {
-                attachTree("missing-calendar.editor-agenda")
-                return XCTFail("Tapping an Agenda event must open its editor")
-            }
-            guard dismissCalendarEditor(
-                in: "calendar.agenda",
-                step: "agenda",
-                failureMessage: "Agenda event editor did not close"
-            ) else {
-                return
-            }
+        guard let tappableAgenda = visibleElement(in: agendaEvents, within: agendaFrame, safeBottom: agendaSafeBottom) else {
+            attachTree("missing-tappable-calendar.agenda.event")
+            return XCTFail("No unobstructed Agenda event row found to tap")
+        }
+        let agendaTapFrame = tappableAgenda.frame
+        point(agendaTapFrame.midX, agendaTapFrame.midY).tap()
+        guard element("calendar.editor").waitForExistence(timeout: 5) else {
+            attachTree("missing-calendar.editor-agenda")
+            return XCTFail("Tapping an Agenda event must open its editor")
+        }
+        guard dismissCalendarEditor(
+            in: "calendar.agenda",
+            step: "agenda",
+            failureMessage: "Agenda event editor did not close"
+        ) else {
+            return
         }
 
         // 7. Month view: vertical touch swipe starting inside a day cell/event pill does not open an editor, and tap still opens.
@@ -1490,18 +1494,26 @@ final class JarvisNavigationUITests: XCTestCase {
             return XCTFail("Month day cells did not load")
         }
         let monthFrame = month.frame
-        if let dayCell = visibleElement(in: monthDays, within: monthFrame, safeBottom: monthFrame.maxY - 140) {
-            dragVertically(
-                from: CGPoint(x: dayCell.frame.midX, y: dayCell.frame.midY),
-                deltaY: -160,
-                within: monthFrame,
-                safeBottom: monthFrame.maxY - 140
-            )
-            XCTAssertFalse(element("calendar.editor").exists, "Vertical swipe on a Month cell must not open an editor")
+        let monthSafeBottom = calendarSafeBottom(for: monthFrame)
+        guard let dayCell = visibleElement(in: monthDays, within: monthFrame, safeBottom: monthSafeBottom) else {
+            attachTree("missing-tappable-calendar.month.day")
+            return XCTFail("No unobstructed Month day cell found for scroll check")
         }
-        if monthEvents.firstMatch.waitForExistence(timeout: 5),
-           let monthRow = visibleElement(in: monthEvents, within: monthFrame, safeBottom: monthFrame.maxY - 140) {
-            point(monthRow.frame.midX, monthRow.frame.midY).tap()
+        let dayCellFrame = dayCell.frame
+        dragVertically(
+            from: CGPoint(x: dayCellFrame.midX, y: dayCellFrame.midY),
+            deltaY: -160,
+            within: monthFrame,
+            safeBottom: monthSafeBottom
+        )
+        XCTAssertFalse(element("calendar.editor").exists, "Vertical swipe on a Month cell must not open an editor")
+        if monthEvents.firstMatch.waitForExistence(timeout: 5) {
+            guard let monthRow = visibleElement(in: monthEvents, within: monthFrame, safeBottom: monthSafeBottom) else {
+                attachTree("missing-tappable-calendar.month.event")
+                return XCTFail("No unobstructed Month event row found to tap")
+            }
+            let monthTapFrame = monthRow.frame
+            point(monthTapFrame.midX, monthTapFrame.midY).tap()
             guard element("calendar.editor").waitForExistence(timeout: 5) else {
                 attachTree("missing-calendar.editor-month")
                 return XCTFail("Tapping a Month event must open its editor")
@@ -1540,7 +1552,7 @@ final class JarvisNavigationUITests: XCTestCase {
             return false
         }
         let scroll = element(scrollIdentifier)
-        let safeBottom = scroll.exists ? scroll.frame.maxY - 140 : app.frame.maxY - 140
+        let safeBottom = scroll.exists ? calendarSafeBottom(for: scroll.frame) : app.frame.maxY - 140
         for _ in 0..<4 {
             if target.isHittable, !target.frame.isEmpty, target.frame.maxY <= safeBottom { break }
             if scroll.exists {
@@ -1590,23 +1602,47 @@ final class JarvisNavigationUITests: XCTestCase {
         return nil
     }
 
+    /// Top safe bound for full-screen calendar scroll views (`calendar.agenda`, `calendar.month`) whose frame starts at
+    /// `y = 0` under the floating `.safeAreaBar(edge: .top)` header (`page.title`). Tapping a row scrolled behind that
+    /// header hits the header bar instead of the event button underneath.
+    private func calendarSafeTop(for scrollFrame: CGRect) -> CGFloat {
+        let title = element("page.title")
+        let titleFrame = title.exists ? title.frame : .zero
+        let headerBottom = titleFrame.isEmpty ? 0 : titleFrame.maxY + 20
+        return max(scrollFrame.minY + 40, headerBottom)
+    }
+
+    /// Bottom safe bound above the Calendar floating bar (`calendar.page`) and bottom navigation dock.
+    private func calendarSafeBottom(for scrollFrame: CGRect) -> CGFloat {
+        let bar = element("calendar.page")
+        let barFrame = bar.exists ? bar.frame : .zero
+        let barTop = barFrame.isEmpty ? scrollFrame.maxY - 140 : barFrame.minY - 12
+        return min(scrollFrame.maxY - 140, barTop)
+    }
+
     private func visibleElement(
         in query: XCUIElementQuery,
         within scrollFrame: CGRect,
         minMidY: CGFloat? = nil,
         safeBottom: CGFloat
     ) -> XCUIElement? {
-        let lowerBound = minMidY ?? (scrollFrame.minY + 40)
+        let safeTop = calendarSafeTop(for: scrollFrame)
+        let lowerMidBound = max(safeTop, minMidY ?? safeTop)
         let count = min(query.count, 20)
+        var fallback: XCUIElement?
         for index in 0..<count {
             let candidate = query.element(boundBy: index)
             guard candidate.exists, candidate.isHittable else { continue }
             let frame = candidate.frame
-            if frame.width >= 18, frame.height >= 18, frame.midY > lowerBound, frame.midY < safeBottom {
+            guard frame.width >= 18, frame.height >= 18 else { continue }
+            if frame.minY >= safeTop, frame.maxY <= safeBottom, frame.midY >= lowerMidBound {
                 return candidate
             }
+            if fallback == nil, frame.midY >= max(lowerMidBound, safeTop + 16), frame.midY <= safeBottom - 16 {
+                fallback = candidate
+            }
         }
-        return nil
+        return fallback
     }
 
     private func emptyGridPoint(
