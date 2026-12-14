@@ -51,6 +51,7 @@ import {
   VaultWriteConflictError,
   createGitHubVaultClient,
   type VaultCommitDetails,
+  type VaultCommitRangeEntry,
   type VaultFile,
   type VaultTreeEntry,
   type VaultTreeRewrite,
@@ -159,7 +160,9 @@ const maxHistoryCommitsPerLookup = 60;
 const maxHistoryPagesPerLookup = 5;
 const bulkBackfillFileThreshold = 25;
 const renameCommitPrefix = 'jarvis: rename note\n\n';
-const structuralCommitPattern = /^(?:jarvis:\s*(?:rename note|rename folder|delete folder|create folder|rename task list note|merge legacy task list note|backfill|migrate|import)|backfill\b|initial (?:commit|import)\b|vault backfill\b)/iu;
+const moveNoteCommitPattern = /^jarvis:\s*move note\b/iu;
+const renameFolderCommitPattern = /^jarvis:\s*rename folder\b/iu;
+const structuralCommitPattern = /^(?:jarvis:\s*(?:rename note|move note|rename folder|delete folder|create folder|rename task list note|merge legacy task list note|backfill|migrate|import)|backfill\b|initial (?:commit|import)\b|vault backfill\b)/iu;
 const bulkBackfillMessagePattern = /\b(?:backfill|migrat(?:e|ion)|bulk|import|normalize|reformat|sync)\b/iu;
 
 function isVerifiedOriginatingOwner(request: FastifyRequest, ownerObjectId: string): boolean {
@@ -180,17 +183,32 @@ function isVerifiedOriginatingOwner(request: FastifyRequest, ownerObjectId: stri
   return request.principal.objectId.toLowerCase() === ownerObjectId.toLowerCase();
 }
 
-function parseRenameCommitPair(message: string): { from: string; to: string } | null {
-  if (!message.startsWith(renameCommitPrefix)) return null;
-  try {
-    const parsed = JSON.parse(message.slice(renameCommitPrefix.length)) as { from?: unknown; to?: unknown };
-    if (typeof parsed.from === 'string' && parsed.from.trim() && typeof parsed.to === 'string' && parsed.to.trim()) {
-      return { from: parsed.from, to: parsed.to };
+function parseRenameCommitPair(
+  details: VaultCommitDetails,
+): { readonly ok: true; readonly pair: { readonly from: string; readonly to: string } | null } | { readonly ok: false; readonly reason: string } {
+  const message = details.message;
+  if (message.startsWith(renameCommitPrefix)) {
+    if (details.messageTruncated) {
+      return { ok: false, reason: 'commit_message_truncated' };
     }
-  } catch {
-    return null;
+    try {
+      const parsed = JSON.parse(message.slice(renameCommitPrefix.length)) as { from?: unknown; to?: unknown };
+      if (
+        typeof parsed.from === 'string' && parsed.from.trim() &&
+        typeof parsed.to === 'string' && parsed.to.trim() &&
+        parsed.from !== parsed.to
+      ) {
+        return { ok: true, pair: { from: parsed.from, to: parsed.to } };
+      }
+      return { ok: false, reason: 'invalid_rename_metadata' };
+    } catch {
+      return { ok: false, reason: 'invalid_rename_metadata' };
+    }
   }
-  return null;
+  if (details.messageTruncated && structuralCommitPattern.test(message.trim())) {
+    return { ok: false, reason: 'commit_message_truncated' };
+  }
+  return { ok: true, pair: null };
 }
 
 function isBackfillOrStructuralCommit(details: VaultCommitDetails): boolean {
@@ -203,27 +221,213 @@ function isBackfillOrStructuralCommit(details: VaultCommitDetails): boolean {
   return false;
 }
 
-function applyPathTracking(editedPaths: Set<string>, details: VaultCommitDetails): void {
-  const renamePair = parseRenameCommitPair(details.message);
-  if (renamePair && editedPaths.has(renamePair.from)) {
-    editedPaths.delete(renamePair.from);
-    editedPaths.add(renamePair.to);
+function pathBasename(path: string): string {
+  const slash = path.lastIndexOf('/');
+  return slash === -1 ? path : path.slice(slash + 1);
+}
+
+function commonDirectoryPrefix(paths: readonly string[]): string {
+  if (paths.length === 0) return '';
+  let shared: string[] | null = null;
+  for (const path of paths) {
+    const slash = path.lastIndexOf('/');
+    if (slash <= 0) return '';
+    const segments = path.slice(0, slash).split('/');
+    if (shared === null) {
+      shared = segments;
+      continue;
+    }
+    let idx = 0;
+    while (idx < shared.length && idx < segments.length && shared[idx] === segments[idx]) {
+      idx += 1;
+    }
+    shared = shared.slice(0, idx);
+    if (shared.length === 0) return '';
   }
-  const renamedSources = new Set<string>();
+  return shared ? shared.join('/') : '';
+}
+
+function resolveFolderMoveBijection(
+  removedPaths: readonly string[],
+  addedPaths: readonly string[],
+): readonly { readonly from: string; readonly to: string }[] | null {
+  if (removedPaths.length === 0 || removedPaths.length !== addedPaths.length) return null;
+  const oldDir = commonDirectoryPrefix(removedPaths);
+  const newDir = commonDirectoryPrefix(addedPaths);
+  if (!oldDir || !newDir || oldDir === newDir) return null;
+  const oldPrefix = `${oldDir}/`;
+  const addedSet = new Set(addedPaths);
+  const pairs: { readonly from: string; readonly to: string }[] = [];
+  for (const from of removedPaths) {
+    if (!from.startsWith(oldPrefix)) return null;
+    const to = `${newDir}/${from.slice(oldPrefix.length)}`;
+    if (!addedSet.has(to)) return null;
+    addedSet.delete(to);
+    pairs.push({ from, to });
+  }
+  return addedSet.size === 0 ? pairs : null;
+}
+
+function reconstructLinearHistory(
+  commits: readonly VaultCommitRangeEntry[],
+  rootSha?: string,
+): { readonly ok: true; readonly ordered: readonly VaultCommitRangeEntry[] } | { readonly ok: false; readonly reason: string } {
+  if (commits.length === 0) {
+    return { ok: true, ordered: [] };
+  }
+  const bySha = new Map<string, VaultCommitRangeEntry>();
+  const childByParent = new Map<string, string>();
+  for (const commit of commits) {
+    if (bySha.has(commit.sha)) {
+      return { ok: false, reason: 'duplicate_commit_in_history' };
+    }
+    if (commit.parents.length > 1) {
+      return { ok: false, reason: 'nonlinear_commit_history' };
+    }
+    bySha.set(commit.sha, commit);
+  }
+  for (const commit of commits) {
+    const parent = commit.parents[0];
+    if (parent !== undefined && bySha.has(parent)) {
+      if (childByParent.has(parent)) {
+        return { ok: false, reason: 'nonlinear_commit_history' };
+      }
+      childByParent.set(parent, commit.sha);
+    }
+  }
+  const heads = commits.filter((commit) => !childByParent.has(commit.sha));
+  const expectedHead = rootSha ?? commits[0]!.sha;
+  if (heads.length !== 1 || heads[0]!.sha !== expectedHead) {
+    return { ok: false, reason: 'commit_history_gap' };
+  }
+  const tipToOldest: VaultCommitRangeEntry[] = [];
+  const visited = new Set<string>();
+  let current: VaultCommitRangeEntry | undefined = heads[0];
+  while (current !== undefined) {
+    if (visited.has(current.sha)) {
+      return { ok: false, reason: 'commit_history_gap' };
+    }
+    visited.add(current.sha);
+    tipToOldest.push(current);
+    const parentSha = current.parents[0];
+    current = parentSha !== undefined ? bySha.get(parentSha) : undefined;
+  }
+  if (tipToOldest.length !== commits.length) {
+    return { ok: false, reason: 'commit_history_gap' };
+  }
+  tipToOldest.reverse();
+  return { ok: true, ordered: tipToOldest };
+}
+
+function sameParents(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((sha, idx) => sha === right[idx]);
+}
+
+function applyPathTracking(
+  editedPaths: ReadonlySet<string>,
+  details: VaultCommitDetails,
+): { readonly ok: true; readonly next: Set<string> } | { readonly ok: false; readonly reason: string } {
+  const parsedRename = parseRenameCommitPair(details);
+  if (!parsedRename.ok) {
+    return parsedRename;
+  }
+  const moves = new Map<string, string>();
+  const moveTargets = new Set<string>();
+  const removed = new Set<string>();
+  const added = new Set<string>();
+
+  const registerMove = (from: string, to: string): boolean => {
+    const existing = moves.get(from);
+    if (existing !== undefined) {
+      return existing === to;
+    }
+    if (moveTargets.has(to)) {
+      return false;
+    }
+    moves.set(from, to);
+    moveTargets.add(to);
+    return true;
+  };
+
   for (const file of details.files) {
-    if (file.status === 'renamed' && file.previousPath) {
-      renamedSources.add(file.previousPath);
-      if (editedPaths.has(file.previousPath)) {
-        editedPaths.delete(file.previousPath);
-        editedPaths.add(file.path);
+    if (file.status === 'renamed') {
+      if (!file.previousPath) {
+        return { ok: false, reason: 'missing_rename_source' };
+      }
+      if (!registerMove(file.previousPath, file.path)) {
+        return { ok: false, reason: 'conflicting_move_metadata' };
+      }
+    } else if (file.status === 'removed') {
+      removed.add(file.path);
+    } else if (file.status === 'added') {
+      added.add(file.path);
+    }
+  }
+
+  if (parsedRename.pair) {
+    if (!registerMove(parsedRename.pair.from, parsedRename.pair.to)) {
+      return { ok: false, reason: 'conflicting_move_metadata' };
+    }
+    removed.delete(parsedRename.pair.from);
+    added.delete(parsedRename.pair.to);
+  }
+
+  const unmatchedRemovedList = [...removed].filter((path) => !moves.has(path));
+  const unmatchedAddedList = [...added].filter((path) => !moveTargets.has(path));
+  const trimmedMessage = details.message.trim();
+
+  if (moveNoteCommitPattern.test(trimmedMessage)) {
+    if (unmatchedRemovedList.length === 1 && unmatchedAddedList.length === 1) {
+      const from = unmatchedRemovedList[0]!;
+      const to = unmatchedAddedList[0]!;
+      if (from !== to && pathBasename(from) === pathBasename(to)) {
+        if (!registerMove(from, to)) {
+          return { ok: false, reason: 'conflicting_move_metadata' };
+        }
+        removed.delete(from);
+        added.delete(to);
+      }
+    }
+  } else if (renameFolderCommitPattern.test(trimmedMessage)) {
+    const allFrom = [...moves.keys(), ...unmatchedRemovedList];
+    const allTo = [...moves.values(), ...unmatchedAddedList];
+    const pairs = resolveFolderMoveBijection(allFrom, allTo);
+    if (pairs) {
+      for (const { from, to } of pairs) {
+        if (!registerMove(from, to)) {
+          return { ok: false, reason: 'conflicting_move_metadata' };
+        }
+        removed.delete(from);
+        added.delete(to);
       }
     }
   }
-  for (const file of details.files) {
-    if (file.status === 'removed' && !renamedSources.has(file.path) && renamePair?.from !== file.path) {
-      editedPaths.delete(file.path);
+
+  const unmatchedRemoved = new Set<string>([...removed].filter((path) => !moves.has(path)));
+  const unmatchedAdded = new Set<string>([...added].filter((path) => !moveTargets.has(path)));
+  const hasUnmatchedAddedMarkdown = [...unmatchedAdded].some((path) => /\.md$/iu.test(path));
+  if (hasUnmatchedAddedMarkdown) {
+    for (const trackedPath of editedPaths) {
+      if (unmatchedRemoved.has(trackedPath)) {
+        return { ok: false, reason: 'unresolved_move' };
+      }
     }
   }
+
+  const overwrittenTargets = new Set<string>([...moveTargets, ...unmatchedAdded]);
+  const next = new Set<string>();
+  for (const path of editedPaths) {
+    const movedTo = moves.get(path);
+    if (movedTo !== undefined) {
+      next.add(movedTo);
+      continue;
+    }
+    if (unmatchedRemoved.has(path) || overwrittenTargets.has(path)) {
+      continue;
+    }
+    next.add(path);
+  }
+  return { ok: true, next };
 }
 
 const folderRules: FolderRules = { isNote: isIndexedNotePath, visibleSegment: visibleDirectorySegment };
@@ -2671,61 +2875,60 @@ export function createVaultModule(options: {
           if (!range.complete) {
             return { status: 'incomplete', reason: 'commit_list_truncated' };
           }
+          const reconstructed = reconstructLinearHistory(range.commits, range.rootSha);
+          if (!reconstructed.ok) {
+            return { status: 'incomplete', reason: reconstructed.reason };
+          }
+          const ordered = reconstructed.ordered;
           const startMs = startUtc.getTime();
           const endMs = endUtcExclusive.getTime();
-          const windowCommits = range.commits
-            .filter((commit) => {
-              const ms = commit.committedAt.getTime();
-              return ms >= startMs && ms < endMs;
-            })
-            .sort((left, right) => left.committedAt.getTime() - right.committedAt.getTime());
-          if (windowCommits.length === 0) {
+          let firstInWindowIndex = -1;
+          let lastInWindowIndex = -1;
+          for (let idx = 0; idx < ordered.length; idx += 1) {
+            const ms = ordered[idx]!.committedAt.getTime();
+            if (ms >= startMs && ms < endMs) {
+              if (firstInWindowIndex === -1) firstInWindowIndex = idx;
+              lastInWindowIndex = idx;
+            }
+          }
+          if (firstInWindowIndex === -1) {
             return { status: 'ok', notes: [] };
           }
-          const subsequentCommits = range.commits
-            .filter((commit) => commit.committedAt.getTime() >= endMs)
-            .sort((left, right) => left.committedAt.getTime() - right.committedAt.getTime());
-          if (windowCommits.length + subsequentCommits.length > maxHistoryCommitsPerLookup) {
+          const commitsToInspect = ordered.slice(firstInWindowIndex);
+          if (commitsToInspect.length > maxHistoryCommitsPerLookup) {
             return { status: 'incomplete', reason: 'commit_history_limit_exceeded' };
           }
 
-          const editedPaths = new Set<string>();
-          for (const commit of windowCommits) {
-            signal.throwIfAborted();
-            if (commit.parents.length > 1) {
-              return { status: 'incomplete', reason: 'merge_commit_in_window' };
+          let editedPaths = new Set<string>();
+          for (let idx = 0; idx < commitsToInspect.length; idx += 1) {
+            const commit = commitsToInspect[idx]!;
+            const absoluteIdx = firstInWindowIndex + idx;
+            if (editedPaths.size === 0 && absoluteIdx > lastInWindowIndex) {
+              break;
             }
+            signal.throwIfAborted();
             const details = await options.client.commitDetails(commit.sha, signal);
-            if (details.truncated || details.parents.length > 1) {
+            if (
+              details.truncated ||
+              details.parents.length > 1 ||
+              details.sha !== commit.sha ||
+              !sameParents(details.parents, commit.parents)
+            ) {
               return { status: 'incomplete', reason: 'commit_files_incomplete' };
             }
-            applyPathTracking(editedPaths, details);
-            if (isBackfillOrStructuralCommit(details)) continue;
+            const tracked = applyPathTracking(editedPaths, details);
+            if (!tracked.ok) {
+              return { status: 'incomplete', reason: tracked.reason };
+            }
+            editedPaths = tracked.next;
+            const ms = commit.committedAt.getTime();
+            const inWindow = ms >= startMs && ms < endMs;
+            if (!inWindow || isBackfillOrStructuralCommit(details)) continue;
             for (const file of details.files) {
-              if (file.status === 'modified' && file.changes > 0) {
-                editedPaths.add(file.path);
-              } else if (file.status === 'renamed' && file.changes > 0) {
+              if (!isIndexedNotePath(file.path)) continue;
+              if ((file.status === 'modified' || file.status === 'renamed') && file.changes > 0) {
                 editedPaths.add(file.path);
               }
-            }
-          }
-
-          if (editedPaths.size === 0) {
-            return { status: 'ok', notes: [] };
-          }
-
-          for (const commit of subsequentCommits) {
-            signal.throwIfAborted();
-            if (commit.parents.length > 1) {
-              return { status: 'incomplete', reason: 'merge_commit_after_window' };
-            }
-            const details = await options.client.commitDetails(commit.sha, signal);
-            if (details.truncated || details.parents.length > 1) {
-              return { status: 'incomplete', reason: 'subsequent_commit_incomplete' };
-            }
-            applyPathTracking(editedPaths, details);
-            if (editedPaths.size === 0) {
-              return { status: 'ok', notes: [] };
             }
           }
 

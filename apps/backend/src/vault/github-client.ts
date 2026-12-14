@@ -84,6 +84,7 @@ export interface VaultCommitRangeEntry {
   readonly parents: readonly string[];
   readonly committedAt: Date;
   readonly message: string;
+  readonly messageTruncated?: boolean;
 }
 
 export type VaultCommitFileStatus = 'added' | 'modified' | 'removed' | 'renamed' | 'copied' | 'changed';
@@ -98,6 +99,7 @@ export interface VaultCommitFileChange {
 export interface VaultCommitRangeResult {
   readonly commits: readonly VaultCommitRangeEntry[];
   readonly complete: boolean;
+  readonly rootSha?: string;
 }
 
 export interface VaultCommitDetails extends VaultCommitRangeEntry {
@@ -602,6 +604,8 @@ export function createGitHubVaultClient(options: {
   ]);
   const hasNextLink = (header: string | null): boolean =>
     typeof header === 'string' && /<[^>]+>\s*;\s*rel="next"/iu.test(header);
+  const maxCommitMessageLength = 4096;
+
   const parseCommitRangeEntry = (entry: unknown): VaultCommitRangeEntry => {
     const commit = object(entry);
     const details = object(commit?.commit);
@@ -623,11 +627,13 @@ export function createGitHubVaultClient(options: {
       }
       parents.push(parentSha.toLowerCase());
     }
+    const messageTruncated = message.length > maxCommitMessageLength;
     return {
       sha: sha.toLowerCase(),
       parents,
       committedAt: new Date(rawDate),
-      message: message.slice(0, 500),
+      message: messageTruncated ? message.slice(0, maxCommitMessageLength) : message,
+      ...(messageTruncated ? { messageTruncated: true } : {}),
     };
   };
 
@@ -647,10 +653,11 @@ export function createGitHubVaultClient(options: {
       const perPage = 100;
       const commits: VaultCommitRangeEntry[] = [];
       const seen = new Set<string>();
+      let pinnedSha: string | undefined;
       for (let page = 1; page <= maxPages; page += 1) {
         signal.throwIfAborted();
         const query = new URLSearchParams({
-          sha: VAULT_BRANCH,
+          sha: pinnedSha ?? VAULT_BRANCH,
           since: since.toISOString(),
           per_page: String(perPage),
           page: String(page),
@@ -665,22 +672,50 @@ export function createGitHubVaultClient(options: {
         if (!response.ok || !Array.isArray(value) || value.length > perPage) {
           throw new Error('Could not read vault commit history');
         }
+        const nextLink = hasNextLink(response.headers.get('link'));
+        if (value.length === 0) {
+          return {
+            commits,
+            complete: !nextLink,
+            ...(pinnedSha ? { rootSha: pinnedSha } : {}),
+          };
+        }
         for (const entry of value) {
           const parsed = parseCommitRangeEntry(entry);
-          if (!seen.has(parsed.sha)) {
-            seen.add(parsed.sha);
-            commits.push(parsed);
+          if (seen.has(parsed.sha)) {
+            // A repeated commit across pages indicates pagination shifted (e.g. a moving branch).
+            return {
+              commits,
+              complete: false,
+              ...(pinnedSha ? { rootSha: pinnedSha } : {}),
+            };
           }
+          seen.add(parsed.sha);
+          commits.push(parsed);
         }
-        const nextLink = hasNextLink(response.headers.get('link'));
+        if (pinnedSha === undefined && commits.length > 0) {
+          pinnedSha = commits[0]!.sha;
+        }
         if (!nextLink && value.length < perPage) {
-          return { commits, complete: true };
+          return {
+            commits,
+            complete: true,
+            ...(pinnedSha ? { rootSha: pinnedSha } : {}),
+          };
         }
         if (page === maxPages) {
-          return { commits, complete: false };
+          return {
+            commits,
+            complete: false,
+            ...(pinnedSha ? { rootSha: pinnedSha } : {}),
+          };
         }
       }
-      return { commits, complete: false };
+      return {
+        commits,
+        complete: false,
+        ...(pinnedSha ? { rootSha: pinnedSha } : {}),
+      };
     },
 
     async commitDetails(sha, signal) {
