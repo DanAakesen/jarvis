@@ -38,7 +38,7 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
   if (nutritionSuggestions && !nutritionTargets) throw new TypeError('Health nutrition suggestions require nutrition targets');
   const tools = data ? [healthQueryTool(data.query), healthShowTool(data.query),
     ...(data.gymTools ? gymTools(data.gymTools) : []),
-    ...(internalNutrition ? [healthFoodTool(internalNutrition), healthFoodReviewTool(internalNutrition, Date.now, data.foodLookup, data.healthTextModel)] : []),
+    ...(internalNutrition ? [healthFoodTool(internalNutrition, Date.now, data.nutritionLabelPhoto), healthFoodReviewTool(internalNutrition, Date.now, data.foodLookup, data.healthTextModel)] : []),
     ...(savedNutrition ? [healthSavedFoodTool(savedNutrition)] : []),
     ...(nutritionTargets ? [healthNutritionTargetsTool(nutritionTargets)] : []),
     ...(nutritionTargets && nutritionSuggestions ? [healthNutritionSuggestTool(nutritionTargets, nutritionSuggestions)] : []),

@@ -44,17 +44,17 @@ and when this file no longer matches the registry.
 | 2 | `workspace_command` | 12642 | 3466 | 13655 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1523 |
 | 4 | `set_theme` | 941 | 941 | 1020 |
-| 5 | `health_food_review` | 891 | 891 | 1188 |
+| 5 | `health_food_review` | 891 | 891 | 1218 |
 | 6 | `calendar_create_event` | 791 | 330 | 903 |
-| 7 | `github_write` | 590 | 590 | 946 |
-| 8 | `apple_maps` | 536 | 536 | 951 |
-| 9 | `health_show` | 498 | 498 | 1106 |
-| 10 | `health_saved_food` | 489 | 489 | 686 |
-| 11 | `health_nutrition_history` | 447 | 447 | 686 |
-| 12 | `message_dan` | 444 | 444 | 880 |
-| 13 | `health_query` | 391 | 391 | 1182 |
-| 14 | `calendar_create_events` | 349 | 349 | 447 |
-| 15 | `health_food` | 340 | 340 | 542 |
+| 7 | `health_food` | 690 | 690 | 1037 |
+| 8 | `github_write` | 590 | 590 | 946 |
+| 9 | `apple_maps` | 536 | 536 | 951 |
+| 10 | `health_show` | 498 | 498 | 1106 |
+| 11 | `health_saved_food` | 489 | 489 | 686 |
+| 12 | `health_nutrition_history` | 447 | 447 | 686 |
+| 13 | `message_dan` | 444 | 444 | 880 |
+| 14 | `health_query` | 391 | 391 | 1182 |
+| 15 | `calendar_create_events` | 349 | 349 | 447 |
 
 Schemas above the ceiling, each with a ratchet (they may not grow):
 
@@ -127,7 +127,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `gym_lifts` | health | chat and voice | action | ok | "log a bench press of 80 kg for 5 reps" (en, #1) | ok (10 calls, 3 typed refusals or failures proven) | 233 |  |
 | `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 279 |  |
 | `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 204 |  |
-| `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (9 calls, 1 typed refusals or failures proven) | 340 |  |
+| `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (10 calls, 1 typed refusals or failures proven) | 690 |  |
 | `health_food_review` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #2) | ok (9 calls, 2 typed refusals or failures proven) | 891 |  |
 | `health_nutrition_history` | health | chat and voice | unclassified | ok | "correct the burger in my food log" (en, #3) | ok (5 calls, 1 typed refusals or failures proven) | 447 |  |
 | `health_nutrition_suggest` | health | chat and voice | unclassified | ok | "how many calories have I logged today" (en, #3) | ok (2 calls) | 47 |  |
@@ -207,7 +207,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `set_jarvis_model` | core | chat and voice | action | ok | "turn up the reasoning" (en, #1) | ok (3 calls) | 59 |  |
 | `set_task_model` | factory | chat and voice | action | ok | "Set the coding agent, model, or reasoning for a Ready task" (derived, #1) | ok (3 calls) | 103 |  |
 | `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #1) | ok (3 calls) | 941 |  |
-| `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my spending" (en, #1) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
+| `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my sleep" (en, #3) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `show_knowledge` | notes | chat and voice | unclassified | ok | "show my notes as a graph" (en, #1) | ok | 39 |  |
 | `situation_commit` | pi | activation turn | action | ok | "Compatibility commit for one material whole-state change" (derived, #1) | ok | 104 |  |
 | `situation_lookup` | pi | activation turn | read | ok | "Resolve one source reference from situation_read to a bounded current…" (derived, #2) | ok | 70 |  |

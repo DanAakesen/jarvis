@@ -1,0 +1,601 @@
+import Fastify, { type FastifyRequest } from 'fastify';
+import { describe, expect, it, vi } from 'vitest';
+import { ToolRefusal } from '../core/tool-registry.js';
+import { registerPushRoutes } from '../push/routes.js';
+import { createProactiveConversationContext, type ConversationSelection, type ProactiveConversationContext } from './conversation-context.js';
+import { createItemFeedbackCapability } from './feedback-tool.js';
+import type { FeedbackAction, ProactiveStore } from './store.js';
+import type { Item } from './types.js';
+
+const owner = '11111111-1111-4111-8111-111111111111';
+const otherOwner = '22222222-2222-4222-8222-222222222222';
+const findingA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const findingB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const signal = new AbortController().signal;
+
+function makeFinding(overrides: Partial<Item> = {}): Item {
+  return {
+    id: findingA,
+    kind: 'finding',
+    category: 'deadline',
+    urgency: 'normal',
+    title: 'Renew passport',
+    body: 'Passport expires next month.',
+    dueAt: null,
+    dedupeKey: 'passport',
+    evidence: [],
+    state: 'new',
+    snoozedUntil: null,
+    feedback: null,
+    createdAt: new Date(Date.now() - 60_000).toISOString(),
+    updatedAt: new Date(Date.now() - 60_000).toISOString(),
+    ...overrides,
+  };
+}
+
+interface HarnessOptions {
+  channel?: 'chat' | 'voice' | 'phone';
+  endedAt?: string | null;
+  messageAgeMs?: number;
+  jarvisPi?: 'turn' | 'wake';
+  principalObjectId?: string;
+  useAgentPrincipal?: boolean;
+  includeMessageId?: boolean;
+}
+
+function createHarness(
+  initialItems: Item[] = [makeFinding(), makeFinding({ id: findingB, title: 'Flight check-in', dedupeKey: 'flight' })],
+  proactiveConversationContext?: ProactiveConversationContext,
+) {
+  const items = new Map<string, Item>(initialItems.map((item) => [item.id, structuredClone(item)]));
+  const messages = new Map<string, { id: string; sessionId: string; role: 'dan' | 'jarvis'; text: string; at: Date }>();
+  const sessions = new Map<string, { id: string; channel: 'chat' | 'voice' | 'phone'; endedAt: string | null }>();
+  let nextId = 1;
+
+  const applyFeedback = vi.fn(async (
+    id: string,
+    action: FeedbackAction,
+    snoozeUntil?: string,
+    expected?: { state: Item['state']; snoozedUntil: string | null; feedback: Item['feedback']; title: string; body: string; dueAt: string | null; urgency: Item['urgency'] },
+  ) => {
+    const current = items.get(id);
+    if (!current || current.kind !== 'finding') return undefined;
+    if (expected && (
+      current.state !== expected.state ||
+      current.snoozedUntil !== expected.snoozedUntil ||
+      current.feedback !== expected.feedback ||
+      current.title !== expected.title ||
+      current.body !== expected.body ||
+      current.dueAt !== expected.dueAt ||
+      current.urgency !== expected.urgency
+    )) return undefined;
+    const updated: Item = {
+      ...current,
+      state: action === 'dismiss' ? 'dismissed' : action === 'snooze' ? 'snoozed' : action === 'seen' ? 'seen' : current.state,
+      snoozedUntil: action === 'snooze' ? (snoozeUntil ?? null) : null,
+      feedback: action === 'useful' || action === 'wrong' ? action : current.feedback,
+      updatedAt: new Date().toISOString(),
+    };
+    items.set(id, updated);
+    return structuredClone(updated);
+  });
+
+  const store = {
+    items: {
+      get: vi.fn(async (id: string) => {
+        const found = items.get(id);
+        return found ? structuredClone(found) : undefined;
+      }),
+      list: vi.fn(async () => Array.from(items.values()).map((item) => structuredClone(item))),
+      applyFeedback,
+    },
+  } as unknown as ProactiveStore;
+
+  const capability = createItemFeedbackCapability(store, owner);
+
+  function addTurn(text: string, opts: HarnessOptions = {}) {
+    const id = String(nextId++);
+    const sessionId = 'session-1';
+    const channel = opts.channel ?? 'chat';
+    sessions.set(sessionId, { id: sessionId, channel, endedAt: opts.endedAt ?? null });
+    const at = new Date(Date.now() - (opts.messageAgeMs ?? 5_000));
+    messages.set(id, { id, sessionId, role: 'dan', text, at });
+    const headers: Record<string, string> = {};
+    if (opts.includeMessageId !== false) headers['x-jarvis-message-id'] = id;
+    const useAgent = opts.useAgentPrincipal ?? true;
+    const request = {
+      ...(useAgent ? { agentPrincipal: { kind: 'jarvis-agent' } } : {}),
+      ...(opts.principalObjectId ? { principal: { objectId: opts.principalObjectId } } : {}),
+      ...(opts.jarvisPi ? { jarvisPi: opts.jarvisPi } : {}),
+      headers,
+      server: {
+        ownerObjectId: owner,
+        ...(proactiveConversationContext ? { proactiveConversationContext } : {}),
+        conversationStore: {
+          getHistory: async ({ before }: { before?: string }) => ({
+            messages: Array.from(messages.values()).filter((m) => !before || BigInt(m.id) < BigInt(before)),
+          }),
+          getSession: async (sid: string) => sessions.get(sid) ?? null,
+        },
+      },
+    } as unknown as FastifyRequest;
+    return { id, request };
+  }
+
+  return { capability, items, messages, applyFeedback, addTurn };
+}
+
+describe('proactive_item_feedback interactive owner PI', () => {
+  it.each([
+    { channel: 'chat' as const, text: 'Let us revisit that passport thing tomorrow morning', action: 'snooze' as const },
+    { channel: 'voice' as const, text: 'Skub den her til i morgen formiddag', action: 'snooze' as const },
+    { channel: 'chat' as const, text: 'Never mind, drop that one', action: 'dismiss' as const },
+    { channel: 'voice' as const, text: 'Bare glem den der', action: 'dismiss' as const },
+    { channel: 'chat' as const, text: 'Yeah that was actually really helpful', action: 'useful' as const },
+    { channel: 'voice' as const, text: 'Det passer altså ikke', action: 'wrong' as const },
+    { channel: 'chat' as const, text: 'Got it, thanks', action: 'seen' as const },
+  ])('handles natural %s follow-up (%s) on an authenticated interactive PI turn after prior recall without requiring spoken IDs', async ({ channel, text, action }) => {
+    const { capability, items, applyFeedback, addTurn } = createHarness();
+    const recallTurn = addTurn('What findings do I have?', { channel, jarvisPi: 'turn' });
+    await capability.remember(recallTurn.request, signal, [items.get(findingA)!]);
+
+    const snoozeUntil = new Date(Date.now() + 2 * 3_600_000).toISOString();
+    const { request } = addTurn(text, { channel, jarvisPi: 'turn' });
+    const result = await capability.tool.execute(
+      action === 'snooze' ? { itemId: findingA, action, snoozeUntil } : { itemId: findingA, action },
+      request,
+      signal,
+    );
+    expect(result).toMatchObject({
+      itemId: findingA,
+      action,
+      saved: true,
+      ...(action === 'snooze' ? { state: 'snoozed', snoozedUntil: snoozeUntil } : {}),
+      ...(action === 'dismiss' ? { state: 'dismissed' } : {}),
+      ...(action === 'seen' ? { state: 'seen' } : {}),
+      ...(action === 'useful' || action === 'wrong' ? { feedback: action } : {}),
+    });
+    expect(applyFeedback).toHaveBeenCalledOnce();
+  });
+
+  it('allows an explicit finding UUID in the owner message without prior recall', async () => {
+    const { capability, applyFeedback, addTurn } = createHarness();
+    const { request } = addTurn(`Dismiss ${findingA}`, { jarvisPi: 'turn' });
+    const result = await capability.tool.execute({ itemId: findingA, action: 'dismiss' }, request, signal);
+    expect(result).toMatchObject({ itemId: findingA, action: 'dismiss', saved: true, state: 'dismissed' });
+    expect(applyFeedback).toHaveBeenCalledOnce();
+  });
+
+  it('refuses absent or expired recall on natural interactive PI follow-ups', async () => {
+    const { capability, items, applyFeedback, addTurn } = createHarness();
+
+    // No prior recall and no explicit UUID in owner text.
+    const withoutRecall = addTurn('Never mind, drop that one', { jarvisPi: 'turn' });
+    await expect(
+      capability.tool.execute({ itemId: findingA, action: 'dismiss' }, withoutRecall.request, signal),
+    ).rejects.toThrow(/Recall the current findings/u);
+
+    // Expired recall (> 15 minutes) cannot skip material freshness.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-01T10:00:00Z'));
+      const expiredHarness = createHarness();
+      const recallTurn = expiredHarness.addTurn('What findings do I have?', { jarvisPi: 'turn' });
+      await expiredHarness.capability.remember(recallTurn.request, signal, [expiredHarness.items.get(findingA)!]);
+      vi.advanceTimersByTime(16 * 60_000);
+      const lateFollowUp = expiredHarness.addTurn('Drop that one', { jarvisPi: 'turn' });
+      await expect(
+        expiredHarness.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, lateFollowUp.request, signal),
+      ).rejects.toThrow(/Recall the current findings/u);
+      expect(expiredHarness.applyFeedback).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(items.get(findingA)?.state).toBe('new');
+    expect(applyFeedback).not.toHaveBeenCalled();
+  });
+
+  it('replays the same feedback idempotently and refuses a changed target or action on the same owner message', async () => {
+    const { capability, items, applyFeedback, addTurn } = createHarness();
+    const recallTurn = addTurn('Show findings', { jarvisPi: 'turn' });
+    await capability.remember(recallTurn.request, signal, [items.get(findingA)!, items.get(findingB)!]);
+
+    const { request } = addTurn('Drop the passport alert', { jarvisPi: 'turn' });
+    const first = await capability.tool.execute({ itemId: findingA, action: 'dismiss' }, request, signal);
+    expect(first).toMatchObject({ itemId: findingA, saved: true, state: 'dismissed' });
+
+    const replay = await capability.tool.execute({ itemId: findingA, action: 'dismiss' }, request, signal);
+    expect(replay).toMatchObject({ itemId: findingA, saved: false, alreadyApplied: true, state: 'dismissed' });
+    expect(applyFeedback).toHaveBeenCalledOnce();
+
+    await expect(
+      capability.tool.execute({ itemId: findingB, action: 'dismiss' }, request, signal),
+    ).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(
+      capability.tool.execute({ itemId: findingA, action: 'useful' }, request, signal),
+    ).rejects.toBeInstanceOf(ToolRefusal);
+    expect(applyFeedback).toHaveBeenCalledOnce();
+  });
+
+  it('refuses when the recalled finding changed and does not let a same-turn reread mask the change or substitute for prior recall', async () => {
+    const { capability, items, applyFeedback, addTurn } = createHarness();
+    const recallTurn = addTurn('What findings do I have?', { jarvisPi: 'turn' });
+    await capability.remember(recallTurn.request, signal, [items.get(findingA)!]);
+
+    const current = items.get(findingA)!;
+    const mutated = { ...current, title: 'Renew passport urgently', urgency: 'high' as const };
+    items.set(findingA, mutated);
+
+    const followup = addTurn('Sure, dismiss that one', { jarvisPi: 'turn' });
+    // Even if PI silently re-reads the mutated finding on the same turn, the earlier user-visible recall governs freshness.
+    await capability.remember(followup.request, signal, [mutated]);
+    await expect(
+      capability.tool.execute({ itemId: findingA, action: 'dismiss' }, followup.request, signal),
+    ).rejects.toThrow(/changed since recall/u);
+
+    // A same-turn reread with no prior user-visible recall is also refused.
+    const freshHarness = createHarness();
+    const singleTurn = freshHarness.addTurn('Dismiss that finding', { jarvisPi: 'turn' });
+    await freshHarness.capability.remember(singleTurn.request, signal, [freshHarness.items.get(findingA)!]);
+    await expect(
+      freshHarness.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, singleTurn.request, signal),
+    ).rejects.toThrow(/Recall the current findings/u);
+    expect(freshHarness.applyFeedback).not.toHaveBeenCalled();
+    expect(applyFeedback).not.toHaveBeenCalled();
+  });
+
+  it('refuses when the finding mutates concurrently right before persistence', async () => {
+    const harness = createHarness();
+    const recallTurn = harness.addTurn('Show findings', { jarvisPi: 'turn' });
+    await harness.capability.remember(recallTurn.request, signal, [harness.items.get(findingA)!]);
+    harness.applyFeedback.mockResolvedValueOnce(undefined);
+    const turn = harness.addTurn('Drop it', { jarvisPi: 'turn' });
+
+    await expect(
+      harness.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, turn.request, signal),
+    ).rejects.toThrow(/changed, is missing or is hidden/u);
+  });
+
+  it('enforces snooze time bounds and refuses missing or non-finding targets', async () => {
+    const { capability, items, applyFeedback, addTurn } = createHarness();
+    const recallTurn = addTurn('Show findings', { jarvisPi: 'turn' });
+    await capability.remember(recallTurn.request, signal, [items.get(findingA)!]);
+
+    const { request } = addTurn('Push it to next month', { jarvisPi: 'turn' });
+    const tooFar = new Date(Date.now() + 9 * 24 * 3_600_000).toISOString();
+    const inPast = new Date(Date.now() - 60_000).toISOString();
+    await expect(capability.tool.execute({ itemId: findingA, action: 'snooze', snoozeUntil: tooFar }, request, signal)).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(capability.tool.execute({ itemId: findingA, action: 'snooze', snoozeUntil: inPast }, request, signal)).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(capability.tool.execute({ itemId: findingA, action: 'snooze' }, request, signal)).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(capability.tool.execute({ itemId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', action: 'dismiss' }, request, signal)).rejects.toBeInstanceOf(ToolRefusal);
+    items.set(findingA, makeFinding({ kind: 'event' as unknown as Item['kind'] }));
+    await expect(capability.tool.execute({ itemId: findingA, action: 'dismiss' }, request, signal)).rejects.toBeInstanceOf(ToolRefusal);
+    expect(applyFeedback).not.toHaveBeenCalled();
+  });
+
+  it('refuses background wakes, phone sessions, ended sessions, stale messages, unauthorized callers, and keeps non-PI parsing intact', async () => {
+    const { capability, applyFeedback, addTurn } = createHarness();
+
+    const wake = addTurn('Drop that finding', { jarvisPi: 'wake' });
+    await expect(capability.tool.execute({ itemId: findingA, action: 'dismiss' }, wake.request, signal)).rejects.toThrow(/background wake/u);
+
+    const phone = addTurn('Drop that finding', { channel: 'phone', jarvisPi: 'turn' });
+    await expect(capability.tool.execute({ itemId: findingA, action: 'dismiss' }, phone.request, signal)).rejects.toBeInstanceOf(ToolRefusal);
+
+    const ended = addTurn('Drop that finding', { endedAt: new Date().toISOString(), jarvisPi: 'turn' });
+    await expect(capability.tool.execute({ itemId: findingA, action: 'dismiss' }, ended.request, signal)).rejects.toBeInstanceOf(ToolRefusal);
+
+    const stale = addTurn('Drop that finding', { messageAgeMs: 20 * 60_000, jarvisPi: 'turn' });
+    await expect(capability.tool.execute({ itemId: findingA, action: 'dismiss' }, stale.request, signal)).rejects.toBeInstanceOf(ToolRefusal);
+
+    const unauthorized = addTurn('Drop that finding', { useAgentPrincipal: false, principalObjectId: otherOwner, jarvisPi: 'turn' });
+    await expect(capability.tool.execute({ itemId: findingA, action: 'dismiss' }, unauthorized.request, signal)).rejects.toBeInstanceOf(ToolRefusal);
+
+    const noMessageId = addTurn('Drop that finding', { includeMessageId: false, jarvisPi: 'turn' });
+    await expect(capability.tool.execute({ itemId: findingA, action: 'dismiss' }, noMessageId.request, signal)).rejects.toBeInstanceOf(ToolRefusal);
+
+    // Non-PI caller (no jarvisPi) keeps existing explicit command/intent requirement.
+    const nonPi = addTurn('Never mind, drop that one');
+    await expect(capability.tool.execute({ itemId: findingA, action: 'dismiss' }, nonPi.request, signal)).rejects.toThrow(/Directly request/u);
+
+    expect(applyFeedback).not.toHaveBeenCalled();
+  });
+
+  it('supports immediate natural replies in Chat and Voice from the real push route -> proactiveConversationContext -> openedFinding path with stale, supersession, expiry, cross-owner, wrong-target, CAS, and replay protections', async () => {
+    let clock = new Date();
+    let storedSelection: ConversationSelection | undefined;
+    const items = new Map<string, Item>([
+      [findingA, makeFinding()],
+      [findingB, makeFinding({ id: findingB, title: 'Flight check-in', dedupeKey: 'flight' })],
+    ]);
+    const context = createProactiveConversationContext(
+      owner,
+      { async get(id) { const item = items.get(id); return item ? structuredClone(item) : undefined; } },
+      {
+        async read() { return storedSelection; },
+        async select(sel) { storedSelection = sel; return true; },
+      },
+      undefined,
+      () => clock,
+    );
+
+    const app = Fastify();
+    app.decorate('proactiveConversationContext', context);
+    app.addHook('preHandler', async (req) => {
+      const caller = req.headers['x-test-owner'];
+      if (typeof caller === 'string') req.principal = { objectId: caller } as never;
+    });
+    registerPushRoutes(app, true, () => ({
+      store: {} as never,
+      publicOrigin: 'https://jarvis.test',
+    }));
+    await app.ready();
+
+    try {
+      // Cross-owner open via real push route is rejected with 404 and selects nothing.
+      const crossOpen = await app.inject({
+        method: 'POST',
+        url: `/proactive/items/${findingA}/conversation`,
+        headers: { 'x-test-owner': otherOwner },
+      });
+      expect(crossOpen.statusCode).toBe(404);
+      expect(await context.openedFinding?.(owner)).toBeUndefined();
+
+      // Owner opens finding A via the real push route -> selects server-side -> live turn read -> Chat immediate natural snooze.
+      const openA = await app.inject({
+        method: 'POST',
+        url: `/proactive/items/${findingA}/conversation`,
+        headers: { 'x-test-owner': owner },
+      });
+      expect(openA.statusCode).toBe(204);
+      const renderedContext = await context.read(owner);
+      expect(renderedContext).toContain(findingA);
+      expect(renderedContext).toContain('Renew passport');
+
+      const harness = createHarness(Array.from(items.values()), context);
+      const snoozeUntil = new Date(Date.now() + 2 * 3_600_000).toISOString();
+      const chatTurn = harness.addTurn('snooze this for two hours', { channel: 'chat', jarvisPi: 'turn' });
+      const snoozed = await harness.capability.tool.execute(
+        { itemId: findingA, action: 'snooze', snoozeUntil },
+        chatTurn.request,
+        signal,
+      );
+      expect(snoozed).toMatchObject({ itemId: findingA, action: 'snooze', saved: true, state: 'snoozed', snoozedUntil: snoozeUntil });
+
+      // Idempotent replay on the same owner turn returns alreadyApplied without re-writing.
+      const replayed = await harness.capability.tool.execute(
+        { itemId: findingA, action: 'snooze', snoozeUntil },
+        chatTurn.request,
+        signal,
+      );
+      expect(replayed).toMatchObject({ itemId: findingA, saved: false, alreadyApplied: true });
+      expect(harness.applyFeedback).toHaveBeenCalledOnce();
+
+      // Wrong target while finding A is opened is refused.
+      const wrongTarget = harness.addTurn('snooze this for two hours', { channel: 'chat', jarvisPi: 'turn' });
+      await expect(
+        harness.capability.tool.execute({ itemId: findingB, action: 'snooze', snoozeUntil }, wrongTarget.request, signal),
+      ).rejects.toThrow(/Which finding do you mean/u);
+
+      // Voice immediate reply on opened finding succeeds without prior recall or UUID.
+      const voiceTurn = harness.addTurn('dismiss this', { channel: 'voice', jarvisPi: 'turn' });
+      expect(await harness.capability.tool.execute(
+        { itemId: findingA, action: 'dismiss' },
+        voiceTurn.request,
+        signal,
+      )).toMatchObject({ itemId: findingA, action: 'dismiss', saved: true, state: 'dismissed' });
+
+      // Material change after opening is rejected even if PI calls proactive_items (same-turn reread).
+      const mutated = { ...harness.items.get(findingA)!, title: 'Renew passport urgently', urgency: 'high' as const };
+      harness.items.set(findingA, mutated);
+      items.set(findingA, mutated);
+      const staleTurn = harness.addTurn('mark this useful', { channel: 'chat', jarvisPi: 'turn' });
+      await harness.capability.remember(staleTurn.request, signal, [mutated]);
+      await expect(
+        harness.capability.tool.execute({ itemId: findingA, action: 'useful' }, staleTurn.request, signal),
+      ).rejects.toThrow(/changed since it was opened/u);
+
+      // Supersession: opening finding B via real push route invalidates finding A as openedFinding and binds finding B.
+      clock = new Date(clock.getTime() + 60_000);
+      const openB = await app.inject({
+        method: 'POST',
+        url: `/proactive/items/${findingB}/conversation`,
+        headers: { 'x-test-owner': owner },
+      });
+      expect(openB.statusCode).toBe(204);
+      const supersededTurn = harness.addTurn('dismiss this', { channel: 'chat', jarvisPi: 'turn' });
+      await expect(
+        harness.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, supersededTurn.request, signal),
+      ).rejects.toThrow(/Which finding do you mean/u);
+      expect(await harness.capability.tool.execute(
+        { itemId: findingB, action: 'dismiss' },
+        supersededTurn.request,
+        signal,
+      )).toMatchObject({ itemId: findingB, action: 'dismiss', saved: true, state: 'dismissed' });
+
+      // CAS conflict during persistence on opened finding is refused.
+      harness.applyFeedback.mockResolvedValueOnce(undefined);
+      const casTurn = harness.addTurn('mark this useful', { channel: 'chat', jarvisPi: 'turn' });
+      await expect(
+        harness.capability.tool.execute({ itemId: findingB, action: 'useful' }, casTurn.request, signal),
+      ).rejects.toThrow(/changed, is missing or is hidden/u);
+
+      // Expiry past 24h refuses generic opened-finding feedback.
+      clock = new Date(clock.getTime() + 24 * 60 * 60_000 + 1);
+      const expiredTurn = harness.addTurn('snooze this for two hours', { channel: 'chat', jarvisPi: 'turn' });
+      await expect(
+        harness.capability.tool.execute({ itemId: findingB, action: 'snooze', snoozeUntil }, expiredTurn.request, signal),
+      ).rejects.toThrow(/Which finding do you mean/u);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('never reaches behind newer recall or opened context for generic replies, refreshes intentional re-opens, and fails closed across restarts', async () => {
+    const findingC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const snoozeUntil = new Date(Date.now() + 2 * 3_600_000).toISOString();
+    let clock = new Date(Date.now() - 60_000);
+    let storedSelection: ConversationSelection | undefined;
+    const itemA = makeFinding({ id: findingA, title: 'Renew passport', dedupeKey: 'passport' });
+    const itemB = makeFinding({ id: findingB, title: 'Flight check-in', dedupeKey: 'flight' });
+    const itemC = makeFinding({ id: findingC, title: 'Dentist appointment', dedupeKey: 'dentist' });
+    const items = new Map<string, Item>([[findingA, itemA], [findingB, itemB], [findingC, itemC]]);
+    const selections = {
+      async read() { return storedSelection; },
+      async select(sel: ConversationSelection) { storedSelection = sel; return true; },
+    };
+    const context = createProactiveConversationContext(
+      owner,
+      { async get(id) { const found = items.get(id); return found ? structuredClone(found) : undefined; } },
+      selections,
+      undefined,
+      () => clock,
+    );
+
+    const app = Fastify();
+    app.decorate('proactiveConversationContext', context);
+    app.addHook('preHandler', async (req) => {
+      const caller = req.headers['x-test-owner'];
+      if (typeof caller === 'string') req.principal = { objectId: caller } as never;
+    });
+    registerPushRoutes(app, true, () => ({ store: {} as never, publicOrigin: 'https://jarvis.test' }));
+    await app.ready();
+
+    try {
+      // 1. Open A (older) -> recall [B] (newer) -> "snooze that" with proposed A must NOT mutate A in Chat or Voice; B succeeds.
+      expect((await app.inject({
+        method: 'POST', url: `/proactive/items/${findingA}/conversation`, headers: { 'x-test-owner': owner },
+      })).statusCode).toBe(204);
+      const harness = createHarness(Array.from(items.values()), context);
+      const listBTurn = harness.addTurn('Show my flight alerts', { channel: 'chat', jarvisPi: 'turn' });
+      await harness.capability.remember(listBTurn.request, signal, [itemB]);
+
+      for (const channel of ['chat', 'voice'] as const) {
+        const wrongSnooze = harness.addTurn('snooze that for two hours', { channel, jarvisPi: 'turn' });
+        await expect(
+          harness.capability.tool.execute({ itemId: findingA, action: 'snooze', snoozeUntil }, wrongSnooze.request, signal),
+        ).rejects.toThrow(/Which finding do you mean/u);
+      }
+      expect(harness.applyFeedback).not.toHaveBeenCalled();
+
+      const rightSnooze = harness.addTurn('snooze that for two hours', { channel: 'voice', jarvisPi: 'turn' });
+      expect(await harness.capability.tool.execute({ itemId: findingB, action: 'snooze', snoozeUntil }, rightSnooze.request, signal))
+        .toMatchObject({ itemId: findingB, action: 'snooze', saved: true, state: 'snoozed' });
+
+      // 2. Explicitly re-opening A (even after intervening recall [B] AND after A mutated) refreshes selection time & snapshot -> succeeds.
+      const mutatedA = { ...itemA, title: 'Renew passport urgently', urgency: 'high' as const, conversationState: 'asked_in_chat' as const };
+      items.set(findingA, mutatedA);
+      harness.items.set(findingA, mutatedA);
+      clock = new Date(Date.now() + 30_000);
+      expect((await app.inject({
+        method: 'POST', url: `/proactive/items/${findingA}/conversation`, headers: { 'x-test-owner': owner },
+      })).statusCode).toBe(204);
+      const reopenedTurn = harness.addTurn('dismiss this', { channel: 'chat', jarvisPi: 'turn' });
+      expect(await harness.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, reopenedTurn.request, signal))
+        .toMatchObject({ itemId: findingA, action: 'dismiss', saved: true, state: 'dismissed' });
+
+      // 3. Recall [A, B] -> newer recall [C] -> "dismiss that" with proposed A must NOT reach behind [C] in Chat or Voice; C succeeds.
+      const recallHarness = createHarness([itemA, itemB, itemC]);
+      const olderRecall = recallHarness.addTurn('Show my alerts', { channel: 'chat', jarvisPi: 'turn' });
+      await recallHarness.capability.remember(olderRecall.request, signal, [itemA, itemB]);
+      const newerRecall = recallHarness.addTurn('What about my dentist alert?', { channel: 'chat', jarvisPi: 'turn' });
+      await recallHarness.capability.remember(newerRecall.request, signal, [itemC]);
+
+      for (const channel of ['chat', 'voice'] as const) {
+        const behindTurn = recallHarness.addTurn('dismiss that', { channel, jarvisPi: 'turn' });
+        await expect(
+          recallHarness.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, behindTurn.request, signal),
+        ).rejects.toThrow(/Which finding do you mean/u);
+      }
+      expect(recallHarness.applyFeedback).not.toHaveBeenCalled();
+
+      const latestRecallTurn = recallHarness.addTurn('dismiss that', { channel: 'chat', jarvisPi: 'turn' });
+      expect(await recallHarness.capability.tool.execute({ itemId: findingC, action: 'dismiss' }, latestRecallTurn.request, signal))
+        .toMatchObject({ itemId: findingC, action: 'dismiss', saved: true, state: 'dismissed' });
+
+      // 4. Restart/replica clearing memory: read() must NOT synthesize a trusted snapshot after material change; feedback fails closed until re-open or recall.
+      const mutatedAfterRestart = { ...mutatedA, title: 'Renew passport before Friday' };
+      items.set(findingA, mutatedAfterRestart);
+      const restartedContext = createProactiveConversationContext(
+        owner,
+        { async get(id) { const found = items.get(id); return found ? structuredClone(found) : undefined; } },
+        selections,
+        undefined,
+        () => clock,
+      );
+      await restartedContext.read(owner);
+      const restartedHarness = createHarness(Array.from(items.values()), restartedContext);
+      const postRestartTurn = restartedHarness.addTurn('snooze this for two hours', { channel: 'chat', jarvisPi: 'turn' });
+      await expect(
+        restartedHarness.capability.tool.execute({ itemId: findingA, action: 'snooze', snoozeUntil }, postRestartTurn.request, signal),
+      ).rejects.toThrow(/cannot be verified after a restart/u);
+      expect(restartedHarness.applyFeedback).not.toHaveBeenCalled();
+
+      // Re-opening on the restarted replica refreshes the snapshot and allows feedback.
+      clock = new Date(clock.getTime() + 5_000);
+      expect(await restartedContext.select(owner, findingA)).toBe(true);
+      const afterReopenTurn = restartedHarness.addTurn('snooze this for two hours', { channel: 'voice', jarvisPi: 'turn' });
+      expect(await restartedHarness.capability.tool.execute({ itemId: findingA, action: 'snooze', snoozeUntil }, afterReopenTurn.request, signal))
+        .toMatchObject({ itemId: findingA, action: 'snooze', saved: true, state: 'snoozed' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('supports directly uniquely named current alerts in a fresh session while rejecting ambiguity, wrong targets, and stale prior recalls', async () => {
+    const snoozeUntil = new Date(Date.now() + 2 * 3_600_000).toISOString();
+
+    // Fresh session (no prior recall, no openedFinding): uniquely named current alert succeeds in Chat & Voice.
+    const fresh = createHarness([
+      makeFinding({ id: findingA, title: 'Dentist appointment on Friday' }),
+      makeFinding({ id: findingB, title: 'Flight to Oslo' }),
+    ]);
+    const chatNamed = fresh.addTurn('Dismiss the dentist alert', { channel: 'chat', jarvisPi: 'turn' });
+    expect(await fresh.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, chatNamed.request, signal))
+      .toMatchObject({ itemId: findingA, action: 'dismiss', saved: true, state: 'dismissed' });
+
+    const voiceNamed = fresh.addTurn('Snooze the flight to Oslo reminder for two hours', { channel: 'voice', jarvisPi: 'turn' });
+    expect(await fresh.capability.tool.execute({ itemId: findingB, action: 'snooze', snoozeUntil }, voiceNamed.request, signal))
+      .toMatchObject({ itemId: findingB, action: 'snooze', saved: true, state: 'snoozed' });
+
+    // Wrong destination ("flight to London" vs "Flight to Oslo") and wrong itemId are refused.
+    const wrongDestination = fresh.addTurn('Dismiss the flight to London alert', { channel: 'chat', jarvisPi: 'turn' });
+    await expect(
+      fresh.capability.tool.execute({ itemId: findingB, action: 'dismiss' }, wrongDestination.request, signal),
+    ).rejects.toThrow(/Which finding do you mean/u);
+
+    const wrongId = fresh.addTurn('Dismiss the dentist alert', { channel: 'chat', jarvisPi: 'turn' });
+    await expect(
+      fresh.capability.tool.execute({ itemId: findingB, action: 'dismiss' }, wrongId.request, signal),
+    ).rejects.toThrow(/Which finding do you mean/u);
+
+    // Ambiguous name across two current findings is refused, while exact title resolves uniquely.
+    const ambiguous = createHarness([
+      makeFinding({ id: findingA, title: 'Dentist appointment' }),
+      makeFinding({ id: findingB, title: 'Dentist invoice' }),
+    ]);
+    const ambiguousTurn = ambiguous.addTurn('Dismiss the dentist alert', { channel: 'chat', jarvisPi: 'turn' });
+    await expect(
+      ambiguous.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, ambiguousTurn.request, signal),
+    ).rejects.toThrow(/Which finding do you mean/u);
+    expect(ambiguous.applyFeedback).not.toHaveBeenCalled();
+
+    const exactTitleTurn = ambiguous.addTurn('Dismiss the dentist invoice', { channel: 'chat', jarvisPi: 'turn' });
+    expect(await ambiguous.capability.tool.execute({ itemId: findingB, action: 'dismiss' }, exactTitleTurn.request, signal))
+      .toMatchObject({ itemId: findingB, action: 'dismiss', saved: true, state: 'dismissed' });
+
+    // Naming the alert does NOT bypass a stale prior-turn recall (even with a same-turn reread).
+    const staleNamed = createHarness([makeFinding({ id: findingA, title: 'Dentist appointment' })]);
+    const priorRecall = staleNamed.addTurn('Show my findings', { channel: 'chat', jarvisPi: 'turn' });
+    await staleNamed.capability.remember(priorRecall.request, signal, [staleNamed.items.get(findingA)!]);
+    const updated = { ...staleNamed.items.get(findingA)!, body: 'Moved to 16:00', urgency: 'high' as const };
+    staleNamed.items.set(findingA, updated);
+    const followUp = staleNamed.addTurn('Dismiss the dentist appointment', { channel: 'chat', jarvisPi: 'turn' });
+    await staleNamed.capability.remember(followUp.request, signal, [updated]);
+    await expect(
+      staleNamed.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, followUp.request, signal),
+    ).rejects.toThrow(/changed since recall/u);
+    expect(staleNamed.applyFeedback).not.toHaveBeenCalled();
+  });
+});

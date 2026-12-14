@@ -24,8 +24,83 @@ retain the `daily` namespace.
   above the kcal); anything else is `could_not_estimate`. One estimate runs at a time. The spend
   is recorded under the vision role in Usage, outside the Proactive budget, and the
   `health.meal_estimate` log line holds only the outcome, model and token counts.
-- Chat and Voice save clear labels from photos, text and saved favourites directly
-  on the requested Copenhagen calendar day. Relative dates use the original request.
+- Chat and Voice save clear labels from owner-stated exact numbers, readable printed product-label
+  photos, and saved favourites directly on the requested Copenhagen calendar day. On direct
+  interactive owner PI Chat and Voice turns, PI handles the conversational request once without
+  a second language-interpretation model for saved favourites, exact labels backed by grounded
+  evidence, and staging a non-committing estimate:
+  - **PI vs deterministic server boundary:** PI performs the single semantic interpretation of
+    Dan's Chat or Voice request and supplies structured consumption evidence in `label.basis`
+    (`kind`, `basisQuantity`/`basisUnit`, `energy`/`energyUnit`, printed macros, actual
+    `consumedQuantity` + `consumedUnit` including `serving` or `package`, optional
+    `packageQuantity` + `packageUnit` for package fractions, optional `itemCount` for weighed
+    equal items, and optional verbatim `portionQuote` from Dan's own message) plus optional
+    `label.attachmentId` to select a specific photo. Both live Chat and Voice PI turns receive
+    this contract via `buildPiContext` and the `health_food` schema/description.
+  - **Deterministic server validation:** Text/voice labels are verified with positive-evidence
+    arithmetic against `label.basis` or verbatim owner-stated totals, binding energy, macros,
+    package fraction/size and denominator to one consistent source column and dimension, and
+    checking any `portionQuote` verbatim against the target-scoped non-rate owner text (never
+    Jarvis replies). Core invariant: absence of portion evidence is distinct from present but
+    ambiguous, conflicting, or unbound evidence — only positively accepted evidence marks a span
+    consumed, while rejected consumption phrases record their span so no shorter fallback (such
+    as standalone `half of this` / `halvdelen af denne`) can re-match a prefix of a rejected
+    determiner phrase (`half of this vanilla 500ml bottle`, `half of this water bottle`,
+    `halvdelen af denne vanilje 500ml flaske`). Unbound or foreign sub-unit fractions stay
+    unconsumed, return a conflict (`needs_estimate`), and never silently default a single-unit
+    item to 100%. Non-consumption inquiries, purchase statements, package capacity descriptions,
+    and label serving/package definitions (`It's a 500ml bottle`, `The bottle is 500ml`, `Is this
+    1kg?`, `Is a serving 250g?`, `Er en portion 250g?`, `Is this 2 servings?`, `Is one tub 1kg?`,
+    `Is this 1 tub?`, `What's in this 1kg skyr?`, `I bought 1kg skyr`, `A serving is 250g`, `1
+    serving is 250g`, `The serving is 250g`, `Serving size: 250g`, `1 serving = 250g`, `One tub
+    is 1kg`) are consistently ignored across masses, serving/package counts, and fractions.
+    Container-of-item phrases (`a bowl/pack of biscuits`, `a box of bars`), vague household measures (`a spoonful`, `2 of these`), rate-noun repetition
+    (`Log biscuits, 120 kcal per 2 biscuits`), foreign-meal weights and counts in either order or
+    comma-delimited appositives (`200g chicken` / `chicken 200g` / `chicken, 200g`, `water
+    (500ml)`, `2 eggs` when logging skyr, a shake, or a protein bar) and English prepositional or
+    infinitive `to` (`to lunch`, `Add to favorites`, `I had to pack`, `Add to tracker`, `I had to
+    enter this`, `Log to pack`) never substantiate a consumed quantity. Polite question requests
+    (`Can you log 250ml of this?`, `Kan du logge 250ml af denne?`), natural tails (`250g
+    thanks`, `I had 250g from the tub`, `Jeg fik 250g fra bøtten`, `I drank 250ml this morning,
+    log it`), fractional package phrases with possessives, verified-product qualifiers or
+    parentheses (`half of my 500ml bottle`, `halvdelen af min 500ml flaske`, `half a bottle
+    (500ml)`, `half of my 1kg tub`), target comma amounts (`skyr, 200g`), predicate portion
+    replies to `needs_portion` (`That's 250g`, `Det er 250g`, `My portion is 250g`) and
+    contextual Danish numeric `to` with Danish clause/prefix or Danish plural unit/rate-stem nouns
+    (`Log to proteinbarer, 200 kcal per bar`, `To proteinbarer`, `Log to æg, 70 kcal per æg`, `To
+    bøtter/flasker/dåser`) work without a closed Danish noun list.
+  - **Photo label verification and session binding:** Current and recent fresh owner
+    product-label photos (10-minute non-future eligibility window) are verified once through the
+    structured [label photo reader](photo-label.ts) (reusing `ImageJsonModel`,
+    `chooseMealPhotoModel` and `vision` usage accounting; caching bounded facts for 15 minutes
+    and zeroing raw bytes in `finally`). Target meal hints are seeded strictly from `mealName`
+    and verified photo product metadata, never from all words in the owner's turn text, so
+    foreign-meal clauses stay isolated on current-photo, preceding-photo, explicit-ID, pending,
+    and text-only paths. An explicit `attachmentId` selects that image only: turns on or after
+    any newer photo (photo B) never supply portions to an older photo A. Genuine single-unit
+    photos retain the referencing owner message so prompt-compliant verbatim `portionQuote`
+    values (`this bottle`, `Log it`) validate against the target-scoped owner text without
+    accepting capacity numbers, foreign clauses, or uncertainty. Unexpired session-scoped
+    `needs_portion` continuations require the originating photo and request in bounded history
+    with no newer photo, history error, intervening owner turn, or foreign-meal quantity, and
+    accept natural replies with ordinary fillers (`I had two servings`, `Jeg fik halvanden
+    portion`, `Sorry, I meant 150g`, `Okay, 250g`, `Jeg fik kun 250g`, `I ate all of it`, `Jeg
+    spiste en hel bøtte`) without requiring an ID. Missing `servingsPerPackage` or capacity-only
+    descriptions return `needs_portion`; uncertain or guessed portions (`about half`, `I guess I
+    drank about half`) preserve uncertainty and return `needs_estimate` with zero vision calls.
+    Verified label photos keep `photo` (Chat) or `mixed` (Voice + photo) capture method and
+    `photo-label` provenance; owner-stated exact numbers keep `user-exact`.
+  - **Residual semantic limits:** Deterministic validation cannot resolve implicit multi-sentence
+    co-reference across arbitrary unrelated foods without a meal name, pronoun, or active
+    `needs_portion` prompt, nor can it prove an unstated package weight that appears neither on
+    the verified photo nor in Dan's words. In those ambiguous cases the server fails closed to
+    `needs_portion` or `needs_estimate` so Dan either gives the missing amount or confirms an
+    estimate rather than silently logging an assumed full package.
+  - Unclear `log_exact` calls without `label` return structured `needs_label_or_estimate`, and
+    saving an estimate (`confirm_estimate`) still requires owner confirmation against the actual
+    proposal. Relative dates use the original request, and `log_estimate` returns
+    `mealDate`/`occurredAt` so revisions across midnight carry forward the proposal's date
+    explicitly without matching repeated meals by name.
   A day or clock time stated at the end of a simple log command takes precedence over the tool’s proposed occurrence.
   Estimates show the assumed portion, nutrients and date. Dan can approve in his own
   words, revise the portion or decline. Chat and Voice can recover an estimate shown

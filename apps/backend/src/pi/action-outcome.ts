@@ -49,7 +49,7 @@ const REQUESTED_OR_QUEUED_STATUSES: ReadonlySet<string> = new Set([
 /** Statuses that ask the owner for confirmation, consent, choice or more information before acting. */
 const AWAITING_CONFIRMATION_STATUSES: ReadonlySet<string> = new Set([
   'awaiting_confirmation', 'needs_confirmation', 'needs_consent', 'needs_details', 'needs_estimate',
-  'needs_label_or_estimate', 'needs_favorite_name', 'needs_clarification', 'needs_revised_estimate',
+  'needs_label_or_estimate', 'needs_portion', 'needs_favorite_name', 'needs_clarification', 'needs_revised_estimate',
   'choose_attachment', 'unanswered',
 ]);
 /** Statuses that say only part of the work succeeded. */
