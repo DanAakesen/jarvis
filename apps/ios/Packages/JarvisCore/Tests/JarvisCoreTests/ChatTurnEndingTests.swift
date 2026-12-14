@@ -227,6 +227,17 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             coordinator.recordReattachFailure(error: stopped, taskCancelled: false, token: reattachToken2),
             .stopped
         )
+        XCTAssertTrue(coordinator.finishObservation(token: reattachToken2))
+        XCTAssertNil(coordinator.rememberedTurn)
+
+        // Any other server error code (including a non-"stopped" string like "cancelled") stays .failed, not .stopped.
+        let nonStopToken = coordinator.beginReattach(turn: turn)!
+        let otherServerError = JarvisChatClientError.serverEvent(code: "cancelled", message: "Interrupted.")
+        XCTAssertEqual(
+            coordinator.recordReattachFailure(error: otherServerError, taskCancelled: false, token: nonStopToken),
+            .failed
+        )
+        XCTAssertTrue(coordinator.finishObservation(token: nonStopToken))
         XCTAssertNil(coordinator.rememberedTurn)
     }
 
