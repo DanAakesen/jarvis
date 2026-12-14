@@ -364,7 +364,15 @@ final class JarvisChatModel: ObservableObject {
             await load()
             return
         }
-        await refreshHistory(.normal)
+        let generation = beginHistoryLoad()
+        isLoading = messages.isEmpty
+        if messages.isEmpty { historyError = nil }
+        defer {
+            if historyGeneration == generation { isLoading = false }
+        }
+        await refreshHistory(.normal, supersedingGeneration: generation)
+        guard !Task.isCancelled, historyGeneration == generation else { return }
+        isLoading = false
         await refreshActivity()
     }
 
@@ -1132,9 +1140,18 @@ final class JarvisChatModel: ObservableObject {
         throw JarvisChatClientError.streamEnded
     }
 
-    private func refreshHistory(_ refresh: ChatTranscript.Refresh = .normal) async {
-        guard let client, !isLoading else { return }
-        let generation = historyGeneration
+    private func refreshHistory(
+        _ refresh: ChatTranscript.Refresh = .normal,
+        supersedingGeneration: Int? = nil
+    ) async {
+        guard let client else {
+            if supersedingGeneration != nil, messages.isEmpty {
+                historyError = startupError ?? "Chat is unavailable."
+            }
+            return
+        }
+        if supersedingGeneration == nil, isLoading { return }
+        let generation = supersedingGeneration ?? historyGeneration
         do {
             let page = try await client.history()
             guard !Task.isCancelled, historyGeneration == generation else { return }
@@ -1156,10 +1173,17 @@ final class JarvisChatModel: ObservableObject {
                     historyPaging.refreshLatestPage(nextCursor: page.nextCursor)
                 }
             }
+            if !voiceOnly {
+                historyError = nil
+            }
         } catch {
             guard !Task.isCancelled, historyGeneration == generation,
                   let notice = refresh.failureNotice(message(for: error)) else { return }
-            actionError = notice
+            if supersedingGeneration != nil, messages.isEmpty {
+                historyError = notice
+            } else {
+                actionError = notice
+            }
         }
     }
 

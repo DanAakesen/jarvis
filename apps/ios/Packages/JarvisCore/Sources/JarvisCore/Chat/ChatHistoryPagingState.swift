@@ -29,9 +29,21 @@ public struct ChatHistoryPagingState: Equatable, Sendable {
     }
 
     public mutating func refreshLatestPage(nextCursor: String?) {
-        guard !hasLoadedHistory else { return }
-        self.nextCursor = nextCursor
-        hasLoadedHistory = true
+        guard hasLoadedHistory else {
+            self.nextCursor = nextCursor
+            hasLoadedHistory = true
+            return
+        }
+        guard let currentCursor = self.nextCursor else { return }
+        guard let incomingCursor = nextCursor else {
+            self.nextCursor = nil
+            return
+        }
+        if let currentID = Int64(currentCursor),
+           let incomingID = Int64(incomingCursor),
+           incomingID < currentID {
+            self.nextCursor = incomingCursor
+        }
     }
 
     /// Returns whether a freshly fetched latest unified page connects contiguously to already-loaded server rows.

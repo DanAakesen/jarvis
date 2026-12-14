@@ -28,7 +28,7 @@ struct VoiceContentSlot: View {
             isExpanded: isExpanded,
             sizings: summarySizings,
             pagerHeight: Double(measuredPagerHeight)
-        ).map(CGFloat.init)
+        ).map { CGFloat($0) }
     }
 
     var body: some View {

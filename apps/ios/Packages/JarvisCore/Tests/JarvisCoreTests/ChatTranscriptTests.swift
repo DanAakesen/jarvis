@@ -229,6 +229,13 @@ final class ChatTranscriptTests: XCTestCase {
         paging.refreshLatestPage(nextCursor: "71")
         XCTAssertEqual(paging.nextCursor, "71")
 
+        // An overlapping latest-page fetch that reaches further back advances to the older cursor,
+        // while a subsequent narrower refresh must never rewind back to a newer cursor.
+        paging.refreshLatestPage(nextCursor: "21")
+        XCTAssertEqual(paging.nextCursor, "21")
+        paging.refreshLatestPage(nextCursor: "71")
+        XCTAssertEqual(paging.nextCursor, "21")
+
         // After paging to the very beginning of history (nextCursor == nil), a live refresh must NOT bring
         // back nextCursor "71" and show a false Load earlier messages button.
         paging.appendOlderPage(nextCursor: nil)
@@ -248,5 +255,87 @@ final class ChatTranscriptTests: XCTestCase {
             incomingNextCursor: "101",
             existingServerIDs: ["1", "2", "3"]
         ))
+    }
+
+    @MainActor
+    func testReplyTargetOverlappingWiderPageClearsCursorOnMidSizeTimelineAndAdvancesCursorOnLongTimeline() async throws {
+        // 1. 80-message timeline: initial load() fetched limit 50 (31...80, nextCursor "31").
+        //    Reply tap runs loadReplyTarget with default pageLimit 100 (1...80, nextCursor nil).
+        var midPaging = ChatHistoryPagingState()
+        midPaging.replaceHistory(nextCursor: "31")
+        let fullMidPage = try makeHistoryPage(ids: (1...80).map(String.init), nextCursor: nil)
+        var midRequests: [(Int, String?)] = []
+        var midFinalPaging = midPaging
+
+        let midOutcome = try await ChatHistoryPagingState.loadReplyTarget(
+            targetMessageID: "15",
+            existingServerIDs: (31...80).map(String.init),
+            initialPaging: midPaging,
+            fetchPage: { limit, before in
+                midRequests.append((limit, before))
+                return fullMidPage
+            },
+            applyPage: { _, _, _, paging in
+                midFinalPaging = paging
+                return true
+            }
+        )
+        XCTAssertEqual(midOutcome, .found)
+        XCTAssertEqual(midRequests.count, 1)
+        XCTAssertEqual(midRequests[0].0, 100)
+        XCTAssertNil(midRequests[0].1)
+        XCTAssertNil(midFinalPaging.nextCursor)
+        XCTAssertFalse(midFinalPaging.hasOlderMessages)
+
+        // 2. 120-message timeline: initial load() fetched limit 50 (71...120, nextCursor "71").
+        //    Reply tap runs loadReplyTarget with default pageLimit 100 targeting message 10:
+        //    first page covers 21...120 (nextCursor "21"), so next fetch MUST use "21" (not stale "71").
+        var longPaging = ChatHistoryPagingState()
+        longPaging.replaceHistory(nextCursor: "71")
+        let wideLatestPage = try makeHistoryPage(ids: (21...120).map(String.init), nextCursor: "21")
+        let oldestPage = try makeHistoryPage(ids: (1...20).map(String.init), nextCursor: nil)
+        let empty = try makeHistoryPage(ids: [], nextCursor: nil)
+        var longRequests: [(Int, String?)] = []
+        var longFinalPaging = longPaging
+
+        let longOutcome = try await ChatHistoryPagingState.loadReplyTarget(
+            targetMessageID: "10",
+            existingServerIDs: (71...120).map(String.init),
+            initialPaging: longPaging,
+            fetchPage: { limit, before in
+                longRequests.append((limit, before))
+                switch before {
+                case nil: return wideLatestPage
+                case "21": return oldestPage
+                default: return empty
+                }
+            },
+            applyPage: { _, _, _, paging in
+                longFinalPaging = paging
+                return true
+            }
+        )
+        XCTAssertEqual(longOutcome, .found)
+        XCTAssertEqual(longRequests.map(\.0), [100, 100])
+        XCTAssertEqual(longRequests.map(\.1), [nil, "21"])
+        XCTAssertNil(longFinalPaging.nextCursor)
+        XCTAssertFalse(longFinalPaging.hasOlderMessages)
+
+        // 3. Same 120-message timeline targeting message 30 (inside the wide first page 21...120):
+        //    cursor must advance from "71" to "21" so a later Load earlier messages never re-fetches 21...70.
+        var midTargetPaging = longPaging
+        let inFirstPageOutcome = try await ChatHistoryPagingState.loadReplyTarget(
+            targetMessageID: "30",
+            existingServerIDs: (71...120).map(String.init),
+            initialPaging: longPaging,
+            fetchPage: { _, _ in wideLatestPage },
+            applyPage: { _, _, _, paging in
+                midTargetPaging = paging
+                return true
+            }
+        )
+        XCTAssertEqual(inFirstPageOutcome, .found)
+        XCTAssertEqual(midTargetPaging.nextCursor, "21")
+        XCTAssertTrue(midTargetPaging.hasOlderMessages)
     }
 }

@@ -438,8 +438,7 @@ private struct ChartRenderer: View {
             }
         }
         .foregroundStyle(palette.ink)
-        .accessibilityElement(children: .combine)
-        .accessibilityHint(selected == nil ? text(.chartTapToInspect) : text(.chartClearSelection))
+        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder
@@ -478,6 +477,7 @@ private struct ChartRenderer: View {
                     hourly.format(selected.value, locale: language.locale)
                 )
             )
+            .accessibilityHint(text(.chartClearSelection))
             .accessibilityIdentifier("voice.chart.selected")
         } else if let current = hourly.currentPoint {
             VStack(alignment: .leading, spacing: GeneratedWorkspaceMetrics.hourlyStatRowGap) {
@@ -493,6 +493,8 @@ private struct ChartRenderer: View {
                     .font(JarvisFont.font(.numLG))
                     .foregroundStyle(palette.ink)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(text(.chartTapToInspect))
             .accessibilityIdentifier("voice.chart.now")
         } else {
             hourlyEndpointStack(
@@ -501,6 +503,8 @@ private struct ChartRenderer: View {
                 time: hourly.low.timeLabel,
                 alignment: .leading
             )
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(text(.chartTapToInspect))
         }
     }
 
@@ -528,6 +532,7 @@ private struct ChartRenderer: View {
                         time: hourly.low.timeLabel
                     )
                 }
+                .accessibilityElement(children: .combine)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
                     hourlyStatPair(
@@ -541,6 +546,7 @@ private struct ChartRenderer: View {
                         time: nil
                     )
                 }
+                .accessibilityElement(children: .combine)
             }
         } else {
             hourlyEndpointStack(
@@ -549,6 +555,7 @@ private struct ChartRenderer: View {
                 time: hourly.high.timeLabel,
                 alignment: alignTrailing ? .trailing : .leading
             )
+            .accessibilityElement(children: .combine)
         }
     }
 
