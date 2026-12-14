@@ -1,28 +1,19 @@
 export const DEFAULT_OWNER_TIME_ZONE = 'Europe/Copenhagen';
 
 const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/u;
-const CANONICAL_UTC_ISO_MILLIS_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
-
-export function isCanonicalUtcIsoMillis(value: unknown): value is string {
-  if (typeof value !== 'string' || !CANONICAL_UTC_ISO_MILLIS_PATTERN.test(value)) return false;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
-}
+const IANA_TIME_ZONE_PATTERN = /^[A-Za-z][A-Za-z0-9_+-]{0,63}(?:\/[A-Za-z0-9_+-]{1,64})*$/u;
 
 export interface InclusiveDateRange {
   readonly startDate: string;
   readonly endDate: string;
 }
 
-const FIXED_OFFSET_TZ_PATTERN = /^[+-]/u;
-
 export function assertValidTimeZone(timeZone: string): string {
   if (
     typeof timeZone !== 'string' ||
-    !timeZone ||
-    timeZone.trim() !== timeZone ||
-    timeZone.length > 100 ||
-    FIXED_OFFSET_TZ_PATTERN.test(timeZone)
+    timeZone.length < 1 ||
+    timeZone.length > 64 ||
+    !IANA_TIME_ZONE_PATTERN.test(timeZone)
   ) {
     throw new RangeError('Invalid IANA time zone.');
   }

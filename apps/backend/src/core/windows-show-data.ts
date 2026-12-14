@@ -1,7 +1,17 @@
 import type { FastifyRequest } from 'fastify';
 import {
   healthQuerySources,
+  isWorkspaceCalendarAvailability,
+  isWorkspaceCommand,
+  isWorkspaceControlContext,
+  isWorkspaceNotePath,
+  isWorkspaceSnapshot,
   workoutMuscleGroups,
+  type WorkspaceCalendarAvailability,
+  type WorkspaceCalendarAvailabilitySlot,
+  type WorkspaceControlContext,
+  type WorkspaceControlShowDataCapability,
+  type WorkspaceSnapshot,
   type WorkoutMuscleGroup,
 } from '@jarvis/contracts';
 import { AuthenticationDenied } from '../auth/verify.js';
@@ -12,7 +22,6 @@ import {
   DEFAULT_OWNER_TIME_ZONE,
   assertValidTimeZone,
   formatLocalTime,
-  isCanonicalUtcIsoMillis,
   isValidDateKey,
   localDateKey,
   localDayStart,
@@ -48,33 +57,21 @@ export type WindowsShowDataTaskFilter = 'overdue';
 export type WindowsShowDataCalendarFilter = 'free';
 export type WindowsShowDataIntent = 'data' | 'view';
 
-export interface WindowsCalendarAvailabilitySlot {
-  readonly start: string;
-  readonly end: string;
-}
+export type WindowsCalendarAvailabilitySlot = WorkspaceCalendarAvailabilitySlot;
+export type WindowsCalendarAvailability = WorkspaceCalendarAvailability;
+export type WindowsShowDataTopicCapability = WorkspaceControlShowDataCapability;
 
-export interface WindowsCalendarAvailability {
-  readonly timeZone: string;
-  readonly start: string;
-  readonly end: string;
-  readonly minimumMinutes: number;
-  readonly slots: readonly WindowsCalendarAvailabilitySlot[];
-}
-
-export interface WindowsShowDataTopicCapability {
-  readonly topic: WindowsShowDataTopic;
-  readonly periods?: readonly string[];
-  readonly filters?: readonly string[];
-  readonly scopes?: readonly string[];
-  readonly muscles?: readonly string[] | boolean;
-  readonly notePath?: boolean;
-}
-
-/** Version 2 Windows capability snapshot advertising actionable `show-data` topics and modifiers. */
+/** Compact version 2 Windows capability snapshot advertising actionable `show-data` topics and modifiers. */
 export interface WindowsCapabilitySnapshotV2 {
   readonly version: 2;
-  readonly showData: readonly WindowsShowDataTopicCapability[];
+  readonly showData: readonly WorkspaceControlShowDataCapability[];
 }
+
+/** Accepted v2 snapshot inputs: full `WorkspaceSnapshot`, v2 `WorkspaceControlContext`, or compact `{ version: 2, showData }`. */
+export type WindowsShowDataSnapshotInput =
+  | WorkspaceSnapshot
+  | WorkspaceControlContext
+  | WindowsCapabilitySnapshotV2;
 
 /**
  * Structural input for `resolveWindowsShowData` per #2563 v2 contract.
@@ -209,8 +206,8 @@ export interface WindowsShowDataResolution {
 export interface WindowsShowDataOptions {
   readonly now?: () => Date;
   readonly timeZone?: string;
-  /** Optional Windows v2 capability snapshot; when provided, only advertised capabilities and modifiers are actionable. */
-  readonly snapshot?: WindowsCapabilitySnapshotV2;
+  /** Optional Windows v2 snapshot or controlContext; when provided, only advertised capabilities and modifiers are actionable. */
+  readonly snapshot?: WindowsShowDataSnapshotInput;
 }
 
 export type WindowsShowDataErrorCode =
@@ -240,7 +237,6 @@ export class WindowsShowDataError extends Error {
   }
 }
 
-const MAX_NOTE_PATH_LENGTH = 180;
 const MAX_MUSCLE_LENGTH = 64;
 const MAX_NOTE_TITLE_LENGTH = 200;
 const MAX_HEALTH_PAGES = 5;
@@ -266,16 +262,11 @@ const CANONICAL_MUSCLES = new Map<string, WorkoutMuscleGroup>(
   workoutMuscleGroups.map((muscle) => [muscle.toLowerCase(), muscle]),
 );
 
-const FORBIDDEN_NOTE_PATH_CHARS = /[?#%\\]/u;
-const DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/u;
+const CONTROL_OR_SURROGATE_PATTERN = /[\p{Cc}\p{Cs}]/u;
 const MARKDOWN_SUFFIX_PATTERN = /\.md$/iu;
 
 function hasControlChar(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
+  return CONTROL_OR_SURROGATE_PATTERN.test(value);
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -285,146 +276,123 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Validates a resolved vault-relative note path against the #2563 wire contract:
- * NFC, 1..180 chars, slash-separated, case-insensitive `.md` suffix, no absolute/drive/backslash,
- * no empty/`.`/`..`/hidden segments, no control characters, and no `?`, `#`, or `%`.
+ * Validates a resolved vault-relative note path via the shared `@jarvis/contracts` wire validator.
  */
 export function isValidNotePath(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length < 1 || value.length > MAX_NOTE_PATH_LENGTH) return false;
-  if (value.normalize('NFC') !== value) return false;
-  if (value.startsWith('/') || value.endsWith('/')) return false;
-  if (DRIVE_PREFIX_PATTERN.test(value)) return false;
-  if (hasControlChar(value) || FORBIDDEN_NOTE_PATH_CHARS.test(value)) return false;
-  if (!MARKDOWN_SUFFIX_PATTERN.test(value)) return false;
-  const segments = value.split('/');
-  for (const segment of segments) {
-    if (!segment || segment === '.' || segment === '..' || segment.startsWith('.')) return false;
-  }
-  return true;
+  return isWorkspaceNotePath(value);
 }
 
 /**
- * Validates a server-populated calendar free-slot availability payload per #2563 v2:
- * valid IANA `timeZone`, canonical UTC millisecond ISO `Z` timestamps, range equal to one
- * owner-local day (DST-aware), integer `minimumMinutes` in 15..480, and 0..100 sorted,
- * disjoint, bounded slots each at least `minimumMinutes` long.
+ * Validates a server-populated calendar free-slot availability payload via `@jarvis/contracts`.
  */
 export function isValidCalendarAvailability(value: unknown): value is WindowsCalendarAvailability {
-  if (!isPlainRecord(value)) return false;
-  const keys = Object.keys(value);
-  if (keys.length !== 5) return false;
-  if (
-    !Object.hasOwn(value, 'timeZone') ||
-    !Object.hasOwn(value, 'start') ||
-    !Object.hasOwn(value, 'end') ||
-    !Object.hasOwn(value, 'minimumMinutes') ||
-    !Object.hasOwn(value, 'slots')
-  ) {
-    return false;
-  }
-  if (typeof value.timeZone !== 'string') return false;
-  let timeZone: string;
-  try {
-    timeZone = assertValidTimeZone(value.timeZone);
-  } catch {
-    return false;
-  }
-  if (!isCanonicalUtcIsoMillis(value.start) || !isCanonicalUtcIsoMillis(value.end)) return false;
-  const rangeStartMs = Date.parse(value.start);
-  const rangeEndMs = Date.parse(value.end);
-  if (rangeEndMs <= rangeStartMs) return false;
-
-  const startDay = localDateKey(new Date(rangeStartMs), timeZone);
-  const expectedStart = localDayStart(startDay, timeZone).toISOString();
-  const expectedEnd = localDayStart(shiftDateKey(startDay, 1), timeZone).toISOString();
-  if (value.start !== expectedStart || value.end !== expectedEnd) return false;
-
-  const minimumMinutes = value.minimumMinutes;
-  if (
-    typeof minimumMinutes !== 'number' ||
-    !Number.isInteger(minimumMinutes) ||
-    minimumMinutes < MIN_FREE_SLOT_MINUTES ||
-    minimumMinutes > MAX_FREE_SLOT_MINUTES
-  ) {
-    return false;
-  }
-  const minDurationMs = minimumMinutes * 60_000;
-
-  if (!Array.isArray(value.slots) || value.slots.length > MAX_AVAILABILITY_SLOTS) return false;
-  let previousEndMs = rangeStartMs;
-  for (const slot of value.slots) {
-    if (!isPlainRecord(slot)) return false;
-    const slotKeys = Object.keys(slot);
-    if (slotKeys.length !== 2 || !Object.hasOwn(slot, 'start') || !Object.hasOwn(slot, 'end')) return false;
-    if (!isCanonicalUtcIsoMillis(slot.start) || !isCanonicalUtcIsoMillis(slot.end)) return false;
-    const slotStartMs = Date.parse(slot.start);
-    const slotEndMs = Date.parse(slot.end);
-    if (slotStartMs < rangeStartMs || slotEndMs > rangeEndMs) return false;
-    if (slotStartMs < previousEndMs) return false;
-    if (slotEndMs - slotStartMs < minDurationMs) return false;
-    previousEndMs = slotEndMs;
-  }
-  return true;
+  return isWorkspaceCalendarAvailability(value);
 }
 
 /**
- * Validates an outgoing #2563 v2 `show-data` command (without `commandId`).
- * Enforces that `availability` is required on `calendar` with `filter: 'free'` (`today` or `tomorrow`)
- * and rejected on every other command.
+ * Validates an outgoing #2563 v2 `show-data` command (without `commandId` or `target`),
+ * delegating wire validation to `@jarvis/contracts` (`isWorkspaceCommand`) and enforcing
+ * resolver domain period/modifier rules.
  */
 export function isValidWindowsShowDataCommand(value: unknown): value is WindowsShowDataCommand {
-  if (!isPlainRecord(value)) return false;
-  if (value.operation !== 'show-data') return false;
-  if (Object.hasOwn(value, 'commandId')) return false;
-  const topic = value.topic;
-  if (typeof topic !== 'string') return false;
+  if (!isPlainRecord(value) || value.operation !== 'show-data') return false;
+  if (Object.hasOwn(value, 'commandId') || Object.hasOwn(value, 'target')) return false;
+  if (!isWorkspaceCommand({ ...value, commandId: 'validate' })) return false;
 
-  const hasOnlyKeys = (allowed: readonly string[]): boolean =>
-    Object.keys(value).every((key) => allowed.includes(key));
-
-  switch (topic) {
+  switch (value.topic) {
     case 'steps':
-      return hasOnlyKeys(['operation', 'topic', 'period']) &&
-        typeof value.period === 'string' &&
-        STEPS_PERIODS.has(value.period);
+      return typeof value.period === 'string' && STEPS_PERIODS.has(value.period);
     case 'sleep':
     case 'usage':
-      return hasOnlyKeys(['operation', 'topic', 'period']) &&
-        typeof value.period === 'string' &&
-        TREND_PERIODS.has(value.period);
+      return typeof value.period === 'string' && TREND_PERIODS.has(value.period);
     case 'training':
-      return hasOnlyKeys(['operation', 'topic', 'period', 'muscle']) &&
-        typeof value.period === 'string' &&
+      return typeof value.period === 'string' &&
         TREND_PERIODS.has(value.period) &&
         (value.muscle === undefined ||
           (typeof value.muscle === 'string' && workoutMuscleGroups.includes(value.muscle as WorkoutMuscleGroup)));
     case 'tasks': {
-      if (!hasOnlyKeys(['operation', 'topic', 'period', 'filter', 'scope'])) return false;
       const hasPeriod = value.period !== undefined;
       const hasFilter = value.filter !== undefined;
       if (hasPeriod && hasFilter) return false;
       if (hasPeriod && (typeof value.period !== 'string' || !TASK_PERIODS.has(value.period))) return false;
-      if (hasFilter && value.filter !== 'overdue') return false;
-      if (value.scope !== undefined && (typeof value.scope !== 'string' || !TASK_SCOPES.has(value.scope))) return false;
       return true;
     }
-    case 'calendar': {
-      if (value.filter === 'free') {
-        return hasOnlyKeys(['operation', 'topic', 'period', 'filter', 'availability']) &&
-          typeof value.period === 'string' &&
-          CALENDAR_FREE_PERIODS.has(value.period) &&
-          isValidCalendarAvailability(value.availability);
-      }
-      if (Object.hasOwn(value, 'availability') || Object.hasOwn(value, 'filter')) return false;
-      return hasOnlyKeys(['operation', 'topic', 'period']) &&
-        typeof value.period === 'string' &&
-        CALENDAR_PERIODS.has(value.period);
-    }
+    case 'calendar':
+      if (value.filter === 'free') return true;
+      return typeof value.period === 'string' && CALENDAR_PERIODS.has(value.period);
     case 'note':
-      return hasOnlyKeys(['operation', 'topic', 'notePath']) && isValidNotePath(value.notePath);
+      return true;
     default:
       return false;
   }
+}
+
+function extractShowDataCapabilities(
+  snapshot: unknown,
+  topic: WindowsShowDataTopic,
+): readonly WorkspaceControlShowDataCapability[] {
+  if (!isPlainRecord(snapshot)) {
+    throw new WindowsShowDataError(
+      'capability_unavailable',
+      'Windows client must advertise a valid version 2 capability snapshot.',
+      { topic },
+    );
+  }
+  if (Object.hasOwn(snapshot, 'windows') || Object.hasOwn(snapshot, 'contextPanelOpen')) {
+    if (
+      !isWorkspaceSnapshot(snapshot) ||
+      snapshot.controlContext === undefined ||
+      snapshot.controlContext.version !== 2 ||
+      !Array.isArray(snapshot.controlContext.showData)
+    ) {
+      throw new WindowsShowDataError(
+        'capability_unavailable',
+        'Windows client must advertise a valid version 2 capability snapshot.',
+        { topic },
+      );
+    }
+    return snapshot.controlContext.showData;
+  }
+  if (
+    Object.hasOwn(snapshot, 'revision') ||
+    Object.hasOwn(snapshot, 'surface') ||
+    Object.hasOwn(snapshot, 'targets') ||
+    Object.hasOwn(snapshot, 'recent')
+  ) {
+    if (
+      !isWorkspaceControlContext(snapshot) ||
+      snapshot.version !== 2 ||
+      !Array.isArray(snapshot.showData)
+    ) {
+      throw new WindowsShowDataError(
+        'capability_unavailable',
+        'Windows client must advertise a valid version 2 capability snapshot.',
+        { topic },
+      );
+    }
+    return snapshot.showData;
+  }
+  const keys = Object.keys(snapshot);
+  if (
+    keys.length !== 2 ||
+    snapshot.version !== 2 ||
+    !Array.isArray(snapshot.showData) ||
+    !isWorkspaceControlContext({
+      version: 2,
+      revision: 'v2',
+      surface: 'home',
+      targets: [],
+      recent: [],
+      showData: snapshot.showData,
+    })
+  ) {
+    throw new WindowsShowDataError(
+      'capability_unavailable',
+      'Windows client must advertise a valid version 2 capability snapshot.',
+      { topic },
+    );
+  }
+  return snapshot.showData as readonly WorkspaceControlShowDataCapability[];
 }
 
 function assertSnapshotSupports(
@@ -435,43 +403,10 @@ function assertSnapshotSupports(
     readonly filter?: string;
     readonly scope?: string;
     readonly muscle?: WorkoutMuscleGroup;
-    readonly requiresNotePath?: boolean;
   },
 ): void {
-  if (!isPlainRecord(snapshot) || snapshot.version !== 2 || !Array.isArray(snapshot.showData)) {
-    throw new WindowsShowDataError(
-      'capability_unavailable',
-      'Windows client must advertise a valid version 2 capability snapshot.',
-      { topic: target.topic },
-    );
-  }
-  if (Object.hasOwn(snapshot, 'availability')) {
-    throw new WindowsShowDataError(
-      'capability_unavailable',
-      'Capability snapshot must not supply calendar availability.',
-      { topic: target.topic },
-    );
-  }
-  let matchedEntry: Record<string, unknown> | undefined;
-  for (const rawEntry of snapshot.showData) {
-    if (!isPlainRecord(rawEntry)) {
-      throw new WindowsShowDataError(
-        'capability_unavailable',
-        'Windows capability snapshot contains an invalid show-data entry.',
-        { topic: target.topic },
-      );
-    }
-    if (Object.hasOwn(rawEntry, 'availability')) {
-      throw new WindowsShowDataError(
-        'capability_unavailable',
-        'Capability snapshot must not supply calendar availability.',
-        { topic: target.topic },
-      );
-    }
-    if (rawEntry.topic === target.topic) {
-      matchedEntry = rawEntry;
-    }
-  }
+  const capabilities = extractShowDataCapabilities(snapshot, target.topic);
+  const matchedEntry = capabilities.find((entry) => entry.topic === target.topic);
   if (!matchedEntry) {
     throw new WindowsShowDataError(
       'capability_unavailable',
@@ -480,7 +415,11 @@ function assertSnapshotSupports(
     );
   }
   if (target.period !== undefined) {
-    if (!Array.isArray(matchedEntry.periods) || !matchedEntry.periods.includes(target.period)) {
+    if (
+      matchedEntry.topic === 'note' ||
+      !Array.isArray(matchedEntry.periods) ||
+      !matchedEntry.periods.includes(target.period as WindowsShowDataPeriod)
+    ) {
       throw new WindowsShowDataError(
         'capability_unavailable',
         `Windows client does not support period "${target.period}" for "${target.topic}".`,
@@ -489,7 +428,10 @@ function assertSnapshotSupports(
     }
   }
   if (target.filter !== undefined) {
-    if (!Array.isArray(matchedEntry.filters) || !matchedEntry.filters.includes(target.filter)) {
+    const filters = matchedEntry.topic === 'tasks' || matchedEntry.topic === 'calendar'
+      ? matchedEntry.filters
+      : undefined;
+    if (!Array.isArray(filters) || !filters.includes(target.filter as never)) {
       throw new WindowsShowDataError(
         'capability_unavailable',
         `Windows client does not support filter "${target.filter}" for "${target.topic}".`,
@@ -498,7 +440,8 @@ function assertSnapshotSupports(
     }
   }
   if (target.scope !== undefined) {
-    if (!Array.isArray(matchedEntry.scopes) || !matchedEntry.scopes.includes(target.scope)) {
+    const scopes = matchedEntry.topic === 'tasks' ? matchedEntry.scopes : undefined;
+    if (!Array.isArray(scopes) || !scopes.includes(target.scope as WindowsShowDataTaskScope)) {
       throw new WindowsShowDataError(
         'capability_unavailable',
         `Windows client does not support scope "${target.scope}" for "${target.topic}".`,
@@ -507,22 +450,13 @@ function assertSnapshotSupports(
     }
   }
   if (target.muscle !== undefined) {
-    const supported = matchedEntry.muscles === true ||
-      (Array.isArray(matchedEntry.muscles) && matchedEntry.muscles.includes(target.muscle));
-    if (!supported) {
+    if (matchedEntry.topic !== 'training' || matchedEntry.muscle !== true) {
       throw new WindowsShowDataError(
         'capability_unavailable',
         'Windows client does not support the requested muscle filter for training.',
         { topic: target.topic },
       );
     }
-  }
-  if (target.requiresNotePath && matchedEntry.notePath !== true) {
-    throw new WindowsShowDataError(
-      'capability_unavailable',
-      'Windows client does not advertise note path display capability.',
-      { topic: target.topic },
-    );
   }
 }
 
@@ -563,7 +497,7 @@ export function assertSnapshotSupportsShowData(snapshot: unknown, command: Windo
       });
       return;
     case 'note':
-      assertSnapshotSupports(snapshot, { topic: 'note', requiresNotePath: true });
+      assertSnapshotSupports(snapshot, { topic: 'note' });
       return;
   }
 }
@@ -1641,7 +1575,7 @@ async function resolveCalendar(
 
     const slots: WindowsCalendarAvailabilitySlot[] = [];
     for (const rawSlot of raw.slots) {
-      if (!isPlainRecord(rawSlot) || !isCanonicalUtcIsoMillis(rawSlot.start) || !isCanonicalUtcIsoMillis(rawSlot.end)) {
+      if (!isPlainRecord(rawSlot) || typeof rawSlot.start !== 'string' || typeof rawSlot.end !== 'string') {
         throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned an invalid interval.', { topic: 'calendar' });
       }
       slots.push({ start: rawSlot.start, end: rawSlot.end });
@@ -2040,7 +1974,7 @@ export async function resolveWindowsShowData(
         });
         break;
       case 'note':
-        assertSnapshotSupports(options.snapshot, { topic: 'note', requiresNotePath: true });
+        assertSnapshotSupports(options.snapshot, { topic: 'note' });
         break;
     }
   }

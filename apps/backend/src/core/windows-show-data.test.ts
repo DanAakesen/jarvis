@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
+import {
+  isWorkspaceControlContext,
+  isWorkspaceSnapshot,
+  type WorkspaceControlContext,
+  type WorkspaceSnapshot,
+} from '@jarvis/contracts';
 import { AuthenticationDenied } from '../auth/verify.js';
 import { VOICE_SUBPROTOCOL } from '../websocket.js';
 import { ToolFailure, type JarvisTool, type RegisteredTool, type ToolRegistry } from './tool-registry.js';
@@ -23,12 +29,28 @@ const FULL_V2_SNAPSHOT: WindowsCapabilitySnapshotV2 = {
   showData: [
     { topic: 'steps', periods: ['today', 'week', 'month'] },
     { topic: 'sleep', periods: ['week', 'month', 'last_month'] },
-    { topic: 'training', periods: ['week', 'month', 'last_month'], muscles: true },
+    { topic: 'training', periods: ['week', 'month', 'last_month'], muscle: true },
     { topic: 'tasks', periods: ['today', 'tomorrow'], filters: ['overdue'], scopes: ['work', 'personal', 'all'] },
     { topic: 'calendar', periods: ['today', 'tomorrow', 'week', 'month', 'last_month'], filters: ['free'] },
     { topic: 'usage', periods: ['week', 'month', 'last_month'] },
-    { topic: 'note', notePath: true },
+    { topic: 'note' },
   ],
+};
+
+const REAL_V2_CONTROL_CONTEXT: WorkspaceControlContext = {
+  version: 2,
+  revision: 'rev-2563-1',
+  surface: 'home',
+  targets: [],
+  recent: [],
+  showData: FULL_V2_SNAPSHOT.showData,
+};
+
+const REAL_V2_WORKSPACE_SNAPSHOT: WorkspaceSnapshot = {
+  windows: [],
+  contextPanelOpen: false,
+  device: { kind: 'desktop' },
+  controlContext: REAL_V2_CONTROL_CONTEXT,
 };
 
 const OWNER_ID = '12bcfab7-49ba-4cf7-8be7-780a13911f93';
@@ -368,6 +390,12 @@ describe('windows-show-data contract validation', () => {
       topic: 'steps',
       period: 'today',
     })).toBe(false);
+    expect(isValidWindowsShowDataCommand({
+      operation: 'show-data',
+      target: 'desktop',
+      topic: 'steps',
+      period: 'today',
+    })).toBe(false);
   });
 
   it('normalizes canonical muscle group case-insensitively without phrase matching', () => {
@@ -450,10 +478,72 @@ describe('windows-show-data v2 capability snapshot gating', () => {
       'capability_unavailable',
     );
 
+    // Fabricated snapshot flags (plural muscles, muscle:false, notePath:true) and missing note capability must be rejected
+    const fabricatedSnapshots: unknown[] = [
+      { version: 2, showData: [{ topic: 'training', periods: ['week', 'month', 'last_month'], muscles: true }] },
+      { version: 2, showData: [{ topic: 'training', periods: ['week', 'month', 'last_month'], muscles: ['Chest'] }] },
+      { version: 2, showData: [{ topic: 'training', periods: ['week', 'month', 'last_month'], muscle: false }] },
+      { version: 2, showData: [{ topic: 'note', notePath: true }] },
+      {
+        ...REAL_V2_WORKSPACE_SNAPSHOT,
+        controlContext: { ...REAL_V2_CONTROL_CONTEXT, showData: [{ topic: 'note', notePath: true }] },
+      },
+      {
+        ...REAL_V2_WORKSPACE_SNAPSHOT,
+        controlContext: { ...REAL_V2_CONTROL_CONTEXT, version: 1 },
+      },
+      {
+        ...REAL_V2_WORKSPACE_SNAPSHOT,
+        controlContext: { version: 2, revision: 'r1', surface: 'home', targets: [], recent: [] },
+      },
+    ];
+    for (const badSnapshot of fabricatedSnapshots) {
+      const reqInput: WindowsDataRequest = (badSnapshot as { showData?: Array<{ topic?: string }> }).showData?.[0]?.topic === 'training'
+        ? { topic: 'training', period: 'last_month', muscle: 'Chest' }
+        : { topic: 'note', period: 'yesterday' };
+      await expectShowDataError(
+        resolveWindowsShowData(request, reqInput, new AbortController().signal, {
+          now: fixedNow,
+          snapshot: badSnapshot as WindowsCapabilitySnapshotV2,
+        }),
+        'capability_unavailable',
+      );
+    }
+
+    // Missing note capability in otherwise valid v2 snapshot must fail closed
+    const noNoteSnapshot: WorkspaceSnapshot = {
+      ...REAL_V2_WORKSPACE_SNAPSHOT,
+      controlContext: {
+        ...REAL_V2_CONTROL_CONTEXT,
+        showData: FULL_V2_SNAPSHOT.showData.filter((entry) => entry.topic !== 'note'),
+      },
+    };
+    expect(isWorkspaceSnapshot(noNoteSnapshot)).toBe(true);
+    await expectShowDataError(
+      resolveWindowsShowData(request, { topic: 'note', period: 'yesterday' }, new AbortController().signal, {
+        now: fixedNow,
+        snapshot: noNoteSnapshot,
+      }),
+      'capability_unavailable',
+    );
+
     // Zero upstream tool calls happened because snapshot gate ran first
     expect(toolSpy).not.toHaveBeenCalled();
 
-    // Direct helper check for broker-side gating
+    // Real @jarvis/contracts wire shapes pass shared validator and broker-side gating
+    expect(isWorkspaceControlContext(REAL_V2_CONTROL_CONTEXT)).toBe(true);
+    expect(isWorkspaceSnapshot(REAL_V2_WORKSPACE_SNAPSHOT)).toBe(true);
+    expect(() => assertSnapshotSupportsShowData(REAL_V2_WORKSPACE_SNAPSHOT, {
+      operation: 'show-data',
+      topic: 'training',
+      period: 'last_month',
+      muscle: 'Chest',
+    })).not.toThrow();
+    expect(() => assertSnapshotSupportsShowData(REAL_V2_CONTROL_CONTEXT, {
+      operation: 'show-data',
+      topic: 'note',
+      notePath: 'Work/Plan.md',
+    })).not.toThrow();
     expect(() => assertSnapshotSupportsShowData(FULL_V2_SNAPSHOT, {
       operation: 'show-data',
       topic: 'calendar',
@@ -472,6 +562,116 @@ describe('windows-show-data v2 capability snapshot gating', () => {
         slots: [],
       },
     })).toThrow(WindowsShowDataError);
+  });
+
+  it('resolves authorized data, default periods, and intent:data/view against real WorkspaceSnapshot and WorkspaceControlContext', async () => {
+    const healthSpy = vi.fn(async (input: unknown) => {
+      const req = input as { source?: string };
+      if (req.source === 'daily.health.sleep') {
+        return { items: [{ sleep_date: '2026-04-14', asleep_hours: 7.5 }, { sleep_date: '2026-04-15', asleep_hours: 7.5 }], next: null };
+      }
+      return { items: [{ metric_date: '2026-04-15', metric_name: 'step_count', value: 5200 }], next: null };
+    });
+    const gymSpy = vi.fn(async () => ({
+      items: [{ gymDay: '2026-04-10', muscleGroups: ['Chest'], durationMinutes: 50, deletedAt: null }],
+      hasMore: false,
+      limited: false,
+    }));
+    const calendarSpy = vi.fn(async () => ({
+      events: [{ summary: 'Lunch', startLocal: '2026-04-15 12:30' }],
+      truncated: false,
+    }));
+    const usageSpy = vi.fn(async () => ({
+      total: { dkk: 12, usd: 1.75, estimatedEntries: 0 },
+      truncated: false,
+    }));
+    const { request } = makeRequest({
+      routes: ['GET /vault/tasks'],
+      tools: [
+        makeTool('health_query', healthSpy),
+        makeTool('gym_sessions', gymSpy),
+        makeTool('calendar_list_events', calendarSpy),
+        makeTool('get_usage', usageSpy),
+      ],
+      inject: ({ url }) => {
+        if (url.startsWith('/vault/tasks')) {
+          return { statusCode: 200, body: { items: [{ text: 'Review brief', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: null }], truncated: false } };
+        }
+        return {
+          statusCode: 200,
+          body: {
+            notes: [{ path: 'Work/Daily Brief.md', title: 'Daily Brief', folder: 'Work', directory: 'Work', updatedAt: '2026-04-14T10:00:00.000Z' }],
+            hasMore: false,
+          },
+        };
+      },
+    });
+
+    // Default periods + intent: 'data' (default) with full WorkspaceSnapshot
+    const stepsRes = await resolveWindowsShowData(request, { topic: 'steps' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
+    });
+    expect(stepsRes.command).toEqual({ operation: 'show-data', topic: 'steps', period: 'today' });
+    expect(stepsRes.answer).toContain('5,200 steps');
+
+    const sleepRes = await resolveWindowsShowData(request, { topic: 'sleep' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
+    });
+    expect(sleepRes.command).toEqual({ operation: 'show-data', topic: 'sleep', period: 'week' });
+
+    const trainingRes = await resolveWindowsShowData(request, { topic: 'training', muscle: 'Chest' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
+    });
+    expect(trainingRes.command).toEqual({ operation: 'show-data', topic: 'training', period: 'month', muscle: 'Chest' });
+    expect(trainingRes.answer).toContain('1 Chest training session');
+
+    const tasksRes = await resolveWindowsShowData(request, { topic: 'tasks' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_CONTROL_CONTEXT,
+    });
+    expect(tasksRes.command).toEqual({ operation: 'show-data', topic: 'tasks' });
+    expect(tasksRes.answer).toContain('1 open task');
+
+    const calRes = await resolveWindowsShowData(request, { topic: 'calendar' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
+    });
+    expect(calRes.command).toEqual({ operation: 'show-data', topic: 'calendar', period: 'today' });
+
+    const usageRes = await resolveWindowsShowData(request, { topic: 'usage' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_CONTROL_CONTEXT,
+    });
+    expect(usageRes.command).toEqual({ operation: 'show-data', topic: 'usage', period: 'month' });
+
+    const noteRes = await resolveWindowsShowData(request, { topic: 'note', period: 'yesterday' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
+    });
+    expect(noteRes.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Work/Daily Brief.md' });
+
+    // intent: 'view' with default period against real WorkspaceSnapshot (does not call data tool, still enforces snapshot)
+    const gymCallsBefore = gymSpy.mock.calls.length;
+    const trainingView = await resolveWindowsShowData(
+      request,
+      { topic: 'training', muscle: 'Chest', intent: 'view' },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
+    );
+    expect(trainingView.command).toEqual({ operation: 'show-data', topic: 'training', period: 'month', muscle: 'Chest' });
+    expect(trainingView.answer).toContain('Opening Chest training view');
+    expect(gymSpy).toHaveBeenCalledTimes(gymCallsBefore);
+
+    const noteView = await resolveWindowsShowData(
+      request,
+      { topic: 'note', period: 'yesterday', intent: 'view' },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: REAL_V2_CONTROL_CONTEXT },
+    );
+    expect(noteView.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Work/Daily Brief.md' });
   });
 });
 
@@ -1204,22 +1404,85 @@ describe('windows-show-data note resolution (actual edit metadata, timezone, amb
     );
     expect(ambigErr.candidateCount).toBe(2);
 
-    // Unsafe path returned from upstream must be rejected before emitting command
-    const { request: unsafeReq } = makeRequest({
-      inject: () => ({
-        statusCode: 200,
-        body: {
-          notes: [
-            { path: '../secrets.md', title: 'Secrets', folder: 'Work', directory: 'Work', updatedAt: '2026-04-14T10:00:00.000Z' },
-          ],
-          hasMore: false,
-        },
-      }),
+    // Unsafe path returned from upstream (traversal or forbidden ?, #, %) must be rejected before emitting command
+    for (const unsafePath of ['../secrets.md', 'Work/Q2?100%#1.md']) {
+      const { request: unsafeReq } = makeRequest({
+        inject: () => ({
+          statusCode: 200,
+          body: {
+            notes: [
+              { path: unsafePath, title: 'Secrets', folder: 'Work', directory: 'Work', updatedAt: '2026-04-14T10:00:00.000Z' },
+            ],
+            hasMore: false,
+          },
+        }),
+      });
+      await expectShowDataError(
+        resolveWindowsShowData(unsafeReq, { topic: 'note', noteTitle: 'Secrets' }, new AbortController().signal, {
+          now: fixedNow,
+          snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
+        }),
+        'upstream_unavailable',
+      );
+    }
+  });
+
+  it('preserves noteTitle vs authorized notePath distinction including ?, #, % and 200-char title limit', async () => {
+    const specialTitle = 'Q2? #1 — 100% Plan';
+    const { request: specialReq } = makeRequest({
+      inject: ({ url }) => {
+        const parsedUrl = new URL(url, 'http://localhost');
+        expect(parsedUrl.pathname).toBe('/notes');
+        expect(parsedUrl.searchParams.get('query')).toBe(specialTitle);
+        return {
+          statusCode: 200,
+          body: {
+            notes: [
+              { path: 'Work/Q2 Plan.md', title: specialTitle, folder: 'Work', directory: 'Work', updatedAt: '2026-04-14T10:00:00.000Z' },
+            ],
+            hasMore: false,
+          },
+        };
+      },
     });
-    await expectShowDataError(
-      resolveWindowsShowData(unsafeReq, { topic: 'note', noteTitle: 'Secrets' }, new AbortController().signal, { now: fixedNow }),
-      'upstream_unavailable',
+    const specialRes = await resolveWindowsShowData(
+      specialReq,
+      { topic: 'note', noteTitle: specialTitle },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
     );
+    expect(specialRes.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Work/Q2 Plan.md' });
+    expect(isValidWindowsShowDataCommand(specialRes.command)).toBe(true);
+
+    // Exactly 200-char noteTitle succeeds while resolving to a valid <=180-char authorized notePath
+    const maxTitle = 'A'.repeat(200);
+    const { request: maxTitleReq } = makeRequest({
+      inject: ({ url }) => {
+        const parsedUrl = new URL(url, 'http://localhost');
+        expect(parsedUrl.searchParams.get('query')).toBe(maxTitle);
+        return {
+          statusCode: 200,
+          body: {
+            notes: [
+              { path: 'Work/Long Title Note.md', title: maxTitle, folder: 'Work', directory: 'Work', updatedAt: '2026-04-14T10:00:00.000Z' },
+            ],
+            hasMore: false,
+          },
+        };
+      },
+    });
+    const maxRes = await resolveWindowsShowData(
+      maxTitleReq,
+      { topic: 'note', noteTitle: maxTitle },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
+    );
+    expect(maxRes.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Work/Long Title Note.md' });
+
+    // 201-char noteTitle, C1 control char, and lone surrogate are rejected
+    expect(() => validateWindowsDataRequest({ topic: 'note', noteTitle: 'A'.repeat(201) })).toThrow(WindowsShowDataError);
+    expect(() => validateWindowsDataRequest({ topic: 'note', noteTitle: 'Plan\u0085Line' })).toThrow(WindowsShowDataError);
+    expect(() => validateWindowsDataRequest({ topic: 'note', noteTitle: 'Plan\uD800Bad' })).toThrow(WindowsShowDataError);
   });
 });
 
