@@ -249,13 +249,64 @@ describe('navigation-only goal allowlist, URL matching, and interstitial detecti
     const okPlanner = createJevBrowserPlanner(resolveTarget, areaFetcher({
       operation: { type: 'choice', choice: 'scroll_down', confidence: 0.92 },
       target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.92 },
+      completes_goal: { type: 'noul', noul: 0.95 },
     }));
+    let capturedState: Record<string, unknown> | undefined;
+    const stateCapturingPlanner = createJevBrowserPlanner(resolveTarget, (async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        state: Record<string, unknown>;
+        questions: Record<string, { instructions: string; criteria: Record<string, string> }>;
+      };
+      capturedState = body.state;
+      capturedQuestions = body.questions;
+      return new Response(JSON.stringify({
+        answers: {
+          operation: { type: 'choice', choice: 'scroll_down', confidence: 0.92 },
+          target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.92 },
+          completes_goal: { type: 'noul', noul: 0.95 },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch);
+    await expect(stateCapturingPlanner.decide({
+      goal: 'Scroll down on the page',
+      snapshot: scrollAreaSnapshot,
+      previousActions: [],
+      step: 1,
+      navigatedUrl: 'https://www.dr.dk/',
+    }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.92, targetIndex: 0, completesGoal: true });
+    expect(capturedState?.openedUrl).toBe('https://www.dr.dk/');
+    expect(capturedQuestions?.completes_goal).toBeDefined();
     await expect(okPlanner.decide({
       goal: 'Scroll down on the page',
       snapshot: scrollAreaSnapshot,
       previousActions: [],
       step: 1,
-    }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.92, targetIndex: 0 });
+    }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.92, targetIndex: 0, completesGoal: true });
+
+    // Multi-step goal returns completesGoal: false; malformed completes_goal returns invalid_answer.
+    const multiStepPlanner = createJevBrowserPlanner(resolveTarget, areaFetcher({
+      operation: { type: 'choice', choice: 'scroll_down', confidence: 0.92 },
+      target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.92 },
+      completes_goal: { type: 'noul', noul: 0.05 },
+    }));
+    await expect(multiStepPlanner.decide({
+      goal: 'Scroll down and open Nyheder',
+      snapshot: scrollAreaSnapshot,
+      previousActions: [],
+      step: 1,
+    }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.92, targetIndex: 0, completesGoal: false });
+
+    const invalidNoulPlanner = createJevBrowserPlanner(resolveTarget, areaFetcher({
+      operation: { type: 'choice', choice: 'scroll_down', confidence: 0.92 },
+      target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.92 },
+      completes_goal: { type: 'noul', noul: 'yes' },
+    }));
+    await expect(invalidNoulPlanner.decide({
+      goal: 'Scroll down on the page',
+      snapshot: scrollAreaSnapshot,
+      previousActions: [],
+      step: 1,
+    }, live())).resolves.toMatchObject({ failure: 'invalid_answer' });
 
     // Non-scroll target lists must exclude scroll area elements; target_scroll lists scroll areas with hints only.
     expect(capturedQuestions?.target_click?.criteria).not.toHaveProperty('element_0');

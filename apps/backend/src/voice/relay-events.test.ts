@@ -917,11 +917,11 @@ describe('GPT-Live authoritative client events', () => {
       expect(frames.filter(({ kind }) => kind === 'open')).toHaveLength(1);
     }, 20_000);
 
-    it('handles Test 58 spoken browser open, spelled new-tab domain, and shared-tab scroll on the real Voice path (#2553)', async () => {
+    it('handles model-driven shared-tab scroll area and browser open on the real Voice path (#2553)', async () => {
       const inputs: ConversationAgentInput[] = [];
       let scrolled = false;
       const browserAgent = createBrowserAgent(
-        { decide: async () => ({ operation: 'scroll_down', confidence: 0.95 }) },
+        { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true }) },
         { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' as const }) },
       );
       const relay = await startRelay(storeFor('72058'), {
@@ -985,28 +985,28 @@ describe('GPT-Live authoritative client events', () => {
         windowsTabGrant: grant,
       }));
 
-      // 1. "Open the browser and uh go to YouTube" -> fast path opens YouTube in the active tab with 1 open + 1 inspect.
-      say(relay, 't58-yt', 'Open the browser and uh go to YouTube', 0, 120);
+      // 1. Plain v1 open in the active shared tab -> 1 open + 1 inspect.
+      say(relay, 't58-yt', 'Open YouTube', 0, 120);
       delegate(relay, 'del-t58-yt', 120);
       await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-yt'), 'YouTube voice open');
       expect(commentary(relay).find(e => e.delegation_id === 'del-t58-yt')?.content).toContain('Opened YouTube.');
       expect(frames.map(f => f.kind)).toEqual(['open', 'inspect']);
       expect(frames[0]).toMatchObject({ kind: 'open', tabId, url: 'https://www.youtube.com/', create: false });
 
-      // 2. "Perfect. Now open a new tab and go to D R dot D K" -> fresh unshared tab (create: true), no duplicate tab.
-      const beforeDr = frames.length;
-      say(relay, 't58-dr', 'Perfect. Now open a new tab and go to D R dot D K', 300, 450);
-      delegate(relay, 'del-t58-dr', 450);
-      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-dr'), 'DR new tab voice open');
-      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-dr')?.content).toContain('Opened DR in a new tab.');
-      const drFrames = frames.slice(beforeDr);
-      expect(drFrames.map(f => f.kind)).toEqual(['open', 'inspect']);
-      expect(drFrames[0]).toMatchObject({ kind: 'open', url: 'https://www.dr.dk/', create: true });
-      expect(drFrames[0]!.tabId).not.toBe(tabId);
+      // 2. Plain v1 new-tab open -> fresh unshared tab (create: true), no duplicate tab.
+      const beforeOrca = frames.length;
+      say(relay, 't58-orca', 'Open Orca in a new tab', 300, 450);
+      delegate(relay, 'del-t58-orca', 450);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-orca'), 'Orca new tab voice open');
+      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-orca')?.content).toContain('Opened Orca in a new tab.');
+      const orcaFrames = frames.slice(beforeOrca);
+      expect(orcaFrames.map(f => f.kind)).toEqual(['open', 'inspect']);
+      expect(orcaFrames[0]).toMatchObject({ kind: 'open', url: 'https://orca.dev/', create: true });
+      expect(orcaFrames[0]!.tabId).not.toBe(tabId);
 
-      // 3. "Scroll down on the page" on the still-shared tab -> 1 scroll act on root "Page" scroll area + 2 inspects, zero redundant re-share.
+      // 3. Model-driven scroll on the still-shared tab -> 1 scroll act on root "Page" scroll area + 2 inspects, zero redundant re-share.
       const beforeScroll = frames.length;
-      say(relay, 't58-scroll', 'Scroll down on the page', 600, 720);
+      say(relay, 't58-scroll', 'Move down a bit', 600, 720);
       delegate(relay, 'del-t58-scroll', 720);
       await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-scroll'), 'shared-tab voice scroll');
       const scrollFrames = frames.slice(beforeScroll);

@@ -274,7 +274,7 @@ export function createJevReflexClassifier(
       const questions: Record<string, unknown> = {
         addressed: {
           type: 'noul',
-          instructions: 'Is Dan directly addressing Jarvis with this turn? Natural spoken continuations or brief acknowledgements followed by a request (such as "Perfect. Now ...", "Great, ...", "Thanks, ...") in this active chat or voice session are addressed to Jarvis.',
+          instructions: 'Is Dan directly addressing Jarvis with this turn? Natural spoken continuations or brief acknowledgements followed by a request in this active chat or voice session are addressed to Jarvis.',
         },
         intent: {
           type: 'choice',
@@ -328,7 +328,7 @@ export function createJevReflexClassifier(
         state: {
           text: text.trim(),
           // Without this, Jev judged every voice turn as "not addressed" (L105).
-          situation: 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, so his requests—including brief acknowledgements or continuations like "Perfect. Now ..."—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.',
+          situation: 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, so his requests—including brief acknowledgements or continuations—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.',
           ...(context ? { already_executed: context.executed.slice(-8) } : {}),
         },
         questions,

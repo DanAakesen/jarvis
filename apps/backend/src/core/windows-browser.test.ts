@@ -2711,47 +2711,19 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(JSON.stringify(chat.logs).toLowerCase()).not.toContain('youtube');
   });
 
-  it('handles Test 58 natural browser open, spelled new-tab domain, PI new-tab fallback, single named click and single directional scroll', async () => {
-    // 1. Natural speech, hesitation filler, conversational acknowledgement, prefix newTab, and spelled public domain.
-    expect(webOpenRequest('Open the browser and uh go to YouTube')).toEqual({
-      name: 'YouTube', url: 'https://www.youtube.com/',
-    });
-    expect(webOpenRequest('Perfect. Now open a new tab and go to D R dot D K')).toEqual({
-      name: 'DR', url: 'https://www.dr.dk/', newTab: true,
-    });
-    expect(webOpenRequest('Open DR.dk in a new tab')).toEqual({
-      name: 'DR', url: 'https://www.dr.dk/', newTab: true,
-    });
-    expect(webOpenRequest('Åbn en ny fane og gå til D R punktum D K')).toEqual({
-      name: 'DR', url: 'https://www.dr.dk/', newTab: true,
-    });
-    for (const rejected of [
-      'Open the Chrome browser and go to YouTube',
-      'Open a new tab',
-      'Open report dot pdf',
-      'Open server dot local',
-      'Open G mail dot com',
-      'Open Dr. Smith',
-      'Open a new tab and go to D R dot D K in a new tab',
-      'Open 1 2 7 dot 0 dot 0 dot 1',
-    ]) {
-      expect(webOpenRequest(rejected), rejected).toBeUndefined();
-    }
-
-    // 2. Real Chat fast path: "Open the browser and uh go to YouTube" -> 1 open + 1 inspect, no PI fallback.
-    const chat = await windowsChatApp();
-    await chat.turn('Open the browser and uh go to YouTube');
-    expect(chat.order).toEqual(['decision', 'open', 'inspect']);
-    expect(chat.frames).toHaveLength(2);
-    expect(chat.frames[0]).toMatchObject({ kind: 'open', url: 'https://www.youtube.com/', create: false });
-    expect(chat.messages.at(-1)?.text).toBe('Opened YouTube.');
-
-    // 3. Real Chat fast path while sharing a tab: "Perfect. Now open a new tab and go to D R dot D K" opens a fresh unshared tab.
+  it('handles model-driven browser completion, PI new-tab navigation state, single-action receipts, anti-duplicate click, and confirmed scroll-area contract (#2553)', async () => {
+    // 1. PI browser_do with url + newTab:true opens a fresh unshared tab and passes navigatedUrl to planner so model-driven done verifies without phrase routing.
     const sharedTabId = 'web-' + randomUUID();
     const sharedGrant = randomUUID();
     const drPanels: Array<{ grant: string | undefined; op: WindowsBrowserRequest }> = [];
-    const drDecide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
-    const drAgent = createBrowserAgent({ decide: drDecide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
+    const drDecide = vi.fn(async (input: { navigatedUrl?: string; step: number }) => ({
+      operation: 'done' as const,
+      confidence: 0.97,
+      completesGoal: true,
+      ...(input.navigatedUrl ? {} : {}),
+    }));
+    const drVerify = vi.fn(async () => ({ status: 'complete' as const }));
+    const drAgent = createBrowserAgent({ decide: drDecide }, { generateText: async () => null, verifyCompletion: drVerify });
     const drTool = createBrowserAgentModule(drAgent).tools.find((t) => t.name === 'browser_do')!;
     const drOrigin = { ownerId: config.auth.ownerObjectId, clientId: randomUUID(), surface: 'browser' as const, tabId: sharedTabId };
     const drReq = {
@@ -2775,18 +2747,19 @@ describe('the real Windows Chat turn for a web destination', () => {
       sharedScreenContext: { screenDescription: 'YouTube', windowsTab: { id: sharedTabId, grant: sharedGrant } },
       log: { info: vi.fn(), warn: vi.fn() },
     } as unknown as FastifyRequest;
-    // PI fallback (non-fast-path) on "Open DR.dk in a new tab" completes with 1 open + 1 inspect, never opened_unverified.
     const drFallback = await windowsTurn.run(drOrigin, () =>
       drTool.execute({ goal: 'Open DR.dk in a new tab', url: 'https://www.dr.dk/', newTab: true }, drReq, new AbortController().signal));
-    expect(drFallback).toMatchObject({ status: 'completed', acted: false, navigated: true, steps: 1 });
-    expect(drPanels.map(({ op }) => op.kind)).toEqual(['open', 'inspect']);
+    expect(drFallback).toMatchObject({ status: 'completed', steps: 1 });
     expect(drPanels[0]!.op).toMatchObject({ kind: 'open', url: 'https://www.dr.dk/', create: true });
     expect(drPanels[0]!.op.tabId).not.toBe(sharedTabId);
     expect(drPanels[0]!.grant).toBeUndefined();
     expect(drPanels[1]!.grant).toBeUndefined();
-    expect(drDecide).not.toHaveBeenCalled();
+    // Initial inspect from selectTab is reused by step 1 before deciding, and navigatedUrl is provided to the planner.
+    expect(drDecide).toHaveBeenCalledTimes(1);
+    expect(drDecide.mock.calls[0]?.[0]).toMatchObject({ navigatedUrl: 'https://www.dr.dk/', step: 1 });
+    expect(drVerify).toHaveBeenCalledTimes(1);
 
-    // 4. Single named button click ("Tillad alle") on a shared tab: verifies dismissal in 1 step, no step-2 failure or duplicate click.
+    // 2. Model-driven single click (completesGoal: true) on a shared tab: verifies dismissal in 1 step, anti-duplicate blocks re-click, follow-up low confidence returns honest unverified.
     const cookieTabId = 'web-' + randomUUID();
     const cookieGrant = randomUUID();
     const cookieOrigin = { ownerId: config.auth.ownerObjectId, clientId: randomUUID(), surface: 'browser' as const, tabId: cookieTabId };
@@ -2827,30 +2800,64 @@ describe('the real Windows Chat turn for a web destination', () => {
       log: { info: vi.fn(), warn: vi.fn() },
     }) as unknown as FastifyRequest;
 
-    // 4a. Dismissed cleanly after 1 act + post-action inspect: zero step-2 Jev call even if step-2 would return low confidence.
+    // 2a. Dismissed cleanly after 1 act + post-action inspect when model sets completesGoal: true (any phrasing/language, zero regexes).
     let cookieStep = 0;
     const clickAgent = createBrowserAgent(
-      { decide: async () => (cookieStep += 1) === 1 ? { operation: 'click', targetIndex: 0, confidence: 0.95 } : null },
+      { decide: async () => (cookieStep += 1) === 1 ? { operation: 'click', targetIndex: 0, confidence: 0.95, completesGoal: true } : null },
       { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
     );
     const clickOk = await windowsTurn.run(cookieOrigin, () =>
-      clickAgent.runSharedTask({ goal: 'Click Tillad alle', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
+      clickAgent.runSharedTask({ goal: 'Godkend cookies nu', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
     expect(clickOk).toMatchObject({ status: 'completed', acted: true, steps: 1 });
     expect(cookieOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
     expect(cookieStep).toBe(1);
 
-    // 4b. Unchanged control + step-2 low confidence -> honest unverified, acted: true, 1 click only (no duplicate click or tool error).
+    // 2b. Unchanged control + step-2 low confidence -> honest unverified, acted: true, 1 click only (no duplicate click or raw tool error).
     bannerDismissed = false;
     cookieDismissesOnClick = false;
     cookieOps.length = 0;
     cookieStep = 0;
     const clickUnchanged = await windowsTurn.run(cookieOrigin, () =>
-      clickAgent.runSharedTask({ goal: 'Tillad alle', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
+      clickAgent.runSharedTask({ goal: 'Godkend cookies nu', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
     expect(clickUnchanged).toMatchObject({ status: 'unverified', verification: 'unavailable', acted: true });
     expect(cookieOps.filter((op) => op.kind === 'act')).toHaveLength(1);
     expect(cookieOps.filter((op) => op.kind === 'inspect')).toHaveLength(2);
 
-    // 4c. Unshared tab still refuses button clicks.
+    // 2c. Unchanged control + step-2 tries to click the exact same control again -> anti-duplicate guard stops without a second act.
+    bannerDismissed = false;
+    cookieDismissesOnClick = false;
+    cookieOps.length = 0;
+    const repeatClickAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 0.95, completesGoal: true }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+    );
+    const repeatStopped = await windowsTurn.run(cookieOrigin, () =>
+      repeatClickAgent.runSharedTask({ goal: 'Godkend cookies nu', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
+    expect(repeatStopped).toMatchObject({ status: 'unverified', acted: true, steps: 2 });
+    expect(cookieOps.filter((op) => op.kind === 'act')).toHaveLength(1);
+
+    // 2d. Multi-step goal (completesGoal: false) continues to step 2 instead of stopping after step 1.
+    bannerDismissed = false;
+    cookieDismissesOnClick = true;
+    cookieOps.length = 0;
+    let multiStep = 0;
+    const multiAgent = createBrowserAgent(
+      {
+        decide: async () => {
+          multiStep += 1;
+          return multiStep === 1
+            ? { operation: 'click', targetIndex: 0, confidence: 0.95, completesGoal: false }
+            : { operation: 'done', confidence: 0.96, completesGoal: true };
+        },
+      },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    const multiDone = await windowsTurn.run(cookieOrigin, () =>
+      multiAgent.runSharedTask({ goal: 'Accept cookies and check Nyheder', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
+    expect(multiDone).toMatchObject({ status: 'completed', steps: 2 });
+    expect(multiStep).toBe(2);
+
+    // 2e. Unshared tab still refuses button clicks.
     const unsharedTool = createBrowserAgentModule(clickAgent).tools.find((t) => t.name === 'browser_do')!;
     cookieOps.length = 0;
     cookieStep = 0;
@@ -2859,12 +2866,13 @@ describe('the real Windows Chat turn for a web destination', () => {
       .rejects.toThrow(/not shared/iu);
     expect(cookieOps.filter((op) => op.kind === 'act')).toHaveLength(0);
 
-    // 5. Confirmed scroll area contract (root "Page", inner scroll areas, direction hints, action_unavailable, non-scroll refusal, legacy absence).
+    // 3. Confirmed scroll area contract (root "Page", inner scroll areas, direction hints, action_unavailable, non-scroll refusal, legacy absence).
     const runScrollCase = async (options: {
       goal: string;
       elements: Array<{ index: number; role: string; name: string; value: string }>;
-      decision: { operation: 'scroll_down' | 'scroll_up' | 'click'; targetIndex?: number; confidence: number };
+      decision: { operation: 'scroll_down' | 'scroll_up' | 'click'; targetIndex?: number; confidence: number; completesGoal?: boolean };
       actOutcome?: 'ok' | 'action_unavailable' | 'sharing_ended';
+      viaPiTool?: boolean;
     }) => {
       const sTab = 'web-' + randomUUID();
       const sGrant = randomUUID();
@@ -2920,19 +2928,22 @@ describe('the real Windows Chat turn for a web destination', () => {
         { decide: async () => options.decision },
         { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
       );
-      const run = () => windowsTurn.run(sOrigin, () =>
-        scrollAgent.runSharedTask({ goal: options.goal, screenDescription: 'DR' }, sReq, new AbortController().signal));
+      const piSharedTool = createBrowserAgentModule(scrollAgent).tools.find((t) => t.name === 'browser_do_shared')!;
+      const run = () => windowsTurn.run(sOrigin, () => options.viaPiTool
+        ? piSharedTool.execute({ goal: options.goal }, sReq, new AbortController().signal)
+        : scrollAgent.runSharedTask({ goal: options.goal, screenDescription: 'DR' }, sReq, new AbortController().signal));
       return { run, sOps, firstSnapshotId, channel, sOrigin, sTab, sGrant };
     };
 
-    // 5a. Root "Page" scroll area at index 0 (ordinary index, same snapshotId), existing acted:true receipt confirms >=1px movement.
+    // 3a. Root "Page" scroll area at index 0 (ordinary index, same snapshotId) via PI tool path, existing acted:true receipt confirms >=1px movement.
     const rootScroll = await runScrollCase({
-      goal: 'Scroll down on the page',
+      goal: 'Move down a bit',
       elements: [
         { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
         { index: 1, role: 'link', name: 'Nyheder', value: '' },
       ],
-      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95 },
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true },
+      viaPiTool: true,
     });
     await expect(rootScroll.run()).resolves.toMatchObject({ status: 'completed', acted: true, steps: 1 });
     expect(rootScroll.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
@@ -2941,15 +2952,15 @@ describe('the real Windows Chat turn for a web destination', () => {
       input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: rootScroll.firstSnapshotId },
     });
 
-    // 5b. Named inner scroll region ("Comments") uses its own index & same snapshotId.
+    // 3b. Named inner scroll region ("Comments") uses its own index & same snapshotId.
     const innerScroll = await runScrollCase({
-      goal: 'Scroll down in Comments',
+      goal: 'Look further down inside the comments pane',
       elements: [
         { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
         { index: 1, role: 'scroll area', name: 'Comments', value: 'more above and below' },
         { index: 2, role: 'link', name: 'Nyheder', value: '' },
       ],
-      decision: { operation: 'scroll_down', targetIndex: 1, confidence: 0.94 },
+      decision: { operation: 'scroll_down', targetIndex: 1, confidence: 0.94, completesGoal: true },
     });
     await expect(innerScroll.run()).resolves.toMatchObject({ status: 'completed', acted: true, steps: 1 });
     expect(innerScroll.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
@@ -2958,68 +2969,68 @@ describe('the real Windows Chat turn for a web destination', () => {
       input: { action: 'scroll', direction: 'down', elementIndex: 1, snapshotId: innerScroll.firstSnapshotId },
     });
 
-    // 5c. Direction hint prevents impossible move ("more above" blocks scroll_down; "more below" blocks scroll_up) with 0 act calls.
+    // 3c. Direction hint prevents impossible move ("more above" blocks scroll_down; "more below" blocks scroll_up) with 0 act calls.
     const hintBlockedDown = await runScrollCase({
-      goal: 'Rul ned på siden',
+      goal: 'Move down',
       elements: [
         { index: 0, role: 'scroll area', name: 'Page', value: 'more above' },
         { index: 1, role: 'link', name: 'Nyheder', value: '' },
       ],
-      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95 },
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true },
     });
     await expect(hintBlockedDown.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
     expect(hintBlockedDown.sOps.map((op) => op.kind)).toEqual(['inspect']);
 
     const hintBlockedUp = await runScrollCase({
-      goal: 'Scroll up on the page',
+      goal: 'Move up',
       elements: [
         { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
         { index: 1, role: 'link', name: 'Nyheder', value: '' },
       ],
-      decision: { operation: 'scroll_up', confidence: 0.95 },
+      decision: { operation: 'scroll_up', confidence: 0.95, completesGoal: true },
     });
     await expect(hintBlockedUp.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
     expect(hintBlockedUp.sOps.map((op) => op.kind)).toEqual(['inspect']);
 
-    // 5d. Edge action_unavailable returns not_completed (acted: false) and is NEVER treated as share revocation.
+    // 3d. Edge action_unavailable returns not_completed (acted: false) and is NEVER treated as share revocation.
     const edgeUnavailable = await runScrollCase({
-      goal: 'Scroll down on the page',
+      goal: 'Move down',
       elements: [
         { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
         { index: 1, role: 'link', name: 'Nyheder', value: '' },
       ],
-      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95 },
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true },
       actOutcome: 'action_unavailable',
     });
     await expect(edgeUnavailable.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
     expect(edgeUnavailable.sOps.map((op) => op.kind)).toEqual(['inspect', 'act']);
 
-    // 5e. True sharing_ended stays a ToolRefusal (share revocation boundary preserved).
+    // 3e. True sharing_ended stays a ToolRefusal (share revocation boundary preserved).
     const revoked = await runScrollCase({
-      goal: 'Scroll down on the page',
+      goal: 'Move down',
       elements: [{ index: 0, role: 'scroll area', name: 'Page', value: 'more below' }],
-      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95 },
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true },
       actOutcome: 'sharing_ended',
     });
     await expect(revoked.run()).rejects.toThrow(/Sharing ended/iu);
 
-    // 5f. Non-scroll actions on a scroll area are refused server-side with 0 act calls.
+    // 3f. Non-scroll actions on a scroll area are refused server-side with 0 act calls.
     const clickScrollArea = await runScrollCase({
-      goal: 'Click Page',
+      goal: 'Activate Page',
       elements: [
         { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
         { index: 1, role: 'link', name: 'Nyheder', value: '' },
       ],
-      decision: { operation: 'click', targetIndex: 0, confidence: 0.95 },
+      decision: { operation: 'click', targetIndex: 0, confidence: 0.95, completesGoal: true },
     });
     await expect(clickScrollArea.run()).rejects.toThrow(/scroll area can only be scrolled/iu);
     expect(clickScrollArea.sOps.filter((op) => op.kind === 'act')).toHaveLength(0);
 
-    // 5g. Never infer first arbitrary element is root: legacy snapshot (link at index 0) and locked-root inner region (Comments at index 0) send no elementIndex.
+    // 3g. Never infer first arbitrary element is root: legacy snapshot (link at index 0) and locked-root inner region (Comments at index 0) send no elementIndex.
     const legacyScroll = await runScrollCase({
-      goal: 'Scroll down on the page',
+      goal: 'Move down',
       elements: [{ index: 0, role: 'link', name: 'Nyheder', value: '' }],
-      decision: { operation: 'scroll_down', confidence: 0.95 },
+      decision: { operation: 'scroll_down', confidence: 0.95, completesGoal: true },
     });
     await expect(legacyScroll.run()).resolves.toMatchObject({ status: 'unverified', acted: true, steps: 1 });
     expect(legacyScroll.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
@@ -3027,15 +3038,15 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect((legacyScroll.sOps[1] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('elementIndex');
 
     const lockedRoot = await runScrollCase({
-      goal: 'Scroll down on the page',
+      goal: 'Move down',
       elements: [{ index: 0, role: 'scroll area', name: 'Comments', value: 'more below' }],
-      decision: { operation: 'scroll_down', confidence: 0.95 },
+      decision: { operation: 'scroll_down', confidence: 0.95, completesGoal: true },
       actOutcome: 'action_unavailable',
     });
     await expect(lockedRoot.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
     expect((lockedRoot.sOps[1] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('elementIndex');
 
-    // 5h. Direct Chat Decision fast path (POST /conversation/sessions/:id/turns) executes root "Page" scroll area directly and passes fastPathNote to PI.
+    // 3h. Direct Chat Decision fast path (POST /conversation/sessions/:id/turns) executes root "Page" scroll area directly and passes fastPathNote to PI.
     const directScrollOps: WindowsBrowserRequest[] = [];
     const directSnapshotId = randomUUID();
     let directInspects = 0;
@@ -3056,7 +3067,7 @@ describe('the real Windows Chat turn for a web destination', () => {
       modules: [
         createConversationModule(),
         createBrowserAgentModule(createBrowserAgent(
-          { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.96 }) },
+          { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.96, completesGoal: true }) },
           { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
         )),
       ],

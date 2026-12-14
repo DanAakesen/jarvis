@@ -1,12 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
-import {
-  explicitNavigationAddress,
-  isNavigationOnlyGoal,
-  webOpenRequest,
-} from './web-destinations.js';
-
-export { explicitNavigationAddress, isNavigationOnlyGoal };
 import { pcNotOpen } from './desktop-pc.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
@@ -96,6 +89,8 @@ export interface BrowserDecision {
   readonly selectionValue?: string;
   readonly keys?: KeySequence;
   readonly text?: string;
+  /** Model judgment that performing this single operation completes the entire goal with no further browser steps. */
+  readonly completesGoal?: boolean;
 }
 
 export interface BrowserDecisionInput {
@@ -103,6 +98,8 @@ export interface BrowserDecisionInput {
   readonly step: number;
   readonly previousActions: readonly string[];
   readonly snapshot: BrowserSnapshot;
+  /** URL already opened in this task before step 1, when navigation ran first. */
+  readonly navigatedUrl?: string;
 }
 
 export interface BrowserJevPlanner {
@@ -574,6 +571,11 @@ function readChoice(answer: unknown): { choice: string; confidence: number } | u
   return { choice: answer.choice, confidence: answer.confidence };
 }
 
+function readNoul(answer: unknown): number | undefined {
+  if (!isRecord(answer) || answer.type !== 'noul' || !validProbability(answer.noul)) return undefined;
+  return answer.noul;
+}
+
 type ScrollDirectionHint = 'more below' | 'more above' | 'more above and below';
 
 function isScrollAreaElement(element: Pick<BrowserElement, 'role'>): boolean {
@@ -688,9 +690,13 @@ function createJevQuestions(
             : 'Scroll downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.'
           : 'Scroll downward on the page or a matching observed element.',
         wait: 'Wait briefly for a page change.',
-        done: 'The requested goal appears complete.',
+        done: 'The requested goal appears complete (including when state.openedUrl already opened the requested page and no further page action was requested).',
         blocked: 'The goal is unsafe, ambiguous, or cannot be performed.',
       },
+    },
+    completes_goal: {
+      type: 'noul',
+      instructions: 'If the single chosen operation succeeds now, will Dan’s entire goal be satisfied with no further browser steps needed? Answer 1 when this single step finishes the goal (or when operation is done), and 0 when more browser steps remain afterwards.',
     },
     target_click: { type: 'choice', instructions: 'Choose the observed target for click (never a scroll area), or none.', criteria: nonScrollChoices },
     target_type: { type: 'choice', instructions: 'Choose the observed target for type (never a scroll area), or none.', criteria: nonScrollChoices },
@@ -753,6 +759,7 @@ export function createJevBrowserPlanner(
           goal: input.goal,
           step: input.step,
           previousActions: input.previousActions,
+          ...(input.navigatedUrl ? { openedUrl: input.navigatedUrl } : {}),
           application: internalBrowser ? 'jarvis-internal-browser' : 'chrome',
           commonShortcuts: internalBrowser
             ? internalBrowser.shared
@@ -816,9 +823,17 @@ export function createJevBrowserPlanner(
       }
       const selectedOperation = operation.choice as BrowserOperation;
       const confidence = operation.confidence;
+      let completesGoal: boolean | undefined;
+      if (answers.completes_goal !== undefined) {
+        const parsed = readNoul(answers.completes_goal);
+        if (parsed === undefined) return { failure: 'invalid_answer' };
+        if (parsed >= jevChoiceConfidenceThreshold) completesGoal = true;
+        else if (parsed <= 1 - jevChoiceConfidenceThreshold) completesGoal = false;
+      }
+      const completionField = completesGoal === undefined ? {} : { completesGoal };
       if (confidence < jevChoiceConfidenceThreshold) return { operation: selectedOperation, confidence };
       if (selectedOperation === 'done' || selectedOperation === 'blocked') {
-        return { operation: selectedOperation, confidence };
+        return { operation: selectedOperation, confidence, ...completionField };
       }
       if (selectedOperation === 'keys') {
         const choice = readChoice(answers.key_sequence);
@@ -836,6 +851,7 @@ export function createJevBrowserPlanner(
           operation: selectedOperation,
           confidence: Math.min(confidence, choice.confidence),
           keys,
+          ...completionField,
         };
       }
       if (selectedOperation === 'type_focused') {
@@ -851,6 +867,7 @@ export function createJevBrowserPlanner(
           operation: selectedOperation,
           confidence: Math.min(confidence, choice.confidence),
           text,
+          ...completionField,
         };
       }
 
@@ -865,7 +882,7 @@ export function createJevBrowserPlanner(
       const target = readChoice(answers[targetAnswerName]);
       if (!target) return { failure: 'invalid_answer' };
       if (target.confidence < jevChoiceConfidenceThreshold || target.choice === 'none') {
-        return { operation: selectedOperation, confidence: Math.min(confidence, target.confidence) };
+        return { operation: selectedOperation, confidence: Math.min(confidence, target.confidence), ...completionField };
       }
       const targetMatch = /^element_(\d{1,3})$/u.exec(target.choice);
       const targetIndex = targetMatch ? Number(targetMatch[1]) : -1;
@@ -897,12 +914,14 @@ export function createJevBrowserPlanner(
           confidence: Math.min(confidence, target.confidence, selection.confidence),
           targetIndex,
           selectionValue,
+          ...completionField,
         };
       }
       return {
         operation: selectedOperation,
         confidence: Math.min(confidence, target.confidence),
         targetIndex,
+        ...completionField,
       };
     }
   };
@@ -1152,7 +1171,8 @@ interface BrowserRunProgress {
   navigatedUrl?: string;
   initialSnapshot?: BrowserSnapshot;
   nextSnapshot?: BrowserSnapshot;
-  singleClickedControl?: string;
+  unchangedClickedControls?: Set<string>;
+  awaitingSingleActionFollowUp?: boolean;
   /** How long the internal browser took to acknowledge the open, and then to return the first read, in milliseconds. */
   openMs?: number;
   readMs?: number;
@@ -1160,35 +1180,72 @@ interface BrowserRunProgress {
   inFlight?: 'open' | 'act' | undefined;
 }
 
-const spokenHesitationPattern = /(?<![\p{L}\p{N}./-])(?:uh+|um+|erm|eh+|øh+|øhm)(?![\p{L}\p{N}./-])/giu;
-const spokenActionLeadPattern = new RegExp([
-  '^(?:(?:perfect|great|awesome|nice|good|thanks|thank\\s+you|alright|all\\s+right|cool|ok|okay|sure|tak|fint|super|perfekt|godt)[.!,]*\\s+)?',
-  '(?:(?:now|then|nu|så)[,]*\\s+)?',
-  '(?:(?:hey|hi|ok|okay)[,.]?\\s+)?(?:jarvis[,.]?\\s+)?(?:please\\s+)?',
-  '(?:(?:could|can|would|will)\\s+you\\s+(?:please\\s+)?|(?:kan|vil|gider|kunne)\\s+du\\s+(?:lige\\s+|venligst\\s+)?|venligst\\s+)?',
-].join(''), 'iu');
-const multiClauseSeparatorPattern = /(?:\s+(?:and|then|after|before|until|og|derefter|så|indtil)\s+|;)/iu;
+const navigationOnlyGoalPattern =
+  /^(?:(?:please|venligst)\s+)?(?:open|go\s+to|navigate\s+to|visit|load|åbn|gå\s+til|naviger\s+til|besøg|indlæs)\s+(\S+)(?:\s+(?:page|site|website|webpage|side|siden|hjemmeside|hjemmesiden))?$/iu;
+const domainHostnamePattern =
+  /^(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:[\p{L}]{2,24}|xn--[a-z0-9]{2,59})$/iu;
+const bareDomainTargetPattern =
+  /^((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:[\p{L}]{2,24}|xn--[a-z0-9]{2,59}))(?::\d{1,5})?(?:\/[^\s"'`“”<>?]*)?$/iu;
 
-const singleScrollPattern = new RegExp([
-  '^(?:(?:scroll|page)\\s+(?<dir>down|up)(?:\\s+(?:a\\s+(?:bit|little|little\\s+bit|notch)|further|more))?',
-  '(?:\\s+(?:on\\s+|in\\s+)?(?:the\\s+|this\\s+)?(?:page|screen|site|tab|browser|article|feed|list))?',
-  '(?:\\s+(?:for\\s+me|please|now))*|',
-  '(?:rul|scroll)\\s+(?<dirDa>ned|nedad|op|opad)(?:\\s+(?:lidt|mere|videre))?',
-  '(?:\\s+(?:på\\s+|i\\s+)?(?:siden|denne\\s+side|skærmen|fanen|browseren|artiklen|listen))?',
-  '(?:\\s+(?:for\\s+mig|venligst|tak|nu|lige))*)$',
-].join(''), 'iu');
+function isSingleUrlOrDomain(target: string): boolean {
+  if (/^https?:\/\//iu.test(target)) {
+    const valid = safeUrl(target);
+    if (!valid) return false;
+    try {
+      const host = new URL(valid).hostname;
+      return domainHostnamePattern.test(host);
+    } catch {
+      return false;
+    }
+  }
+  if (target.includes('://') || target.includes('@')) return false;
+  const match = bareDomainTargetPattern.exec(target);
+  if (!match) return false;
+  return safeUrl(`https://${target}`) !== undefined;
+}
 
-const singleNamedClickPattern = new RegExp([
-  '^(?:click(?:\\s+on)?|press(?:\\s+on)?|tap(?:\\s+on)?|hit|choose|select|accept|allow|agree(?:\\s+to)?|dismiss|close|',
-  'klik(?:\\s+på)?|tryk(?:\\s+på)?|vælg|accepter|tillad|godkend|afvis|luk)\\s+',
-  '(?:(?:the|den|det)\\s+)?',
-  '(?:(?:button|link|option|tab|checkbox|knap|knappen|linket)\\s+)?',
-  '(?:(?:called|labeled|labelled|named|som\\s+hedder|med\\s+teksten)\\s+)?',
-  '(?<target>.+?)',
-  '(?:\\s+(?:button|link|option|tab|checkbox|knap|knappen|linket))?',
-  '(?:\\s+(?:on\\s+(?:the\\s+|this\\s+)?page|in\\s+(?:the\\s+|this\\s+)?tab|på\\s+siden|i\\s+fanen))?',
-  '(?:\\s+(?:for\\s+me|for\\s+mig|please|venligst|now|nu|tak|lige))*$',
-].join(''), 'iu');
+/**
+ * Strict allowlist for single-intent navigation goals: an English or Danish open/go-to/visit verb
+ * followed by a single HTTP(S) URL or domain, optionally followed by one generic noun
+ * (page/site/side/siden), and nothing after it. Anything else goes through the planner and verifier.
+ */
+export function isNavigationOnlyGoal(goal: string): boolean {
+  return navigationOnlyTarget(goal) !== undefined;
+}
+
+/** The URL or domain a navigation-only goal names, as written. */
+function navigationOnlyTarget(goal: string): string | undefined {
+  const trimmed = goal.trim();
+  if (!trimmed || trimmed.length > 160) return undefined;
+  if (trimmed.endsWith('?')) return undefined;
+  if (secretRequest(trimmed)) return undefined;
+  if (/["'`“”\r\n]/u.test(trimmed)) return undefined;
+  const withoutTerminalPunctuation = trimmed.replace(/(?<![.!])[.!]$/u, '');
+  const match = navigationOnlyGoalPattern.exec(withoutTerminalPunctuation);
+  const target = match?.[1]?.trim() ?? '';
+  return target && isSingleUrlOrDomain(target) ? target : undefined;
+}
+
+/**
+ * The web address of a whole message that is only a navigation request (the same strict test as isNavigationOnlyGoal),
+ * and only when it is written as a web address: with http:// or https://, or starting with www., and only when the
+ * normalized `Open <url>` goal also passes isNavigationOnlyGoal (for example after percent-encoding or a trailing `?`).
+ * A bare name such as youtube.com, report.pdf or Node.js is left out, because it cannot be told from a file name
+ * without guessing; so is a message with more words, a question, a negation, a request to a named browser or a second
+ * address.
+ */
+export function explicitNavigationAddress(text: string): string | undefined {
+  const target = navigationOnlyTarget(text);
+  if (!target) return undefined;
+  let url: string | undefined;
+  if (/^https?:\/\//iu.test(target)) {
+    url = safeUrl(target);
+  } else if (/^www\./iu.test(target)) {
+    const candidate = safeUrl(`https://${target}`);
+    if (candidate && new URL(candidate).hostname.split('.').length >= 3) url = candidate;
+  }
+  return url && isNavigationOnlyGoal(`Open ${url}`) ? url : undefined;
+}
 
 function normalizeControlName(value: string): string {
   return value.normalize('NFKC').toLowerCase()
@@ -1213,84 +1270,6 @@ function elementsDiffer(before: readonly BrowserElement[], after: readonly Brows
     if (a.role !== b.role || a.name !== b.name || a.value !== b.value) return true;
   }
   return false;
-}
-
-const singleNamedScrollPattern = new RegExp([
-  '^(?:(?:scroll|page)\\s+(?<dir>down|up)(?:\\s+(?:a\\s+(?:bit|little|little\\s+bit|notch)|further|more))?',
-  '\\s+(?:in|on)\\s+(?:the\\s+|this\\s+)?(?<region>.+?)(?:\\s+(?:for\\s+me|please|now))*|',
-  '(?:rul|scroll)\\s+(?<dirDa>ned|nedad|op|opad)(?:\\s+(?:lidt|mere|videre))?',
-  '\\s+(?:i|på)\\s+(?:den\\s+|det\\s+)?(?<regionDa>.+?)(?:\\s+(?:for\\s+mig|venligst|tak|nu|lige))*)$',
-].join(''), 'iu');
-
-/** Recognizes a single directional scroll goal ("Scroll down on the page", "Scroll down in Comments", "Rul op") with no second clause. */
-function matchesSingleScrollGoal(goal: string, direction: 'up' | 'down', target?: BrowserElement): boolean {
-  const trimmed = goal.trim();
-  if (!trimmed || trimmed.length > 160 || /[\r\n]/u.test(trimmed)) return false;
-  const cleaned = trimmed
-    .replace(spokenHesitationPattern, ' ')
-    .replace(/\s+/gu, ' ')
-    .replace(spokenActionLeadPattern, '')
-    .replace(/(?<![.!?])[.!?]$/u, '')
-    .trim();
-  if (!cleaned || multiClauseSeparatorPattern.test(cleaned)) return false;
-  const pageMatch = singleScrollPattern.exec(cleaned);
-  if (pageMatch?.groups) {
-    const dir = pageMatch.groups.dir?.toLowerCase();
-    const dirDa = pageMatch.groups.dirDa?.toLowerCase();
-    const parsed = dir === 'up' || dir === 'down'
-      ? dir
-      : dirDa === 'op' || dirDa === 'opad'
-        ? 'up'
-        : dirDa === 'ned' || dirDa === 'nedad'
-          ? 'down'
-          : undefined;
-    if (parsed === direction) return true;
-  }
-  if (!target || !isScrollAreaElement(target) || isRootPageScrollArea(target)) return false;
-  const namedMatch = singleNamedScrollPattern.exec(cleaned);
-  if (!namedMatch?.groups) return false;
-  const dir = namedMatch.groups.dir?.toLowerCase();
-  const dirDa = namedMatch.groups.dirDa?.toLowerCase();
-  const parsed = dir === 'up' || dir === 'down'
-    ? dir
-    : dirDa === 'op' || dirDa === 'opad'
-      ? 'up'
-      : dirDa === 'ned' || dirDa === 'nedad'
-        ? 'down'
-        : undefined;
-  if (parsed !== direction) return false;
-  const rawRegion = namedMatch.groups.region ?? namedMatch.groups.regionDa ?? '';
-  const region = normalizeControlName(rawRegion)
-    .replace(/\s+(?:scroll\s+area|panel|pane|area|section|region|list|feed|box|container|omr[åa]de|sektion|liste)$/u, '')
-    .trim();
-  const targetName = normalizeControlName(target.name);
-  return region.length > 0 && targetName.length > 0 && region === targetName;
-}
-
-/** True when a single-clause click goal names the exact observed control being clicked (e.g. "Click Tillad alle"). */
-function matchesSingleNamedClickGoal(goal: string, target: Pick<BrowserElement, 'role' | 'name'>): boolean {
-  const trimmed = goal.trim();
-  if (!trimmed || trimmed.length > 200 || /[\r\n]/u.test(trimmed)) return false;
-  const cleaned = trimmed
-    .replace(spokenHesitationPattern, ' ')
-    .replace(/\s+/gu, ' ')
-    .replace(spokenActionLeadPattern, '')
-    .replace(/(?<![.!?])[.!?]$/u, '')
-    .trim();
-  if (!cleaned || multiClauseSeparatorPattern.test(cleaned)) return false;
-  const observed = normalizeControlName(target.name);
-  if (!observed) return false;
-  if (normalizeControlName(cleaned) === observed) return true;
-  const match = singleNamedClickPattern.exec(cleaned);
-  const requested = match?.groups?.target ? normalizeControlName(match.groups.target) : '';
-  return requested.length > 0 && requested === observed;
-}
-
-/** True when a goal is strictly navigation-only for the navigated URL (including trusted named sites and spelled domains). */
-function isNavigationOnlyForUrl(goal: string, navigatedUrl: string): boolean {
-  if (isNavigationOnlyGoal(goal)) return true;
-  const destination = webOpenRequest(goal);
-  return destination !== undefined && navigationMatchesSnapshot(destination.url, navigatedUrl);
 }
 
 function normalizeNavigationHost(hostname: string): string {
@@ -1863,6 +1842,7 @@ export function createBrowserAgent(
         step,
         previousActions: runtime?.previousActions ?? input.previousActions ?? [],
         snapshot,
+        ...(runtime?.state?.progress.navigatedUrl ? { navigatedUrl: runtime.state.progress.navigatedUrl } : {}),
       }, signal);
       if (isJevFailure(result)) {
         logJevFailure(request, reflexSourceForRequest(request), jevStartedAt, result.failure, result.provider);
@@ -1873,6 +1853,7 @@ export function createBrowserAgent(
           decision.confidence < jevChoiceConfidenceThreshold) {
         throw new BrowserDecisionUnavailable('The decision provider is not confident enough to choose the next browser action. Please clarify the goal or ask Jarvis to continue.');
       }
+      if (runtime?.state) runtime.state.progress.awaitingSingleActionFollowUp = false;
       if (decision.operation === 'blocked') {
         throw new ToolRefusal('BLOCKED: This browser action is unsafe or unclear. Please tell Jarvis what to do next.');
       }
@@ -2078,7 +2059,7 @@ export function createBrowserAgent(
           if (internalOrigin && !internalOrigin.grant && target.role.toLowerCase() !== 'link') {
             throw new ToolRefusal('An unshared internal browser tab can only click links; buttons, checkboxes, radios and form controls require a shared tab. Ask Dan to share the tab or whether to use the external browser (Chrome).');
           }
-          if (runtime?.state?.progress.singleClickedControl === controlKey(target)) {
+          if (runtime?.state?.progress.unchangedClickedControls?.has(controlKey(target))) {
             const detail = `Clicked ${targetLabel} once in ${browserTargetFor().phrase}, but the control remained unchanged on the page. I did not click it again.`;
             return {
               tabId: tab.id,
@@ -2127,38 +2108,37 @@ export function createBrowserAgent(
       }
       if (signal.aborted) throw signal.reason;
       const surfacePhrase = browserTargetFor().phrase;
-      if (runtime?.state && !runtime.state.progress.navigatedUrl && runtime.previousActions.length === 0) {
+      if (runtime?.state && decision.completesGoal === true) {
         if (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') {
           const direction = decision.operation === 'scroll_up' ? 'up' : 'down';
-          if (matchesSingleScrollGoal(input.goal, direction, scrollTarget)) {
-            runtime.state.progress.phase = 'reading';
-            const postSnapshot = await executor.snapshot(tab.id, signal);
-            refuseGmailComputerAccess(postSnapshot.url, postSnapshot.title);
-            runtime.state.lastSnapshot = postSnapshot;
-            const observed = formatObservedSnapshot(postSnapshot);
-            const targetField = targetLabel ? { target: targetLabel } : {};
-            if (internalOrigin && scrollTarget && isScrollAreaElement(scrollTarget)) {
-              // Confirmed Windows client contract: acted:true + action:"scroll" is returned only after >= 1px movement.
-              return {
-                tabId: tab.id, step, operation: decision.operation, ...targetField,
-                completed: true, outcome: 'completed', verification: 'verified', observed,
-                detail: `Scrolled ${direction} on ${targetLabel} in ${surfacePhrase} and confirmed movement.`,
-              };
-            }
-            if (postSnapshot.url !== snapshot.url || elementsDiffer(snapshot.elements, postSnapshot.elements)) {
-              return {
-                tabId: tab.id, step, operation: decision.operation, ...targetField,
-                completed: true, outcome: 'completed', verification: 'verified', observed,
-                detail: `Scrolled ${direction} in ${surfacePhrase} and verified the visible page content updated.`,
-              };
-            }
+          runtime.state.progress.phase = 'reading';
+          const postSnapshot = await executor.snapshot(tab.id, signal);
+          refuseGmailComputerAccess(postSnapshot.url, postSnapshot.title);
+          runtime.state.lastSnapshot = postSnapshot;
+          const observed = formatObservedSnapshot(postSnapshot);
+          const targetField = targetLabel ? { target: targetLabel } : {};
+          if (internalOrigin && scrollTarget && isScrollAreaElement(scrollTarget)) {
+            // Confirmed Windows client contract: acted:true + action:"scroll" is returned only after >= 1px movement.
             return {
               tabId: tab.id, step, operation: decision.operation, ...targetField,
-              completed: true, outcome: 'unverified', observed,
-              detail: `Sent one scroll ${direction} command in ${surfacePhrase} and the browser confirmed it, but this client snapshot does not report a scroll area so movement could not be independently verified. I did not scroll again.`,
+              completed: true, outcome: 'completed', verification: 'verified', observed,
+              detail: `Scrolled ${direction} on ${targetLabel} in ${surfacePhrase} and confirmed movement.`,
             };
           }
-        } else if (decision.operation === 'click' && clickedTarget && matchesSingleNamedClickGoal(input.goal, clickedTarget)) {
+          if (postSnapshot.url !== snapshot.url || elementsDiffer(snapshot.elements, postSnapshot.elements)) {
+            return {
+              tabId: tab.id, step, operation: decision.operation, ...targetField,
+              completed: true, outcome: 'completed', verification: 'verified', observed,
+              detail: `Scrolled ${direction} in ${surfacePhrase} and verified the visible page content updated.`,
+            };
+          }
+          return {
+            tabId: tab.id, step, operation: decision.operation, ...targetField,
+            completed: true, outcome: 'unverified', observed,
+            detail: `Sent one scroll ${direction} command in ${surfacePhrase} and the browser confirmed it, but this client snapshot does not report a scroll area so movement could not be independently verified. I did not scroll again.`,
+          };
+        }
+        if (decision.operation === 'click' && clickedTarget) {
           runtime.state.progress.phase = 'reading';
           const postSnapshot = await executor.snapshot(tab.id, signal);
           refuseGmailComputerAccess(postSnapshot.url, postSnapshot.title);
@@ -2177,7 +2157,9 @@ export function createBrowserAgent(
             };
           }
           runtime.state.progress.nextSnapshot = postSnapshot;
-          runtime.state.progress.singleClickedControl = controlKey(clickedTarget);
+          runtime.state.progress.unchangedClickedControls ??= new Set();
+          runtime.state.progress.unchangedClickedControls.add(controlKey(clickedTarget));
+          runtime.state.progress.awaitingSingleActionFollowUp = true;
         }
       }
       if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action completed.', signal);
@@ -2338,14 +2320,14 @@ export function createBrowserAgent(
           ...(progress.readMs === undefined ? {} : { readMs: Math.round(progress.readMs) }),
         }, 'browser_do.fast_open');
       }
-      if (progress.navigatedUrl && (windowsFastOpen || isNavigationOnlyForUrl(input.goal, progress.navigatedUrl))) {
+      if (progress.navigatedUrl && (windowsFastOpen || isNavigationOnlyGoal(input.goal))) {
         last = { browser: target.label, step: 1, action: 'observe', detail: `Reading the current page in ${target.phrase}.` };
         await publishProgress(request, viewId, last, deadline, created);
         progress.phase = 'reading';
         const snapshot = progress.initialSnapshot ?? await executor.snapshot(tab.id, deadline);
         refuseGmailComputerAccess(snapshot.url, snapshot.title);
         runState.lastSnapshot = snapshot;
-        if (isNavigationOnlyForUrl(input.goal, progress.navigatedUrl)
+        if (isNavigationOnlyGoal(input.goal)
             && snapshot.tabId === tab.id
             && snapshot.elements.length > 0
             && navigationMatchesSnapshot(progress.navigatedUrl, snapshot.url)
@@ -2488,6 +2470,7 @@ export function createBrowserAgent(
             return {
               status: 'completed',
               acted: runState.acted,
+              ...(progress.navigatedUrl ? { navigated: true } : {}),
               browser: target.label,
               tabId: tab.id,
               steps: step,
@@ -2572,7 +2555,7 @@ export function createBrowserAgent(
             : interstitial === 'error'
               ? `Reached an error page at ${displayUrl} in ${target.phrase} instead`
               : `Opened ${displayUrl} in ${target.phrase}`;
-        const rest = isNavigationOnlyForUrl(input.goal, progress.navigatedUrl) ? '' : ' The rest of the request was not done.';
+        const rest = isNavigationOnlyGoal(input.goal) ? '' : ' The rest of the request was not done.';
         const message = cleanObservedText(`${lead}, but the next step could not be decided, so completion was not checked; nothing was clicked or changed.${rest} Check the page before repeating.`, 490);
         request.log.warn({
           reason: 'decision_unavailable',
@@ -2595,7 +2578,7 @@ export function createBrowserAgent(
           result: message,
         };
       }
-      if (progress.singleClickedControl && runState.acted && tab && seen &&
+      if (progress.awaitingSingleActionFollowUp && runState.acted && tab && seen &&
           !signal.aborted && !deadline.aborted && progress.phase === 'deciding' && error instanceof BrowserDecisionUnavailable) {
         const message = cleanObservedText(
           `Clicked the requested control once in ${target.phrase}, but the next step could not be decided so completion could not be verified. I did not click it again. Check the page before repeating.`,
