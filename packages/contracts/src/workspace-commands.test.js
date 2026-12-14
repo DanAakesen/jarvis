@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   isNowSseEvent,
+  isWorkspaceCalendarAvailability,
   isWorkspaceCommand,
   isWorkspaceControlContext,
   isWorkspaceControlText,
@@ -292,7 +293,12 @@ test('show-data validates topic-specific options, strict NFC notePath, desktop-o
     { ...base, topic: 'usage', period: 'last_month' },
     { ...base, topic: 'training', period: 'month', muscle: 'upper chest' },
     { ...base, topic: 'tasks', period: 'today', scope: 'work', filter: 'overdue' },
-    { ...base, topic: 'calendar', period: 'tomorrow', filter: 'free' },
+    { ...base, topic: 'calendar' },
+    { ...base, topic: 'calendar', period: 'today' },
+    { ...base, topic: 'calendar', period: 'tomorrow' },
+    { ...base, topic: 'calendar', period: 'week' },
+    { ...base, topic: 'calendar', period: 'month' },
+    { ...base, topic: 'calendar', period: 'last_month' },
     { ...base, topic: 'note', notePath: 'Personal/Trip Plan.md' },
     { ...base, topic: 'note', notePath: 'Notes/caf\u00e9.MD', target: 'desktop' },
     { ...base, topic: 'note', notePath: `${'a'.repeat(177)}.md` },
@@ -365,5 +371,187 @@ test('show-data validates topic-specific options, strict NFC notePath, desktop-o
     if (notePath.length > 4) {
       assert.equal(JSON.stringify(problems).includes(notePath), false);
     }
+  }
+});
+
+test('show-data calendar filter:free requires today/tomorrow and strict DST-aware availability, rejecting old protocol and leaks', () => {
+  // Server-only availability never appears in the model tool schema.
+  assert.equal(Object.hasOwn(workspaceCommandSchema.properties, 'availability'), false);
+
+  const normalAvailability = {
+    timeZone: 'Europe/Copenhagen',
+    start: '2026-12-14T23:00:00.000Z',
+    end: '2026-12-15T23:00:00.000Z',
+    minimumMinutes: 30,
+    slots: [
+      { start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T09:30:00.000Z' },
+      { start: '2026-12-15T12:00:00.000Z', end: '2026-12-15T12:30:00.000Z' },
+    ],
+  };
+  const springForward23h = {
+    timeZone: 'Europe/Copenhagen',
+    start: '2026-03-28T23:00:00.000Z',
+    end: '2026-03-29T22:00:00.000Z',
+    minimumMinutes: 15,
+    slots: [],
+  };
+  const fallBackStartMs = Date.parse('2026-10-24T22:00:00.000Z');
+  const maxSlots100 = Array.from({ length: 100 }, (_, index) => ({
+    start: new Date(fallBackStartMs + index * 15 * 60_000).toISOString(),
+    end: new Date(fallBackStartMs + (index + 1) * 15 * 60_000).toISOString(),
+  }));
+  const fallBack25h = {
+    timeZone: 'Europe/Copenhagen',
+    start: '2026-10-24T22:00:00.000Z',
+    end: '2026-10-25T23:00:00.000Z',
+    minimumMinutes: 15,
+    slots: maxSlots100,
+  };
+  const maxMin480 = {
+    timeZone: 'UTC',
+    start: '2026-12-15T00:00:00.000Z',
+    end: '2026-12-16T00:00:00.000Z',
+    minimumMinutes: 480,
+    slots: [{ start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T16:00:00.000Z' }],
+  };
+
+  const base = { commandId: 'cal-free-1', operation: 'show-data', topic: 'calendar' };
+  for (const command of [
+    { ...base, period: 'today', filter: 'free', availability: normalAvailability },
+    { ...base, period: 'tomorrow', filter: 'free', target: 'desktop', availability: springForward23h },
+    { ...base, period: 'today', filter: 'free', availability: fallBack25h },
+    { ...base, period: 'tomorrow', filter: 'free', availability: maxMin480 },
+  ]) {
+    assert.ok(isWorkspaceCalendarAvailability(command.availability));
+    assert.ok(isWorkspaceCommand(command));
+    assert.deepEqual(workspaceCommandProblems(command), []);
+  }
+
+  // Reject old protocol, invalid periods, non-desktop targets, and availability on any other command or snapshot.
+  const invalidCommands = [
+    { ...base, period: 'today', filter: 'free' }, // old protocol: missing availability
+    { ...base, period: 'tomorrow', filter: 'free' },
+    { ...base, filter: 'free', availability: normalAvailability }, // missing period
+    { ...base, period: 'week', filter: 'free', availability: normalAvailability },
+    { ...base, period: 'month', filter: 'free', availability: normalAvailability },
+    { ...base, period: 'last_month', filter: 'free', availability: normalAvailability },
+    { ...base, period: 'today', filter: 'free', target: 'phone', availability: normalAvailability },
+    { ...base, period: 'today', filter: 'free', target: 'active', availability: normalAvailability },
+    { ...base, period: 'today', availability: normalAvailability }, // ordinary calendar forbids availability
+    { ...base, period: 'week', availability: normalAvailability },
+    { ...base, availability: undefined },
+    { commandId: 'sd-tasks', operation: 'show-data', topic: 'tasks', availability: normalAvailability },
+    { commandId: 'sd-steps', operation: 'show-data', topic: 'steps', availability: normalAvailability },
+    { commandId: 'ctrl-1', operation: 'control', revision: 'r1', ref: 't1', action: 'open', availability: normalAvailability },
+    { commandId: 'show-1', operation: 'show', viewId: 'v1', availability: normalAvailability },
+    { commandId: 'nav-1', operation: 'navigate', page: 'home', availability: normalAvailability },
+    { ...base, period: 'today', filter: 'free', availability: normalAvailability, scope: 'personal' },
+  ];
+  for (const command of invalidCommands) {
+    assert.equal(isWorkspaceCommand(command), false, `expected invalid command: ${JSON.stringify(command)}`);
+    assert.ok(workspaceCommandProblems(command).length > 0);
+  }
+
+  // Never accepted on controlContext or snapshot.
+  assert.equal(isWorkspaceControlContext({
+    version: 2, revision: 'r1', surface: 'daily', targets: [], recent: [], availability: normalAvailability,
+  }), false);
+  assert.equal(isWorkspaceControlContext({
+    version: 2,
+    revision: 'r1',
+    surface: 'daily',
+    targets: [],
+    recent: [],
+    showData: [{ topic: 'calendar', periods: ['today', 'tomorrow'], filters: ['free'], availability: normalAvailability }],
+  }), false);
+  assert.equal(isWorkspaceSnapshot({
+    windows: [], contextPanelOpen: false, availability: normalAvailability,
+  }), false);
+
+  // Reject malformed availability variants and invented extra fields.
+  const slots101 = Array.from({ length: 101 }, (_, index) => ({
+    start: new Date(fallBackStartMs + index * 14 * 60_000).toISOString(),
+    end: new Date(fallBackStartMs + (index + 1) * 14 * 60_000).toISOString(),
+  }));
+  const invalidAvailabilities = [
+    null,
+    {},
+    { ...normalAvailability, extra: true },
+    { ...normalAvailability, scope: 'personal' },
+    { ...normalAvailability, timeZone: '' },
+    { ...normalAvailability, timeZone: 'Invalid/Zone' },
+    { ...normalAvailability, timeZone: '+01:00' },
+    { ...normalAvailability, timeZone: '-05:00' },
+    { ...normalAvailability, timeZone: 'UTC+1' },
+    { ...normalAvailability, start: '2026-12-14T23:00:00Z' }, // missing ms
+    { ...normalAvailability, start: '2026-12-15T00:00:00.000+01:00' }, // non-Z offset
+    { ...normalAvailability, end: '2026-12-15T23:00:00.000z' }, // lowercase z
+    { ...normalAvailability, start: '2026-02-30T00:00:00.000Z', end: '2026-03-01T00:00:00.000Z', timeZone: 'UTC' },
+    { ...springForward23h, end: '2026-03-29T23:00:00.000Z' }, // naive 24h on 23h DST spring-forward day
+    { ...fallBack25h, slots: [], end: '2026-10-25T22:00:00.000Z' }, // naive 24h on 25h DST fall-back day
+    { ...normalAvailability, start: '2026-12-14T23:00:00.001Z' }, // off by 1ms from midnight
+    { ...normalAvailability, end: '2026-12-15T22:59:59.999Z' }, // off by 1ms from next midnight
+    { ...normalAvailability, end: '2026-12-16T23:00:00.000Z' }, // two days
+    { ...normalAvailability, start: '2026-12-15T23:00:00.000Z', end: '2026-12-14T23:00:00.000Z' }, // reversed
+    { ...normalAvailability, minimumMinutes: 14 },
+    { ...normalAvailability, minimumMinutes: 481 },
+    { ...normalAvailability, minimumMinutes: 30.5 },
+    { ...normalAvailability, minimumMinutes: '30' },
+    { ...normalAvailability, slots: 'none' },
+    { ...fallBack25h, slots: slots101 },
+    { ...normalAvailability, slots: [{ start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T09:00:00.000Z', title: 'Secret' }] },
+    { ...normalAvailability, slots: [{ start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T09:00:00.000Z', startLocal: '09:00' }] },
+    { ...normalAvailability, slots: [{ start: '2026-12-15T08:00:00Z', end: '2026-12-15T09:00:00.000Z' }] },
+    { ...normalAvailability, slots: [{ start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T08:29:59.999Z' }] }, // < minimumMinutes
+    { ...normalAvailability, slots: [{ start: '2026-12-14T22:59:59.999Z', end: '2026-12-15T00:00:00.000Z' }] }, // before start
+    { ...normalAvailability, slots: [{ start: '2026-12-15T22:00:00.000Z', end: '2026-12-15T23:00:00.001Z' }] }, // after end
+    {
+      ...normalAvailability,
+      slots: [
+        { start: '2026-12-15T12:00:00.000Z', end: '2026-12-15T13:00:00.000Z' },
+        { start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T09:00:00.000Z' },
+      ], // unsorted
+    },
+    {
+      ...normalAvailability,
+      slots: [
+        { start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T09:30:00.000Z' },
+        { start: '2026-12-15T09:00:00.000Z', end: '2026-12-15T10:00:00.000Z' },
+      ], // overlapping
+    },
+    {
+      ...normalAvailability,
+      slots: [
+        { start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T09:00:00.000Z' },
+        { start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T09:00:00.000Z' },
+      ], // duplicate
+    },
+  ];
+  for (const availability of invalidAvailabilities) {
+    assert.equal(isWorkspaceCalendarAvailability(availability), false);
+    const command = { ...base, period: 'today', filter: 'free', availability };
+    assert.equal(isWorkspaceCommand(command), false);
+    const problems = workspaceCommandProblems(command);
+    assert.ok(problems.length > 0, `expected diagnostic for invalid availability: ${JSON.stringify(availability)}`);
+  }
+
+  // Diagnostics never leak event details, titles, IDs, unknown keys or timestamps.
+  const leaked = workspaceCommandProblems({
+    ...base,
+    period: 'today',
+    filter: 'free',
+    availability: {
+      timeZone: 'Secret/Zone_999',
+      start: '2026-12-15T09:11:22.000+01:00',
+      end: '2026-12-15T17:33:44.000+01:00',
+      minimumMinutes: 30,
+      secretEventId: 'EVT_PRIVATE_42',
+      slots: [{ start: '2026-12-15T10:15:00Z', end: '2026-12-15T11:15:00Z', title: 'Private Doctor Visit' }],
+    },
+  });
+  assert.ok(leaked.length > 0);
+  const serialized = JSON.stringify(leaked);
+  for (const forbidden of ['Secret/Zone_999', '09:11:22', '17:33:44', 'secretEventId', 'EVT_PRIVATE_42', 'Private Doctor Visit', '10:15:00']) {
+    assert.equal(serialized.includes(forbidden), false, `diagnostic must not leak ${forbidden}`);
   }
 });

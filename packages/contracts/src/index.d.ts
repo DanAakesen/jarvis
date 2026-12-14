@@ -692,15 +692,39 @@ export const workspaceControlActions: readonly WorkspaceControlAction[];
 
 export type WorkspaceShowDataTopic = 'steps' | 'sleep' | 'training' | 'tasks' | 'calendar' | 'usage' | 'note';
 export type WorkspaceShowDataPeriod = 'today' | 'tomorrow' | 'last_month' | 'week' | 'month';
+export type WorkspaceShowDataCalendarFreePeriod = 'today' | 'tomorrow';
 export type WorkspaceShowDataScope = 'work' | 'personal' | 'all';
 export type WorkspaceShowDataFilter = 'overdue' | 'free';
 export const workspaceShowDataTopics: readonly WorkspaceShowDataTopic[];
 export const workspaceShowDataPeriods: readonly WorkspaceShowDataPeriod[];
+export const workspaceShowDataCalendarFreePeriods: readonly WorkspaceShowDataCalendarFreePeriod[];
 export const workspaceShowDataScopes: readonly WorkspaceShowDataScope[];
 export const workspaceShowDataFilters: readonly WorkspaceShowDataFilter[];
 
+export interface WorkspaceCalendarAvailabilitySlot {
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z suffix. */
+  start: string;
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z suffix. */
+  end: string;
+}
+
+/** Server-populated verified personal-calendar free availability for one owner-local day (#2563). */
+export interface WorkspaceCalendarAvailability {
+  /** Valid IANA time zone identifier for the owner-local day. */
+  timeZone: string;
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z marking local day start. */
+  start: string;
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z marking next local day start (DST aware). */
+  end: string;
+  /** Integer minimum free-slot duration in minutes (15..480). */
+  minimumMinutes: number;
+  /** Sorted, disjoint, in-range slots each >= minimumMinutes (at most 100; [] means verified none). */
+  slots: readonly WorkspaceCalendarAvailabilitySlot[];
+}
+
 export function isWorkspaceNotePath(value: unknown): value is string;
 export function isWorkspaceControlText(value: unknown): value is string;
+export function isWorkspaceCalendarAvailability(value: unknown): value is WorkspaceCalendarAvailability;
 
 export type WorkspaceControlShowDataCapability =
   | { topic: 'steps' | 'sleep' | 'usage'; periods?: readonly WorkspaceShowDataPeriod[] }
@@ -813,7 +837,24 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'steps' | 'sleep' | 'usage'; period?: WorkspaceShowDataPeriod }
   | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'training'; period?: WorkspaceShowDataPeriod; muscle?: string }
   | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'tasks'; period?: WorkspaceShowDataPeriod; scope?: WorkspaceShowDataScope; filter?: 'overdue' }
-  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'calendar'; period?: WorkspaceShowDataPeriod; filter?: 'free' }
+  | {
+    commandId: string;
+    operation: 'show-data';
+    target?: 'desktop';
+    topic: 'calendar';
+    period?: WorkspaceShowDataPeriod;
+    filter?: never;
+    availability?: never;
+  }
+  | {
+    commandId: string;
+    operation: 'show-data';
+    target?: 'desktop';
+    topic: 'calendar';
+    period: WorkspaceShowDataCalendarFreePeriod;
+    filter: 'free';
+    availability: WorkspaceCalendarAvailability;
+  }
   | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'note'; notePath: string }
   | { commandId: string; operation: 'conversation'; action: 'show' | 'hide' }
   | { commandId: string; operation: 'session'; action: 'voice'; value: 'end' }
