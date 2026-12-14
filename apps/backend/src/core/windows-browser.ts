@@ -83,6 +83,10 @@ export class WindowsBrowserChannel {
     for (const call of [...this.pending.values()]) if (call.grant === grant) call.cancel();
   }
 
+  isRevoked(grant: string): boolean {
+    return this.revoked.has(grant);
+  }
+
   connect(owner: string, session: string, send: Sender): () => void {
     this.connections.set(session, { owner, send });
     return () => {

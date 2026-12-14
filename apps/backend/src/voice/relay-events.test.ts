@@ -1109,6 +1109,101 @@ describe('GPT-Live authoritative client events', () => {
         new AbortController().signal, grant)).rejects.toThrow(/Sharing ended/u);
     }, 30_000);
 
+    it('rejects cross-tab and already-revoked grants, revokes refused incoming grants, and revokes grants on graceful session end (#2553)', async () => {
+      const bound: Array<ReturnType<typeof windowsOriginForMessage>> = [];
+      let count = 0;
+      const store = {
+        ...storeFor('723'),
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => ({
+          id: `723${count += 1}`, sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date(),
+        } as ConversationMessage),
+      } as unknown as ConversationStore;
+      const relay = await startRelay(store, {
+        async *stream(input) {
+          bound.push(windowsOriginForMessage(relay.owner, input.messageId));
+          yield 'Done.';
+        },
+      }, undefined, {
+        reflexClassifier: { classify: async () => ({ addressed: true, intent: 'action', confidence: 0.4, needsConfirmation: false,
+          wholeRequest: true, target: null }) },
+      });
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      const lease = crypto.randomUUID(), tab1 = 'web-' + crypto.randomUUID(), tab2 = 'web-' + crypto.randomUUID();
+      const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [{ viewId: tab1, title: 'Tab 1' }, { viewId: tab2, title: 'Tab 2' }],
+        contextPanelOpen: true,
+      }, lease);
+      const frames: Array<{ kind: string }> = [];
+      relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, (frame) => { frames.push(frame); return true; });
+      const results = () => relay.received.filter(event => event.type === 'jarvis.voice.windows.context.result');
+      const update = async (revision: number, windowsOrigin: Record<string, unknown>, windowsTabGrant?: string) => {
+        const before = results().length;
+        relay.browser.send(JSON.stringify({ type: 'jarvis.voice.windows.context', revision, windowsOrigin,
+          ...(windowsTabGrant ? { windowsTabGrant } : {}) }));
+        await until(() => results().length > before, `context result ${revision}`);
+        return results().at(-1);
+      };
+      const turn = async (id: string, from: number) => {
+        const before = bound.length;
+        say(relay, `${id}-input`, `Request ${id}`, from, from + 100);
+        delegate(relay, id, from + 100);
+        await until(() => bound.length > before, `PI turn ${id}`);
+        return bound.at(-1);
+      };
+      const tab = (tabId: string) => ({ sessionId: connection.sessionId, surface: 'browser', tabId });
+      const read = (tabId: string, grant: string) => relay.broker.windowsBrowser.request(relay.owner, connection.sessionId,
+        { kind: 'inspect', tabId }, new AbortController().signal, grant);
+      const [grantA, incomingRefused, grantB] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+
+      // Bind tab1 with grantA, then try switching to tab2 reusing grantA: refused, grantA revoked, stays unshared on tab1.
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: 'AAE=', windowsOrigin: tab(tab1) }));
+      expect(await update(1, tab(tab1), grantA)).toEqual({ type: 'jarvis.voice.windows.context.result', revision: 1, applied: true });
+      expect(await update(2, tab(tab2), grantA)).toEqual({ type: 'jarvis.voice.windows.context.result', revision: 2, applied: false });
+      expect(relay.broker.windowsBrowser.isRevoked(grantA)).toBe(true);
+      await expect(read(tab1, grantA)).rejects.toThrow(/Sharing ended/u);
+      expect(await turn('after-reuse', 0)).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+
+      // Re-sending the already-revoked grantA in a later revision is refused even on its original tab.
+      expect(await update(3, tab(tab1), grantA)).toEqual({ type: 'jarvis.voice.windows.context.result', revision: 3, applied: false });
+      expect(await turn('after-revoked-resend', 300)).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+
+      // A refused context update revokes its incoming grant immediately, preventing use and later re-acceptance.
+      expect(await update(4, { sessionId: connection.sessionId, surface: 'desktop' }, incomingRefused))
+        .toEqual({ type: 'jarvis.voice.windows.context.result', revision: 4, applied: false });
+      expect(relay.broker.windowsBrowser.isRevoked(incomingRefused)).toBe(true);
+      await expect(read(tab1, incomingRefused)).rejects.toThrow(/Sharing ended/u);
+      expect(await update(5, tab(tab1), incomingRefused)).toEqual({ type: 'jarvis.voice.windows.context.result', revision: 5, applied: false });
+
+      // Graceful session end revokes active grants immediately (cancelling pending reads before socket close).
+      expect(await update(6, tab(tab2), grantB)).toEqual({ type: 'jarvis.voice.windows.context.result', revision: 6, applied: true });
+      const inFlight = read(tab2, grantB);
+      const inFlightEnded = expect(inFlight).rejects.toThrow(/Sharing ended/u);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
+      await inFlightEnded;
+      expect(relay.broker.windowsBrowser.isRevoked(grantB)).toBe(true);
+      expect(frames.some(({ kind }) => kind === 'cancel')).toBe(true);
+      await expect(read(tab2, grantB)).rejects.toThrow(/Sharing ended/u);
+      expect(relay.received.some(event => event.type === 'jarvis.session.ended')).toBe(false);
+
+      // Re-sending an already-revoked grant on first audio of a new call closes the socket with 1008.
+      const secondCall = await startRelay(storeFor('724'), { async *stream() { yield 'Done.'; } });
+      const secondConn = secondCall.broker.connect(secondCall.owner, () => true, false, lease);
+      secondCall.broker.updateSnapshot(secondCall.owner, secondConn.sessionId, {
+        device: { kind: 'desktop' }, windows: [{ viewId: tab1, title: 'Tab 1' }], contextPanelOpen: true,
+      }, lease);
+      secondCall.broker.windowsBrowser.revokeGrant(grantA);
+      secondCall.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      const closed = new Promise<number>(resolve => secondCall.browser.once('close', resolve));
+      secondCall.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: secondConn.sessionId, surface: 'browser', tabId: tab1 },
+        windowsTabGrant: grantA,
+      }));
+      expect(await closed).toBe(1008);
+    }, 30_000);
+
     it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {
       const logs: string[] = [];
       const relay = await startRelay(storeFor('721'), {

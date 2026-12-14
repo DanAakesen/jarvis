@@ -589,6 +589,7 @@ function registerVoiceRoute(
 
     const requestGracefulEnd = (reason: string, notifyClient = true) => {
       if (!termination.isActive) return;
+      for (const grant of windowsGrants) revokeWindowsGrant(grant);
       pendingDelegation?.abort();
       piTurns.cancel();
       statusAnnouncer?.close();
@@ -1292,11 +1293,14 @@ ${fastPath.note}` : earlierAnswer }
         }
         receivedAudio = true;
         if (event.windowsOrigin !== undefined && !windowsOrigin) {
-          windowsOrigin = withVoiceTab(
+          const bound = withVoiceTab(
             app.workspaceCommands.resolveWindowsOrigin(request.principal!.objectId, event.windowsOrigin),
             event.windowsTabGrant,
           );
-          if (!windowsOrigin) { closeSession(1008, 'Windows workspace connection changed'); return; }
+          if (!bound || (bound.grant && app.workspaceCommands.windowsBrowser.isRevoked(bound.grant))) {
+            closeSession(1008, 'Windows workspace connection changed'); return;
+          }
+          windowsOrigin = bound;
           if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
         }
         carPlay = !windowsOrigin && event.surface === 'carplay';
@@ -1359,10 +1363,16 @@ ${fastPath.note}` : earlierAnswer }
       const wellFormed = Object.keys(event).every(key => ['type', 'revision', 'windowsOrigin', 'windowsTabGrant'].includes(key)) &&
         (grant === undefined || isWindowsClientId(grant));
       const resolved = wellFormed ? app.workspaceCommands.resolveWindowsContextUpdate(current, event.windowsOrigin) : undefined;
-      const next = resolved ? withVoiceTab(resolved, grant) : undefined;
+      const candidate = resolved ? withVoiceTab(resolved, grant) : undefined;
+      const grantRejected = candidate?.grant !== undefined && (
+        app.workspaceCommands.windowsBrowser.isRevoked(candidate.grant) ||
+        (current.grant !== undefined && candidate.grant === current.grant && candidate.tabId !== current.tabId)
+      );
+      const next = grantRejected ? undefined : candidate;
       if (!next) {
-        // Refused: the call keeps pointing where it did, but never keeps a share it can no longer prove.
+        // Refused: the call keeps pointing where it did, never keeps a share it can no longer prove, and revokes any incoming grant.
         revokeWindowsGrant(current.grant);
+        if (isWindowsClientId(grant)) revokeWindowsGrant(grant);
         windowsOrigin = { clientId: current.clientId, ownerId: current.ownerId, surface: current.surface,
           ...(current.tabId ? { tabId: current.tabId } : {}) };
         answer(false, 'refused');
