@@ -3224,21 +3224,49 @@ describe('interactive owner PI ordinary food actions without second-model re-int
         });
       }
 
-      // Zero vision retained when an earlier bound turn was uncertain, even with a foreign fraction in the current turn.
-      const uncertainBytes = vi.fn(async () => ({ bytes: Buffer.from([1, 2]), contentType: 'image/jpeg' }));
+      // Paired positive control: real attachmentBytes + nutritionLabelPhoto spies fire and verified metadata commits 250 ml.
+      const positivePhoto = [{ id: `99999999-9999-4999-8999-${channel === 'chat' ? '999999999921' : '999999999922'}`, name: 'bottle.jpg', contentType: 'image/jpeg', size: 1200 }];
+      const positiveBytes = vi.fn(async () => Buffer.from([1, 2]));
+      const positiveReader = vi.fn<ReadNutritionLabelPhoto>(async () => ({
+        label: vanillaBottleLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+      }));
+      const positiveTurn = piTurn(channel, 'What is in this?', {
+        attachments: positivePhoto,
+        attachmentBytes: positiveBytes,
+        nutritionLabelPhoto: positiveReader,
+      });
+      positiveTurn.next('Arla Protein Vanilla Shake, 81 kcal per 100 ml.', 'jarvis', 1);
+      expect(await positiveTurn.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Protein Shake', energyKcal: 203, proteinGrams: 24, attachmentId: positivePhoto[0]!.id,
+          basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 250, consumedUnit: 'ml', portionQuote: 'half of my vanilla 500ml bottle' },
+        },
+      }, positiveTurn.next('I drank half of my vanilla 500ml bottle', 'dan', 1), signal), `${channel}: positive control reads bytes and commits`).toMatchObject({
+        status: 'committed', record: { energy_kcal: 203, protein_grams: 24, capture_method: expectedCapture },
+      });
+      expect(positiveBytes).toHaveBeenCalledTimes(1);
+      expect(positiveReader).toHaveBeenCalledTimes(1);
+
+      // Zero download/vision/write via hasBoundUncertainty when an earlier bound turn was uncertain AND the current turn triggers initial conflict (unhinted is exact 250ml, hinted with mealName is conflict on "vanilla").
+      const uncertainPhoto = [{ id: `99999999-9999-4999-8999-${channel === 'chat' ? '999999999923' : '999999999924'}`, name: 'bottle.jpg', contentType: 'image/jpeg', size: 1200 }];
+      const uncertainBytes = vi.fn(async () => Buffer.from([1, 2]));
       const uncertainReader = vi.fn<ReadNutritionLabelPhoto>(async () => ({
-        label: plainBottleLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+        label: vanillaBottleLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
       }));
       const uncertainTurn = piTurn(channel, 'I drank about half of this', {
-        attachments: bottlePhoto,
-        getAttachmentBytes: uncertainBytes,
+        attachments: uncertainPhoto,
+        attachmentBytes: uncertainBytes,
         nutritionLabelPhoto: uncertainReader,
       });
       uncertainTurn.next('Got it.', 'jarvis', 1);
       expect(await uncertainTurn.direct.execute({
         operation: 'log_exact',
-        label: { mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48, attachmentId: bottlePhoto[0]!.id },
-      }, uncertainTurn.next('I drank half of my 500ml water bottle, log the shake', 'dan', 1), signal)).toMatchObject({
+        label: {
+          mealName: 'Arla Protein Shake', energyKcal: 203, proteinGrams: 24, attachmentId: uncertainPhoto[0]!.id,
+          basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 250, consumedUnit: 'ml', portionQuote: 'half of my vanilla 500ml bottle' },
+        },
+      }, uncertainTurn.next('I drank half of my vanilla 500ml bottle', 'dan', 1), signal), `${channel}: hasBoundUncertainty blocks vision on earlier uncertainty + initial conflict`).toMatchObject({
         status: 'needs_estimate', intakeLogged: false,
       });
       expect(uncertainTurn.publish).not.toHaveBeenCalled();
@@ -3440,6 +3468,257 @@ describe('interactive owner PI ordinary food actions without second-model re-int
       }, positiveMixed.request, signal), `${channel}: accept target count 3 alongside 2 eggs`).toMatchObject({
         status: 'committed', record: { energy_kcal: 600, capture_method: channel === 'voice' ? 'voice' : 'text' },
       });
+    }
+  });
+
+  it('review round 5 finding 2: rejected determiner fraction phrases never retry as standalone "half of this" or default to full bottle on Chat and Voice', async () => {
+    const plainBottleLabel = {
+      productName: 'Arla Protein Shake',
+      packageQuantity: 500, packageUnit: 'ml' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: 1,
+      columns: [
+        { basisKind: 'per_100ml' as const, basisQuantity: 100, basisUnit: 'ml' as const, energyValue: 81, energyUnit: 'kcal' as const, proteinGrams: 9.6, carbohydratesGrams: 4.5, fatGrams: 1.5, fiberGrams: null },
+      ],
+    };
+    const vanillaBottleLabel = { ...plainBottleLabel, productName: 'Arla Protein Vanilla Shake' };
+
+    for (const channel of ['chat', 'voice'] as const) {
+      const expectedCapture = channel === 'voice' ? 'mixed' : 'photo';
+      const plainPhoto = [{ id: `99999999-9999-4999-8999-${channel === 'chat' ? '999999999931' : '999999999932'}`, name: 'bottle.jpg', contentType: 'image/jpeg', size: 1200 }];
+
+      for (const item of [
+        { text: 'I drank half of this vanilla 500ml bottle', prefixQuote: 'half of this' },
+        { text: 'I drank half of this water bottle', prefixQuote: 'half of this' },
+        { text: 'I drank half of this banana', prefixQuote: 'half of this' },
+        { text: 'Jeg drak halvdelen af denne vanilje 500ml flaske', prefixQuote: 'halvdelen af denne' },
+      ]) {
+        const turn = piTurn(channel, item.text, {
+          attachments: plainPhoto,
+          attachmentBytes: { [plainPhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => ({
+            label: plainBottleLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+          })),
+        });
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Protein Shake', energyKcal: 203, proteinGrams: 24,
+            basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 250, consumedUnit: 'ml', portionQuote: item.prefixQuote },
+          },
+        }, turn.request, signal), `${channel}: reject quoted prefix "${item.prefixQuote}" for "${item.text}"`).toMatchObject({
+          status: 'needs_estimate', intakeLogged: false,
+        });
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Protein Shake', energyKcal: 203, proteinGrams: 24,
+            basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 250, consumedUnit: 'ml' },
+          },
+        }, turn.request, signal), `${channel}: reject unquoted 250ml for "${item.text}"`).toMatchObject({
+          status: 'needs_estimate', intakeLogged: false,
+        });
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: { mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48 },
+        }, turn.request, signal), `${channel}: reject full-bottle fallback for "${item.text}"`).toMatchObject({
+          status: 'needs_estimate', intakeLogged: false,
+        });
+        expect(turn.publish).not.toHaveBeenCalled();
+      }
+
+      // Positive controls: genuinely standalone fractions still commit 203/24.
+      for (const item of [
+        { text: 'I drank half of this', quote: 'half of this' },
+        { text: 'Jeg drak halvdelen af denne', quote: 'halvdelen af denne' },
+      ]) {
+        const turn = piTurn(channel, item.text, {
+          attachments: plainPhoto,
+          attachmentBytes: { [plainPhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => ({
+            label: plainBottleLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+          })),
+        });
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Protein Shake', energyKcal: 203, proteinGrams: 24,
+            basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 250, consumedUnit: 'ml', portionQuote: item.quote },
+          },
+        }, turn.request, signal), `${channel}: standalone "${item.text}" commits`).toMatchObject({
+          status: 'committed', record: { energy_kcal: 203, protein_grams: 24, capture_method: expectedCapture },
+        });
+      }
+
+      // Positive control: verified product metadata containing "Vanilla" resolves "half of this vanilla 500ml bottle".
+      const vanillaPhoto = [{ id: `99999999-9999-4999-8999-${channel === 'chat' ? '999999999933' : '999999999934'}`, name: 'vanilla.jpg', contentType: 'image/jpeg', size: 1200 }];
+      const vanillaTurn = piTurn(channel, 'I drank half of this vanilla 500ml bottle', {
+        attachments: vanillaPhoto,
+        attachmentBytes: { [vanillaPhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => ({
+          label: vanillaBottleLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+        })),
+      });
+      expect(await vanillaTurn.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Protein Shake', energyKcal: 203, proteinGrams: 24,
+          basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 250, consumedUnit: 'ml', portionQuote: 'half of this vanilla 500ml bottle' },
+        },
+      }, vanillaTurn.request, signal), `${channel}: verified vanilla metadata commits 203/24`).toMatchObject({
+        status: 'committed', record: { energy_kcal: 203, protein_grams: 24, capture_method: expectedCapture },
+      });
+    }
+  });
+
+  it('review round 5 finding 3: non-consumption inquiries and serving/package definitions never substantiate counts or masses across Chat and Voice', async () => {
+    const skyrTubLabel = {
+      productName: 'Arla Skyr',
+      packageQuantity: 1000, packageUnit: 'g' as const,
+      servingQuantity: 250, servingUnit: 'g' as const, servingsPerPackage: 4,
+      columns: [
+        { basisKind: 'per_100g' as const, basisQuantity: 100, basisUnit: 'g' as const, energyValue: 65, energyUnit: 'kcal' as const, proteinGrams: 11, carbohydratesGrams: 4, fatGrams: 0.2, fiberGrams: null },
+      ],
+    };
+
+    for (const channel of ['chat', 'voice'] as const) {
+      const expectedCapture = channel === 'voice' ? 'mixed' : 'photo';
+      const skyrPhoto = [{ id: `99999999-9999-4999-8999-${channel === 'chat' ? '999999999935' : '999999999936'}`, name: 'skyr.jpg', contentType: 'image/jpeg', size: 1500 }];
+
+      const inquiryCases: ReadonlyArray<{
+        readonly question: string;
+        readonly kcal: number;
+        readonly protein: number;
+        readonly consumedQuantity: number;
+        readonly consumedUnit: 'g' | 'serving' | 'package';
+        readonly quote?: string;
+      }> = [
+        { question: 'Is a serving 250g?', kcal: 163, protein: 27.5, consumedQuantity: 1, consumedUnit: 'serving' },
+        { question: 'Is a serving 250g?', kcal: 163, protein: 27.5, consumedQuantity: 250, consumedUnit: 'g', quote: '250g' },
+        { question: 'Er en portion 250g?', kcal: 163, protein: 27.5, consumedQuantity: 1, consumedUnit: 'serving' },
+        { question: 'Is this 2 servings?', kcal: 325, protein: 55, consumedQuantity: 2, consumedUnit: 'serving' },
+        { question: 'Er dette 2 portioner?', kcal: 325, protein: 55, consumedQuantity: 2, consumedUnit: 'serving' },
+        { question: 'Is one tub 1kg?', kcal: 650, protein: 110, consumedQuantity: 1, consumedUnit: 'package' },
+        { question: 'Is this 1 tub?', kcal: 650, protein: 110, consumedQuantity: 1, consumedUnit: 'package' },
+        { question: 'Er dette 1 bøtte?', kcal: 650, protein: 110, consumedQuantity: 1, consumedUnit: 'package' },
+        { question: 'Is half a tub 500g?', kcal: 325, protein: 55, consumedQuantity: 0.5, consumedUnit: 'package' },
+        { question: 'Er halvdelen af bøtten 500g?', kcal: 325, protein: 55, consumedQuantity: 0.5, consumedUnit: 'package' },
+        { question: 'Is this the whole tub?', kcal: 650, protein: 110, consumedQuantity: 1, consumedUnit: 'package' },
+      ];
+      for (const c of inquiryCases) {
+        const turn = piTurn(channel, c.question, {
+          attachments: skyrPhoto,
+          attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => ({
+            label: skyrTubLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+          })),
+        });
+        turn.next('Yes, per the label.', 'jarvis', 1);
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Skyr', energyKcal: c.kcal, proteinGrams: c.protein,
+            basis: {
+              kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11,
+              consumedQuantity: c.consumedQuantity, consumedUnit: c.consumedUnit,
+              ...(c.quote ? { portionQuote: c.quote } : {}),
+            },
+          },
+        }, turn.next('Log it', 'dan', 1), signal), `${channel}: inquiry "${c.question}" -> Log it (${c.consumedUnit})`).toMatchObject({
+          status: 'needs_portion', intakeLogged: false,
+        });
+        expect(turn.publish).not.toHaveBeenCalled();
+      }
+
+      for (const def of [
+        '1 serving is 250g',
+        'The serving is 250g',
+        'Serving size: 250g',
+        '1 serving = 250g',
+        '1 portion er 250g',
+        'Portionen er 250g',
+        'Portionsstørrelse: 250g',
+        '1 portion = 250g',
+      ]) {
+        const turn = piTurn(channel, def, {
+          attachments: skyrPhoto,
+          attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => ({
+            label: skyrTubLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+          })),
+        });
+        turn.next('Noted.', 'jarvis', 1);
+        const logReq = turn.next('Log it', 'dan', 1);
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Skyr', energyKcal: 163, proteinGrams: 27.5,
+            basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 250, consumedUnit: 'g', portionQuote: '250g' },
+          },
+        }, logReq, signal), `${channel}: definition "${def}" rejects 250g`).toMatchObject({
+          status: 'needs_portion', intakeLogged: false,
+        });
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Skyr', energyKcal: 163, proteinGrams: 27.5,
+            basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 1, consumedUnit: 'serving' },
+          },
+        }, logReq, signal), `${channel}: definition "${def}" rejects 1 serving`).toMatchObject({
+          status: 'needs_portion', intakeLogged: false,
+        });
+        expect(turn.publish).not.toHaveBeenCalled();
+      }
+
+      // Positive controls: measured polite requests, actual consumption, and pending replies still commit.
+      for (const item of [
+        { text: 'Can you log 2 servings of this?', qty: 2, unit: 'serving' as const, kcal: 325, protein: 55 },
+        { text: 'Kan du logge 2 portioner af denne?', qty: 2, unit: 'serving' as const, kcal: 325, protein: 55 },
+        { text: 'I had 1 serving of this', qty: 1, unit: 'serving' as const, kcal: 163, protein: 27.5 },
+        { text: 'Jeg fik 1 portion af denne', qty: 1, unit: 'serving' as const, kcal: 163, protein: 27.5 },
+      ]) {
+        const turn = piTurn(channel, item.text, {
+          attachments: skyrPhoto,
+          attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => ({
+            label: skyrTubLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+          })),
+        });
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Skyr', energyKcal: item.kcal, proteinGrams: item.protein,
+            basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: item.qty, consumedUnit: item.unit },
+          },
+        }, turn.request, signal), `${channel}: positive "${item.text}" commits`).toMatchObject({
+          status: 'committed', record: { energy_kcal: item.kcal, protein_grams: item.protein, capture_method: expectedCapture },
+        });
+      }
+
+      // Pending reply after inquiry -> needs_portion -> "2 servings" / "To portioner".
+      for (const reply of ['2 servings', 'To portioner']) {
+        const pending = piTurn(channel, 'Is a serving 250g?', {
+          attachments: skyrPhoto,
+          attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => ({
+            label: skyrTubLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+          })),
+        });
+        pending.next('Yes, 250g per serving.', 'jarvis', 1);
+        expect(await pending.direct.execute({
+          operation: 'log_exact',
+          label: { mealName: 'Arla Skyr', energyKcal: 650, proteinGrams: 110 },
+        }, pending.next('Log it', 'dan', 1), signal)).toMatchObject({ status: 'needs_portion', intakeLogged: false });
+        pending.next('How much did you eat?', 'jarvis', 1);
+        expect(await pending.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Skyr', energyKcal: 325, proteinGrams: 55,
+            basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 2, consumedUnit: 'serving', portionQuote: reply },
+          },
+        }, pending.next(reply, 'dan', 1), signal), `${channel}: pending reply "${reply}" commits 325/55`).toMatchObject({
+          status: 'committed', record: { energy_kcal: 325, protein_grams: 55, capture_method: expectedCapture },
+        });
+      }
     }
   });
 

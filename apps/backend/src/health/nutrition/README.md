@@ -43,14 +43,18 @@ retain the `daily` namespace.
     checking any `portionQuote` verbatim against the target-scoped non-rate owner text (never
     Jarvis replies). Core invariant: absence of portion evidence is distinct from present but
     ambiguous, conflicting, or unbound evidence — only positively accepted evidence marks a span
-    consumed, so an unbound or foreign sub-unit fraction (`half of my vanilla/opened 500ml bottle`
-    when the verified product metadata does not match that qualifier) stays unconsumed, returns a
-    conflict (`needs_estimate`), and never silently defaults a single-unit item to 100%. Package
-    capacity descriptions and yes/no capacity questions (`It's a 500ml bottle`, `The bottle is
-    500ml`, `Is this 1kg?`, `Is the tub 1kg?`, `Er bøtten 1kg?`, `What's in this 1kg skyr?`,
-    `This tub is 1kg, what's in it?`, `I bought 1kg skyr`), label serving/package definitions (`A
-    serving is 250g`, `One tub is 1kg`), container-of-item phrases (`a bowl/pack of biscuits`, `a
-    box of bars`), vague household measures (`a spoonful`, `2 of these`), rate-noun repetition
+    consumed, while rejected consumption phrases record their span so no shorter fallback (such
+    as standalone `half of this` / `halvdelen af denne`) can re-match a prefix of a rejected
+    determiner phrase (`half of this vanilla 500ml bottle`, `half of this water bottle`,
+    `halvdelen af denne vanilje 500ml flaske`). Unbound or foreign sub-unit fractions stay
+    unconsumed, return a conflict (`needs_estimate`), and never silently default a single-unit
+    item to 100%. Non-consumption inquiries, purchase statements, package capacity descriptions,
+    and label serving/package definitions (`It's a 500ml bottle`, `The bottle is 500ml`, `Is this
+    1kg?`, `Is a serving 250g?`, `Er en portion 250g?`, `Is this 2 servings?`, `Is one tub 1kg?`,
+    `Is this 1 tub?`, `What's in this 1kg skyr?`, `I bought 1kg skyr`, `A serving is 250g`, `1
+    serving is 250g`, `The serving is 250g`, `Serving size: 250g`, `1 serving = 250g`, `One tub
+    is 1kg`) are consistently ignored across masses, serving/package counts, and fractions.
+    Container-of-item phrases (`a bowl/pack of biscuits`, `a box of bars`), vague household measures (`a spoonful`, `2 of these`), rate-noun repetition
     (`Log biscuits, 120 kcal per 2 biscuits`), foreign-meal weights and counts in either order or
     comma-delimited appositives (`200g chicken` / `chicken 200g` / `chicken, 200g`, `water
     (500ml)`, `2 eggs` when logging skyr, a shake, or a protein bar) and English prepositional or

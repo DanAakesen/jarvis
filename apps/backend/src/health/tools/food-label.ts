@@ -142,10 +142,10 @@ const consumptionVerb = /\b(?:ate|drank|had|finished|consumed|eaten|spiste|drak|
 const requestOrConsumptionVerb = /\b(?:log|logge|save|add|gem|tilføj|registrer|ate|drank|had|finished|consumed|eaten|spiste|drak|fik|tømte)\b/iu;
 const inquiryPattern = /\b(?:what(?:['’]s|\s+is)?|hvad|how\s+(?:many|much)|hvor\s+(?:mange|meget))\b|^\s*(?:is|are|was|were|does|do|has|have|er|var|har)\b/iu;
 const purchasePattern = /\b(?:bought|buy|purchased|købte|købe)\b/iu;
-const ownerPortionSubjectPattern = /\b(?:my|our|min|mit)\s+(?:portion|serving|amount|mængde)\s+(?:is|was|er|var)\s*$/iu;
-const labelDefinitionSubjectPattern = /\b(?:(?:a|an|one|each|per|en|et|hver)\s+(?:serving|portion)|(?:serving|portion)\s+size|(?:^|[.!?;,\n]\s*)(?:serving|portion(?:en)?))\s+(?:is|was|er|var)\s*$/iu;
-const definitionPredicateAfter = /^\s+(?:size\b|(?:is|was|are|er|var|has|have|contains|har|indeholder)\b)/iu;
-const packageSubjectPattern = new RegExp(`\\b${packageNoun}\\s+(?:is|er)\\s+(?:(?:a|an|en|et)\\s+)?$`, 'iu');
+const ownerPortionSubjectPattern = /\b(?:my|our|min|mit)\s+(?:portion|serving|amount|mængde)\s*(?:(?:is|was|er|var)\s+|[:=]\s*)$/iu;
+const labelDefinitionSubjectPattern = /(?:(?:\b(?:a|an|the|one|each|per|en|et|den|hver|\d+)\s+(?:serving|portion(?:en)?)\b|\b(?:serving|portion)\s+size\b|\bportionsstørrelse(?:n)?\b|(?:^|[.!?;,\n]\s*)(?:serving|portion(?:en)?)\b)\s*(?:(?:is|was|are|er|var)\s+|[:=]\s*))$/iu;
+const definitionPredicateAfter = /^\s*(?:[:=]\s*\d|\b(?:size\b|størrelse\b|(?:is|was|are|er|var|has|have|contains|har|indeholder)\b))/iu;
+const packageSubjectPattern = new RegExp(`\\b${packageNoun}\\s*(?:(?:is|was|are|er|var)\\s+(?:(?:a|an|en|et)\\s+)?|[:=]\\s*)$`, 'iu');
 const indefinitePredicatePattern = /\b(?:it['’]s|it\s+is|this\s+is|that['’]s|that\s+is|det\s+er|is|er)\s+(?:a|an|en|et)\s+$/iu;
 const barePredicatePattern = /\b(?:it['’]s|it\s+is|this\s+is|that['’]s|that\s+is|det\s+er)\s*$/iu;
 const parentheticalPackageBefore = new RegExp(`\\b(?:${packageNoun}|it|this|that|det|den)\\s*\\(\\s*$`, 'iu');
@@ -339,15 +339,20 @@ function sentenceAround(text: string, start: number, end: number): { readonly se
   };
 }
 
-function isPackageCapacity(nonRate: string, start: number, end: number, allowPredicatePortion = false): boolean {
-  const { sentence, clauseBefore } = sentenceAround(nonRate, start, end);
-  if (wholePackPattern.test(sentence)) return false;
+function isNonConsumptionSentence(sentence: string, clauseBefore: string): boolean {
   if (inquiryPattern.test(sentence)) return true;
   if (sentence.includes('?') && !requestOrConsumptionVerb.test(sentence)) return true;
+  if (purchasePattern.test(clauseBefore) && !consumptionVerb.test(clauseBefore)) return true;
+  return false;
+}
+
+function isPackageCapacity(nonRate: string, start: number, end: number, allowPredicatePortion = false): boolean {
+  const { sentence, clauseBefore } = sentenceAround(nonRate, start, end);
+  if (isNonConsumptionSentence(sentence, clauseBefore)) return true;
   if (ownerPortionSubjectPattern.test(clauseBefore)) return false;
   if (labelDefinitionSubjectPattern.test(clauseBefore)) return true;
-  if (purchasePattern.test(clauseBefore)) return true;
   if (packageSubjectPattern.test(clauseBefore) || indefinitePredicatePattern.test(clauseBefore)) return true;
+  if (wholePackPattern.test(sentence)) return false;
   if (parentheticalPackageBefore.test(clauseBefore) || partitiveCapacity.test(clauseBefore)) return true;
   if (!allowPredicatePortion && barePredicatePattern.test(clauseBefore)) return true;
   return packageSizeAfter.test(nonRate.slice(end, end + 40)) && !consumptionVerb.test(clauseBefore);
@@ -501,12 +506,19 @@ function extractItemCounts(
     }
   };
 
+  const countDefinitionAfter = (after: string) =>
+    /^(?:\s+[\p{L}-]+)?\s*(?:[:=]\s*\d|\b(?:is|was|are|er|var|has|have|contains|har|indeholder)\b\s+\d)/iu.test(after);
+  const skipCount = (s: number, e: number, after: string) => {
+    const { sentence, clauseBefore } = sentenceAround(scoped, s, e);
+    return isNonConsumptionSentence(sentence, clauseBefore) || countDefinitionAfter(after);
+  };
+
   for (const m of scoped.matchAll(new RegExp(`\\b(${spokenFractionPattern})\\b`, 'giu'))) {
     const s = m.index!;
     const e = s + m[0].length;
     const before = scoped.slice(0, s);
     const after = scoped.slice(e);
-    if (!isVagueCountAfter(after.slice(0, 24), stems) && !governsForeignFood(before, after, targetHints, stems)) {
+    if (!skipCount(s, e, after) && !isVagueCountAfter(after.slice(0, 24), stems) && !governsForeignFood(before, after, targetHints, stems)) {
       push(parseCountToken(m[1]!), s, e);
     }
   }
@@ -518,7 +530,7 @@ function extractItemCounts(
     const after = scoped.slice(e, e + 24);
     if (/#\s*$/u.test(before) || nonCountPrefix.test(before) || nonCountSuffix.test(after)) continue;
     if (isVagueCountAfter(after, stems) || /^\s*-\d{2}-\d{2}\b/u.test(after) || /\b\d{4}-\d{2}-$/u.test(before)) continue;
-    if (governsForeignFood(scoped.slice(0, s), scoped.slice(e), targetHints, stems)) continue;
+    if (skipCount(s, e, scoped.slice(e)) || governsForeignFood(scoped.slice(0, s), scoped.slice(e), targetHints, stems)) continue;
     push(parseCountToken(m[1]!), s, e);
   }
   for (const m of scoped.matchAll(new RegExp(`\\b(${cardinalToken})\\b`, 'giu'))) {
@@ -528,24 +540,29 @@ function extractItemCounts(
     const before = scoped.slice(Math.max(0, s - 24), s);
     const after = scoped.slice(e, e + 28);
     if (isVagueCountAfter(after, stems)) continue;
-    if (governsForeignFood(scoped.slice(0, s), scoped.slice(e), targetHints, stems)) continue;
+    if (skipCount(s, e, scoped.slice(e)) || governsForeignFood(scoped.slice(0, s), scoped.slice(e), targetHints, stems)) continue;
     const raw = m[1]!.toLowerCase();
     push(raw === 'to' ? (isDanishNumericTo(before, after, danishClause, stems) ? 2 : null) : parseCountToken(raw), s, e);
   }
 
   if (counts.length === 0 && rateNouns.length > 0) {
     for (const m of scoped.matchAll(/\b(?:a|an|en|et)\s+([\p{L}\d-]+(?:\s+[\p{L}\d-]+){0,3})/giu)) {
-      if (/\b(?:for|as|til|som)\s*$/iu.test(scoped.slice(Math.max(0, m.index! - 12), m.index!))) continue;
+      const s = m.index!;
+      const e = s + m[0].length;
+      if (/\b(?:for|as|til|som)\s*$/iu.test(scoped.slice(Math.max(0, s - 12), s))) continue;
+      if (skipCount(s, e, scoped.slice(e))) continue;
       const head: string[] = [];
       for (const word of m[1]!.split(/\s+/u)) {
         if (articleBreak.has(word.toLowerCase())) break;
         head.push(word);
       }
-      if (head.some(w => !isPluralWord(w) && matchesRateStem(w, stems))) push(1, m.index!, m.index! + m[0].length);
+      if (head.some(w => !isPluralWord(w) && matchesRateStem(w, stems))) push(1, s, e);
     }
     if (counts.length === 0 && singleUnitRate) {
       for (const m of scoped.matchAll(new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${massUnit}\\s+([\\p{L}]+)\\b`, 'giu'))) {
-        if (!isPluralWord(m[1]!) && matchesRateStem(m[1]!, stems)) push(1, m.index!, m.index! + m[0].length);
+        const s = m.index!;
+        const e = s + m[0].length;
+        if (!skipCount(s, e, scoped.slice(e)) && !isPluralWord(m[1]!) && matchesRateStem(m[1]!, stems)) push(1, s, e);
       }
     }
   }
@@ -560,11 +577,19 @@ export interface ExtractPortionOptions {
 
 const unconsumedFractionPattern = new RegExp(`(?<![\\p{L}\\d])(?:${subUnitFractionPattern}|halvdelen)(?![\\p{L}\\d])`, 'giu');
 
-function hasUnconsumedFraction(text: string, used: ReadonlyArray<readonly [number, number]>, offset = 0): boolean {
+function hasUnconsumedFraction(
+  text: string,
+  accounted: ReadonlyArray<readonly [number, number]>,
+  fullText = text,
+  offset = 0,
+): boolean {
   for (const m of text.matchAll(unconsumedFractionPattern)) {
     const s = offset + m.index!;
     const e = s + m[0].length;
-    if (!used.some(([a, b]) => s < b && e > a)) return true;
+    if (accounted.some(([a, b]) => s < b && e > a)) continue;
+    const { sentence, clauseBefore } = sentenceAround(fullText, s, e);
+    if (isNonConsumptionSentence(sentence, clauseBefore)) continue;
+    return true;
   }
   return false;
 }
@@ -575,70 +600,112 @@ export function extractPortionEvidence(text: string, options: ExtractPortionOpti
   const nonRate = isolateTargetClauses(stripRatesAndMacros(text), targetHints);
   const masses: { dimension: MassDimension; value: number; perItem: boolean; explicitCount?: number; packageFraction?: number }[] = [];
   const used: Array<readonly [number, number]> = [];
-  const overlaps = (s: number, e: number) => used.some(([a, b]) => s < b && e > a);
+  const ignored: Array<readonly [number, number]> = [];
+  const rejected: Array<readonly [number, number]> = [];
+  const overlapsAny = (s: number, e: number) =>
+    used.some(([a, b]) => s < b && e > a)
+    || ignored.some(([a, b]) => s < b && e > a)
+    || rejected.some(([a, b]) => s < b && e > a);
 
   // 1a. Fractional package before size ("half of my 500ml bottle", "halvdelen af min 500ml flaske", "en halv 500ml flaske").
   for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d])(${subUnitFractionPattern})\\s+${det}(${optQual})(${num})\\s*(${massUnit})(?![\\p{L}\\d])`, 'giu'))) {
     const s = m.index!;
     const e = s + m[0].length;
-    if (overlaps(s, e)) continue;
+    if (overlapsAny(s, e)) continue;
+    const { sentence, clauseBefore } = sentenceAround(nonRate, s, e);
+    if (isNonConsumptionSentence(sentence, clauseBefore) || definitionPredicateAfter.test(nonRate.slice(e))) {
+      ignored.push([s, e]);
+      continue;
+    }
     const fraction = parseCountToken(m[1]!);
     const qual = m[2] ?? '';
     const qty = parseLocaleNumber(m[3]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, m[4]!);
-    if (fraction !== null && fraction > 0 && fraction < 1 && canon &&
-        !governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) {
-      used.push([s, e]);
-      masses.push({ dimension: canon.dimension, value: canon.value * fraction, perItem: false, packageFraction: fraction });
+    if (fraction === null || fraction <= 0 || fraction >= 1 || !canon) continue;
+    if (governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) {
+      rejected.push([s, e]);
+      continue;
     }
+    used.push([s, e]);
+    masses.push({ dimension: canon.dimension, value: canon.value * fraction, perItem: false, packageFraction: fraction });
   }
   // 1b. Fractional package with parenthetical size ("half a bottle (500ml)", "halvdelen af flasken (500ml)", "half of this (500ml)").
   for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d])(${subUnitFractionPattern})\\s+${det}(${optQual})(?:${packageNoun}|it|this|that|det|den)\\s*\\(\\s*(${num})\\s*(${massUnit})\\s*\\)`, 'giu'))) {
     const s = m.index!;
     const e = s + m[0].length;
-    if (overlaps(s, e)) continue;
+    if (overlapsAny(s, e)) continue;
+    const { sentence, clauseBefore } = sentenceAround(nonRate, s, e);
+    if (isNonConsumptionSentence(sentence, clauseBefore) || definitionPredicateAfter.test(nonRate.slice(e))) {
+      ignored.push([s, e]);
+      continue;
+    }
     const fraction = parseCountToken(m[1]!);
     const qual = m[2] ?? '';
     const qty = parseLocaleNumber(m[3]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, m[4]!);
-    if (fraction !== null && fraction > 0 && fraction < 1 && canon &&
-        !governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) {
-      used.push([s, e]);
-      masses.push({ dimension: canon.dimension, value: canon.value * fraction, perItem: false, packageFraction: fraction });
+    if (fraction === null || fraction <= 0 || fraction >= 1 || !canon) continue;
+    if (governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) {
+      rejected.push([s, e]);
+      continue;
     }
+    used.push([s, e]);
+    masses.push({ dimension: canon.dimension, value: canon.value * fraction, perItem: false, packageFraction: fraction });
   }
   // 2. Multiplied / per-item mass ("2 x 150 g", "80 g hver").
   for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d])(${num})\\s*[x×]\\s*(${num})\\s*(${massUnit})(?![\\p{L}\\d])`, 'giu'))) {
     const s = m.index!;
     const e = s + m[0].length;
+    if (overlapsAny(s, e)) continue;
+    const { sentence, clauseBefore } = sentenceAround(nonRate, s, e);
+    if (isNonConsumptionSentence(sentence, clauseBefore) || labelDefinitionSubjectPattern.test(clauseBefore) || definitionPredicateAfter.test(nonRate.slice(e))) {
+      ignored.push([s, e]);
+      continue;
+    }
     const count = parseLocaleNumber(m[1]!, false);
     const qty = parseLocaleNumber(m[2]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, m[3]!);
-    if (!overlaps(s, e) && count !== null && count > 0 && canon &&
-        !governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) {
-      used.push([s, e]);
-      masses.push({ dimension: canon.dimension, value: canon.value, perItem: true, explicitCount: count });
+    if (count === null || count <= 0 || !canon) continue;
+    if (governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) {
+      rejected.push([s, e]);
+      continue;
     }
+    used.push([s, e]);
+    masses.push({ dimension: canon.dimension, value: canon.value, perItem: true, explicitCount: count });
   }
   for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d])(${num})\\s*(${massUnit})\\s+(?:each|hver|apiece|a\\s+piece|stk\\.?|stykket)(?![\\p{L}\\d])`, 'giu'))) {
     const s = m.index!;
     const e = s + m[0].length;
+    if (overlapsAny(s, e)) continue;
+    const { sentence, clauseBefore } = sentenceAround(nonRate, s, e);
+    if (isNonConsumptionSentence(sentence, clauseBefore) || labelDefinitionSubjectPattern.test(clauseBefore) || definitionPredicateAfter.test(nonRate.slice(e))) {
+      ignored.push([s, e]);
+      continue;
+    }
     const qty = parseLocaleNumber(m[1]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, m[2]!);
-    if (!overlaps(s, e) && canon &&
-        !governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) {
-      used.push([s, e]);
-      masses.push({ dimension: canon.dimension, value: canon.value, perItem: true });
+    if (!canon) continue;
+    if (governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) {
+      rejected.push([s, e]);
+      continue;
     }
+    used.push([s, e]);
+    masses.push({ dimension: canon.dimension, value: canon.value, perItem: true });
   }
   // 3. Direct mass/volume (excluding foreign foods, package capacity descriptions, and unconsumed fractions in the same sentence).
   for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d.,])(${num})\\s*(${massUnit})(?![\\p{L}\\d])`, 'giu'))) {
     const s = m.index!;
     const e = s + m[0].length;
-    if (overlaps(s, e)) continue;
-    if (governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints) || isPackageCapacity(nonRate, s, e, allowPredicatePortion)) continue;
+    if (overlapsAny(s, e)) continue;
+    if (isPackageCapacity(nonRate, s, e, allowPredicatePortion)) {
+      ignored.push([s, e]);
+      continue;
+    }
+    if (governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) {
+      rejected.push([s, e]);
+      continue;
+    }
     const sentStart = Math.max(0, nonRate.slice(0, s).search(/[^.!?\n]*$/u));
-    if (hasUnconsumedFraction(nonRate.slice(sentStart, s), used, sentStart)) return { kind: 'conflict' };
+    if (hasUnconsumedFraction(nonRate.slice(sentStart, s), [...used, ...ignored], nonRate, sentStart)) return { kind: 'conflict' };
     const qty = parseLocaleNumber(m[1]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, m[2]!);
     if (canon) {
@@ -668,10 +735,19 @@ export function extractPortionEvidence(text: string, options: ExtractPortionOpti
   for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d])(${spokenFractionPattern}|${numericFractionToken}|${cardinalToken}|a|an|en|et)\\s+(${servingNoun})\\b`, 'giu'))) {
     const s = m.index!;
     const e = s + m[0].length;
+    if (overlapsAny(s, e)) continue;
+    const { sentence, clauseBefore } = sentenceAround(nonRate, s, e);
+    if (isNonConsumptionSentence(sentence, clauseBefore) || definitionPredicateAfter.test(nonRate.slice(e))) {
+      ignored.push([s, e]);
+      continue;
+    }
+    if (governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) {
+      rejected.push([s, e]);
+      continue;
+    }
     const tok = normWs(m[1]!).toLowerCase();
     const noun = m[2]!.toLowerCase();
     const before = nonRate.slice(Math.max(0, s - 24), s);
-    if (definitionPredicateAfter.test(nonRate.slice(e)) || governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) continue;
     const parsed = /^(?:a|an|en|et)$/u.test(tok) ? (!isPluralWord(noun) ? 1 : null)
       : tok === 'to' ? (isDanishNumericTo(before, ` ${noun}`, danishClause) ? 2 : null)
       : parseCountToken(tok);
@@ -684,34 +760,69 @@ export function extractPortionEvidence(text: string, options: ExtractPortionOpti
   if (servings.length === 1) return { kind: 'serving', count: servings[0]! };
 
   // 5. Explicit package counts/fractions ("all of it", "en hel bøtte", "half of it", "To bøtter").
-  const packages: number[] = wholePackPattern.test(nonRate) ? [1] : [];
+  const packages: number[] = [];
   const addPkg = (v: number | null, s: number, e: number) => {
     if (v !== null && v > 0) {
       used.push([s, e]);
       if (!packages.some(p => approx(p, v))) packages.push(v);
     }
   };
+  for (const m of nonRate.matchAll(new RegExp(wholePackPattern.source, 'giu'))) {
+    const s = m.index!;
+    const e = s + m[0].length;
+    if (overlapsAny(s, e)) continue;
+    const { sentence, clauseBefore } = sentenceAround(nonRate, s, e);
+    if (isNonConsumptionSentence(sentence, clauseBefore) || definitionPredicateAfter.test(nonRate.slice(e))) {
+      ignored.push([s, e]);
+      continue;
+    }
+    if (governsForeignFood(nonRate.slice(0, s), nonRate.slice(e), targetHints)) {
+      rejected.push([s, e]);
+      continue;
+    }
+    addPkg(1, s, e);
+  }
   for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d])(${spokenFractionPattern}|${numericFractionToken}|${cardinalToken})\\s+${det}(${optQual})(${packageNoun})\\b`, 'giu'))) {
     const s = m.index!;
     const e = s + m[0].length;
+    if (overlapsAny(s, e)) continue;
+    const { sentence, clauseBefore } = sentenceAround(nonRate, s, e);
+    if (isNonConsumptionSentence(sentence, clauseBefore) || definitionPredicateAfter.test(nonRate.slice(e))) {
+      ignored.push([s, e]);
+      continue;
+    }
     const tok = normWs(m[1]!).toLowerCase();
     const qual = m[2] ?? '';
     const pkgWord = m[3]!;
     const before = nonRate.slice(Math.max(0, s - 24), s);
-    if (definitionPredicateAfter.test(nonRate.slice(e)) || governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) continue;
+    if (governsForeignFood(nonRate.slice(0, s), `${qual} ${nonRate.slice(e)}`, targetHints)) {
+      rejected.push([s, e]);
+      continue;
+    }
     addPkg(tok === 'to' ? (isDanishNumericTo(before, ` ${pkgWord}`, danishClause) ? 2 : null) : parseCountToken(tok), s, e);
   }
   for (const m of nonRate.matchAll(new RegExp(`(?<![\\p{L}\\d])(${subUnitFractionPattern})\\s+(?:(?:of|af)\\s+)?(?:it|this|that|det|den|denne|dette)\\b|\\bhalvdelen\\b(?!\\s+af\\b)`, 'giu'))) {
     const s = m.index!;
     const e = s + m[0].length;
-    if (overlaps(s, e)) continue;
+    if (overlapsAny(s, e)) continue;
+    const { sentence, clauseBefore } = sentenceAround(nonRate, s, e);
+    const after = nonRate.slice(e);
+    if (isNonConsumptionSentence(sentence, clauseBefore) || definitionPredicateAfter.test(after)) {
+      ignored.push([s, e]);
+      continue;
+    }
+    const determinerFollowedByAmount = /\b(?:this|that|det|den|denne|dette)$/iu.test(m[0]) && /^\s*(?:\d|\()/u.test(after);
+    if (determinerFollowedByAmount || governsForeignFood(nonRate.slice(0, s), after, targetHints)) {
+      rejected.push([s, e]);
+      continue;
+    }
     const v = m[1] ? parseCountToken(m[1]) : 0.5;
     if (v !== null && v < 1) addPkg(v, s, e);
   }
   if (packages.length > 1) return { kind: 'conflict' };
   if (packages.length === 1) return { kind: 'package', count: packages[0]! };
   // Core invariant: an unconsumed sub-unit fraction must never degrade into "none" (which defaults single-unit photos to 100%).
-  if (hasUnconsumedFraction(nonRate, used)) return { kind: 'conflict' };
+  if (hasUnconsumedFraction(nonRate, [...used, ...ignored], nonRate)) return { kind: 'conflict' };
   return { kind: 'none' };
 }
 
