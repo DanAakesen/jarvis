@@ -579,4 +579,86 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertTrue(reversedInCoast.shouldShowJumpToLatest)
         XCTAssertFalse(reversedInCoast.messageArrived())
     }
+
+    func testInsetScrollGeometrySlowManualReturnClearsArrowAndResumesFollow() {
+        // Real iPhone portrait ScrollGeometry: top safeAreaBar (~110pt) + bottom dock/composer (~210pt),
+        // containerHeight excludes contentInsets (874 - 110 - 210 = 554), visibleRect spans full 874pt frame.
+        func insetViewport(offsetY: Double, contentHeight: Double = 3_000, bottomInset: Double = 210) -> ChatFollowState.Viewport {
+            let topInset = 110.0
+            let visibleHeight = 874.0
+            let containerHeight = visibleHeight - topInset - bottomInset
+            return ChatFollowState.Viewport(
+                contentOffsetY: offsetY,
+                contentSizeHeight: contentHeight,
+                topInset: topInset,
+                bottomInset: bottomInset,
+                containerHeight: containerHeight,
+                visibleOriginY: offsetY,
+                visibleHeight: visibleHeight
+            )
+        }
+
+        // Physical resting bottom: visibleRect.maxY == contentHeight + bottomInset -> offsetY == 3000 + 210 - 874 == 2336.
+        let restingBottom = insetViewport(offsetY: 2_336)
+        XCTAssertEqual(restingBottom.top, 0, accuracy: 0.001)
+        XCTAssertEqual(restingBottom.bottom, 2_446, accuracy: 0.001)
+        XCTAssertEqual(restingBottom.offset, 2_446, accuracy: 0.001)
+        XCTAssertEqual(restingBottom.distanceFromBottom, 0, accuracy: 0.001)
+        XCTAssertTrue(restingBottom.isAtBottom)
+
+        var state = ChatFollowState()
+        XCTAssertFalse(state.viewportChanged(from: nil, to: restingBottom))
+        XCTAssertFalse(state.shouldShowJumpToLatest)
+
+        // User scrolls up to read history -> arrow appears and follow pauses.
+        let readingHistory = insetViewport(offsetY: 1_900)
+        state.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(state.viewportChanged(from: restingBottom, to: readingHistory))
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+
+        // Stopping genuinely away from bottom (60pt > bottomTolerance) keeps arrow visible.
+        let stillAway = insetViewport(offsetY: 2_276)
+        state.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(state.viewportChanged(from: readingHistory, to: stillAway))
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+
+        // Slow manual drag back to physical bottom (no coasting) clears arrow and resumes following.
+        state.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(state.viewportChanged(from: stillAway, to: restingBottom))
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertTrue(state.isFollowing)
+        XCTAssertFalse(state.shouldShowJumpToLatest)
+        XCTAssertTrue(state.messageArrived())
+
+        // Bottom inset growth (e.g. keyboard or Now bar) while following triggers realignment to the new bottom.
+        let keyboardOpened = insetViewport(offsetY: 2_336, bottomInset: 510)
+        XCTAssertEqual(keyboardOpened.bottom, 2_746, accuracy: 0.001)
+        XCTAssertEqual(keyboardOpened.distanceFromBottom, 300, accuracy: 0.001)
+        XCTAssertTrue(state.viewportChanged(from: restingBottom, to: keyboardOpened))
+    }
+
+    func testInsetScrollGeometryShortListStaysAtBottomWithoutJumpArrow() {
+        // Short conversation (contentHeight 400 < containerHeight 554, even though 400 + bottomInset 210 > 554).
+        let shortAtTop = ChatFollowState.Viewport(
+            contentOffsetY: -110,
+            contentSizeHeight: 400,
+            topInset: 110,
+            bottomInset: 210,
+            containerHeight: 554,
+            visibleOriginY: -110,
+            visibleHeight: 874
+        )
+        XCTAssertEqual(shortAtTop.top, 0, accuracy: 0.001)
+        XCTAssertEqual(shortAtTop.bottom, 0, accuracy: 0.001)
+        XCTAssertEqual(shortAtTop.distanceFromBottom, 0, accuracy: 0.001)
+        XCTAssertTrue(shortAtTop.isAtBottom)
+
+        var state = ChatFollowState()
+        XCTAssertFalse(state.viewportChanged(from: nil, to: shortAtTop))
+        XCTAssertFalse(state.shouldShowJumpToLatest)
+    }
 }

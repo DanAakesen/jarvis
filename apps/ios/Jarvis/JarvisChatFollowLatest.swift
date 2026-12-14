@@ -52,9 +52,13 @@ extension ChatFollowState.Phase {
 extension ChatFollowState.Viewport {
     init(_ geometry: ScrollGeometry) {
         self.init(
-            offset: Double(geometry.contentOffset.y),
-            top: -Double(geometry.contentInsets.top),
-            bottom: Double(geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height)
+            contentOffsetY: Double(geometry.contentOffset.y),
+            contentSizeHeight: Double(geometry.contentSize.height),
+            topInset: Double(geometry.contentInsets.top),
+            bottomInset: Double(geometry.contentInsets.bottom),
+            containerHeight: Double(geometry.containerSize.height),
+            visibleOriginY: Double(geometry.visibleRect.minY),
+            visibleHeight: Double(geometry.visibleRect.height)
         )
     }
 }

@@ -20,6 +20,36 @@ public struct ChatFollowState: Equatable, Sendable {
             self.bottom = max(top, bottom)
         }
 
+        /// Converts SwiftUI `ScrollGeometry` measurements into 0-based scroll coordinates (`top == 0`,
+        /// `bottom == max(0, contentSizeHeight + topInset + bottomInset - resolvedVisibleHeight)`).
+        ///
+        /// On iOS, `ScrollGeometry.containerSize` excludes `contentInsets` (top header/safeAreaBar and
+        /// bottom composer/dock/keyboard safeAreaInset), while `visibleRect` spans the full scroll frame
+        /// in content coordinates (`visibleRect.maxY == contentSize.height + contentInsets.bottom` at the
+        /// resting bottom). Normalising by `topInset` keeps `distanceFromBottom` exact (`(contentSizeHeight
+        /// + bottomInset) - visibleRect.maxY`) and puts `bottom` in the 0-based coordinate space
+        /// `ScrollPosition.scrollTo(y:)` expects.
+        public init(
+            contentOffsetY: Double,
+            contentSizeHeight: Double,
+            topInset: Double,
+            bottomInset: Double,
+            containerHeight: Double,
+            visibleOriginY: Double,
+            visibleHeight: Double
+        ) {
+            let hasVisibleRect = visibleHeight > 0
+            let resolvedOriginY = hasVisibleRect ? visibleOriginY : contentOffsetY
+            let resolvedVisibleHeight = hasVisibleRect
+                ? visibleHeight
+                : containerHeight + topInset + bottomInset
+            self.init(
+                offset: resolvedOriginY + topInset,
+                top: 0,
+                bottom: contentSizeHeight + topInset + bottomInset - resolvedVisibleHeight
+            )
+        }
+
         public var visibleOffset: Double { min(max(offset, top), bottom) }
         public var distanceFromBottom: Double { bottom - visibleOffset }
         public var isAtBottom: Bool { distanceFromBottom <= ChatFollowState.bottomTolerance }
