@@ -10,7 +10,8 @@ export interface ConversationSelection {
 export interface OpenedFindingSnapshot {
   readonly itemId: string;
   readonly selectedAt: Date;
-  readonly material: string;
+  /** Open-time finding material when verified in this process; omitted when a persisted selection predates process startup or replica handoff. */
+  readonly material?: string | undefined;
 }
 export interface ConversationSelectionStore {
   read(): Promise<ConversationSelection | undefined>;
@@ -40,7 +41,6 @@ export function createProactiveConversationContext(
   const listeners = new Set<() => Promise<void>>();
   const owned = (owner: string) => owner.toLowerCase() === ownerObjectId.toLowerCase();
   let lastOpened: OpenedFindingSnapshot | undefined;
-  let lastRendered: OpenedFindingSnapshot | undefined;
   const sameSelection = (snapshot: OpenedFindingSnapshot | undefined, selection: ConversationSelection): snapshot is OpenedFindingSnapshot =>
     snapshot !== undefined &&
     snapshot.itemId.toLowerCase() === selection.itemId.toLowerCase() &&
@@ -50,20 +50,9 @@ export function createProactiveConversationContext(
       if (!owned(owner) || !uuid.test(itemId)) return false;
       const item = await items.get(itemId, true);
       if (!item || item.kind !== 'finding') return false;
-      const current = await selections.read();
-      const at = now();
-      const age = current ? at.getTime() - current.selectedAt.getTime() : Infinity;
-      let selectedAt: Date;
-      if (!item.conversationState || current?.itemId.toLowerCase() !== item.id.toLowerCase() || age < 0 || age >= lifetimeMs) {
-        selectedAt = at;
-        if (!await selections.select({ itemId: item.id, selectedAt })) return false;
-        lastRendered = undefined;
-      } else {
-        selectedAt = current.selectedAt;
-      }
-      if (!sameSelection(lastOpened, { itemId: item.id, selectedAt })) {
-        lastOpened = { itemId: item.id, selectedAt, material: findingMaterial(item) };
-      }
+      const selectedAt = now();
+      if (!await selections.select({ itemId: item.id, selectedAt })) return false;
+      lastOpened = { itemId: item.id, selectedAt, material: findingMaterial(item) };
       // Refresh an already-running voice session without creating a response or history row.
       await Promise.all([...listeners].map(listener => listener()));
       return true;
@@ -81,9 +70,6 @@ export function createProactiveConversationContext(
         if (Number.isFinite(age) && age >= 0 && age < lifetimeMs) {
           const item = await items.get(selection.itemId);
           if (item?.kind === 'finding') {
-            if (!sameSelection(lastRendered, selection)) {
-              lastRendered = { itemId: item.id, selectedAt: selection.selectedAt, material: findingMaterial(item) };
-            }
             opened = {
               id: item.id, title: item.title, body: item.body, category: item.category,
               urgency: item.urgency, dueAt: item.dueAt, state: item.state,
@@ -125,8 +111,9 @@ export function createProactiveConversationContext(
       const age = now().getTime() - selection.selectedAt.getTime();
       if (!Number.isFinite(age) || age < 0 || age >= lifetimeMs) return undefined;
       if (sameSelection(lastOpened, selection)) return lastOpened;
-      if (sameSelection(lastRendered, selection)) return lastRendered;
-      return undefined;
+      // Persisted selection without an in-process open-time snapshot preserves recency ordering
+      // while intentionally omitting material so feedback fails closed until re-opened or recalled.
+      return { itemId: selection.itemId, selectedAt: selection.selectedAt };
     },
     subscribe(listener) {
       listeners.add(listener);

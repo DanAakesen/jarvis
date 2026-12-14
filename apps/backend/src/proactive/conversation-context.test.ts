@@ -77,7 +77,7 @@ describe('proactive conversation context', () => {
     await expect(context.read(owner)).resolves.toBeUndefined();
   });
 
-  it('tracks open-time and first-render finding material across mutations, restarts, supersession, expiry, and cross-owner reads', async () => {
+  it('tracks open-time finding material across mutations, explicit re-opens, restarts without synthesizing snapshots on read, supersession, expiry, and cross-owner reads', async () => {
     let clock = new Date(now.getTime());
     let storedSelection: ConversationSelection | undefined;
     const itemA = makeFinding(findingA, 'Renew passport');
@@ -91,29 +91,50 @@ describe('proactive conversation context', () => {
     const ctx = createProactiveConversationContext(owner, { async get(id) { return items.get(id); } }, selections, undefined, () => clock);
     expect(await ctx.select(owner, findingA)).toBe(true);
     const initialMaterial = findingMaterial(itemA);
-    expect(await ctx.openedFinding?.(owner)).toMatchObject({ itemId: findingA, material: initialMaterial });
+    const initialAt = new Date(clock.getTime());
+    expect(await ctx.openedFinding?.(owner)).toEqual({ itemId: findingA, selectedAt: initialAt, material: initialMaterial });
     expect(await ctx.openedFinding?.('22222222-2222-4222-8222-222222222222')).toBeUndefined();
 
     // Mutating the finding after select must NOT overwrite the open-time material even after read().
-    items.set(findingA, { ...itemA, title: 'Renew passport urgently', urgency: 'high' });
+    const mutatedA = { ...itemA, title: 'Renew passport urgently', urgency: 'high' as const, conversationState: 'asked_in_chat' as const };
+    items.set(findingA, mutatedA);
     await ctx.read(owner);
-    expect(await ctx.openedFinding?.(owner)).toMatchObject({ itemId: findingA, material: initialMaterial });
+    expect(await ctx.openedFinding?.(owner)).toEqual({ itemId: findingA, selectedAt: initialAt, material: initialMaterial });
 
-    // After a process restart (new context with persisted selection), unseen selection fails closed until first live-turn read().
+    // Explicitly re-opening the same mutated finding is a fresh selection and refreshes BOTH selectedAt and material.
+    clock = new Date(clock.getTime() + 30_000);
+    expect(await ctx.select(owner, findingA)).toBe(true);
+    const reopenedAt = new Date(clock.getTime());
+    const mutatedMaterial = findingMaterial(mutatedA);
+    expect(storedSelection).toEqual({ itemId: findingA, selectedAt: reopenedAt });
+    expect(await ctx.openedFinding?.(owner)).toEqual({ itemId: findingA, selectedAt: reopenedAt, material: mutatedMaterial });
+
+    // After a process restart or replica handoff (memory cleared), read() must NOT synthesize a trusted material snapshot.
     const restarted = createProactiveConversationContext(owner, { async get(id) { return items.get(id); } }, selections, undefined, () => clock);
-    expect(await restarted.openedFinding?.(owner)).toBeUndefined();
+    expect(await restarted.openedFinding?.(owner)).toEqual({ itemId: findingA, selectedAt: reopenedAt });
+    items.set(findingA, { ...mutatedA, title: 'Renew passport today' });
     await restarted.read(owner);
-    const renderedMaterial = findingMaterial(items.get(findingA)!);
-    expect(await restarted.openedFinding?.(owner)).toMatchObject({ itemId: findingA, material: renderedMaterial });
-    // Subsequent mutation + reread on the same selection does not overwrite the earlier rendered snapshot.
-    items.set(findingA, { ...itemA, title: 'Renew passport today', urgency: 'high' });
-    await restarted.read(owner);
-    expect(await restarted.openedFinding?.(owner)).toMatchObject({ itemId: findingA, material: renderedMaterial });
+    const afterRead = await restarted.openedFinding?.(owner);
+    expect(afterRead).toEqual({ itemId: findingA, selectedAt: reopenedAt });
+    expect(afterRead?.material).toBeUndefined();
+
+    // Explicitly re-opening on the restarted replica captures a fresh verified snapshot.
+    clock = new Date(clock.getTime() + 30_000);
+    expect(await restarted.select(owner, findingA)).toBe(true);
+    expect(await restarted.openedFinding?.(owner)).toEqual({
+      itemId: findingA,
+      selectedAt: new Date(clock.getTime()),
+      material: findingMaterial(items.get(findingA)!),
+    });
 
     // Superseding with finding B replaces the active selection.
     clock = new Date(clock.getTime() + 60_000);
     expect(await restarted.select(owner, findingB)).toBe(true);
-    expect(await restarted.openedFinding?.(owner)).toMatchObject({ itemId: findingB, material: findingMaterial(itemB) });
+    expect(await restarted.openedFinding?.(owner)).toEqual({
+      itemId: findingB,
+      selectedAt: new Date(clock.getTime()),
+      material: findingMaterial(itemB),
+    });
 
     // Expiring past 24 hours clears the active opened finding.
     clock = new Date(clock.getTime() + 24 * 60 * 60_000 + 1);

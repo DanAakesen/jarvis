@@ -225,25 +225,32 @@ export function createItemFeedbackCapability(store: ProactiveStore, owner: strin
           }
           // Binding order for interactive PI:
           // 1. Explicit UUID in the owner's message.
-          // 2. Server-side opened finding selected via push/open (unless a newer prior-turn recall superseded it).
-          // 3. Fresh prior-turn recall in this session (same-turn reread never masks changes Dan has not seen, and a newer openedFinding supersedes older recalls for generic replies).
-          // 4. Directly and uniquely named current finding in a fresh session without prior recall (never bypassing stale recall).
+          // 2. Compare recency between openedFinding and the LATEST eligible prior-turn recall BEFORE checking
+          //    input.itemId membership, so generic replies never reach behind newer context.
+          // 3. Directly and uniquely named current finding, never bypassing an already-seen stale snapshot.
           explicitIdReference = new RegExp(`(?<![0-9a-f])${input.itemId}(?![0-9a-f])`, 'iu').test(ownerText);
-          recall = sessionRecalls?.slice().reverse().find((entry) =>
-            BigInt(entry.messageId) < BigInt(message.id) && entry.items.some(({ id }) => id === input.itemId));
+          const priorRecalls = (sessionRecalls ?? []).filter((entry) => BigInt(entry.messageId) < BigInt(message.id));
+          const latestPriorRecall = priorRecalls.at(-1);
+          const priorRecallForItem = priorRecalls.slice().reverse().find((entry) =>
+            entry.items.some(({ id }) => id === input.itemId));
           if (!explicitIdReference) {
             const opened = await request.server?.proactiveConversationContext?.openedFinding?.(owner);
             signal.throwIfAborted();
-            if (opened && opened.itemId.toLowerCase() === input.itemId) {
-              if (recall && recall.at > opened.selectedAt.getTime()) {
-                expectedMaterial = recall.items.find(({ id }) => id === input.itemId)?.material;
-                materialSource = 'recall';
-              } else {
-                expectedMaterial = opened.material;
-                materialSource = 'opened';
+            const openedAt = opened ? opened.selectedAt.getTime() : -Infinity;
+            const recallAt = latestPriorRecall ? latestPriorRecall.at : -Infinity;
+            const activeSource: 'opened' | 'recall' | undefined =
+              opened && openedAt >= recallAt ? 'opened'
+                : latestPriorRecall ? 'recall'
+                  : undefined;
+
+            if (activeSource === 'opened' && opened!.itemId.toLowerCase() === input.itemId) {
+              if (!opened!.material) {
+                throw new ToolRefusal('That opened finding cannot be verified after a restart. Re-open or recall it before applying feedback. Nothing was changed.');
               }
-            } else if (recall && (!opened || recall.at > opened.selectedAt.getTime())) {
-              expectedMaterial = recall.items.find(({ id }) => id === input.itemId)?.material;
+              expectedMaterial = opened!.material;
+              materialSource = 'opened';
+            } else if (activeSource === 'recall' && latestPriorRecall!.items.some(({ id }) => id === input.itemId)) {
+              expectedMaterial = latestPriorRecall!.items.find(({ id }) => id === input.itemId)?.material;
               materialSource = 'recall';
             } else {
               const rows = await store.items.list('all', 20, new Date());
@@ -252,8 +259,17 @@ export function createItemFeedbackCapability(store: ProactiveStore, owner: strin
               if (namedMatches.length !== 1 || namedMatches[0]!.id !== input.itemId) {
                 throw new ToolRefusal('Which finding do you mean? Recall the current findings or name one current finding unambiguously. Nothing was changed.');
               }
-              if (recall) {
-                expectedMaterial = recall.items.find(({ id }) => id === input.itemId)?.material;
+              const openedMatch = opened && opened.itemId.toLowerCase() === input.itemId ? opened : undefined;
+              const openedMatchAt = openedMatch ? openedMatch.selectedAt.getTime() : -Infinity;
+              const priorItemAt = priorRecallForItem ? priorRecallForItem.at : -Infinity;
+              if (openedMatch && openedMatchAt >= priorItemAt) {
+                if (!openedMatch.material) {
+                  throw new ToolRefusal('That opened finding cannot be verified after a restart. Re-open or recall it before applying feedback. Nothing was changed.');
+                }
+                expectedMaterial = openedMatch.material;
+                materialSource = 'opened';
+              } else if (priorRecallForItem) {
+                expectedMaterial = priorRecallForItem.items.find(({ id }) => id === input.itemId)?.material;
                 materialSource = 'recall';
               }
             }
