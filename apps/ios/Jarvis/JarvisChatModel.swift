@@ -272,10 +272,24 @@ final class JarvisChatModel: ObservableObject {
         }
 
         let generation = beginHistoryLoad()
-        defer { endPrimaryHistoryLoad(generation) }
+        var completedHistoryLoad = false
+        let initialReplyTarget = replyTarget
+        defer {
+            let cleanup = historyCoordinator.finishPrimaryLoad(generation, completed: completedHistoryLoad)
+            if cleanup.clearLoading {
+                isLoading = false
+            }
+            if cleanup.allowInitialLoadRetry {
+                didLoad = false
+                if replyTarget == nil, let initialReplyTarget {
+                    replyTarget = initialReplyTarget
+                }
+            }
+        }
         if let target = replyTarget {
             replyTarget = nil
             await loadReplyTarget(target, generation: generation)
+            completedHistoryLoad = !Task.isCancelled && historyCoordinator.isCurrentGeneration(generation)
         } else {
             do {
                 let page = try await client.history()
@@ -283,9 +297,11 @@ final class JarvisChatModel: ObservableObject {
                 apply(page, replacing: true)
                 historyPaging.replaceHistory(nextCursor: page.nextCursor)
                 historyError = nil
+                completedHistoryLoad = true
             } catch {
                 guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
                 historyError = message(for: error)
+                completedHistoryLoad = true
             }
         }
         guard historyCoordinator.isCurrentGeneration(generation) else { return }
@@ -1206,6 +1222,12 @@ final class JarvisChatModel: ObservableObject {
                 existingServerIDs: existingServerIDs
             )
             if canReplace && !overlaps {
+                if supersedingGeneration == nil,
+                   historyCoordinator.invalidateOlderLoadForReplacement(generation: generation) {
+                    olderLoadTask?.cancel()
+                    olderLoadTask = nil
+                    isLoadingOlder = historyCoordinator.isLoadingOlder
+                }
                 apply(page, replacing: true, voiceOnly: false)
                 historyPaging.replaceHistory(nextCursor: page.nextCursor)
             } else {

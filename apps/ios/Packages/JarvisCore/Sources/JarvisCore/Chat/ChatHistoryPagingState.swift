@@ -24,6 +24,16 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
         }
     }
 
+    public struct PrimaryLoadCleanup: Equatable, Sendable {
+        public let clearLoading: Bool
+        public let allowInitialLoadRetry: Bool
+
+        public init(clearLoading: Bool, allowInitialLoadRetry: Bool) {
+            self.clearLoading = clearLoading
+            self.allowInitialLoadRetry = allowInitialLoadRetry
+        }
+    }
+
     public private(set) var generation = 0
     public private(set) var activePrimaryGeneration: Int?
     public private(set) var activeOlderLoad: OlderLoadToken?
@@ -51,6 +61,17 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
         if activePrimaryGeneration == generation {
             activePrimaryGeneration = nil
         }
+    }
+
+    /// Completes or cancels a primary history load without letting a superseded load clear a newer load's busy state.
+    /// When the initial `load()` cancels before applying either history or an error on the current generation,
+    /// `allowInitialLoadRetry` permits the surviving model to re-run `load()` instead of remaining stuck.
+    public mutating func finishPrimaryLoad(_ generation: Int, completed: Bool) -> PrimaryLoadCleanup {
+        endPrimaryLoad(generation)
+        guard isCurrentGeneration(generation) else {
+            return PrimaryLoadCleanup(clearLoading: false, allowInitialLoadRetry: false)
+        }
+        return PrimaryLoadCleanup(clearLoading: true, allowInitialLoadRetry: !completed)
     }
 
     public func isCurrentGeneration(_ generation: Int) -> Bool {
@@ -86,6 +107,18 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
 
     public func canApplyPassiveRefresh(generation: Int) -> Bool {
         activePrimaryGeneration == nil && self.generation == generation
+    }
+
+    /// Invalidates incompatible pre-gap `loadOlder` requests when a passive refresh replaces the transcript across a
+    /// non-overlapping gap. Leaves normal overlapping refreshes and their in-flight `loadOlder` requests untouched.
+    /// Returns `true` when an active older load was invalidated and should be cancelled by the caller.
+    @discardableResult
+    public mutating func invalidateOlderLoadForReplacement(generation: Int) -> Bool {
+        guard canApplyPassiveRefresh(generation: generation) else { return false }
+        let hadOlderLoad = activeOlderLoad != nil
+        self.generation += 1
+        activeOlderLoad = nil
+        return hadOlderLoad
     }
 }
 

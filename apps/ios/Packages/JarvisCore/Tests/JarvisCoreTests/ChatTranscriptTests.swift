@@ -518,4 +518,137 @@ final class ChatTranscriptTests: XCTestCase {
             XCTAssertNotNil(coordinator.beginOlderLoad(cursor: "21"))
         }
     }
+
+    func testCancelledInitialLoadRecoversWithoutStaleCleanupWhenSuperseded() {
+        // Gap 1A: Early cancellation of load() on a surviving model clears isLoading and permits retry/loadOlder/passive refresh.
+        do {
+            var coordinator = ChatHistoryLoadCoordinator()
+            var didLoad = true
+            var isLoading = true
+            let generation = coordinator.beginPrimaryLoad()
+
+            let cleanup = coordinator.finishPrimaryLoad(generation, completed: false)
+            XCTAssertTrue(cleanup.clearLoading)
+            XCTAssertTrue(cleanup.allowInitialLoadRetry)
+            if cleanup.clearLoading { isLoading = false }
+            if cleanup.allowInitialLoadRetry { didLoad = false }
+
+            XCTAssertFalse(isLoading)
+            XCTAssertFalse(didLoad)
+            XCTAssertFalse(coordinator.isPrimaryLoadActive)
+            XCTAssertNotNil(coordinator.beginPassiveRefreshGeneration())
+            XCTAssertNotNil(coordinator.beginOlderLoad(cursor: "71"))
+        }
+
+        // Gap 1B: A completed initial load (success or real network error) clears loading without re-opening didLoad.
+        do {
+            var coordinator = ChatHistoryLoadCoordinator()
+            let generation = coordinator.beginPrimaryLoad()
+            let cleanup = coordinator.finishPrimaryLoad(generation, completed: true)
+            XCTAssertTrue(cleanup.clearLoading)
+            XCTAssertFalse(cleanup.allowInitialLoadRetry)
+            XCTAssertFalse(coordinator.isPrimaryLoadActive)
+        }
+
+        // Gap 1C: When a newer primary load supersedes an early-cancelled load(), stale cleanup must not clear loading,
+        // reset didLoad, or release the newer primary lock.
+        do {
+            var coordinator = ChatHistoryLoadCoordinator()
+            let firstGeneration = coordinator.beginPrimaryLoad()
+            let secondGeneration = coordinator.beginPrimaryLoad()
+
+            let staleCleanup = coordinator.finishPrimaryLoad(firstGeneration, completed: false)
+            XCTAssertFalse(staleCleanup.clearLoading)
+            XCTAssertFalse(staleCleanup.allowInitialLoadRetry)
+            XCTAssertTrue(coordinator.isPrimaryLoadActive)
+            XCTAssertEqual(coordinator.activePrimaryGeneration, secondGeneration)
+
+            let newerCleanup = coordinator.finishPrimaryLoad(secondGeneration, completed: true)
+            XCTAssertTrue(newerCleanup.clearLoading)
+            XCTAssertFalse(newerCleanup.allowInitialLoadRetry)
+            XCTAssertFalse(coordinator.isPrimaryLoadActive)
+        }
+    }
+
+    func testNonOverlappingPassiveRefreshInvalidatesIncompatibleOlderLoadOnly() throws {
+        // Gap 2A: Non-overlapping passive refresh replaces across a gap and invalidates an in-flight pre-gap loadOlder,
+        // preventing pre-gap rows or cursor rewind while allowing a fresh post-gap loadOlder immediately.
+        do {
+            var coordinator = ChatHistoryLoadCoordinator()
+            let initialGen = coordinator.beginPrimaryLoad()
+            coordinator.endPrimaryLoad(initialGen)
+
+            var paging = ChatHistoryPagingState()
+            paging.replaceHistory(nextCursor: "71")
+            var prependAnchors: [String] = []
+
+            let staleOlderToken = try XCTUnwrap(coordinator.beginOlderLoad(cursor: paging.nextCursor))
+            let passiveGen = try XCTUnwrap(coordinator.beginPassiveRefreshGeneration())
+
+            let overlaps = ChatHistoryPagingState.latestPageOverlaps(
+                incomingIDs: (201...250).map(String.init),
+                incomingNextCursor: "201",
+                existingServerIDs: (71...120).map(String.init)
+            )
+            XCTAssertFalse(overlaps)
+            XCTAssertTrue(coordinator.canApplyPassiveRefresh(generation: passiveGen))
+
+            let invalidatedOlder = coordinator.invalidateOlderLoadForReplacement(generation: passiveGen)
+            XCTAssertTrue(invalidatedOlder)
+            XCTAssertFalse(coordinator.isLoadingOlder)
+            paging.replaceHistory(nextCursor: "201")
+
+            // Late pre-gap loadOlder response must be rejected and never rewind nextCursor or emit prependAnchor.
+            XCTAssertFalse(coordinator.canApplyOlderLoad(staleOlderToken))
+            if coordinator.canApplyOlderLoad(staleOlderToken) {
+                paging.appendOlderPage(nextCursor: "21")
+                prependAnchors.append("71")
+            }
+            coordinator.endOlderLoad(staleOlderToken)
+            XCTAssertEqual(paging.nextCursor, "201")
+            XCTAssertTrue(prependAnchors.isEmpty)
+
+            // Fresh post-gap loadOlder works immediately and anchors cleanly to row "201".
+            let freshOlderToken = try XCTUnwrap(coordinator.beginOlderLoad(cursor: paging.nextCursor))
+            XCTAssertTrue(coordinator.canApplyOlderLoad(freshOlderToken))
+            paging.appendOlderPage(nextCursor: "151")
+            prependAnchors.append("201")
+            coordinator.endOlderLoad(freshOlderToken)
+            XCTAssertEqual(paging.nextCursor, "151")
+            XCTAssertEqual(prependAnchors, ["201"])
+            XCTAssertFalse(coordinator.isLoadingOlder)
+        }
+
+        // Gap 2B: Normal overlapping passive refresh must NOT invalidate an in-flight loadOlder or lose scroll anchor.
+        do {
+            var coordinator = ChatHistoryLoadCoordinator()
+            let initialGen = coordinator.beginPrimaryLoad()
+            coordinator.endPrimaryLoad(initialGen)
+
+            var paging = ChatHistoryPagingState()
+            paging.replaceHistory(nextCursor: "71")
+            var prependAnchors: [String] = []
+
+            let olderToken = try XCTUnwrap(coordinator.beginOlderLoad(cursor: paging.nextCursor))
+            let passiveGen = try XCTUnwrap(coordinator.beginPassiveRefreshGeneration())
+
+            let overlaps = ChatHistoryPagingState.latestPageOverlaps(
+                incomingIDs: (75...124).map(String.init),
+                incomingNextCursor: "75",
+                existingServerIDs: (71...120).map(String.init)
+            )
+            XCTAssertTrue(overlaps)
+            XCTAssertTrue(coordinator.canApplyPassiveRefresh(generation: passiveGen))
+            paging.refreshLatestPage(nextCursor: "75")
+
+            // In-flight loadOlder still applies normally, advances nextCursor, and preserves user-scrolled anchor.
+            XCTAssertTrue(coordinator.canApplyOlderLoad(olderToken))
+            paging.appendOlderPage(nextCursor: "21")
+            prependAnchors.append("71")
+            coordinator.endOlderLoad(olderToken)
+            XCTAssertEqual(paging.nextCursor, "21")
+            XCTAssertEqual(prependAnchors, ["71"])
+            XCTAssertFalse(coordinator.isLoadingOlder)
+        }
+    }
 }
