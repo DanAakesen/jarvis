@@ -271,7 +271,7 @@ final class JarvisNavigationUITests: XCTestCase {
         // Expand and collapse earlier caption history.
         historyToggle.tap()
         XCTAssertTrue(historyToggle.waitForExistence(timeout: 5), "Hide earlier captions control missing")
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "temperature curve"))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "temperature curve"))
             .firstMatch.waitForExistence(timeout: 5), "Expanded caption history did not reveal earlier turns")
         historyToggle.tap()
         XCTAssertTrue(currentCaption.waitForExistence(timeout: 5), "Compact current caption missing after collapse")
@@ -309,7 +309,7 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertTrue(streamHistoryToggle.waitForExistence(timeout: 5),
                       "Earlier history toggle must remain reachable above overflowing live captions")
         streamHistoryToggle.tap()
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "temperature curve"))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "temperature curve"))
             .firstMatch.waitForExistence(timeout: 5), "Expanded history must stay readable after live streaming")
         streamHistoryToggle.tap()
 

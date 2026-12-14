@@ -22,15 +22,23 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         if let arg = arguments.first(where: { $0.hasPrefix("--ui-test-chat-reply-notification=") }) {
             let parts = arg.dropFirst("--ui-test-chat-reply-notification=".count).split(separator: ":", maxSplits: 1)
             if parts.count == 2 {
-                return .reply(JarvisReplyNotificationTarget(
+                guard let target = JarvisReplyNotificationTarget(
                     sessionID: String(parts[0]),
                     messageID: String(parts[1])
-                ))
+                ) else {
+                    assertionFailure("Invalid synthetic cold-start reply target: \(arg)")
+                    return nil
+                }
+                return .reply(target)
             }
         }
         if let arg = arguments.first(where: { $0.hasPrefix("--ui-test-chat-proactive-notification=") }) {
             let itemID = String(arg.dropFirst("--ui-test-chat-proactive-notification=".count))
-            if !itemID.isEmpty { return .proactive(itemID) }
+            guard let target = JarvisNotificationTarget(proactiveItemID: itemID) else {
+                assertionFailure("Invalid synthetic cold-start proactive target: \(arg)")
+                return nil
+            }
+            return target
         }
         return nil
     }
@@ -203,18 +211,26 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
                 Task { await self?.toggleNowBar() }
             },
             ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-reply-new-session") {
-                Self.postSimulatorNotification(.reply(JarvisReplyNotificationTarget(sessionID: "99", messageID: "120")))
+                Self.postSimulatorReplyNotification(sessionID: "99", messageID: "120")
             },
             ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-reply-older") {
-                Self.postSimulatorNotification(.reply(JarvisReplyNotificationTarget(sessionID: "12", messageID: "30")))
+                Self.postSimulatorReplyNotification(sessionID: "12", messageID: "30")
             },
             ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-reply-missing") {
-                Self.postSimulatorNotification(.reply(JarvisReplyNotificationTarget(sessionID: "99", messageID: "9999")))
+                Self.postSimulatorReplyNotification(sessionID: "99", messageID: "9999")
             },
             ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-proactive") { [weak self] in
                 Task { await self?.triggerProactiveNotification() }
             },
         ]
+    }
+
+    private static func postSimulatorReplyNotification(sessionID: String, messageID: String) {
+        guard let target = JarvisReplyNotificationTarget(sessionID: sessionID, messageID: messageID) else {
+            assertionFailure("Invalid synthetic reply notification target: sessionID=\(sessionID), messageID=\(messageID)")
+            return
+        }
+        postSimulatorNotification(.reply(target))
     }
 
     private static func postSimulatorNotification(_ target: JarvisNotificationTarget) {
@@ -243,7 +259,11 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
                 text: "Synthetic proactive follow-up \(id) opened in unified Chat."
             ))
         }
-        Self.postSimulatorNotification(.proactive("6f1c0d5a-0b0e-4d6b-9d0e-000000000001"))
+        guard let target = JarvisNotificationTarget(proactiveItemID: "6f1c0d5a-0b0e-4d6b-9d0e-000000000001") else {
+            assertionFailure("Invalid synthetic proactive notification target")
+            return
+        }
+        Self.postSimulatorNotification(target)
     }
 
     private func nextMessageID() -> String {

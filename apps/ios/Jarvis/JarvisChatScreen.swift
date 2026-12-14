@@ -379,8 +379,8 @@ struct JarvisChatScreen: View {
                         if model.hasOlderMessages {
                             JarvisLabelledButton(
                                 title: "Load earlier messages",
-                                isBusy: model.isLoadingOlder,
-                                identifier: "chat.loadOlder"
+                                identifier: "chat.loadOlder",
+                                isBusy: model.isLoadingOlder
                             ) {
                                 Task { await model.loadOlder() }
                             }
