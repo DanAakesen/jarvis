@@ -308,6 +308,98 @@ final class JarvisChatRegressionUITests: XCTestCase {
         )
     }
 
+    func testManualScrollBackToBottomClearsArrowAndResumesFollowing() {
+        launch([
+            "--ui-test-navigation",
+            "--ui-test-chat-feedback",
+            "--ui-test-chat-manual-return",
+            "--screenshot-screen=chat",
+        ])
+
+        let dock = app.descendants(matching: .any)["chat.dock"]
+        let transcript = app.scrollViews["chat.transcript"]
+        let finalReply = reply(id: "40")
+        let finalTimestamp = app.descendants(matching: .any)["chat.timestamp.40"]
+
+        XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
+        XCTAssertTrue(transcript.waitForExistence(timeout: 10), "Chat transcript did not appear")
+        XCTAssertTrue(
+            waitForReply(finalReply, containing: "long-wrapping-transcript-tail-check", timeout: 10),
+            "Standalone multi-line wrapped-link final reply did not appear"
+        )
+        XCTAssertTrue(finalTimestamp.waitForExistence(timeout: 6), "Final reply timestamp did not appear")
+        assertClearsDock(finalReply, dock: dock, context: "initial wrapped-link reply")
+        assertClearsDock(finalTimestamp, dock: dock, context: "initial wrapped-link timestamp")
+        assertJumpArrowStaysHidden(context: "initial settled bottom")
+
+        // 1. Slow manual scroll up until newer content is hidden, then genuine slow drags back down WITHOUT tapping jump.
+        for _ in 0..<4 {
+            transcript.swipeDown()
+            if jumpToLatestButton.exists { break }
+        }
+        XCTAssertTrue(
+            jumpToLatestButton.waitForExistence(timeout: 5),
+            "Jump arrow did not appear when actual newer content was hidden below"
+        )
+        manuallyScrollBackToBottom(transcript: transcript, finalTimestamp: finalTimestamp, dock: dock, fast: false)
+        assertClearsDock(finalReply, dock: dock, context: "after slow manual scroll back down")
+        assertClearsDock(finalTimestamp, dock: dock, context: "timestamp after slow manual scroll back down")
+        assertJumpArrowStaysHidden(context: "after slow manual scroll back down")
+
+        // 2. Fast fling far into history (past earlier tool rows), then genuine fast flings + bounce settle back down.
+        for _ in 0..<5 {
+            transcript.swipeDown(velocity: .fast)
+        }
+        XCTAssertTrue(
+            jumpToLatestButton.waitForExistence(timeout: 5),
+            "Jump arrow did not appear after flinging up into earlier tool history"
+        )
+        manuallyScrollBackToBottom(transcript: transcript, finalTimestamp: finalTimestamp, dock: dock, fast: true)
+        assertClearsDock(finalReply, dock: dock, context: "after fling/deceleration manual return")
+        assertClearsDock(finalTimestamp, dock: dock, context: "timestamp after fling/deceleration manual return")
+        assertJumpArrowStaysHidden(context: "after fling/deceleration manual return")
+
+        // 3. Overlay growth/collapse and keyboard open/interactive-dismissal collapse preserve clean bottom state.
+        postDarwinNotification("com.jarvis.uitests.toggle-chat-now-bar")
+        let nowBar = app.buttons["chat.now"]
+        XCTAssertTrue(nowBar.waitForExistence(timeout: 8), "Now bar did not appear after manual return")
+        assertClearsDock(finalTimestamp, dock: dock, context: "after Now bar appeared following manual return")
+        assertJumpArrowStaysHidden(context: "after Now bar appeared following manual return")
+
+        postDarwinNotification("com.jarvis.uitests.toggle-chat-now-bar")
+        XCTAssertTrue(waitUntil(timeout: 6) { !nowBar.exists }, "Now bar did not collapse")
+        assertClearsDock(finalTimestamp, dock: dock, context: "after Now bar collapsed")
+        assertJumpArrowStaysHidden(context: "after Now bar collapsed")
+
+        let input = app.textViews["chat.input"]
+        focusChatInput(input)
+        for _ in 0..<4 {
+            transcript.swipeDown()
+            if jumpToLatestButton.exists { break }
+        }
+        XCTAssertTrue(
+            jumpToLatestButton.waitForExistence(timeout: 5),
+            "Jump arrow did not appear after scrolling up from focused composer"
+        )
+        manuallyScrollBackToBottom(transcript: transcript, finalTimestamp: finalTimestamp, dock: dock, fast: false)
+        assertClearsDock(finalReply, dock: dock, context: "after keyboard collapse and manual scroll back down")
+        assertClearsDock(finalTimestamp, dock: dock, context: "timestamp after keyboard collapse and manual return")
+        assertJumpArrowStaysHidden(context: "after keyboard collapse and manual return")
+
+        // 4. Next arriving assistant reply is followed automatically without tapping jump.
+        postDarwinNotification("com.jarvis.uitests.append-chat-reply")
+        let followUpReply = reply(id: "41")
+        let followUpTimestamp = app.descendants(matching: .any)["chat.timestamp.41"]
+        XCTAssertTrue(
+            waitForReply(followUpReply, containing: "Synthetic follow-up after manual return.", timeout: 10),
+            "Chat did not resume following new content after manual scroll back to bottom"
+        )
+        XCTAssertTrue(followUpTimestamp.waitForExistence(timeout: 6), "Follow-up reply timestamp did not appear")
+        assertClearsDock(followUpReply, dock: dock, context: "follow-up reply after manual return")
+        assertClearsDock(followUpTimestamp, dock: dock, context: "follow-up timestamp after manual return")
+        assertJumpArrowStaysHidden(context: "after live follow-up content arrived")
+    }
+
     private var jumpToLatestButton: XCUIElement {
         app.buttons["chat.jumpToLatest"]
     }
@@ -465,6 +557,56 @@ final class JarvisChatRegressionUITests: XCTestCase {
             }
         }
         return target
+    }
+
+    private func manuallyScrollBackToBottom(
+        transcript: XCUIElement,
+        finalTimestamp: XCUIElement,
+        dock: XCUIElement,
+        fast: Bool
+    ) {
+        let start = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+        let end = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+        let maxSwipes = fast ? 10 : 12
+        for _ in 0..<maxSwipes {
+            if finalTimestamp.exists && dock.exists
+                && !finalTimestamp.frame.isEmpty && !dock.frame.isEmpty
+                && finalTimestamp.frame.maxY <= dock.frame.minY + 1.5 {
+                break
+            }
+            if fast {
+                transcript.swipeUp(velocity: .fast)
+            } else {
+                start.press(forDuration: 0.05, thenDragTo: end)
+            }
+        }
+        // One final manual push at the bottom exercises rubber-band bounce and deceleration settling.
+        if fast {
+            transcript.swipeUp()
+        } else {
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+    }
+
+    private func assertJumpArrowStaysHidden(
+        context: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertTrue(
+            waitUntil(timeout: 4) { !self.jumpToLatestButton.exists },
+            "[\(context)] jump-to-bottom arrow remained visible at settled bottom",
+            file: file,
+            line: line
+        )
+        // Confirm the arrow stays gone after deceleration/reflow settles without another tap.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        XCTAssertFalse(
+            jumpToLatestButton.exists,
+            "[\(context)] jump-to-bottom arrow reappeared after settling at bottom",
+            file: file,
+            line: line
+        )
     }
 
     private func postDarwinNotification(_ name: String) {

@@ -376,82 +376,86 @@ struct JarvisChatScreen: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: theme.spacing.large) {
-                        if let error = model.historyError {
-                            HStack {
-                                Text(error)
-                                    .font(JarvisFont.font(.bodySmall))
-                                    .foregroundStyle(JarvisStatusRole.failure.color)
-                                Spacer()
+                    VStack(spacing: 0) {
+                        LazyVStack(spacing: theme.spacing.large) {
+                            if let error = model.historyError {
+                                HStack {
+                                    Text(error)
+                                        .font(JarvisFont.font(.bodySmall))
+                                        .foregroundStyle(JarvisStatusRole.failure.color)
+                                    Spacer()
+                                    JarvisLabelledButton(
+                                        title: "Retry",
+                                        isDisabled: model.fixtureMode,
+                                        hint: model.fixtureMode ? "Retry is unavailable with fixture data." : ""
+                                    ) { Task { await model.retryHistory() } }
+                                }
+                            }
+                            if model.hasOlderMessages {
                                 JarvisLabelledButton(
-                                    title: "Retry",
-                                    isDisabled: model.fixtureMode,
-                                    hint: model.fixtureMode ? "Retry is unavailable with fixture data." : ""
-                                ) { Task { await model.retryHistory() } }
+                                    title: "Load earlier messages",
+                                    identifier: "chat.loadOlder",
+                                    isBusy: model.isLoadingOlder
+                                ) {
+                                    Task { await model.loadOlder() }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .jarvisPadding(.bottom, .medium)
+                            }
+                            ForEach(Array(model.renderedRows.enumerated()), id: \.element.id) { index, row in
+                                JarvisChatTranscriptRow(
+                                    row: row,
+                                    dayDivider: dayDividerLabel(at: index),
+                                    appLanguage: appLanguage,
+                                    isSending: model.isSending,
+                                    expandedTools: $expandedTools,
+                                    expandedBlockDataIDs: $model.expandedBlockDataIDs,
+                                    selectedTimestampID: $selectedTimestampID,
+                                    onExpandBlock: { expandedChatBlock = $0 },
+                                    loadAttachment: { try await model.attachmentImageData($0) },
+                                    timeString: timeString
+                                )
+                                .id(row.message.id)
+                            }
+                            if model.isSending || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
+                                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                                    if model.isSending, let startedAt = model.turnStartedAt {
+                                        JarvisChatWorkHeader(startedAt: startedAt, isReconnecting: model.isReconnecting,
+                                                            language: appLanguage, identifier: "chat.turn.elapsed")
+                                    }
+                                    if let acknowledgment = model.acknowledgment {
+                                        messageBubble(text: acknowledgment, role: .jarvis, messageID: "acknowledgment")
+                                    }
+                                    ForEach(Array(model.progressUpdates.enumerated()), id: \.offset) { index, text in
+                                        messageBubble(text: text, role: .jarvis, messageID: "update-\(index)")
+                                    }
+                                    if !model.streamingText.isEmpty {
+                                        messageBubble(text: model.streamingText, role: .jarvis,
+                                                      note: model.isSending ? nil : copy(.turnPartial), messageID: "streaming")
+                                            .id("streaming-message")
+                                    }
+                                    if model.isSending { turnStatus }
+                                    if model.isSending && liveToolsExpanded && !model.liveTools.isEmpty {
+                                        JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(model.liveTools),
+                                                                  language: appLanguage, identifierPrefix: "chat.live")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        // Keep the container identifier from replacing individual tool identifiers.
+                                        .accessibilityElement(children: .contain)
+                                        .accessibilityIdentifier("chat.tools.live")
+                                    }
+                                }
+                                .jarvisTypeBoundary()
                             }
                         }
-                        if model.hasOlderMessages {
-                            JarvisLabelledButton(
-                                title: "Load earlier messages",
-                                identifier: "chat.loadOlder",
-                                isBusy: model.isLoadingOlder
-                            ) {
-                                Task { await model.loadOlder() }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .jarvisPadding(.bottom, .medium)
-                        }
-                        ForEach(Array(model.renderedRows.enumerated()), id: \.element.id) { index, row in
-                            JarvisChatTranscriptRow(
-                                row: row,
-                                dayDivider: dayDividerLabel(at: index),
-                                appLanguage: appLanguage,
-                                isSending: model.isSending,
-                                expandedTools: $expandedTools,
-                                expandedBlockDataIDs: $model.expandedBlockDataIDs,
-                                selectedTimestampID: $selectedTimestampID,
-                                onExpandBlock: { expandedChatBlock = $0 },
-                                loadAttachment: { try await model.attachmentImageData($0) },
-                                timeString: timeString
-                            )
-                            .id(row.message.id)
-                        }
-                        if model.isSending || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
-                            JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                                if model.isSending, let startedAt = model.turnStartedAt {
-                                    JarvisChatWorkHeader(startedAt: startedAt, isReconnecting: model.isReconnecting,
-                                                        language: appLanguage, identifier: "chat.turn.elapsed")
-                                }
-                                if let acknowledgment = model.acknowledgment {
-                                    messageBubble(text: acknowledgment, role: .jarvis, messageID: "acknowledgment")
-                                }
-                                ForEach(Array(model.progressUpdates.enumerated()), id: \.offset) { index, text in
-                                    messageBubble(text: text, role: .jarvis, messageID: "update-\(index)")
-                                }
-                                if !model.streamingText.isEmpty {
-                                    messageBubble(text: model.streamingText, role: .jarvis,
-                                                  note: model.isSending ? nil : copy(.turnPartial), messageID: "streaming")
-                                        .id("streaming-message")
-                                }
-                                if model.isSending { turnStatus }
-                                if model.isSending && liveToolsExpanded && !model.liveTools.isEmpty {
-                                    JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(model.liveTools),
-                                                              language: appLanguage, identifierPrefix: "chat.live")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    // Keep the container identifier from replacing individual tool identifiers.
-                                    .accessibilityElement(children: .contain)
-                                    .accessibilityIdentifier("chat.tools.live")
-                                }
-                            }
-                            .jarvisTypeBoundary()
-                        }
+                        .jarvisPadding(.horizontal, .large)
+                        .jarvisPadding(.vertical, .medium)
+                        // Keep the 1 pt bottom sentinel outside LazyVStack's large inter-row spacing so
+                        // scrolling down to reveal the final timestamp never leaves > bottomTolerance of empty tail.
                         Color.clear
                             .frame(height: 1) // design-guard: allow numericFrame — zero-chrome bottom sentinel for follow-latest alignment
                             .id(JarvisChatFollowLatest.bottomAnchorID)
                             .accessibilityHidden(true)
                     }
-                    .jarvisPadding(.horizontal, .large)
-                    .jarvisPadding(.vertical, .medium)
                 }
                 .accessibilityIdentifier("chat.transcript")
                 .scrollDismissesKeyboard(.interactively)

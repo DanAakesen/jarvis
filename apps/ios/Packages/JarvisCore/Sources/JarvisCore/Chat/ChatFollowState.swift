@@ -47,7 +47,8 @@ public struct ChatFollowState: Equatable, Sendable {
         case scheduled(FocusTarget, appliedFirstPass: Bool)
     }
 
-    private enum Gesture: Equatable, Sendable { case none, touch, scroll }
+    private enum Gesture: Equatable, Sendable { case none, touch, dragging, coasting }
+    private enum ScrollDirection: Equatable, Sendable { case none, up, down }
 
     public private(set) var isFollowing = true
     public private(set) var hasNewMessages = false
@@ -57,6 +58,8 @@ public struct ChatFollowState: Equatable, Sendable {
     private var followsCarPlayVoice = false
     private var olderFocus = OlderFocusProgress.none
     private var gesture = Gesture.none
+    private var gestureDirection = ScrollDirection.none
+    private var awaitingPostIdleBottomSettle = false
     private var isProgrammaticScroll = false
     private var selectedMessages: Set<String> = []
 
@@ -107,28 +110,57 @@ public struct ChatFollowState: Equatable, Sendable {
         switch phase {
         case .tracking:
             isProgrammaticScroll = false
+            awaitingPostIdleBottomSettle = false
             gesture = .touch
+            gestureDirection = .none
             olderFocus = .none
         case .dragging:
             isProgrammaticScroll = false
-            gesture = .scroll
+            awaitingPostIdleBottomSettle = false
+            if gesture != .dragging {
+                gestureDirection = .none
+            }
+            gesture = .dragging
             olderFocus = .none
         case .coasting:
-            isProgrammaticScroll = false
-            if gesture != .scroll { gesture = .none }
+            if isProgrammaticScroll {
+                isProgrammaticScroll = false
+                gesture = .none
+                gestureDirection = .none
+                awaitingPostIdleBottomSettle = false
+            } else {
+                // A fast flick can enter .coasting from .tracking or .idle without a separate .dragging phase.
+                awaitingPostIdleBottomSettle = false
+                if gesture != .dragging && gesture != .coasting {
+                    gestureDirection = .none
+                }
+                gesture = .coasting
+                olderFocus = .none
+            }
         case .programmatic:
             isProgrammaticScroll = true
             gesture = .none
+            gestureDirection = .none
+            awaitingPostIdleBottomSettle = false
         case .idle:
-            let hadScroll = gesture == .scroll
+            let hadScroll = gesture == .dragging || gesture == .coasting
             let hadGesture = gesture != .none
+            let maySettleDownward = hadScroll && gestureDirection != .up
             gesture = .none
+            gestureDirection = .none
             isProgrammaticScroll = false
             if hadScroll, let viewport = lastViewport, viewport.isAtBottom {
                 isFollowing = true
                 hasNewMessages = false
+                awaitingPostIdleBottomSettle = false
             } else if shouldFollow {
                 hasNewMessages = false
+                awaitingPostIdleBottomSettle = false
+            } else {
+                // If SwiftUI delivers .idle one tick before the final settled downward geometry frame,
+                // allow that trailing downward scroll frame (never a layout shrink or programmatic move)
+                // to resume following cleanly.
+                awaitingPostIdleBottomSettle = maySettleDownward
             }
             return shouldFollow && (hadGesture || needsBottomAlignment)
         }
@@ -137,12 +169,38 @@ public struct ChatFollowState: Equatable, Sendable {
 
     public mutating func viewportChanged(from old: Viewport, to new: Viewport) -> Bool {
         lastViewport = new
-        if gesture == .scroll {
-            if new.visibleOffset < old.visibleOffset && !new.isAtBottom {
-                isFollowing = false
-            } else if new.isAtBottom && new.visibleOffset >= old.visibleOffset {
+        let movedUp = new.visibleOffset < old.visibleOffset
+        let movedDown = new.visibleOffset > old.visibleOffset
+        if gesture == .dragging || gesture == .coasting {
+            awaitingPostIdleBottomSettle = false
+            if movedDown {
+                gestureDirection = .down
+                if new.isAtBottom {
+                    isFollowing = true
+                    hasNewMessages = false
+                }
+            } else if movedUp && !new.isAtBottom {
+                // Bottom rubber-band bounce-back during LazyVStack/UITextView wrapped-link growth, or
+                // bounce/reflow during a downward coast, is not a user scroll up into history.
+                let isBottomBounceDuringGrowth = old.offset > old.bottom
+                    && new.bottom > old.bottom
+                    && new.offset >= old.bottom - Self.followAlignmentTolerance
+                let isDownwardCoastBounce = gesture == .coasting && gestureDirection == .down
+                if !isBottomBounceDuringGrowth && !isDownwardCoastBounce {
+                    gestureDirection = .up
+                    isFollowing = false
+                }
+            } else if new.isAtBottom && (gestureDirection == .down || !movedUp) {
                 isFollowing = true
                 hasNewMessages = false
+            }
+        } else if awaitingPostIdleBottomSettle {
+            if !isProgrammaticScroll && movedDown && new.isAtBottom {
+                awaitingPostIdleBottomSettle = false
+                isFollowing = true
+                hasNewMessages = false
+            } else if !movedDown || isProgrammaticScroll {
+                awaitingPostIdleBottomSettle = false
             }
         }
         if old.top != new.top || old.bottom != new.bottom {
@@ -166,6 +224,8 @@ public struct ChatFollowState: Equatable, Sendable {
     public mutating func messageSent() {
         isFollowing = true
         gesture = .none
+        gestureDirection = .none
+        awaitingPostIdleBottomSettle = false
         isProgrammaticScroll = false
         hasNewMessages = false
         olderFocus = .none
@@ -179,6 +239,8 @@ public struct ChatFollowState: Equatable, Sendable {
     public mutating func notificationMessageOpened() {
         isFollowing = false
         gesture = .none
+        gestureDirection = .none
+        awaitingPostIdleBottomSettle = false
         isProgrammaticScroll = false
         hasNewMessages = true
         selectedMessages.removeAll()
@@ -327,6 +389,8 @@ public struct ChatFollowState: Equatable, Sendable {
     public mutating func olderMessagesPrepended() {
         isFollowing = false
         gesture = .none
+        gestureDirection = .none
+        awaitingPostIdleBottomSettle = false
         isProgrammaticScroll = false
         olderFocus = .none
     }

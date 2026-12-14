@@ -111,8 +111,10 @@ struct JarvisChatFollowLatest: ViewModifier {
                     alignmentTask?.cancel()
                     prependTask?.cancel()
                     focusTask?.cancel()
+                    alignmentRetries = 0
                 }
                 if follow.scrollPhaseChanged(phase) {
+                    alignmentRetries = 0
                     scheduleFollowBottom(materialize: false)
                 }
             }

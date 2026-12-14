@@ -415,4 +415,93 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertEqual(carPlayState.scenePhaseChanged(isActive: false, followsCarPlayVoice: false), .none)
         XCTAssertEqual(carPlayState.scenePhaseChanged(isActive: true, followsCarPlayVoice: false), .followLatest)
     }
+
+    func testManualReturnViaTrailingPostIdleSettleResumesFollowWithoutTriggeringOnLayoutShrink() {
+        var state = ChatFollowState()
+        state.scrollPhaseChanged(.dragging)
+        _ = state.viewportChanged(from: latest, to: older)
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+
+        // User drags back down, but SwiftUI delivers .idle one frame before the final settled bottom geometry.
+        let approaching = ChatFollowState.Viewport(offset: 250, top: 0, bottom: 300)
+        state.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(state.viewportChanged(from: older, to: approaching))
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertFalse(state.isFollowing)
+
+        // Final settled downward frame lands inside bottomTolerance -> resumes follow and aligns cleanly.
+        let settledNearBottom = ChatFollowState.Viewport(offset: 290, top: 0, bottom: 300)
+        XCTAssertTrue(state.viewportChanged(from: approaching, to: settledNearBottom))
+        XCTAssertTrue(state.isFollowing)
+        XCTAssertFalse(state.shouldShowJumpToLatest)
+        XCTAssertTrue(state.messageArrived())
+
+        // Verify a post-idle layout shrink (not downward scroll motion) still never resumes following.
+        state.scrollPhaseChanged(.dragging)
+        _ = state.viewportChanged(from: latest, to: older)
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        let shrunk = ChatFollowState.Viewport(offset: 180, top: 0, bottom: 180)
+        XCTAssertFalse(state.viewportChanged(from: older, to: shrunk))
+        XCTAssertFalse(state.isFollowing)
+    }
+
+    func testDirectCoastingFlickDownWithoutDraggingPhaseResumesFollow() {
+        var state = ChatFollowState()
+        state.scrollPhaseChanged(.dragging)
+        _ = state.viewportChanged(from: latest, to: older)
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+
+        // Fast flick transitions .tracking -> .coasting directly without a .dragging phase.
+        state.scrollPhaseChanged(.tracking)
+        state.scrollPhaseChanged(.coasting)
+        XCTAssertFalse(state.viewportChanged(from: older, to: latest))
+        XCTAssertTrue(state.scrollPhaseChanged(.idle))
+        XCTAssertTrue(state.isFollowing)
+        XCTAssertFalse(state.shouldShowJumpToLatest)
+        XCTAssertTrue(state.messageArrived())
+    }
+
+    func testBottomRubberBandBounceDuringLateWrappedLinkReflowKeepsFollowAndAligns() {
+        var state = ChatFollowState()
+        state.scrollPhaseChanged(.dragging)
+        _ = state.viewportChanged(from: latest, to: older)
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+
+        // User flings down past the estimated bottom (rubber-band overscroll), then LazyVStack/UITextView
+        // finishes measuring a tall wrapped link so bottom grows while the bounce settles back.
+        let overscrolled = ChatFollowState.Viewport(offset: 340, top: 0, bottom: 300)
+        let grownDuringBounce = ChatFollowState.Viewport(offset: 299, top: 0, bottom: 360)
+        state.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(state.viewportChanged(from: older, to: overscrolled))
+        XCTAssertTrue(state.isFollowing)
+        state.scrollPhaseChanged(.coasting)
+        XCTAssertFalse(state.viewportChanged(from: overscrolled, to: grownDuringBounce))
+        XCTAssertTrue(state.isFollowing)
+
+        // On idle, state remains following and requests bottom alignment to the newly measured 360 bottom.
+        XCTAssertTrue(state.scrollPhaseChanged(.idle))
+        let aligned = ChatFollowState.Viewport(offset: 360, top: 0, bottom: 360)
+        XCTAssertFalse(state.viewportChanged(from: grownDuringBounce, to: aligned))
+        XCTAssertFalse(state.shouldShowJumpToLatest)
+        XCTAssertTrue(state.messageArrived())
+    }
+
+    func testReversingUpwardDuringSameDragAfterReachingBottomStillPausesFollow() {
+        var state = ChatFollowState()
+        state.scrollPhaseChanged(.dragging)
+        _ = state.viewportChanged(from: latest, to: older)
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+
+        // Drag down to bottom, then without lifting finger drag back up into history: must pause follow.
+        state.scrollPhaseChanged(.dragging)
+        _ = state.viewportChanged(from: older, to: latest)
+        XCTAssertTrue(state.isFollowing)
+        _ = state.viewportChanged(from: latest, to: older)
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+    }
 }

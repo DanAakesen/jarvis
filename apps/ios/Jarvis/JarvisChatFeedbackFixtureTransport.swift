@@ -174,6 +174,39 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
                 return message(id: String(index), sessionID: sessionID, role: index.isMultiple(of: 2) ? "jarvis" : "dan", text: text)
             }
             didSeedHistory = true
+        } else if arguments.contains("--ui-test-chat-manual-return") {
+            let wrappedURL = "https://example.invalid/synthetic/verification/reports/2026/11/07/"
+                + "long-wrapping-transcript-tail-check-with-multiple-segments-for-portrait-layout"
+            history = (1...38).map { index in
+                let isJarvis = index.isMultiple(of: 2)
+                let repeatCount = (index % 3) + 2
+                let body = isJarvis
+                    ? "Synthetic reply \(index). "
+                        + String(repeating: "Variable height transcript row keeps scrolling realistic. ", count: repeatCount)
+                        + "See [reference \(index)](https://example.invalid/synthetic/ref/\(index))."
+                    : "Synthetic prompt \(index) checking earlier transcript context."
+                var item = message(id: String(index), role: isJarvis ? "jarvis" : "dan", text: body)
+                if !isJarvis && (index == 15 || index == 25 || index == 33 || index == 37) {
+                    item["toolCalls"] = [
+                        ["id": toolID(index), "tool": "repo_read", "outcome": "ok"],
+                        ["id": toolID(index + 100), "tool": "repo_list", "outcome": "ok"],
+                    ]
+                }
+                return item
+            }
+            history.append(message(
+                id: "39",
+                role: "dan",
+                text: "Share the standalone synthetic verification summary and link."
+            ))
+            history.append(message(
+                id: "40",
+                role: "jarvis",
+                text: "Synthetic manual-return check summary.\n"
+                    + "Review the notes and open the complete synthetic reference below:\n"
+                    + "[\(wrappedURL)](\(wrappedURL))"
+            ))
+            didSeedHistory = true
         } else if arguments.contains("--ui-test-chat-follow") {
             let photoHistory = JarvisChatPhotoFixture.isEnabled ? JarvisChatPhotoFixture.history : []
             history = (1...(40 - photoHistory.count)).map { index in
@@ -223,6 +256,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-proactive") { [weak self] in
                 Task { await self?.triggerProactiveNotification() }
             },
+            ChatFixtureCompletionObserver(name: "com.jarvis.uitests.append-chat-reply") { [weak self] in
+                Task { await self?.appendSyntheticFollowUpReply() }
+            },
         ]
     }
 
@@ -246,6 +282,19 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
 
     private func toggleNowBar() {
         showsDynamicNowBar.toggle()
+        for listener in listeners.values { listener.yield(event("now", ["updated": true])) }
+    }
+
+    private func appendSyntheticFollowUpReply() {
+        seedHistoryIfNeeded()
+        let id = nextMessageID()
+        let wrappedURL = "https://example.invalid/synthetic/follow-up/\(id)/"
+            + "long-wrapping-live-update-reference-for-manual-return-continuity"
+        history.append(message(
+            id: id,
+            role: "jarvis",
+            text: "Synthetic follow-up after manual return.\n[\(wrappedURL)](\(wrappedURL))"
+        ))
         for listener in listeners.values { listener.yield(event("now", ["updated": true])) }
     }
 
