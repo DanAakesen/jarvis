@@ -25,6 +25,24 @@ import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } 
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
 import { isFastPathToolCall, isJarvisToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import {
+  bindWindowsControlV2FromConnections,
+  buildValidatedWindowsControlV2Command,
+  buildValidatedWindowsShowDataV2Command,
+  isWorkspaceV2OnlyCommand,
+  precheckWindowsShowDataV2Request,
+  v2RecordSignature,
+  type WindowsControlV2BindOptions,
+  type WindowsControlV2Binding,
+  type WindowsControlV2Receipt,
+  type WindowsControlV2Request,
+  type WindowsControlV2ValidationOptions,
+  type WindowsShowDataV2PrecheckRequest,
+  type WindowsShowDataV2Receipt,
+  type WindowsShowDataV2Request,
+  type WindowsV2Result,
+  type WindowsV2WireCommand,
+} from './workspace-control-v2.js';
 
 const commandTimeoutMs = 10_000;
 const phoneLookupTimeoutMs = 30_000;
@@ -50,6 +68,7 @@ interface WorkspaceConnection {
   readonly windowsClientId?: string;
   snapshot?: WorkspaceSnapshot;
   snapshotAt?: number;
+  snapshotUpdatedAtMs?: number;
 }
 
 interface CommandRecord {
@@ -57,6 +76,7 @@ interface CommandRecord {
   archive?: Promise<void>;
   view?: { viewId: string; view: GeneratedView };
   readonly fingerprint: string;
+  readonly noReplay?: true;
   readonly receiptKind: 'map' | 'location' | undefined;
   readonly htmlView?: { viewId: string; artifactId: string };
   /** Every tab the command was delivered to; the first tab that applies it settles the command. */
@@ -192,6 +212,8 @@ export class WorkspaceCommandBroker {
   /** The desktop app as the PC: apps, Chrome, clipboard, media and other windows. */
   readonly desktopPc = new DesktopPcChannel();
 
+  constructor(private readonly now: () => number = () => Date.now()) {}
+
   /**
    * `freshTab` marks an open Dan explicitly asked to put in a new tab; any other create is allowed only when the
    * originating app's snapshot verifies it has no internal browser tab (#2553).
@@ -243,8 +265,13 @@ export class WorkspaceCommandBroker {
     if (!connection) return false;
     if (windowsClientId && (!isWindowsClientId(windowsClientId) || snapshot.device?.kind !== 'desktop' || connection.browser)) return false;
     if (windowsClientId !== connection.windowsClientId) return false;
+    if (snapshot.controlContext?.version === 2 &&
+        (!connection.windowsClientId || connection.browser || snapshot.device?.kind !== 'desktop')) {
+      return false;
+    }
     connection.snapshot = snapshot;
     connection.snapshotAt = ++this.snapshotClock;
+    connection.snapshotUpdatedAtMs = this.now();
     return true;
   }
 
@@ -351,6 +378,9 @@ export class WorkspaceCommandBroker {
 
   async execute(ownerId: string, command: WorkspaceCommand, signal: AbortSignal): Promise<keyof typeof chatDeliveryReceipts | void> {
     if (command.operation === 'current-location') throw new ToolRefusal('Use the location tool to request a current fix.');
+    if (isWorkspaceV2OnlyCommand(command)) {
+      throw new ToolRefusal('Version 2 Windows workspace commands require the server-only bound dispatch path, so nothing was changed or shown.');
+    }
     const turn = voiceWindowTurn.getStore();
     const window = 'view' in command && command.view && (command.operation === 'create' || command.operation === 'update' ||
       (command.operation === 'context-panel' && command.action === 'open'))
@@ -431,7 +461,9 @@ export class WorkspaceCommandBroker {
     const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : command);
     const existing = ownerRecords.get(command.commandId);
     if (existing) {
-      if (existing.fingerprint !== digest) throw new ToolRefusal('This command ID was already used for a different workspace operation.');
+      if (existing.noReplay || existing.fingerprint !== digest) {
+        throw new ToolRefusal('This command ID was already used for a different workspace operation.');
+      }
       return this.waitFor(existing.promise, signal);
     }
 
@@ -566,6 +598,207 @@ export class WorkspaceCommandBroker {
     return this.waitFor(promise, signal);
   }
 
+  /**
+   * Server-only version 2 Windows control binding (#2563). Pins the authenticated originating Windows
+   * connection, its exact SSE session ID, and its current v2 control-context revision before async lookups.
+   */
+  bindWindowsControlV2(
+    origin: WindowsTurnOrigin | undefined,
+    options?: WindowsControlV2BindOptions,
+  ): WindowsV2Result<WindowsControlV2Binding> {
+    const ownerConnections = origin ? this.connections.get(origin.ownerId)?.values() ?? [] : [];
+    return bindWindowsControlV2FromConnections(ownerConnections, origin, this.now(), options);
+  }
+
+  /** Validates a server-resolved version 2 `control` request against the live bound Windows connection without dispatching. */
+  validateWindowsControlV2(
+    binding: WindowsControlV2Binding,
+    request: WindowsControlV2Request,
+    options?: WindowsControlV2ValidationOptions,
+  ): WindowsV2Result<void> {
+    const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
+    const built = buildValidatedWindowsControlV2Command(ownerConnections, binding, request, this.now(), options);
+    return built.ok ? { ok: true, value: undefined } : built;
+  }
+
+  /**
+   * Validates that the live bound Windows v2 connection advertises the requested `show-data` capability
+   * before running async data lookups (vault search or `calendar_find_free_slots`).
+   */
+  precheckWindowsShowDataV2(
+    binding: WindowsControlV2Binding,
+    request: WindowsShowDataV2PrecheckRequest,
+    options?: WindowsControlV2ValidationOptions,
+  ): WindowsV2Result<void> {
+    const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
+    const checked = precheckWindowsShowDataV2Request(ownerConnections, binding, request, this.now(), options);
+    return checked.ok ? { ok: true, value: undefined } : checked;
+  }
+
+  /** Validates a server-resolved version 2 `show-data` request (after async lookups) without dispatching. */
+  validateWindowsShowDataV2(
+    binding: WindowsControlV2Binding,
+    request: WindowsShowDataV2Request,
+    options?: WindowsControlV2ValidationOptions,
+  ): WindowsV2Result<void> {
+    const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
+    const built = buildValidatedWindowsShowDataV2Command(ownerConnections, binding, request, this.now(), options);
+    return built.ok ? { ok: true, value: undefined } : built;
+  }
+
+  /**
+   * Server-only dispatch for an already-resolved version 2 `control` command from fast Decision.
+   * Re-validates live origin, exact session, fresh v2 snapshot, revision, toggle/sibling/draft rules,
+   * dispatches exclusively to the bound session with no replay or fallback, and requires an applied receipt.
+   */
+  async dispatchWindowsControlV2(
+    binding: WindowsControlV2Binding,
+    request: WindowsControlV2Request,
+    signal: AbortSignal,
+    options?: WindowsControlV2ValidationOptions,
+  ): Promise<WindowsControlV2Receipt> {
+    this.assertActiveWindowsTurnMatches(binding);
+    const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
+    const built = buildValidatedWindowsControlV2Command(ownerConnections, binding, request, this.now(), options);
+    if (!built.ok) throw new ToolRefusal(built.reason);
+    const { command } = built.value;
+    await this.dispatchWindowsV2(binding, command, signal);
+    return {
+      applied: true,
+      commandId: command.commandId,
+      operation: 'control',
+      action: command.action,
+      revision: command.revision,
+      ref: command.ref,
+      sessionId: binding.sessionId,
+    };
+  }
+
+  /**
+   * Server-only dispatch for an already-resolved version 2 `show-data` command from fast Decision.
+   * Re-validates live origin, exact session, fresh v2 snapshot, revision, advertised capability, trusted
+   * note path / verified owner-day calendar availability, dispatches with no replay or fallback, and
+   * requires an applied receipt from the exact bound session.
+   */
+  async dispatchWindowsShowDataV2(
+    binding: WindowsControlV2Binding,
+    request: WindowsShowDataV2Request,
+    signal: AbortSignal,
+    options?: WindowsControlV2ValidationOptions,
+  ): Promise<WindowsShowDataV2Receipt> {
+    this.assertActiveWindowsTurnMatches(binding);
+    const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
+    const built = buildValidatedWindowsShowDataV2Command(ownerConnections, binding, request, this.now(), options);
+    if (!built.ok) throw new ToolRefusal(built.reason);
+    const { command } = built.value;
+    await this.dispatchWindowsV2(binding, command, signal);
+    return {
+      applied: true,
+      commandId: command.commandId,
+      operation: 'show-data',
+      topic: command.topic,
+      ...('period' in command && command.period !== undefined ? { period: command.period } : {}),
+      ...('scope' in command && command.scope !== undefined ? { scope: command.scope } : {}),
+      ...('filter' in command && command.filter !== undefined ? { filter: command.filter } : {}),
+      sessionId: binding.sessionId,
+    };
+  }
+
+  private assertActiveWindowsTurnMatches(binding: WindowsControlV2Binding): void {
+    const activeOrigin = windowsTurn.getStore();
+    if (activeOrigin && (activeOrigin.ownerId !== binding.ownerId || activeOrigin.clientId !== binding.clientId)) {
+      throw new ToolRefusal('The version 2 binding does not match the active Windows turn origin, so nothing was changed.');
+    }
+  }
+
+  private async dispatchWindowsV2(
+    binding: WindowsControlV2Binding,
+    command: WindowsV2WireCommand,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (signal.aborted) {
+      throw new ToolFailure('Workspace command was cancelled.');
+    }
+    const ownerConnections = this.connections.get(binding.ownerId);
+    const connection = ownerConnections?.get(binding.sessionId);
+    if (!connection || connection.windowsClientId !== binding.clientId || connection.browser) {
+      throw new ToolRefusal('The originating Windows app session is no longer active, so nothing was changed.');
+    }
+
+    let ownerRecords = this.records.get(binding.ownerId);
+    if (!ownerRecords) {
+      ownerRecords = new Map();
+      this.records.set(binding.ownerId, ownerRecords);
+    }
+    if (ownerRecords.has(command.commandId)) {
+      throw new ToolRefusal('This workspace command ID has already been used and cannot be replayed.');
+    }
+
+    let pending = 0;
+    for (const record of ownerRecords.values()) if (record.state === 'pending') pending += 1;
+    if (pending >= maxPendingCommands) throw new ToolRefusal('The workspace command queue is full. Try again shortly.');
+
+    while (ownerRecords.size >= maxCachedCommands) {
+      const oldestSettled = [...ownerRecords].find(([, record]) => record.state !== 'pending')?.[0];
+      if (oldestSettled === undefined) throw new ToolRefusal('The workspace command queue is full. Try again shortly.');
+      ownerRecords.delete(oldestSettled);
+    }
+
+    let resolve!: (result?: AppleMapsReceipt) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<AppleMapsReceipt | undefined>((accept, decline) => { resolve = accept; reject = decline; });
+    const record: CommandRecord = {
+      fingerprint: v2RecordSignature(command, binding.sessionId),
+      noReplay: true,
+      receiptKind: undefined,
+      sessionIds: new Set([binding.sessionId]),
+      declined: new Map(),
+      acknowledgements: new Map(),
+      promise,
+      resolve,
+      reject,
+      signal,
+      state: 'pending',
+    };
+    ownerRecords.set(command.commandId, record);
+
+    let onAbort = () => {};
+    const settleError = (error: Error, state: 'refused' | 'error') => {
+      if (record.state !== 'pending') return;
+      record.state = state;
+      clearTimeout(record.timer);
+      if (record.abort) signal.removeEventListener('abort', record.abort);
+      signal.removeEventListener('abort', onAbort);
+      record.reject(error);
+    };
+    onAbort = () => {
+      if (record.state !== 'pending') return;
+      this.connections.get(binding.ownerId)?.get(binding.sessionId)?.send('workspace-cancel', { commandId: command.commandId });
+      settleError(new ToolFailure('Workspace command was cancelled; the client may already have applied it.', { outcomeUnknown: true }), 'error');
+    };
+
+    record.abort = onAbort;
+    record.timer = setTimeout(() => {
+      settleError(
+        new ToolFailure('The workspace did not acknowledge the command within 10 seconds; it may already have been applied.', { outcomeUnknown: true }),
+        'error',
+      );
+    }, commandTimeoutMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    const expiresAt = this.now() + commandTimeoutMs;
+    const frame = JSON.stringify({ command, expiresAt });
+    if (Buffer.byteLength(frame) > 300 * 1024) {
+      settleError(new ToolFailure('The workspace could not accept the command for delivery.'), 'error');
+      await this.waitFor(promise, signal);
+      return;
+    }
+    if (!connection.send('workspace-command', { command, expiresAt })) {
+      this.decline(record, binding.sessionId, 'error', 'The workspace could not accept the command for delivery.');
+    }
+    await this.waitFor(promise, signal);
+  }
+
   mapReady(owner:string,lookupId:string){
     for(const connection of this.connections.get(owner)?.values()??[]){
       if(connection.windowsClientId)connection.send('windows-map',{lookupId});
@@ -587,8 +820,11 @@ export class WorkspaceCommandBroker {
     outcome?: WorkspaceCommandOutcome,
     mapReceipt?: AppleMapsReceipt,
     locationReceipt?: CurrentLocationReceipt,
+    windowsClientId?: string,
   ): WorkspaceAcknowledgement {
-    if (!this.connections.get(ownerId)?.has(sessionId)) return { status: 'stale' };
+    const connection = this.connections.get(ownerId)?.get(sessionId);
+    if (!connection) return { status: 'stale' };
+    if (windowsClientId !== undefined && connection.windowsClientId !== windowsClientId) return { status: 'stale' };
     const record = this.records.get(ownerId)?.get(commandId);
     if (!record) return { status: 'unknown' };
     if (!record.sessionIds.has(sessionId)) return { status: 'stale' };
@@ -603,7 +839,7 @@ export class WorkspaceCommandBroker {
     const acknowledgement = fingerprint({ applied, reason: reason ?? null, outcome, mapReceipt, locationReceipt });
     const previous = record.acknowledgements.get(sessionId);
     if (previous !== undefined) return previous === acknowledgement ? { status: 'duplicate' } : { status: 'stale' };
-    if (record.receiptKind && record.state !== 'pending') return { status: 'stale' };
+    if ((record.receiptKind || record.noReplay) && record.state !== 'pending') return { status: 'stale' };
     if (locationReceipt) {
       const age = Date.now() - Date.parse(locationReceipt.observedAt);
       if (age < -5_000 || age > 30_000) return { status: 'unknown' };
@@ -788,6 +1024,10 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
     if (!principal || principal.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
+    const clientId = request.headers['x-jarvis-windows-client'];
+    if (clientId !== undefined && !isWindowsClientId(clientId)) {
+      return reply.code(400).send({ error: 'Invalid Windows client ID' });
+    }
     const result = app.workspaceCommands.acknowledge(
       principal.objectId,
       request.body.sessionId,
@@ -797,6 +1037,7 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
       request.body.outcome,
       request.body.mapReceipt,
       request.body.locationReceipt,
+      clientId,
     );
     if (result.status === 'accepted' || result.status === 'duplicate') return reply.code(204).send();
     return reply.code(result.status === 'stale' ? 409 : 404).send({
@@ -893,6 +1134,9 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
     if (isJarvisToolCall(request) && typeof input === 'object' && input !== null && !Array.isArray(input) &&
         (input as Record<string, unknown>).operation === 'control' && (input as Record<string, unknown>).action !== 'select') {
       throw new ToolRefusal('Only a select control the Windows screen lists can be used here, so nothing was opened or selected.');
+    }
+    if (isWorkspaceV2OnlyCommand(input)) {
+      throw new ToolRefusal('Version 2 Windows control and show-data commands are unavailable through this tool, so nothing was changed or shown.');
     }
     const guidance = appleMapsGuidance(input) ?? proseViewGuidance(input);
     if (guidance) throw new ToolRefusal(guidance);

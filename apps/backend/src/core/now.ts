@@ -321,7 +321,12 @@ data: ${JSON.stringify(frame.data)}
     const trustedBlobHost = viewValidation.trustedBlobHost;
     const ready = {
       sessionId: workspaceConnection.sessionId,
-      ...(windows ? {windowsTurnOrigin: true, windowsVoiceTab: !!detachBrowser, ...(detachPc ? {pcHost: true} : {})} : {}),
+      ...(windows ? {
+        windowsControlVersion: 2 as const,
+        windowsTurnOrigin: true,
+        windowsVoiceTab: !!detachBrowser,
+        ...(detachPc ? { pcHost: true } : {}),
+      } : {}),
       ...(trustedBlobHost ? { trustedBlobHost } : {}),
     };
     if (!writeSseEvent(response, { event: 'workspace-ready', data: ready })) {

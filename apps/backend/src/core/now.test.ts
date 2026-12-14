@@ -1,0 +1,276 @@
+import { randomUUID } from 'node:crypto';
+import http from 'node:http';
+import Fastify from 'fastify';
+import { afterEach, describe, expect, it } from 'vitest';
+import { isNowSseEvent, type WorkspaceSnapshot } from '@jarvis/contracts';
+import { createEventHub } from './event-hub.js';
+import { registerNowRoutes, type NowFeedUpdate } from './now.js';
+import { registerWorkspaceCommandRoutes, WorkspaceCommandBroker } from './workspace-commands.js';
+import { createTrustedCalendarAvailability } from './workspace-control-v2.js';
+import { windowsTurn } from './windows-origin.js';
+import type { JarvisActivityEvent } from './activity.js';
+
+interface ParsedSseFrame {
+  readonly event: string;
+  readonly data: Record<string, unknown>;
+}
+
+interface SseStream {
+  readonly nextEvent: () => Promise<ParsedSseFrame>;
+  readonly close: () => void;
+}
+
+function openSse(baseUrl: string, path: string, headers: Record<string, string> = {}): Promise<SseStream> {
+  return new Promise((resolve, reject) => {
+    const url = new URL(path, baseUrl);
+    const req = http.request({
+      hostname: url.hostname,
+      port: url.port,
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      headers,
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        reject(new Error(`Unexpected SSE status ${res.statusCode}`));
+        return;
+      }
+      res.setEncoding('utf8');
+      let buffer = '';
+      const queue: ParsedSseFrame[] = [];
+      const waiters: Array<(event: ParsedSseFrame) => void> = [];
+      const push = (event: ParsedSseFrame) => {
+        const waiter = waiters.shift();
+        if (waiter) waiter(event);
+        else queue.push(event);
+      };
+      res.on('data', (chunk: string) => {
+        buffer += chunk;
+        while (true) {
+          const boundary = buffer.indexOf('\n\n');
+          if (boundary === -1) break;
+          const raw = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          if (!raw.trim() || raw.startsWith(':')) continue;
+          let eventName = '';
+          const dataLines: string[] = [];
+          for (const line of raw.split('\n')) {
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+          }
+          if (!eventName || dataLines.length === 0) continue;
+          push({ event: eventName, data: JSON.parse(dataLines.join('\n')) as Record<string, unknown> });
+        }
+      });
+      resolve({
+        nextEvent: () => new Promise<ParsedSseFrame>((accept, decline) => {
+          const queued = queue.shift();
+          if (queued) {
+            accept(queued);
+            return;
+          }
+          const timer = setTimeout(() => decline(new Error('Timed out waiting for SSE event')), 3_000);
+          waiters.push((event) => {
+            clearTimeout(timer);
+            accept(event);
+          });
+        }),
+        close: () => {
+          res.destroy();
+          req.destroy();
+        },
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+describe('GET /now/events workspace-ready handshake (#2563)', () => {
+  const owner = 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef';
+  const openStreams: SseStream[] = [];
+  let app: ReturnType<typeof Fastify> | undefined;
+
+  afterEach(async () => {
+    for (const stream of openStreams.splice(0)) stream.close();
+    if (app) {
+      await app.close();
+      app = undefined;
+    }
+  });
+
+  async function startApp(nowMs = Date.parse('2026-04-19T09:00:00.000Z')) {
+    const broker = new WorkspaceCommandBroker(() => nowMs);
+    app = Fastify();
+    app.decorate('ownerObjectId', owner);
+    app.decorate('workspaceCommands', broker);
+    app.decorate('nowEventHub', createEventHub<NowFeedUpdate>());
+    app.decorate('jarvisActivityHub', createEventHub<JarvisActivityEvent>());
+    app.decorate('shutdownConnections', new Set<() => void>());
+    app.decorate('isStopping', false);
+    app.decorate('jarvisTools', { list: () => [] });
+    app.addHook('onRequest', async (request) => {
+      request.principal = {
+        objectId: owner,
+        tenantId: 'tenant-1',
+        scopes: [],
+        roles: [],
+        appId: 'app-1',
+      };
+    });
+    registerNowRoutes(app);
+    registerWorkspaceCommandRoutes(app);
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    return { app, broker, address };
+  }
+
+  it('advertises windowsControlVersion: 2 on workspace-ready only for authenticated Windows clients', async () => {
+    const { address } = await startApp();
+    const clientId = randomUUID();
+
+    const windowsStream = await openSse(address, '/now/events', {
+      'x-jarvis-windows-client': clientId,
+    });
+    openStreams.push(windowsStream);
+    const windowsReady = await windowsStream.nextEvent();
+    expect(windowsReady.event).toBe('workspace-ready');
+    if (windowsReady.event !== 'workspace-ready') throw new Error('expected workspace-ready');
+    expect(windowsReady.data.windowsControlVersion).toBe(2);
+    expect(windowsReady.data.windowsTurnOrigin).toBe(true);
+
+    // Browser query param, Origin header, Sec-Fetch-Mode, iPhone (no header), and invalid UUID must NEVER get v2.
+    const nonWindowsCases: Array<{ path: string; headers: Record<string, string> }> = [
+      { path: '/now/events?client=browser', headers: {} },
+      { path: '/now/events', headers: { origin: 'https://jarvis.example.test' } },
+      { path: '/now/events', headers: { 'sec-fetch-mode': 'cors' } },
+      { path: '/now/events', headers: {} },
+      { path: '/now/events', headers: { 'x-jarvis-windows-client': clientId, origin: 'https://evil.example' } },
+      { path: '/now/events?client=browser', headers: { 'x-jarvis-windows-client': clientId } },
+      { path: '/now/events', headers: { 'x-jarvis-windows-client': 'not-a-uuid' } },
+    ];
+
+    for (const testCase of nonWindowsCases) {
+      const stream = await openSse(address, testCase.path, testCase.headers);
+      openStreams.push(stream);
+      const ready = await stream.nextEvent();
+      expect(ready.event).toBe('workspace-ready');
+      if (ready.event !== 'workspace-ready') throw new Error('expected workspace-ready');
+      expect(ready.data.windowsControlVersion).toBeUndefined();
+      expect(ready.data.windowsTurnOrigin).toBeUndefined();
+      stream.close();
+    }
+  });
+
+  it('rejects a version 2 snapshot from a non-Windows stream and delivers v2 commands end-to-end on Windows SSE', async () => {
+    const nowMs = Date.parse('2026-04-19T09:00:00.000Z');
+    const { app: server, broker, address } = await startApp(nowMs);
+    const clientId = randomUUID();
+
+    const browserStream = await openSse(address, '/now/events?client=browser');
+    openStreams.push(browserStream);
+    const browserReady = await browserStream.nextEvent();
+    if (browserReady.event !== 'workspace-ready') throw new Error('expected workspace-ready');
+
+    const v2Snapshot: WorkspaceSnapshot = {
+      windows: [],
+      contextPanelOpen: false,
+      device: { kind: 'desktop' },
+      controlContext: {
+        version: 2,
+        revision: 'rev-1',
+        surface: 'today',
+        targets: [
+          { ref: 'tg-focus', label: 'Focus mode', actions: ['enable', 'disable'], checked: false },
+        ],
+        recent: [],
+        showData: [
+          { topic: 'calendar', periods: ['today', 'tomorrow'], filters: ['free'] },
+        ],
+      },
+    };
+
+    const rejected = await server.inject({
+      method: 'POST',
+      url: '/now/workspace/state',
+      payload: { sessionId: browserReady.data.sessionId, ...v2Snapshot },
+    });
+    expect(rejected.statusCode).toBe(409);
+
+    const windowsStream = await openSse(address, '/now/events', {
+      'x-jarvis-windows-client': clientId,
+    });
+    openStreams.push(windowsStream);
+    const windowsReady = await windowsStream.nextEvent();
+    if (windowsReady.event !== 'workspace-ready') throw new Error('expected workspace-ready');
+
+    const accepted = await server.inject({
+      method: 'POST',
+      url: '/now/workspace/state',
+      headers: { 'x-jarvis-windows-client': clientId },
+      payload: { sessionId: windowsReady.data.sessionId, ...v2Snapshot },
+    });
+    expect(accepted.statusCode).toBe(204);
+
+    const origin = { ownerId: owner, clientId, surface: 'chat' as const };
+    const bound = broker.bindWindowsControlV2(origin);
+    expect(bound.ok).toBe(true);
+    if (!bound.ok) return;
+
+    const availability = createTrustedCalendarAvailability({
+      timeZone: 'Europe/Copenhagen',
+      start: '2026-04-18T22:00:00.000Z',
+      end: '2026-04-19T22:00:00.000Z',
+      minimumMinutes: 60,
+      slots: [{ start: '2026-04-19T12:00:00.000Z', end: '2026-04-19T13:30:00.000Z' }],
+    }, { period: 'today', expectedTimeZone: 'Europe/Copenhagen', nowMs });
+
+    const dispatchPromise = windowsTurn.run(origin, () => broker.dispatchWindowsShowDataV2(
+      bound.value,
+      { topic: 'calendar', period: 'today', filter: 'free', availability },
+      new AbortController().signal,
+      { expectedTimeZone: 'Europe/Copenhagen' },
+    ));
+
+    const commandEvent = await windowsStream.nextEvent();
+    expect(isNowSseEvent(commandEvent)).toBe(true);
+    expect(commandEvent.event).toBe('workspace-command');
+    if (!isNowSseEvent(commandEvent) || commandEvent.event !== 'workspace-command') {
+      throw new Error('expected workspace-command');
+    }
+    expect(commandEvent.data.command).toMatchObject({
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'today',
+      filter: 'free',
+    });
+
+    const windowsSessionId = String(windowsReady.data.sessionId);
+
+    // Spoofed Windows client header on ack must be rejected with 409.
+    const spoofedAck = await server.inject({
+      method: 'POST',
+      url: `/now/workspace/commands/${commandEvent.data.command.commandId}/ack`,
+      headers: { 'x-jarvis-windows-client': randomUUID() },
+      payload: { sessionId: windowsSessionId, applied: true },
+    });
+    expect(spoofedAck.statusCode).toBe(409);
+
+    // Real Windows client ack (works both with matching header or without header, matching workspace-feed.mjs).
+    const realAck = await server.inject({
+      method: 'POST',
+      url: `/now/workspace/commands/${commandEvent.data.command.commandId}/ack`,
+      payload: { sessionId: windowsSessionId, applied: true },
+    });
+    expect(realAck.statusCode).toBe(204);
+
+    const receipt = await dispatchPromise;
+    expect(receipt).toEqual({
+      applied: true,
+      commandId: commandEvent.data.command.commandId,
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'today',
+      filter: 'free',
+      sessionId: windowsSessionId,
+    });
+  });
+});
