@@ -1,6 +1,9 @@
 import { describesEstimate } from '../nutrition/intent.js';
 import type { NutritionLabelPhotoFacts, PhotoLabelColumn } from '../nutrition/photo-label.js';
 
+export type MassVolumeUnit = 'g' | 'kg' | 'ml' | 'cl' | 'dl' | 'l';
+export type ConsumedUnit = MassVolumeUnit | 'serving' | 'package';
+
 export interface LabelNutrients {
   readonly energyKcal: number;
   readonly proteinGrams?: number | null | undefined;
@@ -8,9 +11,6 @@ export interface LabelNutrients {
   readonly fatGrams?: number | null | undefined;
   readonly fiberGrams?: number | null | undefined;
 }
-
-export type MassVolumeUnit = 'g' | 'kg' | 'ml' | 'cl' | 'dl' | 'l';
-export type ConsumedUnit = MassVolumeUnit | 'serving' | 'package';
 
 export interface LabelBasis {
   readonly kind: 'total' | 'per_100g' | 'per_100ml' | 'per_amount' | 'per_serving';
@@ -25,624 +25,698 @@ export interface LabelBasis {
   readonly consumedQuantity?: number | undefined;
   readonly consumedUnit?: ConsumedUnit | undefined;
   readonly itemCount?: number | undefined;
+  readonly portionQuote?: string | undefined;
 }
 
-export type PhotoLabelGroundStatus = 'matched' | 'missing_portion' | 'mismatch';
-
-export const energyTextPattern = /\d\s*(?:kcal|calories?|cal|kalorier?|kj|kilojoules?)\b/iu;
-
-const kjPerKcal = 4.184;
-const num = '(?<![\\p{L}\\d.,-])(\\d+(?:[.,]\\d+)*)(?![\\d.,])';
-const massVolUnitSource = 'g|grams?|gram|kg|kilograms?|ml|milliliters?|millilitres?|cl|dl|l|liters?|litres?';
-const perItemSuffixSource = '(?:each|hver|a\\s+piece|apiece|stk\\.?|stykket)';
-
-const macroKeywords = {
-  proteinGrams: 'protein',
-  carbohydratesGrams: 'carbs|carbohydrates|kulhydrat|kulhydrater',
-  fatGrams: 'fat|fedt',
-  fiberGrams: 'fiber|fibre|kostfibre',
-} as const;
-type MacroField = keyof typeof macroKeywords;
-
-const allMacroNames = [
-  ...Object.values(macroKeywords),
-  'sugars?', 'sukker', 'salt', 'sodium', 'natrium',
-  'saturated(?:\\s+fat)?', 'mætte(?:t|de)(?:\\s+fedtsyrer)?',
-].join('|');
-
-const energyUnitSource = 'kcal|calories?|cal|kalorier?|kj|kilojoules?';
-// Only treat "/" as a rate separator when preceded by a measured energy or macro quantity (never "sweet/salty" or "w/ 15g").
-const rateSlashLead = `(?:${energyUnitSource}|g|grams?|gram)(?:\\s+(?:of\\s+)?(?:${allMacroNames}))?`;
-const ratePrefix = `(?:\\b(?:per|pr\\.?)\\s+|(?<=\\d\\s*${rateSlashLead}\\s*)\\/\\s*)`;
-
-const massVolRatePattern = new RegExp(
-  `(?:${ratePrefix}${num}\\s*(${massVolUnitSource})(?=$|[^\\p{L}])|${num}\\s*(${massVolUnitSource})\\s*(?:(?:is|er|has|har|contains|indeholder)\\s+|[:=]\\s*)(?=\\d+(?:[.,]\\d+)*\\s*(?:${energyUnitSource})\\b))`,
-  'giu',
-);
-const perServingRatePattern = new RegExp(
-  `(?:${ratePrefix}(?:${num}\\s+)?([\\p{L}]+)|\\b(?:a\\s+piece|apiece|each|hver|stk\\.?|stykket)\\b)`,
-  'giu',
-);
-const perItemMassVolPattern = new RegExp(
-  `${num}\\s*(${massVolUnitSource})\\s+${perItemSuffixSource}(?=$|[^\\p{L}])`,
-  'giu',
-);
-const multipliedMassVolPattern = new RegExp(
-  `(?<![\\p{L}\\d.,-])(\\d+(?:[.,]\\d+)*)\\s*[x×]\\s*${num}\\s*(${massVolUnitSource})(?=$|[^\\p{L}])`,
-  'giu',
-);
-
-const cardinalWords: Record<string, number> = {
-  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
-  seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
-  tre: 3, fire: 4, fem: 5, seks: 6, syv: 7, otte: 8, ni: 9, ti: 10, elleve: 11, tolv: 12,
-};
-
-const danishCuePattern = /(?:[æøå]|\b(?:jeg|fik|spiste|drak|hver|stk\.?|stykket|og|på|med|til|en|et|halv|halvt|halvanden|kvart|pr\.?|kalorier?|kulhydrat(?:er)?|fedt|kostfibre|måltid|mellemmåltid|morgenmad|frokost|aftensmad|stykker?|styk|hele|bøtte(?:n)?|pakke(?:n)?|flaske(?:n)?|dåse(?:n)?|portioner)\b)/iu;
-const englishCuePattern = /\b(?:a|an|the|i|my|ready|want|need|each|apiece|piece|serving|servings|with|for|from|go|eat|drink|have|had|ate|drank|calories?|carbs?|fat|fib(?:er|re)|whole|entire)\b/iu;
-
-const explicitServingWordPattern = /\b(?:servings?|portions?|portioner)\b/iu;
-const explicitWholePackPattern = /\b(?:whole|entire|full|all\s+of\s+(?:it|this|that)|hele|alt\s+i)\b/iu;
-const packageNounSource = 'packs?|packages?|bottles?|tubs?|boxes?|cans?|bags?|containers?|cartons?|jars?|pakker?|pakken|flasker?|flasken|bøtter?|bøtten|dåser?|dåsen|poser?|posen|bægre|bæger(?:et)?|kasser?|kassen';
-const explicitCountedPackagePattern = new RegExp(
-  `(?:(?<![\\p{L}\\d.,-])\\d+(?:[.,]\\d+)*|\\b(?:one|two|three|four|five|six|seven|eight|nine|ten|half|a|an|en|et|to|tre|fire|fem|seks|halv|halvt|halvanden)\\b)\\s+(?:(?:of\\s+(?:the|this|that)|the|this|that|whole|entire|full|hele)\\s+){0,2}(?:${packageNounSource})(?=$|[^\\p{L}])`,
-  'iu',
-);
-
-const genericProductWords = new Set([
-  'the', 'and', 'for', 'with', 'from', 'this', 'that', 'these', 'those', 'some', 'one', 'two',
-  'bottle', 'pack', 'package', 'tub', 'cup', 'can', 'box', 'bag', 'product', 'label', 'food', 'meal', 'drink',
-  'den', 'det', 'med', 'fra', 'til', 'flaske', 'pakke', 'bæger', 'dåse', 'pose', 'produkt', 'mad', 'drik',
-]);
-
+type MassDimension = 'g' | 'ml';
 type ColumnKey =
-  | { readonly kind: 'mass_vol'; readonly dimension: 'g' | 'ml'; readonly amount: number }
-  | { readonly kind: 'serving'; readonly amount: number; readonly noun?: string | undefined };
-
-export function parseLocaleNumber(raw: string, allowThousands: boolean): number | null {
-  if (!/^\d+(?:[.,]\d+)*$/u.test(raw)) return null;
-  const commas = (raw.match(/,/gu) ?? []).length;
-  const dots = (raw.match(/\./gu) ?? []).length;
-  let value: number;
-  if (commas > 0 && dots > 0) {
-    if (/^\d{1,3}(?:,\d{3})+\.\d+$/u.test(raw)) value = Number(raw.replace(/,/gu, ''));
-    else if (/^\d{1,3}(?:\.\d{3})+,\d+$/u.test(raw)) value = Number(raw.replace(/\./gu, '').replace(',', '.'));
-    else return null;
-  } else if (commas > 1 || dots > 1) {
-    if (allowThousands && (/^\d{1,3}(?:,\d{3})+$/u.test(raw) || /^\d{1,3}(?:\.\d{3})+$/u.test(raw))) {
-      value = Number(raw.replace(/[.,]/gu, ''));
-    } else return null;
-  } else if (commas === 1 || dots === 1) {
-    const [intPart, fracPart] = raw.split(/[.,]/u) as [string, string];
-    if (allowThousands && fracPart.length === 3 && intPart !== '0' && intPart.length <= 3) {
-      value = Number(intPart + fracPart);
-    } else {
-      value = Number(`${intPart}.${fracPart}`);
-    }
-  } else {
-    value = Number(raw);
-  }
-  return Number.isFinite(value) && value >= 0 ? value : null;
-}
-
-function canonicalQuantity(quantity: number, unit: string): { dimension: 'g' | 'ml'; value: number } | null {
-  const lower = unit.toLowerCase();
-  if (lower === 'g' || lower === 'gram' || lower === 'grams') return { dimension: 'g', value: quantity };
-  if (lower === 'kg' || lower === 'kilogram' || lower === 'kilograms') return { dimension: 'g', value: quantity * 1000 };
-  if (lower === 'ml' || lower === 'milliliter' || lower === 'milliliters' || lower === 'millilitre' || lower === 'millilitres') return { dimension: 'ml', value: quantity };
-  if (lower === 'cl') return { dimension: 'ml', value: quantity * 10 };
-  if (lower === 'dl') return { dimension: 'ml', value: quantity * 100 };
-  if (lower === 'l' || lower === 'liter' || lower === 'liters' || lower === 'litre' || lower === 'litres') return { dimension: 'ml', value: quantity * 1000 };
-  return null;
-}
-
-function sameColumnKey(a: ColumnKey, b: ColumnKey): boolean {
-  if (a.kind !== b.kind) return false;
-  if (a.kind === 'serving') return b.kind === 'serving' && Math.abs(a.amount - b.amount) <= 0.005;
-  return b.kind === 'mass_vol' && a.dimension === b.dimension && Math.abs(a.amount - b.amount) <= 0.05;
-}
-
-function uniqueColumnKeys(keys: readonly ColumnKey[]): ColumnKey[] {
-  const out: ColumnKey[] = [];
-  for (const key of keys) {
-    if (!out.some(existing => sameColumnKey(existing, key))) out.push(key);
-  }
-  return out;
-}
-
-function extractColumnKeys(text: string): ColumnKey[] {
-  const keys: ColumnKey[] = [];
-  // Strip per-item weights like "150 g each" before scanning for per-serving energy rate markers.
-  const withoutPerItemWeights = text.replace(perItemMassVolPattern, ' ');
-  for (const match of withoutPerItemWeights.matchAll(massVolRatePattern)) {
-    const rawNum = match[1] ?? match[3];
-    const rawUnit = match[2] ?? match[4];
-    if (!rawNum || !rawUnit) continue;
-    const allowThousands = /^g(?:ram)?s?$|^ml$|^millilit/iu.test(rawUnit);
-    const parsed = parseLocaleNumber(rawNum, allowThousands);
-    if (parsed === null || parsed <= 0) continue;
-    const canonical = canonicalQuantity(parsed, rawUnit);
-    if (canonical) keys.push({ kind: 'mass_vol', dimension: canonical.dimension, amount: canonical.value });
-  }
-  const withoutMassRates = withoutPerItemWeights.replace(massVolRatePattern, ' ');
-  for (const match of withoutMassRates.matchAll(perServingRatePattern)) {
-    const rawAmount = match[1];
-    const rawNoun = match[2];
-    const amount = rawAmount ? parseLocaleNumber(rawAmount, false) : 1;
-    if (amount === null || amount <= 0) continue;
-    keys.push({ kind: 'serving', amount, ...(rawNoun ? { noun: rawNoun.toLowerCase() } : {}) });
-  }
-  return uniqueColumnKeys(keys);
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-}
-
-function rateNounPatternSource(nouns: readonly string[]): string | null {
-  const parts = nouns
-    .map(n => n.trim().toLowerCase())
-    .filter(n => n.length >= 2)
-    .map(n => {
-      const stem = n.length >= 4 && n.endsWith('s') ? n.slice(0, -1) : n;
-      return n.length >= 3 ? `${escapeRegExp(stem)}[\\p{L}]{0,3}` : escapeRegExp(n);
-    });
-  return parts.length > 0 ? `(?:${parts.join('|')})` : null;
-}
-
-function stripRateUnitDescriptors(text: string, nouns: readonly string[]): string {
-  const nounPattern = rateNounPatternSource(nouns);
-  if (!nounPattern) return text;
-  const descriptor = new RegExp(
-    `${num}\\s*(?:${massVolUnitSource})(?=\\s+(?:[\\p{L}-]+\\s+){0,2}${nounPattern}(?=$|[^\\p{L}]))`,
-    'giu',
-  );
-  return text.replace(descriptor, ' ');
-}
-
-function hasSingularRateNoun(text: string, nouns: readonly string[]): boolean {
-  if (nouns.length === 0) return false;
-  const withoutRates = stripRateDenominatorsAndMacros(text).replace(perServingRatePattern, ' ');
-  return nouns.some(noun => new RegExp(`(?<![\\p{L}])${escapeRegExp(noun)}(?![\\p{L}])`, 'iu').test(withoutRates));
-}
+  | { readonly kind: 'mass_vol'; readonly dimension: MassDimension; readonly amount: number }
+  | { readonly kind: 'serving'; readonly amount: number; readonly noun?: string };
 
 interface EnergyMention {
   readonly value: number;
   readonly unit: 'kcal' | 'kj';
 }
 
-function extractEnergies(text: string): EnergyMention[] {
-  const results: EnergyMention[] = [];
-  const pattern = new RegExp(`${num}\\s*(${energyUnitSource})\\b`, 'giu');
-  for (const match of text.matchAll(pattern)) {
-    const value = parseLocaleNumber(match[1]!, true);
-    if (value === null) continue;
-    const unit = /^kj|kilojoule/iu.test(match[2]!) ? 'kj' : 'kcal';
-    results.push({ value, unit });
-  }
-  return results;
+interface MassVolEvidence {
+  readonly dimension: MassDimension;
+  readonly value: number;
+  readonly perItem: boolean;
+  readonly explicitCount?: number;
+  readonly describedPackage?: boolean;
 }
 
-function extractMacros(text: string, field: MacroField): number[] {
-  const names = macroKeywords[field];
-  const values: number[] = [];
-  const named = new RegExp(`(?:^|[^\\p{L}])(?:${names})\\s*[:=]?\\s*${num}\\s*(?:g|grams?|gram)(?=$|[^\\p{L}])`, 'giu');
-  const measured = new RegExp(`${num}\\s*(?:g|grams?|gram)\\s+(?:of\\s+)?(?:${names})(?=$|[^\\p{L}])`, 'giu');
-  for (const match of [...text.matchAll(named), ...text.matchAll(measured)]) {
-    const value = parseLocaleNumber(match[1]!, true);
-    if (value !== null) values.push(value);
+type PhotoPortionEvidence =
+  | { readonly kind: 'mass_vol'; readonly dimension: MassDimension; readonly total: number; readonly perItemValue?: number; readonly itemCount?: number; readonly describedPackage?: boolean }
+  | { readonly kind: 'serving'; readonly count: number }
+  | { readonly kind: 'package'; readonly count: number }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'conflict' };
+
+export type PhotoLabelMatch = 'matched' | 'missing_portion' | 'mismatch';
+
+const kjPerKcal = 4.184;
+const num = String.raw`\d+(?:[.,]\d+)*`;
+const massUnit = String.raw`(?:grams?|gram|g|kg|ml|cl|dl|liters?|litres?|l)`;
+const energyUnit = String.raw`(?:kcal|calories|cal|kj|kilojoules?)`;
+const macroNounLookahead = String.raw`(?!\s+(?:of\s+)?(?:protein|prot|carbohydrates?|carbs?|kulhydrater?|kulhydrat|fat|fedt|fib(?:er|re)s?|kostfibr(?:er|e)|fibrer|sugar|sugars|sukker|salt|sodium|natrium)\b)`;
+
+export const energyTextPattern = new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${energyUnit}(?![\\p{L}\\d])`, 'iu');
+
+const vaguePortionPattern = /\b(?:a\s+(?:bit|little|splash|dash|handful|pinch|few|couple)|some\s+of|lidt|en\s+smule|et\s+par|noget\s+af)\b/iu;
+
+// Positive Danish context only: never default-infer Danish "to" (= 2) in English text.
+const danishContextPattern = /[æøåÆØÅ]|\b(?:jeg|fik|spiste|drak|hver|stk\.?|pr\.|på|til|og|en|et|halv|halvt|halve|halvanden|kvart|hele|kalorier|portioner|bøtte(?:n|r)?|pakke(?:n|r)?|flaske(?:n|r)?|dåse(?:n|r)?|pose(?:n|r)?|bæger|bægre|kasse(?:n|r)?|stykker|yoghurter|barer|morgenmad|frokost|aftensmad|mellemmåltid|idag|igår|faktisk|tilføj)\b/iu;
+
+const servingRateWord = String.raw`(?:servings?|portioner|portions?|bars?|barer|cans?|dåser?|bottles?|flasker?|tubs?|bøtter?|packs?|packages?|pakker?|boxes?|kasser?|bags?|poser?|pieces?|stykker?|scoops?|biscuits?|cookies?|gummies?|gummy|yoghurter|yoghurts?|yogurts?|eggs?|æg|slices?|skiver?|cups?|bægre|bæger|units?|stk\.?)`;
+
+// Slash rate matches after whitespace or energy/gram units; excludes numeric fractions ("1/2 bar"), "w/", and "sweet/salty".
+const ratePrefix = String.raw`(?:\b(?:per|pr\.?)\s+|(?:\s+|(?<=\b(?:kcal|calories|cal|kj|kilojoules?)|\d\s*g))\/\s*)`;
+
+const rateMassPattern = new RegExp(
+  `${ratePrefix}(${num})\\s*(${massUnit})(?![\\p{L}\\d])${macroNounLookahead}`,
+  'giu',
+);
+const leadingRateMassPattern = new RegExp(
+  `(?<![\\p{L}\\d.,])(${num})\\s*(${massUnit})\\s+(?:is|has|contains|er|har|indeholder|:|=)\\s+${num}\\s*${energyUnit}(?![\\p{L}\\d])`,
+  'giu',
+);
+const rateServingCountedPattern = new RegExp(
+  `${ratePrefix}(${num})\\s*(${servingRateWord})(?![\\p{L}\\d])`,
+  'giu',
+);
+const rateServingSingularPattern = new RegExp(
+  `(?:${ratePrefix}(${servingRateWord})|\\b(?:each|apiece|a\\s+piece|hver|pr\\.?\\s*stk\\.?|stykket))(?![\\p{L}\\d])`,
+  'giu',
+);
+// Keep "each"/"hver" intact so per-item weights like "150 g each" stay distinguishable from total mass.
+const rateWordToStrip = [
+  new RegExp(`${ratePrefix}${num}\\s*${massUnit}(?![\\p{L}\\d])${macroNounLookahead}`, 'giu'),
+  new RegExp(`${ratePrefix}${num}\\s*${servingRateWord}(?![\\p{L}\\d])`, 'giu'),
+  new RegExp(`${ratePrefix}${servingRateWord}(?![\\p{L}\\d])`, 'giu'),
+  new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${massUnit}(?=\\s+(?:is|has|contains|er|har|indeholder|:|=)\\s+${num}\\s*${energyUnit})`, 'giu'),
+];
+
+function macroRegex(names: string): RegExp {
+  return new RegExp(
+    `(?:(?<![\\p{L}\\d.,])(${num})\\s*(?:g|grams?|gram)\\s*(?:of\\s+)?(?:${names})\\b|\\b(?:${names})\\s*[:=]?\\s*(${num})\\s*(?:g|grams?|gram)?(?![\\p{L}\\d]))`,
+    'giu',
+  );
+}
+
+const macroPatterns: ReadonlyArray<readonly [keyof Omit<LabelNutrients, 'energyKcal'>, RegExp]> = [
+  ['proteinGrams', macroRegex('protein|prot')],
+  ['carbohydratesGrams', macroRegex('carbohydrates?|carbs?|kulhydrater?|kulhydrat')],
+  ['fatGrams', macroRegex('fat|fedt')],
+  ['fiberGrams', macroRegex('fib(?:er|re)s?|kostfibr(?:er|e)|fibrer')],
+];
+
+const otherNutrientMassPattern = new RegExp(
+  `(?<![\\p{L}\\d])${num}\\s*(?:g|grams?|gram|mg|µg|ug|mcg)\\s*(?:of\\s+)?(?:sugar|sugars|sukker|sukkerarter|salt|sodium|natrium|saturated|mættede|iron|jern|calcium|kalcium|vitamin\\s*[a-z0-9]*)\\b|\\b(?:sugar|sugars|sukker|sukkerarter|salt|sodium|natrium|saturated|mættede|iron|jern|calcium|kalcium)\\s*[:=]?\\s*${num}\\s*(?:g|grams?|gram|mg)?(?![\\p{L}\\d])`,
+  'giu',
+);
+
+const packageNoun = String.raw`(?:tubs?|bøtter?|bøtten|bottles?|flasker?|flasken|packs?|packages?|pakker?|pakken|boxes?|kasser?|kassen|cans?|dåser?|dåsen|bags?|poser?|posen|cartons?|kartoner?|kartonen|jars?|glas|containers?|beholdere?|bægre|bæger(?:et)?)`;
+const servingNoun = String.raw`(?:servings?|portioner|portions?)`;
+
+const wholePackPattern = new RegExp(
+  `(?:\\b(?:the\\s+)?(?:whole|entire|full|hele)\\s+(?:${packageNoun}|thing|one|it|this|that|det|den)\\b|\\b(?:en\\s+hel|et\\s+helt)\\s+${packageNoun}\\b|\\ball\\s+of\\s+(?:it|this|that|the\\s+${packageNoun})\\b|\\balt\\s+i\\s+${packageNoun}\\b|\\b(?:finished|tømte)\\s+(?:it|this|that|the\\s+${packageNoun}|${packageNoun})\\b)`,
+  'iu',
+);
+
+const cardinalWords: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
+  tre: 3, fire: 4, fem: 5, seks: 6, syv: 7, otte: 8, ni: 9, ti: 10, elleve: 11, tolv: 12,
+};
+
+const spokenCompounds: ReadonlyArray<readonly [RegExp, number]> = [
+  [/\b(?:one\s+and\s+a\s+half|en\s+og\s+en\s+halv|et\s+og\s+et\s+halvt|halvanden)\b/giu, 1.5],
+  [/\b(?:two\s+and\s+a\s+half|to\s+og\s+en\s+halv|to\s+og\s+et\s+halvt)\b/giu, 2.5],
+  [/\b(?:three\s+and\s+a\s+half|tre\s+og\s+en\s+halv|tre\s+og\s+et\s+halvt)\b/giu, 3.5],
+  [/\b(?:three\s+(?:quarters?|fourths?)|tre\s+kvart(?:er)?)\b/giu, 0.75],
+  [/\b(?:two\s+thirds?|to\s+tredjedele)\b/giu, 2 / 3],
+  [/\b(?:(?:one|a)\s+third|(?:en|et)\s+tredjedel)\b/giu, 1 / 3],
+  [/\b(?:(?:one|a)\s+quarter|quarter(?:\s+of(?:\s+(?:a|an|the|this|that))?)?|(?:en|et)\s+kvart|kvart)\b/giu, 0.25],
+  [/\b(?:(?:a|en|et)\s+hal[vf]t?|hal[vf]t?(?:\s+(?:of\s+)?(?:a|an|the|this|that))?|halvdelen(?:\s+af)?)\b/giu, 0.5],
+];
+
+const spokenFractionPrefix = String.raw`(?:one\s+and\s+a\s+half|en\s+og\s+en\s+halv|et\s+og\s+et\s+halvt|halvanden|two\s+and\s+a\s+half|to\s+og\s+en\s+halv|to\s+og\s+et\s+halvt|three\s+and\s+a\s+half|tre\s+og\s+en\s+halv|tre\s+og\s+et\s+halvt|three\s+(?:quarters?|fourths?)|tre\s+kvart(?:er)?|two\s+thirds?|to\s+tredjedele|(?:one|a)\s+third|(?:en|et)\s+tredjedel|(?:one|a)\s+quarter|quarter\s+of(?:\s+(?:a|an|the|this|that))?|(?:en|et)\s+kvart|(?:a|en|et)?\s*hal[vf]t?(?:\s+of)?(?:\s+(?:a|an|the|this|that))?|halvdelen\s+af)`;
+const cardinalToken = String.raw`(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv)`;
+const numericFractionToken = String.raw`(?:\d+\s+\d+\s*\/\s*\d+|\d+\s*\/\s*\d+|${num})`;
+
+const vagueContainerAfterPattern = /^\s+(bowls?|spoons?|spoonfuls?|tablespoons?|teaspoons?|tbsp|tsp|plates?|mugs?|glasses?|handfuls?|bites?|sips?|skåle?|skefulde?|skeer?)\b/iu;
+const genericDemonstrativeAfterPattern = /^\s+(?:of\s+(?:these|those|them)|af\s+dem)\b/iu;
+
+function isVagueCountAfter(after: string, rateStems: ReadonlySet<string>): boolean {
+  const container = vagueContainerAfterPattern.exec(after);
+  if (container && !rateStems.has(stemNoun(container[1]!))) return true;
+  if (genericDemonstrativeAfterPattern.test(after) &&
+      (rateStems.has('serving') || rateStems.has('portion'))) return true;
+  return false;
+}
+const nonCountPrefixPattern = /\b(?:at|kl\.?|klokken|meal|måltid|day|dag|item|nr\.?|no\.?|type|vitamin|vit\.?|b|d|k)\s*$/iu;
+const nonCountSuffixPattern = /^\s*(?::\d{2}\b|(?:am|pm|o'clock)\b|(?:kcal|calories|cal|kj|kilojoules?|mg|µg|ug|mcg|g|grams?|gram|kg|ml|cl|dl|l|liters?|litres?|%|kr\.?|dkk|eur|usd)\b)/iu;
+const packageSizeAfterPattern = new RegExp(`^\\s+${packageNoun}\\b`, 'iu');
+
+function normalizeWhitespace(text: string): string {
+  return text.trim().replace(/\s+/gu, ' ');
+}
+
+function hasDanishContext(text: string): boolean {
+  return danishContextPattern.test(text);
+}
+
+export function hasUncertainPortion(text: string): boolean {
+  return describesEstimate(text) || vaguePortionPattern.test(text);
+}
+
+function parseLocaleNumber(raw: string, allowGrouping: boolean): number | null {
+  const cleaned = raw.trim();
+  if (!/^\d+(?:[.,]\d+)*$/u.test(cleaned)) return null;
+  const separators = cleaned.match(/[.,]/gu);
+  if (!separators) {
+    const value = Number(cleaned);
+    return Number.isFinite(value) ? value : null;
   }
-  return values;
+  if (separators.length === 1) {
+    if (allowGrouping && /^[1-9]\d{0,2}[.,]\d{3}$/u.test(cleaned)) {
+      const grouped = Number(cleaned.replace(/[.,]/gu, ''));
+      return Number.isFinite(grouped) ? grouped : null;
+    }
+    const value = Number(cleaned.replace(',', '.'));
+    return Number.isFinite(value) ? value : null;
+  }
+  if (/^[1-9]\d{0,2}(?:\.\d{3})+(?:,\d+)?$/u.test(cleaned)) {
+    const value = Number(cleaned.replace(/\./gu, '').replace(',', '.'));
+    return Number.isFinite(value) ? value : null;
+  }
+  if (/^[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$/u.test(cleaned)) {
+    const value = Number(cleaned.replace(/,/gu, ''));
+    return Number.isFinite(value) ? value : null;
+  }
+  return null;
+}
+
+function parseExplicitCountToken(raw: string, allowDanishTo: boolean): number | null {
+  const normalized = normalizeWhitespace(raw).toLowerCase();
+  if (!normalized) return null;
+  for (const [pattern, value] of spokenCompounds) {
+    pattern.lastIndex = 0;
+    const match = pattern.exec(normalized);
+    if (match && match[0] === normalized) return value;
+  }
+  const mixed = /^(\d+)\s+(\d+)\s*\/\s*(\d+)$/u.exec(normalized);
+  if (mixed) {
+    const denom = Number(mixed[3]);
+    return denom > 0 ? Number(mixed[1]) + Number(mixed[2]) / denom : null;
+  }
+  const frac = /^(\d+)\s*\/\s*(\d+)$/u.exec(normalized);
+  if (frac) {
+    const denom = Number(frac[2]);
+    return denom > 0 ? Number(frac[1]) / denom : null;
+  }
+  if (normalized === 'to') return allowDanishTo ? 2 : null;
+  if (Object.hasOwn(cardinalWords, normalized)) return cardinalWords[normalized]!;
+  return parseLocaleNumber(normalized, false);
+}
+
+function canonicalQuantity(quantity: number, unit: string): { readonly dimension: MassDimension; readonly value: number } | null {
+  if (!Number.isFinite(quantity) || quantity <= 0) return null;
+  switch (unit.toLowerCase()) {
+    case 'g': case 'gram': case 'grams': return { dimension: 'g', value: quantity };
+    case 'kg': return { dimension: 'g', value: quantity * 1000 };
+    case 'ml': return { dimension: 'ml', value: quantity };
+    case 'cl': return { dimension: 'ml', value: quantity * 10 };
+    case 'dl': return { dimension: 'ml', value: quantity * 100 };
+    case 'l': case 'liter': case 'liters': case 'litre': case 'litres': return { dimension: 'ml', value: quantity * 1000 };
+    default: return null;
+  }
+}
+
+function approx(a: number, b: number, tolerance = 0.005): boolean {
+  return Math.abs(a - b) <= tolerance;
+}
+
+function stemNoun(raw: string): string {
+  const lower = raw.toLowerCase().replace(/\.$/u, '');
+  if (lower.endsWith('ies') && lower.length > 4) return `${lower.slice(0, -3)}y`;
+  if (lower.endsWith('er') && lower.length > 4 && !lower.endsWith('liter')) return lower.slice(0, -2);
+  if (lower.endsWith('s') && lower.length > 3) return lower.slice(0, -1);
+  return lower;
+}
+
+function sameColumnKey(a: ColumnKey, b: ColumnKey): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'mass_vol' && b.kind === 'mass_vol') return a.dimension === b.dimension && approx(a.amount, b.amount, 0.01);
+  return approx(a.amount, b.amount, 0.01);
+}
+
+function extractColumnKeys(text: string): { readonly key: ColumnKey; readonly start: number; readonly end: number; readonly leading: boolean }[] {
+  const found: { readonly key: ColumnKey; readonly start: number; readonly end: number; readonly leading: boolean }[] = [];
+  const add = (key: ColumnKey, start: number, end: number, leading: boolean) => {
+    if (!found.some(entry => start < entry.end && end > entry.start)) found.push({ key, start, end, leading });
+  };
+  for (const match of text.matchAll(rateMassPattern)) {
+    const qty = parseLocaleNumber(match[1]!, false);
+    const canon = qty === null ? null : canonicalQuantity(qty, match[2]!);
+    if (canon) add({ kind: 'mass_vol', dimension: canon.dimension, amount: canon.value }, match.index!, match.index! + match[0].length, false);
+  }
+  for (const match of text.matchAll(leadingRateMassPattern)) {
+    const qty = parseLocaleNumber(match[1]!, false);
+    const canon = qty === null ? null : canonicalQuantity(qty, match[2]!);
+    if (canon) add({ kind: 'mass_vol', dimension: canon.dimension, amount: canon.value }, match.index!, match.index! + match[0].length, true);
+  }
+  for (const match of text.matchAll(rateServingCountedPattern)) {
+    const qty = parseLocaleNumber(match[1]!, false);
+    if (qty !== null && qty > 0) {
+      add({ kind: 'serving', amount: qty, noun: match[2]!.toLowerCase() }, match.index!, match.index! + match[0].length, false);
+    }
+  }
+  for (const match of text.matchAll(rateServingSingularPattern)) {
+    add({ kind: 'serving', amount: 1, ...(match[1] ? { noun: match[1].toLowerCase() } : {}) }, match.index!, match.index! + match[0].length, false);
+  }
+  return found.sort((a, b) => a.start - b.start);
+}
+
+function splitLabelClauses(text: string): string[] {
+  const out: string[] = [];
+  const parenPattern = /\(([^()]*)\)/gu;
+  let last = 0;
+  for (const match of text.matchAll(parenPattern)) {
+    const before = text.slice(last, match.index!).trim();
+    if (before) out.push(...before.split(/[;|\n]+/u).map(part => part.trim()).filter(Boolean));
+    const inside = match[1]!.trim();
+    if (inside) out.push(inside);
+    last = match.index! + match[0].length;
+  }
+  const rest = text.slice(last).trim();
+  if (rest) out.push(...rest.split(/[;|\n]+/u).map(part => part.trim()).filter(Boolean));
+  return out.length ? out : [text];
+}
+
+function columnEvidenceText(text: string, target: ColumnKey): string {
+  const spans: string[] = [];
+  for (const clause of splitLabelClauses(text)) {
+    const cols = extractColumnKeys(clause);
+    for (let i = 0; i < cols.length; i += 1) {
+      const col = cols[i]!;
+      if (!sameColumnKey(col.key, target)) continue;
+      const span = col.leading
+        ? clause.slice(col.start, i + 1 < cols.length ? cols[i + 1]!.start : clause.length)
+        : clause.slice(i === 0 ? 0 : cols[i - 1]!.end, col.end);
+      if (span.trim()) spans.push(span.trim());
+    }
+  }
+  return spans.length > 0 ? spans.join(' ') : text;
+}
+
+function extractEnergies(text: string): EnergyMention[] {
+  const pattern = new RegExp(`(?<![\\p{L}\\d.,])(${num})\\s*(${energyUnit})(?![\\p{L}\\d])`, 'giu');
+  const out: EnergyMention[] = [];
+  for (const match of text.matchAll(pattern)) {
+    const rawUnit = match[2]!.toLowerCase();
+    const unit: 'kcal' | 'kj' = rawUnit.startsWith('kj') || rawUnit.startsWith('kilojoule') ? 'kj' : 'kcal';
+    const value = parseLocaleNumber(match[1]!, true);
+    if (value !== null) out.push({ value, unit });
+  }
+  return out;
+}
+
+function extractMacros(text: string): Record<keyof Omit<LabelNutrients, 'energyKcal'>, number[]> {
+  const result: Record<keyof Omit<LabelNutrients, 'energyKcal'>, number[]> = {
+    proteinGrams: [], carbohydratesGrams: [], fatGrams: [], fiberGrams: [],
+  };
+  for (const [key, pattern] of macroPatterns) {
+    for (const match of text.matchAll(pattern)) {
+      const value = parseLocaleNumber(match[1] ?? match[2]!, false);
+      if (value !== null) result[key].push(value);
+    }
+  }
+  return result;
 }
 
 function stripRateDenominatorsAndMacros(text: string): string {
-  const macroNamed = new RegExp(`(?:^|[^\\p{L}])(?:${allMacroNames})\\s*[:=]?\\s*\\d+(?:[.,]\\d+)*\\s*(?:g|grams?|gram)(?=$|[^\\p{L}])`, 'giu');
-  const macroMeasured = new RegExp(`(?<![\\d.,-])\\d+(?:[.,]\\d+)*\\s*(?:g|grams?|gram)\\s+(?:of\\s+)?(?:${allMacroNames})(?=$|[^\\p{L}])`, 'giu');
-  return text.replace(massVolRatePattern, ' ').replace(macroNamed, ' ').replace(macroMeasured, ' ');
+  let cleaned = text;
+  for (const pattern of rateWordToStrip) cleaned = cleaned.replace(pattern, ' ');
+  for (const [, pattern] of macroPatterns) cleaned = cleaned.replace(pattern, ' ');
+  cleaned = cleaned.replace(otherNutrientMassPattern, ' ');
+  return cleaned;
 }
 
-interface ConsumedMassVol {
-  readonly dimension: 'g' | 'ml';
-  readonly value: number;
-  readonly perItem: boolean;
-  readonly explicitCount?: number | undefined;
-}
+function extractPositiveMassVol(nonRateText: string): MassVolEvidence[] {
+  const found: MassVolEvidence[] = [];
+  const used: Array<readonly [number, number]> = [];
+  const overlaps = (start: number, end: number) => used.some(([a, b]) => start < b && end > a);
 
-function extractConsumedQuantities(text: string): ConsumedMassVol[] {
-  let cleaned = stripRateDenominatorsAndMacros(text);
-  const results: ConsumedMassVol[] = [];
-
-  cleaned = cleaned.replace(multipliedMassVolPattern, (_, rawCount: string, rawQty: string, rawUnit: string) => {
-    const count = parseLocaleNumber(rawCount, false);
-    const allowThousands = /^g(?:ram)?s?$|^ml$|^millilit/iu.test(rawUnit);
-    const qty = parseLocaleNumber(rawQty, allowThousands);
-    if (count !== null && count > 0 && qty !== null && qty > 0) {
-      const canonical = canonicalQuantity(qty, rawUnit);
-      if (canonical) results.push({ ...canonical, perItem: true, explicitCount: count });
+  const multiplied = new RegExp(`(?<![\\p{L}\\d])(${num})\\s*[x×]\\s*(${num})\\s*(${massUnit})(?![\\p{L}\\d])`, 'giu');
+  for (const match of nonRateText.matchAll(multiplied)) {
+    const count = parseLocaleNumber(match[1]!, false);
+    const qty = parseLocaleNumber(match[2]!, false);
+    const canon = qty === null ? null : canonicalQuantity(qty, match[3]!);
+    if (count !== null && count > 0 && canon) {
+      used.push([match.index!, match.index! + match[0].length]);
+      found.push({ dimension: canon.dimension, value: canon.value, perItem: true, explicitCount: count });
     }
-    return ' ';
-  });
-
-  cleaned = cleaned.replace(perItemMassVolPattern, (_, rawQty: string, rawUnit: string) => {
-    const allowThousands = /^g(?:ram)?s?$|^ml$|^millilit/iu.test(rawUnit);
-    const qty = parseLocaleNumber(rawQty, allowThousands);
-    if (qty !== null && qty > 0) {
-      const canonical = canonicalQuantity(qty, rawUnit);
-      if (canonical) results.push({ ...canonical, perItem: true });
-    }
-    return ' ';
-  });
-
-  const pattern = new RegExp(`${num}\\s*(${massVolUnitSource})(?=$|[^\\p{L}])`, 'giu');
-  for (const match of cleaned.matchAll(pattern)) {
-    const unit = match[2]!.toLowerCase();
-    const allowThousands = unit === 'g' || unit === 'gram' || unit === 'grams' || unit === 'ml' || unit.startsWith('millilit');
-    const parsed = parseLocaleNumber(match[1]!, allowThousands);
-    if (parsed === null || parsed <= 0) continue;
-    const canonical = canonicalQuantity(parsed, unit);
-    if (canonical) results.push({ ...canonical, perItem: false });
   }
-  return results;
+
+  const perItem = new RegExp(`(?<![\\p{L}\\d])(${num})\\s*(${massUnit})\\s+(?:each|hver|apiece|a\\s+piece|stk\\.?|stykket)(?![\\p{L}\\d])`, 'giu');
+  for (const match of nonRateText.matchAll(perItem)) {
+    if (overlaps(match.index!, match.index! + match[0].length)) continue;
+    const qty = parseLocaleNumber(match[1]!, false);
+    const canon = qty === null ? null : canonicalQuantity(qty, match[2]!);
+    if (canon) {
+      used.push([match.index!, match.index! + match[0].length]);
+      found.push({ dimension: canon.dimension, value: canon.value, perItem: true });
+    }
+  }
+
+  const direct = new RegExp(`(?<![\\p{L}\\d.,])(${num})\\s*(${massUnit})(?![\\p{L}\\d])`, 'giu');
+  for (const match of nonRateText.matchAll(direct)) {
+    const start = match.index!;
+    const end = start + match[0].length;
+    if (overlaps(start, end)) continue;
+    const before = nonRateText.slice(Math.max(0, start - 8), start);
+    const after = nonRateText.slice(end, Math.min(nonRateText.length, end + 20));
+    const describedPackage = /\b(?:a|an|en|et)\s+$/iu.test(before) && packageSizeAfterPattern.test(after);
+    const qty = parseLocaleNumber(match[1]!, false);
+    const canon = qty === null ? null : canonicalQuantity(qty, match[2]!);
+    if (canon) {
+      used.push([start, end]);
+      found.push({ dimension: canon.dimension, value: canon.value, perItem: false, ...(describedPackage ? { describedPackage: true } : {}) });
+    }
+  }
+  return found;
 }
 
-function stripNonCountNoise(text: string): string {
-  const unitQuantities = new RegExp(
-    `${num}\\s*(?:${energyUnitSource}|${massVolUnitSource}|mg|milligrams?|µg|ug|mcg|micrograms?|iu|ie|mmol|oz|lb|lbs|%|kr\\.?|dkk|usd|eur)(?=$|[^\\p{L}])`,
+function extractPositiveItemCounts(
+  nonRateText: string,
+  allowDanishTo: boolean,
+  rateNouns: readonly string[] = [],
+  singleUnitRateNoun = false,
+): number[] {
+  const counts: number[] = [];
+  const used: Array<readonly [number, number]> = [];
+  const overlaps = (start: number, end: number) => used.some(([a, b]) => start < b && end > a);
+  const push = (value: number, start: number, end: number) => {
+    if (Number.isFinite(value) && value > 0 && !overlaps(start, end)) {
+      used.push([start, end]);
+      counts.push(value);
+    }
+  };
+
+  const stems = new Set(rateNouns.map(stemNoun));
+
+  for (const [pattern, value] of spokenCompounds) {
+    pattern.lastIndex = 0;
+    for (const match of nonRateText.matchAll(pattern)) {
+      const after = nonRateText.slice(match.index! + match[0].length, Math.min(nonRateText.length, match.index! + match[0].length + 24));
+      if (isVagueCountAfter(after, stems)) continue;
+      push(value, match.index!, match.index! + match[0].length);
+    }
+  }
+
+  const numericPattern = new RegExp(`(?<![\\p{L}\\d.,/-])(${numericFractionToken})(?![\\p{L}\\d.,/-])`, 'gu');
+  for (const match of nonRateText.matchAll(numericPattern)) {
+    const start = match.index!;
+    const end = start + match[0].length;
+    if (overlaps(start, end)) continue;
+    const before = nonRateText.slice(Math.max(0, start - 20), start);
+    const after = nonRateText.slice(end, Math.min(nonRateText.length, end + 24));
+    if (/#\s*$/u.test(before) || nonCountPrefixPattern.test(before) || nonCountSuffixPattern.test(after)) continue;
+    if (isVagueCountAfter(after, stems)) continue;
+    if (/^\s*-\d{2}-\d{2}\b/u.test(after) || /\b\d{4}-\d{2}-$/u.test(before)) continue;
+    const value = parseExplicitCountToken(match[1]!, allowDanishTo);
+    if (value !== null) push(value, start, end);
+  }
+
+  const cardinalPattern = new RegExp(`\\b(${cardinalToken})\\b`, 'giu');
+  for (const match of nonRateText.matchAll(cardinalPattern)) {
+    const start = match.index!;
+    const end = start + match[0].length;
+    if (overlaps(start, end)) continue;
+    const after = nonRateText.slice(end, Math.min(nonRateText.length, end + 24));
+    if (isVagueCountAfter(after, stems)) continue;
+    const value = parseExplicitCountToken(match[1]!, allowDanishTo);
+    if (value !== null) push(value, start, end);
+  }
+
+  if (counts.length === 0 && rateNouns.length > 0) {
+    const articleWindow = /\b(?:a|an|en|et)\s+([\p{L}\d-]+(?:\s+[\p{L}\d-]+){0,3})/giu;
+    for (const match of nonRateText.matchAll(articleWindow)) {
+      const before = nonRateText.slice(Math.max(0, match.index! - 12), match.index!);
+      if (/\b(?:for|as|til|som)\s*$/iu.test(before)) continue;
+      if (match[1]!.split(/\s+/u).some(word => stems.has(stemNoun(word)))) {
+        push(1, match.index!, match.index! + match[0].length);
+      }
+    }
+    if (counts.length === 0 && singleUnitRateNoun) {
+      const sizedSingle = new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${massUnit}\\s+([\\p{L}]+)\\b`, 'giu');
+      for (const match of nonRateText.matchAll(sizedSingle)) {
+        if (stems.has(stemNoun(match[1]!))) push(1, match.index!, match.index! + match[0].length);
+      }
+    }
+  }
+  return counts;
+}
+
+function extractExplicitServingPhrase(text: string, allowDanishTo: boolean): number[] {
+  const out: number[] = [];
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\d])(${spokenFractionPrefix}|${numericFractionToken}|${cardinalToken}|a|an|en|et)\\s+${servingNoun}\\b`,
     'giu',
   );
-  return stripRateDenominatorsAndMacros(text)
-    .replace(multipliedMassVolPattern, (_, count: string) => ` ${count} `)
-    .replace(perItemMassVolPattern, ' ')
-    .replace(perServingRatePattern, ' ')
-    .replace(/\b(?:for|as|til|som)\s+(?:a|an|en|et)\s+(?:quick\s+|small\s+|little\s+)?(?:snack|meal|breakfast|lunch|dinner|mellemmåltid|måltid)\b/giu, ' ')
-    .replace(/\b\d{4}-\d{2}-\d{2}\b/gu, ' ')
-    .replace(/\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b/gu, ' ')
-    .replace(/\b(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[ap]\.?m\.?)?\b/giu, ' ')
-    .replace(/\b(?:1[0-2]|0?[1-9])\s*[ap]\.?m\.?\b/giu, ' ')
-    .replace(/\b(?:kl\.?|klokken)\s*(?:(?:[01]?\d|2[0-3])(?:[:.][0-5]\d)?|et|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv)\b/giu, ' ')
-    .replace(/\bat\s+(?:(?:[01]?\d|2[0-3])(?:[:.][0-5]\d)?(?:\s*o['’]?clock)?|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s*o['’]?clock)?)\b/giu, ' ')
-    .replace(/\b\d{1,2}\s*o['’]?clock\b/giu, ' ')
-    .replace(unitQuantities, ' ')
-    .replace(/(?:#\s*\d+|\b(?:meal|måltid|day|dag|item|nr\.?|no\.?|step|option|part|del)\s+\d+)\b/giu, ' ');
-}
-
-function extractServingCounts(text: string): number[] {
-  let cleaned = stripNonCountNoise(text);
-  const explicit: number[] = [];
-
-  const spokenFractions: readonly [RegExp, number][] = [
-    [/\b(?:one\s+and\s+a\s+half|en\s+og\s+en\s+halv|et\s+og\s+et\s+halvt|halvanden)\b/giu, 1.5],
-    [/\b(?:two\s+and\s+a\s+half|to\s+og\s+en\s+halv|to\s+og\s+et\s+halvt)\b/giu, 2.5],
-    [/\b(?:three\s+and\s+a\s+half|tre\s+og\s+en\s+halv|tre\s+og\s+et\s+halvt)\b/giu, 3.5],
-    [/\b(?:three|tre)\s+(?:quarters?|fourths?|kvart(?:er)?)(?:\s+of\s+(?:a|an|the))?\b/giu, 0.75],
-    [/\b(?:one|a|en|et)\s+(?:quarter|fourth|kvart)(?:\s+of\s+(?:a|an|the))?\b/giu, 0.25],
-    [/\b(?:quarter|kvart)\s+(?:of\s+(?:a|an|the)|a|an|en|et)\b/giu, 0.25],
-    [/\b(?:quarter|kvart)\b/giu, 0.25],
-    [/\b(?:a\s+half|half\s+(?:of\s+)?(?:a|an|the)|en\s+halv|et\s+halvt|half|halv|halvt)\b/giu, 0.5],
-    [/\b(?:two|to)\s+thirds?(?:\s+of\s+(?:a|an|the))?\b/giu, 2 / 3],
-    [/\b(?:one|a)\s+third(?:\s+of\s+(?:a|an|the))?\b/giu, 1 / 3],
-  ];
-  for (const [pattern, value] of spokenFractions) {
-    cleaned = cleaned.replace(pattern, () => { explicit.push(value); return ' '; });
-  }
-
-  // Mixed numbers like "1 1/2" before standalone fractions and integers; never match inside codes like "D3".
-  cleaned = cleaned.replace(/(?<![\p{L}\d.,/-])(\d+)\s+(\d+)\s*\/\s*(\d+)(?![\p{L}\d.,/-])/gu, (_, whole: string, a: string, b: string) => {
-    const den = Number(b);
-    if (den > 0) explicit.push(Number(whole) + Number(a) / den);
-    return ' ';
-  });
-  cleaned = cleaned.replace(/(?<![\p{L}\d.,/-])(\d+)\s*\/\s*(\d+)(?![\p{L}\d.,/-])/gu, (_, a: string, b: string) => {
-    const den = Number(b);
-    if (den > 0) explicit.push(Number(a) / den);
-    return ' ';
-  });
-  cleaned = cleaned.replace(/(?<![\p{L}\d.,/-])(\d+(?:[.,]\d+)*)(?:\s*[x×])?(?![\p{L}\d.,/-])/giu, (_, raw: string) => {
-    const value = parseLocaleNumber(raw, false);
-    if (value !== null && value > 0) explicit.push(value);
-    return ' ';
-  });
-
-  const allowDanishTo = danishCuePattern.test(text) || !englishCuePattern.test(text);
-  const words = cleaned.toLowerCase().match(/[\p{L}]+/gu) ?? [];
-  let hasSingleArticle = false;
-  for (let i = 0; i < words.length; i += 1) {
-    const word = words[i]!;
-    if (word === 'to') {
-      if (allowDanishTo) explicit.push(2);
-      continue;
-    }
-    const cardinal = cardinalWords[word];
-    if (cardinal !== undefined) {
-      explicit.push(cardinal);
-      continue;
-    }
-    if (word === 'a' || word === 'an' || word === 'en' || word === 'et') {
-      hasSingleArticle = true;
-    }
-  }
-
-  return explicit.length > 0 ? explicit : hasSingleArticle ? [1] : [];
-}
-
-/** True when owner text carries an explicit exact portion (mass/volume, serving count, whole pack, or numeric count). */
-export function hasExplicitExactPortion(text: string): boolean {
-  if (!text.trim() || describesEstimate(text)) return false;
-  if (extractConsumedQuantities(text).length > 0) return true;
-  if (explicitWholePackPattern.test(text) || explicitCountedPackagePattern.test(text)) return true;
-  if (explicitServingWordPattern.test(text) && extractServingCounts(text).length > 0) return true;
-  // Require a non-article explicit count (digit, fraction, or cardinal word) rather than a generic "a"/"en".
-  const withoutArticles = stripNonCountNoise(text).replace(/\b(?:a|an|en|et)\b/giu, ' ');
-  return extractServingCounts(withoutArticles).length > 0;
-}
-
-function uniqueWithin(values: readonly number[], tolerance: number): number[] {
-  const distinct: number[] = [];
-  for (const value of values) {
-    if (!distinct.some(existing => Math.abs(existing - value) <= tolerance)) distinct.push(value);
-  }
-  return distinct;
-}
-
-function matchesEnergy(suppliedKcal: number, baseEnergy: number, unit: 'kcal' | 'kj', scale: number): boolean {
-  const expected = unit === 'kj' ? (baseEnergy * scale) / kjPerKcal : baseEnergy * scale;
-  const tolerance = unit === 'kcal' && Math.abs(scale - 1) <= 1e-6 ? 0.05 : Math.max(1, Math.abs(expected) * 0.005);
-  return Math.abs(suppliedKcal - expected) <= tolerance;
-}
-
-function matchesMacro(suppliedGrams: number, baseGrams: number, scale: number): boolean {
-  const expected = baseGrams * scale;
-  const tolerance = Math.abs(scale - 1) <= 1e-6 ? 0.05 : Math.max(0.15, Math.abs(expected) * 0.005);
-  return Math.abs(suppliedGrams - expected) <= tolerance;
-}
-
-function verifyNutrientsAtScale(
-  supplied: LabelNutrients,
-  source: {
-    readonly energy: number;
-    readonly energyUnit: 'kcal' | 'kj';
-    readonly proteinGrams?: number | null | undefined;
-    readonly carbohydratesGrams?: number | null | undefined;
-    readonly fatGrams?: number | null | undefined;
-    readonly fiberGrams?: number | null | undefined;
-  },
-  scale: number,
-): boolean {
-  if (!Number.isFinite(scale) || scale <= 0) return false;
-  if (!matchesEnergy(supplied.energyKcal, source.energy, source.energyUnit, scale)) return false;
-  for (const field of Object.keys(macroKeywords) as MacroField[]) {
-    const val = supplied[field];
-    if (val == null) continue;
-    const baseVal = source[field];
-    if (baseVal == null || !matchesMacro(val, baseVal, scale)) return false;
-  }
-  return true;
-}
-
-function basisColumnKey(basis: LabelBasis): ColumnKey | null {
-  if (basis.kind === 'total') return null;
-  if (basis.kind === 'per_100g') {
-    if (basis.basisQuantity !== undefined || basis.basisUnit !== undefined) return null;
-    return { kind: 'mass_vol', dimension: 'g', amount: 100 };
-  }
-  if (basis.kind === 'per_100ml') {
-    if (basis.basisQuantity !== undefined || basis.basisUnit !== undefined) return null;
-    return { kind: 'mass_vol', dimension: 'ml', amount: 100 };
-  }
-  if (basis.kind === 'per_amount') {
-    if (basis.basisQuantity === undefined || !basis.basisUnit || basis.basisUnit === 'serving') return null;
-    const canonical = canonicalQuantity(basis.basisQuantity, basis.basisUnit);
-    return canonical ? { kind: 'mass_vol', dimension: canonical.dimension, amount: canonical.value } : null;
-  }
-  if (basis.basisUnit !== undefined && basis.basisUnit !== 'serving') return null;
-  const amount = basis.basisQuantity ?? 1;
-  if (!Number.isFinite(amount) || amount <= 0) return null;
-  return { kind: 'serving', amount };
-}
-
-function expandParentheticalColumns(text: string): string[] {
-  if (!text.includes('(')) return [text];
-  const inner: string[] = [];
-  const outer = text.replace(/\(([^()]*)\)/gu, (full, inside: string) => {
-    if (extractColumnKeys(inside).length > 0) {
-      inner.push(inside.trim());
-      return ' ';
-    }
-    return full;
-  });
-  return inner.length > 0 ? [outer, ...inner] : [text];
-}
-
-function splitColumns(text: string): string[] {
-  const expanded = expandParentheticalColumns(text);
-  const out: string[] = [];
-  for (const part of expanded) {
-    for (const segment of part.split(/[;\r\n]+|(?<!\bpr)\.\s+/iu)) {
-      if (extractColumnKeys(segment).length <= 1) {
-        out.push(segment);
-        continue;
-      }
-      for (const piece of segment.split(/,+/u)) {
-        if (extractColumnKeys(piece).length <= 1) out.push(piece);
-        else out.push(...piece.split(/\s+(?:and|og)\s+/iu));
-      }
+  for (const match of text.matchAll(pattern)) {
+    const token = normalizeWhitespace(match[1]!).toLowerCase();
+    if (token === 'a' || token === 'an' || token === 'en' || token === 'et') {
+      out.push(1);
+    } else {
+      const parsed = parseExplicitCountToken(token, allowDanishTo);
+      if (parsed !== null && parsed > 0) out.push(parsed);
     }
   }
   return out;
 }
 
-function columnEvidenceText(text: string, target: ColumnKey): string | null {
-  const allKeys = extractColumnKeys(text);
-  if (!allKeys.some(key => sameColumnKey(key, target))) return null;
-  if (allKeys.length === 1) return text;
-  const matching = splitColumns(text).filter((segment) => {
-    const keys = extractColumnKeys(segment);
-    return keys.length === 1 && sameColumnKey(keys[0]!, target);
-  });
-  return matching.length > 0 ? matching.join('\n') : null;
+function extractExplicitPackagePhrase(text: string, allowDanishTo: boolean): number[] {
+  const out: number[] = [];
+  if (wholePackPattern.test(text)) out.push(1);
+  // Bare indefinite articles ("a tub", "a bottle", "en bøtte") never prove whole-pack consumption.
+  const counted = new RegExp(
+    `(?<![\\p{L}\\d])(${spokenFractionPrefix}|${numericFractionToken}|${cardinalToken})\\s+(?:(?:of\\s+)?(?:the|this|that|a|an|en|et)\\s+)?${packageNoun}\\b`,
+    'giu',
+  );
+  for (const match of text.matchAll(counted)) {
+    const parsed = parseExplicitCountToken(match[1]!, allowDanishTo);
+    if (parsed !== null && parsed > 0 && !out.some(existing => approx(existing, parsed))) out.push(parsed);
+  }
+  const fractionOfItem = new RegExp(
+    `(?<![\\p{L}\\d])(${spokenFractionPrefix}|\\d+\\s*\\/\\s*\\d+)\\s+(?:of\\s+)?(?:it|this|that|det|den)\\b|\\bhalvdelen\\b`,
+    'giu',
+  );
+  for (const match of text.matchAll(fractionOfItem)) {
+    const parsed = match[1] ? parseExplicitCountToken(match[1], allowDanishTo) : 0.5;
+    if (parsed !== null && parsed > 0 && parsed < 1 && !out.some(existing => approx(existing, parsed))) out.push(parsed);
+  }
+  return out;
 }
 
-function verifyMassVolumeConsumption(
-  text: string,
-  dimension: 'g' | 'ml',
-  consumedQuantity: number,
-  consumedUnit: string,
-  itemCount?: number,
-): number | null {
-  const requested = canonicalQuantity(consumedQuantity, consumedUnit);
-  if (!requested || requested.dimension !== dimension) return null;
-  const items = extractConsumedQuantities(text).filter(item => item.dimension === dimension);
-  if (items.length === 0) return null;
-
-  const perItems = items.filter(item => item.perItem);
-  const direct = items.filter(item => !item.perItem);
-
-  if (perItems.length > 0 && direct.length === 0) {
-    const distinctPerItem = uniqueWithin(perItems.map(item => item.value), 0.05);
-    if (distinctPerItem.length !== 1) return null;
-    const perItemValue = distinctPerItem[0]!;
-    const explicitCounts = perItems.map(item => item.explicitCount).filter((v): v is number => v !== undefined);
-    const counts = uniqueWithin(explicitCounts.length > 0 ? explicitCounts : extractServingCounts(text), 0.005);
-    if (counts.length !== 1) return null;
-    const count = counts[0]!;
-    if (itemCount !== undefined) {
-      if (Math.abs(itemCount - count) > 0.005 || Math.abs(requested.value - perItemValue) > 0.05) return null;
-      return perItemValue * count;
+function extractPhotoPortionEvidence(text: string): PhotoPortionEvidence {
+  const allowDanishTo = hasDanishContext(text);
+  const nonRate = stripRateDenominatorsAndMacros(text);
+  const masses = extractPositiveMassVol(nonRate);
+  if (masses.length > 0) {
+    const distinct = masses.filter((item, index) =>
+      masses.findIndex(other => other.dimension === item.dimension && approx(other.value, item.value, 0.01) && other.perItem === item.perItem) === index,
+    );
+    if (distinct.length > 1) return { kind: 'conflict' };
+    const entry = distinct[0]!;
+    if (entry.perItem) {
+      const counts = entry.explicitCount !== undefined
+        ? [entry.explicitCount]
+        : extractPositiveItemCounts(nonRate.replace(new RegExp(`(?<![\\p{L}\\d])${num}\\s*${massUnit}`, 'giu'), ' '), allowDanishTo);
+      if (counts.length !== 1) return { kind: 'conflict' };
+      return { kind: 'mass_vol', dimension: entry.dimension, total: entry.value * counts[0]!, perItemValue: entry.value, itemCount: counts[0]! };
     }
-    if (Math.abs(requested.value - perItemValue * count) > 0.05) return null;
-    return requested.value;
+    return { kind: 'mass_vol', dimension: entry.dimension, total: entry.value, ...(entry.describedPackage ? { describedPackage: true } : {}) };
   }
+  const servings = extractExplicitServingPhrase(nonRate, allowDanishTo);
+  if (servings.length > 1) return { kind: 'conflict' };
+  if (servings.length === 1) return { kind: 'serving', count: servings[0]! };
 
-  if (perItems.length === 0 && itemCount === undefined) {
-    const distinct = uniqueWithin(direct.map(item => item.value), 0.05);
-    if (distinct.length !== 1 || Math.abs(distinct[0]! - requested.value) > 0.05) return null;
-    return requested.value;
+  const packages = extractExplicitPackagePhrase(nonRate, allowDanishTo);
+  if (packages.length > 1) return { kind: 'conflict' };
+  if (packages.length === 1) return { kind: 'package', count: packages[0]! };
+
+  return { kind: 'none' };
+}
+
+export function hasExplicitExactPortion(text: string): boolean {
+  if (!text.trim() || hasUncertainPortion(text)) return false;
+  const evidence = extractPhotoPortionEvidence(text);
+  return evidence.kind === 'mass_vol' || evidence.kind === 'serving' || evidence.kind === 'package';
+}
+
+function quoteAppearsIn(quote: string, nonRateText: string): boolean {
+  const q = normalizeWhitespace(quote).toLowerCase();
+  const hay = normalizeWhitespace(nonRateText).toLowerCase();
+  if (!q || !hay) return false;
+  let index = hay.indexOf(q);
+  while (index !== -1) {
+    const before = index > 0 ? hay[index - 1]! : ' ';
+    const after = index + q.length < hay.length ? hay[index + q.length]! : ' ';
+    if (!/[\p{L}\d]/u.test(before) && !/[\p{L}\d]/u.test(after)) return true;
+    index = hay.indexOf(q, index + 1);
   }
+  return false;
+}
+
+function basisColumnKey(basis: LabelBasis): ColumnKey | null {
+  if (basis.kind === 'per_100g') return { kind: 'mass_vol', dimension: 'g', amount: 100 };
+  if (basis.kind === 'per_100ml') return { kind: 'mass_vol', dimension: 'ml', amount: 100 };
+  if (basis.kind === 'per_amount') {
+    if (basis.basisQuantity === undefined || !basis.basisUnit || basis.basisUnit === 'serving') return null;
+    const canon = canonicalQuantity(basis.basisQuantity, basis.basisUnit);
+    return canon ? { kind: 'mass_vol', dimension: canon.dimension, amount: canon.value } : null;
+  }
+  if (basis.kind === 'per_serving') return { kind: 'serving', amount: basis.basisQuantity ?? 1 };
   return null;
 }
 
-/**
- * Deterministically verify that supplied label totals match explicit owner-stated values
- * bound to a single source column, dimension and scale factor.
- */
-export function groundedLabelNutrients(text: string, nutrients: LabelNutrients, basis?: LabelBasis): boolean {
-  if (!text.trim() || describesEstimate(text)) return false;
-  const columnsInText = extractColumnKeys(text);
-  const anyRate = columnsInText.length > 0;
+function verifyNutrientsAtScale(
+  proposed: LabelNutrients,
+  column: { readonly energyKcal: number; readonly proteinGrams?: number | null; readonly carbohydratesGrams?: number | null; readonly fatGrams?: number | null; readonly fiberGrams?: number | null },
+  scale: number,
+  toleranceKcal = 1.5,
+): boolean {
+  if (!Number.isFinite(scale) || scale <= 0) return false;
+  if (Math.abs(proposed.energyKcal - column.energyKcal * scale) > toleranceKcal) return false;
+  const fields: ReadonlyArray<keyof Omit<LabelNutrients, 'energyKcal'>> = [
+    'proteinGrams', 'carbohydratesGrams', 'fatGrams', 'fiberGrams',
+  ];
+  for (const field of fields) {
+    const proposedValue = proposed[field];
+    if (proposedValue == null) continue;
+    const columnValue = column[field];
+    if (columnValue == null || Math.abs(proposedValue - columnValue * scale) > 0.35) return false;
+  }
+  return true;
+}
 
-  if (!basis) {
-    if (anyRate) return false;
-    const energies = extractEnergies(text);
-    if (energies.length === 0) return false;
-    const kcalEquivalents = uniqueWithin(energies.map(e => e.unit === 'kj' ? e.value / kjPerKcal : e.value), 2);
-    if (kcalEquivalents.length !== 1) return false;
-    if (!energies.some(e => matchesEnergy(nutrients.energyKcal, e.value, e.unit, 1))) return false;
-    for (const field of Object.keys(macroKeywords) as MacroField[]) {
-      const supplied = nutrients[field];
-      if (supplied == null) continue;
-      const mentioned = uniqueWithin(extractMacros(text, field), 0.05);
-      if (mentioned.length !== 1 || !matchesMacro(supplied, mentioned[0]!, 1)) return false;
+function verifyBasisAgainstColumn(
+  basis: LabelBasis,
+  column: { readonly energyKcal: number; readonly energyKj?: number | null; readonly proteinGrams?: number | null; readonly carbohydratesGrams?: number | null; readonly fatGrams?: number | null; readonly fiberGrams?: number | null },
+): boolean {
+  if (basis.energyUnit === 'kj') {
+    const expectedKj = column.energyKj ?? column.energyKcal * kjPerKcal;
+    if (Math.abs(basis.energy - expectedKj) > 5) return false;
+  } else if (Math.abs(basis.energy - column.energyKcal) > 0.5) {
+    return false;
+  }
+  const fields: ReadonlyArray<keyof Omit<LabelNutrients, 'energyKcal'>> = [
+    'proteinGrams', 'carbohydratesGrams', 'fatGrams', 'fiberGrams',
+  ];
+  for (const field of fields) {
+    const bv = basis[field];
+    if (bv == null) continue;
+    const cv = column[field];
+    if (cv == null || Math.abs(bv - cv) > 0.25) return false;
+  }
+  return true;
+}
+
+export function groundedLabelNutrients(
+  sourceText: string,
+  nutrients: LabelNutrients,
+  basis?: LabelBasis,
+): boolean {
+  if (!sourceText.trim() || hasUncertainPortion(sourceText)) return false;
+  const allowDanishTo = hasDanishContext(sourceText);
+  const columns = extractColumnKeys(sourceText);
+  const nonRate = stripRateDenominatorsAndMacros(sourceText);
+
+  if (basis?.portionQuote !== undefined && !quoteAppearsIn(basis.portionQuote, nonRate)) return false;
+
+  // Category 1: Exact total stated directly by owner (no rate column in owner text).
+  if (columns.length === 0) {
+    if (basis && basis.kind !== 'total') return false;
+    const energies = extractEnergies(sourceText);
+    const macros = extractMacros(sourceText);
+    const matchesEnergy = energies.some(entry => {
+      const kcal = entry.unit === 'kj' ? entry.value / kjPerKcal : entry.value;
+      return Math.abs(nutrients.energyKcal - kcal) <= (entry.unit === 'kj' ? 1.5 : 0.5) &&
+        (!basis || (basis.energyUnit === entry.unit && approx(basis.energy, entry.value, 0.5)));
+    });
+    if (!matchesEnergy) return false;
+    for (const [field] of macroPatterns) {
+      const proposed = nutrients[field];
+      if (proposed == null) continue;
+      if (!macros[field].some(v => Math.abs(proposed - v) <= 0.25)) return false;
     }
     return true;
   }
 
-  if (basis.kind === 'total') {
-    if (basis.consumedQuantity !== undefined || basis.consumedUnit !== undefined ||
-        basis.basisQuantity !== undefined || basis.basisUnit !== undefined ||
-        basis.itemCount !== undefined || anyRate) return false;
-    const energies = extractEnergies(text);
-    const kcalEquivalents = uniqueWithin(energies.map(e => e.unit === 'kj' ? e.value / kjPerKcal : e.value), 2);
-    if (kcalEquivalents.length !== 1) return false;
-    if (!energies.some(entry => entry.unit === basis.energyUnit && Math.abs(entry.value - basis.energy) <= 0.05)) return false;
-    for (const field of Object.keys(macroKeywords) as MacroField[]) {
-      const supplied = nutrients[field];
-      if (supplied == null) continue;
-      const baseValue = basis[field];
-      if (baseValue == null) return false;
-      const mentioned = uniqueWithin(extractMacros(text, field), 0.05);
-      if (mentioned.length !== 1 || Math.abs(mentioned[0]! - baseValue) > 0.05) return false;
-    }
-    return verifyNutrientsAtScale(nutrients, basis, 1);
-  }
-
-  const targetKey = basisColumnKey(basis);
+  // Category 2: Rate column present — require verified column + explicit positive consumed portion.
+  const targetKey = basis ? basisColumnKey(basis) : columns.length === 1 ? columns[0]!.key : null;
   if (!targetKey) return false;
+  const matchedColumns = columns.filter(entry => sameColumnKey(entry.key, targetKey));
+  if (matchedColumns.length === 0) return false;
 
-  let scale: number;
-  if (targetKey.kind === 'mass_vol') {
-    if (basis.consumedQuantity === undefined || !basis.consumedUnit || basis.consumedUnit === 'serving' || basis.consumedUnit === 'package') return false;
-    const totalConsumed = verifyMassVolumeConsumption(
-      text, targetKey.dimension, basis.consumedQuantity, basis.consumedUnit, basis.itemCount,
-    );
-    if (totalConsumed === null) return false;
-    scale = totalConsumed / targetKey.amount;
+  const evidence = columnEvidenceText(sourceText, targetKey);
+  const energies = extractEnergies(evidence);
+  const macros = extractMacros(evidence);
+
+  let basisEnergyKcal: number;
+  if (basis) {
+    const matchedEnergy = energies.find(entry => entry.unit === basis.energyUnit && approx(entry.value, basis.energy, 0.5));
+    if (!matchedEnergy) return false;
+    basisEnergyKcal = matchedEnergy.unit === 'kj' ? matchedEnergy.value / kjPerKcal : matchedEnergy.value;
+    for (const [field] of macroPatterns) {
+      const bv = basis[field];
+      if (bv != null && !macros[field].some(v => Math.abs(bv - v) <= 0.25)) return false;
+    }
   } else {
-    if (basis.consumedQuantity === undefined || basis.consumedUnit !== 'serving' || basis.itemCount !== undefined) return false;
-    const rateNouns = columnsInText
-      .filter((key): key is Extract<ColumnKey, { kind: 'serving' }> => key.kind === 'serving' && sameColumnKey(key, targetKey) && typeof key.noun === 'string')
-      .map(key => key.noun!);
-    const directMass = extractConsumedQuantities(stripRateUnitDescriptors(text, rateNouns)).filter(item => !item.perItem);
-    if (directMass.length > 0) return false;
-    const rawCounts = uniqueWithin(extractServingCounts(text), 0.005);
-    const counts = rawCounts.length > 0 ? rawCounts : hasSingularRateNoun(text, rateNouns) ? [1] : [];
-    if (counts.length !== 1 || Math.abs(counts[0]! - basis.consumedQuantity) > 0.005) return false;
-    scale = basis.consumedQuantity / targetKey.amount;
+    if (energies.length !== 1) return false;
+    basisEnergyKcal = energies[0]!.unit === 'kj' ? energies[0]!.value / kjPerKcal : energies[0]!.value;
   }
 
-  const evidence = columnEvidenceText(text, targetKey);
-  if (!evidence) return false;
-  if (!extractEnergies(evidence).some(entry => entry.unit === basis.energyUnit && Math.abs(entry.value - basis.energy) <= 0.05)) {
-    return false;
+  const columnValues = {
+    energyKcal: basisEnergyKcal,
+    proteinGrams: basis?.proteinGrams ?? (macros.proteinGrams.length === 1 ? macros.proteinGrams[0]! : null),
+    carbohydratesGrams: basis?.carbohydratesGrams ?? (macros.carbohydratesGrams.length === 1 ? macros.carbohydratesGrams[0]! : null),
+    fatGrams: basis?.fatGrams ?? (macros.fatGrams.length === 1 ? macros.fatGrams[0]! : null),
+    fiberGrams: basis?.fiberGrams ?? (macros.fiberGrams.length === 1 ? macros.fiberGrams[0]! : null),
+  };
+
+  if (targetKey.kind === 'mass_vol') {
+    const portionEvidence = extractPhotoPortionEvidence(sourceText);
+    if (portionEvidence.kind !== 'mass_vol' || portionEvidence.dimension !== targetKey.dimension) return false;
+    if (basis?.portionQuote !== undefined) {
+      const quoted = extractPhotoPortionEvidence(basis.portionQuote);
+      if (quoted.kind !== 'mass_vol' || quoted.dimension !== targetKey.dimension || !approx(quoted.total, portionEvidence.total, 0.05)) return false;
+    }
+    if (basis?.consumedQuantity !== undefined) {
+      if (!basis.consumedUnit || basis.consumedUnit === 'serving' || basis.consumedUnit === 'package') return false;
+      const canon = canonicalQuantity(basis.consumedQuantity, basis.consumedUnit);
+      if (!canon || canon.dimension !== targetKey.dimension) return false;
+      if (!approx(canon.value * (basis.itemCount ?? 1), portionEvidence.total, 0.05)) return false;
+    }
+    return verifyNutrientsAtScale(nutrients, columnValues, portionEvidence.total / targetKey.amount);
   }
-  for (const field of Object.keys(macroKeywords) as MacroField[]) {
-    const supplied = nutrients[field];
-    if (supplied == null) continue;
-    const baseValue = basis[field];
-    if (baseValue == null) return false;
-    if (!extractMacros(evidence, field).some(value => Math.abs(value - baseValue) <= 0.05)) return false;
+
+  const rateNouns = matchedColumns
+    .map(entry => (entry.key.kind === 'serving' ? entry.key.noun : undefined))
+    .filter((noun): noun is string => Boolean(noun));
+  const singleUnitRateNoun = approx(targetKey.amount, 1) && rateNouns.length > 0;
+  const counts = extractPositiveItemCounts(nonRate, allowDanishTo, rateNouns, singleUnitRateNoun);
+  if (counts.length !== 1) return false;
+  const consumedCount = counts[0]!;
+  if (basis?.portionQuote !== undefined) {
+    const quotedCounts = extractPositiveItemCounts(basis.portionQuote, allowDanishTo, rateNouns, singleUnitRateNoun);
+    if (quotedCounts.length !== 1 || !approx(quotedCounts[0]!, consumedCount)) return false;
   }
-  return verifyNutrientsAtScale(nutrients, basis, scale);
-}
-
-function normalizedProductTokens(text: string): string[] {
-  return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
-    .filter(token => token.length >= 2 && !genericProductWords.has(token));
-}
-
-export function productMatchesMealName(productName: string, mealName: string): boolean {
-  const productTokens = normalizedProductTokens(productName);
-  const mealTokens = normalizedProductTokens(mealName);
-  if (productTokens.length > 0 && mealTokens.length > 0) {
-    const mealSet = new Set(mealTokens);
-    return productTokens.some(token => mealSet.has(token) || mealTokens.some(m => m.length >= 4 && token.length >= 4 && (m.includes(token) || token.includes(m))));
+  if (basis?.consumedQuantity !== undefined) {
+    if (basis.consumedUnit && basis.consumedUnit !== 'serving' && basis.consumedUnit !== 'package') return false;
+    if (!approx(basis.consumedQuantity * (basis.itemCount ?? 1), consumedCount)) return false;
   }
-  const p = productName.trim().toLowerCase();
-  const m = mealName.trim().toLowerCase();
-  return p.length > 0 && m.length > 0 && (m.includes(p) || p.includes(m));
+  return verifyNutrientsAtScale(nutrients, columnValues, consumedCount / targetKey.amount);
 }
 
-function photoColumnKey(column: PhotoLabelColumn): ColumnKey {
-  if (column.basisKind === 'per_serving') return { kind: 'serving', amount: 1 };
-  const amount = column.basisKind === 'per_100g' || column.basisKind === 'per_100ml' ? 100 : column.basisQuantity!;
-  return { kind: 'mass_vol', dimension: column.basisUnit as 'g' | 'ml', amount };
-}
-
-function isEvidencedSingleUnit(facts: NutritionLabelPhotoFacts): boolean {
-  if (facts.servingsPerPackage !== null) {
-    return Math.abs(facts.servingsPerPackage - 1) <= 0.05;
+function photoColumnKey(column: PhotoLabelColumn): ColumnKey | null {
+  if (column.basisKind === 'per_100g') return { kind: 'mass_vol', dimension: 'g', amount: 100 };
+  if (column.basisKind === 'per_100ml') return { kind: 'mass_vol', dimension: 'ml', amount: 100 };
+  if (column.basisKind === 'per_amount') {
+    if (column.basisQuantity === null || column.basisUnit === 'serving') return null;
+    const canon = canonicalQuantity(column.basisQuantity, column.basisUnit);
+    return canon ? { kind: 'mass_vol', dimension: canon.dimension, amount: canon.value } : null;
   }
-  return (
-    facts.packageQuantity !== null &&
-    facts.servingQuantity !== null &&
-    facts.packageUnit === facts.servingUnit &&
-    Math.abs(facts.packageQuantity - facts.servingQuantity) <= 0.05
-  );
+  return { kind: 'serving', amount: 1 };
 }
 
-function photoColumnToSource(column: PhotoLabelColumn) {
+function photoColumnNutrients(column: PhotoLabelColumn) {
+  const energyKcal = column.energyUnit === 'kj' ? column.energyValue / kjPerKcal : column.energyValue;
   return {
-    energy: column.energyValue,
-    energyUnit: column.energyUnit,
+    energyKcal,
+    energyKj: column.energyUnit === 'kj' ? column.energyValue : null,
     proteinGrams: column.proteinGrams,
     carbohydratesGrams: column.carbohydratesGrams,
     fatGrams: column.fatGrams,
@@ -650,277 +724,190 @@ function photoColumnToSource(column: PhotoLabelColumn) {
   };
 }
 
-function matchesPhotoColumnValues(column: PhotoLabelColumn, basis: LabelBasis, nutrients: LabelNutrients): boolean {
-  if (column.energyUnit !== basis.energyUnit || Math.abs(column.energyValue - basis.energy) > 0.05) return false;
-  for (const field of Object.keys(macroKeywords) as MacroField[]) {
-    if (nutrients[field] == null) continue;
-    const baseVal = basis[field];
-    const colVal = column[field];
-    if (baseVal == null || colVal == null || Math.abs(colVal - baseVal) > 0.05) return false;
-  }
-  return true;
+function photoCanonicalQuantity(quantity: number | null, unit: string | null): { readonly dimension: MassDimension; readonly value: number } | null {
+  if (quantity === null || !unit) return null;
+  return canonicalQuantity(quantity, unit);
 }
 
-type PhotoPortionResolution =
-  | { readonly kind: 'scale'; readonly value: number }
-  | { readonly kind: 'missing_portion' }
-  | { readonly kind: 'mismatch' };
+function isEvidencedSingleUnit(facts: NutritionLabelPhotoFacts): boolean {
+  if (facts.servingsPerPackage !== null) return approx(facts.servingsPerPackage, 1, 0.05);
+  const pkg = photoCanonicalQuantity(facts.packageQuantity, facts.packageUnit);
+  const srv = photoCanonicalQuantity(facts.servingQuantity, facts.servingUnit);
+  return pkg !== null && srv !== null && pkg.dimension === srv.dimension && approx(pkg.value, srv.value, Math.max(1, pkg.value * 0.02));
+}
 
-function resolvePhotoPortionScale(
+function parseBasisRequestedPortion(
+  basis: LabelBasis | undefined,
+): { readonly kind: 'mass_vol'; readonly dimension: MassDimension; readonly total: number; readonly itemCount?: number }
+  | { readonly kind: 'serving' | 'package'; readonly count: number }
+  | null
+  | 'invalid' {
+  if (!basis || basis.consumedQuantity === undefined) return null;
+  const unit = basis.consumedUnit;
+  if (!unit) return 'invalid';
+  if (unit === 'serving' || unit === 'package') {
+    return { kind: unit, count: basis.consumedQuantity * (basis.itemCount ?? 1) };
+  }
+  const canon = canonicalQuantity(basis.consumedQuantity, unit);
+  if (!canon) return 'invalid';
+  return {
+    kind: 'mass_vol',
+    dimension: canon.dimension,
+    total: canon.value * (basis.itemCount ?? 1),
+    ...(basis.itemCount !== undefined ? { itemCount: basis.itemCount } : {}),
+  };
+}
+
+function resolvePhotoScale(
   facts: NutritionLabelPhotoFacts,
   columnKey: ColumnKey,
-  sourceText: string,
-  requested?: { readonly quantity: number; readonly unit: ConsumedUnit; readonly itemCount?: number | undefined },
-): PhotoPortionResolution {
-  const massItems = extractConsumedQuantities(sourceText);
-  const counts = uniqueWithin(extractServingCounts(sourceText), 0.005);
-  const evidencedSingleUnit = isEvidencedSingleUnit(facts);
-  const explicitServing = explicitServingWordPattern.test(sourceText);
-  const explicitWholePack = explicitWholePackPattern.test(sourceText);
-  const explicitCountedPack = explicitCountedPackagePattern.test(sourceText);
-  const explicitPackage = explicitWholePack || (explicitCountedPack && !explicitServing);
+  evidence: PhotoPortionEvidence,
+  requested: ReturnType<typeof parseBasisRequestedPortion>,
+): { readonly kind: 'scale'; readonly scale: number } | { readonly kind: 'missing_portion' | 'mismatch' } {
+  if (requested === 'invalid' || evidence.kind === 'conflict') return { kind: 'mismatch' };
+  const pkg = photoCanonicalQuantity(facts.packageQuantity, facts.packageUnit);
+  const srv = photoCanonicalQuantity(facts.servingQuantity, facts.servingUnit);
+  const singleUnit = isEvidencedSingleUnit(facts);
 
-  const packageMassFor = (dim: 'g' | 'ml'): number | null =>
-    facts.packageQuantity !== null && facts.packageUnit === dim ? facts.packageQuantity : null;
-  const servingMassFor = (dim: 'g' | 'ml'): number | null =>
-    facts.servingQuantity !== null && facts.servingUnit === dim ? facts.servingQuantity : null;
-  const packageServings = (): number | null =>
-    facts.servingsPerPackage !== null ? facts.servingsPerPackage : evidencedSingleUnit ? 1 : null;
-
-  if (columnKey.kind === 'mass_vol') {
-    const dim = columnKey.dimension;
-    const matchingMass = massItems.filter(item => item.dimension === dim);
-    const otherDimMass = massItems.filter(item => item.dimension !== dim);
-    if (otherDimMass.length > 0 && matchingMass.length === 0) return { kind: 'mismatch' };
-
+  if (evidence.kind === 'none') {
+    if (!singleUnit) return { kind: 'missing_portion' };
     if (requested) {
-      if (requested.unit === 'serving') {
-        if (requested.itemCount !== undefined || matchingMass.length > 0 || (explicitPackage && !explicitServing)) return { kind: 'mismatch' };
-        const servingMass = servingMassFor(dim);
-        if (servingMass === null) return { kind: 'missing_portion' };
-        if (counts.length > 1) return { kind: 'mismatch' };
-        if (counts.length === 1) {
-          return Math.abs(counts[0]! - requested.quantity) <= 0.005
-            ? { kind: 'scale', value: (servingMass * requested.quantity) / columnKey.amount }
-            : { kind: 'mismatch' };
-        }
-        if (evidencedSingleUnit && Math.abs(requested.quantity - 1) <= 0.005) {
-          return { kind: 'scale', value: servingMass / columnKey.amount };
-        }
-        return { kind: 'missing_portion' };
-      }
-
-      if (requested.unit === 'package') {
-        if (requested.itemCount !== undefined || matchingMass.length > 0 || (explicitServing && !explicitPackage)) return { kind: 'mismatch' };
-        const pkgMass = packageMassFor(dim);
-        if (pkgMass === null) return { kind: 'missing_portion' };
-        if (!explicitPackage && !evidencedSingleUnit) return { kind: 'missing_portion' };
-        if (counts.length > 1) return { kind: 'mismatch' };
-        const expectedCount = counts.length === 1 ? counts[0]! : 1;
-        return Math.abs(expectedCount - requested.quantity) <= 0.005
-          ? { kind: 'scale', value: (pkgMass * expectedCount) / columnKey.amount }
-          : { kind: 'mismatch' };
-      }
-
-      const canonical = canonicalQuantity(requested.quantity, requested.unit);
-      if (!canonical || canonical.dimension !== dim) return { kind: 'mismatch' };
-      const requestedTotal = canonical.value * (requested.itemCount ?? 1);
-      if (matchingMass.length > 0) {
-        const verified = verifyMassVolumeConsumption(sourceText, dim, requested.quantity, requested.unit, requested.itemCount);
-        return verified === null ? { kind: 'mismatch' } : { kind: 'scale', value: verified / columnKey.amount };
-      }
-      if (counts.length > 1) return { kind: 'mismatch' };
-      if (explicitServing) {
-        const servingMass = servingMassFor(dim);
-        if (servingMass === null || counts.length !== 1) return { kind: 'missing_portion' };
-        return Math.abs(requestedTotal - servingMass * counts[0]!) <= 0.05
-          ? { kind: 'scale', value: requestedTotal / columnKey.amount }
-          : { kind: 'mismatch' };
-      }
-      if (explicitPackage) {
-        const pkgMass = packageMassFor(dim);
-        if (pkgMass === null) return { kind: 'missing_portion' };
-        const count = counts.length === 1 ? counts[0]! : 1;
-        return Math.abs(requestedTotal - pkgMass * count) <= 0.05
-          ? { kind: 'scale', value: requestedTotal / columnKey.amount }
-          : { kind: 'mismatch' };
-      }
-      if (evidencedSingleUnit) {
-        const pkgMass = packageMassFor(dim);
-        if (pkgMass === null) return { kind: 'missing_portion' };
-        const count = counts.length === 1 ? counts[0]! : 1;
-        return Math.abs(requestedTotal - pkgMass * count) <= 0.05
-          ? { kind: 'scale', value: requestedTotal / columnKey.amount }
-          : { kind: 'mismatch' };
-      }
-      return { kind: 'missing_portion' };
-    }
-
-    if (matchingMass.length > 0) {
-      const direct = matchingMass.filter(item => !item.perItem);
-      const perItems = matchingMass.filter(item => item.perItem);
-      if (perItems.length > 0 && direct.length === 0) {
-        const distinctPer = uniqueWithin(perItems.map(item => item.value), 0.05);
-        const expCounts = perItems.map(item => item.explicitCount).filter((v): v is number => v !== undefined);
-        const resolvedCounts = uniqueWithin(expCounts.length > 0 ? expCounts : counts, 0.005);
-        return distinctPer.length === 1 && resolvedCounts.length === 1
-          ? { kind: 'scale', value: (distinctPer[0]! * resolvedCounts[0]!) / columnKey.amount }
-          : { kind: 'mismatch' };
-      }
-      if (perItems.length === 0) {
-        const distinct = uniqueWithin(direct.map(item => item.value), 0.05);
-        return distinct.length === 1 ? { kind: 'scale', value: distinct[0]! / columnKey.amount } : { kind: 'mismatch' };
-      }
-      return { kind: 'mismatch' };
-    }
-    if (counts.length > 1) return { kind: 'mismatch' };
-    if (explicitServing) {
-      const servingMass = servingMassFor(dim);
-      if (servingMass === null || counts.length !== 1) return { kind: 'missing_portion' };
-      return { kind: 'scale', value: (servingMass * counts[0]!) / columnKey.amount };
-    }
-    if (explicitPackage) {
-      const pkgMass = packageMassFor(dim);
-      if (pkgMass === null) return { kind: 'missing_portion' };
-      const count = counts.length === 1 ? counts[0]! : 1;
-      return { kind: 'scale', value: (pkgMass * count) / columnKey.amount };
-    }
-    if (evidencedSingleUnit) {
-      const pkgMass = packageMassFor(dim);
-      if (pkgMass === null) return { kind: 'missing_portion' };
-      const count = counts.length === 1 ? counts[0]! : 1;
-      return { kind: 'scale', value: (pkgMass * count) / columnKey.amount };
-    }
-    return { kind: 'missing_portion' };
-  }
-
-  // per_serving column
-  const directMass = massItems.filter(item => !item.perItem);
-  if (requested) {
-    if (requested.itemCount !== undefined) return { kind: 'mismatch' };
-    if (requested.unit === 'package') {
-      if (directMass.length > 0 || (explicitServing && !explicitPackage)) return { kind: 'mismatch' };
-      const perPack = packageServings();
-      if (perPack === null || (!explicitPackage && !evidencedSingleUnit)) return { kind: 'missing_portion' };
-      if (counts.length > 1) return { kind: 'mismatch' };
-      const count = counts.length === 1 ? counts[0]! : 1;
-      return Math.abs(count - requested.quantity) <= 0.005
-        ? { kind: 'scale', value: (perPack * count) / columnKey.amount }
-        : { kind: 'mismatch' };
-    }
-    if (requested.unit !== 'serving') return { kind: 'mismatch' };
-    if (directMass.length > 0) {
-      const distinct = uniqueWithin(directMass.map(item => item.value), 0.05);
-      if (distinct.length !== 1 || facts.servingQuantity === null || facts.servingUnit !== directMass[0]!.dimension ||
-          Math.abs(facts.servingQuantity * requested.quantity - distinct[0]!) > 0.05) {
+      if (requested.kind === 'mass_vol') {
+        if (!pkg || pkg.dimension !== requested.dimension || !approx(requested.total, pkg.value, 0.5)) return { kind: 'mismatch' };
+      } else if (!approx(requested.count, 1)) {
         return { kind: 'mismatch' };
       }
-      return { kind: 'scale', value: requested.quantity / columnKey.amount };
     }
-    if (counts.length > 1) return { kind: 'mismatch' };
-    if (explicitServing) {
-      if (counts.length !== 1) return { kind: 'missing_portion' };
-      return Math.abs(counts[0]! - requested.quantity) <= 0.005
-        ? { kind: 'scale', value: requested.quantity / columnKey.amount }
-        : { kind: 'mismatch' };
-    }
-    if (explicitPackage) {
-      const perPack = packageServings();
-      if (perPack === null) return { kind: 'missing_portion' };
-      const count = counts.length === 1 ? counts[0]! : 1;
-      return Math.abs(perPack * count - requested.quantity) <= 0.005
-        ? { kind: 'scale', value: requested.quantity / columnKey.amount }
-        : { kind: 'mismatch' };
-    }
-    if (evidencedSingleUnit) {
-      const count = counts.length === 1 ? counts[0]! : 1;
-      return Math.abs(count - requested.quantity) <= 0.005
-        ? { kind: 'scale', value: requested.quantity / columnKey.amount }
-        : { kind: 'mismatch' };
-    }
-    return { kind: 'missing_portion' };
+    if (columnKey.kind === 'serving') return { kind: 'scale', scale: 1 / columnKey.amount };
+    if (!pkg || pkg.dimension !== columnKey.dimension) return { kind: 'missing_portion' };
+    return { kind: 'scale', scale: pkg.value / columnKey.amount };
   }
 
-  if (directMass.length > 0) {
-    const distinct = uniqueWithin(directMass.map(item => item.value), 0.05);
-    if (distinct.length !== 1) return { kind: 'mismatch' };
-    if (facts.servingQuantity === null || facts.servingUnit !== directMass[0]!.dimension) return { kind: 'missing_portion' };
-    return { kind: 'scale', value: distinct[0]! / (facts.servingQuantity * columnKey.amount) };
+  if (evidence.kind === 'mass_vol') {
+    if (requested) {
+      if (requested.kind === 'mass_vol') {
+        if (requested.dimension !== evidence.dimension || !approx(requested.total, evidence.total, 0.5)) return { kind: 'mismatch' };
+        if (evidence.itemCount !== undefined && requested.itemCount !== undefined && !approx(requested.itemCount, evidence.itemCount)) return { kind: 'mismatch' };
+      } else if (requested.kind === 'serving') {
+        if (!srv || srv.dimension !== evidence.dimension || !approx(srv.value * requested.count, evidence.total, 0.5)) return { kind: 'mismatch' };
+      } else {
+        if (!pkg || pkg.dimension !== evidence.dimension || !approx(pkg.value * requested.count, evidence.total, 0.5)) return { kind: 'mismatch' };
+      }
+    }
+    if (columnKey.kind === 'mass_vol') {
+      if (columnKey.dimension !== evidence.dimension) return { kind: 'mismatch' };
+      return { kind: 'scale', scale: evidence.total / columnKey.amount };
+    }
+    if (!srv || srv.dimension !== evidence.dimension) return { kind: 'mismatch' };
+    return { kind: 'scale', scale: evidence.total / (srv.value * columnKey.amount) };
   }
-  if (counts.length > 1) return { kind: 'mismatch' };
-  if (explicitServing) {
-    return counts.length === 1 ? { kind: 'scale', value: counts[0]! / columnKey.amount } : { kind: 'missing_portion' };
+
+  if (evidence.kind === 'serving') {
+    const servingTotal = srv ? { dimension: srv.dimension, total: srv.value * evidence.count } : null;
+    if (requested) {
+      if (requested.kind === 'serving') {
+        if (!approx(requested.count, evidence.count)) return { kind: 'mismatch' };
+      } else if (requested.kind === 'mass_vol') {
+        if (!servingTotal || requested.dimension !== servingTotal.dimension || !approx(requested.total, servingTotal.total, 0.5)) return { kind: 'mismatch' };
+      } else {
+        return { kind: 'mismatch' };
+      }
+    }
+    if (columnKey.kind === 'serving') return { kind: 'scale', scale: evidence.count / columnKey.amount };
+    if (!servingTotal || servingTotal.dimension !== columnKey.dimension) return { kind: 'missing_portion' };
+    return { kind: 'scale', scale: servingTotal.total / columnKey.amount };
   }
-  if (explicitPackage) {
-    const perPack = packageServings();
-    if (perPack === null) return { kind: 'missing_portion' };
-    const count = counts.length === 1 ? counts[0]! : 1;
-    return { kind: 'scale', value: (perPack * count) / columnKey.amount };
+
+  const pkgTotal = pkg ? { dimension: pkg.dimension, total: pkg.value * evidence.count } : null;
+  const pkgServings = facts.servingsPerPackage !== null ? facts.servingsPerPackage * evidence.count : (singleUnit ? evidence.count : null);
+  if (requested) {
+    if (requested.kind === 'package') {
+      if (!approx(requested.count, evidence.count)) return { kind: 'mismatch' };
+    } else if (requested.kind === 'mass_vol') {
+      if (!pkgTotal || requested.dimension !== pkgTotal.dimension || !approx(requested.total, pkgTotal.total, 0.5)) return { kind: 'mismatch' };
+    } else {
+      if (pkgServings === null || !approx(requested.count, pkgServings, 0.05)) return { kind: 'mismatch' };
+    }
   }
-  if (evidencedSingleUnit) {
-    const count = counts.length === 1 ? counts[0]! : 1;
-    return { kind: 'scale', value: count / columnKey.amount };
+  if (columnKey.kind === 'mass_vol') {
+    if (!pkgTotal || pkgTotal.dimension !== columnKey.dimension) return { kind: 'missing_portion' };
+    return { kind: 'scale', scale: pkgTotal.total / columnKey.amount };
   }
-  return { kind: 'missing_portion' };
+  if (pkgServings === null) return { kind: 'missing_portion' };
+  return { kind: 'scale', scale: pkgServings / columnKey.amount };
 }
 
-/**
- * Deterministically verify that supplied label totals match a single structured column extracted
- * from a verified printed nutrition-label photo and the grounded consumed portion.
- */
+export function productMatchesMealName(productName: string | null, mealName: string): boolean {
+  if (!productName) return true;
+  const words = (text: string) => new Set(
+    (text.toLowerCase().match(/[\p{L}\d]{2,}/gu) ?? []).filter(w => !['the', 'and', 'with', 'med', 'den', 'det', 'van', 'natural', 'original'].includes(w)),
+  );
+  const productWords = words(productName);
+  const mealWords = words(mealName);
+  if (productWords.size === 0 || mealWords.size === 0) return true;
+  for (const word of productWords) {
+    if (mealWords.has(word)) return true;
+  }
+  return false;
+}
+
 export function evaluatePhotoLabelNutrients(
   facts: NutritionLabelPhotoFacts,
-  sourceText: string,
+  effectivePortionText: string,
   mealName: string,
   nutrients: LabelNutrients,
-  basis: LabelBasis | undefined,
-  requireNameMatch: boolean,
-): PhotoLabelGroundStatus {
-  if (describesEstimate(sourceText)) return 'mismatch';
-  if (requireNameMatch && !productMatchesMealName(facts.productName, mealName)) return 'mismatch';
+  basis?: LabelBasis,
+): PhotoLabelMatch {
+  if (facts.columns.length === 0) return 'mismatch';
+  if (effectivePortionText.trim() && hasUncertainPortion(effectivePortionText)) return 'mismatch';
+  if (!productMatchesMealName(facts.productName, mealName)) return 'mismatch';
 
-  if (basis && basis.kind !== 'total') {
-    const targetKey = basisColumnKey(basis);
-    if (!targetKey || basis.consumedQuantity === undefined || !basis.consumedUnit) return 'mismatch';
-    const column = facts.columns.find(col => sameColumnKey(photoColumnKey(col), targetKey) && matchesPhotoColumnValues(col, basis, nutrients));
-    if (!column) return 'mismatch';
-    const portion = resolvePhotoPortionScale(facts, targetKey, sourceText, {
-      quantity: basis.consumedQuantity,
-      unit: basis.consumedUnit,
-      itemCount: basis.itemCount,
-    });
-    if (portion.kind !== 'scale') return portion.kind;
-    return verifyNutrientsAtScale(nutrients, photoColumnToSource(column), portion.value) ? 'matched' : 'mismatch';
+  const rawEvidence = effectivePortionText.trim()
+    ? extractPhotoPortionEvidence(effectivePortionText)
+    : { kind: 'none' as const };
+  const pkg = photoCanonicalQuantity(facts.packageQuantity, facts.packageUnit);
+  // Indefinite package-size mention ("a 1kg tub") on a multi-serving/unknown-serving photo describes the package, not whole-pack consumption.
+  const evidence: PhotoPortionEvidence = rawEvidence.kind === 'mass_vol'
+    && rawEvidence.describedPackage
+    && !isEvidencedSingleUnit(facts)
+    && !wholePackPattern.test(effectivePortionText)
+    && pkg !== null
+    && pkg.dimension === rawEvidence.dimension
+    && approx(pkg.value, rawEvidence.total, Math.max(1, pkg.value * 0.02))
+    ? { kind: 'none' }
+    : rawEvidence;
+  if (evidence.kind === 'conflict') return 'mismatch';
+  if (evidence.kind === 'none' && !isEvidencedSingleUnit(facts)) return 'missing_portion';
+
+  if (basis?.portionQuote !== undefined) {
+    const nonRate = stripRateDenominatorsAndMacros(effectivePortionText);
+    if (!quoteAppearsIn(basis.portionQuote, nonRate)) return 'mismatch';
+    const quoted = extractPhotoPortionEvidence(basis.portionQuote);
+    if (quoted.kind !== evidence.kind) return 'mismatch';
+    if (quoted.kind === 'mass_vol' && evidence.kind === 'mass_vol' &&
+        (quoted.dimension !== evidence.dimension || !approx(quoted.total, evidence.total, 0.05))) return 'mismatch';
+    if ((quoted.kind === 'serving' || quoted.kind === 'package') && quoted.kind === evidence.kind &&
+        !approx(quoted.count, evidence.count)) return 'mismatch';
   }
 
-  if (basis && basis.kind === 'total') {
-    if (basis.consumedQuantity !== undefined || basis.consumedUnit !== undefined ||
-        basis.basisQuantity !== undefined || basis.basisUnit !== undefined ||
-        basis.itemCount !== undefined || !verifyNutrientsAtScale(nutrients, basis, 1)) {
-      return 'mismatch';
-    }
-  }
-
+  const requested = parseBasisRequestedPortion(basis);
+  if (requested === 'invalid') return 'mismatch';
+  const targetKey = basis && basis.kind !== 'total' ? basisColumnKey(basis) : null;
   let sawMissingPortion = false;
+
   for (const column of facts.columns) {
-    const key = photoColumnKey(column);
-    const portion = resolvePhotoPortionScale(facts, key, sourceText);
-    if (portion.kind === 'scale') {
-      if (verifyNutrientsAtScale(nutrients, photoColumnToSource(column), portion.value)) return 'matched';
-    } else if (portion.kind === 'missing_portion') {
+    const colKey = photoColumnKey(column);
+    if (!colKey) continue;
+    if (targetKey && !sameColumnKey(colKey, targetKey)) continue;
+    const colValues = photoColumnNutrients(column);
+    if (basis && basis.kind !== 'total' && !verifyBasisAgainstColumn(basis, colValues)) continue;
+    const resolved = resolvePhotoScale(facts, colKey, evidence, requested);
+    if (resolved.kind === 'missing_portion') {
       sawMissingPortion = true;
+      continue;
     }
+    if (resolved.kind !== 'scale') continue;
+    if (verifyNutrientsAtScale(nutrients, colValues, resolved.scale, 1.5)) return 'matched';
   }
   return sawMissingPortion ? 'missing_portion' : 'mismatch';
-}
-
-export function groundedPhotoLabelNutrients(
-  facts: NutritionLabelPhotoFacts,
-  sourceText: string,
-  mealName: string,
-  nutrients: LabelNutrients,
-  basis: LabelBasis | undefined,
-  requireNameMatch: boolean,
-): boolean {
-  return evaluatePhotoLabelNutrients(facts, sourceText, mealName, nutrients, basis, requireNameMatch) === 'matched';
 }

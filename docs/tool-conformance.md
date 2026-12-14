@@ -46,7 +46,7 @@ and when this file no longer matches the registry.
 | 4 | `set_theme` | 941 | 941 | 1020 |
 | 5 | `health_food_review` | 891 | 891 | 1218 |
 | 6 | `calendar_create_event` | 791 | 330 | 903 |
-| 7 | `health_food` | 639 | 639 | 933 |
+| 7 | `health_food` | 655 | 655 | 966 |
 | 8 | `github_write` | 590 | 590 | 946 |
 | 9 | `apple_maps` | 536 | 536 | 951 |
 | 10 | `health_show` | 498 | 498 | 1106 |
@@ -127,7 +127,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `gym_lifts` | health | chat and voice | action | ok | "log a bench press of 80 kg for 5 reps" (en, #1) | ok (10 calls, 3 typed refusals or failures proven) | 233 |  |
 | `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 279 |  |
 | `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 204 |  |
-| `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (10 calls, 1 typed refusals or failures proven) | 639 |  |
+| `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (10 calls, 1 typed refusals or failures proven) | 655 |  |
 | `health_food_review` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #2) | ok (9 calls, 2 typed refusals or failures proven) | 891 |  |
 | `health_nutrition_history` | health | chat and voice | unclassified | ok | "correct the burger in my food log" (en, #3) | ok (5 calls, 1 typed refusals or failures proven) | 447 |  |
 | `health_nutrition_suggest` | health | chat and voice | unclassified | ok | "how many calories have I logged today" (en, #3) | ok (2 calls) | 47 |  |
