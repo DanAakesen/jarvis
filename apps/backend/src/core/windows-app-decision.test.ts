@@ -4,14 +4,21 @@ import {
   WINDOWS_APP_DECISION_STATE_KEY,
   WINDOWS_DRAFT_TEXT_MAX_LENGTH,
   augmentDecisionRequest,
+  buildCalendarFreeShowDataCommand,
   buildNoteShowDataCommand,
   buildWindowsAppDecisionAugmentation,
   decodeWindowsAppDecision,
+  isValidIanaTimeZone,
+  isValidWindowsFreeDurationMinutes,
   isValidWindowsNotePath,
   isWindowsControlContextV2,
   validateWindowsAppPlanAgainstSnapshot,
+  validateWindowsCalendarAvailability,
+  validateWindowsControlCommandPlan,
   validateWindowsControlContextV2,
+  validateWindowsShowDataWireCommand,
   type WindowsAppDecisionSnapshot,
+  type WindowsCalendarAvailability,
   type WindowsControlContextV2,
 } from './windows-app-decision.js';
 
@@ -40,6 +47,10 @@ function baseAnswers(overrides: Record<string, unknown> = {}): Record<string, un
     win_app_data_period: choice('none'),
     win_app_data_scope: choice('none'),
     win_app_data_filter: choice('none'),
+    win_app_data_unsupported_input: choice('none'),
+    win_app_free_duration_state: choice('unspecified'),
+    win_app_free_duration_hours: choice('none'),
+    win_app_free_duration_minutes: choice('none'),
     win_app_training_muscle: choice('none'),
     win_app_control_target: choice('none'),
     win_app_control_action: choice('none'),
@@ -68,11 +79,11 @@ function makeRichV2Context(overrides: Partial<WindowsControlContextV2> = {}): Wi
     ],
     showData: [
       { topic: 'steps', periods: ['today', 'week', 'month'] },
-      { topic: 'sleep', periods: ['week', 'month'] },
+      { topic: 'sleep', periods: ['week', 'month', 'last_month'] },
       { topic: 'training', periods: ['week', 'month', 'last_month'], muscle: true },
-      { topic: 'tasks', scopes: ['work', 'personal', 'all'], filters: ['overdue'] },
-      { topic: 'calendar', periods: ['today', 'tomorrow', 'week'], filters: ['free'] },
-      { topic: 'usage', periods: ['today', 'week', 'month', 'last_month'] },
+      { topic: 'tasks', periods: ['today', 'tomorrow'], scopes: ['work', 'personal', 'all'], filters: ['overdue'] },
+      { topic: 'calendar', periods: ['today', 'tomorrow', 'week', 'month', 'last_month'], filters: ['free'] },
+      { topic: 'usage', periods: ['week', 'month', 'last_month'] },
       { topic: 'note' },
     ],
     ...overrides,
@@ -1036,3 +1047,431 @@ describe('windows-app-decision noncommands, separate PI analysis, and negative/h
     ).toMatchObject({ kind: 'error', code: 'failed', reason: 'invalid_span_bounds' });
   });
 });
+
+describe('windows-app-decision confirmed v2 capability matrix & free-time availability contract', () => {
+  it('enforces confirmed per-topic period tables in v2 snapshots and rejects hidden steps tile or snapshot availability smuggling', () => {
+    // Valid confirmed periods for every topic
+    expect(validateWindowsControlContextV2(makeRichV2Context()).status).toBe('v2');
+
+    // Invalid per-topic periods fail v2 validation
+    const invalidTopicShowData: Array<Record<string, unknown>> = [
+      { topic: 'steps', periods: ['last_month'] },
+      { topic: 'sleep', periods: ['today'] },
+      { topic: 'training', periods: ['tomorrow'] },
+      { topic: 'tasks', periods: ['week'] },
+      { topic: 'usage', periods: ['today'] },
+      // Snapshot must never smuggle availability or timeZone
+      { topic: 'calendar', periods: ['today'], filters: ['free'], availability: { slots: [] } },
+    ];
+    for (const badEntry of invalidTopicShowData) {
+      const ctx = { ...makeRichV2Context(), showData: [badEntry] };
+      expect(validateWindowsControlContextV2(ctx).status).toBe('invalid_v2');
+    }
+
+    // Steps absent when tile is not shown -> terminal unsupported with zero dispatch
+    const noStepsSnapshot = makeSnapshot(
+      makeRichV2Context({
+        showData: [
+          { topic: 'sleep', periods: ['week', 'month', 'last_month'] },
+          { topic: 'calendar', periods: ['today', 'tomorrow', 'week', 'month', 'last_month'] },
+        ],
+      }),
+    );
+    const stepsRes = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'How many steps today?', snapshot: noStepsSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('steps'),
+        win_app_data_mode: choice('query'),
+        win_app_data_period: choice('today'),
+      }),
+    );
+    expect(stepsRes).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'topic_not_advertised', fallbackToPi: false });
+
+    // Tasks cannot combine day period with overdue filter (no silent drop)
+    const fullSnapshot = makeSnapshot();
+    const tasksConflictRes = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Show overdue tasks for tomorrow', snapshot: fullSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('tasks'),
+        win_app_data_mode: choice('show'),
+        win_app_data_period: choice('tomorrow'),
+        win_app_data_filter: choice('overdue'),
+      }),
+    );
+    expect(tasksConflictRes).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'tasks_period_and_overdue_conflict' });
+
+    // Tasks today/tomorrow scoped works cleanly
+    const tasksTomorrowRes = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Show my personal tasks for tomorrow', snapshot: fullSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('tasks'),
+        win_app_data_mode: choice('show'),
+        win_app_data_period: choice('tomorrow'),
+        win_app_data_scope: choice('personal'),
+      }),
+    );
+    expect(tasksTomorrowRes.kind).toBe('show-data');
+    if (tasksTomorrowRes.kind === 'show-data') {
+      expect(tasksTomorrowRes.request).toEqual({
+        operation: 'show-data',
+        topic: 'tasks',
+        period: 'tomorrow',
+        scope: 'personal',
+      });
+    }
+  });
+
+  it('preserves explicit calendar free-time intent, never degrades to ordinary grid or turns busy into free, and handles durationMinutes 15..480', () => {
+    const withFreeSnapshot = makeSnapshot();
+    const withoutFreeSnapshot = makeSnapshot(
+      makeRichV2Context({
+        showData: [
+          { topic: 'calendar', periods: ['today', 'tomorrow', 'week', 'month', 'last_month'] },
+        ],
+      }),
+    );
+
+    // 1. Free today with explicit 45m duration (h_0 + m_45)
+    const free45Res = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'When am I free today for 45 minutes?', snapshot: withFreeSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('query'),
+        win_app_data_period: choice('today'),
+        win_app_data_filter: choice('free'),
+        win_app_free_duration_state: choice('exact'),
+        win_app_free_duration_hours: choice('h_0'),
+        win_app_free_duration_minutes: choice('m_45'),
+      }),
+      { currentSnapshot: withFreeSnapshot },
+    );
+    expect(free45Res.kind).toBe('show-data');
+    if (free45Res.kind === 'show-data') {
+      expect(free45Res.request).toEqual({
+        operation: 'show-data',
+        topic: 'calendar',
+        period: 'today',
+        filter: 'free',
+        durationMinutes: 45,
+      });
+      // Model/planner NEVER populates availability or timeZone
+      expect('availability' in free45Res.request).toBe(false);
+      expect('timeZone' in free45Res.request).toBe(false);
+    }
+
+    // 2. Boundary durations 15m and 480m (8h) accepted
+    for (const [h, m, expected] of [
+      ['h_0', 'm_15', 15],
+      ['h_1', 'm_30', 90],
+      ['h_8', 'm_0', 480],
+    ] as const) {
+      const res = decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: `Free tomorrow for ${expected} min?`, snapshot: withFreeSnapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('calendar'),
+          win_app_data_mode: choice('query'),
+          win_app_data_period: choice('tomorrow'),
+          win_app_data_filter: choice('free'),
+          win_app_free_duration_state: choice('exact'),
+          win_app_free_duration_hours: choice(h),
+          win_app_free_duration_minutes: choice(m),
+        }),
+      );
+      expect(res.kind).toBe('show-data');
+      if (res.kind === 'show-data') {
+        expect(res.request).toMatchObject({ topic: 'calendar', period: 'tomorrow', filter: 'free', durationMinutes: expected });
+      }
+    }
+
+    // 3. Snapshot WITHOUT filters:['free'] -> preserves explicit free intent and returns terminal unsupported (NEVER degrades!)
+    const unadvertisedFreeRes = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'When am I free today?', snapshot: withoutFreeSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('query'),
+        win_app_data_period: choice('today'),
+        win_app_data_filter: choice('free'),
+      }),
+    );
+    expect(unadvertisedFreeRes).toMatchObject({
+      kind: 'error',
+      code: 'unsupported',
+      reason: 'free_filter_not_advertised',
+      terminal: true,
+      retryable: false,
+      fallbackToPi: false,
+    });
+
+    // 4. Free + unsupported period (week/month/last_month) -> terminal unsupported, NEVER degrades
+    for (const badPeriod of ['week', 'month', 'last_month']) {
+      const res = decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: `When am I free this ${badPeriod}?`, snapshot: withFreeSnapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('calendar'),
+          win_app_data_mode: choice('query'),
+          win_app_data_period: choice(badPeriod),
+          win_app_data_filter: choice('free'),
+        }),
+      );
+      expect(res).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'free_period_not_supported', fallbackToPi: false });
+    }
+
+    // 5. Free without explicit today/tomorrow -> terminal ambiguous (free_period_required)
+    const missingPeriodFreeRes = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'When am I free?', snapshot: withFreeSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('query'),
+        win_app_data_period: choice('none'),
+        win_app_data_filter: choice('free'),
+      }),
+    );
+    expect(missingPeriodFreeRes).toMatchObject({ kind: 'error', code: 'ambiguous', reason: 'free_period_required' });
+
+    // 6. Busy-time query NEVER turns into filter:'free'
+    const busyRes = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'When am I busy today?', snapshot: withFreeSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('query'),
+        win_app_data_period: choice('today'),
+        win_app_data_filter: choice('busy'),
+      }),
+    );
+    expect(busyRes.kind).toBe('show-data');
+    if (busyRes.kind === 'show-data') {
+      expect(busyRes.request).toEqual({ operation: 'show-data', topic: 'calendar', period: 'today' });
+      expect('filter' in busyRes.request).toBe(false);
+    }
+
+    // 7. Duration negative cases: out_of_range, unclear, computed <15 or >480, and duration on non-free query
+    const outOfRangeRes = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Free today for 10 minutes?', snapshot: withFreeSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('query'),
+        win_app_data_period: choice('today'),
+        win_app_data_filter: choice('free'),
+        win_app_free_duration_state: choice('out_of_range'),
+      }),
+    );
+    expect(outOfRangeRes).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'free_duration_out_of_range' });
+
+    const computedTooLongRes = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Free today for 8h 1m?', snapshot: withFreeSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('query'),
+        win_app_data_period: choice('today'),
+        win_app_data_filter: choice('free'),
+        win_app_free_duration_state: choice('exact'),
+        win_app_free_duration_hours: choice('h_8'),
+        win_app_free_duration_minutes: choice('m_1'),
+      }),
+    );
+    expect(computedTooLongRes).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'free_duration_out_of_range' });
+
+    const unclearDurationRes = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Free today for a quick break?', snapshot: withFreeSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('query'),
+        win_app_data_period: choice('today'),
+        win_app_data_filter: choice('free'),
+        win_app_free_duration_state: choice('unclear'),
+      }),
+    );
+    expect(unclearDurationRes).toMatchObject({ kind: 'error', code: 'ambiguous', reason: 'free_duration_unclear' });
+
+    const durationOnOrdinaryCalRes = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Show calendar today for 30 minutes', snapshot: withFreeSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('show'),
+        win_app_data_period: choice('today'),
+        win_app_data_filter: choice('none'),
+        win_app_free_duration_state: choice('exact'),
+        win_app_free_duration_hours: choice('h_0'),
+        win_app_free_duration_minutes: choice('m_30'),
+      }),
+    );
+    expect(durationOnOrdinaryCalRes).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'duration_not_supported' });
+
+    // 8. Owner-supplied timezone, availability, raw note path, and unsupported modifiers rejected cleanly
+    for (const [flag, code, reason] of [
+      ['owner_timezone', 'refused', 'owner_supplied_timezone_rejected'],
+      ['owner_availability', 'refused', 'owner_supplied_availability_rejected'],
+      ['owner_note_path', 'refused', 'owner_supplied_path_rejected'],
+      ['unsupported_modifier', 'unsupported', 'unsupported_data_modifier'],
+    ] as const) {
+      const res = decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Show calendar free today in UTC', snapshot: withFreeSnapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('calendar'),
+          win_app_data_mode: choice('query'),
+          win_app_data_period: choice('today'),
+          win_app_data_filter: choice('free'),
+          win_app_data_unsupported_input: choice(flag),
+        }),
+      );
+      expect(res).toMatchObject({ kind: 'error', code, reason, terminal: true, fallbackToPi: false });
+    }
+  });
+
+  it('validates DST-aware availability strictly and rejects availability on every non-calendar-free command', () => {
+    expect(isValidWindowsFreeDurationMinutes(15)).toBe(true);
+    expect(isValidWindowsFreeDurationMinutes(480)).toBe(true);
+    expect(isValidWindowsFreeDurationMinutes(14)).toBe(false);
+    expect(isValidWindowsFreeDurationMinutes(481)).toBe(false);
+    expect(isValidWindowsFreeDurationMinutes(30.5)).toBe(false);
+
+    expect(isValidIanaTimeZone('Europe/Copenhagen')).toBe(true);
+    expect(isValidIanaTimeZone('UTC')).toBe(true);
+    expect(isValidIanaTimeZone('+02:00')).toBe(false);
+    expect(isValidIanaTimeZone('-05:00')).toBe(false);
+    expect(isValidIanaTimeZone('Mars/Olympus')).toBe(false);
+
+    // 1. Valid normal 24h day (Europe/Copenhagen 2026-06-15, UTC+2) with adjacent disjoint slots
+    const normalDay: WindowsCalendarAvailability = {
+      timeZone: 'Europe/Copenhagen',
+      start: '2026-06-14T22:00:00.000Z',
+      end: '2026-06-15T22:00:00.000Z',
+      minimumMinutes: 30,
+      slots: [
+        { start: '2026-06-15T07:00:00.000Z', end: '2026-06-15T08:00:00.000Z' },
+        { start: '2026-06-15T08:00:00.000Z', end: '2026-06-15T08:30:00.000Z' },
+      ],
+    };
+    expect(validateWindowsCalendarAvailability(normalDay).ok).toBe(true);
+    const builtCmd = buildCalendarFreeShowDataCommand('today', normalDay, { target: 'desktop' });
+    expect(builtCmd).toEqual({
+      operation: 'show-data',
+      target: 'desktop',
+      topic: 'calendar',
+      period: 'today',
+      filter: 'free',
+      availability: normalDay,
+    });
+    expect(validateWindowsShowDataWireCommand(builtCmd).ok).toBe(true);
+
+    // 2. Valid DST spring-forward 23h day (Europe/Copenhagen 2026-03-29: UTC+1 -> UTC+2)
+    const dstSpringForward: WindowsCalendarAvailability = {
+      timeZone: 'Europe/Copenhagen',
+      start: '2026-03-28T23:00:00.000Z',
+      end: '2026-03-29T22:00:00.000Z',
+      minimumMinutes: 15,
+      slots: [], // verified empty state
+    };
+    expect(validateWindowsCalendarAvailability(dstSpringForward).ok).toBe(true);
+
+    // 3. Valid DST fall-back 25h day (Europe/Copenhagen 2026-10-25: UTC+2 -> UTC+1)
+    const dstFallBack: WindowsCalendarAvailability = {
+      timeZone: 'Europe/Copenhagen',
+      start: '2026-10-24T22:00:00.000Z',
+      end: '2026-10-25T23:00:00.000Z',
+      minimumMinutes: 60,
+      slots: [{ start: '2026-10-25T00:00:00.000Z', end: '2026-10-25T02:00:00.000Z' }],
+    };
+    expect(validateWindowsCalendarAvailability(dstFallBack).ok).toBe(true);
+
+    // 4. Negative availability cases — and verify no timestamps/titles/IDs leak in error reasons
+    const badCases: Array<[string, unknown]> = [
+      ['non_ms_utc', { ...normalDay, start: '2026-06-14T22:00:00Z' }],
+      ['offset_timestamp', { ...normalDay, start: '2026-06-15T00:00:00.000+02:00' }],
+      ['raw_offset_tz', { ...normalDay, timeZone: '+02:00' }],
+      ['two_day_range', { ...normalDay, end: '2026-06-16T22:00:00.000Z' }],
+      ['off_by_1ms', { ...normalDay, end: '2026-06-15T21:59:59.999Z' }],
+      ['min_too_low', { ...normalDay, minimumMinutes: 14 }],
+      ['min_too_high', { ...normalDay, minimumMinutes: 481 }],
+      ['slot_too_short', { ...normalDay, slots: [{ start: '2026-06-15T07:00:00.000Z', end: '2026-06-15T07:29:00.000Z' }] }],
+      ['slot_out_of_bounds', { ...normalDay, slots: [{ start: '2026-06-14T21:00:00.000Z', end: '2026-06-14T23:00:00.000Z' }] }],
+      [
+        'overlapping_slots',
+        {
+          ...normalDay,
+          slots: [
+            { start: '2026-06-15T07:00:00.000Z', end: '2026-06-15T08:00:00.000Z' },
+            { start: '2026-06-15T07:30:00.000Z', end: '2026-06-15T09:00:00.000Z' },
+          ],
+        },
+      ],
+      [
+        'unsorted_slots',
+        {
+          ...normalDay,
+          slots: [
+            { start: '2026-06-15T10:00:00.000Z', end: '2026-06-15T11:00:00.000Z' },
+            { start: '2026-06-15T07:00:00.000Z', end: '2026-06-15T08:00:00.000Z' },
+          ],
+        },
+      ],
+      [
+        'extra_event_title_key',
+        {
+          ...normalDay,
+          slots: [{ start: '2026-06-15T07:00:00.000Z', end: '2026-06-15T08:00:00.000Z', title: 'SECRET_MEETING' }],
+        },
+      ],
+      [
+        'over_100_slots',
+        {
+          ...normalDay,
+          minimumMinutes: 15,
+          slots: Array.from({ length: 101 }, (_, i) => ({
+            start: new Date(Date.parse(normalDay.start) + i * 10 * 60_000).toISOString(),
+            end: new Date(Date.parse(normalDay.start) + (i * 10 + 15) * 60_000).toISOString(),
+          })),
+        },
+      ],
+    ];
+    for (const [, badVal] of badCases) {
+      const checked = validateWindowsCalendarAvailability(badVal);
+      expect(checked.ok).toBe(false);
+      if (!checked.ok) {
+        expect(checked.reason).not.toContain('SECRET_MEETING');
+        expect(checked.reason).not.toContain('2026-');
+      }
+    }
+
+    // 5. Reject availability on EVERY non-calendar-free command, and require it on calendar+free
+    expect(
+      validateWindowsShowDataWireCommand({ operation: 'show-data', topic: 'calendar', period: 'today', availability: normalDay }).ok,
+    ).toBe(false);
+    expect(
+      validateWindowsShowDataWireCommand({ operation: 'show-data', topic: 'calendar', period: 'today', filter: 'free' }).ok,
+    ).toBe(false);
+    expect(
+      validateWindowsShowDataWireCommand({ operation: 'show-data', topic: 'calendar', period: 'week', filter: 'free', availability: normalDay }).ok,
+    ).toBe(false);
+    expect(
+      validateWindowsShowDataWireCommand({ operation: 'show-data', topic: 'steps', period: 'today', availability: normalDay }).ok,
+    ).toBe(false);
+    expect(
+      validateWindowsShowDataWireCommand({ operation: 'show-data', topic: 'note', notePath: 'Personal/Plan.md', availability: normalDay }).ok,
+    ).toBe(false);
+    expect(
+      validateWindowsControlCommandPlan({
+        operation: 'control',
+        revision: 'rev_001',
+        ref: 'btn_back',
+        action: 'activate',
+        availability: normalDay,
+      }).ok,
+    ).toBe(false);
+  });
+});
+
