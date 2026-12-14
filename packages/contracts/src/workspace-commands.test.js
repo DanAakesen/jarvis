@@ -6,11 +6,13 @@ import {
   isWorkspaceCommand,
   isWorkspaceControlContext,
   isWorkspaceControlText,
+  isWorkspaceModelCommand,
   isWorkspaceNotePath,
   isWorkspaceSnapshot,
   workspaceCommandProblems,
   workspaceCommandSchema,
   workspaceControlContextSchema,
+  workspaceWireCommandProblems,
 } from './index.js';
 
 test('only a phone can advertise and receive a direct current-location lookup', () => {
@@ -113,12 +115,56 @@ test('a control command carries exactly a revision, a ref and a supported action
   assert.match(workspaceCommandProblems({ ...command, revision: 'bad revision' })[0].problem, /current controlContext/);
 });
 
-test('workspace-ready accepts optional numeric windowsControlVersion 2 and rejects other values', () => {
+test('workspace-ready validates real Windows, v1, non-Windows envelopes and rejects invalid or unknown fields', () => {
   const sessionId = '11111111-1111-4111-8111-111111111111';
-  assert.ok(isNowSseEvent({ event: 'workspace-ready', data: { sessionId } }));
-  assert.ok(isNowSseEvent({ event: 'workspace-ready', data: { sessionId, windowsControlVersion: 2 } }));
-  for (const windowsControlVersion of [1, 3, '2', true, null]) {
-    assert.equal(isNowSseEvent({ event: 'workspace-ready', data: { sessionId, windowsControlVersion } }), false);
+  const trustedBlobHost = 'jarvisblobs.blob.core.windows.net';
+
+  const valid = [
+    // Non-Windows (browser / iPhone)
+    { sessionId },
+    { sessionId, trustedBlobHost },
+    // Real v2 Windows envelopes from core/now.ts (with/without pcHost, voice tab true/false, blob host)
+    { sessionId, windowsControlVersion: 2, windowsTurnOrigin: true, windowsVoiceTab: false },
+    { sessionId, windowsControlVersion: 2, windowsTurnOrigin: true, windowsVoiceTab: true },
+    { sessionId, windowsControlVersion: 2, windowsTurnOrigin: true, windowsVoiceTab: false, pcHost: true },
+    { sessionId, windowsControlVersion: 2, windowsTurnOrigin: true, windowsVoiceTab: true, pcHost: true, trustedBlobHost },
+    // v1 Windows envelopes (no windowsControlVersion)
+    { sessionId, windowsTurnOrigin: true, windowsVoiceTab: false },
+    { sessionId, windowsTurnOrigin: true, windowsVoiceTab: true, pcHost: true },
+    { sessionId, windowsControlVersion: 2 },
+  ];
+  for (const data of valid) {
+    assert.equal(isNowSseEvent({ event: 'workspace-ready', data }), true, `expected valid workspace-ready: ${JSON.stringify(data)}`);
+  }
+
+  const invalid = [
+    {},
+    { sessionId: '' },
+    { sessionId: 42 },
+    { sessionId, windowsControlVersion: 1 },
+    { sessionId, windowsControlVersion: 3 },
+    { sessionId, windowsControlVersion: '2' },
+    { sessionId, windowsControlVersion: true },
+    { sessionId, windowsControlVersion: null },
+    { sessionId, windowsTurnOrigin: false },
+    { sessionId, windowsTurnOrigin: 'true' },
+    { sessionId, windowsTurnOrigin: 1 },
+    { sessionId, windowsTurnOrigin: null },
+    { sessionId, windowsVoiceTab: 'true' },
+    { sessionId, windowsVoiceTab: 1 },
+    { sessionId, windowsVoiceTab: null },
+    { sessionId, pcHost: false },
+    { sessionId, pcHost: 'true' },
+    { sessionId, pcHost: 1 },
+    { sessionId, pcHost: null },
+    { sessionId, trustedBlobHost: '' },
+    { sessionId, trustedBlobHost: 123 },
+    { sessionId, trustedBlobHost: null },
+    { sessionId, extra: true },
+    { sessionId, windowsControlVersion: 2, windowsTurnOrigin: true, windowsVoiceTab: false, desktopHost: true },
+  ];
+  for (const data of invalid) {
+    assert.equal(isNowSseEvent({ event: 'workspace-ready', data }), false, `expected invalid workspace-ready: ${JSON.stringify(data)}`);
   }
 });
 
@@ -232,7 +278,8 @@ test('v2 control commands enforce action params, exact text/match bounds, distin
   ];
   for (const command of valid) {
     assert.ok(isWorkspaceCommand(command));
-    assert.deepEqual(workspaceCommandProblems(command), []);
+    assert.equal(isWorkspaceModelCommand(command), false);
+    assert.deepEqual(workspaceWireCommandProblems(command), []);
   }
 
   const invalid = [
@@ -264,16 +311,17 @@ test('v2 control commands enforce action params, exact text/match bounds, distin
   ];
   for (const command of invalid) {
     assert.equal(isWorkspaceCommand(command), false);
-    const problems = workspaceCommandProblems(command);
+    assert.equal(isWorkspaceModelCommand(command), false);
+    const problems = workspaceWireCommandProblems(command);
     assert.ok(problems.length > 0, `expected diagnostic for invalid control command ${JSON.stringify(command)}`);
   }
 
-  // Diagnostics never echo sensitive text, match or untrusted action values
+  // Wire diagnostics never echo sensitive text, match or untrusted action values
   const secret = 'PRIVATE_DRAFT_SECRET_991';
-  const badText = workspaceCommandProblems({ ...base, action: 'append', text: `${secret}\u0007` });
+  const badText = workspaceWireCommandProblems({ ...base, action: 'append', text: `${secret}\u0007` });
   assert.ok(badText.length > 0);
   assert.equal(JSON.stringify(badText).includes(secret), false);
-  const badAction = workspaceCommandProblems({ ...base, action: secret, viewId: 'v1' });
+  const badAction = workspaceWireCommandProblems({ ...base, action: secret, viewId: 'v1' });
   assert.equal(JSON.stringify(badAction).includes(secret), false);
   assert.ok(isWorkspaceControlText('😀'.repeat(2000)));
   assert.equal(isWorkspaceControlText('😀'.repeat(2001)), false);
@@ -284,6 +332,7 @@ test('show-data validates topic-specific options, strict NFC notePath, desktop-o
   assert.equal(workspaceCommandSchema.properties.operation.enum.includes('show-data'), false);
   // Preserve legacy show(viewId).
   assert.ok(isWorkspaceCommand({ commandId: 'legacy-show', operation: 'show', viewId: 'mainView' }));
+  assert.ok(isWorkspaceModelCommand({ commandId: 'legacy-show', operation: 'show', viewId: 'mainView' }));
 
   const base = { commandId: 'sd-1', operation: 'show-data' };
   const valid = [
@@ -305,7 +354,8 @@ test('show-data validates topic-specific options, strict NFC notePath, desktop-o
   ];
   for (const command of valid) {
     assert.ok(isWorkspaceCommand(command));
-    assert.deepEqual(workspaceCommandProblems(command), []);
+    assert.equal(isWorkspaceModelCommand(command), false);
+    assert.deepEqual(workspaceWireCommandProblems(command), []);
   }
 
   const invalid = [
@@ -335,7 +385,8 @@ test('show-data validates topic-specific options, strict NFC notePath, desktop-o
   ];
   for (const command of invalid) {
     assert.equal(isWorkspaceCommand(command), false);
-    const problems = workspaceCommandProblems(command);
+    assert.equal(isWorkspaceModelCommand(command), false);
+    const problems = workspaceWireCommandProblems(command);
     assert.ok(problems.length > 0, `expected diagnostic for invalid show-data command ${JSON.stringify(command)}`);
   }
 
@@ -366,7 +417,7 @@ test('show-data validates topic-specific options, strict NFC notePath, desktop-o
   for (const notePath of badPaths) {
     assert.equal(isWorkspaceNotePath(notePath), false, `expected invalid notePath: ${JSON.stringify(notePath)}`);
     assert.equal(isWorkspaceCommand({ ...base, topic: 'note', notePath }), false);
-    const problems = workspaceCommandProblems({ ...base, topic: 'note', notePath });
+    const problems = workspaceWireCommandProblems({ ...base, topic: 'note', notePath });
     assert.ok(problems.length > 0);
     if (notePath.length > 4) {
       assert.equal(JSON.stringify(problems).includes(notePath), false);
@@ -424,7 +475,8 @@ test('show-data calendar filter:free requires today/tomorrow and strict DST-awar
   ]) {
     assert.ok(isWorkspaceCalendarAvailability(command.availability));
     assert.ok(isWorkspaceCommand(command));
-    assert.deepEqual(workspaceCommandProblems(command), []);
+    assert.equal(isWorkspaceModelCommand(command), false);
+    assert.deepEqual(workspaceWireCommandProblems(command), []);
   }
 
   // Reject old protocol, invalid periods, non-desktop targets, and availability on any other command or snapshot.
@@ -449,7 +501,8 @@ test('show-data calendar filter:free requires today/tomorrow and strict DST-awar
   ];
   for (const command of invalidCommands) {
     assert.equal(isWorkspaceCommand(command), false, `expected invalid command: ${JSON.stringify(command)}`);
-    assert.ok(workspaceCommandProblems(command).length > 0);
+    assert.equal(isWorkspaceModelCommand(command), false);
+    assert.ok(workspaceWireCommandProblems(command).length > 0);
   }
 
   // Never accepted on controlContext or snapshot.
@@ -531,12 +584,12 @@ test('show-data calendar filter:free requires today/tomorrow and strict DST-awar
     assert.equal(isWorkspaceCalendarAvailability(availability), false);
     const command = { ...base, period: 'today', filter: 'free', availability };
     assert.equal(isWorkspaceCommand(command), false);
-    const problems = workspaceCommandProblems(command);
+    const problems = workspaceWireCommandProblems(command);
     assert.ok(problems.length > 0, `expected diagnostic for invalid availability: ${JSON.stringify(availability)}`);
   }
 
-  // Diagnostics never leak event details, titles, IDs, unknown keys or timestamps.
-  const leaked = workspaceCommandProblems({
+  // Wire diagnostics never leak event details, titles, IDs, unknown keys or timestamps.
+  const leaked = workspaceWireCommandProblems({
     ...base,
     period: 'today',
     filter: 'free',
@@ -554,4 +607,94 @@ test('show-data calendar filter:free requires today/tomorrow and strict DST-awar
   for (const forbidden of ['Secret/Zone_999', '09:11:22', '17:33:44', 'secretEventId', 'EVT_PRIVATE_42', 'Private Doctor Visit', '10:15:00']) {
     assert.equal(serialized.includes(forbidden), false, `diagnostic must not leak ${forbidden}`);
   }
+});
+
+test('model workspaceCommandProblems and isWorkspaceModelCommand mirror workspaceCommandSchema with zero v2 leaks', () => {
+  const fabricatedAvailability = {
+    timeZone: 'Europe/Copenhagen',
+    start: '2026-12-14T23:00:00.000Z',
+    end: '2026-12-15T23:00:00.000Z',
+    minimumMinutes: 30,
+    slots: [{ start: '2026-12-15T08:00:00.000Z', end: '2026-12-15T09:30:00.000Z' }],
+  };
+  const forbiddenLeaks = [
+    'show-data',
+    'current-location',
+    'apple-maps',
+    'activate',
+    'enable',
+    'disable',
+    'append',
+    'replace',
+    'save',
+    'grow',
+    'shrink',
+    'move-before',
+    'move-after',
+    'availability',
+    'interval',
+    'notePath',
+    'relativeRef',
+    'match',
+    'muscle',
+    'text',
+  ];
+
+  // Exact review examples: invalid op, invalid control action, forged v2 control, and show-data with omitted/fabricated availability.
+  const badOp = workspaceCommandProblems({ commandId: 'm1', operation: 'bogus' });
+  assert.equal(badOp.length, 1);
+  assert.equal(badOp[0].path, 'operation');
+
+  const badControlAction = workspaceCommandProblems({
+    commandId: 'm2', operation: 'control', revision: 'r1', ref: 't1', action: 'bogus',
+  });
+  assert.deepEqual(badControlAction, [{ path: 'action', problem: 'must be open, select or resume' }]);
+
+  const v2Cases = [
+    { commandId: 'm3', operation: 'show-data', topic: 'calendar', period: 'today', filter: 'free' },
+    { commandId: 'm4', operation: 'show-data', topic: 'calendar', period: 'today', filter: 'free', availability: fabricatedAvailability },
+    { commandId: 'm5', operation: 'show-data', topic: 'steps', period: 'today' },
+    { commandId: 'm6', operation: 'show-data', topic: 'note', notePath: 'Personal/Plan.md' },
+    { commandId: 'm7', operation: 'control', revision: 'r1', ref: 't1', action: 'activate' },
+    { commandId: 'm8', operation: 'control', revision: 'r1', ref: 't1', action: 'enable', target: 'phone' },
+    { commandId: 'm9', operation: 'control', revision: 'r1', ref: 't1', action: 'append', text: 'injected' },
+    { commandId: 'm10', operation: 'control', revision: 'r1', ref: 't1', action: 'replace', match: 'a', text: 'b' },
+    { commandId: 'm11', operation: 'control', revision: 'r1', ref: 't1', action: 'move-before', relativeRef: 't2' },
+    { commandId: 'm12', operation: 'control', revision: 'r1', ref: 't1', action: 'select', text: 'extra' },
+    { commandId: 'm13', operation: 'control', revision: 'r1', ref: 't1', action: 'select', availability: fabricatedAvailability },
+    { commandId: 'm14', operation: 'navigate', page: 'home', availability: fabricatedAvailability },
+    { commandId: 'm15', operation: 'current-location', target: 'phone' },
+  ];
+
+  for (const command of v2Cases) {
+    assert.equal(isWorkspaceModelCommand(command), false, `model validator must reject ${JSON.stringify(command)}`);
+    const problems = workspaceCommandProblems(command);
+    assert.ok(problems.length > 0, `expected model diagnostic for ${JSON.stringify(command)}`);
+    const serialized = JSON.stringify(problems);
+    for (const token of forbiddenLeaks) {
+      const pattern = new RegExp(`(?<![a-z-])${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z-])`, 'i');
+      assert.equal(pattern.test(serialized), false, `model diagnostic leaked ${token} for ${JSON.stringify(command)}: ${serialized}`);
+    }
+  }
+
+  for (const token of forbiddenLeaks) {
+    const pattern = new RegExp(`(?<![a-z-])${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z-])`, 'i');
+    assert.equal(pattern.test(JSON.stringify(badOp)), false, `badOp leaked ${token}`);
+    assert.equal(pattern.test(JSON.stringify(badControlAction)), false, `badControlAction leaked ${token}`);
+  }
+
+  // Valid model v1 control and navigate commands remain accepted with empty diagnostics.
+  for (const action of ['open', 'select', 'resume']) {
+    const command = { commandId: 'ok-1', operation: 'control', revision: 'r1', ref: 't1', action };
+    assert.equal(isWorkspaceModelCommand(command), true);
+    assert.deepEqual(workspaceCommandProblems(command), []);
+  }
+  assert.equal(isWorkspaceModelCommand({ commandId: 'ok-2', operation: 'navigate', page: 'home' }), true);
+  assert.deepEqual(workspaceCommandProblems({ commandId: 'ok-2', operation: 'navigate', page: 'home' }), []);
+
+  // Internal wire diagnostics still report availability when validating show-data directly.
+  const wireFreeMissing = workspaceWireCommandProblems({
+    commandId: 'w1', operation: 'show-data', topic: 'calendar', period: 'today', filter: 'free',
+  });
+  assert.ok(wireFreeMissing.some((entry) => entry.path === 'availability'));
 });

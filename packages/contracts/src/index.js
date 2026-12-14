@@ -1517,11 +1517,29 @@ export function isWorkspaceCommand(value, options = {}) {
   }
 }
 
+const modelWorkspaceOperations = Object.freeze(new Set(workspaceCommandSchema.properties.operation.enum));
+
+/**
+ * Validates only commands permitted on the model-facing `workspace_command` tool surface
+ * (`workspaceCommandSchema`): excludes server-only `show-data`, v2 extended `control` actions,
+ * `current-location`, and `apple-maps`.
+ */
+export function isWorkspaceModelCommand(value, options = {}) {
+  if (!isObject(value) || typeof value.operation !== 'string' || !modelWorkspaceOperations.has(value.operation)) {
+    return false;
+  }
+  if (value.operation === 'control' &&
+    (typeof value.action !== 'string' || !workspaceControlV1Actions.includes(value.action))) {
+    return false;
+  }
+  return isWorkspaceCommand(value, options);
+}
+
 const workspaceProblemLimit = 3;
 const workspaceViewIdPattern = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const workspaceViewIdHint = 'must start with a letter, then letters, digits, _ or - (up to 64 characters)';
 const operationShape = (keys, required = keys) => Object.freeze({ keys, required });
-const workspaceOperationShapes = Object.freeze({
+const modelWorkspaceOperationShapes = Object.freeze({
   create: operationShape(['viewId', 'view']),
   update: operationShape(['viewId', 'view']),
   show: operationShape(['viewId']),
@@ -1544,15 +1562,24 @@ const workspaceOperationShapes = Object.freeze({
   'close-all': operationShape([]),
   pin: operationShape(['viewId']),
   unpin: operationShape(['viewId']),
+  control: operationShape(['revision', 'ref', 'action']),
+});
+const wireWorkspaceOperationShapes = Object.freeze({
+  ...modelWorkspaceOperationShapes,
   control: operationShape(['revision', 'ref', 'action', 'text', 'match', 'relativeRef'], ['revision', 'ref', 'action']),
   'show-data': operationShape(['topic', 'period', 'muscle', 'scope', 'filter', 'notePath', 'availability'], ['topic']),
 });
-const workspaceKnownExtraKeys = Object.freeze(new Set([
-  ...Object.keys(workspaceCommandSchema.properties),
+const modelWorkspaceKnownExtraKeys = Object.freeze(new Set(Object.keys(workspaceCommandSchema.properties)));
+const wireWorkspaceKnownExtraKeys = Object.freeze(new Set([
+  ...modelWorkspaceKnownExtraKeys,
   'text', 'match', 'relativeRef', 'topic', 'period', 'muscle', 'scope', 'filter', 'notePath', 'availability',
 ]));
-const workspaceActionValues = Object.freeze({
+const modelWorkspaceActionValues = Object.freeze({
   'voice-window': ['previous', 'next', 'close'], conversation: ['show', 'hide'], session: ['voice', 'camera'], 'context-panel': ['open', 'close', 'toggle'],
+  control: workspaceControlV1Actions,
+});
+const wireWorkspaceActionValues = Object.freeze({
+  ...modelWorkspaceActionValues,
   control: workspaceControlActions,
 });
 const workspaceSessionValues = Object.freeze({ voice: ['end'], camera: ['front', 'rear', 'off'] });
@@ -1608,7 +1635,7 @@ function eachWorkspaceItem(items, problems, visit) {
   for (let index = 0; index < items.length && problems.length < workspaceProblemLimit; index += 1) visit(items[index], index);
 }
 
-function workspaceFieldProblem(command, key) {
+function workspaceFieldProblem(command, key, wire = false) {
   const value = command[key];
   const range = (min, max) => Number.isFinite(value) && value >= min && value <= max
     ? undefined : `must be a number from ${min} to ${max}`;
@@ -1687,7 +1714,7 @@ function workspaceFieldProblem(command, key) {
         ? undefined
         : 'must be an object with timeZone, start, end, minimumMinutes and slots';
     case 'action': {
-      const actions = workspaceActionValues[command.operation];
+      const actions = (wire ? wireWorkspaceActionValues : modelWorkspaceActionValues)[command.operation];
       return actions.includes(value) ? undefined : `must be ${listText(actions)}`;
     }
     case 'value': {
@@ -2096,13 +2123,17 @@ function calendarAvailabilityProblems(availability, problems) {
   });
 }
 
-function workspaceOperationEffectiveShape(operation, value) {
-  const shape = workspaceOperationShapes[operation];
+function workspaceOperationEffectiveShape(operation, value, wire = false) {
+  const shapes = wire ? wireWorkspaceOperationShapes : modelWorkspaceOperationShapes;
+  const shape = shapes[operation];
   if (operation === 'context-panel') {
     return {
       allowed: value.action !== 'open' ? ['action'] : shape.keys,
       required: shape.required,
     };
+  }
+  if (!wire) {
+    return { allowed: shape.keys, required: shape.required };
   }
   if (operation === 'control') {
     if (value.action === 'append') {
@@ -2142,13 +2173,7 @@ function workspaceOperationEffectiveShape(operation, value) {
   return { allowed: shape.keys, required: shape.required };
 }
 
-/**
- * Explains why `isWorkspaceCommand(value, options)` rejects a command (or why the tool schema would), as up to
- * three `{ path, problem }` entries. Paths are known property names and array indexes; problems are static text,
- * enumerations and counts. It never repeats a value from `value`, so the result is safe to show to the model.
- * It returns `[]` when it finds nothing concrete to say.
- */
-export function workspaceCommandProblems(value, options = {}) {
+function collectWorkspaceCommandProblems(value, options, wire) {
   if (!isObject(value)) return [{ path: 'arguments', problem: 'must be a JSON object' }];
   const problems = [];
   if (typeof value.commandId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(value.commandId)) {
@@ -2158,31 +2183,33 @@ export function workspaceCommandProblems(value, options = {}) {
     addWorkspaceProblem(problems, 'target', `must be one of ${listText(workspaceCommandTargets)}`);
   } else if (value.operation === 'voice-window' && value.target !== undefined && value.target !== 'phone') {
     addWorkspaceProblem(problems, 'target', 'must be phone for a Voice result');
-  } else if ((value.operation === 'show-data' ||
+  } else if (wire && (value.operation === 'show-data' ||
     (value.operation === 'control' && typeof value.action === 'string' && workspaceControlExtendedActions.includes(value.action))) &&
     value.target !== undefined && value.target !== 'desktop') {
     addWorkspaceProblem(problems, 'target', 'must be desktop or omitted for this command');
   }
-  const operation = typeof value.operation === 'string' && Object.hasOwn(workspaceOperationShapes, value.operation)
+  const shapes = wire ? wireWorkspaceOperationShapes : modelWorkspaceOperationShapes;
+  const knownExtraKeys = wire ? wireWorkspaceKnownExtraKeys : modelWorkspaceKnownExtraKeys;
+  const operation = typeof value.operation === 'string' && Object.hasOwn(shapes, value.operation)
     ? value.operation : undefined;
   if (operation === undefined) {
     addWorkspaceProblem(problems, 'operation',
-      `${requiredText(value.operation)}must be one of ${listText(Object.keys(workspaceOperationShapes))}`);
+      `${requiredText(value.operation)}must be one of ${listText(Object.keys(shapes))}`);
     return problems;
   }
-  const shape = workspaceOperationShapes[operation];
-  const { allowed, required } = workspaceOperationEffectiveShape(operation, value);
+  const shape = shapes[operation];
+  const { allowed, required } = workspaceOperationEffectiveShape(operation, value, wire);
   const extra = Object.keys(value).filter((key) => !['commandId', 'operation', 'target', ...allowed].includes(key));
-  const knownExtra = extra.filter((key) => workspaceKnownExtraKeys.has(key));
+  const knownExtra = extra.filter((key) => knownExtraKeys.has(key));
   if (knownExtra.length > 0) {
     let notAllowed = `not allowed with operation ${operation}, which takes ${allowed.length > 0 ? `${listText(allowed, 'and')} only` : 'no other properties'}`;
     if (operation === 'create' || operation === 'update') {
       notAllowed += ' (position a view with a separate place, arrange, move or resize command)';
     } else if (operation === 'context-panel' && value.action !== 'open') {
       notAllowed += ' (view is only allowed when action is open)';
-    } else if (operation === 'control' && typeof value.action === 'string' && workspaceControlActions.includes(value.action)) {
+    } else if (wire && operation === 'control' && typeof value.action === 'string' && workspaceControlActions.includes(value.action)) {
       notAllowed += ` for action ${value.action}`;
-    } else if (operation === 'show-data' && typeof value.topic === 'string' && workspaceShowDataTopics.includes(value.topic)) {
+    } else if (wire && operation === 'show-data' && typeof value.topic === 'string' && workspaceShowDataTopics.includes(value.topic)) {
       notAllowed += ` for topic ${value.topic}`;
       if (value.topic === 'calendar' && knownExtra.includes('availability')) {
         notAllowed += ' (availability is only allowed when filter is free)';
@@ -2193,19 +2220,38 @@ export function workspaceCommandProblems(value, options = {}) {
   if (extra.length > knownExtra.length) addWorkspaceProblem(problems, 'arguments', 'has an unexpected property');
   for (const key of required) {
     if (value[key] !== undefined) continue;
-    const hint = key === 'view' ? `a JSON object like ${generatedViewExample}` : workspaceFieldProblem(value, key);
+    const hint = key === 'view' ? `a JSON object like ${generatedViewExample}` : workspaceFieldProblem(value, key, wire);
     addWorkspaceProblem(problems, key, `is required${hint === undefined ? '' : `, and ${key === 'view' ? 'must be ' : ''}${hint}`}`);
   }
   for (const key of shape.keys) {
     if (key !== 'view' && key !== 'availability' && allowed.includes(key) && value[key] !== undefined) {
-      addWorkspaceProblem(problems, key, workspaceFieldProblem(value, key));
+      addWorkspaceProblem(problems, key, workspaceFieldProblem(value, key, wire));
     }
   }
   if (allowed.includes('view') && value.view !== undefined) generatedViewProblems(value.view, options, problems);
-  if (allowed.includes('availability') && value.availability !== undefined) {
+  if (wire && allowed.includes('availability') && value.availability !== undefined) {
     calendarAvailabilityProblems(value.availability, problems);
   }
   return problems;
+}
+
+/**
+ * Explains why `isWorkspaceModelCommand(value, options)` / `workspaceCommandSchema` rejects a command, as up to
+ * three `{ path, problem }` entries. Mirrors only the model-facing schema surface (never discloses or coaches
+ * server-only `show-data`, v2 extended control actions/fields, or `availability`). Paths are known model property
+ * names and array indexes; problems are static text, enumerations and counts, never repeating values from `value`.
+ * It returns `[]` when it finds nothing concrete to say.
+ */
+export function workspaceCommandProblems(value, options = {}) {
+  return collectWorkspaceCommandProblems(value, options, false);
+}
+
+/**
+ * Internal/wire diagnostic explainer for full `isWorkspaceCommand(value, options)` payloads (including server-only
+ * `show-data`, v2 extended `control` actions/fields, and calendar `availability`). Never expose to model tool refusals.
+ */
+export function workspaceWireCommandProblems(value, options = {}) {
+  return collectWorkspaceCommandProblems(value, options, true);
 }
 
 const activityIdPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -2484,12 +2530,16 @@ export function isNowSseEvent(value, options = {}) {
       return isJarvisActivityEvent(value.data);
     case 'workspace-ready':
       return isObject(value.data) &&
-        Object.keys(value.data).every((key) => ['sessionId', 'trustedBlobHost', 'windowsControlVersion'].includes(key)) &&
+        Object.keys(value.data).every((key) =>
+          ['sessionId', 'trustedBlobHost', 'windowsControlVersion', 'windowsTurnOrigin', 'windowsVoiceTab', 'pcHost'].includes(key)) &&
         Object.keys(value.data).includes('sessionId') &&
         typeof value.data.sessionId === 'string' && workspaceSessionIdPattern.test(value.data.sessionId) &&
         (value.data.trustedBlobHost === undefined ||
           boundedText(value.data.trustedBlobHost, 253)) &&
-        (value.data.windowsControlVersion === undefined || value.data.windowsControlVersion === 2);
+        (value.data.windowsControlVersion === undefined || value.data.windowsControlVersion === 2) &&
+        (value.data.windowsTurnOrigin === undefined || value.data.windowsTurnOrigin === true) &&
+        (value.data.windowsVoiceTab === undefined || typeof value.data.windowsVoiceTab === 'boolean') &&
+        (value.data.pcHost === undefined || value.data.pcHost === true);
     case 'workspace-command':
       return isObject(value.data) && Object.keys(value.data).length === 2 &&
         Object.keys(value.data).every((key) => ['command', 'expiresAt'].includes(key)) &&

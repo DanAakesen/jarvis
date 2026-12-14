@@ -871,6 +871,15 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'context-panel'; action: 'open'; view?: GeneratedView }
   | { commandId: string; operation: 'context-panel'; action: 'close' | 'toggle' });
 
+/** Commands permitted on the model-facing `workspace_command` tool surface (matches `workspaceCommandSchema`). */
+export type WorkspaceModelCommand = Exclude<
+  WorkspaceCommand,
+  | { operation: 'current-location' }
+  | { operation: 'apple-maps' }
+  | { operation: 'show-data' }
+  | { operation: 'control'; action: WorkspaceControlExtendedAction }
+>;
+
 export type UsageRole = 'chat' | 'smoke' | 'voice' | 'vision' | 'research' | 'embeddings';
 export type UsageVerification = 'measured' | 'estimated' | 'unverified';
 export type UsagePeriod = 'today' | '7d' | '30d' | '90d' | 'all' | 'current_month' | 'last_month';
@@ -1089,13 +1098,23 @@ export function isWorkspaceCommand(
   value: unknown,
   options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
 ): value is WorkspaceCommand;
+/** Validates only commands permitted on the model-facing `workspace_command` tool surface. */
+export function isWorkspaceModelCommand(
+  value: unknown,
+  options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
+): value is WorkspaceModelCommand;
 /** One concrete reason a workspace command is invalid: a property path and static, value-free text. */
 export interface WorkspaceCommandProblem {
   readonly path: string;
   readonly problem: string;
 }
-/** Explains an invalid workspace command in up to three problems; `[]` when nothing concrete is found. */
+/** Explains an invalid model-facing workspace command in up to three problems; `[]` when nothing concrete is found. */
 export function workspaceCommandProblems(
+  value: unknown,
+  options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
+): WorkspaceCommandProblem[];
+/** Explains an invalid internal/wire workspace command (including server-only v2 operations and fields). */
+export function workspaceWireCommandProblems(
   value: unknown,
   options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
 ): WorkspaceCommandProblem[];
@@ -1173,7 +1192,17 @@ export type NowSseEvent =
   | { event: 'voice-wake'; data: JarvisVoiceWakeEvent }
   | { event: 'job'; data: BackgroundJob }
   | { event: 'jarvis-activity'; data: JarvisActivityEvent }
-  | { event: 'workspace-ready'; data: { sessionId: string; trustedBlobHost?: string; windowsControlVersion?: 2 } }
+  | {
+    event: 'workspace-ready';
+    data: {
+      sessionId: string;
+      trustedBlobHost?: string;
+      windowsControlVersion?: 2;
+      windowsTurnOrigin?: true;
+      windowsVoiceTab?: boolean;
+      pcHost?: true;
+    };
+  }
   | { event: 'workspace-command'; data: { command: WorkspaceCommand; expiresAt: number } }
   | { event: 'workspace-cancel'; data: { commandId: string } };
 export type WorkspaceSseEvent = Extract<NowSseEvent, { event: 'workspace-command' | 'workspace-cancel' }>;

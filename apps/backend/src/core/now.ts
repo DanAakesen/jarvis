@@ -319,13 +319,13 @@ data: ${JSON.stringify(frame.data)}
       }) : undefined;
     closeWorkspace = () => { detachBrowser?.(); detachPc?.(); workspaceConnection.close(); };
     const trustedBlobHost = viewValidation.trustedBlobHost;
-    const ready = {
+    const ready: Extract<NowSseEvent, { event: 'workspace-ready' }>['data'] = {
       sessionId: workspaceConnection.sessionId,
       ...(windows ? {
         windowsControlVersion: 2 as const,
-        windowsTurnOrigin: true,
+        windowsTurnOrigin: true as const,
         windowsVoiceTab: !!detachBrowser,
-        ...(detachPc ? { pcHost: true } : {}),
+        ...(detachPc ? { pcHost: true as const } : {}),
       } : {}),
       ...(trustedBlobHost ? { trustedBlobHost } : {}),
     };

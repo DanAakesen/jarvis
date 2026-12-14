@@ -123,7 +123,7 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     return { app, broker, address };
   }
 
-  it('advertises windowsControlVersion: 2 on workspace-ready only for authenticated Windows clients', async () => {
+  it('advertises windowsControlVersion: 2 on workspace-ready only for authenticated Windows clients and passes isNowSseEvent', async () => {
     const { address } = await startApp();
     const clientId = randomUUID();
 
@@ -132,10 +132,45 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     });
     openStreams.push(windowsStream);
     const windowsReady = await windowsStream.nextEvent();
+    expect(isNowSseEvent(windowsReady)).toBe(true);
     expect(windowsReady.event).toBe('workspace-ready');
     if (windowsReady.event !== 'workspace-ready') throw new Error('expected workspace-ready');
     expect(windowsReady.data.windowsControlVersion).toBe(2);
     expect(windowsReady.data.windowsTurnOrigin).toBe(true);
+    expect(windowsReady.data.windowsVoiceTab).toBe(false);
+    expect(windowsReady.data.pcHost).toBeUndefined();
+
+    // Windows client with voice panel browser + PC host emits windowsVoiceTab: true and pcHost: true.
+    const fullWindowsStream = await openSse(address, '/now/events', {
+      'x-jarvis-windows-client': randomUUID(),
+      'x-jarvis-panel-browser': '1',
+      'x-jarvis-pc-host': '1',
+    });
+    openStreams.push(fullWindowsStream);
+    const fullWindowsReady = await fullWindowsStream.nextEvent();
+    expect(isNowSseEvent(fullWindowsReady)).toBe(true);
+    expect(fullWindowsReady.event).toBe('workspace-ready');
+    expect(fullWindowsReady.data).toMatchObject({
+      windowsControlVersion: 2,
+      windowsTurnOrigin: true,
+      windowsVoiceTab: true,
+      pcHost: true,
+    });
+
+    // Windows client with voice panel browser and no PC host omits pcHost.
+    const voiceOnlyStream = await openSse(address, '/now/events', {
+      'x-jarvis-windows-client': randomUUID(),
+      'x-jarvis-panel-browser': '1',
+    });
+    openStreams.push(voiceOnlyStream);
+    const voiceOnlyReady = await voiceOnlyStream.nextEvent();
+    expect(isNowSseEvent(voiceOnlyReady)).toBe(true);
+    expect(voiceOnlyReady.data).toMatchObject({
+      windowsControlVersion: 2,
+      windowsTurnOrigin: true,
+      windowsVoiceTab: true,
+    });
+    expect(voiceOnlyReady.data.pcHost).toBeUndefined();
 
     // Browser query param, Origin header, Sec-Fetch-Mode, iPhone (no header), and invalid UUID must NEVER get v2.
     const nonWindowsCases: Array<{ path: string; headers: Record<string, string> }> = [
@@ -152,10 +187,13 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
       const stream = await openSse(address, testCase.path, testCase.headers);
       openStreams.push(stream);
       const ready = await stream.nextEvent();
+      expect(isNowSseEvent(ready)).toBe(true);
       expect(ready.event).toBe('workspace-ready');
       if (ready.event !== 'workspace-ready') throw new Error('expected workspace-ready');
       expect(ready.data.windowsControlVersion).toBeUndefined();
       expect(ready.data.windowsTurnOrigin).toBeUndefined();
+      expect(ready.data.windowsVoiceTab).toBeUndefined();
+      expect(ready.data.pcHost).toBeUndefined();
       stream.close();
     }
   });

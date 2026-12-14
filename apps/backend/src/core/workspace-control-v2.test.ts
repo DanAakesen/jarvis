@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceCalendarAvailability, WorkspaceCommand, WorkspaceControlContext, WorkspaceSnapshot } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { runFastPathToolCall } from './tool-origin.js';
-import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
 import {
   createTrustedCalendarAvailability,
@@ -522,8 +522,8 @@ describe('Windows control v2 broker (#2563)', () => {
     await expect(disconnected).rejects.toMatchObject({ name: 'ToolFailure', outcomeUnknown: true });
   });
 
-  it('blocks every alternate PI or generic workspace_command route to v2 control or show-data', async () => {
-    const { broker, origin, sent } = createHarness();
+  it('blocks every alternate PI or generic workspace_command route to v2 control or show-data without leaking v2 syntax', async () => {
+    const { broker, origin, conn, sent } = createHarness();
     const ownerRequest = {
       headers: {},
       principal: { objectId: owner, tenantId: 'tenant-1', scopes: [], roles: [], appId: 'app-1' },
@@ -543,6 +543,36 @@ describe('Windows control v2 broker (#2563)', () => {
       },
     } as never;
 
+    const fabricatedAvailability = copenhagenDay('2026-04-18T22:00:00.000Z', '2026-04-19T22:00:00.000Z', [
+      { start: '2026-04-19T10:00:00.000Z', end: '2026-04-19T11:00:00.000Z' },
+    ]);
+    const forbiddenLeaks = [
+      'show-data',
+      'Version 2',
+      'activate',
+      'enable',
+      'disable',
+      'append',
+      'replace',
+      'save',
+      'grow',
+      'shrink',
+      'move-before',
+      'move-after',
+      'availability',
+      'interval',
+      'notePath',
+      'relativeRef',
+      'match',
+      'text',
+    ];
+    const assertNoLeak = (text: string, label: string) => {
+      for (const token of forbiddenLeaks) {
+        const pattern = new RegExp(`(?<![a-z-])${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z-])`, 'i');
+        expect(text, `${label} leaked ${token}`).not.toMatch(pattern);
+      }
+    };
+
     await expect(broker.execute(owner, {
       commandId: randomUUID(),
       operation: 'show-data',
@@ -558,38 +588,165 @@ describe('Windows control v2 broker (#2563)', () => {
       action: 'activate',
     }, new AbortController().signal)).rejects.toBeInstanceOf(ToolRefusal);
 
-    await expect(windowsTurn.run(origin, () => runFastPathToolCall(ownerRequest, () => workspaceCommandTool.execute({
-      commandId: randomUUID(),
-      operation: 'show-data',
-      topic: 'note',
-      notePath: 'Personal/secret.md',
-    }, ownerRequest)))).rejects.toBeInstanceOf(ToolRefusal);
+    const forgedV2Payloads: Array<Record<string, unknown>> = [
+      { operation: 'show-data', topic: 'steps', period: 'today' },
+      { operation: 'show-data', topic: 'note', notePath: 'Personal/secret.md' },
+      { operation: 'show-data', topic: 'calendar', period: 'today', filter: 'free' },
+      { operation: 'show-data', topic: 'calendar', period: 'today', filter: 'free', availability: fabricatedAvailability },
+      { operation: 'control', revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
+      { operation: 'control', revision: 'rev-1', ref: 'tg-focus', action: 'enable' },
+      { operation: 'control', revision: 'rev-1', ref: 'draft-1', action: 'append', text: 'injected' },
+      { operation: 'control', revision: 'rev-1', ref: 'draft-1', action: 'replace', match: 'a', text: 'b' },
+      { operation: 'control', revision: 'rev-1', ref: 'tile-1', action: 'move-before', relativeRef: 'tile-2' },
+      { operation: 'control', revision: 'rev-1', ref: 'rail-tasks', action: 'select', availability: fabricatedAvailability },
+    ];
 
-    await expect(windowsTurn.run(origin, () => runFastPathToolCall(ownerRequest, () => workspaceCommandTool.execute({
-      commandId: randomUUID(),
-      operation: 'control',
-      revision: 'rev-1',
-      ref: 'draft-1',
-      action: 'append',
-      text: 'injected',
-    }, ownerRequest)))).rejects.toBeInstanceOf(ToolRefusal);
+    for (const payload of forgedV2Payloads) {
+      const fastPathError = await windowsTurn.run(origin, () => runFastPathToolCall(ownerRequest, () => workspaceCommandTool.execute(
+        { commandId: randomUUID(), ...payload }, ownerRequest, new AbortController().signal,
+      ))).then(() => undefined, (error: unknown) => error);
+      expect(fastPathError).toBeInstanceOf(ToolRefusal);
+      assertNoLeak((fastPathError as Error).message, `fastPath ${JSON.stringify(payload)}`);
 
-    await expect(workspaceCommandTool.execute({
-      commandId: randomUUID(),
-      operation: 'show-data',
-      topic: 'steps',
-      period: 'today',
-    }, piRequest)).rejects.toBeInstanceOf(ToolRefusal);
+      const piError = await windowsTurn.run(origin, () => workspaceCommandTool.execute(
+        { commandId: randomUUID(), ...payload }, piRequest, new AbortController().signal,
+      )).then(() => undefined, (error: unknown) => error);
+      expect(piError).toBeInstanceOf(ToolRefusal);
+      assertNoLeak((piError as Error).message, `piDirect ${JSON.stringify(payload)}`);
+    }
 
-    await expect(workspaceCommandTool.execute({
-      commandId: randomUUID(),
-      operation: 'control',
-      revision: 'rev-1',
-      ref: 'btn-sync',
-      action: 'activate',
-    }, piRequest)).rejects.toBeInstanceOf(ToolRefusal);
-
+    // Valid #2553 v1 actions still work: PI may select, PI open keeps its #2553 refusal, fast path may open.
+    const piOpenError = await windowsTurn.run(origin, () => workspaceCommandTool.execute({
+      commandId: randomUUID(), operation: 'control', revision: 'rev-1', ref: 'nav-cal', action: 'open',
+    }, piRequest, new AbortController().signal)).then(() => undefined, (error: unknown) => error);
+    expect(piOpenError).toBeInstanceOf(ToolRefusal);
+    expect((piOpenError as Error).message).toContain('Only a select control');
     expect(sent).toHaveLength(0);
+
+    const piSelect = windowsTurn.run(origin, () => workspaceCommandTool.execute({
+      commandId: randomUUID(), operation: 'control', revision: 'rev-1', ref: 'nav-cal', action: 'select',
+    }, piRequest, new AbortController().signal));
+    expect(sent).toHaveLength(1);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    await expect(piSelect).resolves.toMatchObject({ applied: true, operation: 'control', action: 'select' });
+  });
+
+  it('rejects forged v2 calls on POST /tools/workspace_command before execution with zero v2 leaks while preserving #2553 select', async () => {
+    const [{ buildApp }, { loadConfig }, { coreModule }, { createPiAuth }] = await Promise.all([
+      import('../app.js'),
+      import('../config.js'),
+      import('./index.js'),
+      import('../auth/pi-credential.js'),
+    ]);
+    const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+    const ownerId = config.auth.ownerObjectId;
+    const piAuth = createPiAuth(config.auth.tenantId, 'A'.repeat(43));
+    const app = buildApp(config, undefined, {
+      modules: [coreModule],
+      auth: async () => ({ objectId: ownerId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      piAuth,
+      toolCallStore: { record: async () => {} } as never,
+    });
+    const broker = app.workspaceCommands;
+    const clientId = randomUUID();
+    const dispatched: Array<Record<string, unknown>> = [];
+    const connection = broker.connect(ownerId, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        const command = data.command as unknown as Record<string, unknown>;
+        dispatched.push(command);
+        setImmediate(() => broker.acknowledge(ownerId, connection.sessionId, String(command.commandId), true));
+      }
+      return true;
+    }, false, clientId);
+    broker.updateSnapshot(ownerId, connection.sessionId, v2Snapshot({
+      targets: [
+        { ref: 'rail-tasks', label: 'Tasks', actions: ['select'] },
+        { ref: 'btn-sync', label: 'Sync now', actions: ['activate'] },
+        { ref: 'draft-1', label: 'Draft', actions: ['append', 'replace'] },
+      ],
+    }), clientId);
+
+    const headers = {
+      authorization: `Bearer ${piAuth.dispatch.token}`,
+      'x-jarvis-message-id': '101',
+      'x-jarvis-pi': 'turn',
+      'content-type': 'application/json',
+    };
+    const fabricatedAvailability = copenhagenDay('2026-04-18T22:00:00.000Z', '2026-04-19T22:00:00.000Z', [
+      { start: '2026-04-19T10:00:00.000Z', end: '2026-04-19T11:00:00.000Z' },
+    ]);
+    const forbiddenLeaks = [
+      'show-data',
+      'Version 2',
+      'activate',
+      'enable',
+      'disable',
+      'append',
+      'replace',
+      'save',
+      'grow',
+      'shrink',
+      'move-before',
+      'move-after',
+      'availability',
+      'interval',
+      'notePath',
+      'relativeRef',
+      'match',
+      'text',
+    ];
+
+    const routeOrigin: WindowsTurnOrigin = { ownerId, clientId, surface: 'desktop' };
+    bindWindowsTurn('101', routeOrigin);
+    try {
+      const forgedCases: Array<Record<string, unknown>> = [
+        { operation: 'bogus' },
+        { operation: 'show-data', topic: 'steps', period: 'today' },
+        { operation: 'show-data', topic: 'note', notePath: 'Personal/secret.md' },
+        { operation: 'show-data', topic: 'calendar', period: 'today', filter: 'free' },
+        { operation: 'show-data', topic: 'calendar', period: 'today', filter: 'free', availability: fabricatedAvailability },
+        { operation: 'control', revision: 'rev-1', ref: 'btn-sync', action: 'bogus' },
+        { operation: 'control', revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
+        { operation: 'control', revision: 'rev-1', ref: 'draft-1', action: 'append', text: 'injected' },
+        { operation: 'control', revision: 'rev-1', ref: 'rail-tasks', action: 'select', availability: fabricatedAvailability },
+      ];
+      for (const payload of forgedCases) {
+        const response = await app.inject({
+          method: 'POST',
+          url: '/tools/workspace_command',
+          headers,
+          payload: { commandId: randomUUID(), ...payload },
+        });
+        expect(response.statusCode).toBe(200);
+        const body = response.json() as { outcome: string; result?: { refused?: string } };
+        expect(body.outcome).toBe('refused');
+        // Fastify's generic root additionalProperties refusal names only the caller's own rejected key as
+        // `unexpected property '<key>'`; strip that exact rejection phrase so any leak into diagnostics or Allowed fails.
+        const serialized = JSON.stringify(body).replace(/unexpected property '[^']+'/g, 'unexpected property');
+        for (const token of forbiddenLeaks) {
+          const pattern = new RegExp(`(?<![a-z-])${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z-])`, 'i');
+          expect(serialized, `route response leaked ${token} for ${JSON.stringify(payload)}`).not.toMatch(pattern);
+        }
+      }
+      expect(dispatched).toHaveLength(0);
+
+      // Legitimate #2553 select still executes end-to-end on the same route.
+      const okResponse = await app.inject({
+        method: 'POST',
+        url: '/tools/workspace_command',
+        headers,
+        payload: { commandId: randomUUID(), operation: 'control', revision: 'rev-1', ref: 'rail-tasks', action: 'select' },
+      });
+      expect(okResponse.statusCode).toBe(200);
+      expect(okResponse.json()).toMatchObject({
+        outcome: 'ok',
+        result: { applied: true, operation: 'control', action: 'select' },
+      });
+      expect(dispatched).toHaveLength(1);
+    } finally {
+      releaseWindowsTurn('101');
+      await app.close();
+    }
   });
 
   it('keeps private draft text, match strings, note paths, labels, muscles, and availability out of signatures, receipts, and errors', async () => {

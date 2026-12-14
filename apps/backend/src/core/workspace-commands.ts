@@ -7,7 +7,7 @@ import type { FastifyInstance, FastifySchemaValidationError } from 'fastify';
 import {
   type AppleMapsQuery,
   htmlArtifactFrameSchema,
-  isWorkspaceCommand,
+  isWorkspaceModelCommand,
   isWorkspaceSnapshot,
   workspaceCommandProblems,
   workspaceCommandSchema,
@@ -1103,7 +1103,8 @@ export function isWorkspaceReflexOperation(args: Readonly<Record<string, unknown
  * screen advertised (#2553). Both are reversible UI state; ordinary direct owner calls keep the narrower list above.
  */
 export function isWorkspaceFastPathOperation(args: Readonly<Record<string, unknown>>): boolean {
-  return isWorkspaceReflexOperation(args) || args.operation === 'navigate' || args.operation === 'control';
+  return isWorkspaceReflexOperation(args) || args.operation === 'navigate' ||
+    (args.operation === 'control' && !isWorkspaceV2OnlyCommand(args));
 }
 
 const maxExplainedProblemCharacters = 356;
@@ -1161,18 +1162,9 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         throw new ToolRefusal('A browser session can only control existing windows, the conversation, the session and the layout. Creating, updating or navigating views is done by Jarvis. Nothing was changed or shown.');
       }
     }
-    // PI may use a Windows screen's select controls (its rail and scope choices, listed in its turn note), never the rows
-    // or recent items the fast path opens or resumes (#2553).
-    if (isJarvisToolCall(request) && typeof input === 'object' && input !== null && !Array.isArray(input) &&
-        (input as Record<string, unknown>).operation === 'control' && (input as Record<string, unknown>).action !== 'select') {
-      throw new ToolRefusal('Only a select control the Windows screen lists can be used here, so nothing was opened or selected.');
-    }
-    if (isWorkspaceV2OnlyCommand(input)) {
-      throw new ToolRefusal('Version 2 Windows control and show-data commands are unavailable through this tool, so nothing was changed or shown.');
-    }
     const guidance = appleMapsGuidance(input) ?? proseViewGuidance(input);
     if (guidance) throw new ToolRefusal(guidance);
-    if (!isWorkspaceCommand(input, generatedViewValidationOptions(request.server))) {
+    if (!isWorkspaceModelCommand(input, generatedViewValidationOptions(request.server))) {
       if (typeof input === 'object' && input !== null && !Array.isArray(input) &&
           (input as Record<string, unknown>).operation === 'conversation') {
         const missingAction = (input as Record<string, unknown>).action === undefined;
@@ -1190,6 +1182,11 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         explainWorkspaceCommand(input, request.server) ??
         'the workspace command or generated view does not match the contract. Nothing was changed or shown by this call.',
       ));
+    }
+    // PI may use a Windows screen's select controls (its rail and scope choices, listed in its turn note), never the rows
+    // or recent items the fast path opens or resumes (#2553).
+    if (isJarvisToolCall(request) && input.operation === 'control' && input.action !== 'select') {
+      throw new ToolRefusal('Only a select control the Windows screen lists can be used here, so nothing was opened or selected.');
     }
     // On a Windows turn the command goes to the originating Windows app, where `daily` is Calendar, not Health.
     const windowsCalendar = input.operation === 'navigate' && input.page === 'daily' &&
