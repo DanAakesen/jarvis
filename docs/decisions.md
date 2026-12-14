@@ -21,6 +21,36 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-14 · Keep a valid X post when the optional long text fails ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+Revision `0000993` rejected a post before PI because only its optional long-text field failed validation. [Use the post’s own validated ordinary text](https://github.com/DanAakesen/jarvis/pull/2558) when the long text is absent or unusable. Apply the same rule to the stream, catch-up and quoted posts. Keep all required fields and reference checks strict. A shortened post can omit a topic or an exclusion word. Record uses of the fallback as `noteFallback`, without post content or identifiers. The [automated tests](https://github.com/DanAakesen/jarvis/actions/runs/49177274405) cover the input cases. Confirm delivery separately through a real push.
+
+### 2026-12-14 · Stop after opening a web address on Windows ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+[Direct opening](https://github.com/DanAakesen/jarvis/pull/2555) in Windows Chat and Voice needs one explicit web address (`http://`, `https://` or `www.`). Without a shared tab, the server lets the internal browser open and read the page once. The server stops before any click or typing, even after a redirect or sign-in prompt. The receipt describes what the app actually saw. Site names, bare domains, requests for Chrome, compact widget turns and compound tasks stay with PI. This avoids guessing a destination or using a signed-in browser by mistake.
+
+### 2026-12-13 · Count why X posts fail validation ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+The first connection with counters received two data lines and rejected both before PI. The documented post format passed the existing checks offline. Keep validation and watch filters unchanged. [Record only counts](https://github.com/DanAakesen/jarvis/pull/2557) for a missing field, a wrong type or a malformed value, using a fixed set of field names. Exclude raw values, field paths and identifiers. The [tests](https://github.com/DanAakesen/jarvis/actions/runs/49171927129) cover accepted posts and rejected variants. The earlier rejections remain unexplained.
+
+### 2026-12-13 · Keep valid X posts when optional data is malformed ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+A single invalid quoted post could discard a valid watched post. One bad row could also lose the rest of a catch-up page. [The fix](https://github.com/DanAakesen/jarvis/pull/2556) checks each entry separately and preserves the existing watch filters, primary validation and read limits. Exclude a quote if an invalid entry gives the same ID. The [automated checks](https://github.com/DanAakesen/jarvis/actions/runs/49166593976) cover both paths with simulated posts.
+
+Use cumulative connection counts to distinguish a quiet feed from dropped data. Compare with the read ledger, event queue, message and push records. The owner judges delivery by a normal X push reaching his phone. The cause of the earlier silence is unconfirmed.
+
+### 2026-12-13 · Use the focused Windows screen for Chat and Voice ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+A Windows workspace command took 224 ms in a turn that took about nine seconds to reach the first tool result. Let the shared Decision path handle a simple navigation request before PI starts. The focused app advertises a revision, visible items in order, recent items and available actions. Count only items that support the requested action. In Tasks, “open the second one” skips the scope buttons. The originating app checks the revision and confirms the result. Direct owner calls keep their existing permissions.
+
+Keep evidence of a browser action if later verification fails. An acknowledged open and a failed page read are separate facts. A receipt for another tab cannot confirm navigation. If the browser already clicked or typed, report the uncertain outcome to PI to prevent a repeat. The owner still needs to check speed and accuracy in both Chat and Voice.
+
+### 2026-12-13 · Reserve Voice windows for visuals ([#2550](https://github.com/DanAakesen/jarvis/issues/2550))
+
+The owner saw a paragraph in a forecast window and no sign of the lookup. Speak plain answers in Voice and write them directly in Chat. Use a window for a visual built from real data. For a forecast request, use hourly temperatures in °C against local time and omit missing hours. If a text window is refused, give the answer directly and do not retry the same words in another format. Keep older stored results readable.
+
+[The backend](https://github.com/DanAakesen/jarvis/pull/2551) reports Working from the start and finish of each Jarvis tool request, including overlapping calls and cancellation. Other servers retain their stream events. The [checks](https://github.com/DanAakesen/jarvis/actions/runs/49159697546) cover the signal, text refusals, a forecast chart and an empty Health result. The owner's phone check remains open.
+
 ### 2026-12-13 · Save setup reminders in Notes and explain Azure billing failures ([#2546](https://github.com/DanAakesen/jarvis/issues/2546))
 
 The Notes editor checked the whole document on every save. An ordinary reference to an app password could block an unrelated edit or a photo link. [#2547](https://github.com/DanAakesen/jarvis/pull/2547) (`4fd7b087c`) allows two forms in owner-created and edited notes. One is a setup reminder with an optional short purpose. The other is a labelled list of instructions that mentions an app password alongside plain words or a file path in backticks. The rest of the note still goes through the credential check. A nearby bare value or a grouped code can cancel the exception, including when Markdown hides the groups. Prose and filenames can still be ambiguous. Agent writes, Memory, Dictate, paths and commit messages keep their existing checks.
