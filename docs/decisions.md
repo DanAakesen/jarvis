@@ -21,13 +21,21 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-14 · Open a named website directly in Windows Chat and Voice ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+[The server](https://github.com/DanAakesen/jarvis/pull/2560) can finish a simple website request from the Windows browser receipt. This avoids starting PI for a single open, which the owner reported could take 10–20 seconds. Offer the shortcut only for a plain English or Danish request with one destination and no user attachment or chosen picture. Use a verified address for YouTube or Orca, or the explicit web address the owner supplied. Decision selects the action and must score it at least 0.9 as the whole request. Neither the model nor page content supplies the address.
+
+Open and read once, then stop. A shared tab now navigates under its existing grant. Tasks on the current page keep their separate route. Report the observed result, including a sign-in or consent page. The next PI turn for the same owner, channel and session can use the latest receipt once. The note expires after 30 minutes and is lost on restart or a different replica. An interruption before the Voice reply can lose the open ([review follow-up](https://github.com/DanAakesen/jarvis/issues/2246)).
+
+[Offline tests](https://github.com/DanAakesen/jarvis/actions/runs/49234852917/job/151467370636) exercised both channels with and without tab sharing. Eligible cases ran Decision, one open and one read with no PI start. A deliberately mistaken Decision caused no website opens in 43 excluded requests. Device timing remains a separate check.
+
 ### 2026-12-14 · Keep a valid X post when the optional long text fails ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
 
-Revision `0000993` rejected a post before PI because only its optional long-text field failed validation. [Use the post’s own validated ordinary text](https://github.com/DanAakesen/jarvis/pull/2558) when the long text is absent or unusable. Apply the same rule to the stream, catch-up and quoted posts. Keep all required fields and reference checks strict. A shortened post can omit a topic or an exclusion word. Record uses of the fallback as `noteFallback`, without post content or identifiers. The [automated tests](https://github.com/DanAakesen/jarvis/actions/runs/49177274405) cover the input cases. Confirm delivery separately through a real push.
+Revision `0000993` rejected a post before PI because only its optional long-text field failed validation. [Use the post’s own validated ordinary text](https://github.com/DanAakesen/jarvis/pull/2558) when the long text is absent or unusable. Apply the same rule to the stream, catch-up and quoted posts. Keep all required fields and reference checks strict. A shortened post can omit a topic or an exclusion word. Record uses of the fallback as `noteFallback`, without post content or identifiers. The [automated tests](https://github.com/DanAakesen/jarvis/actions/runs/49177274405) cover the input cases. The owner confirmed [one ordinary push](https://github.com/DanAakesen/jarvis/issues/2527) and the matching X link in Chat on 14 December.
 
 ### 2026-12-14 · Stop after opening a web address on Windows ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
 
-[Direct opening](https://github.com/DanAakesen/jarvis/pull/2555) in Windows Chat and Voice needs one explicit web address (`http://`, `https://` or `www.`). Without a shared tab, the server lets the internal browser open and read the page once. The server stops before any click or typing, even after a redirect or sign-in prompt. The receipt describes what the app actually saw. Site names, bare domains, requests for Chrome, compact widget turns and compound tasks stay with PI. This avoids guessing a destination or using a signed-in browser by mistake.
+The original [direct opening rule](https://github.com/DanAakesen/jarvis/pull/2555), extended by [#2560](https://github.com/DanAakesen/jarvis/pull/2560) above, required one explicit web address (`http://`, `https://` or `www.`). Without a shared tab, the server let the internal browser open and read the page once. It stopped before any click or typing, even after a redirect or sign-in prompt. The receipt described what the app actually saw. At this stage, site names, bare domains, requests for Chrome, compact widget turns and compound tasks stayed with PI. This avoids guessing a destination or using a signed-in browser by mistake.
 
 ### 2026-12-13 · Count why X posts fail validation ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
 
@@ -979,10 +987,6 @@ Medium Gym uses real dates for 30-day trends, seven daily step bars and a seven-
 
 Log a clear label when asked. For an uncertain portion, store the exact proposal and wait for a later yes. The intake receipt belongs to the originating request, so repeating it does not add another meal. [#2136](https://github.com/DanAakesen/jarvis/pull/2136).
 
-### 2026-11-29 · CarPlay, Training and widgets
-
-Use native car tabs and the shared Voice orb; reserve generated visuals for the phone. Pair workout count with measured workout energy, not total daily active energy. Keep installed Tasks widgets working as Upcoming and give the 30-day Gym trends one scale per metric. [#2124](https://github.com/DanAakesen/jarvis/pull/2124).
-
 ## Open questions and proposals
 
 The [plan](../PLAN.md#open-decisions-af) owns unresolved choices and acceptance. Provider call-ID support and live/device behavior are verification questions, not design decisions.
@@ -1004,6 +1008,7 @@ The [October index](archive/decisions-index-2026-10.md) links to P7-23, the hist
 <a name="1517-november-2026--use-the-vault-for-loose-ends-and-keep-the-harness-built-ins"></a>
 <a name="16-november-2026--keep-one-vault-layout-and-the-harness-built-ins"></a>
 <a name="1819-november-2026--pi-is-the-normal-runtime-situational-state-is-not-the-source-archive-1910-1964"></a>
+<a name="2026-11-29--carplay-training-and-widgets"></a>
 <a name="2026-11-27--background-context-is-not-a-wake-trigger"></a>
 <a name="2026-11-27--calendar-gated-background-weather"></a>
 <a name="2026-11-26--github-is-project-context"></a>
@@ -1048,4 +1053,4 @@ The [October index](archive/decisions-index-2026-10.md) links to P7-23, the hist
 <a name="23-november-2026--iphone-entry-points-and-watch-navigation"></a>
 <a name="23-november-2026--scoped-azure-mcp-capabilities"></a>
 
-The [November index](archive/decisions-index-2026-11.md) links to PI runtime selection, the Daily rename, the original Inbox design, the decisions of 19–27 November and other November decisions.
+The [November index](archive/decisions-index-2026-11.md) links to PI runtime selection, the Daily rename, the original Inbox design, the decisions of 19–29 November and other November decisions.
