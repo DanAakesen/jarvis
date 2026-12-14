@@ -49,6 +49,7 @@ struct JarvisChatScreen: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
     @StateObject private var model: JarvisChatModel
     @State private var presentedSheet: ChatSheet?
     @State private var expandedChatBlock: ChatBlock?
@@ -99,6 +100,7 @@ struct JarvisChatScreen: View {
         replyOpenRevision: Int = 0,
         proactiveOpenRevision: Int = 0,
         onReplyTargetOpened: ((Int) -> Void)? = nil,
+        turnRecovery: JarvisChatTurnRecoveryStore? = nil,
         handoff: Binding<JarvisChatHandoff?> = .constant(nil),
         onNavigate: @escaping (JarvisDestination) -> Void
     ) {
@@ -106,7 +108,8 @@ struct JarvisChatScreen: View {
             client: client,
             fixtureMode: fixtureMode,
             startupError: startupError,
-            replyTarget: replyTarget
+            replyTarget: replyTarget,
+            turnRecovery: turnRecovery
         )
         _model = StateObject(wrappedValue: chatModel)
         dictationClient = client
@@ -263,6 +266,11 @@ struct JarvisChatScreen: View {
             }
             if phase == .background { model.suspendObservation() }
         }
+        .onChange(of: backgroundPaused) { wasPaused, isPaused in
+            if wasPaused && !isPaused && scenePhase == .active {
+                Task { await model.resume() }
+            }
+        }
     }
 
     var body: some View {
@@ -278,6 +286,10 @@ struct JarvisChatScreen: View {
             || fileImporterPresented || photosPickerPresented)
         .onAppear {
             model.warmPiIfNeeded()
+            Task { await model.resumeIfSuspended() }
+        }
+        .onDisappear {
+            model.suspendObservation()
         }
         .onChange(of: liveSource) { _, _ in updateLiveStream() }
         .task(id: scenePhase) {
@@ -703,14 +715,15 @@ struct JarvisChatScreen: View {
     private var trailingButton: some View {
         let stops = model.isSending && !model.canSend
         let slot: JarvisComposerTrailingButton.Slot = stops ? .stop : (model.canSend ? .send : .voice)
+        let stopDisabledByFixture = model.fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled
         return JarvisComposerTrailingButton(
             slot: slot,
             title: stops ? (model.isCancelling ? "Cancelling turn" : "Stop response")
                 : copy(model.canSend ? .sendMessage : .voiceMode),
             identifier: stops ? "chat.stop" : (model.canSend ? "chat.send" : "chat.mode"),
-            hint: stops ? (model.fixtureMode ? "Cancellation is disabled with fixture data." : "")
+            hint: stops ? (stopDisabledByFixture ? "Cancellation is disabled with fixture data." : "")
                 : (model.canSend ? sendHint : ""),
-            isDisabled: stops && (model.fixtureMode || model.isCancelling || !model.canCancel),
+            isDisabled: stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel),
             isBusy: stops && model.isCancelling,
             action: {
                 // Read the state at the tap, as the two buttons did before.

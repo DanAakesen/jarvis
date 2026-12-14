@@ -110,3 +110,224 @@ final class ChatFailureWordsTests: XCTestCase {
         XCTAssertEqual(JarvisChatLocalization.string(.toolRefused, language: .en), "Not done")
     }
 }
+
+final class ChatTurnObservationCoordinatorTests: XCTestCase {
+    func testSuspendingBeforeAcknowledgementWaitsForUserEventThenDetachesImmediately() {
+        var coordinator = ChatTurnObservationCoordinator()
+        let token = coordinator.beginSubmission(sessionID: "12")
+        coordinator.markSubmissionDispatched(sessionID: "12", token: token)
+
+        XCTAssertEqual(coordinator.suspendObservation(), .waitForServerAcknowledgement)
+        XCTAssertTrue(coordinator.isObservationSuspended)
+
+        let turn = ActiveChatTurn(sessionId: "12", messageId: "42")
+        XCTAssertEqual(
+            coordinator.recordUserAcknowledgement(turn: turn, token: token),
+            .detachImmediately(turn)
+        )
+        XCTAssertEqual(coordinator.rememberedTurn, turn)
+        XCTAssertEqual(
+            coordinator.recordSubmissionFailure(error: CancellationError(), taskCancelled: false, token: token),
+            .detached
+        )
+        XCTAssertTrue(coordinator.finishObservation(token: token))
+        XCTAssertEqual(coordinator.rememberedTurn, turn)
+        XCTAssertFalse(coordinator.isSending)
+
+        coordinator.resumeObservation()
+        XCTAssertFalse(coordinator.isObservationSuspended)
+        XCTAssertEqual(coordinator.beginActiveTurnLookup(), .remembered(turn))
+        coordinator.endActiveTurnLookup()
+    }
+
+    func testAmbiguousTransportDropAfterDispatchWhileSuspendedDefersRecoveryWithoutResend() {
+        var coordinator = ChatTurnObservationCoordinator()
+        let token = coordinator.beginSubmission(sessionID: "12")
+        coordinator.markSubmissionDispatched(sessionID: "12", token: token)
+        XCTAssertEqual(coordinator.suspendObservation(), .waitForServerAcknowledgement)
+
+        let action = coordinator.recordSubmissionFailure(
+            error: JarvisClientError.networkFailure,
+            taskCancelled: false,
+            token: token
+        )
+        XCTAssertEqual(action, .deferRecoveryUntilActive(sessionID: "12"))
+        XCTAssertTrue(coordinator.finishObservation(token: token))
+        XCTAssertTrue(coordinator.pendingSubmissionRecovery)
+        XCTAssertTrue(coordinator.needsRecoveryOnResume)
+
+        coordinator.resumeObservation()
+        XCTAssertEqual(coordinator.beginActiveTurnLookup(), .discoverActive(excluding: []))
+        coordinator.endActiveTurnLookup()
+
+        // Contrast: a failure before POST /turns is dispatched is safe to restore and retry.
+        var preDispatch = ChatTurnObservationCoordinator()
+        let preToken = preDispatch.beginSubmission(sessionID: "12")
+        XCTAssertEqual(
+            preDispatch.recordSubmissionFailure(
+                error: JarvisClientError.networkFailure,
+                taskCancelled: false,
+                token: preToken
+            ),
+            .failedBeforeAcceptance
+        )
+    }
+
+    func testSuspendingDuringAcceptedTurnAndRepeatedReattachesPreservesRememberedTurnAndExplicitStop() {
+        var coordinator = ChatTurnObservationCoordinator()
+        let sendToken = coordinator.beginSubmission(sessionID: "12")
+        coordinator.markSubmissionDispatched(sessionID: "12", token: sendToken)
+        let turn = ActiveChatTurn(sessionId: "12", messageId: "42")
+        XCTAssertEqual(
+            coordinator.recordUserAcknowledgement(turn: turn, token: sendToken),
+            .continueObserving(turn)
+        )
+
+        // First background switch during running tool call.
+        XCTAssertEqual(coordinator.suspendObservation(), .cancelLocalObservation(turn))
+        XCTAssertEqual(
+            coordinator.recordSubmissionFailure(
+                error: JarvisClientError.networkFailure,
+                taskCancelled: true,
+                token: sendToken
+            ),
+            .detached
+        )
+        XCTAssertTrue(coordinator.finishObservation(token: sendToken))
+        XCTAssertEqual(coordinator.rememberedTurn, turn)
+
+        // Resume and reattach mid-tool.
+        coordinator.resumeObservation()
+        XCTAssertEqual(coordinator.beginActiveTurnLookup(), .remembered(turn))
+        let reattachToken1 = coordinator.beginReattach(turn: turn)
+        XCTAssertNotNil(reattachToken1)
+        coordinator.endActiveTurnLookup()
+        XCTAssertEqual(coordinator.rememberedTurn, turn)
+
+        // Second background switch while reattached mid-tool.
+        XCTAssertEqual(coordinator.suspendObservation(), .cancelLocalObservation(turn))
+        XCTAssertEqual(
+            coordinator.recordReattachFailure(
+                error: CancellationError(),
+                taskCancelled: true,
+                token: reattachToken1!
+            ),
+            .detached
+        )
+        XCTAssertTrue(coordinator.finishObservation(token: reattachToken1!))
+        XCTAssertEqual(coordinator.rememberedTurn, turn)
+
+        // Second resume + explicit owner Stop confirmed by server clears rememberedTurn.
+        coordinator.resumeObservation()
+        XCTAssertEqual(coordinator.beginActiveTurnLookup(), .remembered(turn))
+        let reattachToken2 = coordinator.beginReattach(turn: turn)!
+        coordinator.endActiveTurnLookup()
+        let stopped = JarvisChatClientError.serverEvent(code: "cancelled", message: "Reply stopped.")
+        XCTAssertEqual(
+            coordinator.recordReattachFailure(error: stopped, taskCancelled: false, token: reattachToken2),
+            .stopped
+        )
+        XCTAssertNil(coordinator.rememberedTurn)
+    }
+
+    func testStaleTurn404MarksTurnStaleAndExcludesItFromDiscoveryWhilePreservingSessionIsolation() {
+        var coordinator = ChatTurnObservationCoordinator()
+        let stale = ActiveChatTurn(sessionId: "12", messageId: "42")
+        let newer = ActiveChatTurn(sessionId: "12", messageId: "46")
+        let otherSession = ActiveChatTurn(sessionId: "99", messageId: "90")
+        coordinator.adoptSharedRecovery(
+            rememberedTurn: stale,
+            pendingSubmissionRecovery: false,
+            pendingSubmissionSessionID: nil
+        )
+
+        let token = coordinator.beginReattach(turn: stale)!
+        XCTAssertEqual(
+            coordinator.recordReattachFailure(
+                error: JarvisChatClientError.turnNotFound,
+                taskCancelled: false,
+                token: token
+            ),
+            .verifyHistory(turn: stale, shouldDiscoverActive: true)
+        )
+        XCTAssertTrue(coordinator.finishObservation(token: token))
+        XCTAssertNil(coordinator.rememberedTurn)
+        XCTAssertTrue(coordinator.staleTurns.contains(stale))
+
+        XCTAssertEqual(
+            coordinator.beginActiveTurnLookup(),
+            .discoverActive(excluding: [stale])
+        )
+        coordinator.endActiveTurnLookup()
+
+        // Selecting active turns skips stale 404 turn and prefers current session.
+        XCTAssertEqual(
+            ActiveChatTurnSelection.select(
+                turns: [stale, otherSession, newer],
+                forSessionID: "12",
+                excluding: coordinator.staleTurns
+            ),
+            newer
+        )
+        XCTAssertNil(
+            ActiveChatTurnSelection.select(
+                turns: [stale],
+                forSessionID: "12",
+                excluding: coordinator.staleTurns
+            )
+        )
+    }
+
+    func testStaleGenerationTokenCannotClobberFreshReattach() {
+        var coordinator = ChatTurnObservationCoordinator()
+        let oldToken = coordinator.beginSubmission(sessionID: "12")
+        let turn = ActiveChatTurn(sessionId: "12", messageId: "42")
+        _ = coordinator.recordUserAcknowledgement(turn: turn, token: oldToken)
+        _ = coordinator.suspendObservation()
+        XCTAssertTrue(coordinator.finishObservation(token: oldToken))
+        coordinator.resumeObservation()
+        let newToken = coordinator.beginReattach(turn: turn)!
+
+        XCTAssertEqual(
+            coordinator.recordSubmissionFailure(
+                error: JarvisClientError.networkFailure,
+                taskCancelled: false,
+                token: oldToken
+            ),
+            .ignore
+        )
+        XCTAssertFalse(coordinator.finishObservation(token: oldToken))
+        XCTAssertEqual(coordinator.activeToken, newToken)
+        XCTAssertEqual(coordinator.activeTurn, turn)
+        XCTAssertTrue(coordinator.isSending)
+    }
+
+    func testHistoryConfirmationClearsAdoptedSharedRecovery() throws {
+        var coordinator = ChatTurnObservationCoordinator()
+        let turn = ActiveChatTurn(sessionId: "12", messageId: "42")
+        coordinator.adoptSharedRecovery(
+            rememberedTurn: turn,
+            pendingSubmissionRecovery: false,
+            pendingSubmissionSessionID: nil
+        )
+
+        let data = try JSONSerialization.data(withJSONObject: [
+            "messages": [[
+                "id": "45",
+                "sessionId": "12",
+                "channel": "chat",
+                "language": "en",
+                "role": "jarvis",
+                "text": "Done",
+                "at": "2026-11-22T12:00:05Z",
+                "interrupted": false,
+                "replyToTurnId": "42",
+                "toolCalls": [],
+                "attachments": [],
+            ]],
+        ])
+        let page = try JSONDecoder().decode(ChatHistoryPage.self, from: data)
+        XCTAssertEqual(coordinator.reconcileHistoryConfirmation(page: page), turn)
+        XCTAssertNil(coordinator.rememberedTurn)
+    }
+}

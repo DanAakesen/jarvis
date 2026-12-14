@@ -12,6 +12,8 @@ struct ContentView: View {
     @StateObject private var healthSyncModel = JarvisHealthSyncModel()
     @Namespace private var carryOver
     @State private var chatHandoff: JarvisChatHandoff?
+    /// Chat turn recovery lives above Chat so tab switches and backgrounding while on another page preserve active turns.
+    @State private var chatTurnRecovery = JarvisChatTurnRecoveryStore()
     /// Dictate lives above Home so a capture still answers after the owner leaves Home and comes back.
     @State private var dictateCapture = JarvisDictateCapture()
     @StateObject private var captureDictation = ChatDictation()
@@ -328,6 +330,7 @@ struct ContentView: View {
                                 replyOpenRevision: replyOpenRevision,
                                 proactiveOpenRevision: proactiveOpenRevision,
                                 onReplyTargetOpened: replyTargetOpened,
+                                turnRecovery: chatTurnRecovery,
                                 handoff: $chatHandoff,
                                 onNavigate: { navigate(to: $0) }
                             )
@@ -353,6 +356,7 @@ struct ContentView: View {
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
+                        chatTurnRecovery.reset()
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
                         await voiceModel.end(returnToChat: false)

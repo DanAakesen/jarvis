@@ -89,7 +89,9 @@ public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
         case .timedOut:
             return HTTPTransportFailure.timedOut
         case .cancelled:
-            return CancellationError()
+            // URLSession can cancel an in-flight socket when iOS suspends the app even when our Swift Task was not
+            // cancelled. Treat OS-induced disconnects as network failures so active turns recover instead of detaching silently.
+            return Task.isCancelled ? CancellationError() : HTTPTransportFailure.network
         default:
             return HTTPTransportFailure.network
         }

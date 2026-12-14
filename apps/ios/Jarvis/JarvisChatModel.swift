@@ -1,6 +1,7 @@
 import Foundation
 import JarvisCore
 import SwiftUI
+import UIKit
 
 struct JarvisChatRow: Identifiable, Equatable {
     let id: String
@@ -111,6 +112,62 @@ struct PendingChatAttachment: Identifiable {
     }
 }
 
+/// Session-scoped handoff memory owned above `JarvisChatScreen` so switching tabs or backgrounding while on another
+/// destination never loses an acknowledged turn, orphans an unacknowledged submission, or leaks across account changes.
+@MainActor
+final class JarvisChatTurnRecoveryStore {
+    private(set) var rememberedTurn: ActiveChatTurn?
+    private(set) var hasPendingSubmissionRecovery = false
+    private(set) var pendingSubmissionSessionID: String?
+    private var inFlightSubmissionID: UUID?
+    private var inFlightSubmissionTask: Task<Void, Never>?
+
+    func remember(_ turn: ActiveChatTurn) {
+        rememberedTurn = turn
+        hasPendingSubmissionRecovery = false
+        pendingSubmissionSessionID = nil
+    }
+
+    func clearRememberedTurn(matching turn: ActiveChatTurn? = nil) {
+        guard turn == nil || rememberedTurn == turn else { return }
+        rememberedTurn = nil
+    }
+
+    func markPendingSubmissionRecovery(sessionID: String?) {
+        hasPendingSubmissionRecovery = true
+        pendingSubmissionSessionID = sessionID
+    }
+
+    func clearPendingSubmissionRecovery() {
+        hasPendingSubmissionRecovery = false
+        pendingSubmissionSessionID = nil
+    }
+
+    func beginInFlightSubmission(id: UUID, task: Task<Void, Never>) {
+        inFlightSubmissionID = id
+        inFlightSubmissionTask = task
+    }
+
+    func endInFlightSubmission(id: UUID) {
+        guard inFlightSubmissionID == id else { return }
+        inFlightSubmissionID = nil
+        inFlightSubmissionTask = nil
+    }
+
+    func waitForInFlightSubmission() async {
+        await inFlightSubmissionTask?.value
+    }
+
+    func reset() {
+        inFlightSubmissionTask?.cancel()
+        inFlightSubmissionID = nil
+        inFlightSubmissionTask = nil
+        rememberedTurn = nil
+        hasPendingSubmissionRecovery = false
+        pendingSubmissionSessionID = nil
+    }
+}
+
 @MainActor
 final class JarvisChatModel: ObservableObject {
     @Published private(set) var messages: [JarvisChatRow] = []
@@ -126,6 +183,7 @@ final class JarvisChatModel: ObservableObject {
     @Published private(set) var isReadyForHandoff = false
     @Published var isLoadingOlder = false
     @Published var isSending = false
+    @Published private(set) var canCancel = false
     private var optimisticMessageID: String?
     private var steeringWrite: Task<Void, Never>?
     private var thinkingPhrase = ""
@@ -181,16 +239,19 @@ final class JarvisChatModel: ObservableObject {
     private var replyTarget: JarvisReplyNotificationTarget?
     private var retryReplyTarget: JarvisReplyNotificationTarget?
     private var sessionID: String?
-    private var activeMessageID: String?
+    private var activeMessageID: String? { lifecycle.activeMessageID }
     private var turnAcceptance: AsyncStream<String>.Continuation?
     private var acceptedTurnID: Task<String?, Never>?
     private var uploadedAttachmentIDs: [UUID: String] = [:]
     private var sentTurnAttachments: [ChatHistoryAttachment] = []
     private let photoLoader = JarvisChatPhotoLoader()
     private var locallyResolvedConfirmationIDs = Set<String>()
+    private let turnRecovery: JarvisChatTurnRecoveryStore?
+    private var lifecycle = ChatTurnObservationCoordinator()
     private var sendTask: Task<Void, Never>?
-    private var observationSuspended = false
-    private var suspendedTurn: ActiveChatTurn?
+    private var resumeTask: Task<Void, Never>?
+    private var sendHandoffTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var stopBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var didLoad = false
     private var fixtureTurnUsed = false
     private var activityRefreshID = UUID()
@@ -207,7 +268,8 @@ final class JarvisChatModel: ObservableObject {
         client: JarvisClient?,
         fixtureMode: Bool = false,
         startupError: String? = nil,
-        replyTarget: JarvisReplyNotificationTarget? = nil
+        replyTarget: JarvisReplyNotificationTarget? = nil,
+        turnRecovery: JarvisChatTurnRecoveryStore? = nil
     ) {
         self.client = client.map { JarvisChatClient(client: $0) }
         nowClient = client.map { JarvisNowFeedClient(client: $0) }
@@ -218,6 +280,8 @@ final class JarvisChatModel: ObservableObject {
         self.fixtureMode = fixtureMode
         self.startupError = startupError
         self.replyTarget = replyTarget
+        self.turnRecovery = turnRecovery
+        adoptSharedTurnRecovery()
         if fixtureMode && JarvisChatPhotoFixture.isEnabled {
             pendingAttachments = JarvisChatPhotoFixture.pending
             composerDraft.value.replace(with: "Synthetic photo draft")
@@ -229,7 +293,6 @@ final class JarvisChatModel: ObservableObject {
     }
 
     var fixtureTurnUnavailable: Bool { fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled && fixtureTurnUsed }
-    var canCancel: Bool { activeMessageID != nil }
     var hasOlderMessages: Bool { historyPaging.nextCursor != nil }
 
     var shouldShowNowBar: Bool {
@@ -313,9 +376,15 @@ final class JarvisChatModel: ObservableObject {
         endPrimaryHistoryLoad(generation)
         isLoading = false
         isReadyForHandoff = true
-        await refreshActivity()
-
+        await turnRecovery?.waitForInFlightSubmission()
+        guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return false }
+        adoptSharedTurnRecovery()
+        let hadPendingRecovery = consumePendingSubmissionRecovery()
         await reattachActiveTurnIfNeeded()
+        if hadPendingRecovery && !lifecycle.isSending {
+            _ = await refreshHistory(.afterTurn)
+        }
+        await refreshActivity()
         return historyCoordinator.isCurrentGeneration(generation)
     }
 
@@ -627,8 +696,13 @@ final class JarvisChatModel: ObservableObject {
         replyTarget = nil
         retryReplyTarget = nil
         replyFocusRequest = nil
+        resumeTask?.cancel()
+        resumeTask = nil
         if fixtureMode { fixtureTurnUsed = true }
-        isSending = true
+        let token = lifecycle.beginSubmission(sessionID: sessionID)
+        turnRecovery?.clearRememberedTurn()
+        turnRecovery?.clearPendingSubmissionRecovery()
+        syncLifecyclePublishedState()
         turnStartedAt = Date()
         progressUpdates = []
         isCancelling = false
@@ -664,9 +738,24 @@ final class JarvisChatModel: ObservableObject {
             for await id in acceptance.stream { return id }
             return nil
         }
-        sendTask = Task {
-            await sendTurn(text: text, attachments: attachments, visualFrame: visualFrame, draftRevision: draftRevision, submission: submission)
+        beginSendHandoffBackgroundTask()
+        let submissionRegistrationID = UUID()
+        let recovery = turnRecovery
+        let task = Task {
+            defer {
+                recovery?.endInFlightSubmission(id: submissionRegistrationID)
+            }
+            await self.sendTurn(
+                token: token,
+                text: text,
+                attachments: attachments,
+                visualFrame: visualFrame,
+                draftRevision: draftRevision,
+                submission: submission
+            )
         }
+        recovery?.beginInFlightSubmission(id: submissionRegistrationID, task: task)
+        sendTask = task
     }
 
     /// The composer stays active while Jarvis answers: a follow-up joins the running turn instead of waiting for it.
@@ -724,6 +813,8 @@ final class JarvisChatModel: ObservableObject {
     func cancel() async {
         guard let client, let sessionID, let activeMessageID, !isCancelling else { return }
         isCancelling = true
+        beginStopBackgroundTask()
+        defer { endStopBackgroundTask() }
         do {
             // A stop can race a saved reply. Only the stream decides which actually happened.
             if try await client.cancelTurn(sessionId: sessionID, messageId: activeMessageID) { return }
@@ -791,27 +882,127 @@ final class JarvisChatModel: ObservableObject {
     }
 
     func resumeIfSuspended() async {
-        guard observationSuspended else { return }
+        guard didLoad else { return }
+        adoptSharedTurnRecovery()
+        guard lifecycle.isObservationSuspended || lifecycle.needsRecoveryOnResume else { return }
         await resume()
     }
 
     func resume() async {
-        guard !fixtureMode else { return }
-        if observationSuspended {
-            await sendTask?.value
-            observationSuspended = false
+        guard !fixtureMode || JarvisChatFeedbackFixtureTransport.isEnabled else { return }
+        resumeTask?.cancel()
+        lifecycle.resumeObservation()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.performResume()
         }
+        resumeTask = task
+        await task.value
+    }
+
+    private func performResume() async {
+        await turnRecovery?.waitForInFlightSubmission()
+        guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return }
+        adoptSharedTurnRecovery()
+        // Wait for a cancelled local observation task to finish unwinding before starting a replacement reattach.
+        if let pendingTask = sendTask, pendingTask.isCancelled {
+            await pendingTask.value
+        } else if let pendingTask = sendTask, !lifecycle.isSending {
+            await pendingTask.value
+        }
+        guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return }
+        if lifecycle.isSending {
+            // Already actively observing a live turn (for example .inactive -> .active without .background).
+            await refreshActivity()
+            return
+        }
+        _ = consumePendingSubmissionRecovery()
         await reattachActiveTurnIfNeeded()
-        await refreshHistory()
+        guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return }
+        // Avoid racing a normal history replacement against an active reattach replay; reattach refreshes history
+        // after completion, while voice updates can still arrive via .liveUpdate.
+        _ = await refreshHistory(lifecycle.isSending ? .liveUpdate : .normal)
+        guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return }
         await refreshActivity()
     }
 
     func suspendObservation() {
-        // Leave the original submission alone until the server has acknowledged it.
-        guard let sessionID, let activeMessageID, isSending else { return }
-        suspendedTurn = ActiveChatTurn(sessionId: sessionID, messageId: activeMessageID)
-        observationSuspended = true
-        sendTask?.cancel()
+        resumeTask?.cancel()
+        resumeTask = nil
+        switch lifecycle.suspendObservation() {
+        case .none:
+            break
+        case .cancelLocalObservation(let turn):
+            turnRecovery?.remember(turn)
+            sendTask?.cancel()
+        case .waitForServerAcknowledgement:
+            // Leave the original submission alone briefly until the server acknowledges it with `event: user`;
+            // once `event: user` arrives, `consume` immediately ends the handoff task and detaches local observation.
+            break
+        }
+    }
+
+    private func adoptSharedTurnRecovery() {
+        guard let turnRecovery else { return }
+        lifecycle.adoptSharedRecovery(
+            rememberedTurn: turnRecovery.rememberedTurn,
+            pendingSubmissionRecovery: turnRecovery.hasPendingSubmissionRecovery,
+            pendingSubmissionSessionID: turnRecovery.pendingSubmissionSessionID
+        )
+    }
+
+    private func consumePendingSubmissionRecovery() -> Bool {
+        guard lifecycle.pendingSubmissionRecovery else { return false }
+        lifecycle.clearPendingSubmissionRecovery()
+        turnRecovery?.clearPendingSubmissionRecovery()
+        return true
+    }
+
+    private func syncLifecyclePublishedState() {
+        let sending = lifecycle.isSending
+        if isSending != sending { isSending = sending }
+        let cancelAvailable = lifecycle.activeMessageID != nil
+        if canCancel != cancelAvailable { canCancel = cancelAvailable }
+    }
+
+    private func beginSendHandoffBackgroundTask() {
+        endSendHandoffBackgroundTask()
+        sendHandoffTaskID = UIApplication.shared.beginBackgroundTask(withName: "jarvis.chat.send.handoff") { [weak self] in
+            Task { @MainActor in
+                self?.handleSendHandoffExpiration()
+            }
+        }
+    }
+
+    private func endSendHandoffBackgroundTask() {
+        guard sendHandoffTaskID != .invalid else { return }
+        let taskID = sendHandoffTaskID
+        sendHandoffTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
+    }
+
+    private func handleSendHandoffExpiration() {
+        if lifecycle.isSending && lifecycle.activeTurn == nil {
+            _ = lifecycle.suspendObservation()
+            sendTask?.cancel()
+        }
+        endSendHandoffBackgroundTask()
+    }
+
+    private func beginStopBackgroundTask() {
+        endStopBackgroundTask()
+        stopBackgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "jarvis.chat.stop") { [weak self] in
+            Task { @MainActor in
+                self?.endStopBackgroundTask()
+            }
+        }
+    }
+
+    private func endStopBackgroundTask() {
+        guard stopBackgroundTaskID != .invalid else { return }
+        let taskID = stopBackgroundTaskID
+        stopBackgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
     }
 
     func watchActivity() async {
@@ -973,6 +1164,7 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private func sendTurn(
+        token: ChatTurnObservationCoordinator.ObservationToken,
         text: String,
         attachments: [PendingChatAttachment],
         visualFrame: PendingVisualFrame?,
@@ -980,14 +1172,20 @@ final class JarvisChatModel: ObservableObject {
         submission: JarvisSharedChatDraft.Submission?
     ) async {
         defer {
+            endSendHandoffBackgroundTask()
             sharedDraft?.finish(submission, acceptedRevision: nil)
             sentTurnAttachments = []
-            finishObservingTurn()
+            finishObservingTurn(token: token)
         }
         let retry = FailedTurn(text: text, attachments: attachments, visualFrame: visualFrame)
         guard let client else {
             discardOptimisticMessage()
-            await reportTurnEnding(JarvisClientError.serviceUnavailable, retry: retry, draftRevision: draftRevision)
+            await handleSubmissionFailure(
+                JarvisClientError.serviceUnavailable,
+                token: token,
+                retry: retry,
+                draftRevision: draftRevision
+            )
             actionError = startupError ?? "Chat is unavailable."
             return
         }
@@ -1023,6 +1221,7 @@ final class JarvisChatModel: ObservableObject {
                 )
             }
             let revision = await sharedDraft?.revision(for: submission)
+            lifecycle.markSubmissionDispatched(sessionID: sessionID, token: token)
             let events = try await client.sendTurn(
                 sessionId: sessionID,
                 text: text,
@@ -1030,15 +1229,16 @@ final class JarvisChatModel: ObservableObject {
                 visualContext: visualContext,
                 draftRevision: revision
             )
-            try await consume(events, submittedAttachments: attachments) {
+            try await consume(events, token: token, submittedAttachments: attachments) {
                 self.sharedDraft?.finish(submission, acceptedRevision: revision)
             }
             discardOptimisticMessage()
+            finishObservingTurn(token: token)
             // The reply is already on screen from the stream, so a history refresh that fails now is not the turn failing.
-            await refreshHistory(.afterTurn)
+            _ = await refreshHistory(.afterTurn)
         } catch {
             discardOptimisticMessage()
-            await reportTurnEnding(error, retry: retry, draftRevision: draftRevision)
+            await handleSubmissionFailure(error, token: token, retry: retry, draftRevision: draftRevision)
         }
     }
 
@@ -1048,83 +1248,186 @@ final class JarvisChatModel: ObservableObject {
         removeMessages(ids: [id])
     }
 
-    private func reattach(_ turn: ActiveChatTurn) async {
-        defer { finishObservingTurn() }
+    private func reattach(_ turn: ActiveChatTurn, token: ChatTurnObservationCoordinator.ObservationToken) async {
+        defer { finishObservingTurn(token: token) }
         guard let client else { return }
         do {
-            try await consume(client.reattachTurn(sessionId: turn.sessionId, messageId: turn.messageId))
-            await refreshHistory(.afterTurn)
+            try await consume(client.reattachTurn(sessionId: turn.sessionId, messageId: turn.messageId), token: token)
+            finishObservingTurn(token: token)
+            _ = await refreshHistory(.afterTurn)
         } catch {
-            await reportTurnEnding(error)
+            await handleReattachFailure(error, token: token)
         }
     }
 
-    private func finishObservingTurn() {
+    private func finishObservingTurn(token: ChatTurnObservationCoordinator.ObservationToken) {
+        guard lifecycle.finishObservation(token: token) else { return }
         turnAcceptance?.finish()
         turnAcceptance = nil
         acceptedTurnID = nil
-        activeMessageID = nil
         statusLine = nil
-        isSending = false
         isCancelling = false
         isReconnecting = false
         sendTask = nil
+        syncLifecyclePublishedState()
     }
 
-    private func reportTurnEnding(_ error: any Error, retry: FailedTurn? = nil, draftRevision: UUID? = nil) async {
-        let turnID = activeMessageID
-        let ending = ChatTurnEnding.after(error: error, taskCancelled: Task.isCancelled, accepted: turnID != nil)
-        activeMessageID = nil
+    private func handleSubmissionFailure(
+        _ error: any Error,
+        token: ChatTurnObservationCoordinator.ObservationToken,
+        retry: FailedTurn,
+        draftRevision: UUID?
+    ) async {
+        endSendHandoffBackgroundTask()
+        let action = lifecycle.recordSubmissionFailure(
+            error: error,
+            taskCancelled: Task.isCancelled,
+            token: token
+        )
+        finishObservingTurn(token: token)
+        guard action != .ignore else { return }
         acknowledgment = nil
         progressUpdates = []
-        var failed = retry
-        if turnID == nil, let retry, let draftRevision, pendingAttachments.isEmpty,
-           composerDraft.value.restore(retry.text, revision: draftRevision) {
-            pendingAttachments = retry.attachments
-            failed?.restoredDraftRevision = draftRevision
-        }
-        switch ending {
+        switch action {
+        case .ignore:
+            break
         case .detached:
             streamingText = ""
+            if let remembered = lifecycle.rememberedTurn {
+                turnRecovery?.remember(remembered)
+            }
         case .stopped:
+            turnRecovery?.clearRememberedTurn()
             turnNotice = (error as? JarvisChatClientError)?.serverFailure?.message ?? chatCopy(.turnStopped)
-        case .failed:
+        case .failedAfterAcceptance:
+            turnRecovery?.clearRememberedTurn()
+            dismissTurnNotice()
+            actionError = message(for: error)
+        case .deferRecoveryUntilActive(let sessionID):
+            streamingText = ""
+            turnRecovery?.markPendingSubmissionRecovery(sessionID: sessionID)
+        case .failedBeforeAcceptance:
+            var failed = retry
+            if let draftRevision, pendingAttachments.isEmpty,
+               composerDraft.value.restore(retry.text, revision: draftRevision) {
+                pendingAttachments = retry.attachments
+                failed.restoredDraftRevision = draftRevision
+            }
             dismissTurnNotice()
             actionError = message(for: error)
             failedTurn = failed
-        case .unconfirmed:
-            unconfirmedTurnID = turnID
-            turnNotice = chatCopy(.turnUnconfirmed)
+        case .verifyHistory(let turn):
             streamingText = ""
-            await refreshHistory(.afterTurn)
+            turnRecovery?.clearRememberedTurn(matching: turn)
+            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: false)
         }
     }
 
+    private func handleReattachFailure(
+        _ error: any Error,
+        token: ChatTurnObservationCoordinator.ObservationToken
+    ) async {
+        let action = lifecycle.recordReattachFailure(
+            error: error,
+            taskCancelled: Task.isCancelled,
+            token: token
+        )
+        finishObservingTurn(token: token)
+        guard action != .ignore else { return }
+        acknowledgment = nil
+        progressUpdates = []
+        switch action {
+        case .ignore:
+            break
+        case .detached:
+            streamingText = ""
+            if let remembered = lifecycle.rememberedTurn {
+                turnRecovery?.remember(remembered)
+            }
+        case .stopped:
+            turnRecovery?.clearRememberedTurn()
+            turnNotice = (error as? JarvisChatClientError)?.serverFailure?.message ?? chatCopy(.turnStopped)
+        case .failed:
+            turnRecovery?.clearRememberedTurn()
+            dismissTurnNotice()
+            actionError = message(for: error)
+        case .verifyHistory(let turn, let shouldDiscoverActive):
+            streamingText = ""
+            turnRecovery?.clearRememberedTurn(matching: turn)
+            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: shouldDiscoverActive)
+        }
+    }
+
+    private func resolveUnconfirmedTurn(_ turn: ActiveChatTurn, shouldDiscoverActive: Bool) async {
+        if await refreshHistoryConfirmingTurn(turn.messageId) {
+            dismissTurnNotice()
+            return
+        }
+        if shouldDiscoverActive && !lifecycle.isObservationSuspended {
+            await reattachActiveTurnIfNeeded()
+            if lifecycle.isSending {
+                return
+            }
+        }
+        unconfirmedTurnID = turn.messageId
+        turnNotice = chatCopy(.turnUnconfirmed)
+    }
+
+    private func refreshHistoryConfirmingTurn(_ turnID: String) async -> Bool {
+        if let page = await refreshHistory(.afterTurn) {
+            return page.confirmsReply(toTurn: turnID)
+        }
+        guard let client, !Task.isCancelled else { return false }
+        guard let page = try? await client.history() else { return false }
+        if page.confirmsReply(toTurn: turnID) {
+            apply(page, replacing: false, voiceOnly: false)
+            return true
+        }
+        return false
+    }
+
     private func reattachActiveTurnIfNeeded() async {
-        guard let client, activeMessageID == nil, !isSending, !observationSuspended else { return }
+        guard let client else { return }
+        adoptSharedTurnRecovery()
+        let candidate = lifecycle.beginActiveTurnLookup()
+        guard candidate != .none else { return }
+        defer { lifecycle.endActiveTurnLookup() }
         do {
             let turn: ActiveChatTurn?
-            if let suspendedTurn {
+            switch candidate {
+            case .none:
+                return
+            case .remembered(let remembered):
                 // The server replays this exact reply even if it finished while the app was away.
-                turn = suspendedTurn
-            } else {
+                turn = remembered
+            case .discoverActive(let excluded):
                 let active = try await client.listActiveTurns()
-                turn = ActiveChatTurnSelection.select(turns: active, forSessionID: sessionID)
+                turn = ActiveChatTurnSelection.select(
+                    turns: active,
+                    forSessionID: sessionID,
+                    excluding: excluded
+                )
             }
-            guard let turn, !Task.isCancelled, !isSending, !observationSuspended else { return }
-            suspendedTurn = nil
+            guard let turn, !Task.isCancelled, let token = lifecycle.beginReattach(turn: turn) else { return }
+            turnRecovery?.remember(turn)
             sessionID = turn.sessionId
-            activeMessageID = turn.messageId
-            turnMessageIDs.insert(turn.messageId)
-            isSending = true
+            turnMessageIDs = [turn.messageId]
+            toolActivities = []
             turnStartedAt = nil
+            streamingText = ""
+            acknowledgment = nil
             progressUpdates = []
+            isCancelling = false
+            isReconnecting = false
+            syncLifecyclePublishedState()
             dismissTurnNotice()
             statusLine = JarvisChatLocalization.string(.thinkingReconnecting, language: appLanguage)
-            sendTask = Task { await reattach(turn) }
+            sendTask = Task { await self.reattach(turn, token: token) }
             actionError = nil
         } catch {
-            actionError = message(for: error)
+            if !Task.isCancelled && !lifecycle.isObservationSuspended {
+                actionError = message(for: error)
+            }
         }
     }
 
@@ -1148,33 +1451,55 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
-    private func consume(_ events: AsyncThrowingStream<ChatEvent, any Error>, submittedAttachments: [PendingChatAttachment] = [],
-                         onAccepted: (() -> Void)? = nil) async throws {
+    private func consume(
+        _ events: AsyncThrowingStream<ChatEvent, any Error>,
+        token: ChatTurnObservationCoordinator.ObservationToken,
+        submittedAttachments: [PendingChatAttachment] = [],
+        onAccepted: (() -> Void)? = nil
+    ) async throws {
         for try await event in events {
             try Task.checkCancellation()
+            guard lifecycle.activeToken == token else { throw CancellationError() }
             switch event {
             case .connectionState(let state):
                 isReconnecting = state == .reconnecting
             case .user(let message):
+                endSendHandoffBackgroundTask()
                 onAccepted?()
                 if turnStartedAt == nil { turnStartedAt = ChatWorkProgress.startDate(message.at) ?? Date() }
+                let wasUnaccepted = lifecycle.activeTurn == nil
+                let ackTurn = ActiveChatTurn(sessionId: message.sessionId, messageId: message.id)
+                let ackAction = lifecycle.recordUserAcknowledgement(turn: ackTurn, token: token)
+                guard ackAction != .ignore else { throw CancellationError() }
+                let rootTurn: ActiveChatTurn
+                switch ackAction {
+                case .ignore:
+                    throw CancellationError()
+                case .continueObserving(let accepted), .detachImmediately(let accepted):
+                    rootTurn = accepted
+                }
+                turnRecovery?.remember(rootTurn)
                 turnMessageIDs.insert(message.id)
-                if activeMessageID == nil {
-                    activeMessageID = message.id
-                    turnAcceptance?.yield(message.id)
+                if wasUnaccepted {
+                    turnAcceptance?.yield(rootTurn.messageId)
                     turnAcceptance?.finish()
                     for attachment in submittedAttachments { uploadedAttachmentIDs.removeValue(forKey: attachment.id) }
                 }
+                syncLifecyclePublishedState()
                 sessionID = message.sessionId
                 discardOptimisticMessage()
-                let attachments = activeMessageID == message.id && !sentTurnAttachments.isEmpty
+                let isRootMessage = rootTurn.messageId == message.id
+                let attachments = isRootMessage && !sentTurnAttachments.isEmpty
                     ? sentTurnAttachments
                     : messages.first(where: { $0.id == message.id })?.attachments ?? []
                 var row = JarvisChatRow(message, attachments: attachments)
-                if activeMessageID == message.id {
+                if isRootMessage {
                     row.previewData = Dictionary(uniqueKeysWithValues: zip(attachments, submittedAttachments).map { ($0.0.id, $0.1.data) })
                 }
                 addOrReplace(row)
+                if case .detachImmediately = ackAction {
+                    throw CancellationError()
+                }
             case .delta(let text):
                 streamingText += text
             case .acknowledgment(let text):
@@ -1197,7 +1522,11 @@ final class JarvisChatModel: ObservableObject {
                 streamingText = ""
             case .done(let message):
                 addOrReplace(JarvisChatRow(message))
-                activeMessageID = nil
+                if let completedTurn = lifecycle.activeTurn {
+                    turnRecovery?.clearRememberedTurn(matching: completedTurn)
+                }
+                _ = lifecycle.recordTurnCompleted(token: token)
+                syncLifecyclePublishedState()
                 streamingText = ""
                 statusLine = nil
                 acknowledgment = nil
@@ -1222,21 +1551,22 @@ final class JarvisChatModel: ObservableObject {
         throw JarvisChatClientError.streamEnded
     }
 
+    @discardableResult
     private func refreshHistory(
         _ refresh: ChatTranscript.Refresh = .normal,
         supersedingGeneration: Int? = nil
-    ) async {
+    ) async -> ChatHistoryPage? {
         guard let client else {
             if supersedingGeneration != nil, messages.isEmpty {
                 historyError = startupError ?? "Chat is unavailable."
             }
-            return
+            return nil
         }
         let generation: Int
         if let supersedingGeneration {
             generation = supersedingGeneration
         } else {
-            guard !isLoading, let passiveGeneration = historyCoordinator.beginPassiveRefreshGeneration() else { return }
+            guard !isLoading, let passiveGeneration = historyCoordinator.beginPassiveRefreshGeneration() else { return nil }
             generation = passiveGeneration
         }
         do {
@@ -1244,7 +1574,7 @@ final class JarvisChatModel: ObservableObject {
             let canApply = supersedingGeneration != nil
                 ? historyCoordinator.isCurrentGeneration(generation)
                 : historyCoordinator.canApplyPassiveRefresh(generation: generation)
-            guard !Task.isCancelled, canApply else { return }
+            guard !Task.isCancelled, canApply else { return nil }
             // The typed stream owns its optimistic rows until it finishes. Voice can still add new rows.
             let voiceOnly = refresh == .liveUpdate && isSending
             let existingServerIDs = messages.filter { $0.sessionID != "local" }.map(\.id)
@@ -1272,17 +1602,19 @@ final class JarvisChatModel: ObservableObject {
             if !voiceOnly {
                 historyError = nil
             }
+            return page
         } catch {
             let canApply = supersedingGeneration != nil
                 ? historyCoordinator.isCurrentGeneration(generation)
                 : historyCoordinator.canApplyPassiveRefresh(generation: generation)
             guard !Task.isCancelled, canApply,
-                  let notice = refresh.failureNotice(message(for: error)) else { return }
+                  let notice = refresh.failureNotice(message(for: error)) else { return nil }
             if supersedingGeneration != nil, messages.isEmpty {
                 historyError = notice
             } else {
                 actionError = notice
             }
+            return nil
         }
     }
 
@@ -1294,6 +1626,9 @@ final class JarvisChatModel: ObservableObject {
             setMessages(ChatTranscript.merging(incoming, into: [], by: \.order) ?? [])
         } else if let merged = ChatTranscript.merging(incoming, into: messages, by: \.order) {
             setMessages(merged, latestChanged: !older)
+        }
+        if let confirmed = lifecycle.reconcileHistoryConfirmation(page: page) {
+            turnRecovery?.clearRememberedTurn(matching: confirmed)
         }
         if let unconfirmedTurnID, page.confirmsReply(toTurn: unconfirmedTurnID) {
             dismissTurnNotice()

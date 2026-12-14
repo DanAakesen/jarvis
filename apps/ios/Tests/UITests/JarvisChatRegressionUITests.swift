@@ -308,6 +308,155 @@ final class JarvisChatRegressionUITests: XCTestCase {
         )
     }
 
+    func testBackgroundToolCallContinuesOffscreenAndRecoversMidToolAndAfterCompletion() {
+        launch([
+            "--ui-test-navigation",
+            "--ui-test-today",
+            "--ui-test-chat-feedback",
+            "--ui-test-chat-background-tool",
+            "--screenshot-screen=chat",
+        ])
+
+        let dock = app.descendants(matching: .any)["chat.dock"]
+        XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
+
+        let input = app.textViews["chat.input"]
+        focusChatInput(input)
+        input.typeText("Run synthetic background tool")
+        let sendButton = app.buttons["chat.send"]
+        XCTAssertTrue(sendButton.waitForExistence(timeout: 5), "Send button did not enable")
+        sendButton.tap()
+
+        let stopButton = app.buttons["chat.stop"]
+        let liveTools = app.descendants(matching: .any)["chat.tools.live"]
+        XCTAssertTrue(stopButton.waitForExistence(timeout: 8), "Stop button did not appear for running tool call")
+        XCTAssertTrue(liveTools.waitForExistence(timeout: 8), "Initial live tool activity did not appear")
+
+        // Background #1: press Home, advance the delayed tool offscreen while NO reply exists in history yet, then return.
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(
+            waitUntil(timeout: 6) { self.app.state != .runningForeground },
+            "App did not enter background after pressing Home"
+        )
+        postDarwinNotification("com.jarvis.uitests.bg-tool-advance")
+        app.activate()
+        XCTAssertTrue(
+            waitUntil(timeout: 8) { self.app.state == .runningForeground },
+            "App did not return to foreground after activate()"
+        )
+
+        // Mid-tool return MUST reattach to the live SSE stream (history still has no reply 45).
+        XCTAssertTrue(stopButton.waitForExistence(timeout: 8), "Stop button did not return on mid-tool reattach")
+        let step2Commentary = reply(id: "update-1")
+        XCTAssertTrue(
+            waitForReply(step2Commentary, containing: "Offscreen tool step 2 running while away.", timeout: 8),
+            "Reattached mid-tool stream did not replay offscreen step 2 progress"
+        )
+        XCTAssertFalse(reply(id: "45").exists, "Final reply should not exist before offscreen completion")
+
+        // Background #2 (repeated switch): finish the tool offscreen, then return and verify single submission + persisted tools.
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(
+            waitUntil(timeout: 6) { self.app.state != .runningForeground },
+            "App did not enter background on second Home press"
+        )
+        postDarwinNotification("com.jarvis.uitests.bg-tool-complete")
+        app.activate()
+        XCTAssertTrue(
+            waitUntil(timeout: 8) { self.app.state == .runningForeground },
+            "App did not return to foreground after second activate()"
+        )
+
+        let finalReply = reply(id: "45")
+        XCTAssertTrue(
+            waitForReply(finalReply, containing: "Background synthetic tool complete (submissions: 1).", timeout: 10),
+            "Completed offscreen tool reply did not appear or resent more than once"
+        )
+        XCTAssertTrue(
+            waitUntil(timeout: 5) { !stopButton.exists },
+            "Stop button stayed visible after completed offscreen tool reply settled"
+        )
+        let persistedTools = app.buttons["chat.tools.42"]
+        XCTAssertTrue(persistedTools.waitForExistence(timeout: 6), "Persisted tool rows disappeared after background completion")
+        assertClearsDock(finalReply, dock: dock, context: "completed offscreen background tool reply")
+        assertJumpArrowStaysHidden(context: "completed offscreen background tool reply")
+    }
+
+    func testToolCallSurvivesTabSwitchAndBackgroundingAndRespectsExplicitStop() {
+        launch([
+            "--ui-test-navigation",
+            "--ui-test-today",
+            "--ui-test-chat-feedback",
+            "--ui-test-chat-background-tool",
+            "--screenshot-screen=chat",
+        ])
+
+        let dock = app.descendants(matching: .any)["chat.dock"]
+        XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
+
+        let input = app.textViews["chat.input"]
+        focusChatInput(input)
+        input.typeText("Check offscreen across tabs")
+        let sendButton = app.buttons["chat.send"]
+        XCTAssertTrue(sendButton.waitForExistence(timeout: 5), "Send button did not enable")
+        sendButton.tap()
+
+        let stopButton = app.buttons["chat.stop"]
+        XCTAssertTrue(stopButton.waitForExistence(timeout: 8), "Stop button did not appear after sending")
+
+        // Dismiss the composer keyboard so the bottom navigation bar is unobscured on Simulator.
+        if hasKeyboardFocus(input) {
+            let dismissStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+            let dismissEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
+            for _ in 0..<3 where hasKeyboardFocus(input) {
+                dismissStart.press(forDuration: 0.05, thenDragTo: dismissEnd)
+            }
+            _ = waitUntil(timeout: 4) { !self.hasKeyboardFocus(input) }
+        }
+
+        // Leave Chat for Today (unmounting JarvisChatScreen), then background the app while away from Chat.
+        let todayTab = app.descendants(matching: .any)["navigation.today"]
+        XCTAssertTrue(todayTab.waitForExistence(timeout: 6), "Today tab did not appear")
+        todayTab.tap()
+        XCTAssertTrue(
+            waitUntil(timeout: 6) { !dock.exists },
+            "Chat did not unmount after navigating to Today"
+        )
+
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(
+            waitUntil(timeout: 6) { self.app.state != .runningForeground },
+            "App did not enter background while on Today tab"
+        )
+        postDarwinNotification("com.jarvis.uitests.bg-tool-advance")
+        app.activate()
+        XCTAssertTrue(
+            waitUntil(timeout: 8) { self.app.state == .runningForeground },
+            "App did not return to foreground on Today tab"
+        )
+
+        // Return to Chat: shared recovery must reattach mid-tool and keep explicit owner Stop working.
+        let chatTab = app.descendants(matching: .any)["navigation.chat"]
+        XCTAssertTrue(chatTab.waitForExistence(timeout: 6), "Chat tab did not appear")
+        chatTab.tap()
+        XCTAssertTrue(dock.waitForExistence(timeout: 8), "Chat dock did not return")
+        XCTAssertTrue(stopButton.waitForExistence(timeout: 8), "Stop button did not return after tab switch + background")
+        let step2Commentary = reply(id: "update-1")
+        XCTAssertTrue(
+            waitForReply(step2Commentary, containing: "Offscreen tool step 2 running while away.", timeout: 8),
+            "Chat did not reattach to offscreen tool after returning from Today + background"
+        )
+
+        // Explicit owner Stop must still cancel the reattached server turn.
+        stopButton.tap()
+        let stoppedNotice = staticTextContaining("Reply stopped.")
+        XCTAssertTrue(stoppedNotice.waitForExistence(timeout: 8), "Explicit Stop did not cancel the reattached turn")
+        XCTAssertTrue(
+            waitUntil(timeout: 5) { !stopButton.exists },
+            "Stop button stayed visible after explicit owner Stop"
+        )
+    }
+
     func testManualScrollBackToBottomClearsArrowAndResumesFollowing() {
         launch([
             "--ui-test-navigation",

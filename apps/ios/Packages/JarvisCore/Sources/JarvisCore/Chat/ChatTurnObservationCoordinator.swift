@@ -1,0 +1,345 @@
+import Foundation
+
+/// Coordinates chat turn submission, server acknowledgement handoff, local observation suspension/reattachment,
+/// stale-turn exclusion, and history fallback without ever cancelling a server turn on backgrounding or resending
+/// an already-dispatched request.
+public struct ChatTurnObservationCoordinator: Equatable, Sendable {
+    public struct ObservationToken: Equatable, Sendable {
+        public let generation: Int
+        public let isReattach: Bool
+
+        public init(generation: Int, isReattach: Bool) {
+            self.generation = generation
+            self.isReattach = isReattach
+        }
+    }
+
+    public enum SuspendAction: Equatable, Sendable {
+        case none
+        /// An acknowledged turn is running: cancel local SSE observation while keeping the turn remembered for reattach.
+        case cancelLocalObservation(ActiveChatTurn)
+        /// A submission has started but has not yet received `event: user`: do not cancel the request yet; let the
+        /// brief handoff complete until server acknowledgement arrives, then detach immediately.
+        case waitForServerAcknowledgement
+    }
+
+    public enum UserAcknowledgementAction: Equatable, Sendable {
+        case ignore
+        case continueObserving(ActiveChatTurn)
+        /// Observation was already suspended while awaiting `event: user`: remember the turn, end the brief handoff
+        /// background task, and detach local SSE observation without cancelling the server turn.
+        case detachImmediately(ActiveChatTurn)
+    }
+
+    public enum ReattachCandidate: Equatable, Sendable {
+        case none
+        case remembered(ActiveChatTurn)
+        case discoverActive(excluding: Set<ActiveChatTurn>)
+    }
+
+    public enum SubmissionFailureAction: Equatable, Sendable {
+        case ignore
+        case detached
+        case stopped
+        /// Server rejected or failed the turn after accepting it; clear remembered turn and report failure without
+        /// restoring the draft as an unsent message.
+        case failedAfterAcceptance
+        /// The request was dispatched while suspending/backgrounding and failed with an ambiguous transport error
+        /// before `event: user` arrived. Never auto-resend; reconcile via active turns and history on next activation.
+        case deferRecoveryUntilActive(sessionID: String?)
+        /// Definite pre-acceptance failure; restore the draft and allow the owner to retry.
+        case failedBeforeAcceptance
+        /// Stream dropped after acceptance; verify history before surfacing an unconfirmed-turn notice.
+        case verifyHistory(turn: ActiveChatTurn)
+    }
+
+    public enum ReattachFailureAction: Equatable, Sendable {
+        case ignore
+        case detached
+        case stopped
+        case failed
+        /// Reattach ended without a saved reply (`404 turnNotFound`, timeout, or stream drop). Verify history first;
+        /// when `shouldDiscoverActive` is true (stale remembered turn), also check `listActiveTurns` excluding stale IDs.
+        case verifyHistory(turn: ActiveChatTurn, shouldDiscoverActive: Bool)
+    }
+
+    public private(set) var activeToken: ObservationToken?
+    public private(set) var activeTurn: ActiveChatTurn?
+    public private(set) var isObservationSuspended = false
+    public private(set) var isLookingUpActiveTurn = false
+    public private(set) var hasDispatchedSubmission = false
+    public private(set) var submissionSessionID: String?
+    public private(set) var pendingSubmissionRecovery = false
+    public private(set) var pendingSubmissionSessionID: String?
+    public private(set) var rememberedTurn: ActiveChatTurn?
+    public private(set) var staleTurns: Set<ActiveChatTurn> = []
+    private var nextGeneration = 0
+
+    public init() {}
+
+    public var isSending: Bool { activeToken != nil }
+    public var activeMessageID: String? { activeTurn?.messageId }
+    public var needsRecoveryOnResume: Bool { rememberedTurn != nil || pendingSubmissionRecovery }
+
+    /// Adopts persisted in-memory recovery state from a session-scoped store when Chat remounts after tab switches.
+    public mutating func adoptSharedRecovery(
+        rememberedTurn: ActiveChatTurn?,
+        pendingSubmissionRecovery: Bool,
+        pendingSubmissionSessionID: String?
+    ) {
+        if self.rememberedTurn == nil, let rememberedTurn, !staleTurns.contains(rememberedTurn) {
+            self.rememberedTurn = rememberedTurn
+        }
+        if !self.pendingSubmissionRecovery && pendingSubmissionRecovery {
+            self.pendingSubmissionRecovery = true
+            self.pendingSubmissionSessionID = pendingSubmissionSessionID
+        }
+    }
+
+    @discardableResult
+    public mutating func beginSubmission(sessionID: String?) -> ObservationToken {
+        nextGeneration += 1
+        let token = ObservationToken(generation: nextGeneration, isReattach: false)
+        activeToken = token
+        activeTurn = nil
+        isObservationSuspended = false
+        isLookingUpActiveTurn = false
+        hasDispatchedSubmission = false
+        submissionSessionID = sessionID
+        pendingSubmissionRecovery = false
+        pendingSubmissionSessionID = nil
+        rememberedTurn = nil
+        staleTurns.removeAll()
+        return token
+    }
+
+    public mutating func markSubmissionDispatched(sessionID: String, token: ObservationToken) {
+        guard activeToken == token else { return }
+        hasDispatchedSubmission = true
+        submissionSessionID = sessionID
+    }
+
+    public mutating func recordUserAcknowledgement(
+        turn: ActiveChatTurn,
+        token: ObservationToken
+    ) -> UserAcknowledgementAction {
+        guard activeToken == token else { return .ignore }
+        if activeTurn == nil {
+            activeTurn = turn
+        }
+        let rootTurn = activeTurn ?? turn
+        rememberedTurn = rootTurn
+        pendingSubmissionRecovery = false
+        pendingSubmissionSessionID = nil
+        staleTurns.remove(rootTurn)
+        if isObservationSuspended {
+            return .detachImmediately(rootTurn)
+        }
+        return .continueObserving(rootTurn)
+    }
+
+    @discardableResult
+    public mutating func recordTurnCompleted(token: ObservationToken) -> Bool {
+        guard activeToken == token else { return false }
+        if let activeTurn, rememberedTurn == activeTurn {
+            rememberedTurn = nil
+        }
+        activeTurn = nil
+        hasDispatchedSubmission = false
+        submissionSessionID = nil
+        pendingSubmissionRecovery = false
+        pendingSubmissionSessionID = nil
+        return true
+    }
+
+    public mutating func suspendObservation() -> SuspendAction {
+        isObservationSuspended = true
+        isLookingUpActiveTurn = false
+        guard let token = activeToken else { return .none }
+        if let activeTurn {
+            rememberedTurn = activeTurn
+            return .cancelLocalObservation(activeTurn)
+        }
+        if !token.isReattach {
+            return .waitForServerAcknowledgement
+        }
+        return .none
+    }
+
+    public mutating func resumeObservation() {
+        isObservationSuspended = false
+    }
+
+    public mutating func beginActiveTurnLookup() -> ReattachCandidate {
+        guard !isObservationSuspended, activeToken == nil, !isLookingUpActiveTurn else {
+            return .none
+        }
+        if let rememberedTurn, !staleTurns.contains(rememberedTurn) {
+            isLookingUpActiveTurn = true
+            return .remembered(rememberedTurn)
+        }
+        isLookingUpActiveTurn = true
+        return .discoverActive(excluding: staleTurns)
+    }
+
+    public mutating func endActiveTurnLookup() {
+        isLookingUpActiveTurn = false
+    }
+
+    public mutating func beginReattach(turn: ActiveChatTurn) -> ObservationToken? {
+        guard !isObservationSuspended, activeToken == nil else { return nil }
+        isLookingUpActiveTurn = false
+        nextGeneration += 1
+        let token = ObservationToken(generation: nextGeneration, isReattach: true)
+        activeToken = token
+        activeTurn = turn
+        rememberedTurn = turn
+        hasDispatchedSubmission = false
+        submissionSessionID = turn.sessionId
+        pendingSubmissionRecovery = false
+        pendingSubmissionSessionID = nil
+        return token
+    }
+
+    public mutating func recordSubmissionFailure(
+        error: any Error,
+        taskCancelled: Bool,
+        token: ObservationToken
+    ) -> SubmissionFailureAction {
+        guard activeToken == token else { return .ignore }
+        let acceptedTurn = activeTurn
+        let ending = ChatTurnEnding.after(error: error, taskCancelled: taskCancelled, accepted: acceptedTurn != nil)
+
+        if let acceptedTurn {
+            switch ending {
+            case .detached:
+                rememberedTurn = acceptedTurn
+                return .detached
+            case .stopped:
+                if rememberedTurn == acceptedTurn { rememberedTurn = nil }
+                return .stopped
+            case .failed:
+                if rememberedTurn == acceptedTurn { rememberedTurn = nil }
+                return .failedAfterAcceptance
+            case .unconfirmed:
+                if rememberedTurn == acceptedTurn { rememberedTurn = nil }
+                return .verifyHistory(turn: acceptedTurn)
+            }
+        }
+
+        if hasDispatchedSubmission &&
+            (isObservationSuspended || taskCancelled || error is CancellationError) &&
+            Self.isAmbiguousHandoffTransportFailure(error: error, taskCancelled: taskCancelled) {
+            pendingSubmissionRecovery = true
+            pendingSubmissionSessionID = submissionSessionID
+            return .deferRecoveryUntilActive(sessionID: submissionSessionID)
+        }
+
+        switch ending {
+        case .detached:
+            return .detached
+        case .stopped:
+            return .stopped
+        case .failed, .unconfirmed:
+            return .failedBeforeAcceptance
+        }
+    }
+
+    public mutating func recordReattachFailure(
+        error: any Error,
+        taskCancelled: Bool,
+        token: ObservationToken
+    ) -> ReattachFailureAction {
+        guard activeToken == token else { return .ignore }
+        let turn = activeTurn
+        let ending = ChatTurnEnding.after(error: error, taskCancelled: taskCancelled, accepted: true)
+
+        switch ending {
+        case .detached:
+            if let turn { rememberedTurn = turn }
+            return .detached
+        case .stopped:
+            if let turn, rememberedTurn == turn { rememberedTurn = nil }
+            return .stopped
+        case .failed:
+            if let turn, rememberedTurn == turn { rememberedTurn = nil }
+            return .failed
+        case .unconfirmed:
+            let isTurnNotFound = (error as? JarvisChatClientError) == .turnNotFound
+            if let turn {
+                if rememberedTurn == turn { rememberedTurn = nil }
+                if isTurnNotFound { staleTurns.insert(turn) }
+                return .verifyHistory(turn: turn, shouldDiscoverActive: isTurnNotFound)
+            }
+            return .detached
+        }
+    }
+
+    @discardableResult
+    public mutating func finishObservation(token: ObservationToken) -> Bool {
+        guard activeToken == token else { return false }
+        activeToken = nil
+        activeTurn = nil
+        hasDispatchedSubmission = false
+        submissionSessionID = nil
+        return true
+    }
+
+    public mutating func clearPendingSubmissionRecovery() {
+        pendingSubmissionRecovery = false
+        pendingSubmissionSessionID = nil
+    }
+
+    public mutating func clearRememberedTurn(matching turn: ActiveChatTurn) {
+        if rememberedTurn == turn {
+            rememberedTurn = nil
+        }
+    }
+
+    /// Clears a remembered turn once history confirms its saved reply so returning later does not make a redundant reattach call.
+    @discardableResult
+    public mutating func reconcileHistoryConfirmation(page: ChatHistoryPage) -> ActiveChatTurn? {
+        guard let remembered = rememberedTurn,
+              activeToken == nil,
+              page.confirmsReply(toTurn: remembered.messageId) else {
+            return nil
+        }
+        rememberedTurn = nil
+        staleTurns.remove(remembered)
+        return remembered
+    }
+
+    public mutating func resetForNewSession() {
+        activeToken = nil
+        activeTurn = nil
+        isObservationSuspended = false
+        isLookingUpActiveTurn = false
+        hasDispatchedSubmission = false
+        submissionSessionID = nil
+        pendingSubmissionRecovery = false
+        pendingSubmissionSessionID = nil
+        rememberedTurn = nil
+        staleTurns.removeAll()
+    }
+
+    private static func isAmbiguousHandoffTransportFailure(error: any Error, taskCancelled: Bool) -> Bool {
+        if taskCancelled || error is CancellationError { return true }
+        if let clientError = error as? JarvisClientError {
+            switch clientError {
+            case .networkFailure, .timedOut:
+                return true
+            default:
+                return false
+            }
+        }
+        if let chatError = error as? JarvisChatClientError {
+            switch chatError {
+            case .streamEnded, .reattachTimedOut:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+}

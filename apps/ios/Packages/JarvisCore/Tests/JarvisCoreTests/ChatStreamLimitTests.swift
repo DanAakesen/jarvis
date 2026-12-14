@@ -77,6 +77,57 @@ final class ChatStreamLimitTests: XCTestCase {
         XCTAssertEqual(calls, ["GET /api/conversation/turns/active", "GET /api/conversation/sessions/12/turns/430/events"])
     }
 
+    func testReattachReplaysOffscreenToolProgressAndFinalReplyAfterDisconnectWithoutResending() async throws {
+        let userFrame = frame("user", message(id: "430", role: "dan", text: "Check status"))
+        let toolStartFrame = frame(
+            "tool_activity",
+            #"{"type":"tool-call-started","source":"chat","activityId":"00000000-0000-4000-8000-000000000001","messageId":"430","toolName":"synthetic_check"}"#
+        )
+        let toolDoneFrame = frame(
+            "tool_activity",
+            #"{"type":"tool-call-finished","source":"chat","activityId":"00000000-0000-4000-8000-000000000001","messageId":"430","toolName":"synthetic_check","outcome":"ok"}"#
+        )
+        let doneFrame = frame("done", message(id: "431", role: "jarvis", text: "Finished offscreen"))
+        let transport = OffscreenToolTransport(
+            initialFrames: [Data(userFrame.utf8), Data(toolStartFrame.utf8)],
+            offscreenFrames: [Data(toolDoneFrame.utf8), Data(doneFrame.utf8)]
+        )
+        let client = try JarvisChatClient(client: JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+            transport: transport,
+            tokenStore: FixtureTokenStore(),
+            accessTokenProvider: FixtureTokenProvider()
+        ))
+
+        // First observation disconnects right after user acknowledgement and tool start (simulating background).
+        let stream = try await client.sendTurn(sessionId: "12", text: "Check status")
+        var observedInitial: [ChatEvent] = []
+        for try await event in stream {
+            observedInitial.append(event)
+            if case .toolActivity = event { break }
+        }
+        XCTAssertEqual(observedInitial.count, 2)
+
+        // Server progresses offscreen while no client stream is connected.
+        await transport.completeOffscreen()
+
+        // Client returns and reattaches by turn ID; POST /turns is never retried.
+        var replayedTools: [ChatToolActivity] = []
+        var finalReply: ChatMessage?
+        for try await event in try await client.reattachTurn(sessionId: "12", messageId: "430") {
+            switch event {
+            case .toolActivity(let tool): replayedTools.append(tool)
+            case .done(let reply): finalReply = reply
+            default: break
+            }
+        }
+        XCTAssertEqual(replayedTools.last?.outcome, .ok)
+        XCTAssertEqual(finalReply?.text, "Finished offscreen")
+        let calls = await transport.calls
+        XCTAssertEqual(calls.filter { $0 == "POST /api/conversation/sessions/12/turns" }.count, 1)
+        XCTAssertTrue(calls.contains("GET /api/conversation/sessions/12/turns/430/events"))
+    }
+
     private func receive(_ body: Data) async throws -> [ChatEvent] {
         let client = try JarvisClient(
             configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
@@ -126,6 +177,46 @@ private actor ResumeTransport: HTTPTransport {
             return HTTPResponse(statusCode: 200, body: Data(#"{"turns":[{"sessionId":"12","messageId":"430"}]}"#.utf8))
         }
         return HTTPResponse(statusCode: 200, body: replay)
+    }
+}
+
+private actor OffscreenToolTransport: HTTPTransport {
+    private let initialFrames: [Data]
+    private let offscreenFrames: [Data]
+    private var bufferedFrames: [Data] = []
+    private(set) var calls: [String] = []
+
+    init(initialFrames: [Data], offscreenFrames: [Data]) {
+        self.initialFrames = initialFrames
+        self.offscreenFrames = offscreenFrames
+    }
+
+    func completeOffscreen() {
+        bufferedFrames.append(contentsOf: offscreenFrames)
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        calls.append("\(request.method.rawValue) \(request.url.path)")
+        return HTTPResponse(statusCode: 200, body: Data(#"{"turns":[]}"#.utf8))
+    }
+
+    func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+        calls.append("\(request.method.rawValue) \(request.url.path)")
+        if request.url.path.hasSuffix("/turns") {
+            bufferedFrames = initialFrames
+            let frames = initialFrames
+            let body = AsyncThrowingStream<Data, any Error> { continuation in
+                for chunk in frames { continuation.yield(chunk) }
+                // Keep stream open until the client detaches mid-tool.
+            }
+            return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
+        }
+        let replay = bufferedFrames
+        let body = AsyncThrowingStream<Data, any Error> { continuation in
+            for chunk in replay { continuation.yield(chunk) }
+            continuation.finish()
+        }
+        return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
     }
 }
 

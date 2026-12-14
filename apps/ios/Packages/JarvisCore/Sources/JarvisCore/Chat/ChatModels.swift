@@ -100,7 +100,7 @@ public enum ChatConnectionState: Equatable, Sendable {
     case connected
 }
 
-public struct ActiveChatTurn: Codable, Equatable, Sendable {
+public struct ActiveChatTurn: Codable, Equatable, Hashable, Sendable {
     public let sessionId: String
     public let messageId: String
 
@@ -113,11 +113,15 @@ public struct ActiveChatTurn: Codable, Equatable, Sendable {
 public enum ActiveChatTurnSelection {
     public static func select(
         turns: [ActiveChatTurn],
-        forSessionID sessionID: String?
+        forSessionID sessionID: String?,
+        excluding excludedTurns: Set<ActiveChatTurn> = []
     ) -> ActiveChatTurn? {
+        let candidates = excludedTurns.isEmpty
+            ? turns
+            : turns.filter { !excludedTurns.contains($0) }
         guard let sessionID,
-              let matchingTurn = turns.first(where: { $0.sessionId == sessionID }) else {
-            return turns.first
+              let matchingTurn = candidates.first(where: { $0.sessionId == sessionID }) else {
+            return candidates.first
         }
         return matchingTurn
     }

@@ -44,10 +44,19 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
     }
 #endif
 
+    private struct SyntheticRecoverableTurn {
+        let sessionID: String
+        let messageID: String
+        var isActive: Bool
+        var frames: [Data] = []
+        var subscribers: [UUID: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
+    }
+
     let base: any HTTPTransport
     private var history: [[String: Any]] = []
-    private var turn: AsyncThrowingStream<Data, any Error>.Continuation?
+    private var recoverableTurn: SyntheticRecoverableTurn?
     private var activeUserMessageID: String = "42"
+    private var postTurnCount = 0
     private var listeners: [UUID: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
     private var activity: [[String: Any]] = []
     private var language = "en"
@@ -59,6 +68,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
     private var toolsObserver: ChatFixtureCompletionObserver?
     private var failureObserver: ChatFixtureCompletionObserver?
     private var streamObserver: ChatFixtureCompletionObserver?
+    private var bgAdvanceObserver: ChatFixtureCompletionObserver?
+    private var bgCompleteObserver: ChatFixtureCompletionObserver?
+    private var bgEvictObserver: ChatFixtureCompletionObserver?
     private var globalObservers: [ChatFixtureCompletionObserver] = []
     private var toolCount = 0
     private var didSeedHistory = false
@@ -90,7 +102,14 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
                 return try pagedHistoryResponse(for: request.url)
             }
             return try json(["messages": history, "nextCursor": NSNull()])
-        case "/api/conversation/turns/active": return try json(["turns": []])
+        case "/api/conversation/turns/active":
+            let turns: [[String: Any]]
+            if let active = recoverableTurn, active.isActive {
+                turns = [["sessionId": active.sessionID, "messageId": active.messageID]]
+            } else {
+                turns = []
+            }
+            return try json(["turns": turns])
         case "/api/conversation/sessions":
             let body = try JSONSerialization.jsonObject(with: request.body!) as! [String: Any]
             language = body["language"] as! String
@@ -102,14 +121,19 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             return try json(["running": [], "items": items, "confirmations": [], "updatedAt": "2026-11-07T12:00:00Z"])
         case "/api/jobs": return try json(["jobs": []])
         case "/api/conversation/sessions/12/steer":
-            guard turn != nil else { return HTTPResponse(statusCode: 409) }
+            guard recoverableTurn?.isActive == true else { return HTTPResponse(statusCode: 409) }
             let body = try JSONSerialization.jsonObject(with: request.body!) as! [String: Any]
             let saved = message(id: "43", role: "dan", text: body["text"] as! String)
             history.append(saved)
-            let result = message(id: "44", role: "jarvis", text: "I checked the last result.")
+            let result = message(id: "44", role: "jarvis", text: "I checked the last result.", replyToTurnID: activeUserMessageID)
             history.append(result)
-            turn?.yield(event("continued", result))
+            broadcastTurnFrame(event("continued", result))
             return try json(saved, status: 202)
+        case let path where path.hasPrefix("/api/conversation/sessions/12/turns/") && path.hasSuffix("/cancel"):
+            let prefix = "/api/conversation/sessions/12/turns/"
+            let suffix = "/cancel"
+            let messageID = String(path.dropFirst(prefix.count).dropLast(suffix.count))
+            return try cancelRecoverableTurn(messageID: messageID)
         default: return try await base.send(request)
         }
     }
@@ -126,8 +150,16 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             }
             return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
         }
+        if request.url.path.hasPrefix("/api/conversation/sessions/12/turns/"),
+           request.url.path.hasSuffix("/events") {
+            let prefix = "/api/conversation/sessions/12/turns/"
+            let suffix = "/events"
+            let messageID = String(request.url.path.dropFirst(prefix.count).dropLast(suffix.count))
+            return try reattachRecoverableTurnStream(messageID: messageID)
+        }
         guard request.url.path == "/api/conversation/sessions/12/turns" else { return try await base.stream(request) }
         registerTestCompletion()
+        postTurnCount += 1
         let requestBody = try JSONSerialization.jsonObject(with: request.body!) as! [String: Any]
         let userID = ProcessInfo.processInfo.arguments.contains("--ui-test-chat-paged") ? nextMessageID() : "42"
         activeUserMessageID = userID
@@ -136,11 +168,35 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             let ids = requestBody["attachmentIds"] as? [String] ?? []
             saved["attachments"] = photoUploads.filter { ids.contains($0["id"] as? String ?? "") }
         }
-        saved["toolCalls"] = [["id": "tool-\(userID)", "tool": "repo_read", "outcome": "ok"]]
+        if !ProcessInfo.processInfo.arguments.contains("--ui-test-chat-background-tool") {
+            saved["toolCalls"] = [["id": "tool-\(userID)", "tool": "repo_read", "outcome": "ok"]]
+        }
         history.append(saved)
+        var initialFrames: [Data] = [event("user", saved)]
+        if ProcessInfo.processInfo.arguments.contains("--ui-test-chat-background-tool") {
+            initialFrames.append(event("progress", ["phase": "tools"]))
+            initialFrames.append(event("tool_activity", [
+                "type": "tool-call-started",
+                "source": "chat",
+                "activityId": toolID(1),
+                "messageId": userID,
+                "toolName": "synthetic_background_fetch",
+            ]))
+            initialFrames.append(event("commentary", ["text": "Starting synthetic background check."]))
+        }
+        recoverableTurn = SyntheticRecoverableTurn(
+            sessionID: "12",
+            messageID: userID,
+            isActive: true,
+            frames: initialFrames
+        )
+        let subscriberID = UUID()
         let body = AsyncThrowingStream<Data, any Error> { continuation in
-            turn = continuation
-            continuation.yield(event("user", saved))
+            for frame in initialFrames { continuation.yield(frame) }
+            recoverableTurn?.subscribers[subscriberID] = continuation
+            continuation.onTermination = { _ in
+                Task { await self.removeTurnSubscriber(subscriberID) }
+            }
         }
         if JarvisChatPhotoFixture.isEnabled,
            !ProcessInfo.processInfo.arguments.contains("--ui-test-chat-follow") {
@@ -322,42 +378,41 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
     }
 
     private func acknowledgeTurn() {
-        guard turn != nil else { return }
-        turn?.yield(event("delta", ["text": "I’ll check the synthetic project."]))
-        turn?.yield(event("acknowledgment", ["text": "I’ll check the synthetic project."]))
+        guard recoverableTurn?.isActive == true else { return }
+        broadcastTurnFrame(event("delta", ["text": "I’ll check the synthetic project."]))
+        broadcastTurnFrame(event("acknowledgment", ["text": "I’ll check the synthetic project."]))
         publishTool(finished: false)
         publishTool(finished: true)
         acknowledgmentObserver = nil
     }
 
     private func updateProgress() {
-        guard turn != nil else { return }
+        guard recoverableTurn?.isActive == true else { return }
         let text = "I found the project configuration. I’m checking the build setup next."
-        turn?.yield(event("delta", ["text": text]))
-        turn?.yield(event("commentary", ["text": text]))
+        broadcastTurnFrame(event("delta", ["text": text]))
+        broadcastTurnFrame(event("commentary", ["text": text]))
         progressObserver = nil
     }
 
     private func finishTurn() {
-        guard turn != nil else { return }
+        guard recoverableTurn?.isActive == true else { return }
         if toolCount > 0, let index = history.firstIndex(where: { $0["id"] as? String == activeUserMessageID }) {
             history[index]["toolCalls"] = (1...toolCount).map { index in
                 ["id": toolID(index), "tool": toolName(index), "outcome": index == toolCount ? "error" : "ok"]
             }
         }
         let replyID = ProcessInfo.processInfo.arguments.contains("--ui-test-chat-paged") ? nextMessageID() : "45"
-        let saved = message(id: replyID, role: "jarvis", text: "The synthetic check is complete.")
+        let saved = message(id: replyID, role: "jarvis", text: "The synthetic check is complete.", replyToTurnID: activeUserMessageID)
         history.append(saved)
-        turn?.yield(event("delta", ["text": "The synthetic check is complete."]))
-        turn?.yield(event("done", saved))
-        turn?.finish()
-        turn = nil
+        broadcastTurnFrame(event("delta", ["text": "The synthetic check is complete."]))
+        broadcastTurnFrame(event("done", saved))
+        completeRecoverableTurn()
         completionObserver = nil
         visualCompletionObserver = nil
     }
 
     private func finishVisualTurn() {
-        guard turn != nil else { return }
+        guard recoverableTurn?.isActive == true else { return }
         if toolCount > 0, let index = history.firstIndex(where: { $0["id"] as? String == activeUserMessageID }) {
             history[index]["toolCalls"] = (1...toolCount).map { index in
                 ["id": toolID(index), "tool": toolName(index), "outcome": "ok"]
@@ -382,13 +437,12 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             ],
         ]
         let finalText = "Final visual reply line 1.\nFinal visual reply line 2.\nFinal visual reply bottom marker."
-        var saved = message(id: replyID, role: "jarvis", text: finalText)
+        var saved = message(id: replyID, role: "jarvis", text: finalText, replyToTurnID: activeUserMessageID)
         saved["blocks"] = [chartBlock]
         history.append(saved)
-        turn?.yield(event("delta", ["text": finalText]))
-        turn?.yield(event("done", saved))
-        turn?.finish()
-        turn = nil
+        broadcastTurnFrame(event("delta", ["text": finalText]))
+        broadcastTurnFrame(event("done", saved))
+        completeRecoverableTurn()
         completionObserver = nil
         visualCompletionObserver = nil
     }
@@ -418,28 +472,146 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         streamObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.stream-chat-feedback") { [weak self] in
             Task { await self?.appendReplyText() }
         }
+        bgAdvanceObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.bg-tool-advance") { [weak self] in
+            Task { await self?.advanceBackgroundToolTurn() }
+        }
+        bgCompleteObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.bg-tool-complete") { [weak self] in
+            Task { await self?.completeBackgroundToolTurn() }
+        }
+        bgEvictObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.bg-tool-evict") { [weak self] in
+            Task { await self?.evictRecoverableTurn() }
+        }
+    }
+
+    private func advanceBackgroundToolTurn() {
+        guard recoverableTurn?.isActive == true else { return }
+        broadcastTurnFrame(event("tool_activity", [
+            "type": "tool-call-finished",
+            "source": "chat",
+            "activityId": toolID(1),
+            "messageId": activeUserMessageID,
+            "toolName": "synthetic_background_fetch",
+            "outcome": "ok",
+        ]))
+        broadcastTurnFrame(event("tool_activity", [
+            "type": "tool-call-started",
+            "source": "chat",
+            "activityId": toolID(2),
+            "messageId": activeUserMessageID,
+            "toolName": "synthetic_background_verify",
+        ]))
+        broadcastTurnFrame(event("commentary", ["text": "Offscreen tool step 2 running while away."]))
+    }
+
+    private func completeBackgroundToolTurn() {
+        guard recoverableTurn?.isActive == true else { return }
+        broadcastTurnFrame(event("tool_activity", [
+            "type": "tool-call-finished",
+            "source": "chat",
+            "activityId": toolID(2),
+            "messageId": activeUserMessageID,
+            "toolName": "synthetic_background_verify",
+            "outcome": "ok",
+        ]))
+        if let index = history.firstIndex(where: { $0["id"] as? String == activeUserMessageID }) {
+            history[index]["toolCalls"] = [
+                ["id": toolID(1), "tool": "synthetic_background_fetch", "outcome": "ok"],
+                ["id": toolID(2), "tool": "synthetic_background_verify", "outcome": "ok"],
+            ]
+        }
+        let replyText = "Background synthetic tool complete (submissions: \(postTurnCount))."
+        let saved = message(id: "45", role: "jarvis", text: replyText, replyToTurnID: activeUserMessageID)
+        history.append(saved)
+        broadcastTurnFrame(event("delta", ["text": replyText]))
+        broadcastTurnFrame(event("done", saved))
+        completeRecoverableTurn()
+    }
+
+    private func evictRecoverableTurn() {
+        if let existing = recoverableTurn {
+            for subscriber in existing.subscribers.values { subscriber.finish() }
+        }
+        recoverableTurn = nil
+    }
+
+    private func cancelRecoverableTurn(messageID: String) throws -> HTTPResponse {
+        guard recoverableTurn?.messageID == messageID, recoverableTurn?.isActive == true else {
+            return try json(["cancelled": false], status: 404)
+        }
+        broadcastTurnFrame(event("error", ["code": "cancelled", "message": "Reply stopped."]))
+        completeRecoverableTurn()
+        return try json(["cancelled": true], status: 202)
+    }
+
+    private func reattachRecoverableTurnStream(messageID: String) throws -> HTTPStreamResponse {
+        guard let existing = recoverableTurn, existing.messageID == messageID else {
+            let errorData = try JSONSerialization.data(withJSONObject: [
+                "error": ["code": "turn_not_found", "message": "Turn not found"],
+            ])
+            let body = AsyncThrowingStream<Data, any Error> { continuation in
+                continuation.yield(errorData)
+                continuation.finish()
+            }
+            return HTTPStreamResponse(statusCode: 404, headers: ["content-type": "application/json"], body: body)
+        }
+        let frames = existing.frames
+        let stillActive = existing.isActive
+        let subscriberID = UUID()
+        let body = AsyncThrowingStream<Data, any Error> { continuation in
+            for frame in frames { continuation.yield(frame) }
+            if stillActive {
+                recoverableTurn?.subscribers[subscriberID] = continuation
+                continuation.onTermination = { _ in
+                    Task { await self.removeTurnSubscriber(subscriberID) }
+                }
+            } else {
+                continuation.finish()
+            }
+        }
+        return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
+    }
+
+    private func broadcastTurnFrame(_ frame: Data) {
+        guard var current = recoverableTurn else { return }
+        current.frames.append(frame)
+        recoverableTurn = current
+        for subscriber in current.subscribers.values { subscriber.yield(frame) }
+    }
+
+    private func completeRecoverableTurn() {
+        guard var current = recoverableTurn else { return }
+        current.isActive = false
+        let subscribers = current.subscribers.values
+        current.subscribers = [:]
+        recoverableTurn = current
+        for subscriber in subscribers { subscriber.finish() }
+    }
+
+    private func removeTurnSubscriber(_ id: UUID) {
+        recoverableTurn?.subscribers[id] = nil
     }
 
     private func appendReplyText() {
-        turn?.yield(event("delta", ["text": "The synthetic project check is continuing. "]))
+        guard recoverableTurn?.isActive == true else { return }
+        broadcastTurnFrame(event("delta", ["text": "The synthetic project check is continuing. "]))
     }
 
     private func appendTools() {
-        guard turn != nil else { return }
+        guard recoverableTurn?.isActive == true else { return }
         for index in (toolCount + 1)...(toolCount + 9) {
             let item: [String: Any] = ["type": "tool-call-started", "source": "chat",
                 "activityId": toolID(index), "messageId": activeUserMessageID, "toolName": toolName(index)]
-            turn?.yield(event("tool_activity", item))
+            broadcastTurnFrame(event("tool_activity", item))
             if !index.isMultiple(of: 9) {
-                turn?.yield(event("tool_activity", item.merging(["type": "tool-call-finished", "outcome": "ok"]) { _, new in new }))
+                broadcastTurnFrame(event("tool_activity", item.merging(["type": "tool-call-finished", "outcome": "ok"]) { _, new in new }))
             }
         }
         toolCount += 9
     }
 
     private func failLatestTool() {
-        guard turn != nil, toolCount > 0 else { return }
-        turn?.yield(event("tool_activity", ["type": "tool-call-finished", "source": "chat",
+        guard recoverableTurn?.isActive == true, toolCount > 0 else { return }
+        broadcastTurnFrame(event("tool_activity", ["type": "tool-call-finished", "source": "chat",
             "activityId": toolID(toolCount), "messageId": activeUserMessageID, "toolName": toolName(toolCount), "outcome": "error"]))
     }
 
@@ -456,12 +628,31 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         for listener in listeners.values { listener.yield(event("jarvis-activity", item)) }
     }
 
-    private func message(id: String, sessionID: String = "12", role: String, text: String) -> [String: Any] {
+    private func message(
+        id: String,
+        sessionID: String = "12",
+        role: String,
+        text: String,
+        replyToTurnID: String? = nil
+    ) -> [String: Any] {
         let seconds = (Int(id) ?? 0) % 60
         let minutes = ((Int(id) ?? 0) / 60) % 60
-        return ["id": id, "sessionId": sessionID, "channel": "chat", "language": language, "role": role,
-                "text": text, "at": "2026-11-07T12:\(String(format: "%02d", minutes)):\(String(format: "%02d", seconds))Z",
-                "interrupted": false, "toolCalls": [], "attachments": []]
+        var dict: [String: Any] = [
+            "id": id,
+            "sessionId": sessionID,
+            "channel": "chat",
+            "language": language,
+            "role": role,
+            "text": text,
+            "at": "2026-11-07T12:\(String(format: "%02d", minutes)):\(String(format: "%02d", seconds))Z",
+            "interrupted": false,
+            "toolCalls": [],
+            "attachments": [],
+        ]
+        if let replyToTurnID {
+            dict["replyToTurnId"] = replyToTurnID
+        }
+        return dict
     }
 
     private func removeListener(_ id: UUID) { listeners[id] = nil }
