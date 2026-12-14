@@ -10,7 +10,9 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertTrue(state.messageArrived())
         XCTAssertFalse(state.scrollPhaseChanged(.programmatic))
         XCTAssertFalse(state.viewportChanged(from: latest, to: older))
-        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        // Programmatic scroll did not pause following; settling above bottom while pinned requests alignment.
+        XCTAssertTrue(state.shouldFollow)
+        XCTAssertTrue(state.scrollPhaseChanged(.idle))
         XCTAssertTrue(state.viewportChanged(from: latest, to: .init(offset: 300, top: 0, bottom: 480)))
         XCTAssertTrue(state.messageArrived())
         XCTAssertFalse(state.shouldShowJumpToLatest)
@@ -28,11 +30,21 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertFalse(state.messageArrived())
         XCTAssertTrue(state.shouldShowJumpToLatest)
 
-        // A layout shrink or programmatic adjustment is not a swipe back to the bottom.
-        XCTAssertFalse(state.viewportChanged(from: older, to: .init(offset: 180, top: 0, bottom: 180)))
+        // A layout shrink or programmatic adjustment is not a swipe back to the bottom: it never resumes
+        // auto-following, while suppressing a false arrow whenever the viewport is already at true bottom.
+        let shrunkAtBottom = ChatFollowState.Viewport(offset: 180, top: 0, bottom: 180)
+        XCTAssertFalse(state.viewportChanged(from: older, to: shrunkAtBottom))
+        XCTAssertFalse(state.shouldFollow)
+        XCTAssertFalse(state.shouldShowJumpToLatest)
         state.scrollPhaseChanged(.programmatic)
-        XCTAssertFalse(state.viewportChanged(from: older, to: latest))
+        XCTAssertFalse(state.viewportChanged(from: shrunkAtBottom, to: latest))
         XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertFalse(state.shouldFollow)
+        XCTAssertFalse(state.shouldShowJumpToLatest)
+
+        // When newer content grows past the held offset, the reader stays in place and the jump arrow returns.
+        XCTAssertFalse(state.viewportChanged(from: shrunkAtBottom, to: older))
+        XCTAssertFalse(state.messageArrived())
         XCTAssertTrue(state.shouldShowJumpToLatest)
 
         state.jumpedToLatest()
@@ -108,6 +120,100 @@ final class ChatFollowStateTests: XCTestCase {
 
         state.selectionChanged(messageID: "reply", isSelected: false)
         XCTAssertTrue(state.shouldFollow)
+        XCTAssertFalse(state.shouldShowJumpToLatest)
+    }
+
+    func testShortListAndNotificationAtTrueBottomNeverShowFalseJumpArrow() {
+        var shortList = ChatFollowState()
+        let shortViewport = ChatFollowState.Viewport(offset: 0, top: 0, bottom: 0)
+        shortList.notificationMessageOpened()
+        XCTAssertFalse(shortList.viewportChanged(from: shortViewport, to: shortViewport))
+        XCTAssertFalse(shortList.shouldShowJumpToLatest)
+        XCTAssertTrue(shortList.isAtBottom)
+
+        var latestPush = ChatFollowState()
+        latestPush.notificationMessageOpened()
+        XCTAssertFalse(latestPush.viewportChanged(from: latest, to: latest))
+        XCTAssertFalse(latestPush.shouldShowJumpToLatest)
+
+        // When the notification targets an older message above bottom tolerance, Jump to latest is shown.
+        XCTAssertFalse(latestPush.viewportChanged(from: latest, to: older))
+        XCTAssertTrue(latestPush.shouldShowJumpToLatest)
+    }
+
+    func testDockNowBarAndLateVisualReflowKeepPinnedBottomAlignedWithoutDraggingReader() {
+        var pinned = ChatFollowState()
+        XCTAssertFalse(pinned.viewportChanged(from: latest, to: latest))
+        XCTAssertFalse(pinned.needsBottomAlignment)
+
+        // Now bar appears or a chart/image reflows after streaming ends, increasing effective bottom by 56pt.
+        let withNowBar = ChatFollowState.Viewport(offset: 300, top: 0, bottom: 356)
+        XCTAssertTrue(pinned.viewportChanged(from: latest, to: withNowBar))
+        XCTAssertTrue(pinned.needsBottomAlignment)
+        XCTAssertFalse(pinned.shouldShowJumpToLatest)
+
+        // Once aligned to the new measured effective bottom, residual alignment and arrow are both clear.
+        let aligned = ChatFollowState.Viewport(offset: 356, top: 0, bottom: 356)
+        XCTAssertFalse(pinned.viewportChanged(from: withNowBar, to: aligned))
+        XCTAssertFalse(pinned.needsBottomAlignment)
+        XCTAssertFalse(pinned.shouldShowJumpToLatest)
+
+        // Small residual offset drift (> followAlignmentTolerance) during LazyVStack reflow still realigns.
+        let drifted = ChatFollowState.Viewport(offset: 344, top: 0, bottom: 356)
+        XCTAssertTrue(pinned.viewportChanged(from: aligned, to: drifted))
+
+        // While reading older messages, the same Now bar/chart growth never pulls the owner back to bottom.
+        var readingOlder = ChatFollowState()
+        readingOlder.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(readingOlder.viewportChanged(from: latest, to: older))
+        XCTAssertFalse(readingOlder.scrollPhaseChanged(.idle))
+        XCTAssertFalse(readingOlder.viewportChanged(from: older, to: .init(offset: 180, top: 0, bottom: 356)))
+        XCTAssertFalse(readingOlder.shouldFollow)
+        XCTAssertTrue(readingOlder.shouldShowJumpToLatest)
+    }
+
+    func testScrollingUpWhileStreamingGrowsPausesFollowingImmediately() {
+        var state = ChatFollowState()
+        state.scrollPhaseChanged(.dragging)
+        // Content bottom grows from 300 to 360 in the same frame the user drags up from 300 to 220.
+        let draggedUpDuringGrowth = ChatFollowState.Viewport(offset: 220, top: 0, bottom: 360)
+        XCTAssertFalse(state.viewportChanged(from: latest, to: draggedUpDuringGrowth))
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+        XCTAssertFalse(state.messageArrived())
+    }
+
+    func testOlderMessagesPrependedKeepsReaderAnchoredWithoutPullingToBottom() {
+        var state = ChatFollowState()
+        state.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(state.viewportChanged(from: latest, to: older))
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+
+        state.olderMessagesPrepended()
+        let afterPrepend = ChatFollowState.Viewport(offset: 680, top: 0, bottom: 1100)
+        XCTAssertFalse(state.viewportChanged(from: older, to: afterPrepend))
+        XCTAssertFalse(state.shouldFollow)
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+    }
+
+    func testCoastingToWithinBottomToleranceResumesFollowAndClearsArrow() {
+        var state = ChatFollowState()
+        state.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(state.viewportChanged(from: latest, to: older))
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+
+        state.scrollPhaseChanged(.dragging)
+        state.scrollPhaseChanged(.coasting)
+        let settledNearBottom = ChatFollowState.Viewport(
+            offset: 300 - ChatFollowState.bottomTolerance + 4,
+            top: 0,
+            bottom: 300
+        )
+        XCTAssertFalse(state.viewportChanged(from: older, to: settledNearBottom))
+        XCTAssertTrue(state.scrollPhaseChanged(.idle))
+        XCTAssertTrue(state.isFollowing)
         XCTAssertFalse(state.shouldShowJumpToLatest)
     }
 }

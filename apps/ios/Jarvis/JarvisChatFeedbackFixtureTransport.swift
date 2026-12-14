@@ -4,6 +4,9 @@ import JarvisCore
 
 /// Controlled, synthetic turn for native regression checks. No external request is made.
 actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
+    static let simulatorNotificationOpen = Notification.Name("com.jarvis.uitests.open-notification")
+    static let simulatorNotificationTargetKey = "target"
+
     static var isEnabled: Bool {
 #if DEBUG && targetEnvironment(simulator)
         ProcessInfo.processInfo.arguments.contains("--ui-test-chat-feedback") || JarvisChatPhotoFixture.isEnabled
@@ -13,30 +16,56 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
 #endif
     }
 
+#if DEBUG && targetEnvironment(simulator)
+    static var coldStartNotificationTarget: JarvisNotificationTarget? {
+        let arguments = ProcessInfo.processInfo.arguments
+        if let arg = arguments.first(where: { $0.hasPrefix("--ui-test-chat-reply-notification=") }) {
+            let parts = arg.dropFirst("--ui-test-chat-reply-notification=".count).split(separator: ":", maxSplits: 1)
+            if parts.count == 2 {
+                return .reply(JarvisReplyNotificationTarget(
+                    sessionID: String(parts[0]),
+                    messageID: String(parts[1])
+                ))
+            }
+        }
+        if let arg = arguments.first(where: { $0.hasPrefix("--ui-test-chat-proactive-notification=") }) {
+            let itemID = String(arg.dropFirst("--ui-test-chat-proactive-notification=".count))
+            if !itemID.isEmpty { return .proactive(itemID) }
+        }
+        return nil
+    }
+#endif
+
     let base: any HTTPTransport
     private var history: [[String: Any]] = []
     private var turn: AsyncThrowingStream<Data, any Error>.Continuation?
+    private var activeUserMessageID: String = "42"
     private var listeners: [UUID: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
     private var activity: [[String: Any]] = []
     private var language = "en"
     private var photoUploads: [[String: Any]] = []
     private var completionObserver: ChatFixtureCompletionObserver?
+    private var visualCompletionObserver: ChatFixtureCompletionObserver?
     private var acknowledgmentObserver: ChatFixtureCompletionObserver?
     private var progressObserver: ChatFixtureCompletionObserver?
     private var toolsObserver: ChatFixtureCompletionObserver?
     private var failureObserver: ChatFixtureCompletionObserver?
     private var streamObserver: ChatFixtureCompletionObserver?
+    private var globalObservers: [ChatFixtureCompletionObserver] = []
     private var toolCount = 0
     private var didSeedHistory = false
+    private var showsDynamicNowBar: Bool
 
     init(base: any HTTPTransport) {
         self.base = base
+        showsDynamicNowBar = ProcessInfo.processInfo.arguments.contains("--ui-test-chat-follow-now")
         if JarvisChatPhotoFixture.isEnabled { history = JarvisChatPhotoFixture.history }
         if JarvisChatBlockFixture.isEnabled { history = JarvisChatBlockFixture.history }
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         guard Self.isEnabled else { return try await base.send(request) }
+        ensureGlobalObservers()
         if let artifact = JarvisChatBlockFixture.htmlArtifact(for: request.url) {
             return try json(artifact)
         }
@@ -48,15 +77,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             photoUploads.append(upload)
             return try json(upload, status: 201)
         case "/api/conversation/history":
-            if !didSeedHistory, ProcessInfo.processInfo.arguments.contains("--ui-test-chat-follow") {
-                let photoHistory = JarvisChatPhotoFixture.isEnabled ? JarvisChatPhotoFixture.history : []
-                history = (1...(40 - photoHistory.count)).map { index in
-                    message(id: String(index), role: index.isMultiple(of: 2) ? "jarvis" : "dan",
-                            text: "Synthetic history \(index). Read the [Apple guide](https://developer.apple.com/documentation/swiftui). " +
-                                String(repeating: "Earlier conversation remains available while tools run. ", count: 4))
-                }
-                history += photoHistory
-                didSeedHistory = true
+            seedHistoryIfNeeded()
+            if ProcessInfo.processInfo.arguments.contains("--ui-test-chat-paged") {
+                return try pagedHistoryResponse(for: request.url)
             }
             return try json(["messages": history, "nextCursor": NSNull()])
         case "/api/conversation/turns/active": return try json(["turns": []])
@@ -65,7 +88,7 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             language = body["language"] as! String
             return try json(["id": "12", "channel": "chat", "language": language], status: 201)
         case "/api/now":
-            let items: [[String: Any]] = ProcessInfo.processInfo.arguments.contains("--ui-test-chat-follow-now") ?
+            let items: [[String: Any]] = showsDynamicNowBar ?
                 [["id": "1", "category": "attention", "title": "Synthetic background activity",
                   "at": "2026-11-07T12:00:00Z"]] : []
             return try json(["running": [], "items": items, "confirmations": [], "updatedAt": "2026-11-07T12:00:00Z"])
@@ -85,6 +108,7 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
 
     func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
         guard Self.isEnabled else { return try await base.stream(request) }
+        ensureGlobalObservers()
         if request.url.path == "/api/now/events" {
             let id = UUID()
             let body = AsyncThrowingStream<Data, any Error> { continuation in
@@ -97,12 +121,14 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         guard request.url.path == "/api/conversation/sessions/12/turns" else { return try await base.stream(request) }
         registerTestCompletion()
         let requestBody = try JSONSerialization.jsonObject(with: request.body!) as! [String: Any]
-        var saved = message(id: "42", role: "dan", text: requestBody["text"] as! String)
+        let userID = ProcessInfo.processInfo.arguments.contains("--ui-test-chat-paged") ? nextMessageID() : "42"
+        activeUserMessageID = userID
+        var saved = message(id: userID, role: "dan", text: requestBody["text"] as! String)
         if JarvisChatPhotoFixture.isEnabled {
             let ids = requestBody["attachmentIds"] as? [String] ?? []
             saved["attachments"] = photoUploads.filter { ids.contains($0["id"] as? String ?? "") }
         }
-        saved["toolCalls"] = [["id": "tool-42", "tool": "repo_read", "outcome": "ok"]]
+        saved["toolCalls"] = [["id": "tool-\(userID)", "tool": "repo_read", "outcome": "ok"]]
         history.append(saved)
         let body = AsyncThrowingStream<Data, any Error> { continuation in
             turn = continuation
@@ -113,6 +139,116 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             finishTurn()
         }
         return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
+    }
+
+    private func seedHistoryIfNeeded() {
+        guard !didSeedHistory else { return }
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--ui-test-chat-short") {
+            history = [
+                message(id: "1", role: "dan", text: "Short synthetic prompt."),
+                message(id: "2", role: "jarvis", text: "Short synthetic reply."),
+                message(id: "3", role: "jarvis", text: "Short list settled bottom marker."),
+            ]
+            didSeedHistory = true
+        } else if arguments.contains("--ui-test-chat-paged") {
+            history = (1...120).map { index in
+                let sessionID = index >= 116 ? "99" : "12"
+                let text: String
+                if index == 120 {
+                    text = "Synthetic push reply 120 from the rollover session."
+                } else if index == 30 {
+                    text = "Synthetic older target 30 in earlier unified history."
+                } else {
+                    text = "Synthetic paged history \(index). " +
+                        String(repeating: "Unified timeline context stays reachable across sessions. ", count: 3)
+                }
+                return message(id: String(index), sessionID: sessionID, role: index.isMultiple(of: 2) ? "jarvis" : "dan", text: text)
+            }
+            didSeedHistory = true
+        } else if arguments.contains("--ui-test-chat-follow") {
+            let photoHistory = JarvisChatPhotoFixture.isEnabled ? JarvisChatPhotoFixture.history : []
+            history = (1...(40 - photoHistory.count)).map { index in
+                message(id: String(index), role: index.isMultiple(of: 2) ? "jarvis" : "dan",
+                        text: "Synthetic history \(index). Read the [Apple guide](https://developer.apple.com/documentation/swiftui). " +
+                            String(repeating: "Earlier conversation remains available while tools run. ", count: 4))
+            }
+            history += photoHistory
+            didSeedHistory = true
+        }
+    }
+
+    private func pagedHistoryResponse(for url: URL) throws -> HTTPResponse {
+        let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let limit = queryItems.first(where: { $0.name == "limit" }).flatMap { Int($0.value ?? "") } ?? 50
+        let beforeID = queryItems.first(where: { $0.name == "before" }).flatMap { Int($0.value ?? "") }
+        let sessionFilter = queryItems.first(where: { $0.name == "sessionId" })?.value
+
+        let filtered = history.filter { item in
+            let id = Int(item["id"] as? String ?? "") ?? 0
+            if let beforeID, id >= beforeID { return false }
+            if let sessionFilter, (item["sessionId"] as? String) != sessionFilter { return false }
+            return true
+        }
+        let slice = Array(filtered.suffix(limit))
+        let hasOlder = filtered.count > slice.count
+        let nextCursor: Any = hasOlder ? (slice.first?["id"] ?? NSNull()) : NSNull()
+        return try json(["messages": slice, "nextCursor": nextCursor])
+    }
+
+    private func ensureGlobalObservers() {
+        guard Self.isEnabled, globalObservers.isEmpty else { return }
+        globalObservers = [
+            ChatFixtureCompletionObserver(name: "com.jarvis.uitests.toggle-chat-now-bar") { [weak self] in
+                Task { await self?.toggleNowBar() }
+            },
+            ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-reply-new-session") {
+                Self.postSimulatorNotification(.reply(JarvisReplyNotificationTarget(sessionID: "99", messageID: "120")))
+            },
+            ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-reply-older") {
+                Self.postSimulatorNotification(.reply(JarvisReplyNotificationTarget(sessionID: "12", messageID: "30")))
+            },
+            ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-reply-missing") {
+                Self.postSimulatorNotification(.reply(JarvisReplyNotificationTarget(sessionID: "99", messageID: "9999")))
+            },
+            ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-proactive") { [weak self] in
+                Task { await self?.triggerProactiveNotification() }
+            },
+        ]
+    }
+
+    private static func postSimulatorNotification(_ target: JarvisNotificationTarget) {
+        Task { @MainActor in
+            NotificationCenter.default.post(
+                name: Self.simulatorNotificationOpen,
+                object: nil,
+                userInfo: [Self.simulatorNotificationTargetKey: target]
+            )
+        }
+    }
+
+    private func toggleNowBar() {
+        showsDynamicNowBar.toggle()
+        for listener in listeners.values { listener.yield(event("now", ["updated": true])) }
+    }
+
+    private func triggerProactiveNotification() {
+        seedHistoryIfNeeded()
+        if !history.contains(where: { ($0["text"] as? String)?.contains("Synthetic proactive follow-up") == true }) {
+            let id = nextMessageID()
+            history.append(message(
+                id: id,
+                sessionID: "100",
+                role: "jarvis",
+                text: "Synthetic proactive follow-up \(id) opened in unified Chat."
+            ))
+        }
+        Self.postSimulatorNotification(.proactive("6f1c0d5a-0b0e-4d6b-9d0e-000000000001"))
+    }
+
+    private func nextMessageID() -> String {
+        let maxID = history.compactMap { Int($0["id"] as? String ?? "") }.max() ?? 44
+        return String(maxID + 1)
     }
 
     private func acknowledgeTurn() {
@@ -134,18 +270,57 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
 
     private func finishTurn() {
         guard turn != nil else { return }
-        if toolCount > 0, let index = history.firstIndex(where: { $0["id"] as? String == "42" }) {
+        if toolCount > 0, let index = history.firstIndex(where: { $0["id"] as? String == activeUserMessageID }) {
             history[index]["toolCalls"] = (1...toolCount).map { index in
                 ["id": toolID(index), "tool": toolName(index), "outcome": index == toolCount ? "error" : "ok"]
             }
         }
-        let saved = message(id: "45", role: "jarvis", text: "The synthetic check is complete.")
+        let replyID = ProcessInfo.processInfo.arguments.contains("--ui-test-chat-paged") ? nextMessageID() : "45"
+        let saved = message(id: replyID, role: "jarvis", text: "The synthetic check is complete.")
         history.append(saved)
         turn?.yield(event("delta", ["text": "The synthetic check is complete."]))
         turn?.yield(event("done", saved))
         turn?.finish()
         turn = nil
         completionObserver = nil
+        visualCompletionObserver = nil
+    }
+
+    private func finishVisualTurn() {
+        guard turn != nil else { return }
+        if toolCount > 0, let index = history.firstIndex(where: { $0["id"] as? String == activeUserMessageID }) {
+            history[index]["toolCalls"] = (1...toolCount).map { index in
+                ["id": toolID(index), "tool": toolName(index), "outcome": "ok"]
+            }
+        }
+        let replyID = ProcessInfo.processInfo.arguments.contains("--ui-test-chat-paged") ? nextMessageID() : "45"
+        let hours = ["08:00", "11:00", "14:00", "17:00", "20:00"]
+        let points: [[String: Any]] = zip(hours, [6.0, 8.0, 11.0, 9.0, 7.0]).map { ["x": $0, "y": $1] }
+        let chartBlock: [String: Any] = [
+            "version": 1,
+            "id": "6d0b2f9e-3c1a-4d57-8a5b-0f7f0b6a9c99",
+            "type": "chart",
+            "title": "Synthetic hourly telemetry",
+            "source": ["label": "Synthetic sensor", "issuedAt": "2026-11-07T12:00:00.000Z"],
+            "summary": "Synthetic telemetry peaks at 11 units at 14:00.",
+            "data": [
+                "xLabel": "Time of day",
+                "panels": [
+                    ["title": "Temperature", "unit": "°C", "kind": "line",
+                     "series": [["name": "Temperature", "points": points]]],
+                ],
+            ],
+        ]
+        let finalText = "Final visual reply line 1.\nFinal visual reply line 2.\nFinal visual reply bottom marker."
+        var saved = message(id: replyID, role: "jarvis", text: finalText)
+        saved["blocks"] = [chartBlock]
+        history.append(saved)
+        turn?.yield(event("delta", ["text": finalText]))
+        turn?.yield(event("done", saved))
+        turn?.finish()
+        turn = nil
+        completionObserver = nil
+        visualCompletionObserver = nil
     }
 
     private func registerTestCompletion() {
@@ -160,6 +335,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         }
         completionObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.finish-chat-feedback") { [weak self] in
             Task { await self?.finishTurn() }
+        }
+        visualCompletionObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.finish-chat-visual-reply") { [weak self] in
+            Task { await self?.finishVisualTurn() }
         }
         toolsObserver = ChatFixtureCompletionObserver(name: "com.jarvis.uitests.tools-chat-feedback") { [weak self] in
             Task { await self?.appendTools() }
@@ -180,7 +358,7 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         guard turn != nil else { return }
         for index in (toolCount + 1)...(toolCount + 9) {
             let item: [String: Any] = ["type": "tool-call-started", "source": "chat",
-                "activityId": toolID(index), "messageId": "42", "toolName": toolName(index)]
+                "activityId": toolID(index), "messageId": activeUserMessageID, "toolName": toolName(index)]
             turn?.yield(event("tool_activity", item))
             if !index.isMultiple(of: 9) {
                 turn?.yield(event("tool_activity", item.merging(["type": "tool-call-finished", "outcome": "ok"]) { _, new in new }))
@@ -192,7 +370,7 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
     private func failLatestTool() {
         guard turn != nil, toolCount > 0 else { return }
         turn?.yield(event("tool_activity", ["type": "tool-call-finished", "source": "chat",
-            "activityId": toolID(toolCount), "messageId": "42", "toolName": toolName(toolCount), "outcome": "error"]))
+            "activityId": toolID(toolCount), "messageId": activeUserMessageID, "toolName": toolName(toolCount), "outcome": "error"]))
     }
 
     private func toolID(_ index: Int) -> String { String(format: "00000000-0000-4000-8000-%012d", index) }
@@ -202,15 +380,18 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
 
     private func publishTool(finished: Bool) {
         var item: [String: Any] = ["type": finished ? "tool-call-finished" : "tool-call-started",
-            "activityId": "12345678-1234-4234-8234-123456789abc", "source": "chat", "messageId": "42", "toolName": "repo_read"]
+            "activityId": "12345678-1234-4234-8234-123456789abc", "source": "chat", "messageId": activeUserMessageID, "toolName": "repo_read"]
         if finished { item["outcome"] = "ok" }
         activity.append(item)
         for listener in listeners.values { listener.yield(event("jarvis-activity", item)) }
     }
 
-    private func message(id: String, role: String, text: String) -> [String: Any] {
-        ["id": id, "sessionId": "12", "channel": "chat", "language": language, "role": role,
-         "text": text, "at": "2026-11-07T12:00:\(String(format: "%02d", Int(id) ?? 0))Z", "interrupted": false, "toolCalls": [], "attachments": []]
+    private func message(id: String, sessionID: String = "12", role: String, text: String) -> [String: Any] {
+        let seconds = (Int(id) ?? 0) % 60
+        let minutes = ((Int(id) ?? 0) / 60) % 60
+        return ["id": id, "sessionId": sessionID, "channel": "chat", "language": language, "role": role,
+                "text": text, "at": "2026-11-07T12:\(String(format: "%02d", minutes)):\(String(format: "%02d", seconds))Z",
+                "interrupted": false, "toolCalls": [], "attachments": []]
     }
 
     private func removeListener(_ id: UUID) { listeners[id] = nil }

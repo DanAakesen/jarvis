@@ -21,6 +21,9 @@ struct ContentView: View {
     @State private var proactiveOpenError: String?
     @State private var openingReplyTarget: JarvisReplyNotificationTarget?
     @State private var replyOpenRevision = 0
+    @State private var proactiveOpenRevision = 0
+    @State private var handledOpenedNotificationID: UUID?
+    @State private var handledOpenedURLID: UUID?
     @State private var calendarOpenRequest: JarvisCalendarOpenRequest?
     @State private var shell = JarvisShellModel()
     /// The window's safe area, reported by UIKit after layout (`JarvisWindowInsetsReader`). Never read from the
@@ -256,20 +259,36 @@ struct ContentView: View {
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
         }
-        .onChange(of: openedNotification) { _, opened in
+        .onChange(of: openedNotification, initial: true) { _, opened in
             // The gate passes a tapped notification on only once the app is unlocked, and only once.
-            guard let target = opened?.target else { return }
-            openNotification(target)
+            guard let opened, handledOpenedNotificationID != opened.id else { return }
+            handledOpenedNotificationID = opened.id
+            openNotification(opened.target)
         }
-        .onChange(of: openedURL) { _, opened in
+        .onChange(of: openedURL, initial: true) { _, opened in
             // The gate passes a widget, control or activity link on only once the app is unlocked.
-            guard let url = opened?.url, let destination = JarvisWidgetLink.destination(for: url) else { return }
+            guard let opened, handledOpenedURLID != opened.id else { return }
+            handledOpenedURLID = opened.id
+            guard let destination = JarvisWidgetLink.destination(for: opened.url) else { return }
             // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
             if destination == .notes { notesSelectedTab = .tasks }
             // The Dictate widget and control open Home already listening.
-            if JarvisWidgetLink.startsDictate(url) { dictateRequested = true }
+            if JarvisWidgetLink.startsDictate(opened.url) { dictateRequested = true }
             navigate(to: destination)
         }
+#if DEBUG && targetEnvironment(simulator)
+        .onReceive(NotificationCenter.default.publisher(for: JarvisChatFeedbackFixtureTransport.simulatorNotificationOpen)) { note in
+            guard let target = note.userInfo?[JarvisChatFeedbackFixtureTransport.simulatorNotificationTargetKey] as? JarvisNotificationTarget else {
+                return
+            }
+            openNotification(target)
+        }
+        .task {
+            if let target = JarvisChatFeedbackFixtureTransport.coldStartNotificationTarget {
+                openNotification(target)
+            }
+        }
+#endif
     }
 
     private func sidebarShell(
@@ -298,11 +317,13 @@ struct ContentView: View {
                                 startupError: startupError,
                                 notificationContextError: proactiveOpenError,
                                 replyTarget: openingReplyTarget,
+                                replyOpenRevision: replyOpenRevision,
+                                proactiveOpenRevision: proactiveOpenRevision,
                                 onReplyTargetOpened: replyTargetOpened,
                                 handoff: $chatHandoff,
                                 onNavigate: { navigate(to: $0) }
                             )
-                            .id("\(sessionEpoch)-reply-\(replyOpenRevision)")
+                            .id(sessionEpoch)
                             .environment(\.jarvisSearchPlacement, .header)
                         } else {
                             destinationView(destination)
@@ -555,8 +576,12 @@ struct ContentView: View {
                 voiceModel: voiceModel,
                 fixtureMode: fixtureMode,
                 startupError: startupError,
+                notificationContextError: proactiveOpenError,
                 replyTarget: openingReplyTarget,
+                replyOpenRevision: replyOpenRevision,
+                proactiveOpenRevision: proactiveOpenRevision,
                 onReplyTargetOpened: replyTargetOpened,
+                handoff: $chatHandoff,
                 onNavigate: { navigate(to: $0) }
             )
         } else if destination == .notes {
@@ -684,6 +709,7 @@ struct ContentView: View {
             openProactiveNotification(itemID: itemID)
         case .reply(let replyTarget):
             openingProactiveItemID = nil
+            proactiveOpenError = nil
             openingReplyTarget = replyTarget
             replyOpenRevision += 1
             navigate(to: .chat)
@@ -697,6 +723,7 @@ struct ContentView: View {
     /// Runs once per released tap. A newer tap that arrives while this one loads supersedes it.
     private func openProactiveNotification(itemID id: String) {
         openingProactiveItemID = id
+        openingReplyTarget = nil
         proactiveOpenError = nil
         let epoch = sessionEpoch
         Task { @MainActor in
@@ -706,6 +733,7 @@ struct ContentView: View {
                 guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
                 openingProactiveItemID = nil
                 proactiveOpenError = nil
+                proactiveOpenRevision += 1
                 navigate(to: .chat)
                 // A tapped finding counts as seen once the gate has released it and Chat has its context. A failure
                 // here is silent and never blocks Chat.
@@ -713,8 +741,9 @@ struct ContentView: View {
             } catch {
                 guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
                 openingProactiveItemID = nil
-                navigate(to: .chat)
                 proactiveOpenError = "Chat is open, but Jarvis has not loaded this notification's context. Open the notification again to retry."
+                proactiveOpenRevision += 1
+                navigate(to: .chat)
             }
         }
     }

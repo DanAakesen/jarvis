@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import JarvisCore
 
@@ -39,5 +40,213 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertNil(ChatTranscript.Refresh.liveUpdate.failureNotice(notice))
         XCTAssertNil(ChatTranscript.Refresh.afterTurn.failureNotice(notice))
         XCTAssertEqual(ChatTranscript.Refresh.normal.failureNotice(notice), notice)
+    }
+
+    private func makeHistoryPage(
+        ids: [String],
+        sessionIDForID: (String) -> String = { _ in "12" },
+        nextCursor: String?
+    ) throws -> ChatHistoryPage {
+        let messages: [[String: Any]] = ids.map { id in
+            let numeric = Int(id) ?? 0
+            let seconds = numeric % 60
+            let minutes = (numeric / 60) % 60
+            return [
+                "id": id,
+                "sessionId": sessionIDForID(id),
+                "channel": "chat",
+                "language": "en",
+                "role": numeric.isMultiple(of: 2) ? "jarvis" : "dan",
+                "text": "Synthetic message \(id)",
+                "interrupted": false,
+                "at": String(format: "2026-11-22T18:%02d:%02dZ", minutes, seconds),
+                "toolCalls": [],
+                "attachments": [],
+                "blocks": [],
+            ]
+        }
+        let payload: [String: Any] = [
+            "messages": messages,
+            "nextCursor": nextCursor ?? NSNull(),
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return try JSONDecoder().decode(ChatHistoryPage.self, from: data)
+    }
+
+    @MainActor
+    func testReplyTargetOnRolloverSessionKeepsUnifiedOlderCursorAndLoadsAcrossPages() async throws {
+        // Simulates a push reply in rollover session 99 (id 120) while earlier pages belong to session 12.
+        let sessionFor: (String) -> String = { (Int($0) ?? 0) >= 116 ? "99" : "12" }
+        let page1 = try makeHistoryPage(ids: (71...120).map(String.init), sessionIDForID: sessionFor, nextCursor: "71")
+        let page2 = try makeHistoryPage(ids: (21...70).map(String.init), sessionIDForID: sessionFor, nextCursor: "21")
+        let page3 = try makeHistoryPage(ids: (1...20).map(String.init), sessionIDForID: sessionFor, nextCursor: nil)
+        let empty = try makeHistoryPage(ids: [], nextCursor: nil)
+        var requests: [String?] = []
+        var storedIDs: [String] = []
+        var finalPaging = ChatHistoryPagingState()
+
+        // 1. Cold open targeting latest rollover push message 120 keeps nextCursor "71" (Load earlier messages).
+        let latestOutcome = try await ChatHistoryPagingState.loadReplyTarget(
+            targetMessageID: "120",
+            existingServerIDs: [],
+            initialPaging: ChatHistoryPagingState(),
+            pageLimit: 50,
+            fetchPage: { _, before in
+                requests.append(before)
+                switch before {
+                case nil: return page1
+                case "71": return page2
+                case "21": return page3
+                default: return empty
+                }
+            },
+            applyPage: { page, replacing, _, paging in
+                let ids = page.messages.map(\.id)
+                storedIDs = replacing ? ids : Array(Set(storedIDs + ids)).sorted { Int($0)! < Int($1)! }
+                finalPaging = paging
+                return true
+            }
+        )
+        XCTAssertEqual(latestOutcome, .found)
+        XCTAssertEqual(requests, [nil])
+        XCTAssertEqual(finalPaging.nextCursor, "71")
+        XCTAssertTrue(finalPaging.hasOlderMessages)
+
+        // 2. Warm open targeting an older message (30) continues paging from "71" and keeps "21" for earlier rows.
+        requests.removeAll()
+        let olderOutcome = try await ChatHistoryPagingState.loadReplyTarget(
+            targetMessageID: "30",
+            existingServerIDs: storedIDs,
+            initialPaging: finalPaging,
+            pageLimit: 50,
+            fetchPage: { _, before in
+                requests.append(before)
+                switch before {
+                case nil: return page1
+                case "71": return page2
+                case "21": return page3
+                default: return empty
+                }
+            },
+            applyPage: { page, replacing, _, paging in
+                let ids = page.messages.map(\.id)
+                storedIDs = replacing ? ids : Array(Set(storedIDs + ids)).sorted { Int($0)! < Int($1)! }
+                finalPaging = paging
+                return true
+            }
+        )
+        XCTAssertEqual(olderOutcome, .found)
+        XCTAssertEqual(requests, [nil, "71"])
+        XCTAssertEqual(finalPaging.nextCursor, "21")
+        XCTAssertTrue(finalPaging.hasOlderMessages)
+        XCTAssertTrue(storedIDs.contains("30"))
+        XCTAssertTrue(storedIDs.contains("120"))
+    }
+
+    @MainActor
+    func testReplyTargetUnbridgedLongGapReplacesHistoryAndPreservesOlderCursor() async throws {
+        // Warm chat holds cached messages 1...40, then after a long gap the latest page is 101...150 (no overlap).
+        let freshPage = try makeHistoryPage(ids: (101...150).map(String.init), nextCursor: "101")
+        var initialPaging = ChatHistoryPagingState()
+        initialPaging.replaceHistory(nextCursor: nil)
+        var replacements: [Bool] = []
+        var finalPaging = initialPaging
+
+        let outcome = try await ChatHistoryPagingState.loadReplyTarget(
+            targetMessageID: "150",
+            existingServerIDs: (1...40).map(String.init),
+            initialPaging: initialPaging,
+            pageLimit: 50,
+            fetchPage: { _, _ in freshPage },
+            applyPage: { _, replacing, _, paging in
+                replacements.append(replacing)
+                finalPaging = paging
+                return true
+            }
+        )
+
+        XCTAssertEqual(outcome, .found)
+        XCTAssertEqual(replacements, [true])
+        XCTAssertEqual(finalPaging.nextCursor, "101")
+        XCTAssertTrue(finalPaging.hasOlderMessages)
+    }
+
+    @MainActor
+    func testReplyTargetMissingPassedRepeatedCursorAndSupersededStopCleanly() async throws {
+        let recentPage = try makeHistoryPage(ids: (101...150).map(String.init), nextCursor: "101")
+
+        // Missing target whose ID is newer than the first page stops without walking the entire history.
+        var fetches = 0
+        let passedOutcome = try await ChatHistoryPagingState.loadReplyTarget(
+            targetMessageID: "200",
+            existingServerIDs: [],
+            initialPaging: ChatHistoryPagingState(),
+            pageLimit: 50,
+            fetchPage: { _, _ in
+                fetches += 1
+                return recentPage
+            },
+            applyPage: { _, _, _, _ in true }
+        )
+        XCTAssertEqual(passedOutcome, .missing)
+        XCTAssertEqual(fetches, 1)
+
+        // Repeated server cursor fails explicitly instead of looping forever.
+        do {
+            _ = try await ChatHistoryPagingState.loadReplyTarget(
+                targetMessageID: "10",
+                existingServerIDs: [],
+                initialPaging: ChatHistoryPagingState(),
+                pageLimit: 50,
+                fetchPage: { _, _ in recentPage },
+                applyPage: { _, _, _, _ in true }
+            )
+            XCTFail("Expected repeatedCursor error")
+        } catch let error as ChatHistoryPagingError {
+            XCTAssertEqual(error, .repeatedCursor)
+        }
+
+        // Superseded async load stops immediately when applyPage rejects stale results.
+        fetches = 0
+        let superseded = try await ChatHistoryPagingState.loadReplyTarget(
+            targetMessageID: "30",
+            existingServerIDs: [],
+            initialPaging: ChatHistoryPagingState(),
+            pageLimit: 50,
+            fetchPage: { _, _ in
+                fetches += 1
+                return recentPage
+            },
+            applyPage: { _, _, _, _ in false }
+        )
+        XCTAssertEqual(superseded, .superseded)
+        XCTAssertEqual(fetches, 1)
+    }
+
+    func testRefreshLatestPageNeverRewindsLoadedOlderCursorOrInventsFalseLoadEarlier() {
+        var paging = ChatHistoryPagingState()
+        // Before any history has loaded, refreshLatestPage adopts the incoming cursor.
+        paging.refreshLatestPage(nextCursor: "71")
+        XCTAssertEqual(paging.nextCursor, "71")
+
+        // After paging to the very beginning of history (nextCursor == nil), a live refresh must NOT bring
+        // back nextCursor "71" and show a false Load earlier messages button.
+        paging.appendOlderPage(nextCursor: nil)
+        XCTAssertFalse(paging.hasOlderMessages)
+        paging.refreshLatestPage(nextCursor: "71")
+        XCTAssertNil(paging.nextCursor)
+        XCTAssertFalse(paging.hasOlderMessages)
+
+        // Overlap check catches contiguous refreshes vs unbridged long gaps.
+        XCTAssertTrue(ChatHistoryPagingState.latestPageOverlaps(
+            incomingIDs: ["50", "51", "52"],
+            incomingNextCursor: "50",
+            existingServerIDs: ["49", "50"]
+        ))
+        XCTAssertFalse(ChatHistoryPagingState.latestPageOverlaps(
+            incomingIDs: ["101", "102", "103"],
+            incomingNextCursor: "101",
+            existingServerIDs: ["1", "2", "3"]
+        ))
     }
 }

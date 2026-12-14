@@ -75,6 +75,18 @@ struct RenderedChatRow: Identifiable {
     var id: String { message.id }
 }
 
+/// One intentional notification jump; a repeated tap for the same message gets a new revision.
+struct JarvisChatFocusRequest: Equatable {
+    let revision: Int
+    let messageID: String
+}
+
+/// Keeps the reader's row steady when older unified history pages are prepended above it.
+struct JarvisChatPrependAnchor: Equatable {
+    let revision: Int
+    let messageID: String
+}
+
 /// A live screen-share or camera frame sent with a turn. It reaches the model as labelled live input, not a file.
 struct PendingVisualFrame {
     let source: VoiceScreenSource
@@ -128,7 +140,9 @@ final class JarvisChatModel: ObservableObject {
     @Published var actionError: String?
     @Published private(set) var turnNotice: String?
     private var unconfirmedTurnID: String?
-    @Published private(set) var replyTargetMessageID: String?
+    @Published private(set) var replyFocusRequest: JarvisChatFocusRequest?
+    @Published private(set) var prependAnchor: JarvisChatPrependAnchor?
+    var replyTargetMessageID: String? { replyFocusRequest?.messageID }
     /// Retry keeps what was sent, including its attachments.
     @Published private(set) var failedTurn: FailedTurn?
 
@@ -160,8 +174,11 @@ final class JarvisChatModel: ObservableObject {
     private let watchClient: VisionWatchClient?
     private var liveStreamTask: Task<Void, Never>?
     private var historyPaging = ChatHistoryPagingState()
-    private var historySessionID: String?
+    private var historyGeneration = 0
+    private var replyFocusRevision = 0
+    private var prependAnchorRevision = 0
     private var replyTarget: JarvisReplyNotificationTarget?
+    private var retryReplyTarget: JarvisReplyNotificationTarget?
     private var sessionID: String?
     private var activeMessageID: String?
     private var turnAcceptance: AsyncStream<String>.Continuation?
@@ -253,19 +270,23 @@ final class JarvisChatModel: ObservableObject {
             return
         }
 
-        if let replyTarget {
-            await loadReplyTarget(replyTarget)
+        let generation = beginHistoryLoad()
+        if let target = replyTarget {
+            replyTarget = nil
+            await loadReplyTarget(target, generation: generation)
         } else {
             do {
                 let page = try await client.history()
+                guard !Task.isCancelled, historyGeneration == generation else { return }
                 apply(page, replacing: true)
                 historyPaging.replaceHistory(nextCursor: page.nextCursor)
-                historySessionID = nil
                 historyError = nil
             } catch {
+                guard !Task.isCancelled, historyGeneration == generation else { return }
                 historyError = message(for: error)
             }
         }
+        guard historyGeneration == generation else { return }
         isLoading = false
         await refreshActivity()
 
@@ -283,90 +304,132 @@ final class JarvisChatModel: ObservableObject {
 
     func retryHistory() async {
         guard let client else { return }
+        let generation = beginHistoryLoad()
         isLoading = true
         historyError = nil
-        if let replyTarget {
-            await loadReplyTarget(replyTarget)
-            isLoading = false
+        if let target = retryReplyTarget {
+            await loadReplyTarget(target, generation: generation)
+            if historyGeneration == generation { isLoading = false }
             return
         }
         do {
             let page = try await client.history()
+            guard !Task.isCancelled, historyGeneration == generation else { return }
             apply(page, replacing: true)
             historyPaging.replaceHistory(nextCursor: page.nextCursor)
-            historySessionID = nil
         } catch {
+            guard !Task.isCancelled, historyGeneration == generation else { return }
             historyError = message(for: error)
         }
-        isLoading = false
+        if historyGeneration == generation { isLoading = false }
     }
 
     func loadOlder() async {
-        guard let client, let cursor = historyPaging.nextCursor, !isLoadingOlder else { return }
+        guard let client, let cursor = historyPaging.nextCursor, !isLoadingOlder, !isLoading else { return }
+        let generation = historyGeneration
+        let anchorID = messages.first?.id
         isLoadingOlder = true
+        defer { isLoadingOlder = false }
         do {
-            let page = try await client.history(before: cursor, sessionId: historySessionID)
+            let page = try await client.history(before: cursor)
+            guard !Task.isCancelled, historyGeneration == generation else { return }
             apply(page, replacing: false, older: true)
             historyPaging.appendOlderPage(nextCursor: page.nextCursor)
+            if let anchorID, messages.first?.id != anchorID {
+                prependAnchorRevision += 1
+                prependAnchor = JarvisChatPrependAnchor(revision: prependAnchorRevision, messageID: anchorID)
+            }
         } catch {
+            guard !Task.isCancelled, historyGeneration == generation else { return }
             actionError = message(for: error)
         }
-        isLoadingOlder = false
     }
 
     @discardableResult
     func openReplyTarget(_ target: JarvisReplyNotificationTarget) async -> Bool {
-        replyTarget = target
-        replyTargetMessageID = nil
+        let generation = beginHistoryLoad()
+        replyTarget = nil
         didLoad = true
-        isLoading = true
-        await loadReplyTarget(target)
-        isLoading = false
-        return replyTargetMessageID == target.messageID
+        isLoading = messages.isEmpty
+        await loadReplyTarget(target, generation: generation)
+        if historyGeneration == generation { isLoading = false }
+        return historyGeneration == generation && replyFocusRequest?.messageID == target.messageID
     }
 
-    private func loadReplyTarget(_ target: JarvisReplyNotificationTarget) async {
+    func openProactiveContext() async {
+        replyTarget = nil
+        retryReplyTarget = nil
+        replyFocusRequest = nil
+        if !didLoad {
+            await load()
+            return
+        }
+        await refreshHistory(.normal)
+        await refreshActivity()
+    }
+
+    private func beginHistoryLoad() -> Int {
+        historyGeneration += 1
+        return historyGeneration
+    }
+
+    private func loadReplyTarget(_ target: JarvisReplyNotificationTarget, generation: Int) async {
         guard let client else {
-            historyError = startupError ?? "Chat is unavailable."
+            if messages.isEmpty {
+                retryReplyTarget = target
+                historyError = startupError ?? "Chat is unavailable."
+            }
             actionError = "Chat is open, but Jarvis could not load this exact reply."
             return
         }
         historyError = nil
         actionError = nil
-        historySessionID = target.sessionID
-        var before: String?
-        var pages = 0
-        var found = false
-        var seenCursors = Set<String>()
+        let existingServerIDs = messages.filter { $0.sessionID != "local" }.map(\.id)
         do {
-            repeat {
-                let page = try await client.history(limit: 100, before: before, sessionId: target.sessionID)
-                apply(page, replacing: pages == 0, older: pages > 0)
-                if pages == 0 {
-                    historyPaging.replaceHistory(nextCursor: page.nextCursor)
-                } else {
-                    historyPaging.appendOlderPage(nextCursor: page.nextCursor)
+            let resolution = try await ChatHistoryPagingState.loadReplyTarget(
+                targetMessageID: target.messageID,
+                existingServerIDs: existingServerIDs,
+                initialPaging: historyPaging,
+                fetchPage: { limit, before in
+                    // Always query the unified multi-session timeline so tapping a reply or proactive push never
+                    // isolates Chat to one session or loses Load earlier messages.
+                    try await client.history(limit: limit, before: before)
+                },
+                applyPage: { page, replacing, older, updatedPaging in
+                    guard !Task.isCancelled, self.historyGeneration == generation else { return false }
+                    self.apply(page, replacing: replacing, older: older)
+                    self.historyPaging = updatedPaging
+                    return true
                 }
-                pages += 1
-                found = page.messages.contains { $0.id == target.messageID }
-                if found || page.nextCursor == nil || pages >= 100 { break }
-                guard let cursor = page.nextCursor, seenCursors.insert(cursor).inserted else {
-                    throw JarvisChatClientError.invalidResponse
-                }
-                before = cursor
-            } while true
+            )
+            guard !Task.isCancelled, historyGeneration == generation else { return }
+            switch resolution {
+            case .found:
+                retryReplyTarget = nil
+                replyFocusRevision += 1
+                replyFocusRequest = JarvisChatFocusRequest(revision: replyFocusRevision, messageID: target.messageID)
+                historyError = nil
+                actionError = nil
+            case .missing:
+                retryReplyTarget = nil
+                replyFocusRequest = nil
+                actionError = "Chat is open, but the exact reply is no longer available in this conversation."
+            case .superseded:
+                return
+            }
         } catch {
-            historyError = message(for: error)
+            guard !Task.isCancelled, historyGeneration == generation else { return }
+            let mappedError: any Error = (error as? ChatHistoryPagingError) == .repeatedCursor
+                ? JarvisChatClientError.invalidResponse
+                : error
+            if messages.isEmpty {
+                retryReplyTarget = target
+                historyError = message(for: mappedError)
+            } else {
+                retryReplyTarget = nil
+            }
             actionError = "Chat is open, but Jarvis could not load this exact reply."
-            return
         }
-        guard found else {
-            actionError = "Chat is open, but the exact reply is no longer available in this session."
-            return
-        }
-        replyTargetMessageID = target.messageID
-        historyError = nil
-        actionError = nil
     }
 
     func addAttachment(name: String, contentType: String, data: Data) {
@@ -472,8 +535,8 @@ final class JarvisChatModel: ObservableObject {
         submission: JarvisSharedChatDraft.Submission? = nil
     ) {
         replyTarget = nil
-        replyTargetMessageID = nil
-        historySessionID = nil
+        retryReplyTarget = nil
+        replyFocusRequest = nil
         if fixtureMode { fixtureTurnUsed = true }
         isSending = true
         turnStartedAt = Date()
@@ -588,7 +651,7 @@ final class JarvisChatModel: ObservableObject {
     }
 
     func refreshActivity() async {
-        if fixtureMode, nowFeed != nil { return }
+        if fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled, nowFeed != nil { return }
         guard let nowClient else {
             activityError = startupError ?? chatCopy(.activityUnavailableMessage)
             return
@@ -1070,16 +1133,31 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private func refreshHistory(_ refresh: ChatTranscript.Refresh = .normal) async {
-        guard let client else { return }
-        let session = historySessionID
+        guard let client, !isLoading else { return }
+        let generation = historyGeneration
         do {
-            let page = try await client.history(sessionId: session)
-            guard !Task.isCancelled, historySessionID == session else { return }
+            let page = try await client.history()
+            guard !Task.isCancelled, historyGeneration == generation else { return }
             // The typed stream owns its optimistic rows until it finishes. Voice can still add new rows.
-            apply(page, replacing: false, voiceOnly: refresh == .liveUpdate && isSending)
-            historyPaging.refreshLatestPage(nextCursor: page.nextCursor)
+            let voiceOnly = refresh == .liveUpdate && isSending
+            let existingServerIDs = messages.filter { $0.sessionID != "local" }.map(\.id)
+            let canReplace = !voiceOnly && optimisticMessageID == nil
+            let overlaps = ChatHistoryPagingState.latestPageOverlaps(
+                incomingIDs: page.messages.map(\.id),
+                incomingNextCursor: page.nextCursor,
+                existingServerIDs: existingServerIDs
+            )
+            if canReplace && !overlaps {
+                apply(page, replacing: true, voiceOnly: false)
+                historyPaging.replaceHistory(nextCursor: page.nextCursor)
+            } else {
+                apply(page, replacing: false, voiceOnly: voiceOnly)
+                if !voiceOnly {
+                    historyPaging.refreshLatestPage(nextCursor: page.nextCursor)
+                }
+            }
         } catch {
-            guard !Task.isCancelled, historySessionID == session,
+            guard !Task.isCancelled, historyGeneration == generation,
                   let notice = refresh.failureNotice(message(for: error)) else { return }
             actionError = notice
         }

@@ -13,7 +13,6 @@ enum JarvisChatScreenMetrics {
     static let chatUserBubbleBorderWidth: CGFloat = 1
     static let chatSheetCornerRadius: CGFloat = 28
     static let chatGlassOpacity: CGFloat = 0.16
-    static let chatMessageAnimationDuration: Double = 0.18
     static let chatBubbleVerticalInset: CGFloat = 4
     static let chatComposerPhotoSize: CGFloat = 76
     static let chatMessagePhotoSize: CGFloat = 220
@@ -66,6 +65,8 @@ struct JarvisChatScreen: View {
     private let initialActivitySheet: ActivitySheetKind?
     private let notificationContextError: String?
     private let replyTarget: JarvisReplyNotificationTarget?
+    private let replyOpenRevision: Int
+    private let proactiveOpenRevision: Int
     private let onReplyTargetOpened: (() -> Void)?
     private let voiceModel: VoiceScreenModel?
     let onNavigate: (JarvisDestination) -> Void
@@ -78,7 +79,9 @@ struct JarvisChatScreen: View {
     @State private var sendRevision = 0
     @State private var keyboardRevision = 0
     @State private var liveToolsExpanded = true
-    @State private var reportedReplyTarget: JarvisReplyNotificationTarget?
+    @State private var handledReplyOpenRevision: Int
+    @State private var handledProactiveOpenRevision: Int
+    @State private var reportedReplyOpenRevision: Int?
 
     private var reduceMotion: Bool {
         systemReduceMotion || (JarvisChatFeedbackFixtureTransport.isEnabled &&
@@ -93,6 +96,8 @@ struct JarvisChatScreen: View {
         startupError: String? = nil,
         notificationContextError: String? = nil,
         replyTarget: JarvisReplyNotificationTarget? = nil,
+        replyOpenRevision: Int = 0,
+        proactiveOpenRevision: Int = 0,
         onReplyTargetOpened: (() -> Void)? = nil,
         handoff: Binding<JarvisChatHandoff?> = .constant(nil),
         onNavigate: @escaping (JarvisDestination) -> Void
@@ -108,10 +113,14 @@ struct JarvisChatScreen: View {
         self.initialActivitySheet = fixtureMode ? initialActivitySheet : nil
         self.notificationContextError = notificationContextError
         self.replyTarget = replyTarget
+        self.replyOpenRevision = replyOpenRevision
+        self.proactiveOpenRevision = proactiveOpenRevision
         self.onReplyTargetOpened = onReplyTargetOpened
         self.voiceModel = voiceModel
         self.onNavigate = onNavigate
         _handoff = handoff
+        _handledReplyOpenRevision = State(initialValue: replyOpenRevision)
+        _handledProactiveOpenRevision = State(initialValue: proactiveOpenRevision)
     }
 
     private var appLanguage: JarvisAppLanguage {
@@ -178,9 +187,10 @@ struct JarvisChatScreen: View {
             if handoff?.id == pending.id { handoff = nil }
         }
         .task {
+            let initialReplyRevision = replyOpenRevision
             await model.load()
             await model.resumeIfSuspended()
-            reportReplyTargetOpenedIfNeeded()
+            reportReplyTargetOpenedIfNeeded(revision: initialReplyRevision)
             if let initialActivitySheet {
                 presentedSheet = .activity(initialActivitySheet)
             }
@@ -193,11 +203,22 @@ struct JarvisChatScreen: View {
 #endif
             await model.watchActivity()
         }
-        .onChange(of: replyTarget) { _, target in
-            guard let target else { return }
+        .onChange(of: replyOpenRevision) { _, revision in
+            guard revision != handledReplyOpenRevision, let target = replyTarget else { return }
+            handledReplyOpenRevision = revision
             Task {
-                if await model.openReplyTarget(target) {
-                    reportReplyTargetOpenedIfNeeded()
+                await model.openReplyTarget(target)
+                reportReplyTargetOpenedIfNeeded(revision: revision)
+            }
+        }
+        .onChange(of: proactiveOpenRevision) { _, revision in
+            guard revision != handledProactiveOpenRevision else { return }
+            handledProactiveOpenRevision = revision
+            Task {
+                if let error = notificationContextError {
+                    model.actionError = error
+                } else {
+                    await model.openProactiveContext()
                 }
             }
         }
@@ -296,10 +317,6 @@ struct JarvisChatScreen: View {
             model.stopLiveStream()
             if isScreenSharing { stopScreenSharing() }
         }
-        .jarvisAnimation(
-            reduceMotion ? nil : .easeOut(duration: JarvisChatScreenMetrics.chatMessageAnimationDuration),
-            value: model.messages.count
-        )
     }
 
     private func activitySheetDismissed() {
@@ -308,13 +325,13 @@ struct JarvisChatScreen: View {
         navigation.openFactoryTask(taskID)
     }
 
-    private func reportReplyTargetOpenedIfNeeded() {
-        guard let replyTarget,
-              replyTarget.messageID == model.replyTargetMessageID,
-              reportedReplyTarget != replyTarget else {
+    private func reportReplyTargetOpenedIfNeeded(revision: Int) {
+        guard replyTarget != nil,
+              revision == handledReplyOpenRevision,
+              reportedReplyOpenRevision != revision else {
             return
         }
-        reportedReplyTarget = replyTarget
+        reportedReplyOpenRevision = revision
         onReplyTargetOpened?()
     }
 
@@ -362,7 +379,8 @@ struct JarvisChatScreen: View {
                         if model.hasOlderMessages {
                             JarvisLabelledButton(
                                 title: "Load earlier messages",
-                                isBusy: model.isLoadingOlder
+                                isBusy: model.isLoadingOlder,
+                                identifier: "chat.loadOlder"
                             ) {
                                 Task { await model.loadOlder() }
                             }
@@ -412,6 +430,10 @@ struct JarvisChatScreen: View {
                             }
                             .jarvisTypeBoundary()
                         }
+                        Color.clear
+                            .frame(height: 1) // design-guard: allow numericFrame — zero-chrome bottom sentinel for follow-latest alignment
+                            .id(JarvisChatFollowLatest.bottomAnchorID)
+                            .accessibilityHidden(true)
                     }
                     .jarvisPadding(.horizontal, .large)
                     .jarvisPadding(.vertical, .medium)
@@ -431,11 +453,22 @@ struct JarvisChatScreen: View {
                         isReconnecting: model.isReconnecting,
                         errors: [model.historyError, model.actionError, model.turnNotice]
                     ),
+                    layoutState: JarvisChatFollowLayout(
+                        liveToolsExpanded: liveToolsExpanded,
+                        expandedTools: expandedTools,
+                        expandedBlockDataIDs: model.expandedBlockDataIDs,
+                        selectedTimestampID: selectedTimestampID,
+                        showsNowBar: model.shouldShowNowBar,
+                        nowTitle: model.nowTitle,
+                        pendingAttachmentCount: model.pendingAttachments.count,
+                        composerFocused: composerFocused
+                    ),
                     sendRevision: sendRevision,
                     keyboardRevision: keyboardRevision,
                     jumpToLatestTitle: JarvisChatLocalization.string(.jumpToLatest, language: appLanguage),
                     windowIsExpanded: expandedChatBlock != nil,
-                    focusMessageID: model.replyTargetMessageID,
+                    focusRequest: model.replyFocusRequest,
+                    prependAnchor: model.prependAnchor,
                     followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true
                 ))
                 .onChange(of: model.isSending) { _, sending in

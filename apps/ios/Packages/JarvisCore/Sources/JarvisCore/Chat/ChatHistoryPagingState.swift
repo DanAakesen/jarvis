@@ -1,22 +1,129 @@
+public enum ChatHistoryPagingError: Error, Equatable, Sendable {
+    case repeatedCursor
+}
+
+public enum ChatReplyTargetResolution: Equatable, Sendable {
+    case found
+    case missing
+    case superseded
+}
+
 public struct ChatHistoryPagingState: Equatable, Sendable {
     public private(set) var nextCursor: String?
+    public var hasOlderMessages: Bool { nextCursor != nil }
     private var didLoadOlderPage = false
+    private var hasLoadedHistory = false
 
     public init() {}
 
     public mutating func replaceHistory(nextCursor: String?) {
         self.nextCursor = nextCursor
         didLoadOlderPage = false
+        hasLoadedHistory = true
     }
 
     public mutating func appendOlderPage(nextCursor: String?) {
         self.nextCursor = nextCursor
         didLoadOlderPage = true
+        hasLoadedHistory = true
     }
 
     public mutating func refreshLatestPage(nextCursor: String?) {
-        if !didLoadOlderPage {
-            self.nextCursor = nextCursor
+        guard !hasLoadedHistory else { return }
+        self.nextCursor = nextCursor
+        hasLoadedHistory = true
+    }
+
+    /// Returns whether a freshly fetched latest unified page connects contiguously to already-loaded server rows.
+    /// When it does not (cold start or an unbridged long gap), callers replace the transcript with the fresh page
+    /// instead of stitching an invisible hole into the middle of the timeline.
+    public static func latestPageOverlaps(
+        incomingIDs: [String],
+        incomingNextCursor: String?,
+        existingServerIDs: [String]
+    ) -> Bool {
+        guard !existingServerIDs.isEmpty else { return false }
+        if incomingNextCursor == nil { return true }
+        guard !incomingIDs.isEmpty else { return false }
+        let existingSet = Set(existingServerIDs)
+        if incomingIDs.contains(where: { existingSet.contains($0) }) {
+            return true
         }
+        if let oldestIncoming = incomingIDs.compactMap(Int64.init).min(),
+           let newestExisting = existingServerIDs.compactMap(Int64.init).max() {
+            return oldestIncoming <= newestExisting
+        }
+        return false
+    }
+
+    /// Unified history pages walk descending by numeric message ID; once a page reaches smaller IDs without
+    /// containing the target, no older page can contain it.
+    public static func hasPassedTarget(targetMessageID: String, pageMessageIDs: [String]) -> Bool {
+        guard let targetNumber = Int64(targetMessageID),
+              let oldestPageNumber = pageMessageIDs.compactMap(Int64.init).min() else {
+            return false
+        }
+        return oldestPageNumber < targetNumber
+    }
+
+    /// Loads a reply notification target against the unified multi-session timeline so tapping a push never isolates
+    /// Chat to one session or drops earlier paging continuity.
+    /// `applyPage` returns `false` when a newer load has superseded this request so stale pages stop immediately.
+    @MainActor
+    public static func loadReplyTarget(
+        targetMessageID: String,
+        existingServerIDs: [String],
+        initialPaging: ChatHistoryPagingState,
+        pageLimit: Int = 100,
+        maxPages: Int = 100,
+        fetchPage: @MainActor (_ limit: Int, _ before: String?) async throws -> ChatHistoryPage,
+        applyPage: @MainActor (_ page: ChatHistoryPage, _ replacing: Bool, _ older: Bool, _ paging: ChatHistoryPagingState) -> Bool
+    ) async throws -> ChatReplyTargetResolution {
+        var paging = initialPaging
+        let firstPage = try await fetchPage(pageLimit, nil)
+        let firstIDs = firstPage.messages.map(\.id)
+        let overlaps = latestPageOverlaps(
+            incomingIDs: firstIDs,
+            incomingNextCursor: firstPage.nextCursor,
+            existingServerIDs: existingServerIDs
+        )
+        if overlaps {
+            paging.refreshLatestPage(nextCursor: firstPage.nextCursor)
+            guard applyPage(firstPage, false, false, paging) else { return .superseded }
+            if firstIDs.contains(targetMessageID) || existingServerIDs.contains(targetMessageID) {
+                return .found
+            }
+        } else {
+            paging.replaceHistory(nextCursor: firstPage.nextCursor)
+            guard applyPage(firstPage, true, false, paging) else { return .superseded }
+            if firstIDs.contains(targetMessageID) {
+                return .found
+            }
+        }
+
+        let loadedIDs = overlaps ? (existingServerIDs + firstIDs) : firstIDs
+        if hasPassedTarget(targetMessageID: targetMessageID, pageMessageIDs: loadedIDs) {
+            return .missing
+        }
+
+        var pages = 1
+        var seenCursors = Set<String>()
+        while pages < maxPages, let cursor = paging.nextCursor {
+            guard seenCursors.insert(cursor).inserted else {
+                throw ChatHistoryPagingError.repeatedCursor
+            }
+            let page = try await fetchPage(pageLimit, cursor)
+            paging.appendOlderPage(nextCursor: page.nextCursor)
+            guard applyPage(page, false, true, paging) else { return .superseded }
+            pages += 1
+            let pageIDs = page.messages.map(\.id)
+            if pageIDs.contains(targetMessageID) {
+                return .found
+            }
+            if hasPassedTarget(targetMessageID: targetMessageID, pageMessageIDs: pageIDs) {
+                return .missing
+            }
+        }
+        return .missing
     }
 }
