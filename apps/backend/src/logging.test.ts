@@ -3,6 +3,7 @@ import { Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { ownerSessionAuditReasons } from './auth/session/audit.js';
 import { browserVerificationFailureReasons } from './core/browser-agent.js';
+import { foundryJsonCompletionFailureReasons } from './core/approval-interpreter-foundry.js';
 import {
   createLogger, createTelemetry, errorClassName, isRegisteredLogEvent, safeErrorFields, safeHistoricalLogFields,
 } from './logging.js';
@@ -317,6 +318,53 @@ describe('structured log export', () => {
       level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'browser_do.verification_failed',
     });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret|token/iu);
+  });
+
+  it('exports only safe reason and surface fields for browser_do.opened_unverified', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const sensitive = {
+      url: 'https://private.example/secret?token=abc',
+      title: 'Private Page',
+      goal: 'Private Goal',
+    };
+    logger.warn({ reason: 'fast_path_stopped', surface: 'internal_browser', ...sensitive }, 'browser_do.opened_unverified');
+    logger.warn({ reason: 'decision_unavailable', surface: 'shared_internal_browser', ...sensitive }, 'browser_do.opened_unverified');
+    logger.warn({ reason: 'private', surface: 'private', ...sensitive }, 'browser_do.opened_unverified');
+    expect(records.map((r) => JSON.parse(r))).toEqual([
+      { level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'browser_do.opened_unverified', reason: 'fast_path_stopped', surface: 'internal_browser' },
+      { level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'browser_do.opened_unverified', reason: 'decision_unavailable', surface: 'shared_internal_browser' },
+      { level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'browser_do.opened_unverified' },
+    ]);
+    expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'browser_do.opened_unverified',
+      properties: { service: 'jarvis-backend', reason: 'fast_path_stopped', surface: 'internal_browser' },
+    }));
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret|token/iu);
+  });
+
+  it('exports Windows browser frames and Voice context updates only by fixed kind, outcome and duration (#2553)', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const sensitive = { tabId: 'web-private', url: 'https://private.example/secret', grant: 'secret-grant', title: 'Private Page' };
+    logger.info({ kind: 'open', outcome: 'timeout', ms: 10_023, ...sensitive }, 'windows_browser.operation');
+    logger.info({ kind: 'inspect', outcome: 'tab_limit', ms: 12, ...sensitive }, 'windows_browser.operation');
+    logger.info({ kind: 'private', outcome: 'private', ms: -1, ...sensitive }, 'windows_browser.operation');
+    logger.info({ outcome: 'refused', language: 'da', windowsTabGrant: 'secret-grant', ...sensitive }, 'voice.windows_context');
+    logger.info({ outcome: 'private', ...sensitive }, 'voice.windows_context');
+    const base = { level: 30, time: expect.any(Number), service: 'jarvis-backend' };
+    expect(records.map((r) => JSON.parse(r))).toEqual([
+      { ...base, msg: 'windows_browser.operation', kind: 'open', outcome: 'timeout', ms: 10_023 },
+      { ...base, msg: 'windows_browser.operation', kind: 'inspect', outcome: 'tab_limit', ms: 12 },
+      { ...base, msg: 'windows_browser.operation' },
+      { ...base, msg: 'voice.windows_context', outcome: 'refused', language: 'da' },
+      { ...base, msg: 'voice.windows_context' },
+    ]);
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret/iu);
   });
 
   it.each([
@@ -637,6 +685,10 @@ describe('structured log export', () => {
     ['proactive.tibo_stream', { state: 'rate_limited', refusal: 'request', httpStatus: 429, remaining: 0, reset: 12345 }],
     ['proactive.tibo_stream', { state: 'catchup_completed', queries: 3, returned: 2, processed: 1, matched: 1 }],
     ['proactive.tibo_stream', { state: 'checkpoint_error', cause: 'database', sqlNumber: 1205, sqlClass: 13, sqlState: 51, sqlLine: 1 }],
+    ['proactive.tibo_stream', {
+      state: 'stream_counts', openMs: 1_800_000, keepalives: 90, lines: 3, unreadable: 0, ignored: 0, rejected: 1, unknownRules: 0,
+      unmatched: 0, duplicates: 0, eligible: 1, filtered: 1, dropped: 1, noteFallback: 1, rejectedCreatedAtForm: 1, rejectedMatchingRulesForm: 1,
+    }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -651,7 +703,7 @@ describe('structured log export', () => {
     logger.warn({
       kind: 'private kind', activationId: 'private id', code: 'private code', reason: 'private reason', source: 'Private Source',
       classes: 'private,deadline_24h', state: 'private token', runId: 'private run', count: -1, events: 1.5, outreach: Infinity, dropped: Number.NaN,
-      outputTokens: 'x', durationMs: -5,
+      outputTokens: 'x', durationMs: -5, rejected_private_path: 1, rejectedOther: 'private value',
     }, event);
     expect(JSON.parse(records[1]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: event });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
@@ -1133,13 +1185,46 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
+  it('exports only allowlisted reason, statusCode and model for foundry.json_completion_failed', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    expect(isRegisteredLogEvent('foundry.json_completion_failed')).toBe(true);
+    for (const reason of foundryJsonCompletionFailureReasons) {
+      logger.warn({
+        reason, statusCode: 400, model: 'gpt-6-luna',
+        prompt: 'private-prompt', reply: 'private-reply', proposal: 'private-proposal',
+        body: 'private-body', token: 'private-token', error: new Error('private-error'),
+      }, 'foundry.json_completion_failed');
+      const expected = { reason, statusCode: 400, model: 'gpt-6-luna' };
+      expect(JSON.parse(records.at(-1)!)).toEqual({
+        level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'foundry.json_completion_failed', ...expected,
+      });
+      expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({
+        message: 'foundry.json_completion_failed', properties: { service: 'jarvis-backend', ...expected },
+      }));
+    }
+    logger.warn({
+      reason: 'private-reason', statusCode: 99, model: 'bad model name',
+    }, 'foundry.json_completion_failed');
+    expect(JSON.parse(records.at(-1)!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'foundry.json_completion_failed',
+    });
+    expect(safeHistoricalLogFields({
+      msg: 'foundry.json_completion_failed', reason: 'http_error', statusCode: 400, model: 'gpt-6-luna',
+      body: 'private-body', prompt: 'private-prompt',
+    })).toEqual({ reason: 'http_error', statusCode: 400, model: 'gpt-6-luna' });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
   it.each([
     'sandbox_heartbeat.poll_failed', 'sandbox_heartbeat.configuration_missing',
     'budget_alert.check_failed', 'task_event_archive.failed', 'project_policy.confirmation_failed',
     'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
     'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
     'google.calendar_batch_item_failed',
-    'telemetry.close_failed',
+    'telemetry.close_failed', 'usage.billing_refresh_failed',
   ])('exports %s with only bounded failure diagnostics', (event) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -1184,6 +1269,24 @@ describe('structured log export', () => {
       { ...base, msg: 'budget_alert.checked', outcome: 'below_threshold', attempts: 2 },
       { ...base, msg: 'budget_alert.checked' },
     ]);
+  });
+
+  it('says which Usage part and Azure step failed, and nothing private (#2546)', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    logger.warn({
+      kind: 'http', statusCode: 429, part: 'bill', period: '30d', reason: 'cost_query', served: 'none',
+      amount: 123, currency: 'XXX', scope: '/subscriptions/secret', message: 'secret',
+    }, 'usage.billing_refresh_failed');
+    logger.warn({ kind: 'internal', part: 'secret', period: 'secret', reason: 'cost_query: secret', served: 'secret' },
+      'usage.billing_refresh_failed');
+    const base = { level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'usage.billing_refresh_failed' };
+    expect(records.map(record => JSON.parse(record) as unknown)).toEqual([
+      { ...base, kind: 'http', statusCode: 429, part: 'bill', period: '30d', reason: 'cost_query', served: 'none' },
+      { ...base, kind: 'internal' },
+    ]);
+    expect(records.join('')).not.toMatch(/secret|123|XXX/u);
   });
 
   it.each(['http', 'auth', 'timeout', 'aborted', 'transport', 'protocol', 'internal'])(

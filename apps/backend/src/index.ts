@@ -73,7 +73,10 @@ import { createFoundryInvocationConversationAgent } from './core/chat-agent.js';
 import { createChatAcceptanceProbes } from './core/chat-canary.js';
 import { FOUNDRY_SCOPE, FoundryClient } from './foundry/client.js';
 import { createApprovalInterpreter } from './core/approval-interpreter.js';
-import { chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion } from './core/approval-interpreter-foundry.js';
+import {
+  chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion,
+  type FoundryJsonCompletionFailure,
+} from './core/approval-interpreter-foundry.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
 import { createDictateCaptureStore } from './database/dictate-capture-store.js';
 import { createJevPcActPlanner } from './pc/pc-act.js';
@@ -178,7 +181,7 @@ import { createSqlOperationalDocuments } from './database/operational-documents.
 import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
 import { BudgetCheckError, createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
-import { createAzureCostReader } from './operations/azure-cost.js';
+import { AzureUsageError, createAzureCostReader } from './operations/azure-cost.js';
 import { createGitHubBillingReader } from './operations/github-billing.js';
 import { createUsageBilling } from './core/usage-billing.js';
 import { createGoogleApiClient, type GoogleApiClient } from './google/api-client.js';
@@ -730,6 +733,8 @@ try {
       return url;
     } catch { return undefined; }
   })();
+  const onFoundryJsonFailure = (failure: FoundryJsonCompletionFailure) =>
+    logger.warn(failure, 'foundry.json_completion_failed');
   const vaultClient = githubAppTokenIssuer
     ? createGitHubVaultClient({ tokenIssuer: githubAppTokenIssuer })
     : undefined;
@@ -804,6 +809,7 @@ try {
             return selected ? { ...selected, maxCompletionTokens: 2048 } : undefined;
           },
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+          onFailure: onFoundryJsonFailure,
         }),
       } : {}),
       ...(workspaceItemsStore ? { recordWorkspaceGraph: (query: string, highlight: readonly string[], createdAt: string) => {
@@ -887,6 +893,7 @@ try {
                   calls: 1, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, estimatedDkk: cost.estimatedDkk,
                 }, AbortSignal.timeout(5_000)).catch(() => undefined);
               },
+              onFailure: onFoundryJsonFailure,
             }),
           } : {}),
           log: (event, fields) => logger.info({ msg: event, ...fields }, event),
@@ -1150,6 +1157,7 @@ try {
           return chooseApprovalModel(catalogue, routineModel);
         },
         recordUsage: (usage) => usageStore.recordFoundryUsage!(usage),
+        onFailure: onFoundryJsonFailure,
       }),
     })
     : undefined;
@@ -1479,6 +1487,7 @@ try {
             return selected ? { ...selected, maxCompletionTokens: Math.max(selected.maxCompletionTokens, 1024) } : undefined;
           },
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+          onFailure: onFoundryJsonFailure,
         }),
       } : {}),
       ...(vaultClient ? { gymVault: { vault: vaultClient } } : {}),
@@ -1735,7 +1744,13 @@ try {
       ...(config.githubUsage?.token ? { token: config.githubUsage.token } : {}),
       included: config.githubUsage?.included ?? {},
     }),
-    onRefreshFailed: (key, error) => logger.warn({ ...safeErrorFields(error), part: key.split(':')[0] }, 'usage.billing_refresh_failed'),
+    onRefreshFailed: (key, error, served) => {
+      const [part, period] = key.split(':');
+      logger.warn({
+        ...safeErrorFields(error), part, ...(part === 'bill' ? { period } : {}), served,
+        ...(error instanceof AzureUsageError ? { reason: error.reason } : {}),
+      }, 'usage.billing_refresh_failed');
+    },
   });
   const app = buildApp(config, logger, {
     piAuth,
@@ -1935,6 +1950,7 @@ try {
           return selected ? { ...selected, maxCompletionTokens: 4096 } : undefined;
         },
         recordUsage: async (usage) => { inboxUsage.push(usage); await usageStore.recordFoundryUsage!(usage); },
+        onFailure: onFoundryJsonFailure,
       });
       const audit = conversationStore?.readDanMessagesSince
         ? createMissedCaptureAudit({
@@ -2050,6 +2066,7 @@ try {
               },
               selectModel: async () => ({ ...selected, maxCompletionTokens: 3072 }),
               recordUsage,
+              onFailure: onFoundryJsonFailure,
               fetcher: (input, init) => { attempted = true; return fetch(input, init); },
             });
             const result = await complete({ system: 'Return the requested reflection JSON. No tools are available.', user: prompt }, requestSignal);
@@ -2271,6 +2288,9 @@ try {
           isLiveSourceTextUnavailable: (event) =>
             event.source === 'x' && event.kind === 'watch.matched' &&
             typeof event.detail.postId === 'string' && liveXContext.textUnavailable(event.detail.postId),
+          wasLiveSourceTextPresented: (event) =>
+            event.source === 'x' && event.kind === 'watch.matched' &&
+            typeof event.detail.postId === 'string' && liveXContext.textPresented(event.detail.postId),
           decisionLog: createDecisionLog({ area: piArea }), extras: watches, owner: config.auth.ownerObjectId,
           timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(), logger,
           priority: createPriorityService({
@@ -2331,6 +2351,7 @@ try {
           return chooseApprovalModel(catalogue, routineModel);
         },
         recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+        onFailure: onFoundryJsonFailure,
       }),
     } : {}),
   });

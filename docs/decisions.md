@@ -21,6 +21,77 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-14 · Mid-call Windows Voice tab sharing, default selected-tab reuse, explicit new tabs and PI screen controls ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+[PR #2562](https://github.com/DanAakesen/jarvis/pull/2562) (`3dacee9a4`, [deployed on 14 December](https://github.com/DanAakesen/jarvis/actions/runs/49259001112)) lets Windows Voice change its tab, surface and share mid-call only through `jarvis.voice.windows.context`. Each message is a full replacement with a strictly increasing per-socket revision; it applies to the next utterance only and never retargets an utterance already heard. Any replaced, dropped, refused, cross-tab-reused or ended grant is revoked immediately (including on graceful `jarvis.session.end`), cancelling pending browser reads and rejecting already-revoked grants. When `windowsVoiceContextUpdates` is advertised, the client binds first audio without a grant and sends revision 1 with the grant; the server's `applied` result gates the client's shared indicator.
+
+On Windows desktop turns with no originating browser tab, plain web opens in both the Decision fast path and PI reuse the first `web-<uuid>` entry in the originating app's own `snapshot.windows` (`create: false`, unshared, no cross-app fallback, no fake browser origin). Default `create: true` requires a verified absence of web tabs below the 32-window snapshot cap; `tab_unavailable` refuses without creating a duplicate. Explicit `newTab: true` always creates a fresh unshared tab (`create: true`) in the originating app without navigating or inheriting the current tab. On Windows turns, PI receives the originating `controlContext.surface` (authoritative over legacy `view.page`) and only its listed `select` controls, and reports a screen or page open only from an `applied` acknowledgement. All 15 CI checks and an independent review re-check passed on `00ead4c60`; live Windows Voice acceptance with signed build `31EE09CBE87F` remains open.
+
+### 2026-12-14 · Open a named website directly in Windows Chat and Voice ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+[The server](https://github.com/DanAakesen/jarvis/pull/2560) can finish a simple website request from the Windows browser receipt. This avoids starting PI for a single open, which the owner reported could take 10–20 seconds. Offer the shortcut only for a plain English or Danish request with one destination and no user attachment or chosen picture. Use a verified address for YouTube or Orca, or the explicit web address the owner supplied. Decision selects the action and must score it at least 0.9 as the whole request. Neither the model nor page content supplies the address.
+
+Open and read once, then stop. A shared tab now navigates under its existing grant. Tasks on the current page keep their separate route. Report the observed result, including a sign-in or consent page. The next PI turn for the same owner, channel and session can use the latest receipt once. The note expires after 30 minutes and is lost on restart or a different replica. An interruption before the Voice reply can lose the open ([review follow-up](https://github.com/DanAakesen/jarvis/issues/2246)).
+
+[Offline tests](https://github.com/DanAakesen/jarvis/actions/runs/49234852917/job/151467370636) exercised both channels with and without tab sharing. Eligible cases ran Decision, one open and one read with no PI start. A deliberately mistaken Decision caused no website opens in 43 excluded requests. Device timing remains a separate check.
+
+### 2026-12-14 · Keep a valid X post when the optional long text fails ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+Revision `0000993` rejected a post before PI because only its optional long-text field failed validation. [Use the post’s own validated ordinary text](https://github.com/DanAakesen/jarvis/pull/2558) when the long text is absent or unusable. Apply the same rule to the stream, catch-up and quoted posts. Keep all required fields and reference checks strict. A shortened post can omit a topic or an exclusion word. Record uses of the fallback as `noteFallback`, without post content or identifiers. The [automated tests](https://github.com/DanAakesen/jarvis/actions/runs/49177274405) cover the input cases. The owner confirmed [one ordinary push](https://github.com/DanAakesen/jarvis/issues/2527) and the matching X link in Chat on 14 December.
+
+### 2026-12-14 · Stop after opening a web address on Windows ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+The original [direct opening rule](https://github.com/DanAakesen/jarvis/pull/2555), extended by [#2560](https://github.com/DanAakesen/jarvis/pull/2560) above, required one explicit web address (`http://`, `https://` or `www.`). Without a shared tab, the server let the internal browser open and read the page once. It stopped before any click or typing, even after a redirect or sign-in prompt. The receipt described what the app actually saw. At this stage, site names, bare domains, requests for Chrome, compact widget turns and compound tasks stayed with PI. This avoids guessing a destination or using a signed-in browser by mistake.
+
+### 2026-12-13 · Count why X posts fail validation ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+The first connection with counters received two data lines and rejected both before PI. The documented post format passed the existing checks offline. Keep validation and watch filters unchanged. [Record only counts](https://github.com/DanAakesen/jarvis/pull/2557) for a missing field, a wrong type or a malformed value, using a fixed set of field names. Exclude raw values, field paths and identifiers. The [tests](https://github.com/DanAakesen/jarvis/actions/runs/49171927129) cover accepted posts and rejected variants. The earlier rejections remain unexplained.
+
+### 2026-12-13 · Keep valid X posts when optional data is malformed ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+A single invalid quoted post could discard a valid watched post. One bad row could also lose the rest of a catch-up page. [The fix](https://github.com/DanAakesen/jarvis/pull/2556) checks each entry separately and preserves the existing watch filters, primary validation and read limits. Exclude a quote if an invalid entry gives the same ID. The [automated checks](https://github.com/DanAakesen/jarvis/actions/runs/49166593976) cover both paths with simulated posts.
+
+Use cumulative connection counts to distinguish a quiet feed from dropped data. Compare with the read ledger, event queue, message and push records. The owner judges delivery by a normal X push reaching his phone. The cause of the earlier silence is unconfirmed.
+
+### 2026-12-13 · Use the focused Windows screen for Chat and Voice ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+A Windows workspace command took 224 ms in a turn that took about nine seconds to reach the first tool result. Let the shared Decision path handle a simple navigation request before PI starts. The focused app advertises a revision, visible items in order, recent items and available actions. Count only items that support the requested action. In Tasks, “open the second one” skips the scope buttons. The originating app checks the revision and confirms the result. Direct owner calls keep their existing permissions.
+
+Keep evidence of a browser action if later verification fails. An acknowledged open and a failed page read are separate facts. A receipt for another tab cannot confirm navigation. If the browser already clicked or typed, report the uncertain outcome to PI to prevent a repeat. The owner still needs to check speed and accuracy in both Chat and Voice.
+
+### 2026-12-13 · Reserve Voice windows for visuals ([#2550](https://github.com/DanAakesen/jarvis/issues/2550))
+
+The owner saw a paragraph in a forecast window and no sign of the lookup. Speak plain answers in Voice and write them directly in Chat. Use a window for a visual built from real data. For a forecast request, use hourly temperatures in °C against local time and omit missing hours. If a text window is refused, give the answer directly and do not retry the same words in another format. Keep older stored results readable.
+
+[The backend](https://github.com/DanAakesen/jarvis/pull/2551) reports Working from the start and finish of each Jarvis tool request, including overlapping calls and cancellation. Other servers retain their stream events. The [checks](https://github.com/DanAakesen/jarvis/actions/runs/49159697546) cover the signal, text refusals, a forecast chart and an empty Health result. The owner's phone check remains open.
+
+### 2026-12-13 · Save setup reminders in Notes and explain Azure billing failures ([#2546](https://github.com/DanAakesen/jarvis/issues/2546))
+
+The Notes editor checked the whole document on every save. An ordinary reference to an app password could block an unrelated edit or a photo link. [#2547](https://github.com/DanAakesen/jarvis/pull/2547) (`4fd7b087c`) allows two forms in owner-created and edited notes. One is a setup reminder with an optional short purpose. The other is a labelled list of instructions that mentions an app password alongside plain words or a file path in backticks. The rest of the note still goes through the credential check. A nearby bare value or a grouped code can cancel the exception, including when Markdown hides the groups. Prose and filenames can still be ambiguous. Agent writes, Memory, Dictate, paths and commit messages keep their existing checks.
+
+The Azure Usage failure event used to lose its diagnostic fields. The backend now records the failed billing step and a limited set of error fields without returning Azure data in logs. A rate limit pauses refreshes of the affected cache entry for five minutes to an hour. Bill and Budget can recover separately and keep the last good figures with their age. The original cause still needs evidence from a real failure.
+
+### 2026-12-13 · Chat can use the address on the iPhone map card ([#2525](https://github.com/DanAakesen/jarvis/issues/2525))
+
+The iPhone could show a destination while Jarvis could not confirm its address. [#2548](https://github.com/DanAakesen/jarvis/pull/2548) (`669e66027`) gives PI the numbered names and street addresses from that lookup only when its Apple Maps card accompanies the Chat reply. The handoff adds no storage. The existing card expires within five minutes. Coordinates and images stay out of the result, and the audit record stays redacted. A reply can repeat an address in saved conversation history. The [existing question about Apple Maps terms](#2026-12-09--routes-and-place-searches-work-without-the-iphone-from-apple-maps-on-the-server) remains open.
+
+For a requested drive after an event, PI should keep the event location and use the owner's timing or a route from that place at the event's end. The calendar tool preserves manual durations, walks and venue changes. Only the inbound drive can be automatic. Real tool choice and device behaviour still need verification.
+
+### 2026-12-13 · Notify the owner when an unread X post cannot be read in time ([#2226](https://github.com/DanAakesen/jarvis/issues/2226))
+
+A failed review can outlast the 15 minutes Jarvis holds an X post in memory. [#2549](https://github.com/DanAakesen/jarvis/pull/2549) (`400c4aa35`) sends a short Chat notice with a verified link only if a review had the text and failed, a later look could no longer read it, and the watch still allows pushes. A late first look, an Inbox watch or an explicit quiet decision stays silent. The notice describes the missed review without guessing what the post said.
+
+The server groups retries under the usual message limit and repeat check. Retrying uses no extra PI turn or X read. Deployment and readiness passed. A real notice still needs confirmation on the phone. Updates [Live X post text survives a failed wake within its 15-minute window](#2026-12-13--live-x-post-text-survives-a-failed-wake-within-its-15-minute-window-2226).
+
+### 2026-12-13 · iCloud calendars through the server, behind the shared personal calendar reader ([#2292](https://github.com/DanAakesen/jarvis/issues/2292))
+
+The server part of iCloud calendars is merged into `main` ([#2494](https://github.com/DanAakesen/jarvis/pull/2494), merge `aaabefe65`, 13 December; updates [iCloud calendars wait until PI reads every calendar, and the password is stored by a one-time PC script](#2026-12-13--icloud-calendars-wait-until-pi-reads-every-calendar-and-the-password-is-stored-by-a-one-time-pc-script-2292)). It does nothing until the secret exists, and [#2292](https://github.com/DanAakesen/jarvis/issues/2292) stays open for the owner's test with a real account and the app screens.
+
+- **One-time PC script, read-only server.** The owner's Apple app-specific password is stored only by `infra/setup-icloud.ps1`, run once on his PC after `az login`, which verifies the credentials against Apple over HTTPS before saving the Key Vault secret `icloud-calendar` (`-Remove` disconnects, and the password must also be revoked at Apple). The server only reads that optional secret and refuses connection write and delete requests with `501`, so the server cannot write secrets. Until the secret exists, iCloud stays disconnected and does nothing.
+- **Second source behind the shared calendar reader.** Owned iCloud calendars (excluding subscriptions and unverified shares) plug in as a second source behind the shared personal calendar reader ([#2540](https://github.com/DanAakesen/jarvis/issues/2540)), so PI, Jarvis's background agent, sees iCloud events wherever it checks the calendar before adding an appointment or drive. PI still writes only to the main Google calendar, and the work calendar mirror and event alerts stay Google-only.
+- **Quiet fallback, no change feed and unchanged wake limits.** iCloud discovery and reads are shared per wake or tool chain with a separate one-second Apple budget and a 15-minute pause if Apple rejects the stored password. iCloud failures record only diagnostic counts, leave Google behaviour unchanged and say nothing to the owner or to PI, so a clash with an iCloud event may be missed during an Apple outage (a failed exact lookup of an iCloud reference stays retryable). There is no change feed for iCloud yet; changes show up on the next read without a separate wake or timer. The wake size limits were not raised (offline replays keep the 18,931 and 19,125 token guards).
+- **Read-only limits and what stays open.** Owner edits require verified write access and conditional version checks (`If-Match` / `If-None-Match: *`); repeating events, invitations, alarms and attachments stay read-only. Verified offline with fake CalDAV and mocked PowerShell tests only; the owner's test against a real Apple account with a throwaway calendar and the app screens (no Settings connection row yet, iPhone undo-after-delete sends reminders that the server refuses for iCloud, and Windows still reads and edits only the main Google calendar) remain open on [#2292](https://github.com/DanAakesen/jarvis/issues/2292).
+
 ### 2026-12-13 · PI reads every connected personal calendar through one shared reader ([#2540](https://github.com/DanAakesen/jarvis/issues/2540))
 
 PI, Jarvis's background agent, now checks every connected personal calendar before adding an appointment or drive so it does not create duplicates ([#2543](https://github.com/DanAakesen/jarvis/pull/2543), merge `76f813d3b`, live 13 December, closing [#2540](https://github.com/DanAakesen/jarvis/issues/2540); meets the calendar-reading condition for [#2292](https://github.com/DanAakesen/jarvis/issues/2292)).
@@ -65,10 +136,6 @@ Server work for iCloud calendars sits in draft pull request [#2494](https://gith
 ### 2026-12-13 · Old research reports and research jobs deleted from production ([#2283](https://github.com/DanAakesen/jarvis/issues/2283))
 
 Deleted on 13 December at 13:42 on the owner's go-ahead ("delete", given on 12 and 13 December): the two saved research reports from October with their stored text (one pinned) and the two research jobs that never produced a report (one cancelled in November, one failed in December). The deletion ran as one transaction that would have rolled back if the row counts had differed, leaving zero research reports and zero research jobs in production; the 11 saved HTML apps and all other jobs were untouched. Nothing was copied first, so the deleted rows cannot be brought back. Updates [Remove the old research code and paid Runner check](#2026-12-13--remove-the-old-research-code-and-paid-runner-check-2283). Still left on [#2283](https://github.com/DanAakesen/jarvis/issues/2283): confirm that an autonomous PI run still loads its skills (first chance at the 18:00 run on 13 December), and the owner switches on pay-as-you-go at the web search provider so search 1,001 in a month is not refused.
-
-### 2026-12-13 · Notify the owner when an unread X post cannot be read in time ([#2226](https://github.com/DanAakesen/jarvis/issues/2226))
-
-On 13 December the owner agreed that Jarvis should send a short notice with the link when a relevant X post could not be read in time and the second look fails too (today it is recorded without telling him). Decided, not started (one small server change; closes when a real case reaches the owner's phone or a test shows the notice). Updates [Live X post text survives a failed wake within its 15-minute window](#2026-12-13--live-x-post-text-survives-a-failed-wake-within-its-15-minute-window-2226).
 
 ### 2026-12-13 · Make "Add to tasks" match across iPhone and Windows ([#2199](https://github.com/DanAakesen/jarvis/issues/2199))
 
@@ -926,10 +993,6 @@ Medium Gym uses real dates for 30-day trends, seven daily step bars and a seven-
 
 Log a clear label when asked. For an uncertain portion, store the exact proposal and wait for a later yes. The intake receipt belongs to the originating request, so repeating it does not add another meal. [#2136](https://github.com/DanAakesen/jarvis/pull/2136).
 
-### 2026-11-29 · CarPlay, Training and widgets
-
-Use native car tabs and the shared Voice orb; reserve generated visuals for the phone. Pair workout count with measured workout energy, not total daily active energy. Keep installed Tasks widgets working as Upcoming and give the 30-day Gym trends one scale per metric. [#2124](https://github.com/DanAakesen/jarvis/pull/2124).
-
 ## Open questions and proposals
 
 The [plan](../PLAN.md#open-decisions-af) owns unresolved choices and acceptance. Provider call-ID support and live/device behavior are verification questions, not design decisions.
@@ -951,6 +1014,7 @@ The [October index](archive/decisions-index-2026-10.md) links to P7-23, the hist
 <a name="1517-november-2026--use-the-vault-for-loose-ends-and-keep-the-harness-built-ins"></a>
 <a name="16-november-2026--keep-one-vault-layout-and-the-harness-built-ins"></a>
 <a name="1819-november-2026--pi-is-the-normal-runtime-situational-state-is-not-the-source-archive-1910-1964"></a>
+<a name="2026-11-29--carplay-training-and-widgets"></a>
 <a name="2026-11-27--background-context-is-not-a-wake-trigger"></a>
 <a name="2026-11-27--calendar-gated-background-weather"></a>
 <a name="2026-11-26--github-is-project-context"></a>
@@ -995,4 +1059,4 @@ The [October index](archive/decisions-index-2026-10.md) links to P7-23, the hist
 <a name="23-november-2026--iphone-entry-points-and-watch-navigation"></a>
 <a name="23-november-2026--scoped-azure-mcp-capabilities"></a>
 
-The [November index](archive/decisions-index-2026-11.md) links to PI runtime selection, the Daily rename, the original Inbox design, the decisions of 19–27 November and other November decisions.
+The [November index](archive/decisions-index-2026-11.md) links to PI runtime selection, the Daily rename, the original Inbox design, the decisions of 19–29 November and other November decisions.

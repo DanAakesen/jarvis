@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createAzureCostReader, usagePeriodDays } from './azure-cost.js';
+import { AzureUsageError, createAzureCostReader, usagePeriodDays } from './azure-cost.js';
 import { UsageNotConnected } from './usage-cache.js';
 
 // Invented scope, budget and amounts; no call leaves the test.
@@ -70,7 +70,21 @@ describe('Azure bill', () => {
       costResponse(['PreTaxCost', 'UsageDate', 'Meter', 'Currency'], [[1, 20261210, 'vCPU', 'DKK'], [1, 20261210, 'vCPU', 'USD']]),
       costResponse(['PreTaxCost', 'Meter', 'Currency'], []),
     );
-    await expect(mixed.azure.bill('7d', 'meter', new Date('2026-12-12T10:00:00Z'), signal)).rejects.toThrow('more than one currency');
+    await expect(mixed.azure.bill('7d', 'meter', new Date('2026-12-12T10:00:00Z'), signal))
+      .rejects.toMatchObject({ reason: 'unexpected_currency' });
+  });
+
+  it('names the failed step, status and Azure\'s wait without Azure\'s text (#2546)', async () => {
+    const at = new Date('2026-12-12T10:00:00Z');
+    const throttled = reader(new Response('quota-secret', {
+      status: 429, headers: { 'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after': '45' },
+    }));
+    const limited = await throttled.azure.bill('30d', 'service', at, signal).catch((error: unknown) => error);
+    expect(limited).toBeInstanceOf(AzureUsageError);
+    expect(limited).toMatchObject({ reason: 'cost_query', kind: 'http', statusCode: 429, retryAfterMs: 45_000 });
+    expect(String((limited as Error).message)).not.toContain('secret');
+    const undated = reader(costResponse(['PreTaxCost', 'UsageDate', 'ServiceName', 'Currency'], [[1, 20261340, 'Apps', 'DKK']]));
+    await expect(undated.azure.bill('30d', 'service', at, signal)).rejects.toMatchObject({ reason: 'unexpected_date', kind: 'protocol' });
   });
 });
 

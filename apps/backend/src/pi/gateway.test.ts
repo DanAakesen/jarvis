@@ -270,7 +270,7 @@ describe('PI gateway', () => {
   });
 
   it('tells a caller each tool call started and finished once, even when no done event comes or the stream breaks', async () => {
-    const call = (id: string) => ({ type: 'mcp_call', id, name: 'call_tool', server_label: 'jarvis', arguments: '{"name":"private"}' });
+    const call = (id: string) => ({ type: 'mcp_call', id, name: 'get_issue', server_label: 'github', arguments: '{"name":"private"}' });
     const added = (id: string) => frame({ type: 'response.output_item.added', item: call(id) });
     const { gateway } = setup([
       () => sse(added('m1'), added('m2'), frame({ type: 'response.output_item.done', item: { ...call('m1'), output: 'private result' } }),
@@ -294,6 +294,33 @@ describe('PI gateway', () => {
     activity.length = 0;
     await expect(turn()).rejects.toThrow();
     expect(activity).toEqual([{ state: 'started', id: 'item:m3' }, { state: 'finished', id: 'item:m3' }]);
+  });
+
+  it('shows a Jarvis call while this server runs it, overlapping or not, and closes what the turn leaves open', async () => {
+    const activity: PiToolActivity[] = [];
+    let grant: PiTurnGrant | undefined;
+    const jarvisCall = frame({ type: 'response.output_item.added', item: { type: 'mcp_call', id: 'm1', name: 'call_tool', server_label: 'jarvis' } });
+    const { gateway, registry } = setup([call => {
+      grant = registry.resolve(turnOf(call))!;
+      // weather returns at once while workspace_command is still waiting for the phone.
+      grant.onToolRun!('started', 'weather');
+      grant.onToolRun!('started', 'window');
+      grant.onToolRun!('finished', 'weather');
+      return sse(jarvisCall, delta('It is on your screen.'), completed(5, 0, 5));
+    }]);
+    const chunks: ConversationAgentChunk[] = [];
+    for await (const chunk of gateway.stream(
+      { messageId: '42', sessionId: '7', text: 'show me the weather', onToolActivity: event => activity.push(event) }, 'Bearer x', new AbortController().signal,
+    )) chunks.push(chunk);
+    expect(chunks).toContain('It is on your screen.');
+    // The stream's own item for the same Jarvis call is not counted again, and reply text does not end a call still running here.
+    expect(activity).toEqual([
+      { state: 'started', id: 'run:weather' }, { state: 'started', id: 'run:window' },
+      { state: 'finished', id: 'run:weather' }, { state: 'finished', id: 'run:window' },
+    ]);
+    grant!.onToolRun!('finished', 'window');
+    grant!.onToolRun!('started', 'late');
+    expect(activity).toHaveLength(4);
   });
 
   it('reads the provider\'s own report of reach servers: listed tools and call results, with plain labels only', async () => {

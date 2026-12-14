@@ -99,19 +99,13 @@ async function fixture(
 }
 
 describe('natural-language Vault export intent', () => {
-  it('gives each verifier an exact-request match rubric and measures the complete Foundry request', () => {
-    const intents = ['vault_note_request', 'vault_task_request', 'vault_task_edit_request'] as const;
+  it('gives each remaining verifier an exact-request match rubric and measures the complete Foundry request', () => {
+    const intents = ['vault_note_request', 'vault_task_request'] as const;
     for (const intent of intents) {
       const prompt = buildVaultExportApprovalPrompt({ intent, summary: '{"destinationPath":"Personal/Note.md"}', reply: 'Save the requested note.' });
       expect(prompt.system).toContain('Only the current REPLY can grant permission');
       expect(prompt.system).toContain('unrelated or extra content');
     }
-    const taskEdit = buildVaultExportApprovalPrompt({
-      intent: 'vault_task_edit_request',
-      summary: '{"destinationPath":"Personal/Personal tasks.md","taskLine":4,"currentTaskText":"Call the dentist"}',
-      reply: 'Rename the dentist task.',
-    });
-    expect(taskEdit.system).toContain('file path, line and current text');
     expect(vaultExportRequestFits({ intent: 'vault_note_request', summary: JSON.stringify({ added: 'x'.repeat(45_000) }), reply: 'Save this note.' })).toBe(false);
     expect(vaultExportRequestFits({ intent: 'vault_note_request', summary: '{"added":"small note"}', reply: 'Save this note.' })).toBe(true);
   });
@@ -350,63 +344,292 @@ describe('natural-language Vault export intent', () => {
 
     expect(model).toHaveBeenCalledOnce();
     expect(vault.files.get('Personal/Personal tasks.md')).toContain('Ring til tandlægen');
+
+    // Without independent second-model approval, a background owner-request continuation still fails closed.
+    const wakeWithoutModel = {
+      ...request,
+      jarvisPi: 'wake',
+      headers: { 'x-jarvis-brain': 'conformance-wake' },
+      server: { ...request.server, approvalInterpreter: undefined },
+    } as unknown as FastifyRequest;
+    await expect(call('vault_task_create', {
+      text: 'Book et bord', ownerMessageId: '42',
+    }, wakeWithoutModel)).rejects.toThrow(/does not request this Vault destination/u);
+    expect(vault.files.get('Personal/Personal tasks.md')).not.toContain('Book et bord');
   });
 
-  it('accepts a natural English request to add a task', async () => {
-    const ownerText = 'Could you add a task to call the dentist on Tuesday?';
-    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
-      expect(prompt.user).toContain(ownerText);
-      expect(prompt.user).toContain('"destinationPath":"Personal/Personal tasks.md"');
-      expect(prompt.user).toContain('"text":"Call the dentist"');
-      return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
+  it('creates tasks and exact-time reminders in interactive Chat and Voice turns without calling a second semantic model', async () => {
+    const ownerText = 'Remind me to call the dentist at 17:10 today and I also need to arrange my annual eye exam soon.';
+    const throwingInterpreter = vi.fn(async () => {
+      throw new Error('Second semantic model must not be called for interactive task writes');
     });
     const { call, vault } = await fixture(undefined, undefined, ownerText);
-    const authorizedRequest = requestForOwnerText(ownerText, model);
+    const chatRequest = {
+      ...request,
+      server: {
+        conversationStore: { getSession: async () => ({ channel: 'chat', endedAt: null }), getMessageSessionId: async () => 'turn-1' },
+        approvalInterpreter: throwingInterpreter,
+      },
+      jarvisConversationMessage: { ...request.jarvisConversationMessage, text: ownerText },
+    } as unknown as FastifyRequest;
+    const voiceRequestWithoutModel = {
+      ...request,
+      server: {
+        conversationStore: { getSession: async () => ({ channel: 'voice', endedAt: null }), getMessageSessionId: async () => 'turn-1' },
+        approvalInterpreter: undefined,
+      },
+      jarvisConversationMessage: { ...request.jarvisConversationMessage, text: ownerText },
+    } as unknown as FastifyRequest;
 
-    await expect(call('vault_task_create', { text: 'Call the dentist' }, authorizedRequest))
-      .resolves.toMatchObject({ text: 'Call the dentist', path: 'Personal/Personal tasks.md', confirmation: 'Added task: Call the dentist.' });
-    await expect(call('vault_task_create', { text: 'Call the dentist' }, authorizedRequest))
-      .resolves.toMatchObject({ commit: null, confirmation: 'Already in the tasks, nothing added: Call the dentist.' });
-    expect(model).toHaveBeenCalledOnce();
-    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Call the dentist');
-  });
-
-  it('accepts a clear undated actionable intention as an ordinary task', async () => {
-    const ownerText = 'I need to arrange my annual eye exam soon.';
-    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
-      expect(prompt.user).toContain(ownerText);
-      expect(prompt.user).toContain('"text":"Arrange my annual eye exam"');
-      expect(prompt.system).toContain('clearly states a concrete actionable intention');
-      expect(prompt.system).toContain('A due date is optional and must not be invented');
-      return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
+    await expect(call('vault_task_create', {
+      text: 'Call the dentist', due: '2026-12-07', time: '17:10', priority: 'high', remindAtDue: true,
+    }, chatRequest)).resolves.toMatchObject({
+      text: 'Call the dentist', path: 'Personal/Personal tasks.md', dueDate: '2026-12-07', dueTime: '17:10', remindAtDue: true,
+      confirmation: 'Added task: Call the dentist.',
     });
-    const { call, vault } = await fixture(undefined, undefined, ownerText);
-
-    await expect(call('vault_task_create', { text: 'Arrange my annual eye exam' }, requestForOwnerText(ownerText, model)))
+    // Per-message dedup returns an honest unchanged receipt without a second commit.
+    await expect(call('vault_task_create', {
+      text: 'Call the dentist', due: '2026-12-07', time: '17:10', priority: 'high', remindAtDue: true,
+    }, chatRequest)).resolves.toMatchObject({
+      commit: null, confirmation: 'Already in the tasks, nothing added: Call the dentist.',
+    });
+    // Undated actionable intention in Voice succeeds even when approvalInterpreter is completely absent.
+    await expect(call('vault_task_create', { text: 'Arrange my annual eye exam' }, voiceRequestWithoutModel))
       .resolves.toMatchObject({ text: 'Arrange my annual eye exam', path: 'Personal/Personal tasks.md', dueDate: null });
-    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Arrange my annual eye exam');
-    expect(vault.files.get('Personal/Personal tasks.md')).not.toContain('📅');
-  });
-
-  it('does not save a conversational observation as a task when intent is unclear', async () => {
-    const ownerText = 'That was a nice cabin trip last weekend.';
-    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
-      expect(prompt.user).toContain(ownerText);
-      expect(prompt.system).toContain('casual observation');
-      return JSON.stringify({ verdict: 'neither', confidence: 0.99 });
+    // Natural multi-turn reference in Voice succeeds without magic phrasing or a second model.
+    const voiceFollowUpText = 'Yes, put that on my tasks for tomorrow at 10.';
+    const voiceFollowUp = {
+      ...request,
+      headers: { 'x-jarvis-message-id': '43' },
+      jarvisConversationMessage: { ...request.jarvisConversationMessage, id: '43', text: voiceFollowUpText },
+      server: {
+        ownerObjectId: config.auth.ownerObjectId,
+        conversationStore: {
+          getSession: async () => ({ channel: 'voice', endedAt: null }),
+          getMessageSessionId: async () => 'turn-1',
+          getHistory: async () => ({ messages: [{
+            id: '42', sessionId: 'turn-1', channel: 'voice', role: 'dan',
+            text: 'I still need to pick up the dry cleaning.',
+            model: null, at: new Date(), interrupted: false, language: 'en', voiceMinutes: null, toolCalls: [], attachments: [],
+          }], nextCursor: null }),
+        },
+        approvalInterpreter: undefined,
+      },
+    } as unknown as FastifyRequest;
+    const multiTurnVault = createMemoryVault();
+    const multiTurnModule = createVaultModule({
+      client: multiTurnVault,
+      indexStore: createVaultIndexFake(),
+      memoryStore: {
+        getSourceMessage: async (id) => ({
+          messageId: id,
+          text: id === '43' ? voiceFollowUpText : ownerText,
+          at: new Date(),
+        }),
+      },
     });
-    const { call, vault, write } = await fixture(undefined, undefined, ownerText);
-
-    await expect(call('vault_task_create', { text: 'Plan another cabin trip' }, requestForOwnerText(ownerText, model)))
-      .rejects.toThrow(/does not request this Vault destination/u);
-    expect(write).not.toHaveBeenCalled();
-    expect(vault.files.has('Personal/Personal tasks.md')).toBe(false);
+    await expect(callTool(multiTurnModule, 'vault_task_create', {
+      text: 'Pick up the dry cleaning', due: '2026-12-08', time: '10:00', priority: 'high', remindAtDue: true,
+    }, voiceFollowUp)).resolves.toMatchObject({
+      text: 'Pick up the dry cleaning', dueDate: '2026-12-08', dueTime: '10:00', remindAtDue: true,
+    });
+    expect(throwingInterpreter).not.toHaveBeenCalled();
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Call the dentist ⏫ 📅 2026-12-07 17:10 [reminder:: at_due_time]');
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('- [ ] Arrange my annual eye exam ⏫');
+    expect(multiTurnVault.files.get('Personal/Personal tasks.md')).toContain('Pick up the dry cleaning ⏫ 📅 2026-12-08 10:00 [reminder:: at_due_time]');
   });
 
-  it('uses only bounded same-session history to resolve a referenced Vault export', async () => {
-    const ownerText = 'Please add that to my task list.';
+  it('edits task wording, notes and reminders in interactive Chat and Voice turns without calling a second semantic model', async () => {
+    const ownerText = 'Rename the dentist task to Call the clinic and add a note to bring the insurance card.';
+    const throwingInterpreter = vi.fn(async () => {
+      throw new Error('Second semantic model must not be called for interactive task edits');
+    });
+    const { call, vault, write } = await fixture(
+      files => files.seed('Personal/Personal tasks.md', '# Personal tasks\n\n- [ ] Call the dentist\n- [ ] Renew the library books\n'),
+      undefined,
+      ownerText,
+    );
+    const version = taskLineVersion('- [ ] Call the dentist');
+    const chatRequest = {
+      ...request,
+      server: {
+        conversationStore: { getSession: async () => ({ channel: 'chat', endedAt: null }), getMessageSessionId: async () => 'turn-1' },
+        approvalInterpreter: throwingInterpreter,
+      },
+      jarvisConversationMessage: { ...request.jarvisConversationMessage, text: ownerText },
+    } as unknown as FastifyRequest;
+
+    // Exact task identity and version remain enforced.
+    await expect(call('vault_task_edit', {
+      path: 'Personal/Personal tasks.md', line: 3, text: 'Call the dentist', version: 'f'.repeat(64), newText: 'Call the clinic',
+    }, chatRequest)).rejects.toThrow(/changed in the vault/u);
+    expect(write).not.toHaveBeenCalled();
+
+    // Foreign ownerMessageId is rejected on vault_task_edit (interactive-only schema).
+    await expect(call('vault_task_edit', {
+      path: 'Personal/Personal tasks.md', line: 3, text: 'Call the dentist', version, newText: 'Call the clinic', ownerMessageId: '12',
+    }, chatRequest)).rejects.toThrow(/invalid/iu);
+    expect(write).not.toHaveBeenCalled();
+
+    const updated = await call('vault_task_edit', {
+      path: 'Personal/Personal tasks.md', line: 3, text: 'Call the dentist', version,
+      newText: 'Call the clinic', notes: 'Bring the insurance card.', due: '2026-12-08', time: '09:30', priority: 'high', remindAtDue: true,
+    }, chatRequest);
+    expect(updated).toMatchObject({
+      text: 'Call the clinic', notes: 'Bring the insurance card.', dueDate: '2026-12-08', dueTime: '09:30', remindAtDue: true,
+      confirmation: 'Updated task: Call the clinic.',
+    });
+
+    // Voice edit using a natural multi-turn follow-up also works with an absent approvalInterpreter.
+    const followUpEditText = 'Actually move that one to Friday and rename it.';
+    const followUpModule = createVaultModule({
+      client: vault,
+      indexStore: createVaultIndexFake(),
+      memoryStore: {
+        getSourceMessage: async (id) => ({
+          messageId: id,
+          text: id === '43' ? followUpEditText : ownerText,
+          at: new Date(),
+        }),
+      },
+    });
+    const voiceFollowUpEdit = {
+      ...chatRequest,
+      headers: { 'x-jarvis-message-id': '43' },
+      jarvisConversationMessage: { ...request.jarvisConversationMessage, id: '43', text: followUpEditText },
+      server: {
+        ownerObjectId: config.auth.ownerObjectId,
+        conversationStore: { getSession: async () => ({ channel: 'voice', endedAt: null }), getMessageSessionId: async () => 'turn-1' },
+        approvalInterpreter: undefined,
+      },
+    } as unknown as FastifyRequest;
+    await expect(callTool(followUpModule, 'vault_task_edit', {
+      path: 'Personal/Personal tasks.md', line: 3, text: 'Call the clinic', version: updated.version as string,
+      newText: 'Call the clinic before lunch', due: '2026-12-11',
+    }, voiceFollowUpEdit)).resolves.toMatchObject({ text: 'Call the clinic before lunch', dueDate: '2026-12-11' });
+
+    expect(throwingInterpreter).not.toHaveBeenCalled();
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('- [ ] Call the clinic before lunch');
+  });
+
+  it('keeps permanent note deletion (vault_delete) on its dedicated owner-interaction gate unchanged', async () => {
+    const throwingInterpreter = vi.fn(async () => {
+      throw new Error('vault_delete must not depend on approvalInterpreter');
+    });
+    const { call, vault } = await fixture(
+      files => files.seed('General/Old list.md', '# Old list\n\nMilk\n'),
+      undefined,
+      'Delete General/Old list.md',
+    );
+
+    // Without ownerInteractions, vault_delete still refuses without deleting the note.
+    await expect(call('vault_delete', { path: 'General/Old list.md' }, {
+      ...request,
+      server: { ...request.server, ownerInteractions: null, approvalInterpreter: throwingInterpreter },
+    } as unknown as FastifyRequest)).rejects.toThrow(/Action execution is unavailable/u);
+    expect(vault.files.has('General/Old list.md')).toBe(true);
+
+    // With ownerInteractions, vault_delete still routes through runRequested('delete', ...) even when approvalInterpreter is absent.
+    const runRequested = vi.fn(async (kind: string, summary: string, action: () => Promise<string>) => {
+      expect(kind).toBe('delete');
+      expect(summary).toContain('General/Old list.md');
+      return action();
+    });
+    await expect(call('vault_delete', { path: 'General/Old list.md' }, {
+      ...request,
+      server: { ...request.server, ownerInteractions: { runRequested }, approvalInterpreter: undefined },
+    } as unknown as FastifyRequest)).resolves.toMatchObject({ path: 'General/Old list.md' });
+    expect(runRequested).toHaveBeenCalledTimes(1);
+    expect(throwingInterpreter).not.toHaveBeenCalled();
+    expect(vault.files.has('General/Old list.md')).toBe(false);
+  });
+
+  it('refuses interactive task writes on stale, ended, missing, mismatched, non-PI or secret-bearing sources while keeping note exports gated', async () => {
+    const ownerText = 'Remind me to call the dentist.';
+    const { call, write } = await fixture(
+      files => files.seed('Personal/Personal tasks.md', '# Personal tasks\n\n- [ ] Call the dentist\n'),
+      undefined,
+      ownerText,
+    );
+    const version = taskLineVersion('- [ ] Call the dentist');
+    const editArgs = {
+      path: 'Personal/Personal tasks.md', line: 3, text: 'Call the dentist', version, newText: 'Call the clinic',
+    };
+
+    // Ended / stale session
+    const endedSessionRequest = {
+      ...request,
+      server: {
+        conversationStore: { getSession: async () => ({ channel: 'chat', endedAt: new Date('2026-12-07T09:59:00Z') }) },
+        approvalInterpreter: undefined,
+      },
+    } as unknown as FastifyRequest;
+    await expect(call('vault_task_create', { text: 'Call the dentist' }, endedSessionRequest)).rejects.toThrow(/active owner-initiated Chat or Voice turn/u);
+    await expect(call('vault_task_edit', editArgs, endedSessionRequest)).rejects.toThrow(/active owner-initiated Chat or Voice turn/u);
+
+    // Missing live owner message
+    const missingLiveOwner = {
+      ...request,
+      jarvisConversationMessage: undefined,
+      server: {
+        ownerObjectId: config.auth.ownerObjectId,
+        conversationStore: {
+          getSession: async () => ({ channel: 'chat', endedAt: null }),
+          getHistory: async () => ({ messages: [], nextBefore: null }),
+        },
+        approvalInterpreter: undefined,
+      },
+    } as unknown as FastifyRequest;
+    await expect(call('vault_task_create', { text: 'Call the dentist' }, missingLiveOwner)).rejects.toThrow(/exact live owner message/u);
+    await expect(call('vault_task_edit', editArgs, missingLiveOwner)).rejects.toThrow(/exact live owner message/u);
+
+    // Mismatched / foreign ownerMessageId on interactive task creation
+    await expect(call('vault_task_create', { text: 'Call the dentist', ownerMessageId: '12' }, {
+      ...request, server: { ...request.server, approvalInterpreter: undefined },
+    } as unknown as FastifyRequest)).rejects.toThrow(/must match the current owner message/u);
+
+    // Phone channel and non-PI requests are refused
+    const phoneSession = {
+      ...request,
+      server: { conversationStore: { getSession: async () => ({ channel: 'phone', endedAt: null }) }, approvalInterpreter: undefined },
+    } as unknown as FastifyRequest;
+    await expect(call('vault_task_create', { text: 'Call the dentist' }, phoneSession)).rejects.toThrow(/Chat or Voice turn/u);
+    await expect(call('vault_task_edit', editArgs, { ...request, jarvisPi: undefined } as unknown as FastifyRequest)).rejects.toThrow(/Chat or Voice turn/u);
+
+    // Secrets are still refused on interactive task creation and editing
+    const secretToken = 'ghp_' + 'a'.repeat(36);
+    await expect(call('vault_task_create', { text: `Rotate ${secretToken}` }, {
+      ...request, server: { ...request.server, approvalInterpreter: undefined },
+    } as unknown as FastifyRequest)).rejects.toThrow(/Secrets and credentials/u);
+    await expect(call('vault_task_edit', { ...editArgs, notes: `Token ${secretToken}` }, {
+      ...request, server: { ...request.server, approvalInterpreter: undefined },
+    } as unknown as FastifyRequest)).rejects.toThrow(/Secrets and credentials/u);
+
+    // Unrelated note exports (vault_write) still require independent second-model approval and fail closed when absent.
+    await expect(call('vault_write', {
+      path: 'Personal/Private note.md', append: 'Keep this out of the Vault.', reason: 'note', automaticCapture: false,
+    }, { ...request, server: { ...request.server, approvalInterpreter: undefined } } as unknown as FastifyRequest))
+      .rejects.toThrow(/does not request this Vault destination/u);
+
+    expect(write).not.toHaveBeenCalled();
+
+    // Missing stored Dan source message in memoryStore is also refused for interactive task writes.
+    const missingSourceVault = createMemoryVault();
+    const missingSourceModule = createVaultModule({
+      client: missingSourceVault,
+      indexStore: createVaultIndexFake(),
+      memoryStore: { getSourceMessage: async () => null },
+    });
+    await expect(callTool(missingSourceModule, 'vault_task_create', { text: 'Call the dentist' }, {
+      ...request, server: { ...request.server, approvalInterpreter: undefined },
+    } as unknown as FastifyRequest)).rejects.toThrow(/source message is missing/u);
+    expect(missingSourceVault.files.has('Personal/Personal tasks.md')).toBe(false);
+  });
+
+  it('uses only bounded same-session history to resolve a referenced Vault note export', async () => {
+    const ownerText = 'Please save that to Personal/Plants.md.';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
-      expect(prompt.user).toContain('JARVIS: You could add “Water the plants” as a task.');
+      expect(prompt.user).toContain('JARVIS: You could save “Water the plants on Mondays” to Personal/Plants.md.');
       expect(prompt.user).toContain(ownerText);
       expect(prompt.system).toContain('Only the current REPLY can grant permission');
       return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
@@ -414,33 +637,15 @@ describe('natural-language Vault export intent', () => {
     const { call, vault } = await fixture(undefined, undefined, ownerText);
     const authorizedRequest = requestForOwnerText(ownerText, model);
     authorizedRequest.server!.conversationStore!.getHistory = async () => ({ messages: [{
-      id: '41', sessionId: 'turn-1', channel: 'chat', role: 'jarvis', text: 'You could add “Water the plants” as a task.',
+      id: '41', sessionId: 'turn-1', channel: 'chat', role: 'jarvis', text: 'You could save “Water the plants on Mondays” to Personal/Plants.md.',
       model: null, at: new Date(), interrupted: false, language: 'en', voiceMinutes: null, toolCalls: [], attachments: [],
     }], nextCursor: null });
 
-    await expect(call('vault_task_create', { text: 'Water the plants' }, authorizedRequest))
-      .resolves.toMatchObject({ text: 'Water the plants' });
-    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Water the plants');
-  });
-
-  it('binds a task edit to the exact existing task and proposed field changes', async () => {
-    const ownerText = 'Rename the dentist task to Call the clinic.';
-    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
-      expect(prompt.user).toContain('"destinationPath":"Personal/Personal tasks.md"');
-      expect(prompt.user).toContain('"taskLine":3');
-      expect(prompt.user).toContain('"currentTaskText":"Call the dentist"');
-      expect(prompt.user).toContain('"text":"Call the clinic"');
-      expect(prompt.system).toContain('identified task, destination');
-      return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
-    });
-    const { call, vault } = await fixture(files => files.seed('Personal/Personal tasks.md', '# Personal tasks\n\n- [ ] Call the dentist\n- [ ] Renew the library books\n'), undefined, ownerText);
-    const version = taskLineVersion('- [ ] Call the dentist');
-
-    await expect(call('vault_task_edit', {
-      path: 'Personal/Personal tasks.md', line: 3, text: 'Call the dentist', version, newText: 'Call the clinic',
-    }, requestForOwnerText(ownerText, model))).resolves.toMatchObject({ text: 'Call the clinic' });
-
-    expect(vault.files.get('Personal/Personal tasks.md')).toContain('- [ ] Call the clinic');
+    await expect(call('vault_write', {
+      path: 'Personal/Plants.md', content: '# Plants\n\nWater the plants on Mondays.\n', reason: 'note', automaticCapture: false,
+    }, authorizedRequest)).resolves.toMatchObject({ path: 'Personal/Plants.md' });
+    expect(model).toHaveBeenCalledOnce();
+    expect(vault.files.get('Personal/Plants.md')).toContain('Water the plants on Mondays.');
   });
 
   it('binds reworded task writes to the original thread and keeps only a reference for recovery', async () => {
@@ -691,6 +896,134 @@ describe('vault_search straight after vault_write', () => {
       await module.synchronize(signal);
       await app.close();
     }
+  });
+
+  describe('owner Notes saves and credentials (#2546)', () => {
+    const path = 'Setup reminders.md';
+    const before = '# Setup reminders\n\nCreate an app password for Mail on the new laptop.\n';
+    // Synthetic values only; the token is assembled so no scanner reads it as real.
+    const token = ['ghp', 'x'.repeat(36)].join('_');
+    type Fixture = Awaited<ReturnType<typeof fixture>>;
+    /** Saves through one owner route; returns the response and the path it targeted. */
+    const save = async (route: 'edit' | 'create', app: ReturnType<Fixture['ownerApp']>, vault: Fixture['vault'],
+      content: string, index: number) => {
+      const target = route === 'edit' ? path : `General/New setup ${index}.md`;
+      const response = await app.inject(route === 'edit'
+        ? { method: 'PUT', url: '/notes/note', headers, payload: { path, content, sha: (await vault.read(path, signal))!.sha } }
+        : { method: 'POST', url: '/notes', headers, payload: { path: target, content } });
+      return { response, target };
+    };
+    const harmless = [
+      `${before}\n![[IMG_0001.jpg]]\n`,
+      '# Mail\n\nRemember to set up an app-specific password for iCloud Mail, then sign in again.\n\n![[IMG_0001.jpg]]\n',
+      '# Mail\n\nOpret en app-adgangskode til iCloud mail på den nye computer.\n',
+      '# Laptop\n\n- [ ] Generate an app password!\n- [ ] Pick up the cable at the shop\n\n![[IMG_0002.png]]\n',
+      '# Mail\n\nHusk at lave en app-adgangskode.\nKøb mælk på vejen hjem.\n',
+      '# Setup\n\n**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\n\n![[IMG_0003.jpg]]\n',
+      '# Opsætning\n\n12. Opsætning: app-adgangskode, kør `scripts\\demo2.ps1`, forbind derefter\n',
+      '# Mail\n\nCreate an app password for Mail.\nCall mom this week.\n\n- [ ] Call mom this week\n',
+      '# Setup\n\n**82.** Setup: app password, `scripts\\demo2.ps1`, then connect\n\n![[IMG_0003.jpg]]\n',
+      '# Setup\n\n**82.** Setup: app password, `scripts\\demo2.ps1`\n\n![[IMG_0003.jpg]]\n\n## Next\n\n**83.** Call mom this week.\n',
+    ];
+    const refused: [string, string][] = [
+      ['labelled value', `${before}App password: abcd-efgh-ijkl-mnop\n`],
+      ['short plain assignment', `${before}password=hunter\n`],
+      ['plain disclosure', `${before}My app password is hunter\n`],
+      ['Danish disclosure', `${before}Min adgangskode er sommer\n`],
+      ['Danish code', `${before}Engangskode 482913\n`],
+      ['PIN with a value', `${before}The PIN is 4821\n`],
+      ['API key mention', `${before}API key for the weather service\n`],
+      ['token format', `${before}${token}\n`],
+      ['value after the setup phrase', 'Create an app password: hunter\n'],
+      ['digits after the setup phrase', 'Create an app password for Mail 4821\n'],
+      ['second mention on the setup line', 'Create an app password and keep the password hunter\n'],
+      ['harmless line beside a real one', `${before}\n![[IMG_0001.jpg]]\nPassword: hunter\n`],
+      ['short bare word after the phrase', 'Create an app password hunter\n'],
+      ['spaced groups on the same line', 'Use the app password abcd efgh ijkl mnop\n'],
+      ['spaced groups on the next line', 'Use the app password\nabcd efgh ijkl mnop\n'],
+      ['hyphen groups on the next line', 'Use the app password.\n\nabcd-efgh-ijkl-mnop\n'],
+      ['dotted groups later in the note', 'Create an app password for Mail.\n\nSome text.\n\nabcd.efgh.ijkl.mnop\n'],
+      ['groups after the purpose', 'Create an app password for Mail abcd-efgh-ijkl-mnop\n'],
+      ['spaced groups after the purpose', 'Create an app password for abcd efgh ijkl mnop\n'],
+      ['run of letters after the purpose', 'Create an app password for abcdefghijklmnop\n'],
+      ['groups in brackets', 'Create an app password (abcd efgh ijkl mnop)\n'],
+      ['bare token on the next line', 'Create an app password for Mail.\nhunter\n'],
+      ['bracketed token on the next line', 'Create an app password for Mail.\n(hunter)\n'],
+      ['Danish value after the purpose', 'Opret en app-adgangskode til Mail: abcd-efgh-ijkl-mnop\n'],
+      ['Danish groups on the next line', 'Brug app-kodeord\nabcd efgh ijkl mnop\n'],
+      ['Danish bare word after the phrase', 'Opret en app-adgangskode sommer\n'],
+      ['spaced groups after a photo', 'Create an app password for Mail.\n\n![[IMG_0001.jpg]]\nabcd efgh ijkl mnop\n'],
+      ['list item followed by a bare word', '**82.** Setup: app password, hunter, then connect\n'],
+      ['list item followed by spaced groups', '**82.** Setup: app password, abcd efgh ijkl mnop, then connect\n'],
+      ['list item followed by hyphen groups', '**82.** Setup: app password; abcd-efgh-ijkl-mnop\n'],
+      ['list item with a colon value', '**82.** Setup: app password: hunter, run `scripts\\demo2.ps1`\n'],
+      ['list item with a bracketed value', '**82.** Setup: app password (abcd efgh ijkl mnop), then connect\n'],
+      ['list item with a quoted value', '**82.** Setup: app password, use `Hunter2x`, then connect\n'],
+      ['list item with groups on the next line', '**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\nabcd efgh ijkl mnop\n'],
+      ['list item last, bare word on the next line', '**82.** Setup: app password\nhunter\n'],
+      ['list item with a second mention', '**82.** Setup: app password, password hunter, then connect\n'],
+      ['Danish list item followed by a bare word', '12. Opsætning: app-adgangskode, sommer, forbind derefter\n'],
+      ['groups after a neutral line', 'Create an app password for Mail.\nCall mom this week.\nabcd efgh ijkl mnop\n'],
+      ['Danish bulleted groups lines later', 'Opret en app-adgangskode til iCloud.\n\nKøb mælk.\n\n- abcd efgh ijkl mnop\n'],
+      ['labelled groups after a list line', '**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\nCall mom this week.\nCode: abcd efgh ijkl mnop\n'],
+      ['task groups after a task reminder', '- [ ] Generate an app password!\n- [ ] Call mom this week\n- [ ] wxyz 1234 abcd efgh\n'],
+      ['path item followed by a bare word', '**82.** Setup: app password, `scripts\\demo2.ps1`\nhunter\n'],
+      ['bare word in place of the path', '**82.** Setup: app password, hunter\n'],
+      ['non-path backtick value in place of the path', '**82.** Setup: app password, `Hunter2x`\n'],
+      ['token in place of the path', `**82.** Setup: app password, \`${token}\`\n`],
+      ['bold-numbered groups after a neutral line', '**82.** Setup: app password, `scripts\\demo2.ps1`\nCall mom this week.\n**84.** abcd efgh ijkl mnop\n'],
+      ['bold-labelled groups after a neutral line', 'Create an app password for Mail.\nCall mom this week.\n**Mail:** abcd efgh ijkl mnop\n'],
+      ['groups in code under a quote', 'Create an app password for Mail.\nCall mom this week.\n> `abcd efgh ijkl mnop`\n'],
+      ['emphasised groups on the next line', 'Create an app password for Mail.\n**abcd** efgh ijkl mnop\n'],
+    ];
+
+    it.each(['edit', 'create'] as const)('saves harmless app password setup reminders through %s', async (route) => {
+      const { ownerApp, vault, releaseReindex, module } = await fixture((seeded) => seeded.seed(path, before));
+      const app = ownerApp();
+      try {
+        for (const [index, content] of harmless.entries()) {
+          const { response, target } = await save(route, app, vault, content, index);
+          expect(response.statusCode).toBe(200);
+          expect(vault.files.get(target)).toBe(content);
+        }
+      } finally {
+        releaseReindex();
+        await module.synchronize(signal);
+        await app.close();
+      }
+    });
+
+    it.each(['edit', 'create'] as const)('refuses every real credential through %s without echoing the note', async (route) => {
+      const { ownerApp, vault, releaseReindex, module } = await fixture((seeded) => seeded.seed(path, before));
+      const app = ownerApp();
+      try {
+        for (const [index, [label, content]] of refused.entries()) {
+          const { response, target } = await save(route, app, vault, content, index);
+          expect(response.statusCode, label).toBe(400);
+          expect(response.json().error, label).toContain('password, key or code');
+          expect(response.body, label).not.toMatch(/hunter|sommer|abcd|mnop|4821|482913|ghp_|weather/u);
+          expect(vault.files.get(path), label).toBe(before);
+          if (route === 'create') expect(vault.files.has(target), label).toBe(false);
+        }
+      } finally {
+        releaseReindex();
+        await module.synchronize(signal);
+        await app.close();
+      }
+    });
+
+    it('keeps the word check for an agent write of the same harmless reminder', async () => {
+      const { vault, call, releaseReindex, module } = await fixture((seeded) => seeded.seed(path, before));
+      try {
+        await expect(call('vault_write', {
+          path, content: `${before}More.\n`, expectedSha: (await vault.read(path, signal))!.sha, reason: 'Dan asked', automaticCapture: false,
+        })).rejects.toThrow('Secrets and credentials');
+        expect(vault.files.get(path)).toBe(before);
+      } finally {
+        releaseReindex();
+        await module.synchronize(signal);
+      }
+    });
   });
 
 });

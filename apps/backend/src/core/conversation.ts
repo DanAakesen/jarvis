@@ -35,17 +35,14 @@ import {
 } from './attachment-files.js';
 import type { ConversationAttachmentContext } from '../database/conversation-attachment-store.js';
 import {
-  executeReflexAction,
+  fastPathAnswerNote,
+  reflexTurnNote,
   registerChatReflex,
-  reflexTargets,
-  logReflexDecision,
-  type ReflexClassifier,
-  type ReflexActionResult,
-  type ReflexClassification,
-  type ReflexTarget,
+  rememberFastPathAnswer,
+  runReflexTurn,
+  takeFastPathAnswer,
+  windowsReflexBudgetMs,
 } from './reflex.js';
-import { isJevFailure } from './jev.js';
-import type { DecisionProviderId } from './decision-provider.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
   persistedVisualContext, type VisualContext } from './visual-context.js';
 import type { FrameStore } from '../vision/frame-store.js';
@@ -328,7 +325,7 @@ class EmptyReplyError extends Error {
 
 function logChatLatency(
   request: FastifyRequest,
-  phase: 'reflex_targets' | 'jev' | 'agent_first_byte' | 'turn_first_token' | 'turn_complete',
+  phase: 'reflex_targets' | 'jev' | 'reflex_action' | 'agent_first_byte' | 'turn_first_token' | 'turn_complete',
   startedAt: number,
 ): void {
   request.log.info({
@@ -336,77 +333,6 @@ function logChatLatency(
     phase,
     durationMs: Math.max(0, performance.now() - startedAt),
   }, 'chat.latency');
-}
-
-async function raceWithAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
-  if (signal.aborted) return undefined;
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<undefined>((resolve) => {
-    onAbort = () => resolve(undefined);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([operation, aborted]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
-}
-
-async function runChatReflex(
-  request: FastifyRequest,
-  classifier: ReflexClassifier,
-  text: string,
-  messageId: string,
-  signal: AbortSignal,
-): Promise<ReflexActionResult | null> {
-  const budgetController = new AbortController();
-  const timeout = setTimeout(() => budgetController.abort(), chatReflexBudgetMs);
-  const classificationSignal = AbortSignal.any([signal, budgetController.signal]);
-  const startedAt = performance.now();
-  let attempted = false;
-  let classification: ReflexClassification | null = null;
-  let action: ReflexActionResult | null = null;
-  let failureReason: string | undefined;
-  let failedProvider: DecisionProviderId | undefined;
-  try {
-    const targetsStartedAt = performance.now();
-    let targets: ReflexTarget[];
-    try {
-      const resolvedTargets = await raceWithAbort(reflexTargets(request, text), classificationSignal);
-      if (resolvedTargets === undefined) return null;
-      targets = resolvedTargets;
-    } finally {
-      logChatLatency(request, 'reflex_targets', targetsStartedAt);
-    }
-    if (classificationSignal.aborted) return null;
-
-    const jevStartedAt = performance.now();
-    attempted = true;
-    try {
-      const result = await raceWithAbort(
-        classifier.classify(text, targets, classificationSignal),
-        classificationSignal,
-      );
-      if (result === undefined) return null;
-      if (isJevFailure(result)) {
-        failureReason = result.failure;
-        failedProvider = result.provider;
-      } else classification = result;
-    } finally {
-      logChatLatency(request, 'jev', jevStartedAt);
-    }
-    if (classificationSignal.aborted) return null;
-    action = await executeReflexAction(classification, request, messageId, signal);
-    return action;
-  } catch {
-    // Reflex is best effort; the agent stream owns the chat response.
-    return null;
-  } finally {
-    if (attempted) {
-      logReflexDecision(request, classification, 'chat', startedAt, classificationSignal, action, failureReason, failedProvider);
-    }
-    clearTimeout(timeout);
-  }
 }
 
 export function createConversationModule(frameStore?: FrameStore): BackendModule {
@@ -822,17 +748,73 @@ return {
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
         try {
-          const classifier = request.requireSharedScreenContext ? undefined : app.reflexClassifier;
+          // A shared Windows tab keeps the fast path; other shared screens leave the whole turn to PI.
+          const classifier = request.requireSharedScreenContext && !(origin && sharedTab)
+            ? undefined : app.reflexClassifier;
           const finishReflex = classifier ? registerChatReflex(userMessage.id) : undefined;
+          let fastPathNote: string | undefined;
           if (classifier && finishReflex) {
-            void windowsTurn.run(origin, () => runChatReflex(
-              request,
-              classifier,
-              text,
-              userMessage.id,
-              controller.signal,
-            )).then(finishReflex, () => finishReflex(null));
+            const reflex = windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, userMessage.id, controller.signal, {
+              source: 'chat',
+              budgetMs: origin ? windowsReflexBudgetMs : chatReflexBudgetMs,
+              onLatency: (phase, startedAt) => logChatLatency(request, phase, startedAt),
+              // An attachment or a picture Dan chose belongs to the request, so nothing may answer it without PI.
+              turnEnding: attachmentIds.length === 0 && visualContext === undefined,
+            }));
+            void reflex.then(finishReflex, () => finishReflex(null));
+            // On Windows PI starts after the fast path and is told what it did, so it never opens the same thing twice.
+            // When that action answers the whole message (opening one web destination), the turn ends here with its
+            // reply instead, unless Dan added to the turn meanwhile: then PI handles the rest, told what was done.
+            if (origin) {
+              const action = await reflex.catch(() => null);
+              if (action?.reply && piRequested) {
+                activeTurn.phase = 'finishing';
+                await activeTurn.steeringWrites;
+              }
+              const answered = action?.reply !== undefined && piRequested && activeTurn.pendingFollowUps.length === 0 &&
+                !controller.signal.aborted;
+              if (action?.reply && piRequested && !answered) {
+                // The reply was ready, but Dan stopped the turn or added to it: PI handles it, told what was done.
+                request.log.info({ channel: 'chat', outcome: controller.signal.aborted ? 'cancelled' : 'superseded',
+                  totalMs: Math.round(performance.now() - turnStartedAt) }, 'chat.fast_path_turn');
+              }
+              if (action?.reply && answered) {
+                const replyText = action.reply;
+                yield streamEvent('delta', { text: replyText });
+                logChatLatency(request, 'turn_first_token', turnStartedAt);
+                if (app.replyNotificationsEnabled) await app.awaitReplyNotificationApproval(userMessage.id);
+                const assistantMessage = await store.addMessage({
+                  sessionId,
+                  role: 'jarvis',
+                  text: replyText,
+                  model: null,
+                  replyToTurnId: userMessage.id,
+                  ...(app.replyNotificationsEnabled ? {
+                    replyNotification: { ownerObjectId: request.principal!.objectId, turnMessageId: userMessage.id },
+                  } : {}),
+                });
+                if (!assistantMessage) throw new Error('Chat session ended');
+                publishActivity('ended');
+                try {
+                  app.notifyReply({ sessionId, messageId: assistantMessage.id });
+                } catch {
+                  request.log.warn('reply_notification.delivery_unavailable');
+                }
+                logChatLatency(request, 'turn_complete', turnStartedAt);
+                request.log.info({ channel: 'chat', outcome: 'ok', totalMs: Math.round(performance.now() - turnStartedAt) },
+                  'chat.fast_path_turn');
+                rememberFastPathAnswer(request.principal!.objectId, 'chat', sessionId, fastPathAnswerNote(action));
+                yield streamEvent('done', assistantMessage);
+                return;
+              }
+              activeTurn.phase = 'model';
+              fastPathNote = reflexTurnNote(action);
+            }
           }
+          // A turn the fast path answered just before this one in the session never reached PI; PI hears it once now.
+          const earlierAnswer = piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
+          if (earlierAnswer) fastPathNote = fastPathNote ? `${earlierAnswer}
+${fastPathNote}` : earlierAnswer;
           let turnMessageId = userMessage.id;
           let turnText = text;
           let isSteering = false;
@@ -884,9 +866,13 @@ return {
                 rememberSharedScreen(turnMessageId, request.sharedScreenContext);
                 sharedScreenMessages.add(turnMessageId);
               }
+              // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
+              const screenNote = origin ? app.workspaceCommands.windowsScreen(origin) : undefined;
               agentIterator = agent.stream({
                 messageId: turnMessageId,
                 ...(origin ? { windowsSurface: origin.surface } : {}),
+                ...(screenNote ? { windowsScreen: screenNote } : {}),
+                ...(fastPathNote && turnMessageId === userMessage.id ? { fastPathNote } : {}),
                 ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
                 requestId: request.id,
                 agentSessionId,

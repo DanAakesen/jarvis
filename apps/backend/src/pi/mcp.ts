@@ -606,6 +606,9 @@ export function createPiMcpRoutes(options: {
       const metaKeys = metaKeysOf(ctx.mcpReq._meta);
       let door: Door | undefined;
       let settled: Settled | undefined;
+      // The request itself is the work Dan waits on, whether it succeeds, is refused or fails; the turn ends any still open.
+      const runId = grant?.onToolRun ? randomUUID() : undefined;
+      if (runId) { try { grant?.onToolRun?.('started', runId); } catch { /* Showing work never changes the call. */ } }
       try {
         const asked = askedOf(tool, question);
         const identity = requestIdentity(ctx.mcpReq._meta);
@@ -614,6 +617,7 @@ export function createPiMcpRoutes(options: {
         if (grant) grant.requests.completed += 1;
         return settled.reply;
       } finally {
+        if (runId) { try { grant?.onToolRun?.('finished', runId); } catch { /* Showing work never changes the call. */ } }
         try {
           log.info({
             tool,

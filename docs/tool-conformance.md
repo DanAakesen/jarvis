@@ -40,15 +40,15 @@ and when this file no longer matches the registry.
 
 | # | Tool | Schema tokens | Sent by find_tools | Definition tokens |
 | ---: | --- | ---: | ---: | ---: |
-| 1 | `show_in_chat` | 13075 | 3735 | 13363 |
-| 2 | `workspace_command` | 12597 | 3422 | 13566 |
+| 1 | `show_in_chat` | 13075 | 3735 | 13389 |
+| 2 | `workspace_command` | 12642 | 3466 | 13655 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1523 |
 | 4 | `set_theme` | 941 | 941 | 1020 |
 | 5 | `health_food_review` | 891 | 891 | 1188 |
 | 6 | `calendar_create_event` | 791 | 330 | 903 |
 | 7 | `github_write` | 590 | 590 | 946 |
-| 8 | `apple_maps` | 536 | 536 | 938 |
-| 9 | `health_show` | 498 | 498 | 1065 |
+| 8 | `apple_maps` | 536 | 536 | 951 |
+| 9 | `health_show` | 498 | 498 | 1106 |
 | 10 | `health_saved_food` | 489 | 489 | 686 |
 | 11 | `health_nutrition_history` | 447 | 447 | 686 |
 | 12 | `message_dan` | 444 | 444 | 880 |
@@ -78,7 +78,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `azure_storage_queue_receive` | pi | chat and voice | action | ok | "receive messages from the Jarvis storage queue" (en, #1) | ok | 73 |  |
 | `azure_storage_queue_send` | pi | chat and voice | action | ok | "send a message to the Jarvis storage queue" (en, #1) | ok | 60 |  |
 | `backend_sleep` | core | chat and voice | unclassified | ok | "put the Jarvis backend to sleep" (en, #1) | ok (2 calls) | 37 |  |
-| `browser_do` | pc | chat and voice | action | ok | "go to dmi.dk and check the forecast" (en, #1) | ok (3 calls) | 90 |  |
+| `browser_do` | pc | chat and voice | action | ok | "go to dmi.dk and check the forecast" (en, #1) | ok (3 calls) | 97 |  |
 | `browser_do_shared` | pc | chat and voice | action | ok | "click the button on the page I am sharing" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 76 |  |
 | `calendar_add_travel_buffer` | google | chat and voice | action | ok | "add an 18 minute travel buffer from my office to the clinic before my…" (en, #1) | ok | 239 |  |
 | `calendar_confirm_change` | google | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
@@ -225,7 +225,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `vault_search` | notes | chat and voice | unclassified | ok | "what tasks are due today" (en, #2) | ok (5 calls) | 87 |  |
 | `vault_task_complete` | notes | chat and voice | action | ok | "mark the milk task as done" (en, #1) | ok (2 calls) | 90 |  |
 | `vault_task_create` | notes | chat and voice | action | ok | "add a task to buy milk" (en, #1) | ok (2 calls) | 280 |  |
-| `vault_task_edit` | notes | chat and voice | action | ok | "move the milk task to Friday" (en, #3) | ok (2 calls) | 271 |  |
+| `vault_task_edit` | notes | chat and voice | action | ok | "move the milk task to Friday" (en, #3) | ok (2 calls) | 220 |  |
 | `vault_write` | notes | chat and voice | action | ok | "save a note about the garden plan" (en, #1) | ok (5 calls, 1 typed refusals or failures proven) | 110 |  |
 | `watch_create` | pi | chat and voice | action | ok | "keep me updated on the deploy of main" (en, #1) | ok (2 calls) | 123 |  |
 | `watch_for` | pc | chat and voice | action | ok | "watch my camera and tell me when a package arrives" (en, #1) | ok (3 calls) | 59 |  |
@@ -234,7 +234,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `watch_stop` | pi | chat and voice | action | ok | "stop watching the flight price" (en, #1) | ok (2 calls) | 51 |  |
 | `watch_update` | pi | chat and voice | action | ok | "check the price less often" (en, #1) | ok (2 calls) | 109 |  |
 | `weather` | workspace | chat and voice | action | ok | "what is the weather in Aarhus tomorrow" (en, #1) | ok (4 calls) | 61 |  |
-| `workspace_command` | core | chat and voice | unclassified | ok | "open the workspace" (en, #3) | ok (27 calls) | 12597 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
+| `workspace_command` | core | chat and voice | unclassified | ok | "open the workspace" (en, #3) | ok (27 calls) | 12642 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `workspaces_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #2) | ok (4 calls) | 105 |  |
 | `workspaces_open` | workspace | chat and voice | unclassified | ok | "open the workspace" (en, #2) | ok (4 calls) | 77 |  |
 | `workspaces_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #2) | ok (3 calls) | 53 |  |

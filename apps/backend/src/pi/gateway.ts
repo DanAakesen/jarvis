@@ -157,8 +157,9 @@ export interface PiBrainRunResult {
 
 /**
  * A tool call of a turn began or ended, for a caller that shows it (the voice orb's acting state). `id` is opaque and only pairs
- * the two: no tool name, arguments or results. Every `started` gets one `finished`: an MCP call's own done event, else the next
- * reply text, the next round or the end of the stream, whichever comes first.
+ * the two: no tool name, arguments or results. A Jarvis tool call is reported by the MCP server while it runs the request, and
+ * finishes with its reply or the end of the turn. Any other call comes from the stream and finishes with its own done event, else
+ * the next reply text, the next round or the end of the stream, whichever comes first. Every `started` gets one `finished`.
  */
 export interface PiToolActivity {
   readonly state: 'started' | 'finished';
@@ -1324,12 +1325,14 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const voiceTabShared = Boolean(input.windowsVoiceTabShared && input.windowsSurface === 'browser');
     const typedTabShared = Boolean(input.windowsTabShared && input.windowsSurface === 'browser');
     if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface, typedTabShared || voiceTabShared));
+    if (input.windowsSurface && input.windowsScreen) notes.push(input.windowsScreen);
     if (voiceTabShared) {
       notes.push('[The owner shared the originating internal browser tab for this call. By default, navigation ("go to", "open", "show me") and supported page tasks stay in that shared internal browser tab via browser_do or browser_do_shared (pass url to navigate it): it can navigate, read, scroll, wait, click any listed control (links, buttons, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from the goal (replaces the field’s content) and submit by clicking the page’s own button, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation and are not available yet (refused rather than performed); password, payment-card and code fields and values are never available; unsupported shortcuts (Alt, Win, F1–F12, Insert, other Ctrl chords) and Dan’s sign-ins are unavailable: for anything needing those or submitting without a page button, tell Dan so and ask whether to use the external browser (Chrome). For look-only questions ("can you see?", "what is on this page"), make ONE call with mode "observe" and answer directly from its observed data without calling again. Use browser_do with surface "chrome" ONLY when Dan explicitly asks for the external browser (Chrome). If sharing ends, ask the owner to share again.]');
     } else if (typedTabShared) {
       notes.push('[The owner shared the originating internal browser tab for this turn. "The browser", "the browser window", "this page" and "what I’m looking at" mean that shared internal browser tab. By default, navigation ("go to", "open", "show me") and supported page tasks stay in that shared internal browser tab via browser_do or browser_do_shared (pass url to navigate it): it can navigate, read, scroll, wait, click any listed control (links, buttons, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from the goal (replaces the field’s content) and submit by clicking the page’s own button, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation and are not available yet (refused rather than performed); password, payment-card and code fields and values are never available; unsupported shortcuts (Alt, Win, F1–F12, Insert, other Ctrl chords) and Dan’s sign-ins are unavailable: for anything needing those or submitting without a page button, tell Dan so and ask whether to use the external browser (Chrome) instead of switching silently. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use mode "act" (the default) when navigating, clicking, typing or changing the page. Do not use pc_browser_tabs or Chrome for that page. Use browser_do with surface "chrome" ONLY when Dan explicitly asks for the external browser (Chrome). If sharing ends, ask the owner to share again.]');
     }
     if (input.steering && channel === 'chat') notes.push(chatSteeringNote);
+    if (input.fastPathNote) notes.push(input.fastPathNote);
     if (input.visualContext !== undefined) {
       const description = input.visualContext.description;
       if (!description) throw new PiGatewayError('pi_unsupported', 'cannot_see_frame', { detail: 'no_visual_description' });
@@ -1410,6 +1413,23 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       for (const id of openTools) toolActivity({ state: 'finished', id });
       openTools.clear();
     };
+    // Requests this server is running for the turn: they end with their own reply or with the turn, never with reply text.
+    const runningCalls = new Set<string>();
+    let callsClosed = false;
+    const toolRun = (state: 'started' | 'finished', run: string) => {
+      const id = `run:${run}`;
+      if (state === 'finished') {
+        if (runningCalls.delete(id)) toolActivity({ state: 'finished', id });
+      } else if (!callsClosed && !runningCalls.has(id)) {
+        runningCalls.add(id);
+        toolActivity({ state: 'started', id });
+      }
+    };
+    const finishCalls = () => {
+      callsClosed = true;
+      for (const id of runningCalls) toolActivity({ state: 'finished', id });
+      runningCalls.clear();
+    };
     try {
       const conversationId = await ensureConversation(deadline);
       const readMemory = options.memoryContext;
@@ -1439,6 +1459,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         signal: deadline,
       });
       grant = activation.grant;
+      if (input.onToolActivity) grant.onToolRun = toolRun;
       turn = responseTurn(grant, deadlineAt, input.requestId);
       const activationContext = [context, activation.context].filter(Boolean).join('\n\n').trim();
       const activationHash = contextHash(activationContext);
@@ -1480,7 +1501,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           });
         } else if (event.kind === 'tool') {
           sawTool = true;
-          if (input.onToolActivity) {
+          // A Jarvis call is shown while this server runs it (toolRun), so its stream item would count the same work twice.
+          if (input.onToolActivity && event.server !== PI_MCP_SERVER_LABEL) {
             const id = event.id === undefined ? `call:${unnamedTools += 1}` : `item:${event.id}`;
             if (!openTools.has(id)) {
               openTools.add(id);
@@ -1528,6 +1550,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     } finally {
       stopWatchingDeadline();
       finishTools();
+      finishCalls();
       outcome ??= timedOut() ? 'timeout' : deadline.aborted ? 'cancelled' : 'failed';
       lastTurnEnd = { outcome, at: performance.now() };
       if (grant) options.registry.close(grant.turn);

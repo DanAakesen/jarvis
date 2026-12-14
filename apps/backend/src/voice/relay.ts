@@ -1,6 +1,6 @@
 import { WindowsVoiceVision } from './windows-vision.js';
 import { IphoneVoiceVision, type VoiceFrameCaptioner } from './iphone-vision.js';
-import { withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { isWindowsClientId, withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import WebSocket, { type RawData } from 'ws';
@@ -13,6 +13,7 @@ import { createVoiceCredentialCache } from './credential-cache.js';
 import { createSessionLimits, SESSION_LIMIT_CHECK_MS, type SessionEndReason } from './session-limits.js';
 import { createVoiceStatusAnnouncer } from './status-updates.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
+import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer } from '../core/reflex.js';
 import {
   commentaryParts, dataSize, FOUNDRY_VOICE_SCOPE, GPT_LIVE_DEPLOYMENT, isCompatibleLiveSessionFormat,
   endLateVoiceSession, LiveVoiceUsageTracker, parseVoiceEvent,
@@ -230,6 +231,12 @@ function registerVoiceRoute(
     let sessionId: string | undefined;
     let carPlay = false;
     let windowsOrigin: WindowsTurnOrigin | undefined;
+    // The last Windows context revision this call took (#2553); every grant it ever held is revoked when it ends.
+    let windowsContextRevision = 0;
+    const windowsGrants = new Set<string>();
+    const revokeWindowsGrant = (grant: string | undefined) => {
+      if (grant) app.workspaceCommands.windowsBrowser.revokeGrant(grant);
+    };
     const windowsVision = new WindowsVoiceVision();
     let receivedAudio = false;
     let microphoneActive = false;
@@ -539,6 +546,8 @@ function registerVoiceRoute(
 
     const piTurns = createPiVoiceTurns({
       agent: piAgent,
+      // The relay's clock stamps each turn's start, so the turn's timings must be read from the same clock.
+      now: () => clock.now(),
       signal: controller.signal,
       speak: (text, delegationId) => sendCommentary(text, delegationId ?? null),
       // A side message: sent as it happens, never waited on, and nothing in the audio path waits for it.
@@ -557,6 +566,11 @@ function registerVoiceRoute(
         if (!active) statusAnnouncer?.flush();
       },
       log: (turn) => {
+        if (turn.engine === 'fast_path') {
+          // PI did not run, so this is no evidence about it either way.
+          log.info({ ...turn, channel: 'voice' }, 'voice.fast_path_turn');
+          return;
+        }
         log.info({ ...turn, channel: 'voice' }, 'voice.pi_turn');
         app.systemStatusReader.recordEvidence('foundry.voice', {
           status: turn.outcome === 'ok' ? 'ok'
@@ -575,6 +589,7 @@ function registerVoiceRoute(
 
     const requestGracefulEnd = (reason: string, notifyClient = true) => {
       if (!termination.isActive) return;
+      for (const grant of windowsGrants) revokeWindowsGrant(grant);
       pendingDelegation?.abort();
       piTurns.cancel();
       statusAnnouncer?.close();
@@ -755,15 +770,44 @@ function registerVoiceRoute(
       }, 'voice.pi_turn_started');
       const captureSignal = AbortSignal.any([signal, controller.signal]);
       if (group.windowsOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
+      // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up. A turn it answers is
+      // timed from here, so its log covers Decision, the open and the read rather than only the handover to speech.
+      const fastPathStartedAt = clock.now();
+      const fastPathRun = group.windowsOrigin && app.reflexClassifier
+        ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, group.windowsOrigin, captureSignal)
+        : undefined;
       const iphoneCapture = !group.windowsOrigin && iphoneVision
         ? await iphoneVision.capture(group.id, turnText, captureSignal)
         : undefined;
-      const visualContext = group.windowsOrigin
-        ? await windowsVision.capture(sendClient, captureSignal, turnText)
-        : iphoneCapture?.context;
+      // A turn the fast path answers needs no frame: its capture is abandoned rather than waited for.
+      const windowsCaptureController = new AbortController();
+      const windowsCapture = group.windowsOrigin
+        ? windowsVision.capture(sendClient, AbortSignal.any([captureSignal, windowsCaptureController.signal]), turnText)
+        : undefined;
+      const fastPath = fastPathRun ? await fastPathRun : undefined;
+      if (fastPath?.reply) windowsCaptureController.abort();
+      const visualContext = fastPath?.reply ? undefined
+        : group.windowsOrigin ? await windowsCapture : iphoneCapture?.context;
       if (signal.aborted || controller.signal.aborted || !termination.isActive ||
-          pendingDelegationGroup !== group) return;
+          pendingDelegationGroup !== group) {
+        // The fast path's reply was ready but is never spoken: the call ended or Dan's newer turn took over.
+        if (fastPath?.reply) {
+          log.info({ channel: 'voice', outcome: pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
+            termination.isActive ? 'superseded' : 'cancelled', transcriptToDoneMs: Math.round(clock.now() - fastPathStartedAt) },
+          'voice.fast_path_turn');
+        }
+        return;
+      }
       iphoneCapture?.commit();
+      const owner = request.principal!.objectId;
+      // A turn the fast path answered just before this one in the session never reached PI; PI hears it once now.
+      const earlierAnswer = fastPath?.reply ? undefined : takeFastPathAnswer(owner, 'voice', message.sessionId);
+      const turnFastPath = earlierAnswer
+        ? { ...fastPath, note: fastPath?.note ? `${earlierAnswer}
+${fastPath.note}` : earlierAnswer }
+        : fastPath;
+      if (fastPath?.reply) rememberFastPathAnswer(owner, 'voice', message.sessionId, fastPath.answerNote);
+      const screenNote = fastPath?.reply ? undefined : app.workspaceCommands.windowsScreen(group.windowsOrigin);
       piTurns.start({
         ...(visualContext ? {visualContext} : {}),
         text: turnText,
@@ -772,8 +816,10 @@ function registerVoiceRoute(
         delegationId,
         ...(group.carPlay ? { voiceSurface: 'carplay' as const } : {}),
         ...(group.windowsOrigin ? { windowsOrigin: group.windowsOrigin } : {}),
+        ...(screenNote ? { windowsScreen: screenNote } : {}),
+        ...(turnFastPath ? { fastPath: turnFastPath } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
-        startedAt: clock.now(),
+        startedAt: fastPath?.reply ? fastPathStartedAt : clock.now(),
       });
     };
 
@@ -945,7 +991,7 @@ function registerVoiceRoute(
         diagnostics.clearWatchdog();
         diagnostics.stage('session_started');
         flushQueuedProviderEvents();
-        sendClient({ type: 'jarvis.session.ready', windowsVision:true, sessionId, audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 } });
+        sendClient({ type: 'jarvis.session.ready', windowsVision:true, windowsVoiceContextUpdates: true, sessionId, audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 } });
         refreshActivity('microphone_active');
         if (sessionId && statusAnnouncer) {
           unregisterVisionVoice = visionWatch?.registerVoice(
@@ -1084,6 +1130,7 @@ function registerVoiceRoute(
         finishOutputGroup(activeOutput, effect.allowWallClockFallback ? 'completed' : 'cancelled');
       }
       controller.abort();
+      for (const grant of windowsGrants) revokeWindowsGrant(grant);
       unregisterSessionConnection();
       if (upstream) closeSocket(upstream, effect.closeCode, effect.reason);
     }
@@ -1246,11 +1293,15 @@ function registerVoiceRoute(
         }
         receivedAudio = true;
         if (event.windowsOrigin !== undefined && !windowsOrigin) {
-          windowsOrigin = withVoiceTab(
+          const bound = withVoiceTab(
             app.workspaceCommands.resolveWindowsOrigin(request.principal!.objectId, event.windowsOrigin),
             event.windowsTabGrant,
           );
-          if (!windowsOrigin) { closeSession(1008, 'Windows workspace connection changed'); return; }
+          if (!bound || (bound.grant && app.workspaceCommands.windowsBrowser.isRevoked(bound.grant))) {
+            closeSession(1008, 'Windows workspace connection changed'); return;
+          }
+          windowsOrigin = bound;
+          if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
         }
         carPlay = !windowsOrigin && event.surface === 'carplay';
         const providerEvent = { type: 'session.input_audio.append', audio: event.audio };
@@ -1264,6 +1315,10 @@ function registerVoiceRoute(
           closeSession(1008, 'Invalid voice playback receipt');
           return;
         }
+        return;
+      }
+      if (event.type === 'jarvis.voice.windows.context') {
+        receiveWindowsContext(event);
         return;
       }
       if (windowsVision.receive(event)) return;
@@ -1283,7 +1338,54 @@ function registerVoiceRoute(
       closeSession(1008, 'Unsupported voice event');
     });
 
+    /**
+     * A later Windows context for this call (#2553): what Dan now shares or looks at, sent on share, unshare and surface or
+     * tab change once the first audio bound the call to a Windows app. It is a whole replacement that only the next
+     * utterance takes: a turn already heard keeps its own binding. A grant it drops, replaces or that comes with a refused
+     * update is revoked at once, also for reads and actions already waiting under it. A duplicate, reordered or early
+     * update changes nothing, and none of it ever reaches the audio provider, a model or a log.
+     */
+    function receiveWindowsContext(event: Record<string, unknown>): void {
+      const revision = event.revision;
+      if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) {
+        closeSession(1008, 'Invalid Windows context');
+        return;
+      }
+      const answer = (applied: boolean, outcome: string) => {
+        log.info({ outcome, language }, 'voice.windows_context');
+        sendClient({ type: 'jarvis.voice.windows.context.result', revision, applied });
+      };
+      if (!windowsOrigin) { answer(false, 'unbound'); return; }
+      if (revision <= windowsContextRevision) { answer(false, 'stale'); return; }
+      windowsContextRevision = revision;
+      const current = windowsOrigin;
+      const grant = event.windowsTabGrant;
+      const wellFormed = Object.keys(event).every(key => ['type', 'revision', 'windowsOrigin', 'windowsTabGrant'].includes(key)) &&
+        (grant === undefined || isWindowsClientId(grant));
+      const resolved = wellFormed ? app.workspaceCommands.resolveWindowsContextUpdate(current, event.windowsOrigin) : undefined;
+      const candidate = resolved ? withVoiceTab(resolved, grant) : undefined;
+      const grantRejected = candidate?.grant !== undefined && (
+        app.workspaceCommands.windowsBrowser.isRevoked(candidate.grant) ||
+        (current.grant !== undefined && candidate.grant === current.grant && candidate.tabId !== current.tabId)
+      );
+      const next = grantRejected ? undefined : candidate;
+      if (!next) {
+        // Refused: the call keeps pointing where it did, never keeps a share it can no longer prove, and revokes any incoming grant.
+        revokeWindowsGrant(current.grant);
+        if (isWindowsClientId(grant)) revokeWindowsGrant(grant);
+        windowsOrigin = { clientId: current.clientId, ownerId: current.ownerId, surface: current.surface,
+          ...(current.tabId ? { tabId: current.tabId } : {}) };
+        answer(false, 'refused');
+        return;
+      }
+      if (current.grant && !(next.grant === current.grant && next.tabId === current.tabId)) revokeWindowsGrant(current.grant);
+      if (next.grant) windowsGrants.add(next.grant);
+      windowsOrigin = next;
+      answer(true, next.grant ? 'shared' : 'unshared');
+    }
+
     browser.once('close', (code) => {
+      for (const grant of windowsGrants) revokeWindowsGrant(grant);
       diagnostics.summary('browser', code);
       if (!termination.isTerminal) closeSession(1011, 'Browser disconnected', false);
     });

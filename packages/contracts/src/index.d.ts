@@ -682,6 +682,28 @@ export interface WorkspaceDevice {
 export const workspaceDeviceKinds: readonly WorkspaceDeviceKind[];
 export const workspaceCommandTargets: readonly WorkspaceCommandTarget[];
 
+export type WorkspaceControlAction = 'open' | 'select' | 'resume';
+export const workspaceControlActions: readonly WorkspaceControlAction[];
+export interface WorkspaceControlEntry {
+  /** Opaque per-client reference, valid only for the revision it was sent with. */
+  ref: string;
+  /** Compact user-facing label; never a note body, hidden field or history. */
+  label: string;
+  actions: readonly WorkspaceControlAction[];
+}
+/** What the focused Windows surface offers for context-aware control (#2553). Ephemeral: never logged or stored. */
+export interface WorkspaceControlContext {
+  revision: string;
+  /** The focused Windows surface by its own name, such as tasks, notes or chat. */
+  surface: string;
+  /** Visible targets in display order (at most 40). */
+  targets: readonly WorkspaceControlEntry[];
+  /** Recent items, most recent first (at most 10). */
+  recent: readonly WorkspaceControlEntry[];
+}
+export const workspaceControlContextSchema: Readonly<Record<string, unknown>>;
+export function isWorkspaceControlContext(value: unknown): value is WorkspaceControlContext;
+
 export interface WorkspaceSnapshot {
   windows: readonly WorkspaceSnapshotWindow[];
   /** The kind of device this tab runs on; older pages omit it. */
@@ -689,6 +711,8 @@ export interface WorkspaceSnapshot {
   contextPanelOpen: boolean;
   frame?: HtmlArtifactFrame;
   view?: WorkspaceView;
+  /** Optional; older clients and other surfaces omit it. */
+  controlContext?: WorkspaceControlContext;
 }
 
 export interface WorkspacePin {
@@ -748,6 +772,8 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'navigate'; page: 'factory'; taskId?: string; issueNumber?: number }
   | { commandId: string; operation: 'navigate'; page: Exclude<WorkspaceNavigationPage, 'settings' | 'factory'> }
   | { commandId: string; operation: 'voice-window'; target?: 'phone'; action: 'previous' | 'next' | 'close' }
+  /** Acts on one target the snapshot's controlContext advertised: same revision, a listed ref and one of its actions. */
+  | { commandId: string; operation: 'control'; revision: string; ref: string; action: WorkspaceControlAction }
   | { commandId: string; operation: 'conversation'; action: 'show' | 'hide' }
   | { commandId: string; operation: 'session'; action: 'voice'; value: 'end' }
   | { commandId: string; operation: 'session'; action: 'camera'; value: 'front' | 'rear' | 'off' }

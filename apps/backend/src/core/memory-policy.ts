@@ -15,6 +15,127 @@ const secretValuePattern = new RegExp(
   'iu',
 );
 
+// Owner Notes only (#2546). One kind of line is exempt from the credential check: a reminder to set up an app
+// password, such as "Create an app password for Mail." or "Opret en app-adgangskode til iCloud.". The whole line must
+// be: an optional list marker or "Remember to"/"Husk at", a setup verb, the term, and then either nothing (an optional
+// full stop or exclamation mark) or one purpose preposition followed by at most six plain words of at most 11 letters.
+// No colon, equals sign, quote, bracket, digit, hyphenated or dotted token, or long run of letters can follow. The
+// exemption is withdrawn when the line or the next non-empty line holds four groups of four characters, when that next
+// line is one bare token, or when the note holds four such groups joined by hyphens, dots or underscores anywhere.
+const setupLinePrefix = String.raw`(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d{1,3}[.)]\s+)?(?:(?:remember\s+to|reminder:?|todo:?|husk\s+at|husk:?)\s+)?`;
+const setupVerbs = String.raw`(?:create|generate|make|set\s+up|add|use|get|revoke|delete|remove|regenerate|renew|opret|oprette|lav|lave|generer|generere|tilføj|tilføje|brug|bruge|slet|slette|forny|fornye)`;
+const setupDeterminers = String.raw`(?:a|an|the|new|another|separate|my|your|one|en|et|ny|nyt|min|mit|din|dit)`;
+const appPasswordTerm = String.raw`(?:app[\s-]?specific[\s-]+password|app[\s-]?password|app[\s-]?adgangskode|app[\s-]?kodeord)`;
+const purposeWord = String.raw`[\p{L}\p{M}'’]{1,11}`;
+const purposeTail = String.raw`(?:\s+(?:for|to|on|in|at|with|from|til|på|i|med|fra)\s+${purposeWord}(?:,?\s+${purposeWord}){0,5})?`;
+const harmlessAppPasswordSetupLine = new RegExp(
+  String.raw`^\s*${setupLinePrefix}${setupVerbs}\s+(?:${setupDeterminers}\s+){0,2}${appPasswordTerm}${purposeTail}\s*[.!]?\s*$`,
+  'iu',
+);
+// The second exempt form is a labelled list line that names the app password as one item among instructions, such as
+// "**4.** Setup: app password, `scripts\setup.ps1`, then connect". Every item must be plain words or a backtick path
+// or file name; exactly one item is the term; the item after it is either at least two words or one backtick path or
+// file name, never one bare word. Only the term is left out of the check, so the rest of the line is still checked.
+const listLineStart = new RegExp(
+  String.raw`^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d{1,4}[.)]\s+|\*\*\d{1,4}[.)]\*\*\s+)?(?:\*\*)?[\p{L}\p{M}][\p{L}\p{M} ]{0,24}:(?:\*\*)?\s+`,
+  'u',
+);
+const termItem = new RegExp(String.raw`^(?:${setupDeterminers}\s+){0,2}${appPasswordTerm}$`, 'iu');
+const termAnywhere = new RegExp(appPasswordTerm, 'giu');
+const plainListWord = /^[\p{L}\p{M}'’-]{1,14}$/u;
+/** A backtick span without spaces that is a path or a file name, such as `scripts\setup.ps1`. */
+const pathSpan = /^`[^`\s]*(?:[\\/][^`\s]*|\.[A-Za-z0-9]{1,5})`$/u;
+
+function isHarmlessAppPasswordListLine(line: string): boolean {
+  const start = listLineStart.exec(line);
+  if (!start) return false;
+  const items = line.slice(start[0].length).trim().replace(/\s*[.!]$/u, '').split(/\s*[,;]\s*/u);
+  const terms = items.flatMap((item, index) => termItem.test(item) ? [index] : []);
+  if (terms.length !== 1) return false;
+  const at = terms[0]!;
+  return items.every((item, index) => {
+    if (index === at) return true;
+    const words = item.split(/\s+/u).filter(Boolean);
+    if (!words.length || !words.every(word => plainListWord.test(word) || pathSpan.test(word))) return false;
+    // Right after the term, one bare word could be the value itself; one path or file name cannot.
+    return index !== at + 1 || words.length >= 2 || pathSpan.test(words[0]!);
+  });
+}
+
+/** Four groups of four letters or digits, the shape Apple and Google give app passwords. */
+const spacedGroups = /(?<![\p{L}\p{N}])[\p{L}\p{N}]{4}(?:[ \t]+[\p{L}\p{N}]{4}){3}(?![\p{L}\p{N}])/u;
+const joinedGroups = /(?<![\p{L}\p{N}])[\p{L}\p{N}]{4}(?:[ \t]*[.\-_·][ \t]*[\p{L}\p{N}]{4}){3}(?![\p{L}\p{N}])/u;
+/**
+ * A line that is only four space-separated groups of four characters, after an optional list or task marker, number
+ * or short label and colon: a stand-alone app password anywhere in a note with an exempt line. It is tested on the
+ * line with its structural Markdown (see `withoutMarkdownStructure`) taken out.
+ */
+const standaloneSpacedGroups = new RegExp(
+  String.raw`^[ \t]*(?:[-*+][ \t]+(?:\[[ xX]\][ \t]+)?|\d{1,4}[.)][ \t]+)?(?:[\p{L}\p{M}\p{N} ]{1,24}:[ \t]*)?[\p{L}\p{N}]{4}(?:[ \t]+[\p{L}\p{N}]{4}){3}[ \t]*[.!]?[ \t]*$`,
+  'u',
+);
+/**
+ * One line without the Markdown that only shapes it: block quote and heading markers at the start, and emphasis,
+ * strike and code marks anywhere, so "**84.** abcd efgh…", "**Mail:** …" or "> `…`" read as their words.
+ */
+function withoutMarkdownStructure(line: string): string {
+  return line.replace(/^[ \t]*(?:>[ \t]*)+/u, '').replace(/^[ \t]*#{1,6}[ \t]+/u, '').replace(/[*_`~]+/gu, ' ');
+}
+function standaloneGroupsLine(line: string): boolean {
+  const plain = withoutMarkdownStructure(line);
+  return spacedGroups.test(plain) && standaloneSpacedGroups.test(plain);
+}
+/** A line that is only an Obsidian or Markdown embed. */
+const embedLine = /^\s*(?:!\[\[[^\]\n]*\]\]|!\[[^\]\n]*\]\([^)\n]*\))\s*$/u;
+/** A line that is one token and not a Markdown embed, link or heading: possibly a bare value. */
+const bareTokenLine = (line: string) => /^\s*\S+\s*$/u.test(line) && !/^\s*(?:!?\[\[|!?\[|#)/u.test(line);
+/**
+ * Words the shared marker does not name, refused in owner Notes too: Danish words for a password or PIN code, and a
+ * PIN stated with a value ("PIN: 4821", "the PIN is 4821", "PIN-koden er 4821").
+ */
+const noteOnlyCredentialPattern = /(?:^|[^\p{L}])(?:adgangskode(?:n|r|rne)?|kodeord(?:et|ene)?|pin[\s-]?kode(?:n|r|rne)?)(?![\p{L}])|(?:^|[^\p{L}])pin(?:[\s-]?(?:code|kode)n?)?(?:\s*[:=]|\s+(?:is|er)\s)\s*\S/iu;
+
+/**
+ * Whether owner-written Notes text must be refused as a credential. It is `hasCredentialMarker` on the whole note,
+ * except that harmless app password setup lines (see above) are left out. Every other line, and any value near an
+ * exempt line, is checked as before; the Danish password words and a stated PIN are refused too.
+ */
+export function ownerNoteHasCredential(value: string): boolean {
+  if (secretValuePattern.test(value)) return true;
+  const lines = value.normalize('NFKC').split(/\r?\n/u);
+  const checked: string[] = [];
+  let exemptions = 0;
+  for (const [index, line] of lines.entries()) {
+    const reminder = harmlessAppPasswordSetupLine.test(line);
+    if ((!reminder && !isHarmlessAppPasswordListLine(line)) || spacedGroups.test(line)) {
+      checked.push(line);
+      continue;
+    }
+    // The next line with words in it: blank lines and photo or file embeds are skipped.
+    let next = '';
+    for (let at = index + 1; at < lines.length; at += 1) {
+      const candidate = lines[at]!;
+      if (candidate.trim() !== '' && !embedLine.test(candidate)) {
+        next = candidate;
+        break;
+      }
+    }
+    const plainNext = withoutMarkdownStructure(next);
+    if (spacedGroups.test(plainNext) || joinedGroups.test(next) || bareTokenLine(next) ||
+        (!/^\s*#/u.test(next) && bareTokenLine(plainNext))) {
+      checked.push(line);
+      continue;
+    }
+    exemptions += 1;
+    // A reminder line is left out whole; a list line keeps every item but the term.
+    if (!reminder) checked.push(line.replace(termAnywhere, ' '));
+  }
+  if (exemptions > 0 && lines.some(line =>
+    joinedGroups.test(line) || standaloneGroupsLine(line))) return true;
+  const rest = checked.join('\n');
+  return hasCredentialMarker(rest) || noteOnlyCredentialPattern.test(rest);
+}
+
 export function normalizeMemoryCategory(value: unknown): string | undefined {
   if (typeof value !== 'string' || value.length > 80) return undefined;
   return value.trim().normalize('NFC') || undefined;

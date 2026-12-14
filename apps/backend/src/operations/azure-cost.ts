@@ -154,41 +154,101 @@ export async function readCappedJson(response: Response, maxBytes = maxResponseB
 
 const costAccessReason = 'Jarvis’s Azure identity may not read cost data here (it needs the Cost Management Reader role).';
 
-async function refuseUnreadable(response: Response, forbidden: string, missing: string) {
+/**
+ * Which step of a Usage read failed, as a fixed code for the log (#2546). Never Azure's text, an amount, a currency or
+ * an identifier. `token`: no identity token. `budget_*`: reading or understanding the budget resource. `cost_*`: a cost
+ * query, its answer, too many pages or a missing column. `unexpected_*`: a cost row whose usage date is outside the
+ * period, whose currency differs or is missing, or whose amount is not a number.
+ */
+export const azureUsageFailures = [
+  'token', 'budget_read', 'budget_response', 'budget_unsupported',
+  'cost_query', 'cost_response', 'cost_paged', 'cost_columns',
+  'unexpected_date', 'unexpected_currency', 'unexpected_amount',
+] as const;
+export type AzureUsageFailure = typeof azureUsageFailures[number];
+
+/** A failed Usage read. An HTTP refusal carries kind `http`, its status and, for a 429, how long Azure asked us to wait. */
+export class AzureUsageError extends Error {
+  readonly reason: AzureUsageFailure;
+  readonly kind: 'http' | 'auth' | 'transport' | 'protocol';
+  readonly statusCode?: number;
+  readonly retryAfterMs?: number;
+
+  constructor(reason: AzureUsageFailure, options: {
+    kind?: 'auth' | 'transport' | 'protocol'; statusCode?: number; retryAfterMs?: number; cause?: unknown;
+  } = {}) {
+    super('Azure usage read failed: ' + reason, options.cause === undefined ? undefined : { cause: options.cause });
+    this.name = 'AzureUsageError';
+    this.reason = reason;
+    this.kind = options.statusCode !== undefined ? 'http' : options.kind ?? 'protocol';
+    if (options.statusCode !== undefined) this.statusCode = options.statusCode;
+    if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
+  }
+}
+
+/**
+ * How long Azure asked us to wait, in seconds: Cost Management names its limits per QPU, entity, tenant or client,
+ * other Azure APIs use `Retry-After`. Only a plain number is read.
+ */
+export function azureRetryAfterMs(response: Response): number | undefined {
+  for (const name of [
+    'x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after', 'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after',
+    'x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after', 'x-ms-ratelimit-microsoft.costmanagement-client-retry-after',
+    'retry-after',
+  ]) {
+    const value = response.headers.get(name)?.trim();
+    if (value && /^\d+(\.\d+)?$/u.test(value)) return Math.ceil(Number(value) * 1000);
+  }
+  return undefined;
+}
+
+async function refuseUnreadable(response: Response, forbidden: string, missing: string, step: 'budget_read' | 'cost_query') {
   if (response.ok && !response.redirected) return;
   await response.body?.cancel().catch(() => undefined);
   if (response.status === 401 || response.status === 403) throw new UsageNotConnected(forbidden);
   if (response.status === 404) throw new UsageNotConnected(missing);
-  throw new Error('Azure request failed: ' + response.status);
+  const wait = response.status === 429 ? azureRetryAfterMs(response) : undefined;
+  throw new AzureUsageError(step, { statusCode: response.status, ...(wait === undefined ? {} : { retryAfterMs: wait }) });
+}
+
+/** Runs one Azure call; a transport failure becomes a step code, while cancellation and our own errors pass through. */
+async function azureStep<T>(step: AzureUsageFailure, kind: 'auth' | 'transport' | 'protocol', signal: AbortSignal,
+  work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (signal.aborted || error instanceof AzureUsageError || error instanceof UsageNotConnected) throw error;
+    throw new AzureUsageError(step, { kind, cause: error });
+  }
 }
 
 interface CostRow { day: string | null; key: string; cost: number; currency: string; status?: string }
 
 function usageDay(value: unknown): string {
-  if (!Number.isInteger(value)) throw new Error('Unexpected usage date');
+  if (!Number.isInteger(value)) throw new AzureUsageError('unexpected_date');
   const text = String(value);
   const day = `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}`;
-  if (text.length !== 8 || new Date(day + 'T00:00:00Z').toISOString().slice(0, 10) !== day) throw new Error('Unexpected usage date');
+  if (text.length !== 8 || Number.isNaN(Date.parse(day + 'T00:00:00Z')) ||
+      new Date(day + 'T00:00:00Z').toISOString().slice(0, 10) !== day) throw new AzureUsageError('unexpected_date');
   return day;
 }
 
 function costRows(result: unknown, from: string, to: string, dimension?: string): { rows: CostRow[]; nextLink: string | null } {
   const data = object(result) ? result.properties : null;
-  if (!object(data) || !Array.isArray(data.rows) || !Array.isArray(data.columns)) throw new Error('Incomplete cost response');
+  if (!object(data) || !Array.isArray(data.rows) || !Array.isArray(data.columns)) throw new AzureUsageError('cost_response');
   const names = data.columns.map(column => object(column) && typeof column.name === 'string' ? column.name.toLowerCase() : '');
   const cost = names.findIndex(name => costColumn.test(name));
   const currency = names.indexOf('currency');
   const date = names.indexOf('usagedate');
   const group = dimension ? names.indexOf(dimension.toLowerCase()) : -1;
   const status = names.indexOf('coststatus');
-  if (cost < 0 || currency < 0 || (dimension && group < 0)) throw new Error('Missing cost columns');
+  if (cost < 0 || currency < 0 || (dimension && group < 0)) throw new AzureUsageError('cost_columns');
   const rows = data.rows.map((row): CostRow => {
-    if (!Array.isArray(row) || typeof row[cost] !== 'number' || !Number.isFinite(row[cost]) ||
-        typeof row[currency] !== 'string' || !/^[A-Z]{3}$/u.test(row[currency])) {
-      throw new Error('Missing cost amount or currency');
-    }
+    if (!Array.isArray(row)) throw new AzureUsageError('cost_response');
+    if (typeof row[cost] !== 'number' || !Number.isFinite(row[cost])) throw new AzureUsageError('unexpected_amount');
+    if (typeof row[currency] !== 'string' || !/^[A-Z]{3}$/u.test(row[currency])) throw new AzureUsageError('unexpected_currency');
     const day = date < 0 ? null : usageDay(row[date]);
-    if (day !== null && (day < from || day > to)) throw new Error('Cost row outside the period');
+    if (day !== null && (day < from || day > to)) throw new AzureUsageError('unexpected_date');
     const key = group < 0 ? '' : row[group] == null ? '' : String(row[group]);
     return { day, key, cost: micro(row[cost]), currency: row[currency], ...(status < 0 ? {} : { status: String(row[status]) }) };
   });
@@ -198,7 +258,7 @@ function costRows(result: unknown, from: string, to: string, dimension?: string)
 
 function singleCurrency(rows: readonly CostRow[]): string | null {
   const currencies = new Set(rows.map(row => row.currency));
-  if (currencies.size > 1) throw new Error('Azure returned more than one currency');
+  if (currencies.size > 1) throw new AzureUsageError('unexpected_currency');
   return currencies.values().next().value ?? null;
 }
 
@@ -209,25 +269,28 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
   }
 
   async function token(signal: AbortSignal) {
-    const value = await options.getToken(signal);
-    if (!value.trim() || /[\r\n]/u.test(value)) throw new Error('Azure identity token unavailable');
+    const value = await azureStep('token', 'auth', signal, () => options.getToken(signal));
+    if (!value.trim() || /[\r\n]/u.test(value)) throw new AzureUsageError('token', { kind: 'auth' });
     return value;
   }
 
   async function readCost(scope: string, from: string, to: string, accessToken: string, signal: AbortSignal,
     granularity: 'None' | 'Daily', dimension?: string, filter?: Record<string, unknown>) {
     const body = actualCostBody(from + 'T00:00:00Z', to + 'T23:59:59Z', granularity, filter, dimension);
-    let response = await fetcher(costApi + scope + '/providers/Microsoft.CostManagement/query?api-version=' + costApiVersion,
-      costRequest(accessToken, signal, body));
+    let response = await azureStep('cost_query', 'transport', signal, () => fetcher(
+      costApi + scope + '/providers/Microsoft.CostManagement/query?api-version=' + costApiVersion,
+      costRequest(accessToken, signal, body)));
     const rows: CostRow[] = [];
     for (let page = 1; ; page += 1) {
       if (response.status === 204) return rows;
-      await refuseUnreadable(response, costAccessReason, 'Azure did not find the billing resource group.');
-      const result = costRows(await readCappedJson(response), from, to, dimension);
+      await refuseUnreadable(response, costAccessReason, 'Azure did not find the billing resource group.', 'cost_query');
+      const answer = response;
+      const result = costRows(await azureStep('cost_response', 'protocol', signal, () => readCappedJson(answer)), from, to, dimension);
       rows.push(...result.rows);
       if (!result.nextLink) return rows;
-      if (page >= maxPages || !result.nextLink.startsWith(costApi + '/')) throw new Error('Too many cost pages');
-      response = await fetcher(result.nextLink, costRequest(accessToken, signal, body));
+      if (page >= maxPages || !result.nextLink.startsWith(costApi + '/')) throw new AzureUsageError('cost_paged');
+      const next = result.nextLink;
+      response = await azureStep('cost_query', 'transport', signal, () => fetcher(next, costRequest(accessToken, signal, body)));
     }
   }
 
@@ -245,7 +308,7 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       const accessToken = await token(signal);
       // One at a time: Cost Management limits queries per scope, and the cache already makes refreshes rare.
       const current = await readCost(options.billScope, days.from, days.to, accessToken, signal, 'Daily', dimension);
-      if (current.some(row => row.day === null)) throw new Error('Daily cost rows without a usage date');
+      if (current.some(row => row.day === null)) throw new AzureUsageError('cost_columns');
       const previous = await readCost(options.billScope, days.previous.from, days.previous.to, accessToken, signal, 'None', dimension);
       const currency = singleCurrency([...current, ...previous]);
       // ResourceId casing varies between rows; meters and services keep theirs.
@@ -305,20 +368,20 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       const accessToken = await token(signal);
       const url = new URL(costApi + resourceId);
       url.searchParams.set('api-version', budgetApiVersion);
-      const response = await fetcher(url, {
+      const response = await azureStep('budget_read', 'transport', signal, () => fetcher(url, {
         headers: { Authorization: 'Bearer ' + accessToken, Accept: 'application/json' }, redirect: 'error', signal,
-      });
+      }));
       await refuseUnreadable(response,
         'Jarvis’s Azure identity may not read the budget (it needs Microsoft.Consumption/budgets/read, part of Cost Management Reader).',
-        'The monthly budget does not exist in Azure.');
-      const result = await readCappedJson(response, 256 * 1024);
+        'The monthly budget does not exist in Azure.', 'budget_read');
+      const result = await azureStep('budget_response', 'protocol', signal, () => readCappedJson(response, 256 * 1024));
       const properties = object(result) && object(result.properties) ? result.properties : null;
       const currency = properties && object(properties.currentSpend) ? properties.currentSpend.unit : undefined;
       const amount = properties?.amount;
       if (!properties || properties.timeGrain !== 'Monthly' || properties.category !== 'Cost' ||
           typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0 ||
           typeof currency !== 'string' || !/^[A-Z]{3}$/u.test(currency)) {
-        throw new Error('Unsupported Azure budget');
+        throw new AzureUsageError('budget_unsupported');
       }
       const today = localDay(now, options.timeZone);
       const from = today.slice(0, 7) + '-01';
@@ -337,7 +400,8 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
       const filter = object(properties.filter) ? properties.filter : undefined;
       const scope = resourceId.slice(0, resourceId.toLowerCase().indexOf('/providers/'));
       const actual = await readCost(scope, from, today, accessToken, signal, 'Daily', undefined, filter);
-      if (actual.some(row => row.currency !== currency || row.day === null)) throw new Error('Unexpected month-to-date cost rows');
+      if (actual.some(row => row.day === null)) throw new AzureUsageError('cost_columns');
+      if (actual.some(row => row.currency !== currency)) throw new AzureUsageError('unexpected_currency');
       const spentByDay = new Map<string, number>();
       for (const row of actual) spentByDay.set(row.day!, (spentByDay.get(row.day!) ?? 0) + row.cost);
       const billedThrough = [...spentByDay.keys()].sort().at(-1) ?? null;
@@ -387,11 +451,11 @@ export function createAzureCostReader(options: AzureCostReaderOptions): AzureCos
     if (response.status === 204) return byDay;
     await refuseUnreadable(response,
       'Jarvis’s Azure identity may not read the cost forecast (it needs Microsoft.CostManagement/forecast/action, part of Cost Management Reader).',
-      'Azure has no forecast for this scope.');
+      'Azure has no forecast for this scope.', 'cost_query');
     const { rows, nextLink } = costRows(await readCappedJson(response), from, to);
-    if (nextLink) throw new Error('Paged forecast');
+    if (nextLink) throw new AzureUsageError('cost_paged');
     for (const row of rows) {
-      if (row.currency !== currency) throw new Error('Forecast currency differs from the budget');
+      if (row.currency !== currency) throw new AzureUsageError('unexpected_currency');
       if (row.day === null || (row.status !== undefined && row.status.toLowerCase() !== 'forecast')) continue;
       byDay.set(row.day, (byDay.get(row.day) ?? 0) + row.cost);
     }

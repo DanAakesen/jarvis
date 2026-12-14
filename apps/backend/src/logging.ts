@@ -9,9 +9,11 @@ import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagno
 import { brainGatewayStages, brainLogReasons, brainTickOutcomes, isBrainFailureDetail, reflectionFailureReasons, vaultMapOutcomes, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
-import { tiboCheckpointCauses, tiboStreamStates } from './proactive/tibo-reset-stream.js';
+import { tiboCheckpointCauses, tiboRejectionKeys, tiboStreamStates } from './proactive/tibo-reset-stream.js';
 import { outreachRefusalCodes } from './proactive/events/event-queue.js';
 import { budgetCheckFailures, budgetCheckOutcomes } from './operations/budget-alert.js';
+import { azureUsageFailures, azureUsagePeriods } from './operations/azure-cost.js';
+import { foundryJsonCompletionFailureReasons } from './core/approval-interpreter-foundry.js';
 
 // This is the external export boundary, replaced by an offline sink in tests.
 export interface TelemetrySink {
@@ -37,7 +39,7 @@ const failureEvents = new Set([
   'daily.mcp_operation_failed', 'daily.mcp_audit_failed', 'tool.audit_failed',
   'sandbox_heartbeat.poll_failed', 'sandbox_heartbeat.configuration_missing', 'factory_worker.mailbox_failed',
   'budget_alert.check_failed', 'task_event_archive.failed', 'project_policy.confirmation_failed',
-  'project_policy.recheck_failed',
+  'project_policy.recheck_failed', 'usage.billing_refresh_failed',
   'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
   'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
   'google.calendar_batch_item_failed',
@@ -119,12 +121,12 @@ const events = new Set([
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
-  'pc_act.step', 'browser_do.verification_failed',
-  'reflex.decision',
+  'pc_act.step', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
+  'browser_do.fast_open', 'reflex.decision', 'windows_browser.operation', 'voice.windows_context',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
-  'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'pi.turn', 'pi.budget_unreadable',
+  'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
   'pi.unbacked_action_claim',
@@ -140,6 +142,7 @@ const events = new Set([
   'voice.activity_published',
   'credentials.codex_renewal', 'dispatcher.start_failed',
   'tool.invalid_arguments', 'tool.execution_failed', 'decision.provider_unavailable', 'approval.interpreted',
+  'foundry.json_completion_failed',
   'factory.issue_create_outcome_uncertain',
   'factory.board_phase', 'factory.board_read_timing', 'factory.board_invalidated',
   'system.smoke_check',
@@ -171,6 +174,13 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
     (typeof value === 'string' && categories.has(key))));
 }
+
+/** How a Windows internal-browser frame ended: sent or not, a receipt, its fixed not-performed reason, or no receipt. */
+const windowsBrowserOutcomes = new Set([
+  'ok', 'failed', 'unsent', 'timeout', 'cancelled', 'revoked', 'disconnected',
+  'sharing_ended', 'widget_mode', 'tab_limit', 'pane_unavailable', 'tab_unavailable', 'invalid_address',
+  'action_unavailable', 'tab_exists', 'page_changed', 'confirmation_required', 'covered', 'blocked',
+]);
 
 /** Tries one budget check run used (#2518); the monitor stops at four. */
 const budgetCheckAttempts = (value: unknown) => Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 10;
@@ -204,7 +214,7 @@ const reconciliationDecisions = new Set([
   'Ready', 'Running', 'PauseRequested', 'Paused', 'NeedsAttention', 'Done', 'Cancelled',
 ]);
 const chatLatencyPhases = new Set([
-  'reflex_targets', 'jev', 'agent_first_byte', 'turn_first_token', 'turn_complete',
+  'reflex_targets', 'jev', 'reflex_action', 'agent_first_byte', 'turn_first_token', 'turn_complete',
   'chat_history_verification', 'chat_context', 'tool_catalogue', 'settings',
   'turn_context', 'prompt_build', 'model_coordination', 'model_request', 'model_first_delta',
   'model_to_first_delta', 'agent_pre_model', 'agent_first_delta', 'agent_auth', 'session_start',
@@ -215,7 +225,7 @@ const reflexReasons = new Set([
   'low_confidence', 'confirmation_required', 'no_target', 'unsafe_target', 'unauthorized',
   'audit_unavailable', 'invalid_arguments', 'execution_failed', 'refused', 'error',
   'already_executed', 'shared_context_required', 'billing', 'auth', 'rate_limited', 'timeout',
-  'invalid_answer', 'network_error',
+  'invalid_answer', 'network_error', 'partial_request',
 ]);
 const visualPathReasons = new Set([
   'image_attached', 'image_request_accepted', 'image_context_limit',
@@ -236,6 +246,7 @@ const boardInvalidationOrigins = new Set(['task_event', 'github_webhook']);
 const approvalFamilies = new Set(['calendar', 'mail', 'factory', 'github', 'vault_export']);
 const approvalVerdicts = new Set(['approve', 'decline', 'neither']);
 const approvalPaths = new Set(['fast', 'model', 'failed']);
+const foundryJsonCompletionReasons = new Set<string>(foundryJsonCompletionFailureReasons);
 /** Why a PI turn failed, in our own words: the only vocabulary `pi.stream_failed` and `pi.stream_retry` may carry as a reason. */
 const piStreamReasons = new Set([
   'foundry_response_failed', 'stream_ended_without_completed', 'stream_broke', 'approval_or_function_call_item',
@@ -320,6 +331,23 @@ function safeBoardDuration(value: unknown): value is number {
 }
 
 function safeFields(input: Record<string, unknown>, historical = false): Record<string, unknown> {
+  // One Windows internal-browser frame (#2553): its fixed kind, how it ended and how long it took, so a receipt that never
+  // came (timeout) is told apart from a refusal; never its tab, address, grant or page.
+  if (input.msg === 'windows_browser.operation') {
+    const fields: Record<string, unknown> = {};
+    if (['open', 'inspect', 'act'].includes(String(input.kind))) fields.kind = input.kind;
+    if (typeof input.outcome === 'string' && windowsBrowserOutcomes.has(input.outcome)) fields.outcome = input.outcome;
+    if (Number.isSafeInteger(input.ms) && Number(input.ms) >= 0 && Number(input.ms) <= 600_000) fields.ms = input.ms;
+    return fields;
+  }
+  // A later Windows Voice context (#2553): only whether it was applied and why not; never the tab, origin or grant.
+  if (input.msg === 'voice.windows_context') {
+    const fields: Record<string, unknown> = {};
+    if (safeRequestId(input.reqId)) fields.reqId = input.reqId;
+    if (['shared', 'unshared', 'unbound', 'stale', 'refused'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    if (input.language === 'en' || input.language === 'da') fields.language = input.language;
+    return fields;
+  }
   if (input.msg === 'reply_notification.delivery_outcome') {
     const fields: Record<string, unknown> = {};
     if (['accepted', 'retry', 'failed', 'expired', 'invalid_token'].includes(String(input.outcome))) {
@@ -515,6 +543,16 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.path === 'string' && approvalPaths.has(input.path)) fields.path = input.path;
     return fields;
   }
+  if (input.msg === 'foundry.json_completion_failed') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.reason === 'string' && foundryJsonCompletionReasons.has(input.reason)) fields.reason = input.reason;
+    if (typeof input.statusCode === 'number' && Number.isInteger(input.statusCode) &&
+        input.statusCode >= 100 && input.statusCode <= 599) fields.statusCode = input.statusCode;
+    if (typeof input.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(input.model)) {
+      fields.model = input.model;
+    }
+    return fields;
+  }
   if (input.msg === 'tool.invalid_arguments') {
     const fields: Record<string, unknown> = {};
     if (typeof input.tool === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(input.tool)) fields.tool = input.tool;
@@ -644,7 +682,11 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.cause === 'string' && streamCheckpointCauses.has(input.cause)) fields.cause = input.cause;
       Object.assign(fields, sqlErrorLogFields(input));
     }
-    for (const key of ['httpStatus', 'limit', 'remaining', 'reset', 'retryAfterMs', 'delayMs', 'gapMs', 'queries', 'returned', 'processed', 'matched']) {
+    // Counts only (#2527): `stream_counts` and `closed` say what one connection received, line by line, never which post or rule,
+    // which validated field a rejected post failed, by its fixed count name only, and how many posts fell back to ordinary text.
+    for (const key of ['httpStatus', 'limit', 'remaining', 'reset', 'retryAfterMs', 'delayMs', 'gapMs', 'queries', 'returned', 'processed', 'matched',
+      'rejected', 'dropped', 'openMs', 'keepalives', 'lines', 'unreadable', 'ignored', 'unknownRules', 'unmatched', 'duplicates', 'eligible', 'filtered',
+      'noteFallback', ...tiboRejectionKeys]) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value;
     }
@@ -924,6 +966,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (input.msg === 'budget_alert.check_failed' && typeof input.reason === 'string' &&
         (budgetCheckFailures as readonly string[]).includes(input.reason)) fields.reason = input.reason;
     if (input.msg === 'budget_alert.check_failed' && budgetCheckAttempts(input.attempts)) fields.attempts = input.attempts;
+    if (input.msg === 'usage.billing_refresh_failed') {
+      // Which Usage part failed, the period, the Azure step (#2546) and whether the owner still saw the last answer.
+      if (['bill', 'budget', 'github'].includes(String(input.part))) fields.part = input.part;
+      if ((azureUsagePeriods as readonly unknown[]).includes(input.period)) fields.period = input.period;
+      if ((azureUsageFailures as readonly unknown[]).includes(input.reason)) fields.reason = input.reason;
+      if (input.served === 'stale' || input.served === 'none') fields.served = input.served;
+    }
     if (input.msg === 'request.failed' && typeof input.route === 'string' &&
         /^\/[\w/:-]{0,100}$/u.test(input.route)) fields.route = input.route;
     return fields;
@@ -938,8 +987,12 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['action', 'question', 'other'].includes(String(input.intent))) fields.intent = input.intent;
     if (['jev', 'microsoft'].includes(String(input.provider))) fields.provider = input.provider;
     if (['<0.5', '0.5–0.8', '>0.8'].includes(String(input.confidence))) fields.confidence = input.confidence;
-    for (const key of ['addressed', 'completeCommand', 'executed']) {
+    for (const key of ['addressed', 'completeCommand', 'executed', 'replyReady']) {
       if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
+    for (const key of ['decisionMs', 'actionMs']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600_000) fields[key] = value;
     }
     if (typeof input.tool === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(input.tool)) fields.tool = input.tool;
     if (typeof input.reason === 'string' &&
@@ -1057,6 +1110,23 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       .includes(String(input.action))) fields.action = input.action;
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
   }
+  if (input.msg === 'browser_do.opened_unverified' || input.msg === 'browser_do.open_receipt') {
+    if (input.msg === 'browser_do.opened_unverified' &&
+        (input.reason === 'decision_unavailable' || input.reason === 'fast_path_stopped')) {
+      fields.reason = input.reason;
+    }
+    if (input.msg === 'browser_do.open_receipt' && ['unconfirmed', 'mismatched'].includes(String(input.receipt))) {
+      fields.receipt = input.receipt;
+    }
+    if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
+  }
+  if (input.msg === 'browser_do.fast_open') {
+    if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
+    for (const key of ['openMs', 'readMs']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600_000) fields[key] = value;
+    }
+  }
   if (input.msg === 'browser_do.verification_failed') {
     if (typeof input.reason === 'string' && browserVerificationReasons.has(input.reason)) fields.reason = input.reason;
     if (Number.isInteger(input.statusCode) && Number(input.statusCode) >= 100 && Number(input.statusCode) <= 599) {
@@ -1079,7 +1149,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
   }
-  if (input.msg === 'pi.turn' || input.msg === 'voice.pi_turn') {
+  if (input.msg === 'pi.turn' || input.msg === 'voice.pi_turn' || input.msg === 'voice.fast_path_turn' ||
+      input.msg === 'chat.fast_path_turn') {
     if (input.channel === 'chat' || input.channel === 'voice') fields.channel = input.channel;
     if (['ok', 'failed', 'cancelled', 'timeout', 'superseded'].includes(String(input.outcome))) fields.outcome = input.outcome;
     if (typeof input.estimated === 'boolean') fields.estimated = input.estimated;

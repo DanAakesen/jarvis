@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
+import { AzureUsageError, type AzureCostReader } from '../operations/azure-cost.js';
+import type { GitHubBillingReader } from '../operations/github-billing.js';
 import { createUsageCache, UsageNotConnected } from '../operations/usage-cache.js';
-import { registerUsageBillingRoutes } from './usage-billing.js';
+import { createUsageBilling, registerUsageBillingRoutes } from './usage-billing.js';
 
 const minute = 60_000;
 
@@ -44,6 +46,33 @@ describe('Usage billing cache', () => {
     release();
     expect((await Promise.all(reads))[1]).toMatchObject({ status: 'not_connected', reason: 'Needs a role.' });
     expect(await usage.read('c', vi.fn().mockRejectedValue(new Error('500')))).toMatchObject({ status: 'unavailable', reason: 'Not answering.' });
+  });
+
+  it('keeps the budget when Azure throttles the bill, says so, and asks again only after Azure\'s wait (#2546)', async () => {
+    let now = Date.parse('2026-12-13T18:00:00Z');
+    const failures: unknown[][] = [];
+    const bill = vi.fn<AzureCostReader['bill']>()
+      .mockRejectedValueOnce(new AzureUsageError('cost_query', { statusCode: 429, retryAfterMs: 10 * minute }))
+      .mockResolvedValue({ total: 1 } as Awaited<ReturnType<AzureCostReader['bill']>>);
+    const budget = vi.fn<AzureCostReader['budget']>().mockResolvedValue({ spent: 2 } as Awaited<ReturnType<AzureCostReader['budget']>>);
+    const usage = createUsageBilling({
+      azure: { bill, budget }, github: {} as GitHubBillingReader, timeZone: 'Europe/Copenhagen',
+      now: () => new Date(now), onRefreshFailed: (...args) => failures.push(args),
+    });
+    try {
+      const first = await usage.azure('30d', 'service');
+      expect(first.bill).toMatchObject({ status: 'unavailable', reason: expect.stringContaining('limiting cost queries') });
+      expect(first.budget).toMatchObject({ status: 'ok', spent: 2 });
+      expect(failures).toEqual([['bill:30d:service:2026-12-13', expect.any(AzureUsageError), 'none']]);
+      now += 6 * minute;
+      expect((await usage.azure('30d', 'service')).bill).toMatchObject({ status: 'unavailable' });
+      expect(bill).toHaveBeenCalledOnce();
+      now += 5 * minute;
+      expect((await usage.azure('30d', 'service')).bill).toMatchObject({ status: 'ok', total: 1, stale: false });
+      expect(budget).toHaveBeenCalledOnce();
+    } finally {
+      await usage.close();
+    }
   });
 
   it('aborts a refresh at its time limit', async () => {

@@ -50,6 +50,10 @@ export interface ConversationAgentInput {
   /** True only when a typed Windows Chat turn has an explicitly shared embedded browser tab; never carries the grant. */
   readonly windowsTabShared?: boolean;
   readonly windowsSurface?: import('./windows-origin.js').WindowsSurface;
+  /** Trusted note: the Decision fast path already acted on this message before the turn started (see core/reflex.ts). */
+  readonly fastPathNote?: string;
+  /** Trusted note: the screen the originating Windows app shows and the select controls it lists (WorkspaceCommandBroker.windowsScreen). */
+  readonly windowsScreen?: string;
   readonly smoke?: boolean;
   readonly smokeHistory?: readonly { readonly role: 'user' | 'assistant'; readonly text: string }[];
   readonly smokeApproval?: boolean;

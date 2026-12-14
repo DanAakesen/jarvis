@@ -42,18 +42,20 @@ export interface HealthViewOptions {
 }
 
 export interface HealthViewReceipt {
-  readonly renderer: 'table' | 'chart' | 'detail' | 'text';
+  /** `none`: nothing was put on screen; the tool returns `answer` for the model to say or write. */
+  readonly renderer: 'table' | 'chart' | 'detail' | 'none';
   readonly rowsShown: number;
   readonly rowsReturned: number;
   readonly partial: boolean;
   readonly notes: readonly string[];
 }
 
-export interface HealthViewBuild {
-  readonly viewId: string;
-  readonly view: GeneratedView;
-  readonly receipt: HealthViewReceipt;
-}
+/**
+ * A view to show, or for an empty or unmatched read the plain answer instead: a sentence is spoken or written in the reply,
+ * never put in a window, so the model keeps the "no records" fact even where a client would refuse a text panel.
+ */
+export type HealthViewBuild = { readonly viewId: string; readonly receipt: HealthViewReceipt } &
+  ({ readonly view: GeneratedView; readonly answer?: undefined } | { readonly view?: undefined; readonly answer: string });
 
 // The contract caps a view at 256 KiB and its provenance text at a few hundred characters; stay clear of both.
 const viewByteBudget = 240 * 1024;
@@ -203,8 +205,6 @@ const make = {
     ({ version: 1, title, renderer: 'chart', source, data: { kind: 'bar', series } }),
   detail: (title: string, source: GeneratedViewSource, fields: { label: string; value: string }[]): GeneratedView =>
     ({ version: 1, title, renderer: 'detail', source, data: { fields } }),
-  text: (title: string, source: GeneratedViewSource, content: string): GeneratedView =>
-    ({ version: 1, title, renderer: 'text', source, data: { format: 'plain', content } }),
 };
 
 const receipt = (renderer: HealthViewReceipt['renderer'], shown: number, returned: number, partial: boolean, notes: readonly string[]): HealthViewReceipt =>
@@ -422,14 +422,11 @@ function emptyView(source: TabularSource, result: HealthQueryResult, options: He
   const hasMore = result.coverage.hasMore;
   return {
     viewId: viewIdFor(source, 'table', options),
-    view: make.text(
-      titleFor(selected ?? meta.label, result),
-      sourceFor(result, hasMore, [scopeSentence(result), selected ? `${selected} was selected before the page limit.` : 'No rows were returned.', ...(hasMore ? [moreSentence] : [])]),
-      selected
-        ? `No ${selected} measurement rows were returned${where}. That does not show the source is empty: completeness is not established. ${readSentence(result.freshness.observedAt)}`
-        : `No ${meta.noun} records were returned${where}. That does not show the source is empty: completeness is not established. ${readSentence(result.freshness.observedAt)}`,
-    ),
-    receipt: receipt('text', 0, 0, hasMore, hasMore ? [moreSentence] : []),
+    answer: (selected
+      ? `No ${selected} measurement rows were returned${where}. That does not show the source is empty: completeness is not established. ${readSentence(result.freshness.observedAt)}`
+      : `No ${meta.noun} records were returned${where}. That does not show the source is empty: completeness is not established. ${readSentence(result.freshness.observedAt)}`) +
+      (hasMore ? ` ${moreSentence}` : ''),
+    receipt: receipt('none', 0, 0, hasMore, hasMore ? [moreSentence] : []),
   };
 }
 
@@ -443,12 +440,8 @@ function syncView(result: HealthQueryResult, options: HealthViewOptions): Health
   if (!item) {
     return {
       viewId,
-      view: make.text(
-        'Sync evidence',
-        source,
-        `No sync evidence was returned. That does not show nothing was synced: completeness is not established. ${readSentence(result.freshness.observedAt)}`,
-      ),
-      receipt: receipt('text', 0, 0, false, []),
+      answer: `No sync evidence was returned. That does not show nothing was synced: completeness is not established. ${readSentence(result.freshness.observedAt)}`,
+      receipt: receipt('none', 0, 0, false, []),
     };
   }
   const record = (value: HealthJson | undefined): Row | null =>
@@ -494,19 +487,15 @@ export function buildHealthView(result: HealthQueryResult, options: HealthViewOp
 
   if (wanted && matching.length === 0) {
     const names = [...new Set(result.items.map((row) => row.metric_name).filter(present))].map(readable).sort();
-    // A text view prints no footnote, so the read time and the disclosure have to live in the text itself.
+    // Nothing is shown, so the read time and the disclosure travel in the answer itself.
     const content = `None of the ${count(returned, 'row')} on this page is ${wanted}. ` +
       `Measurements on this page: ${names.length ? listed(names) : 'none with a name'}.` +
       (hasMore ? ' More records are available beyond this page, so it may appear on another page.' : '') +
       ` ${readSentence(result.freshness.observedAt)} ${notEstablishedSentence}`;
     return {
       viewId: viewIdFor(sourceId, 'table', options),
-      view: make.text(
-        titleFor(wanted, result),
-        sourceFor(result, hasMore, [scope, `0 of ${count(returned, 'row')} match.`, ...moreNote]),
-        content,
-      ),
-      receipt: receipt('text', 0, returned, hasMore, [`No row on this page is ${wanted}.`, ...moreNote]),
+      answer: content,
+      receipt: receipt('none', 0, returned, hasMore, [`No row on this page is ${wanted}.`, ...moreNote]),
     };
   }
 
