@@ -292,6 +292,8 @@ struct VoiceWindowPager: View {
             .frame(maxWidth: .infinity, minHeight: VoiceDesign.pagerHeight)
             hairline
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("voice.window.pager")
     }
 
     private var hairline: some View {
@@ -326,19 +328,33 @@ struct VoiceWindowPager: View {
     }
 
     private var stackedRow: some View {
-        VStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
-            if count > 1 { dots }
-            ViewThatFits(in: .horizontal) {
+        ViewThatFits(in: .horizontal) {
+            VStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
+                if count > 1 { dots }
                 HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
-                    if secondaryTitle != nil { secondaryButton }
-                    Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
-                    closeButton
-                }
-                VStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
                     if secondaryTitle != nil {
-                        secondaryButton.frame(maxWidth: .infinity, alignment: .leading)
+                        secondaryButton.fixedSize(horizontal: true, vertical: false)
+                    }
+                    Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
+                    closeButton.fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            // When large Dynamic Type wraps the actions onto two lines, pair the page dots beside the leading action
+            // instead of adding a third vertical row so the chart keeps full plot and axis height above the pager.
+            VStack(spacing: 0) {
+                if secondaryTitle != nil {
+                    HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
+                        secondaryButton
+                        Spacer(minLength: 0)
+                        if count > 1 { dots }
                     }
                     closeButton.frame(maxWidth: .infinity, alignment: .trailing)
+                } else {
+                    HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
+                        if count > 1 { dots }
+                        Spacer(minLength: 0)
+                        closeButton
+                    }
                 }
             }
         }

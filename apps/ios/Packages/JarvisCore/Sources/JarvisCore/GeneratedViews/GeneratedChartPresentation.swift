@@ -155,6 +155,19 @@ public struct GeneratedHourlyTemperatureChart: Equatable, Sendable {
         return indices
     }
 
+    /// Computes non-overlapping x-axis tick indices for `availableWidth` using the Dynamic Type–scaled label slot
+    /// width so large text sizes thin out cleanly (for example `00:00`, `12:00`, `23:00` or `00:00`, `23:00`) instead
+    /// of colliding horizontally.
+    public func xTickIndices(
+        availableWidth: Double,
+        scaledLabelWidth: Double,
+        baseLabelWidth: Double = 58
+    ) -> [Int] {
+        let slot = max(baseLabelWidth, scaledLabelWidth * 0.85)
+        let budget = slot > 0 ? Int(floor(availableWidth / slot)) : 2
+        return xTickIndices(maxLabels: max(2, budget))
+    }
+
     public func format(_ value: Double, locale: Locale) -> String {
         GeneratedChartSeriesUnit.formatValue(value, unit: unit, locale: locale)
     }

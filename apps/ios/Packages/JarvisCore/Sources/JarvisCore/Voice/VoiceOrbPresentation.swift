@@ -116,17 +116,20 @@ public struct VoiceStageLayout: Equatable, Sendable {
             layout.orbDiameter += growth
             layout.orbBottomMargin += shift - growth
             layout.windowHeight += shift
+            // Keep room for the measured Working / state line and compact captions at standard and Accessibility
+            // Dynamic Type sizes so the window action row never overlaps the state line or clips captions.
+            let reservedBelowWindow = columnGap + stateLineHeight + stateToCaptionsGap + compactCaptionsMinHeight
+            let maximumWindowHeight = max(0, availableHeight + columnTopInset - reservedBelowWindow - layout.windowTop)
             if stateExtra > 0 {
-                // Keep room for the measured Working / state line and compact captions at standard and Accessibility
-                // Dynamic Type sizes so the window action row never overlaps the state line or clips captions.
-                let reservedBelowWindow = columnGap + stateLineHeight + stateToCaptionsGap + compactCaptionsMinHeight
-                let maximumWindowHeight = max(0, availableHeight + columnTopInset - reservedBelowWindow - layout.windowTop)
                 layout.windowHeight = min(layout.windowHeight, maximumWindowHeight)
             }
-            if let content = windowContentHeight, content < layout.windowHeight {
-                // The dimmed orb fits behind the short window, so the state line sits right under it.
-                let block = max(0, layout.windowTop + content - columnTopInset)
-                layout.windowHeight = content
+            if let content = windowContentHeight {
+                // A measured compact window (such as an hourly chart at Accessibility Dynamic Type) grows or shrinks
+                // to fit its complete plot, axes and action row without clipping, capped so Working and compact
+                // captions keep their reserved space below.
+                let fitted = min(content, maximumWindowHeight)
+                let block = max(0, layout.windowTop + fitted - columnTopInset)
+                layout.windowHeight = fitted
                 layout.orbDiameter = min(layout.orbDiameter, block)
                 layout.orbTopMargin = 0
                 layout.orbBottomMargin = block - layout.orbDiameter

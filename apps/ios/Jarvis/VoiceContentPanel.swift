@@ -366,11 +366,19 @@ private struct VoiceVisualPage: View {
     let chartValuesExpanded: Binding<Bool>
 
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openURL) private var openURL
     @State private var notice: String?
 
     private var fitsSummary: Bool {
         measuresSummary && VoiceWindowSizing.fitsCompactSummary(for: presented.view)
+    }
+
+    private var verticalInset: CGFloat {
+        guard !usesWebScrolling else { return 0 }
+        return dynamicTypeSize.isAccessibilitySize
+            ? CGFloat(JarvisDesignTokens.Space.s2)
+            : VoiceScreenMetrics.voicePanelEdgeInset
     }
 
     private var showsPreviousResultNote: Bool {
@@ -392,13 +400,14 @@ private struct VoiceVisualPage: View {
             } else {
                 ScrollView { content(htmlHeight: height) }
                     .scrollBounceBehavior(.basedOnSize)
+                    .accessibilityIdentifier("voice.panel.scroll")
             }
         }
         .onChange(of: presented.view) { _, _ in notice = nil }
     }
 
     private func content(htmlHeight: CGFloat) -> some View {
-        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+        JarvisThemeVStack(alignment: .leading, spacing: dynamicTypeSize.isAccessibilitySize ? .small : .medium) {
             if let title, !title.isEmpty {
                 Text(title)
                     .font(JarvisFont.font(.heading, weight: .semibold))
@@ -426,7 +435,7 @@ private struct VoiceVisualPage: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, inset)
-        .padding(.vertical, usesWebScrolling ? 0 : VoiceScreenMetrics.voicePanelEdgeInset)
+        .padding(.vertical, verticalInset)
         .background {
             if fitsSummary {
                 GeometryReader { proxy in

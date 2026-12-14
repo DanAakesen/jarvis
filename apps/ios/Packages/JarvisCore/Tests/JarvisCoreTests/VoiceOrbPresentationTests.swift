@@ -166,6 +166,41 @@ final class VoiceOrbPresentationTests: XCTestCase {
             stateLineHeight: largeStateHeight
         )
         XCTAssertLessThanOrEqual(ccOff.windowTop + ccOff.windowHeight, available + VoiceStageLayout.columnTopInset + 0.001)
+
+        // AccessibilityL hourly chart (#2550): when a measured compact summary needs more than the nominal
+        // standardWindowHeight + shift (~445 pt) and unused vertical space exists above Working + compact captions,
+        // the window grows to fit the full chart and action row instead of clipping the lower plot and x-axis.
+        let proAvailable = 680.0
+        let accessibilityStateHeight = 42.0
+        let accessibilityChartContent = 496.0
+        let baselineWithoutMeasurement = VoiceStageLayout.fitting(
+            hasWindow: true,
+            captionsVisible: true,
+            availableHeight: proAvailable,
+            maximumOrbDiameter: widest,
+            windowContentHeight: nil,
+            stateLineHeight: accessibilityStateHeight
+        )
+        let grownForChart = VoiceStageLayout.fitting(
+            hasWindow: true,
+            captionsVisible: true,
+            availableHeight: proAvailable,
+            maximumOrbDiameter: widest,
+            windowContentHeight: accessibilityChartContent,
+            stateLineHeight: accessibilityStateHeight
+        )
+        XCTAssertLessThan(baselineWithoutMeasurement.windowHeight, accessibilityChartContent)
+        XCTAssertEqual(grownForChart.windowHeight, accessibilityChartContent, accuracy: 0.001)
+        XCTAssertEqual(
+            VoiceStageLayout.columnTopInset + grownForChart.orbTopMargin + grownForChart.orbDiameter + grownForChart.orbBottomMargin,
+            grownForChart.windowTop + grownForChart.windowHeight,
+            accuracy: 0.001
+        )
+        let remainingForStateAndCaptions = (proAvailable + VoiceStageLayout.columnTopInset)
+            - (grownForChart.windowTop + grownForChart.windowHeight)
+        let reservedForAccessibilityL = VoiceStageLayout.columnGap + accessibilityStateHeight
+            + VoiceStageLayout.stateToCaptionsGap + VoiceStageLayout.compactCaptionsMinHeight
+        XCTAssertGreaterThanOrEqual(remainingForStateAndCaptions, reservedForAccessibilityL - 0.001)
     }
 
     func testAPhoneAsShortAsTheDesignKeepsTheDesignSizes() {

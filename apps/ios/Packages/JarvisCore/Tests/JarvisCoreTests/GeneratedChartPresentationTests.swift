@@ -28,6 +28,11 @@ final class GeneratedChartPresentationTests: XCTestCase {
         XCTAssertEqual(chart.high.value, 6.0)
         XCTAssertEqual(chart.freezingReference, 0.0)
         XCTAssertEqual(chart.xTickIndices(maxLabels: 5), [0, 6, 12, 18, 23])
+        XCTAssertEqual(chart.xTickIndices(availableWidth: 370, scaledLabelWidth: 58), [0, 6, 12, 18, 23])
+        XCTAssertEqual(chart.xTickIndices(availableWidth: 370, scaledLabelWidth: 140), [0, 12, 23],
+                       "AccessibilityL x-axis ticks must thin cleanly so time labels never collide on iPhone Pro width")
+        XCTAssertEqual(chart.xTickIndices(availableWidth: 343, scaledLabelWidth: 140), [0, 23],
+                       "Narrow phones at AccessibilityL must fall back to start/end time labels without collision")
         XCTAssertGreaterThan(chart.yAxis.range.upperBound, chart.yAxis.ticks.last ?? 0,
                              "Y-axis must reserve top headroom above the top tick")
         XCTAssertEqual(chart.format(4, locale: Locale(identifier: "en_US")), "4°C")

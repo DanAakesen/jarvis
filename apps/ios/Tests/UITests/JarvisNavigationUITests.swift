@@ -229,29 +229,48 @@ final class JarvisNavigationUITests: XCTestCase {
             return XCTFail("Voice weather window did not appear")
         }
         let chart = element("voice.chart.hourly")
+        let panelScroll = app.scrollViews["voice.panel.scroll"].firstMatch
+        let pager = element("voice.window.pager")
         let valuesButton = element("voice.window.values")
         let closeButton = element("voice.window.close")
         let stateRow = element("voice.state")
         let currentCaption = element("voice.captions.current")
+        let compactScroll = app.scrollViews["voice.captions.compact"].firstMatch
         let historyToggle = app.buttons["voice.captions.history"].firstMatch
         let endButton = element("voice.end")
         XCTAssertTrue(chart.waitForExistence(timeout: 5), "Hourly forecast chart missing")
+        XCTAssertTrue(panelScroll.waitForExistence(timeout: 5), "Voice window scroll viewport missing")
+        XCTAssertTrue(pager.waitForExistence(timeout: 5), "Voice window pager missing")
         XCTAssertTrue(valuesButton.waitForExistence(timeout: 5), "Show values action missing")
         XCTAssertTrue(closeButton.waitForExistence(timeout: 5), "Close content action missing")
         XCTAssertTrue(stateRow.waitForExistence(timeout: 5), "Working state row missing")
         XCTAssertTrue(element("voice.panel.previous").waitForExistence(timeout: 5),
                       "Previous result note missing during genuine follow-up Working")
         XCTAssertTrue(currentCaption.waitForExistence(timeout: 5), "Current caption missing")
+        XCTAssertTrue(compactScroll.waitForExistence(timeout: 5), "Compact caption scroll viewport missing")
         XCTAssertTrue(historyToggle.waitForExistence(timeout: 5), "Receded earlier caption toggle missing")
         XCTAssertTrue(endButton.waitForExistence(timeout: 5), "Voice end control missing")
         _ = waitUntil(timeout: 5) {
             let gap = closeButton.frame.minY - chart.frame.maxY
             return gap >= -2 && gap <= 56
+                && chart.frame.height >= 160
+                && chart.frame.minY >= panelScroll.frame.minY - 1
+                && chart.frame.maxY <= panelScroll.frame.maxY + 1
+                && chart.frame.maxY <= pager.frame.minY + 1
                 && closeButton.frame.maxY <= stateRow.frame.minY + 4
                 && stateRow.frame.maxY <= currentCaption.frame.minY + 4
+                && currentCaption.frame.maxY <= compactScroll.frame.maxY + 4
                 && endButton.frame.minY - currentCaption.frame.maxY < 220
         }
         let ccOnChartGap = closeButton.frame.minY - chart.frame.maxY
+        XCTAssertGreaterThanOrEqual(chart.frame.height, 160,
+                                    "Hourly forecast chart must retain full readable plot and axis height (CC on)")
+        XCTAssertGreaterThanOrEqual(chart.frame.minY, panelScroll.frame.minY - 1,
+                                    "Chart top must stay inside the initial un-scrolled viewport (CC on)")
+        XCTAssertLessThanOrEqual(chart.frame.maxY, panelScroll.frame.maxY + 1,
+                                 "Chart plot, y-axis ticks and bottom x-axis labels must stay unclipped without scrolling (CC on)")
+        XCTAssertLessThanOrEqual(chart.frame.maxY, pager.frame.minY + 1,
+                                 "Chart must end cleanly above the page indicator and action row (CC on)")
         XCTAssertGreaterThanOrEqual(ccOnChartGap, -2, "Chart must not overlap the action row (CC on)")
         XCTAssertLessThanOrEqual(ccOnChartGap, 56,
                                  "Compact chart must fit tightly above Show values / Close content without a dead gap (CC on, gap=\(ccOnChartGap))")
@@ -261,6 +280,8 @@ final class JarvisNavigationUITests: XCTestCase {
                                  "Window action row must not overlap the Working state row")
         XCTAssertLessThanOrEqual(stateRow.frame.maxY, currentCaption.frame.minY + 4,
                                  "Working state row must not overlap captions")
+        XCTAssertLessThanOrEqual(currentCaption.frame.maxY, compactScroll.frame.maxY + 4,
+                                 "Short compact caption must stay unclipped inside the compact caption viewport")
         XCTAssertLessThanOrEqual(currentCaption.frame.maxY, endButton.frame.minY,
                                  "Short compact captions must stay above the Voice control row")
         XCTAssertLessThan(endButton.frame.minY - currentCaption.frame.maxY, 220,
@@ -351,9 +372,13 @@ final class JarvisNavigationUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30), "Voice weather window missing with CC off")
         let ccOffChart = element("voice.chart.hourly")
+        let ccOffScroll = app.scrollViews["voice.panel.scroll"].firstMatch
+        let ccOffPager = element("voice.window.pager")
         let ccOffClose = element("voice.window.close")
         let ccOffState = element("voice.state")
         XCTAssertTrue(ccOffChart.waitForExistence(timeout: 5), "Hourly forecast chart missing with CC off")
+        XCTAssertTrue(ccOffScroll.waitForExistence(timeout: 5), "Voice window scroll viewport missing with CC off")
+        XCTAssertTrue(ccOffPager.waitForExistence(timeout: 5), "Voice window pager missing with CC off")
         XCTAssertTrue(ccOffClose.waitForExistence(timeout: 5), "Close content action missing with CC off")
         XCTAssertTrue(ccOffState.waitForExistence(timeout: 5), "Working state row missing with CC off")
         XCTAssertFalse(element("voice.captions.current").exists, "Captions should stay hidden when CC is off")
@@ -361,9 +386,22 @@ final class JarvisNavigationUITests: XCTestCase {
                        "Fresh chart with CC off must not be labelled Previous result")
         _ = waitUntil(timeout: 5) {
             let gap = ccOffClose.frame.minY - ccOffChart.frame.maxY
-            return gap >= -2 && gap <= 56 && ccOffState.frame.maxY <= ccOffChart.frame.minY + 4
+            return gap >= -2 && gap <= 56
+                && ccOffChart.frame.height >= 160
+                && ccOffChart.frame.minY >= ccOffScroll.frame.minY - 1
+                && ccOffChart.frame.maxY <= ccOffScroll.frame.maxY + 1
+                && ccOffChart.frame.maxY <= ccOffPager.frame.minY + 1
+                && ccOffState.frame.maxY <= ccOffChart.frame.minY + 4
         }
         let ccOffChartGap = ccOffClose.frame.minY - ccOffChart.frame.maxY
+        XCTAssertGreaterThanOrEqual(ccOffChart.frame.height, 160,
+                                    "Hourly forecast chart must retain full readable plot and axis height (CC off)")
+        XCTAssertGreaterThanOrEqual(ccOffChart.frame.minY, ccOffScroll.frame.minY - 1,
+                                    "Chart top must stay inside the initial un-scrolled viewport (CC off)")
+        XCTAssertLessThanOrEqual(ccOffChart.frame.maxY, ccOffScroll.frame.maxY + 1,
+                                 "Chart plot and bottom x-axis labels must stay unclipped without scrolling (CC off)")
+        XCTAssertLessThanOrEqual(ccOffChart.frame.maxY, ccOffPager.frame.minY + 1,
+                                 "Chart must end cleanly above the page indicator and action row (CC off)")
         XCTAssertGreaterThanOrEqual(ccOffChartGap, -2, "Chart must not overlap the action row (CC off)")
         XCTAssertLessThanOrEqual(ccOffChartGap, 56,
                                  "Compact chart must fit tightly above actions with CC off (gap=\(ccOffChartGap))")
@@ -372,7 +410,8 @@ final class JarvisNavigationUITests: XCTestCase {
         picture("design-voice-weather-cc-off")
     }
 
-    /// Verifies reserved Working row, window actions, and receded captions at Accessibility Large Dynamic Type.
+    /// Verifies complete unclipped chart plot/axes containment, reserved Working row, window actions, and balanced
+    /// receded captions on initial presentation at Accessibility Large Dynamic Type (#2550).
     func testVoiceWeatherWindowAccessibilityLargeText() {
         app.terminate()
         app.launchArguments = Self.voiceWeatherBaseArguments + [
@@ -381,28 +420,74 @@ final class JarvisNavigationUITests: XCTestCase {
         ]
         app.launch()
         XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30), "Voice weather window missing at AccessibilityL")
+        let largeChart = element("voice.chart.hourly")
+        let largeScroll = app.scrollViews["voice.panel.scroll"].firstMatch
+        let largePager = element("voice.window.pager")
         let largeValues = element("voice.window.values")
         let largeClose = element("voice.window.close")
         let largeState = element("voice.state")
         let largeCaption = element("voice.captions.current")
+        let largeCompactScroll = app.scrollViews["voice.captions.compact"].firstMatch
+        let largeHistoryToggle = app.buttons["voice.captions.history"].firstMatch
         let largeEnd = element("voice.end")
+        XCTAssertTrue(largeChart.waitForExistence(timeout: 5), "Hourly forecast chart missing at AccessibilityL")
+        XCTAssertTrue(largeScroll.waitForExistence(timeout: 5), "Voice window scroll viewport missing at AccessibilityL")
+        XCTAssertTrue(largePager.waitForExistence(timeout: 5), "Voice window pager missing at AccessibilityL")
         XCTAssertTrue(largeValues.waitForExistence(timeout: 5), "Show values missing at AccessibilityL")
         XCTAssertTrue(largeClose.waitForExistence(timeout: 5), "Close content missing at AccessibilityL")
         XCTAssertTrue(largeState.waitForExistence(timeout: 5), "Working state row missing at AccessibilityL")
+        XCTAssertTrue(element("voice.panel.previous").waitForExistence(timeout: 5),
+                      "Previous result note missing at AccessibilityL")
         XCTAssertTrue(largeCaption.waitForExistence(timeout: 5), "Current caption missing at AccessibilityL")
+        XCTAssertTrue(largeCompactScroll.waitForExistence(timeout: 5), "Compact caption viewport missing at AccessibilityL")
+        XCTAssertTrue(largeHistoryToggle.waitForExistence(timeout: 5), "Earlier caption history toggle missing at AccessibilityL")
         XCTAssertTrue(largeEnd.waitForExistence(timeout: 5), "End control missing at AccessibilityL")
         _ = waitUntil(timeout: 5) {
-            largeState.frame.height >= 34
+            largeChart.frame.height >= 160
+                && largeChart.frame.minY >= largeScroll.frame.minY - 1
+                && largeChart.frame.maxY <= largeScroll.frame.maxY + 1
+                && largeChart.frame.maxY <= largePager.frame.minY + 1
+                && largeState.frame.height >= 34
+                && largePager.frame.maxY <= largeState.frame.minY + 4
                 && largeClose.frame.maxY <= largeState.frame.minY + 4
                 && largeState.frame.maxY <= largeCaption.frame.minY + 4
-                && largeState.frame.maxY <= largeEnd.frame.minY
+                && largeCaption.frame.maxY <= largeCompactScroll.frame.maxY + 4
+                && largeCaption.frame.maxY <= largeEnd.frame.minY
         }
+        XCTAssertGreaterThanOrEqual(largeChart.frame.height, 160,
+                                    "Hourly forecast chart must retain full readable plot and axis height at AccessibilityL")
+        XCTAssertGreaterThanOrEqual(largeChart.frame.minY, largeScroll.frame.minY - 1,
+                                    "Chart top must stay inside the initial un-scrolled viewport at AccessibilityL")
+        XCTAssertLessThanOrEqual(largeChart.frame.maxY, largeScroll.frame.maxY + 1,
+                                 "Chart lower plot, 0°C/-2°C ticks and bottom time labels must be visible on initial presentation without scrolling at AccessibilityL")
+        XCTAssertLessThanOrEqual(largeChart.frame.maxY, largePager.frame.minY + 1,
+                                 "Chart must end cleanly above the page indicator hairline without slicing at AccessibilityL")
+        XCTAssertLessThanOrEqual(largePager.frame.minY - largeChart.frame.maxY, 56,
+                                 "Compact chart must sit tightly above the pager without a dead gap at AccessibilityL")
+        XCTAssertLessThanOrEqual(largeChart.frame.maxY, largeValues.frame.minY + 1,
+                                 "Chart must not overlap Show values at AccessibilityL")
+        XCTAssertLessThanOrEqual(largeChart.frame.maxY, largeClose.frame.minY + 1,
+                                 "Chart must not overlap Close content at AccessibilityL")
+        XCTAssertTrue(largeValues.isHittable, "Show values must remain hittable at AccessibilityL")
+        XCTAssertTrue(largeClose.isHittable, "Close content must remain hittable at AccessibilityL")
         XCTAssertGreaterThanOrEqual(largeState.frame.height, 34,
                                     "Working row must have unclipped room at AccessibilityL")
+        XCTAssertLessThanOrEqual(largePager.frame.maxY, largeState.frame.minY + 4,
+                                 "Window pager must not overlap Working at AccessibilityL")
         XCTAssertLessThanOrEqual(largeClose.frame.maxY, largeState.frame.minY + 4,
                                  "Window actions must not overlap Working at AccessibilityL")
         XCTAssertLessThanOrEqual(largeState.frame.maxY, largeCaption.frame.minY + 4,
                                  "Working must not overlap captions at AccessibilityL")
+        XCTAssertGreaterThanOrEqual(largeCaption.frame.minY, largeCompactScroll.frame.minY - 1,
+                                    "Short AccessibilityL caption top must stay inside the compact viewport")
+        XCTAssertLessThanOrEqual(largeCaption.frame.maxY, largeCompactScroll.frame.maxY + 4,
+                                 "Short AccessibilityL caption must stay unclipped inside the compact viewport")
+        XCTAssertLessThanOrEqual(largeCaption.frame.maxY, largeEnd.frame.minY,
+                                 "Short AccessibilityL captions must stay cleanly above the Voice control row")
+        XCTAssertLessThan(largeEnd.frame.minY - largeCaption.frame.maxY, 160,
+                          "Short AccessibilityL captions must keep balanced spacing above the Voice control row")
+        XCTAssertTrue(largeHistoryToggle.isHittable,
+                      "Earlier caption history toggle must remain hittable at AccessibilityL")
         XCTAssertLessThanOrEqual(largeState.frame.maxY, largeEnd.frame.minY,
                                  "Working must stay cleanly above controls at AccessibilityL")
         picture("design-voice-weather-large")

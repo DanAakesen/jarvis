@@ -385,6 +385,7 @@ private struct TimelineRenderer: View {
 
 private struct ChartRenderer: View {
     @Environment(\.jarvisDesign) private var design
+    @ScaledMetric(relativeTo: JarvisFont.textStyle(.micro)) private var scaledHourlyLabelWidth = GeneratedWorkspaceMetrics.hourlyLabelWidth
     let data: GeneratedChartData
     let language: JarvisAppLanguage
     let fitsVoiceWindow: Bool
@@ -624,7 +625,11 @@ private struct ChartRenderer: View {
             startPoint: .top,
             endPoint: .bottom
         )
-        let xTicks = hourly.xTickIndices(maxLabels: max(3, Int(width / GeneratedWorkspaceMetrics.hourlyLabelWidth)))
+        let xTicks = hourly.xTickIndices(
+            availableWidth: Double(width),
+            scaledLabelWidth: Double(scaledHourlyLabelWidth),
+            baseLabelWidth: Double(GeneratedWorkspaceMetrics.hourlyLabelWidth)
+        )
         let lastIndex = max(hourly.points.count - 1, 1)
 
         return Chart {
