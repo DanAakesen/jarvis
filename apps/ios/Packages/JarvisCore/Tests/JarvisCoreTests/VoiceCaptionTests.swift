@@ -162,4 +162,39 @@ final class VoiceCaptionTests: XCTestCase {
             ["101", "102", "103", "104"]
         )
     }
+
+    func testCompactCaptionDisplayRecedesEarlierLinesToAtMostOnePreviousEntry() {
+        let empty = VoiceCaptionDisplay.compact(from: [])
+        XCTAssertNil(empty.previous)
+        XCTAssertNil(empty.current)
+        XCTAssertEqual(empty.hiddenEarlierCount, 0)
+        XCTAssertFalse(empty.hasEarlierHistory)
+
+        let single = VoiceCaptionDisplay.compact(from: [
+            VoiceCaptionEntry(id: "1", speaker: .jarvis, text: "Current reply"),
+        ])
+        XCTAssertNil(single.previous)
+        XCTAssertEqual(single.current?.id, "1")
+        XCTAssertFalse(single.hasEarlierHistory)
+
+        let pair = VoiceCaptionDisplay.compact(from: [
+            VoiceCaptionEntry(id: "1", speaker: .dan, text: "First question"),
+            VoiceCaptionEntry(id: "2", speaker: .jarvis, text: "Current reply"),
+        ])
+        XCTAssertEqual(pair.previous?.id, "1")
+        XCTAssertEqual(pair.current?.id, "2")
+        XCTAssertFalse(pair.hasEarlierHistory)
+
+        let long = VoiceCaptionDisplay.compact(from: [
+            VoiceCaptionEntry(id: "1", speaker: .dan, text: "First question"),
+            VoiceCaptionEntry(id: "2", speaker: .jarvis, text: "First reply"),
+            VoiceCaptionEntry(id: "3", speaker: .dan, text: "Follow-up question"),
+            VoiceCaptionEntry(id: "4", speaker: .jarvis, text: "Current reply"),
+            VoiceCaptionEntry(id: "5", speaker: .jarvis, text: "   "),
+        ])
+        XCTAssertEqual(long.previous?.id, "3")
+        XCTAssertEqual(long.current?.id, "4")
+        XCTAssertEqual(long.hiddenEarlierCount, 2)
+        XCTAssertTrue(long.hasEarlierHistory)
+    }
 }

@@ -154,19 +154,42 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             let showsPanel = arguments.contains("--screenshot-voice-panel")
             if showsPanel || arguments.contains("--screenshot-voice-captions") {
                 isCaptionsEnabled = !arguments.contains("--screenshot-voice-captions-off")
-                captions.receive(.transcriptionCompleted(
-                    transcript: "Can you show me the rainfall chart and then bring up Wednesday's outlook?",
-                    itemID: "fixture"
-                ))
-                let responseID = "fixture-assistant"
-                captions.receive(.responseCreated(responseID: responseID, delegationID: nil))
-                captions.receive(.assistantTranscriptDelta(
-                    delta: "This is a synthetic conversation for the simulator. The rainfall chart is still in the carousel. "
-                    + "Swipe back to compare it with the outlook. The controls stay below the captions in the compact layout. "
-                    + "The newest line stays readable while earlier lines fade at the top.",
-                    responseID: responseID,
-                    eventID: nil
-                ))
+                if arguments.contains("--screenshot-voice-long-captions") {
+                    captions.receive(.transcriptionCompleted(
+                        transcript: "What does the temperature curve look like for today?",
+                        itemID: "fixture-1"
+                    ))
+                    captions.receive(.responseCreated(responseID: "fixture-assistant-1", delegationID: nil))
+                    captions.receive(.assistantTranscriptDelta(
+                        delta: "It starts just below freezing overnight and warms to six degrees around midday.",
+                        responseID: "fixture-assistant-1",
+                        eventID: nil
+                    ))
+                    captions.receive(.transcriptionCompleted(
+                        transcript: "Now check whether the wind picks up this evening.",
+                        itemID: "fixture-2"
+                    ))
+                    captions.receive(.responseCreated(responseID: "fixture-assistant-2", delegationID: nil))
+                    captions.receive(.assistantTranscriptDelta(
+                        delta: "Checking the evening wind outlook now.",
+                        responseID: "fixture-assistant-2",
+                        eventID: nil
+                    ))
+                } else {
+                    captions.receive(.transcriptionCompleted(
+                        transcript: "Can you show me the rainfall chart and then bring up Wednesday's outlook?",
+                        itemID: "fixture"
+                    ))
+                    let responseID = "fixture-assistant"
+                    captions.receive(.responseCreated(responseID: responseID, delegationID: nil))
+                    captions.receive(.assistantTranscriptDelta(
+                        delta: "This is a synthetic conversation for the simulator. The rainfall chart is still in the carousel. "
+                        + "Swipe back to compare it with the outlook. The controls stay below the captions in the compact layout. "
+                        + "The newest line stays readable while earlier lines fade at the top.",
+                        responseID: responseID,
+                        eventID: nil
+                    ))
+                }
                 errorMessage = voiceState == .failed ? errorMessage : nil
                 visualInputUnavailable = false
             } else if arguments.contains("--screenshot-voice-captions-off") {

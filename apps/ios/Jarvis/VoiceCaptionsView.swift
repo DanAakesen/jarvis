@@ -7,24 +7,129 @@ import SwiftUI
 /// names stay in the accessibility label only.
 struct VoiceCaptionsView: View {
     let model: VoiceScreenModel
+    /// When a Voice window is visible, earlier captions recede to at most one short previous line by default while
+    /// keeping earlier history expandable on tap. With no window open, full scrollable captions stay visible.
+    var isCompactForWindow = false
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @State private var follow = ChatFollowState()
     /// The lines are taller than their area, so it scrolls and fades at the top.
     @State private var overflows = false
+    @State private var showsEarlierHistory = false
 
     private static let latestID = "caption.latest"
 
     private var entries: [VoiceCaptionEntry] {
-        model.captionEntries.filter { !$0.text.isEmpty }
+        model.captionEntries.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private var usesRecededLayout: Bool {
+        isCompactForWindow && !showsEarlierHistory
     }
 
     var body: some View {
+        Group {
+            if usesRecededLayout {
+                compactBody.jarvisTypeBoundary()
+            } else {
+                fullHistoryBody.jarvisTypeBoundary()
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(
+            minHeight: isCompactForWindow ? VoiceDesign.captionsCompactMinHeight : VoiceDesign.captionsHeight,
+            maxHeight: .infinity
+        )
+        .jarvisMotion(.fast, value: showsEarlierHistory)
+        .onAppear { follow = ChatFollowState() }
+        .onChange(of: isCompactForWindow) { _, compact in
+            if !compact { showsEarlierHistory = false }
+        }
+    }
+
+    private var compactBody: some View {
+        let display = VoiceCaptionDisplay.compact(from: entries)
+        return ScrollView {
+            VStack(spacing: VoiceDesign.captionLineSpacing) {
+                if !model.sentMedia.isEmpty {
+                    sentMediaStrip
+                }
+                if let previous = display.previous {
+                    if display.hasEarlierHistory {
+                        Button {
+                            showsEarlierHistory = true
+                        } label: {
+                            HStack(spacing: VoiceDesign.captionHistoryGap) {
+                                Text(previous.text)
+                                    .font(JarvisFont.font(size: VoiceDesign.captionOlderSize, weight: .regular))
+                                    .foregroundStyle(design.palette.inkFaint.opacity(VoiceDesign.captionPreviousOpacity))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                JarvisIcon(.chevronUp)
+                                    .font(JarvisFont.font(size: VoiceDesign.captionHistoryIconSize, weight: .semibold))
+                                    .foregroundStyle(design.palette.inkFaint)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(JarvisVoiceLocalization.string(.showEarlierCaptions))
+                        .accessibilityValue(previous.text)
+                        .accessibilityIdentifier("voice.captions.history")
+                    } else {
+                        Text(previous.text)
+                            .font(JarvisFont.font(size: VoiceDesign.captionOlderSize, weight: .regular))
+                            .foregroundStyle(design.palette.inkFaint.opacity(VoiceDesign.captionPreviousOpacity))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
+                            .accessibilityIdentifier("voice.captions.previous")
+                    }
+                }
+                if let current = display.current {
+                    Text(current.text)
+                        .font(JarvisFont.font(size: VoiceDesign.captionCurrentSize, weight: .medium))
+                        .foregroundStyle(design.palette.ink)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(VoiceDesign.captionTextLineSpacing)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .accessibilityLabel(spokenEntry(current))
+                        .accessibilityIdentifier("voice.captions.current")
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    private var fullHistoryBody: some View {
         let lastID = entries.last?.id
-        ScrollViewReader { proxy in
+        let canCollapse = isCompactForWindow && VoiceCaptionDisplay.compact(from: entries).hasEarlierHistory
+        return ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: VoiceDesign.captionLineSpacing) {
+                    if canCollapse {
+                        Button {
+                            showsEarlierHistory = false
+                        } label: {
+                            HStack(spacing: VoiceDesign.captionHistoryGap) {
+                                JarvisIcon(.chevronDown)
+                                    .font(JarvisFont.font(size: VoiceDesign.captionHistoryIconSize, weight: .semibold))
+                                Text(JarvisVoiceLocalization.string(.hideEarlierCaptions))
+                                    .font(JarvisFont.font(size: VoiceDesign.captionOlderSize, weight: .medium))
+                            }
+                            .foregroundStyle(design.palette.inkMuted)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("voice.captions.history")
+                    }
                     if !model.sentMedia.isEmpty {
                         sentMediaStrip
                     }
@@ -69,8 +174,6 @@ struct VoiceCaptionsView: View {
                 if follow.shouldFollow { proxy.scrollTo(Self.latestID, anchor: .bottom) }
             }
         }
-        .frame(maxWidth: .infinity)
-        .frame(minHeight: VoiceDesign.captionsHeight, maxHeight: .infinity)
         .mask {
             VStack(spacing: 0) {
                 LinearGradient(colors: [overflows ? .clear : .black, .black], startPoint: .top, endPoint: .bottom)
@@ -78,10 +181,17 @@ struct VoiceCaptionsView: View {
                 Color.black
             }
         }
-        .onAppear { follow = ChatFollowState() }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: canCollapse ? .contain : .combine)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    private func spokenEntry(_ entry: VoiceCaptionEntry) -> String {
+        let language = JarvisAppLanguage.default
+        let speaker = JarvisNotesLocalization.string(
+            entry.speaker == .dan ? .voiceCaptionYou : .voiceCaptionJarvis, language: language
+        )
+        return "\(speaker). \(entry.text)"
     }
 
     private var accessibilityLabel: String {

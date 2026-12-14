@@ -266,11 +266,21 @@ public struct GeneratedChartPoint: Codable, Equatable, Sendable {
 
     public let x: Coordinate
     public let y: Double
+
+    public init(x: Coordinate, y: Double) {
+        self.x = x
+        self.y = y
+    }
 }
 
 public struct GeneratedChartSeries: Codable, Equatable, Sendable {
     public let name: String
     public let points: [GeneratedChartPoint]
+
+    public init(name: String, points: [GeneratedChartPoint]) {
+        self.name = name
+        self.points = points
+    }
 }
 
 public struct GeneratedChartData: Codable, Equatable, Sendable {
@@ -282,6 +292,11 @@ public struct GeneratedChartData: Codable, Equatable, Sendable {
 
     public let kind: Kind
     public let series: [GeneratedChartSeries]
+
+    public init(kind: Kind, series: [GeneratedChartSeries]) {
+        self.kind = kind
+        self.series = series
+    }
 }
 
 public struct GeneratedTaskCardData: Codable, Equatable, Sendable {

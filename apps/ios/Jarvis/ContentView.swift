@@ -726,6 +726,9 @@ struct ContentView: View {
 #if DEBUG && targetEnvironment(simulator)
     private func loadVoicePanelFixture() {
         let decoder = JSONDecoder()
+        let weather = """
+        {"version":1,"title":"Synthetic hourly forecast","renderer":"chart","source":{"id":"weather-fixture","status":"complete"},"data":{"kind":"line","series":[{"name":"Temperature (°C)","points":[{"x":"00:00","y":-1},{"x":"01:00","y":-1},{"x":"02:00","y":0},{"x":"03:00","y":0},{"x":"04:00","y":0},{"x":"05:00","y":1},{"x":"06:00","y":1},{"x":"07:00","y":2},{"x":"08:00","y":3},{"x":"09:00","y":4},{"x":"10:00","y":5},{"x":"11:00","y":6},{"x":"12:00","y":6},{"x":"13:00","y":6},{"x":"14:00","y":5},{"x":"15:00","y":5},{"x":"16:00","y":4},{"x":"17:00","y":3},{"x":"18:00","y":3},{"x":"19:00","y":2},{"x":"20:00","y":2},{"x":"21:00","y":1},{"x":"22:00","y":1},{"x":"23:00","y":0}]}]}}
+        """
         let chart = """
         {"version":1,"title":"Synthetic rainfall","renderer":"chart","source":{"id":"now","status":"complete"},"data":{"kind":"bar","series":[{"name":"Rain (mm)","points":[{"x":"Monday","y":6},{"x":"Tuesday","y":2},{"x":"Wednesday","y":8}]}]}}
         """
@@ -736,10 +739,17 @@ struct ContentView: View {
         let htmlArtifact = #"""
         {"id":"\#(artifactID)","kind":"html","title":"Synthetic outlook","createdAt":"2026-11-18T12:00:00.000Z","pinned":false,"sources":[],"html":"<!doctype html><html lang='en'><head><title>Synthetic outlook</title><style>body{margin:0;padding:16px} h1{font-size:1.25rem;margin:0} small{color:var(--jarvis-muted)} meter{width:100%;accent-color:var(--jarvis-accent)}</style></head><body><h1>Synthetic outlook</h1><p>Fixture data for testing the phone layout, not a real forecast.</p><label>Rain probability <meter value='0.7'>70%</meter></label><small>Wednesday · 70%</small></body></html>"}
         """#
-        guard let chart = try? decoder.decode(GeneratedView.self, from: Data(chart.utf8)),
+        guard let weather = try? decoder.decode(GeneratedView.self, from: Data(weather.utf8)),
+              let chart = try? decoder.decode(GeneratedView.self, from: Data(chart.utf8)),
               let htmlView = try? decoder.decode(GeneratedView.self, from: Data(htmlView.utf8)),
               let htmlArtifact = try? decoder.decode(HtmlArtifact.self, from: Data(htmlArtifact.utf8)) else { return }
         workspaceRuntime.beginVoiceVisuals()
+        if ContentView.launchArguments.contains("--screenshot-voice-weather") {
+            workspaceRuntime.presentFixture(viewId: "fixture-weather", view: weather)
+            workspaceRuntime.presentFixture(viewId: "fixture-chart", view: chart)
+            workspaceRuntime.selectVoiceVisual("fixture-weather")
+            return
+        }
         workspaceRuntime.presentFixture(viewId: "fixture-chart", view: chart)
         workspaceRuntime.presentFixture(viewId: "fixture-html", view: htmlView, artifact: htmlArtifact)
         if ContentView.launchArguments.contains("--screenshot-voice-chart") {

@@ -7,32 +7,40 @@ struct VoiceContentSlot: View {
     @ObservedObject var runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
     let maximumHeight: CGFloat
+    /// True while a follow-up tool run is active so an already-open previous window reads calmly as prior output.
+    var isPendingFollowUp = false
     /// True while a window is on screen, so the stage can move the orb behind it.
     @Binding var isPresent: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var isExpanded: Bool
-    /// The height a single short window needs (its content and the Close row), so the stage closes up around it;
-    /// nil when the window fills its slot (expanded, several windows, or content that scrolls).
+    /// The height a compact window needs (its content and the action row), so the stage closes up around it;
+    /// nil when the window fills its slot (expanded or content that uses full height, such as an HTML app).
     @Binding var contentHeight: CGFloat?
-    @State private var summaryHeight: CGFloat?
+    @State private var summarySizing: VoiceWindowSizing?
+    @State private var measuredPagerHeight: CGFloat = VoiceDesign.pagerHeight
 
     private var hasVisuals: Bool { runtime.voiceVisuals?.selectedID != nil }
 
     private var neededHeight: CGFloat? {
-        guard hasVisuals, !isExpanded, let summaryHeight else { return nil }
-        return summaryHeight + VoiceDesign.pagerHeight
+        guard hasVisuals, !isExpanded, case .fit(let summaryHeight) = summarySizing else { return nil }
+        return summaryHeight + measuredPagerHeight
     }
 
     var body: some View {
         Group {
             if hasVisuals {
-                VoiceVisualCarousel(runtime: runtime, language: language, isExpanded: isExpanded) {
-                    setExpanded(!isExpanded)
-                }
-                // A single short text result leaves room for captions above the panel.
+                VoiceVisualCarousel(
+                    runtime: runtime,
+                    language: language,
+                    isExpanded: isExpanded,
+                    isPendingFollowUp: isPendingFollowUp,
+                    onPagerHeightChange: { measuredPagerHeight = max(VoiceDesign.pagerHeight, $0) },
+                    toggleExpanded: { setExpanded(!isExpanded) }
+                )
+                // A compact visual (such as an hourly chart or short text) fits tightly without a dead gap below it.
                 .frame(height: isExpanded ? maximumHeight : min(maximumHeight, neededHeight ?? maximumHeight))
-                .onPreferenceChange(VoiceSummaryHeight.self) { summaryHeight = $0 }
+                .onPreferenceChange(VoiceSummarySizing.self) { summarySizing = $0 }
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -40,7 +48,10 @@ struct VoiceContentSlot: View {
         .onChange(of: neededHeight, initial: true) { _, height in contentHeight = height }
         .onChange(of: hasVisuals, initial: true) { _, visible in
             isPresent = visible
-            if !visible { setExpanded(false) }
+            if !visible {
+                summarySizing = nil
+                setExpanded(false)
+            }
 #if DEBUG && targetEnvironment(simulator)
             if visible, ProcessInfo.processInfo.arguments.contains("--screenshot-voice-fullscreen") {
                 setExpanded(true)
@@ -56,10 +67,15 @@ struct VoiceContentSlot: View {
     }
 }
 
-private struct VoiceSummaryHeight: PreferenceKey {
-    static var defaultValue: CGFloat? { nil }
-    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
-        if let height = nextValue() { value = height }
+private enum VoiceWindowSizing: Equatable {
+    case fit(CGFloat)
+    case fill
+}
+
+private struct VoiceSummarySizing: PreferenceKey {
+    static var defaultValue: VoiceWindowSizing? { nil }
+    static func reduce(value: inout VoiceWindowSizing?, nextValue: () -> VoiceWindowSizing?) {
+        if let sizing = nextValue() { value = sizing }
     }
 }
 
@@ -75,15 +91,29 @@ private struct VoiceVisualCarousel: View {
     @ObservedObject var runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
     let isExpanded: Bool
+    let isPendingFollowUp: Bool
+    let onPagerHeightChange: (CGFloat) -> Void
     let toggleExpanded: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisTheme) private var theme
     @State private var horizontalDrag: CGFloat = 0
+    @State private var expandedChartValues: Set<String> = []
 
     private var entries: [PresentedWorkspaceView] { runtime.voiceVisuals?.entries ?? [] }
     private var selectedID: String? { runtime.voiceVisuals?.selectedID }
+    private var selectedEntry: PresentedWorkspaceView? { entries.first { $0.id == selectedID } }
     private var inset: CGFloat { theme.spacing.large }
+
+    private var showsValuesToggle: Bool {
+        guard let selectedEntry, case .chart(let envelope) = selectedEntry.view else { return false }
+        return !envelope.data.series.flatMap(\.points).isEmpty
+    }
+
+    private var selectedValuesExpanded: Bool {
+        guard let selectedID else { return false }
+        return expandedChartValues.contains(selectedID)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -91,9 +121,14 @@ private struct VoiceVisualCarousel: View {
             VoiceWindowPager(
                 count: entries.count,
                 selectedIndex: entries.firstIndex { $0.id == selectedID } ?? 0,
+                secondaryTitle: showsValuesToggle ? text(selectedValuesExpanded ? .hideValues : .showValues) : nil,
+                secondarySystemImage: selectedValuesExpanded ? "chevron.up" : "chevron.down",
+                secondaryIdentifier: "voice.window.values",
+                onSecondary: showsValuesToggle ? toggleSelectedValues : nil,
                 closeTitle: text(.voicePanelClose),
                 onClose: { runtime.closeSelectedVoiceVisual() }
             )
+            .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { onPagerHeightChange($0) }
         }
         .accessibilityElement(children: .contain)
         .accessibilityAdjustableAction { direction in
@@ -103,6 +138,25 @@ private struct VoiceVisualCarousel: View {
         }
         .accessibilityAction(named: Text(text(isExpanded ? .voicePanelCollapse : .voicePanelExpand)), toggleExpanded)
         .accessibilityIdentifier("voice.panel")
+    }
+
+    private func toggleSelectedValues() {
+        guard let selectedID else { return }
+        if expandedChartValues.contains(selectedID) {
+            expandedChartValues.remove(selectedID)
+        } else {
+            expandedChartValues.insert(selectedID)
+        }
+    }
+
+    private func valuesBinding(for id: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedChartValues.contains(id) },
+            set: { expanded in
+                if expanded { expandedChartValues.insert(id) }
+                else { expandedChartValues.remove(id) }
+            }
+        )
     }
 
     /// The windows are frameless (no card, no border): content on the page, one in view, the others fading out as
@@ -156,14 +210,21 @@ private struct VoiceVisualCarousel: View {
     }
 
     private func page(_ visual: PresentedWorkspaceView, selected: Bool) -> some View {
-        VoiceVisualPage(presented: visual, runtime: runtime, language: language,
-                        inset: inset, measuresSummary: !isExpanded && entries.count == 1)
-            .overlay {
-                if !selected {
-                    Color.clear.contentShape(Rectangle()).onTapGesture { runtime.selectVoiceVisual(visual.id) }
-                }
+        VoiceVisualPage(
+            presented: visual,
+            runtime: runtime,
+            language: language,
+            inset: inset,
+            measuresSummary: !isExpanded && selected,
+            isPendingFollowUp: isPendingFollowUp,
+            chartValuesExpanded: valuesBinding(for: visual.id)
+        )
+        .overlay {
+            if !selected {
+                Color.clear.contentShape(Rectangle()).onTapGesture { runtime.selectVoiceVisual(visual.id) }
             }
-            .accessibilityHidden(!selected)
+        }
+        .accessibilityHidden(!selected)
     }
 
     private func text(_ key: JarvisWorkspaceLocalizationKey) -> String {
@@ -302,16 +363,23 @@ private struct VoiceVisualPage: View {
     let language: JarvisAppLanguage
     let inset: CGFloat
     let measuresSummary: Bool
+    let isPendingFollowUp: Bool
+    let chartValuesExpanded: Binding<Bool>
 
+    @Environment(\.jarvisDesign) private var design
     @Environment(\.openURL) private var openURL
     @State private var notice: String?
 
     private var fitsSummary: Bool {
         guard measuresSummary else { return false }
         switch presented.view {
-        case .text, .detail, .list, .status: return true
+        case .chart, .text, .detail, .list, .status: return true
         default: return false
         }
+    }
+
+    private var showsPreviousResultNote: Bool {
+        isPendingFollowUp && presented.view.workspaceSource?.status != .running
     }
 
     private var title: String? {
@@ -331,6 +399,7 @@ private struct VoiceVisualPage: View {
                     .scrollBounceBehavior(.basedOnSize)
             }
         }
+        .preference(key: VoiceSummarySizing.self, value: measuresSummary && !fitsSummary ? .fill : nil)
         .onChange(of: presented.view) { _, _ in notice = nil }
     }
 
@@ -339,7 +408,7 @@ private struct VoiceVisualPage: View {
             if let title, !title.isEmpty {
                 Text(title)
                     .font(JarvisFont.font(.heading, weight: .semibold))
-                    .foregroundStyle(JarvisTextTone.primary.style)
+                    .foregroundStyle(design.palette.ink)
                     .accessibilityAddTraits(.isHeader)
             }
             sourceNote
@@ -349,12 +418,15 @@ private struct VoiceVisualPage: View {
                 language: language,
                 previewImage: nil,
                 voiceHTMLHeight: htmlHeight,
+                chartValuesExpanded: chartValuesExpanded,
                 onAction: { notice = performGeneratedViewAction($0, runtime: runtime, language: language, openURL: openURL) }
             )
+            .opacity(showsPreviousResultNote ? VoiceDesign.previousWindowOpacity : 1)
+            .jarvisMotion(.fast, value: showsPreviousResultNote)
             if let notice {
                 Text(notice)
                     .font(JarvisFont.font(.bodySmall))
-                    .foregroundStyle(JarvisTextTone.secondary.style)
+                    .foregroundStyle(design.palette.inkMuted)
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
@@ -364,7 +436,7 @@ private struct VoiceVisualPage: View {
         .background {
             if fitsSummary {
                 GeometryReader { proxy in
-                    Color.clear.preference(key: VoiceSummaryHeight.self, value: ceil(proxy.size.height))
+                    Color.clear.preference(key: VoiceSummarySizing.self, value: .fit(ceil(proxy.size.height)))
                 }
             }
         }
@@ -384,13 +456,18 @@ private struct VoiceVisualPage: View {
         case .partial:
             Label(source?.reason ?? text(.voicePanelPartial), systemImage: "exclamationmark.triangle")
                 .font(JarvisFont.font(.bodySmall))
-                .foregroundStyle(JarvisTextTone.secondary.style)
+                .foregroundStyle(design.palette.inkMuted)
         case .unavailable:
             Label(source?.reason ?? text(.voicePanelUnavailable), systemImage: "exclamationmark.circle")
                 .font(JarvisFont.font(.bodySmall))
-                .foregroundStyle(JarvisTextTone.secondary.style)
-        default:
-            EmptyView()
+                .foregroundStyle(design.palette.inkMuted)
+        case .complete, nil:
+            if showsPreviousResultNote {
+                Text(text(.voicePanelPreviousResult))
+                    .font(JarvisFont.font(.bodySmall))
+                    .foregroundStyle(design.palette.inkFaint)
+                    .accessibilityIdentifier("voice.panel.previous")
+            }
         }
     }
 

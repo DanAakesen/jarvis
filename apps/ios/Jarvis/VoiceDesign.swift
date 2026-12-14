@@ -7,8 +7,12 @@ enum VoiceDesign {
     static let columnSideInset: CGFloat = 16
     static let columnGap: CGFloat = 6
 
-    // State line
+    // State line — reserved full-width row with breathing room above captions and below windows
     static let stateHeight: CGFloat = 20
+    static let stateRowMinHeight: CGFloat = 34
+    static let stateVerticalPadding: CGFloat = 6
+    static let stateHorizontalPadding: CGFloat = 12
+    static let stateWindowGap: CGFloat = 8
     static let stateDot: CGFloat = 6
     static let stateLiveIcon: CGFloat = 14
     static let stateGap: CGFloat = 7
@@ -17,21 +21,28 @@ enum VoiceDesign {
 
     // Captions
     static let captionsHeight: CGFloat = 132
+    static let captionsCompactMinHeight: CGFloat = 96
     static let captionFade: CGFloat = 34
     static let captionCurrentMinimumHeight: CGFloat = 72
     static let captionCurrentSize: CGFloat = 18
     static let captionOlderSize: CGFloat = 13
+    static let captionPreviousOpacity = 0.72
+    static let captionHistoryIconSize: CGFloat = 10
+    static let captionHistoryGap: CGFloat = 5
     static let captionLineSpacing: CGFloat = 6
     static let captionTextLineSpacing: CGFloat = 4
     static let captionsReconnectingOpacity = 0.45
 
     // Windows
-    static let pagerHeight: CGFloat = 40
+    static let pagerHeight: CGFloat = 44
+    static let pagerVerticalPadding: CGFloat = 2
+    static let pagerHorizontalInset: CGFloat = 10
     static let pagerDot: CGFloat = 6
     static let pagerDotSelectedWidth: CGFloat = 18
     static let pagerGap: CGFloat = 6
     static let pagerCloseInset: CGFloat = 10
     static let windowInset: CGFloat = 18
+    static let previousWindowOpacity = 0.82
 
     // Message box (caution and critical)
     static let messageFontSize: CGFloat = 13

@@ -210,6 +210,8 @@
 "voice.photoSending" = "Sending to Jarvis";
 "voice.photoSent" = "Sent to Jarvis";
 "voice.photoQuestion" = "Describe this photo.";
+"voice.showEarlierCaptions" = "Show earlier captions";
+"voice.hideEarlierCaptions" = "Hide earlier captions";
 "notes.priority" = "Priority";
 "notes.folderName" = "Folder name";
 "notes.newFolderHere" = "New folder here";

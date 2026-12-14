@@ -8,8 +8,26 @@ private enum GeneratedWorkspaceMetrics {
     static let hairlineThickness: CGFloat = 0.5
     static let timelineMarkerTopInset: CGFloat = 7
     static let chartHeight: CGFloat = 220
+    static let voiceChartHeight: CGFloat = 184
+    static let voiceHourlyChartHeight: CGFloat = 168
+    static let chartTopInset: CGFloat = 4
+    static let chartLabelWidth: CGFloat = 76
+    static let hourlyLabelWidth: CGFloat = 58
     static let chartMinimumPointSpacing: CGFloat = 40
     static let chartMaximumWidth: CGFloat = 1_200
+    static let hourlyPastLineWidth: CGFloat = 1.75
+    static let hourlyFutureLineWidth: CGFloat = 2.25
+    static let hourlyLineWidth: CGFloat = 2
+    static let hourlyPastOpacity = 0.58
+    static let hourlyAreaOpacity = 0.18
+    static let hourlyRuleOpacity = 0.55
+    static let hourlyPointSize: CGFloat = 34
+    static let hourlySelectedPointSize: CGFloat = 46
+    static let hourlyPointInnerSize: CGFloat = 12
+    static let hourlyRuleWidth: CGFloat = 1
+    static let hourlyDashLength: CGFloat = 3
+    static let hourlySummaryDotSize: CGFloat = 6
+    static let hourlyValuesColumns = 2
     static let timelineMarkerSize: CGFloat = 8
     static let codeLineNumberWidth: CGFloat = 36
     static let codeLineVerticalInset: CGFloat = 1
@@ -102,6 +120,7 @@ struct GeneratedViewContent: View {
     let previewImage: Image?
     var artifactVersion: Int? = nil
     var voiceHTMLHeight: CGFloat? = nil
+    var chartValuesExpanded: Binding<Bool>? = nil
     var isInlineChat = false
     var fullScreenHTML = false
     let onAction: (GeneratedViewAction) -> Void
@@ -142,7 +161,12 @@ struct GeneratedViewContent: View {
         case .timeline(let envelope):
             TimelineRenderer(data: envelope.data)
         case .chart(let envelope):
-            ChartRenderer(data: envelope.data, language: language, fitsVoiceWindow: voiceHTMLHeight != nil)
+            ChartRenderer(
+                data: envelope.data,
+                language: language,
+                fitsVoiceWindow: voiceHTMLHeight != nil,
+                externalValuesExpanded: chartValuesExpanded
+            )
         case .taskCard(let envelope):
             TaskCardRenderer(data: envelope.data)
         case .status(let envelope):
@@ -358,56 +382,457 @@ private struct TimelineRenderer: View {
 }
 
 private struct ChartRenderer: View {
+    @Environment(\.jarvisDesign) private var design
     let data: GeneratedChartData
     let language: JarvisAppLanguage
     let fitsVoiceWindow: Bool
+    var externalValuesExpanded: Binding<Bool>? = nil
+    @State private var selectedHourlyIndex: Int?
 
     var body: some View {
+        let presentation = GeneratedChartPresentation.make(data: data)
         Group {
             if chartPoints.isEmpty {
                 Label(text(.noChartData), systemImage: "chart.xyaxis.line")
-                    .foregroundStyle(JarvisTextTone.secondary.style)
+                    .foregroundStyle(design.palette.inkMuted)
             } else {
-                JarvisThemeVStack(alignment: .leading, spacing: .large) {
-                    GeometryReader { geometry in
-                        let width = max(
-                            geometry.size.width,
-                            min(
-                                CGFloat(chartPoints.count) * GeneratedWorkspaceMetrics.chartMinimumPointSpacing,
-                                GeneratedWorkspaceMetrics.chartMaximumWidth
-                            )
-                        )
-                        if fitsVoiceWindow {
-                            chart(width: geometry.size.width)
-                        } else {
-                            ScrollView(.horizontal) { chart(width: width) }
-                        }
-                    }
-                    .frame(height: GeneratedWorkspaceMetrics.chartHeight)
-
-                    DisclosureGroup(text(.showValues)) {
-                        JarvisThemeVStack(alignment: .leading, spacing: .large) {
-                            ForEach(Array(data.series.enumerated()), id: \.offset) { _, series in
-                                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                                    Text(series.name)
-                                        .font(JarvisFont.font(.subheading))
-                                    ForEach(Array(series.points.enumerated()), id: \.offset) { _, point in
-                                        Text("\(label(point.x)) · \(formatNumber(point.y))")
-                                            .font(JarvisFont.font(.caption))
-                                            .foregroundStyle(JarvisTextTone.secondary.style)
-                                    }
-                                }
-                            }
-                        }
-                        .jarvisPadding(.top, .xSmall)
-                    }
+                switch presentation {
+                case .hourlyTemperature(let hourly):
+                    hourlyTemperatureSection(hourly).jarvisTypeBoundary()
+                case .general(let yAxis):
+                    generalSection(yAxis: yAxis).jarvisTypeBoundary()
                 }
+            }
+        }
+        .onChange(of: data) { _, _ in
+            selectedHourlyIndex = nil
+        }
+    }
+
+    private func hourlyTemperatureSection(_ hourly: GeneratedHourlyTemperatureChart) -> some View {
+        let activeSelection = selectedHourlyIndex.flatMap { hourly.points.indices.contains($0) ? hourly.points[$0] : nil }
+        return JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            hourlySummary(hourly, selected: activeSelection)
+            hourlyPlot(hourly, selected: activeSelection)
+            hourlyValuesSection(hourly)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func hourlySummary(
+        _ hourly: GeneratedHourlyTemperatureChart,
+        selected: GeneratedHourlyTemperatureChart.Point?
+    ) -> some View {
+        let palette = design.palette
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceMD) {
+                hourlyPrimaryStat(hourly, selected: selected)
+                Spacer(minLength: JarvisDesignTokens.spaceSM)
+                hourlyRangeStats(hourly, compact: selected != nil || hourly.currentPoint != nil)
+            }
+            VStack(alignment: .leading, spacing: JarvisDesignTokens.spaceXS) {
+                hourlyPrimaryStat(hourly, selected: selected)
+                hourlyRangeStats(hourly, compact: false)
+            }
+        }
+        .foregroundStyle(palette.ink)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(selected == nil ? text(.chartTapToInspect) : text(.chartClearSelection))
+    }
+
+    @ViewBuilder
+    private func hourlyPrimaryStat(
+        _ hourly: GeneratedHourlyTemperatureChart,
+        selected: GeneratedHourlyTemperatureChart.Point?
+    ) -> some View {
+        let palette = design.palette
+        if let selected {
+            Button {
+                selectedHourlyIndex = nil
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceXS) {
+                    Circle()
+                        .fill(palette.accent)
+                        .frame(
+                            width: GeneratedWorkspaceMetrics.hourlySummaryDotSize,
+                            height: GeneratedWorkspaceMetrics.hourlySummaryDotSize
+                        )
+                        .accessibilityHidden(true)
+                    Text(hourly.format(selected.value, locale: language.locale))
+                        .font(JarvisFont.font(.numMD))
+                        .foregroundStyle(palette.ink)
+                    Text(selected.timeLabel)
+                        .font(JarvisFont.font(.caption, mono: true))
+                        .foregroundStyle(palette.inkMuted)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                formatted(
+                    .chartSelectedHour,
+                    selected.timeLabel,
+                    hourly.format(selected.value, locale: language.locale)
+                )
+            )
+            .accessibilityIdentifier("voice.chart.selected")
+        } else if let current = hourly.currentPoint {
+            HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceXS) {
+                Text(text(.chartNow))
+                    .font(JarvisFont.font(.caption))
+                    .foregroundStyle(palette.inkMuted)
+                Text(hourly.format(current.value, locale: language.locale))
+                    .font(JarvisFont.font(.numMD))
+                    .foregroundStyle(palette.ink)
+                Text(current.timeLabel)
+                    .font(JarvisFont.font(.caption, mono: true))
+                    .foregroundStyle(palette.inkFaint)
+            }
+            .accessibilityIdentifier("voice.chart.now")
+        } else {
+            hourlyStatPair(
+                label: text(.chartLow),
+                value: hourly.format(hourly.low.value, locale: language.locale),
+                time: hourly.low.timeLabel,
+                emphasize: true
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func hourlyRangeStats(_ hourly: GeneratedHourlyTemperatureChart, compact: Bool) -> some View {
+        if compact {
+            HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceSM) {
+                hourlyStatPair(
+                    label: text(.chartLow),
+                    value: hourly.format(hourly.low.value, locale: language.locale),
+                    time: nil,
+                    emphasize: false
+                )
+                hourlyStatPair(
+                    label: text(.chartHigh),
+                    value: hourly.format(hourly.high.value, locale: language.locale),
+                    time: nil,
+                    emphasize: false
+                )
+            }
+        } else if hourly.currentPoint != nil || selectedHourlyIndex != nil {
+            HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceMD) {
+                hourlyStatPair(
+                    label: text(.chartLow),
+                    value: hourly.format(hourly.low.value, locale: language.locale),
+                    time: hourly.low.timeLabel,
+                    emphasize: false
+                )
+                hourlyStatPair(
+                    label: text(.chartHigh),
+                    value: hourly.format(hourly.high.value, locale: language.locale),
+                    time: hourly.high.timeLabel,
+                    emphasize: false
+                )
+            }
+        } else {
+            hourlyStatPair(
+                label: text(.chartHigh),
+                value: hourly.format(hourly.high.value, locale: language.locale),
+                time: hourly.high.timeLabel,
+                emphasize: true
+            )
+        }
+    }
+
+    private func hourlyStatPair(label: String, value: String, time: String?, emphasize: Bool) -> some View {
+        let palette = design.palette
+        return HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceXS) {
+            Text(label)
+                .font(JarvisFont.font(.caption))
+                .foregroundStyle(palette.inkMuted)
+            Text(value)
+                .font(JarvisFont.font(emphasize ? .numMD : .numSM))
+                .foregroundStyle(palette.ink)
+            if let time {
+                Text(time)
+                    .font(JarvisFont.font(.micro, mono: true))
+                    .foregroundStyle(palette.inkFaint)
             }
         }
     }
 
-    private func chart(width: CGFloat) -> some View {
-        let colors = JarvisChartStyle.seriesColors
+    private func hourlyPlot(
+        _ hourly: GeneratedHourlyTemperatureChart,
+        selected: GeneratedHourlyTemperatureChart.Point?
+    ) -> some View {
+        let plotHeight = fitsVoiceWindow ? GeneratedWorkspaceMetrics.voiceHourlyChartHeight : GeneratedWorkspaceMetrics.chartHeight
+        return GeometryReader { geometry in
+            let width = max(geometry.size.width, 1)
+            hourlyChart(hourly, selected: selected, width: width, height: plotHeight)
+        }
+        .frame(height: plotHeight)
+        .padding(.top, GeneratedWorkspaceMetrics.chartTopInset)
+    }
+
+    private func hourlyChart(
+        _ hourly: GeneratedHourlyTemperatureChart,
+        selected: GeneratedHourlyTemperatureChart.Point?,
+        width: CGFloat,
+        height: CGFloat
+    ) -> some View {
+        let palette = design.palette
+        let range = hourly.yAxis.range
+        let areaGradient = LinearGradient(
+            colors: [palette.data1.opacity(GeneratedWorkspaceMetrics.hourlyAreaOpacity * design.gradient), palette.data1.opacity(0)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        let xTicks = hourly.xTickIndices(maxLabels: max(3, Int(width / GeneratedWorkspaceMetrics.hourlyLabelWidth)))
+        let lastIndex = max(hourly.points.count - 1, 1)
+
+        return Chart {
+            if let freezing = hourly.freezingReference {
+                RuleMark(y: .value(text(.baseline), freezing))
+                    .lineStyle(
+                        StrokeStyle(
+                            lineWidth: GeneratedWorkspaceMetrics.hourlyRuleWidth,
+                            dash: [GeneratedWorkspaceMetrics.hourlyDashLength, GeneratedWorkspaceMetrics.hourlyDashLength]
+                        )
+                    )
+                    .foregroundStyle(palette.lineStrong)
+            }
+
+            if let current = hourly.currentPoint {
+                ForEach(hourly.points.filter { $0.index <= current.index }) { point in
+                    LineMark(
+                        x: .value(text(.xAxis), point.index),
+                        y: .value(text(.yAxis), point.value),
+                        series: .value(text(.series), "past")
+                    )
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: GeneratedWorkspaceMetrics.hourlyPastLineWidth, lineCap: .round))
+                    .foregroundStyle(palette.inkMuted.opacity(GeneratedWorkspaceMetrics.hourlyPastOpacity))
+                }
+                ForEach(hourly.points.filter { $0.index >= current.index }) { point in
+                    AreaMark(
+                        x: .value(text(.xAxis), point.index),
+                        yStart: .value(text(.baseline), range.lowerBound),
+                        yEnd: .value(text(.yAxis), point.value)
+                    )
+                    .interpolationMethod(.monotone)
+                    .foregroundStyle(areaGradient)
+
+                    LineMark(
+                        x: .value(text(.xAxis), point.index),
+                        y: .value(text(.yAxis), point.value),
+                        series: .value(text(.series), "future")
+                    )
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: GeneratedWorkspaceMetrics.hourlyFutureLineWidth, lineCap: .round))
+                    .foregroundStyle(palette.data1)
+                }
+                RuleMark(x: .value(text(.xAxis), current.index))
+                    .lineStyle(
+                        StrokeStyle(
+                            lineWidth: GeneratedWorkspaceMetrics.hourlyRuleWidth,
+                            dash: [GeneratedWorkspaceMetrics.hourlyDashLength, GeneratedWorkspaceMetrics.hourlyDashLength]
+                        )
+                    )
+                    .foregroundStyle(palette.data1.opacity(GeneratedWorkspaceMetrics.hourlyRuleOpacity))
+                PointMark(x: .value(text(.xAxis), current.index), y: .value(text(.yAxis), current.value))
+                    .symbolSize(GeneratedWorkspaceMetrics.hourlyPointSize)
+                    .foregroundStyle(palette.data1)
+                PointMark(x: .value(text(.xAxis), current.index), y: .value(text(.yAxis), current.value))
+                    .symbolSize(GeneratedWorkspaceMetrics.hourlyPointInnerSize)
+                    .foregroundStyle(palette.surface)
+            } else {
+                ForEach(hourly.points) { point in
+                    AreaMark(
+                        x: .value(text(.xAxis), point.index),
+                        yStart: .value(text(.baseline), range.lowerBound),
+                        yEnd: .value(text(.yAxis), point.value)
+                    )
+                    .interpolationMethod(.monotone)
+                    .foregroundStyle(areaGradient)
+
+                    LineMark(
+                        x: .value(text(.xAxis), point.index),
+                        y: .value(text(.yAxis), point.value)
+                    )
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: GeneratedWorkspaceMetrics.hourlyLineWidth, lineCap: .round))
+                    .foregroundStyle(palette.data1)
+                }
+            }
+
+            if let selected {
+                RuleMark(x: .value(text(.xAxis), selected.index))
+                    .lineStyle(StrokeStyle(lineWidth: GeneratedWorkspaceMetrics.hourlyRuleWidth))
+                    .foregroundStyle(palette.inkMuted)
+                PointMark(x: .value(text(.xAxis), selected.index), y: .value(text(.yAxis), selected.value))
+                    .symbolSize(GeneratedWorkspaceMetrics.hourlySelectedPointSize)
+                    .foregroundStyle(palette.accent)
+                PointMark(x: .value(text(.xAxis), selected.index), y: .value(text(.yAxis), selected.value))
+                    .symbolSize(GeneratedWorkspaceMetrics.hourlyPointInnerSize)
+                    .foregroundStyle(palette.surface)
+            }
+        }
+        .chartXScale(domain: 0...lastIndex)
+        .chartYScale(domain: range)
+        .chartXAxis {
+            AxisMarks(values: xTicks) { value in
+                if let index = value.as(Int.self), hourly.points.indices.contains(index) {
+                    let anchor: UnitPoint = index == xTicks.first ? .topLeading : (index == xTicks.last ? .topTrailing : .top)
+                    AxisValueLabel(anchor: anchor) {
+                        Text(hourly.points[index].timeLabel)
+                            .font(JarvisFont.font(.micro, mono: true))
+                            .foregroundStyle(palette.inkFaint)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .leading, values: hourly.yAxis.ticks) { value in
+                AxisGridLine()
+                    .foregroundStyle(palette.grid)
+                AxisValueLabel {
+                    if let number = value.as(Double.self) {
+                        Text(hourly.format(number, locale: language.locale))
+                            .font(JarvisFont.font(.micro, mono: true))
+                            .foregroundStyle(palette.inkFaint)
+                    }
+                }
+            }
+        }
+        .chartLegend(.hidden)
+        .chartOverlay { proxy in
+            GeometryReader { geometry in
+                Rectangle()
+                    .fill(.clear)
+                    .contentShape(Rectangle())
+                    // Tap-only selection leaves horizontal swipes free for Voice multi-window paging.
+                    .onTapGesture(coordinateSpace: .local) { location in
+                        guard let plotFrame = proxy.plotFrame else { return }
+                        let plot = geometry[plotFrame]
+                        guard plot.contains(location),
+                              let rawIndex: Double = proxy.value(atX: location.x - plot.minX) else { return }
+                        let clamped = min(max(Int(rawIndex.rounded()), 0), hourly.points.count - 1)
+                        selectedHourlyIndex = selectedHourlyIndex == clamped ? nil : clamped
+                    }
+            }
+        }
+        .jarvisMotion(.fast, value: selectedHourlyIndex)
+        .frame(width: width, height: height)
+        .accessibilityLabel(hourlyAccessibilitySummary(hourly))
+        .accessibilityIdentifier("voice.chart.hourly")
+    }
+
+    @ViewBuilder
+    private func hourlyValuesSection(_ hourly: GeneratedHourlyTemperatureChart) -> some View {
+        if let externalValuesExpanded {
+            if externalValuesExpanded.wrappedValue {
+                hourlyValuesGrid(hourly)
+            }
+        } else {
+            DisclosureGroup(text(.showValues)) {
+                hourlyValuesGrid(hourly)
+                    .jarvisPadding(.top, .xSmall)
+            }
+        }
+    }
+
+    private func hourlyValuesGrid(_ hourly: GeneratedHourlyTemperatureChart) -> some View {
+        let palette = design.palette
+        let columns = Array(
+            repeating: GridItem(.flexible(), spacing: JarvisDesignTokens.spaceMD, alignment: .leading),
+            count: GeneratedWorkspaceMetrics.hourlyValuesColumns
+        )
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: JarvisDesignTokens.spaceXS) {
+            ForEach(hourly.points) { point in
+                HStack(spacing: JarvisDesignTokens.spaceXS) {
+                    Text(point.timeLabel)
+                        .font(JarvisFont.font(.micro, mono: true))
+                        .foregroundStyle(palette.inkMuted)
+                    Spacer(minLength: JarvisDesignTokens.spaceXS)
+                    Text(hourly.format(point.value, locale: language.locale))
+                        .font(JarvisFont.font(.numSM))
+                        .foregroundStyle(palette.ink)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .jarvisPadding(.top, .xSmall)
+        .accessibilityIdentifier("voice.chart.values")
+    }
+
+    private func hourlyAccessibilitySummary(_ hourly: GeneratedHourlyTemperatureChart) -> String {
+        let low = "\(text(.chartLow)) \(hourly.format(hourly.low.value, locale: language.locale)) \(hourly.low.timeLabel)"
+        let high = "\(text(.chartHigh)) \(hourly.format(hourly.high.value, locale: language.locale)) \(hourly.high.timeLabel)"
+        if let current = hourly.currentPoint {
+            let now = "\(text(.chartNow)) \(hourly.format(current.value, locale: language.locale)) \(current.timeLabel)"
+            return "\(hourly.seriesName). \(now). \(low). \(high)."
+        }
+        return "\(hourly.seriesName). \(low). \(high)."
+    }
+
+    private func generalSection(yAxis: GeneratedChartYAxis) -> some View {
+        let plotHeight = fitsVoiceWindow ? GeneratedWorkspaceMetrics.voiceChartHeight : GeneratedWorkspaceMetrics.chartHeight
+        return JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            GeometryReader { geometry in
+                let width = max(
+                    geometry.size.width,
+                    min(
+                        CGFloat(chartPoints.count) * GeneratedWorkspaceMetrics.chartMinimumPointSpacing,
+                        GeneratedWorkspaceMetrics.chartMaximumWidth
+                    )
+                )
+                if fitsVoiceWindow {
+                    chart(width: geometry.size.width, height: plotHeight, yAxis: yAxis)
+                } else {
+                    ScrollView(.horizontal) { chart(width: width, height: plotHeight, yAxis: yAxis) }
+                }
+            }
+            .frame(height: plotHeight)
+            .padding(.top, GeneratedWorkspaceMetrics.chartTopInset)
+
+            generalValuesSection
+        }
+    }
+
+    @ViewBuilder
+    private var generalValuesSection: some View {
+        if let externalValuesExpanded {
+            if externalValuesExpanded.wrappedValue {
+                generalValuesList
+            }
+        } else {
+            DisclosureGroup(text(.showValues)) {
+                generalValuesList
+                    .jarvisPadding(.top, .xSmall)
+            }
+        }
+    }
+
+    private var generalValuesList: some View {
+        let palette = design.palette
+        return JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            ForEach(Array(data.series.enumerated()), id: \.offset) { _, series in
+                let unit = GeneratedChartSeriesUnit.parse(seriesName: series.name)
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                    Text(series.name)
+                        .font(JarvisFont.font(.subheading))
+                        .foregroundStyle(palette.ink)
+                    ForEach(Array(series.points.enumerated()), id: \.offset) { _, point in
+                        Text("\(label(point.x)) · \(GeneratedChartSeriesUnit.formatValue(point.y, unit: unit.unit, locale: language.locale))")
+                            .font(JarvisFont.font(.caption))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("voice.chart.values")
+    }
+
+    private func chart(width: CGFloat, height: CGFloat, yAxis: GeneratedChartYAxis) -> some View {
+        let palette = design.palette
+        let colors = [palette.data1, palette.data2, palette.data3, palette.data4]
         return Chart(chartPoints) { point in
             if data.kind == .bar {
                 BarMark(
@@ -437,33 +862,40 @@ private struct ChartRenderer: View {
             range: data.series.indices.map { colors[$0 % colors.count] }
         )
         .chartXScale(domain: xDomain)
-        .chartYScale(domain: yDomain)
+        .chartYScale(domain: yAxis.range)
         .chartXAxis {
-            let values = xAxisValues(maxLabels: fitsVoiceWindow ? max(2, Int(width / 76)) : 6)
+            let values = xAxisValues(maxLabels: fitsVoiceWindow ? max(2, Int(width / GeneratedWorkspaceMetrics.chartLabelWidth)) : 6)
             AxisMarks(values: values) { value in
                 let number = value.as(Double.self)
-                // The last label ends at its tick, so it stays inside the plot instead of being cut at the edge.
-                AxisValueLabel(anchor: number != nil && number == values.last ? .topTrailing : .top) {
+                // The first and last labels stay inside the plot bounds instead of clipping at the edges.
+                let anchor: UnitPoint = number != nil && number == values.first
+                    ? .topLeading
+                    : (number != nil && number == values.last ? .topTrailing : .top)
+                AxisValueLabel(anchor: anchor) {
                     if let number {
                         Text(xLabel(number))
+                            .font(JarvisFont.font(.micro, mono: true))
+                            .foregroundStyle(palette.inkFaint)
                             .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
         }
         .chartYAxis {
-            AxisMarks(position: .leading, values: yAxisValues) { value in
+            AxisMarks(position: .leading, values: yAxis.ticks) { value in
                 AxisGridLine()
-                AxisTick()
+                    .foregroundStyle(palette.grid)
                 AxisValueLabel {
                     if let number = value.as(Double.self) {
                         Text(formatNumber(number))
+                            .font(JarvisFont.font(.micro, mono: true))
+                            .foregroundStyle(palette.inkFaint)
                     }
                 }
             }
         }
         .chartLegend(position: .bottom, alignment: .leading)
-        .frame(width: width, height: GeneratedWorkspaceMetrics.chartHeight)
+        .frame(width: width, height: height)
         .accessibilityLabel(chartSummary)
     }
 
@@ -519,20 +951,6 @@ private struct ChartRenderer: View {
         return minimum == maximum ? (minimum - 0.5)...(maximum + 0.5) : minimum...maximum
     }
 
-    private var yDomain: ClosedRange<Double> {
-        let values = chartPoints.map(\.y)
-        guard var minimum = values.min(), var maximum = values.max() else { return 0...1 }
-        if data.kind != .line {
-            minimum = min(minimum, 0)
-            maximum = max(maximum, 0)
-        }
-        if minimum == maximum {
-            minimum -= 0.5
-            maximum += 0.5
-        }
-        return minimum...maximum
-    }
-
     private func xAxisValues(maxLabels: Int) -> [Double] {
         if data.kind == .bar || data.series.flatMap(\.points).contains(where: {
             if case .string = $0.x { true } else { false }
@@ -543,19 +961,8 @@ private struct ChartRenderer: View {
             return (0..<ticks).map { (Double($0) * Double(count - 1) / Double(ticks - 1)).rounded() }
         }
         let range = xDomain
-        let intervals = min(4, maxLabels - 1)
+        let intervals = min(4, max(1, maxLabels - 1))
         return (0...intervals).map { range.lowerBound + (range.upperBound - range.lowerBound) * Double($0) / Double(intervals) }
-    }
-
-    private var yAxisValues: [Double] {
-        let range = yDomain
-        let rawStep = (range.upperBound - range.lowerBound) / 4
-        let magnitude = pow(10, floor(log10(rawStep)))
-        let normalized = rawStep / magnitude
-        let step = (normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10) * magnitude
-        let first = floor(range.lowerBound / step) * step
-        return (0..<7).map { first + Double($0) * step }
-            .filter { $0 >= range.lowerBound - step / 2 && $0 <= range.upperBound + step / 2 }
     }
 
     private var chartSummary: String {
@@ -566,11 +973,17 @@ private struct ChartRenderer: View {
         case .area: kind = .chartArea
         }
         let summary = data.series.map { series in
+            let unit = GeneratedChartSeriesUnit.parse(seriesName: series.name)
             guard let minimum = series.points.map(\.y).min(),
                   let maximum = series.points.map(\.y).max() else {
                 return formatted(.chartNoValues, series.name)
             }
-            return formatted(.chartRange, series.name, formatNumber(minimum), formatNumber(maximum))
+            return formatted(
+                .chartRange,
+                series.name,
+                GeneratedChartSeriesUnit.formatValue(minimum, unit: unit.unit, locale: language.locale),
+                GeneratedChartSeriesUnit.formatValue(maximum, unit: unit.unit, locale: language.locale)
+            )
         }.joined(separator: ". ")
         return formatted(.chartSummary, text(kind), summary)
     }

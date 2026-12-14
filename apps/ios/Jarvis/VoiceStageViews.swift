@@ -101,11 +101,15 @@ struct VoiceStateLine: View {
             }
         }
         .font(JarvisFont.font(size: VoiceDesign.stateFontSize))
-        .lineLimit(1)
-        // At least the drawn height; larger text makes the line taller instead of spilling onto the captions.
-        .frame(minHeight: VoiceDesign.stateHeight)
+        .lineLimit(2)
+        .multilineTextAlignment(.center)
+        .padding(.vertical, VoiceDesign.stateVerticalPadding)
+        .padding(.horizontal, VoiceDesign.stateHorizontalPadding)
+        // Reserved, comfortably spaced full-width row so Working / live state never collides with visuals or captions.
+        .frame(maxWidth: .infinity, minHeight: VoiceDesign.stateRowMinHeight, alignment: .center)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.updatesFrequently)
+        .accessibilityIdentifier("voice.state")
     }
 }
 
@@ -261,40 +265,109 @@ private struct VoiceControlSurface<S: InsettableShape>: ViewModifier {
     }
 }
 
-/// Dots for the window in view (the one in view is long and in the accent) and "Close" for the window in view.
+/// Action row beneath a Voice window: optional secondary control (such as "Show values" for charts), page dots when
+/// several windows are open, and "Close content". Adapts cleanly on narrow widths and large Dynamic Type while keeping
+/// full touch targets.
 struct VoiceWindowPager: View {
     let count: Int
     let selectedIndex: Int
+    var secondaryTitle: String? = nil
+    var secondarySystemImage: String? = nil
+    var secondaryIdentifier: String? = nil
+    var onSecondary: (() -> Void)? = nil
     let closeTitle: String
     let onClose: () -> Void
 
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        ZStack {
-            if count > 1 {
-                HStack(spacing: VoiceDesign.pagerGap) {
-                    ForEach(0..<count, id: \.self) { index in
-                        Capsule()
-                            .fill(index == selectedIndex ? design.palette.accent : design.palette.lineStrong)
-                            .frame(width: index == selectedIndex ? VoiceDesign.pagerDotSelectedWidth : VoiceDesign.pagerDot,
-                                   height: VoiceDesign.pagerDot)
-                    }
-                }
-                .jarvisMotion(.base, value: selectedIndex)
-                .accessibilityHidden(true)
-            }
-            HStack {
-                Spacer(minLength: 0)
-                JarvisLabelledButton(
-                    title: closeTitle, systemImage: "xmark", identifier: "voice.window.close",
-                    isCompact: true, role: .ghost, action: onClose
-                )
-            }
-            .padding(.trailing, VoiceDesign.pagerCloseInset)
+        ViewThatFits(in: .horizontal) {
+            singleRow
+            stackedRow
         }
-        .frame(height: VoiceDesign.pagerHeight)
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, VoiceDesign.pagerHorizontalInset)
+        .padding(.vertical, VoiceDesign.pagerVerticalPadding)
+        .frame(maxWidth: .infinity, minHeight: VoiceDesign.pagerHeight)
+    }
+
+    @ViewBuilder
+    private var singleRow: some View {
+        if secondaryTitle == nil {
+            ZStack {
+                if count > 1 { dots }
+                HStack {
+                    Spacer(minLength: 0)
+                    closeButton.fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        } else {
+            HStack(spacing: JarvisDesignTokens.spaceSM) {
+                secondaryButton.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: JarvisDesignTokens.spaceSM)
+                if count > 1 {
+                    dots
+                    Spacer(minLength: JarvisDesignTokens.spaceSM)
+                }
+                closeButton.fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+
+    private var stackedRow: some View {
+        VStack(spacing: JarvisDesignTokens.spaceXS) {
+            if count > 1 { dots }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: JarvisDesignTokens.spaceSM) {
+                    if secondaryTitle != nil { secondaryButton }
+                    Spacer(minLength: JarvisDesignTokens.spaceSM)
+                    closeButton
+                }
+                VStack(spacing: JarvisDesignTokens.spaceXS) {
+                    if secondaryTitle != nil {
+                        secondaryButton.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    closeButton.frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+        }
+    }
+
+    private var dots: some View {
+        HStack(spacing: VoiceDesign.pagerGap) {
+            ForEach(0..<count, id: \.self) { index in
+                Capsule()
+                    .fill(index == selectedIndex ? design.palette.accent : design.palette.lineStrong)
+                    .frame(width: index == selectedIndex ? VoiceDesign.pagerDotSelectedWidth : VoiceDesign.pagerDot,
+                           height: VoiceDesign.pagerDot)
+            }
+        }
+        .jarvisMotion(.base, value: selectedIndex)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var secondaryButton: some View {
+        if let secondaryTitle, let onSecondary {
+            JarvisLabelledButton(
+                title: secondaryTitle,
+                systemImage: secondarySystemImage ?? "chevron.down",
+                identifier: secondaryIdentifier ?? "voice.window.values",
+                isCompact: true,
+                role: .ghost,
+                action: onSecondary
+            )
+        }
+    }
+
+    private var closeButton: some View {
+        JarvisLabelledButton(
+            title: closeTitle,
+            systemImage: "xmark",
+            identifier: "voice.window.close",
+            isCompact: true,
+            role: .ghost,
+            action: onClose
+        )
     }
 }
 

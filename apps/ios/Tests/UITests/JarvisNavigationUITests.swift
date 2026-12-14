@@ -211,6 +211,80 @@ final class JarvisNavigationUITests: XCTestCase {
         }
     }
 
+    /// Synthetic Voice hourly forecast + Working + long caption history coverage (#2498, #2550):
+    /// verifies the compact frameless hourly chart, unified Show values / Close content row, reserved Working row,
+    /// receded previous caption with expandable history, CC off, and Accessibility Large Dynamic Type.
+    func testVoiceWeatherWindowAndCaptionHistoryPictures() {
+        let base = [
+            "--screenshot-chat-fixture", "--screenshot-voice-fixture",
+            "--screenshot-voice-state=acting", "--screenshot-voice-panel",
+            "--screenshot-voice-weather", "--screenshot-voice-long-captions",
+        ]
+
+        // 1. CC on + Working + long caption history
+        app.terminate()
+        app.launchArguments = base
+        app.launch()
+        guard element("voice.panel").waitForExistence(timeout: 30) else {
+            attachTree("voice-weather-missing-panel")
+            return XCTFail("Voice weather window did not appear")
+        }
+        XCTAssertTrue(element("voice.chart.hourly").waitForExistence(timeout: 5), "Hourly forecast chart missing")
+        let valuesButton = element("voice.window.values")
+        let closeButton = element("voice.window.close")
+        let stateRow = element("voice.state")
+        let currentCaption = element("voice.captions.current")
+        let historyToggle = element("voice.captions.history")
+        XCTAssertTrue(valuesButton.waitForExistence(timeout: 5), "Show values action missing")
+        XCTAssertTrue(closeButton.waitForExistence(timeout: 5), "Close content action missing")
+        XCTAssertTrue(stateRow.waitForExistence(timeout: 5), "Working state row missing")
+        XCTAssertTrue(element("voice.panel.previous").waitForExistence(timeout: 5), "Previous result note missing during follow-up Working")
+        XCTAssertTrue(currentCaption.waitForExistence(timeout: 5), "Current caption missing")
+        XCTAssertTrue(historyToggle.waitForExistence(timeout: 5), "Receded earlier caption toggle missing")
+        _ = waitUntil(timeout: 2) { false }
+        XCTAssertLessThanOrEqual(abs(valuesButton.frame.midY - closeButton.frame.midY), 12,
+                                 "Show values and Close content should share one row at standard text size")
+        XCTAssertLessThanOrEqual(closeButton.frame.maxY, stateRow.frame.minY + 4,
+                                 "Window action row must not overlap the Working state row")
+        XCTAssertLessThanOrEqual(stateRow.frame.maxY, currentCaption.frame.minY + 4,
+                                 "Working state row must not overlap captions")
+        picture("design-voice-weather-working")
+
+        // Expand and collapse values from the unified action row.
+        valuesButton.tap()
+        XCTAssertTrue(element("voice.chart.values").waitForExistence(timeout: 5), "Chart values did not expand")
+        picture("design-voice-weather-values")
+        valuesButton.tap()
+        _ = waitUntil(timeout: 3) { !self.element("voice.chart.values").exists }
+
+        // Expand and collapse earlier caption history.
+        historyToggle.tap()
+        XCTAssertTrue(historyToggle.waitForExistence(timeout: 5), "Hide earlier captions control missing")
+        historyToggle.tap()
+
+        // 2. CC off with hourly weather window
+        app.terminate()
+        app.launchArguments = base + ["--screenshot-voice-captions-off"]
+        app.launch()
+        XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30), "Voice weather window missing with CC off")
+        XCTAssertTrue(element("voice.state").waitForExistence(timeout: 5), "Working state row missing with CC off")
+        XCTAssertFalse(element("voice.captions.current").exists, "Captions should stay hidden when CC is off")
+        _ = waitUntil(timeout: 2) { false }
+        picture("design-voice-weather-cc-off")
+
+        // 3. Large Dynamic Type with weather window, Working and receded captions
+        app.terminate()
+        app.launchArguments = base + ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        app.launch()
+        XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30), "Voice weather window missing at AccessibilityL")
+        XCTAssertTrue(element("voice.window.values").waitForExistence(timeout: 5), "Show values missing at AccessibilityL")
+        XCTAssertTrue(element("voice.window.close").waitForExistence(timeout: 5), "Close content missing at AccessibilityL")
+        XCTAssertTrue(element("voice.state").waitForExistence(timeout: 5), "Working state row missing at AccessibilityL")
+        XCTAssertTrue(element("voice.captions.current").waitForExistence(timeout: 5), "Current caption missing at AccessibilityL")
+        _ = waitUntil(timeout: 2) { false }
+        picture("design-voice-weather-large")
+    }
+
     /// Pictures for #2455 at the appearance extremes (`--appearance-material`): every setting at 0, every setting at
     /// its top, the most see-through mix (Glass at its top, Frost, Gradient and Glow at 0), and last the primary set,
     /// `device-profile-a`: a saved mix seen on a phone (dark, Glass 100, Frost 10, Gradient 7, Glow full, a custom card

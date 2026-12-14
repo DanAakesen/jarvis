@@ -77,3 +77,24 @@ public struct VoiceCaptions: Equatable, Sendable {
         return true
     }
 }
+
+/// Compact Voice caption selection used when a visual window is on screen: one receded previous line above the
+/// prominent current caption, while earlier lines remain available on demand.
+public struct VoiceCaptionDisplay: Equatable, Sendable {
+    public let previous: VoiceCaptionEntry?
+    public let current: VoiceCaptionEntry?
+    public let hiddenEarlierCount: Int
+
+    public var hasEarlierHistory: Bool {
+        hiddenEarlierCount > 0
+    }
+
+    public static func compact(from entries: [VoiceCaptionEntry]) -> VoiceCaptionDisplay {
+        let nonEmpty = entries.filter { !$0.text.allSatisfy(\.isWhitespace) }
+        guard let current = nonEmpty.last else {
+            return .init(previous: nil, current: nil, hiddenEarlierCount: 0)
+        }
+        let previous = nonEmpty.count >= 2 ? nonEmpty[nonEmpty.count - 2] : nil
+        return .init(previous: previous, current: current, hiddenEarlierCount: max(0, nonEmpty.count - 2))
+    }
+}

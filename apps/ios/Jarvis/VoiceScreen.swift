@@ -370,7 +370,7 @@ struct VoiceScreenView: View {
                 ))
 
                 if showsCaptionsArea {
-                    VoiceCaptionsView(model: model)
+                    VoiceCaptionsView(model: model, isCompactForWindow: windowPresent)
                         .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
                         .transition(.opacity)
                 }
@@ -435,6 +435,7 @@ struct VoiceScreenView: View {
                     runtime: workspaceRuntime,
                     language: language,
                     maximumHeight: maximum,
+                    isPendingFollowUp: !isError && model.showsWorking,
                     isPresent: $windowPresent,
                     isExpanded: $expandedWindow,
                     contentHeight: $windowContentHeight
