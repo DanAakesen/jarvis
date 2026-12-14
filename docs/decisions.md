@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-14 · Alert feedback and meal portions in Chat and Voice ([#2567](https://github.com/DanAakesen/jarvis/issues/2567))
+
+In [#2568](https://github.com/DanAakesen/jarvis/pull/2568) (`6da792c36`), PI interprets the authenticated owner's direct request once. A second intent check could veto an ordinary request to snooze an alert or log a favorite. The server still verifies the owner, target and write. For alerts it compares the most recent prior recall with the item opened by the owner, checks that the finding is unchanged and allows one operation per message. Reopening refreshes the snapshot. A restart can require another open or recall.
+
+For exact meals, PI identifies the food and supplies the label column, consumed quantity and unit in `label.basis`, with package size, item count, quoted portion and attachment reference as applicable. The server checks the owner's words and the selected photo, keeps each quantity with its food and verifies the arithmetic against one label column. It distinguishes stated consumption from label definitions and questions. A rejected fraction cannot be reused as a shorter quote or silently become a full package. A missing portion prompts a question. Estimates still require confirmation of the specific proposal.
+
+The photo follow-up lasts up to ten minutes within the same session and the last 20 messages. A new photo, history truncation or a restart can require an explicit reference. Offline tests reproduced two incorrect saves before the final fix. All 43 food request tests passed afterward, including a positive control for the photo reader and a check that uncertain portions skip image reads. Real label transcription and live Chat and Voice behavior still need owner verification.
+
 ### 2026-12-14 · Jarvis interprets direct task requests once ([#2565](https://github.com/DanAakesen/jarvis/issues/2565))
 
 A second model could refuse a task after Jarvis had already understood it. At the owner's request, [#2566](https://github.com/DanAakesen/jarvis/pull/2566) (`2f75e6803`) gives PI the same responsibility for ordinary Chat and Voice tasks as for standalone reminders. Creating, editing and completing tasks, including timed reminders and follow-ups, no longer requires a second interpretation of the conversation. The server verifies the active owner turn, target, version and write result. Tests exercised direct creation and edits with the secondary interpreter unavailable.
