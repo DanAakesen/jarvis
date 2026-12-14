@@ -40,33 +40,46 @@ retain the `daily` namespace.
   - **Deterministic server validation:** Text/voice labels are verified with positive-evidence
     arithmetic against `label.basis` or verbatim owner-stated totals, binding energy, macros,
     package fraction/size and denominator to one consistent source column and dimension, and
-    checking any `portionQuote` verbatim against the full non-rate owner turn (never Jarvis
-    replies). Package capacity descriptions (`It's a 500ml bottle`, `The bottle is 500ml`,
-    `What's in this 1kg skyr?`, `This tub is 1kg`, `I bought 1kg skyr`), container-of-item
-    phrases (`a bowl/pack of biscuits`, `a box of bars`), vague household measures (`a spoonful`,
-    `2 of these`), rate-noun repetition (`Log biscuits, 120 kcal per 2 biscuits`), foreign-meal
-    weights (`200g chicken` when logging skyr, `500ml water` when logging a shake) and English
-    prepositional `to` (`to lunch`) never substantiate a consumed quantity, while fractional
-    package phrases (`half of the 500ml bottle`, `half a 500ml bottle`, `en halv 500ml flaske`,
-    `half of the 1kg tub`) scale by the stated fraction and Danish clause-level numeric `to`
-    works across arbitrary Danish nouns without a closed noun list.
+    checking any `portionQuote` verbatim against the target-scoped non-rate owner text (never
+    Jarvis replies). Core invariant: absence of portion evidence is distinct from present but
+    ambiguous, conflicting, or unbound evidence — an unconsumed sub-unit fraction or conflicting
+    amount returns a mismatch and never silently defaults a single-unit item to 100%. Package
+    capacity descriptions (`It's a 500ml bottle`, `The bottle is 500ml`, `What's in this 1kg
+    skyr?`, `This tub is 1kg, what's in it?`, `I bought 1kg skyr`), container-of-item phrases
+    (`a bowl/pack of biscuits`, `a box of bars`), vague household measures (`a spoonful`, `2 of
+    these`), rate-noun repetition (`Log biscuits, 120 kcal per 2 biscuits`), foreign-meal
+    weights and counts in either order (`200g chicken` / `chicken 200g`, `water (500ml)`, `2
+    eggs` when logging skyr, a shake, or a protein bar) and English prepositional `to` (`to
+    lunch`, `Add to favorites`) never substantiate a consumed quantity. Polite question requests
+    (`Can you log 250ml of this?`, `Kan du logge 250ml af denne?`), natural tails (`250g
+    thanks`, `I had 250g from the tub`, `Jeg fik 250g fra bøtten`, `I drank 250ml this morning,
+    log it`), fractional package phrases with possessives, qualifiers or parentheses (`half of
+    my 500ml bottle`, `halvdelen af min 500ml flaske`, `half a bottle (500ml)`, `half of my 1kg
+    tub`), predicate portion replies to `needs_portion` (`That's 250g`, `Det er 250g`, `My
+    portion is 250g`) and contextual Danish numeric `to` (`Log to proteinbarer, 200 kcal per
+    bar`, `To proteinbarer`, `Log to æg, 70 kcal per æg`, `To bøtter/flasker/dåser`) work
+    without a closed Danish noun list.
   - **Photo label verification and session binding:** Current and recent fresh owner
     product-label photos (10-minute non-future eligibility window) are verified once through the
     structured [label photo reader](photo-label.ts) (reusing `ImageJsonModel`,
     `chooseMealPhotoModel` and `vision` usage accounting; caching bounded facts for 15 minutes
-    and zeroing raw bytes in `finally`). An explicit `attachmentId` selects that image only:
-    turns on or after any newer photo (photo B) never supply portions to an older photo A, and
-    foreign-meal quantities in the current or intervening turns are isolated rather than merged.
-    Unexpired session-scoped `needs_portion` continuations require the originating photo and
-    request in bounded history with no newer photo, history error, intervening owner turn, or
-    foreign-meal quantity, and accept natural replies with ordinary fillers (`I had two servings`,
-    `Jeg fik halvanden portion`, `Sorry, I meant 150g`, `Okay, 250g`, `Jeg fik kun 250g`,
-    `I ate all of it`, `Jeg spiste en hel bøtte`) without requiring an ID. Missing
-    `servingsPerPackage` or capacity-only descriptions return `needs_portion`; uncertain or
-    guessed portions (`about half`, `I guess I drank about half`) preserve uncertainty and return
-    `needs_estimate` with zero vision calls. Verified label photos keep `photo` (Chat) or `mixed`
-    (Voice + photo) capture method and `photo-label` provenance; owner-stated exact numbers keep
-    `user-exact`.
+    and zeroing raw bytes in `finally`). Target meal hints are seeded strictly from `mealName`
+    and verified photo product metadata, never from all words in the owner's turn text, so
+    foreign-meal clauses stay isolated on current-photo, preceding-photo, explicit-ID, pending,
+    and text-only paths. An explicit `attachmentId` selects that image only: turns on or after
+    any newer photo (photo B) never supply portions to an older photo A. Genuine single-unit
+    photos retain the referencing owner message so prompt-compliant verbatim `portionQuote`
+    values (`this bottle`, `Log it`) validate against the target-scoped owner text without
+    accepting capacity numbers, foreign clauses, or uncertainty. Unexpired session-scoped
+    `needs_portion` continuations require the originating photo and request in bounded history
+    with no newer photo, history error, intervening owner turn, or foreign-meal quantity, and
+    accept natural replies with ordinary fillers (`I had two servings`, `Jeg fik halvanden
+    portion`, `Sorry, I meant 150g`, `Okay, 250g`, `Jeg fik kun 250g`, `I ate all of it`, `Jeg
+    spiste en hel bøtte`) without requiring an ID. Missing `servingsPerPackage` or capacity-only
+    descriptions return `needs_portion`; uncertain or guessed portions (`about half`, `I guess I
+    drank about half`) preserve uncertainty and return `needs_estimate` with zero vision calls.
+    Verified label photos keep `photo` (Chat) or `mixed` (Voice + photo) capture method and
+    `photo-label` provenance; owner-stated exact numbers keep `user-exact`.
   - **Residual semantic limits:** Deterministic validation cannot resolve implicit multi-sentence
     co-reference across arbitrary unrelated foods without a meal name, pronoun, or active
     `needs_portion` prompt, nor can it prove an unstated package weight that appears neither on

@@ -16,7 +16,7 @@ import { resolveHealthOwner } from '../owner.js';
 import { favoriteFingerprint, projectNutritionRecord } from '../records.js';
 import { activeHealthSession, currentHealthMessage } from './context.js';
 import {
-  buildTargetMealHints, energyTextPattern, evaluatePhotoLabelNutrients, groundedLabelNutrients,
+  buildTargetMealHints, energyTextPattern, evaluatePhotoLabelNutrients, extractPortionEvidence, groundedLabelNutrients,
   hasExplicitExactPortion, hasForeignFoodQuantity, hasUncertainPortion, productMatchesMealName,
 } from './food-label.js';
 import { readOwnerMessageById } from '../../core/owner-message.js';
@@ -158,6 +158,7 @@ interface PhotoTarget {
   readonly source: FoodSourceMessage;
   readonly attachment: { readonly id: string; readonly contentType: PhotoLabelContentType };
   readonly isPreceding: boolean;
+  readonly isPendingReply: boolean;
   readonly ownerTurns: readonly FoodSourceMessage[];
   readonly targetHints: ReadonlySet<string>;
 }
@@ -186,11 +187,11 @@ function eligibleImages(source: FoodSourceMessage): { readonly id: string; reado
 const directPhotoPronounPattern = /\b(?:it|den|det|same|samme)\b/iu;
 const bareDemonstrativePattern = /\b(?:this|that|these|those|denne|dette)(?:\s*(?:$|[.,!?;:]|(?:for|to|as|at|in|on|til|som|på|please|tak)\b)|\s+(?:one|whole|entire|full|bottle|tub|pack|package|box|can|bag|bar|container|serving|servings|portion|portioner|flaske(?:n)?|bøtte(?:n)?|pakke(?:n)?|dåse(?:n)?|pose(?:n)?)\b)/iu;
 const ofDemonstrativePattern = /\b(?:of|af)\s+(?:this|that|these|those|it|denne|dette|den|det)\b/iu;
-const explicitContainerPattern = /\b(?:the\s+(?:whole|entire|full)\s+(?:bottle|tub|pack|package|box|can|bag|bar|thing|one)|whole\s+(?:bottle|tub|pack|package|box|can|bag)|hele\s+(?:flasken|bøtten|pakken|dåsen|posen)|en\s+hel\s+(?:flaske|bøtte|pakke|dåse|pose)|all\s+of\s+it)\b/iu;
+const explicitContainerPattern = /\b(?:the\s+(?:whole|entire|full)\s+(?:bottle|tub|pack|package|box|can|bag|bar|thing|one)|whole\s+(?:bottle|tub|pack|package|box|can|bag)|(?:from|of)\s+(?:the|my)\s+(?:bottle|tub|pack|package|box|can|bag|bar|container)|(?:fra|af)\s+(?:min\s+|mit\s+)?(?:flasken?|bøtten?|pakken?|dåsen?|posen?)|hele\s+(?:flasken|bøtten|pakken|dåsen|posen)|en\s+hel\s+(?:flaske|bøtte|pakke|dåse|pose)|all\s+of\s+it)\b/iu;
 
 function sharesHintWord(text: string, hints: ReadonlySet<string>): boolean {
   if (hints.size === 0) return false;
-  for (const word of text.toLowerCase().match(/[\p{L}]{3,}/gu) ?? []) {
+  for (const word of text.toLowerCase().match(/[\p{L}]{2,}/gu) ?? []) {
     if (hints.has(word)) return true;
   }
   return false;
@@ -206,12 +207,24 @@ function precedingPhotoReferenced(sourceText: string, photoSourceText: string): 
 function resolveEffectivePhotoPortion(
   ownerTurns: readonly FoodSourceMessage[],
   hints: ReadonlySet<string>,
-): { readonly kind: 'uncertain' } | { readonly kind: 'exact'; readonly text: string } | { readonly kind: 'none'; readonly text: '' } {
-  for (const turn of ownerTurns) {
+  isPendingReply: boolean,
+):
+  | { readonly kind: 'uncertain' }
+  | { readonly kind: 'conflict' }
+  | { readonly kind: 'exact'; readonly text: string; readonly allowPredicatePortion: boolean }
+  | { readonly kind: 'none'; readonly text: string; readonly allowPredicatePortion: boolean } {
+  for (let i = 0; i < ownerTurns.length; i += 1) {
+    const turn = ownerTurns[i]!;
+    const allowPredicatePortion = isPendingReply && i === 0;
     if (hasUncertainPortion(turn.text)) return { kind: 'uncertain' };
-    if (hasExplicitExactPortion(turn.text, hints)) return { kind: 'exact', text: turn.text };
+    const ev = extractPortionEvidence(turn.text, { targetHints: hints, allowPredicatePortion });
+    if (ev.kind === 'conflict') return { kind: 'conflict' };
+    if (ev.kind === 'mass_vol' || ev.kind === 'serving' || ev.kind === 'package') {
+      return { kind: 'exact', text: turn.text, allowPredicatePortion };
+    }
   }
-  return { kind: 'none', text: '' };
+  const retained = ownerTurns.map(turn => turn.text.trim()).filter(Boolean).join('\n');
+  return { kind: 'none', text: retained, allowPredicatePortion: false };
 }
 
 function collectBoundInterveningTurns(
@@ -254,12 +267,12 @@ async function resolveInteractivePhotoTarget(
   if (attachmentId) {
     const match = currentImages.find(entry => entry.id.toLowerCase() === attachmentId.toLowerCase());
     if (match) {
-      const targetHints = buildTargetMealHints(source.text, mealName);
-      return { target: { source, attachment: match, isPreceding: false, ownerTurns: [source], targetHints } };
+      const targetHints = buildTargetMealHints(mealName);
+      return { target: { source, attachment: match, isPreceding: false, isPendingReply: false, ownerTurns: [source], targetHints } };
     }
   } else if (currentImages.length === 1) {
-    const targetHints = buildTargetMealHints(source.text, mealName);
-    return { target: { source, attachment: currentImages[0]!, isPreceding: false, ownerTurns: [source], targetHints } };
+    const targetHints = buildTargetMealHints(mealName);
+    return { target: { source, attachment: currentImages[0]!, isPreceding: false, isPendingReply: false, ownerTurns: [source], targetHints } };
   } else if (currentImages.length > 1) {
     return { target: 'ambiguous' };
   }
@@ -306,7 +319,10 @@ async function resolveInteractivePhotoTarget(
       return { target: undefined, invalidatePending: Boolean(pending) };
     }
     const candidate = prior[matchIndex]! as FoodSourceMessage;
-    const targetHints = buildTargetMealHints(candidate.text, mealName);
+    const matchesPending = pending && pending.attachment.id.toLowerCase() === matchedAttachment.id.toLowerCase()
+      && BigInt(pending.requestId) < BigInt(source.id)
+      && !prior.some(m => m.role === 'dan' && BigInt(m.id) > BigInt(pending.requestId));
+    const targetHints = buildTargetMealHints(mealName, matchesPending ? pending.productName : undefined);
     const chronologicalAfterPhotoA: FoodSourceMessage[] = [];
     for (let i = matchIndex - 1; i >= 0; i -= 1) {
       const turn = prior[i]!;
@@ -325,6 +341,7 @@ async function resolveInteractivePhotoTarget(
         source: candidate,
         attachment: matchedAttachment,
         isPreceding: true,
+        isPendingReply: Boolean(matchesPending),
         ownerTurns: [source, ...bound, candidate],
         targetHints,
       },
@@ -337,7 +354,7 @@ async function resolveInteractivePhotoTarget(
   if (pending) {
     const photoInHistory = prior.some(m => m.role === 'dan' && m.id === pending.source.id);
     const requestInHistory = prior.some(m => m.role === 'dan' && m.id === pending.requestId);
-    const targetHints = buildTargetMealHints(pending.source.text, mealName, pending.productName);
+    const targetHints = buildTargetMealHints(mealName, pending.productName, pending.mealName);
     const mealMatches = productMatchesMealName(pending.productName, mealName) || productMatchesMealName(pending.mealName, mealName);
     const hasInterveningOwnerTurnAfterRequest = prior.some(
       m => m.role === 'dan' && BigInt(m.id) > BigInt(pending.requestId),
@@ -370,6 +387,7 @@ async function resolveInteractivePhotoTarget(
           source: pending.source,
           attachment: pending.attachment,
           isPreceding: true,
+          isPendingReply: true,
           ownerTurns: [source, ...bound, pending.source],
           targetHints,
         },
@@ -409,7 +427,7 @@ async function resolveInteractivePhotoTarget(
     } catch { break; }
   }
 
-  const targetHints = buildTargetMealHints(latestOwner.text, mealName);
+  const targetHints = buildTargetMealHints(mealName);
   const immediatePortionCorrection = interveningOwnerTurns.length === 0 &&
     hasExplicitExactPortion(latestOwner.text, targetHints) &&
     hasExplicitExactPortion(source.text, targetHints);
@@ -426,6 +444,7 @@ async function resolveInteractivePhotoTarget(
       source: latestOwner,
       attachment: latestImages[0]!,
       isPreceding: true,
+      isPendingReply: false,
       ownerTurns: [source, ...interveningOwnerTurns, latestOwner],
       targetHints,
     },
@@ -572,27 +591,38 @@ export function healthFoodTool(
             pendingPhotoPortions.delete(pendingKey);
             return needsEstimate;
           }
-          const textGrounded = verifiedLabel || (!attachmentId && groundedLabelNutrients(source.text, nutrients, basis));
+          const textGrounded = verifiedLabel || (!attachmentId && groundedLabelNutrients(source.text, nutrients, basis, mealName));
           if (!textGrounded) {
             const pending = pendingPhotoPortions.get(pendingKey);
             if (pending && clock - pending.source.at.getTime() > precedingPhotoWindowMs) {
               pendingPhotoPortions.delete(pendingKey);
             }
+            const activePending = pendingPhotoPortions.get(pendingKey);
             const resolution = await resolveInteractivePhotoTarget(
-              request, source, attachmentId, mealName, pendingPhotoPortions.get(pendingKey), clock, signal,
+              request, source, attachmentId, mealName, activePending, clock, signal,
             );
             if (resolution.invalidatePending) pendingPhotoPortions.delete(pendingKey);
             const photoTarget = resolution.target;
             if (!photoTarget || photoTarget === 'ambiguous') return needsEstimate;
-            const portion = resolveEffectivePhotoPortion(photoTarget.ownerTurns, photoTarget.targetHints);
-            if (portion.kind === 'uncertain') {
+            const initialPortion = resolveEffectivePhotoPortion(
+              photoTarget.ownerTurns, photoTarget.targetHints, photoTarget.isPendingReply,
+            );
+            if (initialPortion.kind === 'uncertain' || initialPortion.kind === 'conflict') {
               pendingPhotoPortions.delete(pendingKey);
               return needsEstimate;
             }
             const facts = await readVerifiedPhotoLabel(request, owner, photoTarget.attachment, signal, clock);
             if (!facts) return needsEstimate;
+            const finalHints = buildTargetMealHints(
+              mealName, facts.productName, photoTarget.isPendingReply ? activePending?.productName : undefined,
+            );
+            const portion = resolveEffectivePhotoPortion(photoTarget.ownerTurns, finalHints, photoTarget.isPendingReply);
+            if (portion.kind === 'uncertain' || portion.kind === 'conflict') {
+              pendingPhotoPortions.delete(pendingKey);
+              return needsEstimate;
+            }
             const photoStatus = evaluatePhotoLabelNutrients(
-              facts, portion.text, mealName, nutrients, basis, photoTarget.targetHints,
+              facts, portion.text, mealName, nutrients, basis, finalHints, portion.allowPredicatePortion,
             );
             if (photoStatus === 'missing_portion') {
               if (pendingPhotoPortions.size >= maxPhotoLabelCacheEntries) {

@@ -2534,6 +2534,564 @@ describe('interactive owner PI ordinary food actions without second-model re-int
     ]));
   });
 
+  it('recheck blocker 1: fractions govern capacity with possessives, qualifiers, and parentheses on Chat and Voice', async () => {
+    const bottlePhoto = [{ id: '99999999-9999-4999-8999-999999999901', name: 'bottle.jpg', contentType: 'image/jpeg', size: 1200 }];
+    const skyrPhoto = [{ id: '99999999-9999-4999-8999-999999999902', name: 'skyr.jpg', contentType: 'image/jpeg', size: 1500 }];
+    const bottleLabel = {
+      productName: 'Arla Protein Shake',
+      packageQuantity: 500, packageUnit: 'ml' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: 1,
+      columns: [
+        { basisKind: 'per_100ml' as const, basisQuantity: 100, basisUnit: 'ml' as const, energyValue: 81, energyUnit: 'kcal' as const, proteinGrams: 9.6, carbohydratesGrams: 5.5, fatGrams: 1.8, fiberGrams: null },
+      ],
+    };
+    const skyrTubLabel = {
+      productName: 'Arla Skyr',
+      packageQuantity: 1000, packageUnit: 'g' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: null,
+      columns: [
+        { basisKind: 'per_100g' as const, basisQuantity: 100, basisUnit: 'g' as const, energyValue: 65, energyUnit: 'kcal' as const, proteinGrams: 11, carbohydratesGrams: 4, fatGrams: 0.2, fiberGrams: null },
+      ],
+    };
+    const readResult = (label: typeof bottleLabel | typeof skyrTubLabel) => ({
+      label, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+    });
+
+    for (const channel of ['chat', 'voice'] as const) {
+      const expectedCapture = channel === 'voice' ? 'mixed' : 'photo';
+      for (const item of [
+        { text: 'I drank half of my 500ml bottle', quote: 'half of my 500ml bottle' },
+        { text: 'Jeg drak halvdelen af min 500ml flaske', quote: 'halvdelen af min 500ml flaske' },
+        { text: 'I drank half a bottle (500ml)', quote: 'half a bottle (500ml)' },
+        { text: 'I drank half of my cold 500ml bottle', quote: 'half of my cold 500ml bottle' },
+      ]) {
+        const turn = piTurn(channel, item.text, {
+          attachments: bottlePhoto,
+          attachmentBytes: { [bottlePhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(bottleLabel)),
+        });
+        // Adversarial full-bottle proposal (405 kcal) must be rejected with zero writes.
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48,
+            basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 500, consumedUnit: 'ml', portionQuote: '500ml' },
+          },
+        }, turn.request, signal), `${channel}: reject full 405 for ${item.text}`).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+        expect(turn.publish).not.toHaveBeenCalled();
+
+        // Expected half-bottle proposal (250 ml = 203 kcal, 24 g protein) commits.
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Protein Shake', energyKcal: 203, proteinGrams: 24,
+            basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 250, consumedUnit: 'ml', portionQuote: item.quote },
+          },
+        }, turn.request, signal), `${channel}: accept 250ml for ${item.text}`).toMatchObject({
+          status: 'committed', record: { energy_kcal: 203, protein_grams: 24, capture_method: expectedCapture },
+        });
+      }
+
+      // Core invariant: an unconsumed sub-unit fraction never silently falls back to a full 500ml unit.
+      const brokenFraction = piTurn(channel, 'I drank half — from this 500ml bottle', {
+        attachments: bottlePhoto,
+        attachmentBytes: { [bottlePhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(bottleLabel)),
+      });
+      expect(await brokenFraction.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48 },
+      }, brokenFraction.request, signal), `${channel}: reject full 405 when fraction is unconsumed`).toMatchObject({
+        status: 'needs_estimate', intakeLogged: false,
+      });
+      expect(brokenFraction.publish).not.toHaveBeenCalled();
+
+      // Half of my 1kg tub -> 500g / 325 kcal, never 650 kcal.
+      const halfMyTub = piTurn(channel, 'I ate half of my 1kg tub', {
+        attachments: skyrPhoto,
+        attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel)),
+      });
+      expect(await halfMyTub.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Skyr', energyKcal: 650, proteinGrams: 110,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 1000, consumedUnit: 'g', portionQuote: '1kg' },
+        },
+      }, halfMyTub.request, signal), `${channel}: reject 650 for half of my 1kg tub`).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+      expect(halfMyTub.publish).not.toHaveBeenCalled();
+      expect(await halfMyTub.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Skyr', energyKcal: 325, proteinGrams: 55,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 0.5, consumedUnit: 'package', packageQuantity: 1, packageUnit: 'kg', portionQuote: 'half of my 1kg tub' },
+        },
+      }, halfMyTub.request, signal), `${channel}: accept 325 for half of my 1kg tub`).toMatchObject({
+        status: 'committed', record: { energy_kcal: 325, protein_grams: 55, capture_method: expectedCapture },
+      });
+    }
+  });
+
+  it('recheck blocker 2: polite question requests and predicate portion replies save the requested portion without weakening capacity/purchase/inquiry guards on Chat and Voice', async () => {
+    const bottlePhoto = [{ id: '99999999-9999-4999-8999-999999999911', name: 'bottle.jpg', contentType: 'image/jpeg', size: 1200 }];
+    const skyrPhoto = [{ id: '99999999-9999-4999-8999-999999999912', name: 'skyr.jpg', contentType: 'image/jpeg', size: 1500 }];
+    const bottleLabel = {
+      productName: 'Arla Protein Shake',
+      packageQuantity: 500, packageUnit: 'ml' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: 1,
+      columns: [
+        { basisKind: 'per_100ml' as const, basisQuantity: 100, basisUnit: 'ml' as const, energyValue: 81, energyUnit: 'kcal' as const, proteinGrams: 9.6, carbohydratesGrams: 5.5, fatGrams: 1.8, fiberGrams: null },
+      ],
+    };
+    const skyrTubLabel = {
+      productName: 'Arla Skyr',
+      packageQuantity: 1000, packageUnit: 'g' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: null,
+      columns: [
+        { basisKind: 'per_100g' as const, basisQuantity: 100, basisUnit: 'g' as const, energyValue: 65, energyUnit: 'kcal' as const, proteinGrams: 11, carbohydratesGrams: 4, fatGrams: 0.2, fiberGrams: null },
+      ],
+    };
+    const readResult = (label: typeof bottleLabel | typeof skyrTubLabel) => ({
+      label, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+    });
+
+    for (const channel of ['chat', 'voice'] as const) {
+      const expectedCapture = channel === 'voice' ? 'mixed' : 'photo';
+
+      for (const question of [
+        'Can you log 250ml of this?',
+        'Kan du logge 250ml af denne?',
+      ]) {
+        const turn = piTurn(channel, question, {
+          attachments: bottlePhoto,
+          attachmentBytes: { [bottlePhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(bottleLabel)),
+        });
+        // Adversarial full-bottle proposal (500 ml / 405 kcal) must NEVER commit.
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: { mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48 },
+        }, turn.request, signal), `${channel}: reject 500ml for ${question}`).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+        expect(turn.publish).not.toHaveBeenCalled();
+
+        // Exact 250 ml / 203 kcal commits cleanly.
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Protein Shake', energyKcal: 203, proteinGrams: 24,
+            basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 250, consumedUnit: 'ml', portionQuote: '250ml' },
+          },
+        }, turn.request, signal), `${channel}: commit 250ml for ${question}`).toMatchObject({
+          status: 'committed', record: { energy_kcal: 203, protein_grams: 24, capture_method: expectedCapture },
+        });
+      }
+
+      // Text-only polite question: "Can you log 250g skyr, 65 kcal per 100g?"
+      const textQuestion = piTurn(channel, 'Can you log 250g skyr, 65 kcal per 100g?');
+      expect(await textQuestion.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Skyr', energyKcal: 163,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', consumedQuantity: 250, consumedUnit: 'g', portionQuote: '250g' },
+        },
+      }, textQuestion.request, signal), `${channel}: text question`).toMatchObject({
+        status: 'committed', record: { energy_kcal: 163 },
+      });
+
+      // Pending needs_portion replies: "That's 250g", "Det er 250g", "My portion is 250g".
+      for (const reply of ['That’s 250g', 'Det er 250g', 'My portion is 250g']) {
+        const turn = piTurn(channel, 'What is in this skyr?', {
+          attachments: skyrPhoto,
+          attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel)),
+        });
+        turn.next('Arla Skyr is 65 kcal per 100 g.', 'jarvis', 1);
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: { mealName: 'Arla Skyr', energyKcal: 650, proteinGrams: 110 },
+        }, turn.next('Log it', 'dan', 1), signal)).toMatchObject({ status: 'needs_portion', intakeLogged: false });
+        turn.next('How much of Arla Skyr did you have?', 'jarvis', 1);
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Skyr', energyKcal: 163, proteinGrams: 27.5,
+            basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 250, consumedUnit: 'g', portionQuote: '250g' },
+          },
+        }, turn.next(reply, 'dan', 1), signal), `${channel}: pending reply ${reply}`).toMatchObject({
+          status: 'committed', record: { energy_kcal: 163, protein_grams: 27.5, capture_method: expectedCapture },
+        });
+      }
+
+      // Pending reply describing tub capacity ("The tub is 1kg") still asks for portion (zero writes).
+      const pendingCapacity = piTurn(channel, 'What is in this skyr?', {
+        attachments: skyrPhoto,
+        attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel)),
+      });
+      pendingCapacity.next('Arla Skyr is 65 kcal per 100 g.', 'jarvis', 1);
+      expect(await pendingCapacity.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Arla Skyr', energyKcal: 650, proteinGrams: 110 },
+      }, pendingCapacity.next('Log it', 'dan', 1), signal)).toMatchObject({ status: 'needs_portion', intakeLogged: false });
+      pendingCapacity.next('How much of Arla Skyr did you have?', 'jarvis', 1);
+      expect(await pendingCapacity.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Skyr', energyKcal: 650, proteinGrams: 110,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 1000, consumedUnit: 'g', portionQuote: '1kg' },
+        },
+      }, pendingCapacity.next('The tub is 1kg', 'dan', 1), signal), `${channel}: pending capacity stays needs_portion`).toMatchObject({
+        status: 'needs_portion', intakeLogged: false,
+      });
+      expect(pendingCapacity.publish).not.toHaveBeenCalled();
+    }
+  });
+
+  it('recheck blocker 3: preserves natural prepositions/time/polite tails and isolates foreign weights and counts in both orders across photo, pending, explicit ID, and text paths on Chat and Voice', async () => {
+    const bottlePhoto = [{ id: '99999999-9999-4999-8999-999999999921', name: 'bottle.jpg', contentType: 'image/jpeg', size: 1200 }];
+    const skyrPhoto = [{ id: '99999999-9999-4999-8999-999999999922', name: 'skyr.jpg', contentType: 'image/jpeg', size: 1500 }];
+    const bottleLabel = {
+      productName: 'Arla Protein Shake',
+      packageQuantity: 500, packageUnit: 'ml' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: 1,
+      columns: [
+        { basisKind: 'per_100ml' as const, basisQuantity: 100, basisUnit: 'ml' as const, energyValue: 81, energyUnit: 'kcal' as const, proteinGrams: 9.6, carbohydratesGrams: 5.5, fatGrams: 1.8, fiberGrams: null },
+      ],
+    };
+    const skyrTubLabel = {
+      productName: 'Arla Skyr',
+      packageQuantity: 1000, packageUnit: 'g' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: null,
+      columns: [
+        { basisKind: 'per_100g' as const, basisQuantity: 100, basisUnit: 'g' as const, energyValue: 65, energyUnit: 'kcal' as const, proteinGrams: 11, carbohydratesGrams: 4, fatGrams: 0.2, fiberGrams: null },
+      ],
+    };
+    const readResult = (label: typeof bottleLabel | typeof skyrTubLabel) => ({
+      label, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+    });
+
+    for (const channel of ['chat', 'voice'] as const) {
+      const expectedCapture = channel === 'voice' ? 'mixed' : 'photo';
+
+      // Positive: "I drank 250ml this morning, log it" must save 250ml (203 kcal), NEVER whole 500ml (405 kcal).
+      const morningTurn = piTurn(channel, 'I drank 250ml this morning, log it', {
+        attachments: bottlePhoto,
+        attachmentBytes: { [bottlePhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(bottleLabel)),
+      });
+      expect(await morningTurn.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48 },
+      }, morningTurn.request, signal), `${channel}: reject whole 405 on 250ml this morning`).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+      expect(morningTurn.publish).not.toHaveBeenCalled();
+      expect(await morningTurn.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Protein Shake', energyKcal: 203, proteinGrams: 24,
+          basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 250, consumedUnit: 'ml', portionQuote: '250ml' },
+        },
+      }, morningTurn.request, signal), `${channel}: commit 250ml this morning`).toMatchObject({
+        status: 'committed', record: { energy_kcal: 203, protein_grams: 24, capture_method: expectedCapture },
+      });
+
+      // Positive: "250g thanks", "I had 250g from the tub", "Jeg fik 250g fra bøtten" (both direct photo & pending).
+      for (const phrase of ['I had 250g from the tub', 'Jeg fik 250g fra bøtten']) {
+        const directTurn = piTurn(channel, phrase, {
+          attachments: skyrPhoto,
+          attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel)),
+        });
+        expect(await directTurn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Skyr', energyKcal: 163, proteinGrams: 27.5,
+            basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 250, consumedUnit: 'g', portionQuote: '250g' },
+          },
+        }, directTurn.request, signal), `${channel}: direct ${phrase}`).toMatchObject({
+          status: 'committed', record: { energy_kcal: 163, protein_grams: 27.5, capture_method: expectedCapture },
+        });
+      }
+
+      const thanksPending = piTurn(channel, 'What is in this skyr?', {
+        attachments: skyrPhoto,
+        attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel)),
+      });
+      thanksPending.next('Arla Skyr is 65 kcal per 100 g.', 'jarvis', 1);
+      expect(await thanksPending.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Arla Skyr', energyKcal: 650, proteinGrams: 110 },
+      }, thanksPending.next('Log it', 'dan', 1), signal)).toMatchObject({ status: 'needs_portion', intakeLogged: false });
+      thanksPending.next('How much of Arla Skyr did you have?', 'jarvis', 1);
+      expect(await thanksPending.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Skyr', energyKcal: 163, proteinGrams: 27.5,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 250, consumedUnit: 'g', portionQuote: '250g' },
+        },
+      }, thanksPending.next('250g thanks', 'dan', 1), signal), `${channel}: pending 250g thanks`).toMatchObject({
+        status: 'committed', record: { energy_kcal: 163, protein_grams: 27.5, capture_method: expectedCapture },
+      });
+
+      // Adversarial: current attached skyr photo with foreign weight (both orders) must NEVER borrow 200g chicken!
+      for (const caption of [
+        'I had 200g chicken, also log this skyr',
+        'chicken 200g, also log the skyr',
+        'Log this skyr, I also had 200g chicken',
+      ]) {
+        const attachedForeign = piTurn(channel, caption, {
+          attachments: skyrPhoto,
+          attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel)),
+        });
+        expect(await attachedForeign.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: 'Arla Skyr', energyKcal: 130, proteinGrams: 22,
+            basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 200, consumedUnit: 'g', portionQuote: '200g' },
+          },
+        }, attachedForeign.request, signal), `${channel}: attached foreign ${caption}`).toMatchObject({
+          status: 'needs_portion', intakeLogged: false,
+        });
+        expect(attachedForeign.publish).not.toHaveBeenCalled();
+      }
+
+      // Adversarial: explicit attachmentId with reverse-order "chicken 200g, also log the skyr" and "water (500ml), log the shake".
+      const explicitReverse = piTurn(channel, 'What is in this skyr?', {
+        attachments: skyrPhoto,
+        attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel)),
+      });
+      explicitReverse.next('Arla Skyr is 65 kcal per 100 g.', 'jarvis', 1);
+      expect(await explicitReverse.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Skyr', energyKcal: 130, proteinGrams: 22,
+          attachmentId: skyrPhoto[0]!.id,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 200, consumedUnit: 'g', portionQuote: '200g' },
+        },
+      }, explicitReverse.next('chicken 200g, also log the skyr', 'dan', 2), signal), `${channel}: explicit reverse chicken 200g`).toMatchObject({
+        status: 'needs_portion', intakeLogged: false,
+      });
+      expect(explicitReverse.publish).not.toHaveBeenCalled();
+
+      const waterParenBytes = vi.fn(async () => Buffer.from([1, 2]));
+      const waterParenReader = vi.fn<ReadNutritionLabelPhoto>(async () => readResult(bottleLabel));
+      const explicitWaterParen = piTurn(channel, 'I drank about half', {
+        attachments: bottlePhoto,
+        attachmentBytes: waterParenBytes,
+        nutritionLabelPhoto: waterParenReader,
+      });
+      explicitWaterParen.next('Arla Protein Shake is 405 kcal.', 'jarvis', 1);
+      expect(await explicitWaterParen.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48,
+          attachmentId: bottlePhoto[0]!.id,
+          basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 500, consumedUnit: 'ml', portionQuote: '500ml' },
+        },
+      }, explicitWaterParen.next('I drank water (500ml), log the shake', 'dan', 2), signal), `${channel}: explicit water (500ml)`).toMatchObject({
+        status: 'needs_estimate', intakeLogged: false,
+      });
+      expect(explicitWaterParen.publish).not.toHaveBeenCalled();
+      expect(waterParenBytes).not.toHaveBeenCalled();
+      expect(waterParenReader).not.toHaveBeenCalled();
+
+      // Adversarial text-only: foreign weight AND foreign count (both orders) must NEVER borrow.
+      for (const badText of [
+        {
+          text: 'I had 200g chicken, also log skyr 65 kcal per 100g',
+          label: { mealName: 'Skyr', energyKcal: 130, basis: { kind: 'per_100g' as const, energy: 65, energyUnit: 'kcal' as const, consumedQuantity: 200, consumedUnit: 'g' as const, portionQuote: '200g' } },
+        },
+        {
+          text: 'chicken 200g, also log skyr 65 kcal per 100g',
+          label: { mealName: 'Skyr', energyKcal: 130, basis: { kind: 'per_100g' as const, energy: 65, energyUnit: 'kcal' as const, consumedQuantity: 200, consumedUnit: 'g' as const, portionQuote: '200g' } },
+        },
+        {
+          text: 'Log skyr 65 kcal per 100g, I also had 200g chicken',
+          label: { mealName: 'Skyr', energyKcal: 130, basis: { kind: 'per_100g' as const, energy: 65, energyUnit: 'kcal' as const, consumedQuantity: 200, consumedUnit: 'g' as const, portionQuote: '200g' } },
+        },
+        {
+          text: 'I had 2 eggs, also log protein bar 200 kcal per bar',
+          label: { mealName: 'Protein Bar', energyKcal: 400, basis: { kind: 'per_serving' as const, energy: 200, energyUnit: 'kcal' as const, consumedQuantity: 2, consumedUnit: 'serving' as const, portionQuote: '2' } },
+        },
+        {
+          text: 'Log protein bar 200 kcal per bar, I also had 2 eggs',
+          label: { mealName: 'Protein Bar', energyKcal: 400, basis: { kind: 'per_serving' as const, energy: 200, energyUnit: 'kcal' as const, consumedQuantity: 2, consumedUnit: 'serving' as const, portionQuote: '2' } },
+        },
+      ]) {
+        const turn = piTurn(channel, badText.text);
+        expect(await turn.direct.execute({ operation: 'log_exact', label: badText.label }, turn.request, signal), `${channel}: text foreign ${badText.text}`).toMatchObject({
+          status: 'needs_estimate', intakeLogged: false,
+        });
+        expect(turn.publish).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it('recheck blocker 4: prompt-compliant portionQuote on genuine single-unit photos validates verbatim against retained owner text on Chat and Voice', async () => {
+    const bottlePhoto = [{ id: '99999999-9999-4999-8999-999999999931', name: 'bottle.jpg', contentType: 'image/jpeg', size: 1200 }];
+    const bottleLabel = {
+      productName: 'Arla Protein Shake',
+      packageQuantity: 500, packageUnit: 'ml' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: 1,
+      columns: [
+        { basisKind: 'per_100ml' as const, basisQuantity: 100, basisUnit: 'ml' as const, energyValue: 81, energyUnit: 'kcal' as const, proteinGrams: 9.6, carbohydratesGrams: 5.5, fatGrams: 1.8, fiberGrams: null },
+      ],
+    };
+    const readResult = () => ({ label: bottleLabel, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40 });
+
+    for (const channel of ['chat', 'voice'] as const) {
+      const expectedCapture = channel === 'voice' ? 'mixed' : 'photo';
+
+      // Direct single-unit photo with portionQuote "this bottle".
+      const directSingle = piTurn(channel, 'Log this bottle', {
+        attachments: bottlePhoto,
+        attachmentBytes: { [bottlePhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult()),
+      });
+      // Fabricated portionQuote still fails closed.
+      expect(await directSingle.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48,
+          basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 1, consumedUnit: 'package', portionQuote: 'fabricated quote' },
+        },
+      }, directSingle.request, signal), `${channel}: reject fabricated single-unit quote`).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+      expect(directSingle.publish).not.toHaveBeenCalled();
+
+      // Verbatim "this bottle" commits cleanly.
+      expect(await directSingle.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48,
+          basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 1, consumedUnit: 'package', portionQuote: 'this bottle' },
+        },
+      }, directSingle.request, signal), `${channel}: accept verbatim this bottle`).toMatchObject({
+        status: 'committed', record: { energy_kcal: 405, protein_grams: 48, capture_method: expectedCapture },
+      });
+
+      // Follow-up single-unit "Log it" with portionQuote "Log it".
+      const followSingle = piTurn(channel, 'What is in this bottle?', {
+        attachments: bottlePhoto,
+        attachmentBytes: { [bottlePhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult()),
+      });
+      followSingle.next('Arla Protein Shake is 405 kcal.', 'jarvis', 1);
+      expect(await followSingle.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48,
+          basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 1, consumedUnit: 'package', portionQuote: 'Log it' },
+        },
+      }, followSingle.next('Log it', 'dan', 1), signal), `${channel}: accept verbatim Log it`).toMatchObject({
+        status: 'committed', record: { energy_kcal: 405, protein_grams: 48, capture_method: expectedCapture },
+      });
+    }
+  });
+
+  it('recheck blocker 5: mixed/short Danish "to" counts work without a closed noun list or English "to lunch" regressions on Chat and Voice', async () => {
+    const skyrPhoto = [{ id: '99999999-9999-4999-8999-999999999941', name: 'skyr.jpg', contentType: 'image/jpeg', size: 1500 }];
+    const bottlePhoto = [{ id: '99999999-9999-4999-8999-999999999942', name: 'bottle.jpg', contentType: 'image/jpeg', size: 1200 }];
+    const canPhoto = [{ id: '99999999-9999-4999-8999-999999999943', name: 'can.jpg', contentType: 'image/jpeg', size: 1100 }];
+    const skyrTubLabel = {
+      productName: 'Arla Skyr',
+      packageQuantity: 1000, packageUnit: 'g' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: null,
+      columns: [
+        { basisKind: 'per_100g' as const, basisQuantity: 100, basisUnit: 'g' as const, energyValue: 65, energyUnit: 'kcal' as const, proteinGrams: 11, carbohydratesGrams: 4, fatGrams: 0.2, fiberGrams: null },
+      ],
+    };
+    const bottleMultiLabel = {
+      productName: 'Protein Milk',
+      packageQuantity: 500, packageUnit: 'ml' as const,
+      servingQuantity: 250, servingUnit: 'ml' as const, servingsPerPackage: 2,
+      columns: [
+        { basisKind: 'per_100ml' as const, basisQuantity: 100, basisUnit: 'ml' as const, energyValue: 60, energyUnit: 'kcal' as const, proteinGrams: 6, carbohydratesGrams: 5, fatGrams: 1.5, fiberGrams: null },
+      ],
+    };
+    const canMultiLabel = {
+      productName: 'Sparkling Drink',
+      packageQuantity: 330, packageUnit: 'ml' as const,
+      servingQuantity: 165, servingUnit: 'ml' as const, servingsPerPackage: 2,
+      columns: [
+        { basisKind: 'per_100ml' as const, basisQuantity: 100, basisUnit: 'ml' as const, energyValue: 40, energyUnit: 'kcal' as const, proteinGrams: 0, carbohydratesGrams: 10, fatGrams: 0, fiberGrams: null },
+      ],
+    };
+
+    for (const channel of ['chat', 'voice'] as const) {
+      const expectedCapture = channel === 'voice' ? 'mixed' : 'photo';
+
+      for (const item of [
+        {
+          text: 'Log to proteinbarer, 200 kcal per bar',
+          label: { mealName: 'Proteinbarer', energyKcal: 400, basis: { kind: 'per_serving' as const, energy: 200, energyUnit: 'kcal' as const, consumedQuantity: 2, consumedUnit: 'serving' as const, portionQuote: 'to proteinbarer' } },
+          wrongLabel: { mealName: 'Proteinbarer', energyKcal: 200, basis: { kind: 'per_serving' as const, energy: 200, energyUnit: 'kcal' as const, consumedQuantity: 1, consumedUnit: 'serving' as const, portionQuote: 'proteinbarer' } },
+        },
+        {
+          text: 'To proteinbarer, 200 kcal per bar',
+          label: { mealName: 'Proteinbarer', energyKcal: 400, basis: { kind: 'per_serving' as const, energy: 200, energyUnit: 'kcal' as const, consumedQuantity: 2, consumedUnit: 'serving' as const, portionQuote: 'To proteinbarer' } },
+          wrongLabel: { mealName: 'Proteinbarer', energyKcal: 200, basis: { kind: 'per_serving' as const, energy: 200, energyUnit: 'kcal' as const, consumedQuantity: 1, consumedUnit: 'serving' as const, portionQuote: 'proteinbarer' } },
+        },
+        {
+          text: 'Log to æg, 70 kcal per æg',
+          label: { mealName: 'Æg', energyKcal: 140, basis: { kind: 'per_serving' as const, energy: 70, energyUnit: 'kcal' as const, consumedQuantity: 2, consumedUnit: 'serving' as const, portionQuote: 'to æg' } },
+          wrongLabel: { mealName: 'Æg', energyKcal: 70, basis: { kind: 'per_serving' as const, energy: 70, energyUnit: 'kcal' as const, consumedQuantity: 1, consumedUnit: 'serving' as const, portionQuote: 'æg' } },
+        },
+      ]) {
+        const turn = piTurn(channel, item.text);
+        expect(await turn.direct.execute({ operation: 'log_exact', label: item.wrongLabel }, turn.request, signal), `${channel}: reject wrong 1x for ${item.text}`).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+        expect(turn.publish).not.toHaveBeenCalled();
+        expect(await turn.direct.execute({ operation: 'log_exact', label: item.label }, turn.request, signal), `${channel}: commit 2x for ${item.text}`).toMatchObject({
+          status: 'committed', record: { energy_kcal: item.label.energyKcal },
+        });
+      }
+
+      // Short Danish package replies after needs_portion: "To bøtter", "To flasker", "To dåser".
+      for (const item of [
+        { photo: skyrPhoto, label: skyrTubLabel, reply: 'To bøtter', energyKcal: 1300, basisKind: 'per_100g' as const, basisEnergy: 65 },
+        { photo: bottlePhoto, label: bottleMultiLabel, reply: 'To flasker', energyKcal: 600, basisKind: 'per_100ml' as const, basisEnergy: 60 },
+        { photo: canPhoto, label: canMultiLabel, reply: 'To dåser', energyKcal: 264, basisKind: 'per_100ml' as const, basisEnergy: 40 },
+      ]) {
+        const turn = piTurn(channel, 'What is in this?', {
+          attachments: item.photo,
+          attachmentBytes: { [item.photo[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => ({
+            label: item.label, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+          })),
+        });
+        turn.next(`${item.label.productName} label read.`, 'jarvis', 1);
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: { mealName: item.label.productName, energyKcal: item.energyKcal / 2 },
+        }, turn.next('Log it', 'dan', 1), signal)).toMatchObject({ status: 'needs_portion', intakeLogged: false });
+        turn.next(`How much of ${item.label.productName} did you have?`, 'jarvis', 1);
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: item.label.productName, energyKcal: item.energyKcal,
+            basis: { kind: item.basisKind, energy: item.basisEnergy, energyUnit: 'kcal', consumedQuantity: 2, consumedUnit: 'package', portionQuote: item.reply },
+          },
+        }, turn.next(item.reply, 'dan', 1), signal), `${channel}: pending ${item.reply}`).toMatchObject({
+          status: 'committed', record: { energy_kcal: item.energyKcal, capture_method: expectedCapture },
+        });
+      }
+
+      // Regression guards: English "to lunch" and "Add to favorites" never count as 2.
+      for (const englishTo of [
+        'Add rugbrød to lunch, 100 kcal per slice',
+        'Add to favorites, 200 kcal per bar',
+      ]) {
+        const toTurn = piTurn(channel, englishTo);
+        expect(await toTurn.direct.execute({
+          operation: 'log_exact',
+          label: { mealName: 'Protein Bar', energyKcal: 400, basis: { kind: 'per_serving', energy: 200, energyUnit: 'kcal', consumedQuantity: 2, consumedUnit: 'serving', portionQuote: 'to' } },
+        }, toTurn.request, signal), `${channel}: reject ${englishTo}`).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+        expect(toTurn.publish).not.toHaveBeenCalled();
+      }
+    }
+  });
+
   it('prepares non-committing estimates without a second model, keeps midnight date via explicit mealDate/occurredAt across renames without misdating repeated meals, and still requires owner confirmation to save', async () => {
     const confirmOffer = vi.fn(async () => JSON.stringify({
       status: 'approved', offerMessageId: '3', food: null, mealType: 'dinner', mealDate: null, localTime: null,
