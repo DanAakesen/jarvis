@@ -111,8 +111,12 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             }
             return try json(["turns": turns])
         case "/api/conversation/sessions":
-            let body = try JSONSerialization.jsonObject(with: request.body!) as! [String: Any]
-            language = body["language"] as! String
+            if let data = request.body,
+               let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let requestedLanguage = body["language"] as? String,
+               !requestedLanguage.isEmpty {
+                language = requestedLanguage
+            }
             return try json(["id": "12", "channel": "chat", "language": language], status: 201)
         case "/api/now":
             let items: [[String: Any]] = showsDynamicNowBar ?
@@ -122,8 +126,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         case "/api/jobs": return try json(["jobs": []])
         case "/api/conversation/sessions/12/steer":
             guard recoverableTurn?.isActive == true else { return HTTPResponse(statusCode: 409) }
-            let body = try JSONSerialization.jsonObject(with: request.body!) as! [String: Any]
-            let saved = message(id: "43", role: "dan", text: body["text"] as! String)
+            let body = try request.body.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            guard let text = body["text"] as? String else { return HTTPResponse(statusCode: 400) }
+            let saved = message(id: "43", role: "dan", text: text)
             history.append(saved)
             let result = message(id: "44", role: "jarvis", text: "I checked the last result.", replyToTurnID: activeUserMessageID)
             history.append(result)
@@ -160,10 +165,13 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         guard request.url.path == "/api/conversation/sessions/12/turns" else { return try await base.stream(request) }
         registerTestCompletion()
         postTurnCount += 1
-        let requestBody = try JSONSerialization.jsonObject(with: request.body!) as! [String: Any]
+        let requestBody = try request.body.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        guard let requestText = requestBody["text"] as? String else {
+            throw JarvisClientError.httpStatus(400)
+        }
         let userID = ProcessInfo.processInfo.arguments.contains("--ui-test-chat-paged") ? nextMessageID() : "42"
         activeUserMessageID = userID
-        var saved = message(id: userID, role: "dan", text: requestBody["text"] as! String)
+        var saved = message(id: userID, role: "dan", text: requestText)
         if JarvisChatPhotoFixture.isEnabled {
             let ids = requestBody["attachmentIds"] as? [String] ?? []
             saved["attachments"] = photoUploads.filter { ids.contains($0["id"] as? String ?? "") }
@@ -535,12 +543,15 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
     }
 
     private func cancelRecoverableTurn(messageID: String) throws -> HTTPResponse {
-        guard recoverableTurn?.messageID == messageID, recoverableTurn?.isActive == true else {
-            return try json(["cancelled": false], status: 404)
+        guard let existing = recoverableTurn, existing.messageID == messageID else {
+            return try json(["error": "Chat turn not found"], status: 404)
         }
-        broadcastTurnFrame(event("error", ["code": "cancelled", "message": "Reply stopped."]))
+        guard existing.isActive else {
+            return try json(["cancelled": false], status: 200)
+        }
+        broadcastTurnFrame(event("error", ["code": "stopped", "error": "Reply stopped."]))
         completeRecoverableTurn()
-        return try json(["cancelled": true], status: 202)
+        return try json(["cancelled": true], status: 200)
     }
 
     private func reattachRecoverableTurnStream(messageID: String) throws -> HTTPStreamResponse {

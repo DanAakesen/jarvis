@@ -376,8 +376,26 @@ final class JarvisChatRegressionUITests: XCTestCase {
             waitUntil(timeout: 5) { !stopButton.exists },
             "Stop button stayed visible after completed offscreen tool reply settled"
         )
-        let persistedTools = app.buttons["chat.tools.42"]
-        XCTAssertTrue(persistedTools.waitForExistence(timeout: 6), "Persisted tool rows disappeared after background completion")
+        let persistedTools = app.buttons["chat.tools.45"]
+        XCTAssertTrue(
+            persistedTools.waitForExistence(timeout: 6),
+            "Completed tool rows were not attached to saved reply 45 after background completion"
+        )
+        XCTAssertFalse(
+            app.buttons["chat.tools.42"].exists,
+            "Completed tools should move from user request 42 to assistant reply 45"
+        )
+        persistedTools.tap()
+        let firstCompletedTool = app.descendants(matching: .any)["chat.45.tool.00000000-0000-4000-8000-000000000001"]
+        let secondCompletedTool = app.descendants(matching: .any)["chat.45.tool.00000000-0000-4000-8000-000000000002"]
+        XCTAssertTrue(
+            firstCompletedTool.waitForExistence(timeout: 6),
+            "First completed offscreen tool row did not appear under reply 45"
+        )
+        XCTAssertTrue(
+            secondCompletedTool.waitForExistence(timeout: 6),
+            "Second completed offscreen tool row did not appear under reply 45"
+        )
         assertClearsDock(finalReply, dock: dock, context: "completed offscreen background tool reply")
         assertJumpArrowStaysHidden(context: "completed offscreen background tool reply")
     }
@@ -392,6 +410,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         ])
 
         let dock = app.descendants(matching: .any)["chat.dock"]
+        let transcript = app.scrollViews["chat.transcript"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
 
         let input = app.textViews["chat.input"]
