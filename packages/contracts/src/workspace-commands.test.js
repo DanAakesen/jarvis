@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isWorkspaceCommand, isWorkspaceSnapshot, workspaceCommandProblems, workspaceCommandSchema } from './index.js';
+import {
+  isNowSseEvent,
+  isWorkspaceCommand,
+  isWorkspaceControlContext,
+  isWorkspaceControlText,
+  isWorkspaceNotePath,
+  isWorkspaceSnapshot,
+  workspaceCommandProblems,
+  workspaceCommandSchema,
+  workspaceControlContextSchema,
+} from './index.js';
 
 test('only a phone can advertise and receive a direct current-location lookup', () => {
   const command = { commandId: 'live-fix', operation: 'current-location', target: 'phone' };
@@ -100,4 +110,260 @@ test('a control command carries exactly a revision, a ref and a supported action
   assert.equal(isWorkspaceCommand({ ...command, ref: undefined }), false);
   assert.equal(isWorkspaceCommand({ ...command, viewId: 'v1' }), false);
   assert.match(workspaceCommandProblems({ ...command, revision: 'bad revision' })[0].problem, /current controlContext/);
+});
+
+test('workspace-ready accepts optional numeric windowsControlVersion 2 and rejects other values', () => {
+  const sessionId = '11111111-1111-4111-8111-111111111111';
+  assert.ok(isNowSseEvent({ event: 'workspace-ready', data: { sessionId } }));
+  assert.ok(isNowSseEvent({ event: 'workspace-ready', data: { sessionId, windowsControlVersion: 2 } }));
+  for (const windowsControlVersion of [1, 3, '2', true, null]) {
+    assert.equal(isNowSseEvent({ event: 'workspace-ready', data: { sessionId, windowsControlVersion } }), false);
+  }
+});
+
+test('v1 controlContext rejects version, extended actions, checked and showData', () => {
+  const v1 = {
+    revision: 'r-1', surface: 'tasks',
+    targets: [{ ref: 't1', label: 'Pay rent', actions: ['open', 'select', 'resume'] }],
+    recent: [],
+  };
+  assert.ok(isWorkspaceControlContext(v1));
+  const invalid = [
+    { ...v1, version: 1 },
+    { ...v1, version: '2' },
+    { ...v1, version: undefined },
+    { ...v1, showData: [{ topic: 'steps' }] },
+    { ...v1, showData: [] },
+    { ...v1, targets: [{ ref: 't1', label: 'A', actions: ['activate'] }] },
+    { ...v1, targets: [{ ref: 't1', label: 'A', actions: ['open'], checked: false }] },
+    { ...v1, targets: [{ ref: 't1', label: 'A', actions: ['enable', 'disable'], checked: true }] },
+  ];
+  for (const context of invalid) assert.equal(isWorkspaceControlContext(context), false);
+});
+
+test('v2 controlContext validates toggles, action bounds, empty targets and bounded showData capabilities', () => {
+  const base = { windows: [], contextPanelOpen: false, device: { kind: 'desktop' } };
+  const validV2 = {
+    version: 2,
+    revision: 'r-20',
+    surface: 'notes',
+    targets: [
+      { ref: 'tg1', label: 'Dark mode', actions: ['enable', 'disable'], checked: true },
+      { ref: 'tg2', label: 'Compact', actions: ['disable', 'enable'], checked: false },
+      {
+        ref: 'draft', label: 'Trip plan',
+        actions: ['open', 'select', 'resume', 'activate', 'append', 'replace', 'save', 'grow'],
+      },
+    ],
+    recent: [{ ref: 'w1', label: 'Steps widget', actions: ['shrink', 'move-before', 'move-after', 'save'] }],
+    showData: [
+      { topic: 'steps', periods: ['today', 'week', 'month'] },
+      { topic: 'sleep', periods: ['week'] },
+      { topic: 'training', periods: ['week', 'last_month'], muscle: true },
+      { topic: 'tasks', periods: ['today'], scopes: ['work', 'personal', 'all'], filters: ['overdue'] },
+      { topic: 'calendar', periods: ['today', 'tomorrow'], filters: ['free'] },
+      { topic: 'usage', periods: ['today', 'month', 'last_month'] },
+      { topic: 'note' },
+    ],
+  };
+  assert.ok(isWorkspaceSnapshot({ ...base, controlContext: validV2 }));
+  assert.ok(isWorkspaceSnapshot({ ...base, controlContext: { version: 2, revision: 'r-21', surface: 'home', targets: [], recent: [] } }));
+  assert.ok(isWorkspaceSnapshot({ ...base, controlContext: { version: 2, revision: 'r-22', surface: 'home', targets: [], recent: [], showData: [] } }));
+  assert.equal(workspaceControlContextSchema.properties.version.const, 2);
+
+  const invalid = [
+    // Mismatched toggles and checked rules
+    { ...validV2, targets: [{ ref: 'tg1', label: 'A', actions: ['enable'] }] },
+    { ...validV2, targets: [{ ref: 'tg1', label: 'A', actions: ['enable'], checked: true }] },
+    { ...validV2, targets: [{ ref: 'tg1', label: 'A', actions: ['disable'], checked: false }] },
+    { ...validV2, targets: [{ ref: 'tg1', label: 'A', actions: ['enable', 'disable'] }] },
+    { ...validV2, targets: [{ ref: 'tg1', label: 'A', actions: ['enable', 'disable'], checked: 'true' }] },
+    { ...validV2, targets: [{ ref: 'a1', label: 'A', actions: ['activate'], checked: false }] },
+    { ...validV2, recent: [{ ref: 'a1', label: 'A', actions: ['resume'], checked: true }] },
+    // More than 8 actions or duplicate actions
+    {
+      ...validV2,
+      targets: [{
+        ref: 'x1', label: 'Too many',
+        actions: ['open', 'select', 'resume', 'activate', 'append', 'replace', 'save', 'grow', 'shrink'],
+      }],
+    },
+    { ...validV2, targets: [{ ref: 'x1', label: 'Dup', actions: ['save', 'save'] }] },
+    // Malformed or duplicate showData capabilities
+    { ...validV2, showData: [{ topic: 'steps' }, { topic: 'steps' }] },
+    { ...validV2, showData: [{ topic: 'steps', periods: [] }] },
+    { ...validV2, showData: [{ topic: 'steps', periods: ['today', 'today'] }] },
+    { ...validV2, showData: [{ topic: 'steps', periods: ['year'] }] },
+    { ...validV2, showData: [{ topic: 'steps', muscle: true }] },
+    { ...validV2, showData: [{ topic: 'steps', scopes: ['work'] }] },
+    { ...validV2, showData: [{ topic: 'steps', filters: ['overdue'] }] },
+    { ...validV2, showData: [{ topic: 'training', muscle: false }] },
+    { ...validV2, showData: [{ topic: 'training', muscle: 'chest' }] },
+    { ...validV2, showData: [{ topic: 'tasks', scopes: [] }] },
+    { ...validV2, showData: [{ topic: 'tasks', scopes: ['work', 'work'] }] },
+    { ...validV2, showData: [{ topic: 'tasks', filters: ['free'] }] },
+    { ...validV2, showData: [{ topic: 'calendar', filters: ['overdue'] }] },
+    { ...validV2, showData: [{ topic: 'calendar', scopes: ['all'] }] },
+    { ...validV2, showData: [{ topic: 'note', periods: ['today'] }] },
+    { ...validV2, showData: [{ topic: 'note', muscle: true }] },
+    { ...validV2, showData: [{ topic: 'note', notePath: 'Personal/A.md' }] },
+    { ...validV2, showData: [{ topic: 'unknown' }] },
+    { ...validV2, showData: 'steps' },
+    { ...validV2, extra: true },
+  ];
+  for (const controlContext of invalid) assert.equal(isWorkspaceSnapshot({ ...base, controlContext }), false);
+});
+
+test('v2 control commands enforce action params, exact text/match bounds, distinct relativeRef and desktop-only target', () => {
+  const base = { commandId: 'c2', operation: 'control', revision: 'r-20', ref: 'item-1' };
+  const valid = [
+    { ...base, action: 'activate' },
+    { ...base, action: 'enable', target: 'desktop' },
+    { ...base, action: 'disable' },
+    { ...base, action: 'save' },
+    { ...base, action: 'grow' },
+    { ...base, action: 'shrink' },
+    { ...base, action: 'append', text: '  line 1\r\n\tline 2\n' },
+    { ...base, action: 'append', text: 'a'.repeat(4000) },
+    { ...base, action: 'replace', match: 'old\ttext', text: 'new\ntext', target: 'desktop' },
+    { ...base, action: 'move-before', relativeRef: 'item-2' },
+    { ...base, action: 'move-after', relativeRef: 'item-2', target: 'desktop' },
+  ];
+  for (const command of valid) {
+    assert.ok(isWorkspaceCommand(command));
+    assert.deepEqual(workspaceCommandProblems(command), []);
+  }
+
+  const invalid = [
+    // Target restrictions for extended control actions
+    { ...base, action: 'activate', target: 'active' },
+    { ...base, action: 'enable', target: 'phone' },
+    { ...base, action: 'append', text: 'hi', target: 'all' },
+    // Missing or mismatched params
+    { ...base, action: 'append' },
+    { ...base, action: 'append', text: 'hi', match: 'x' },
+    { ...base, action: 'replace', text: 'hi' },
+    { ...base, action: 'replace', match: 'old' },
+    { ...base, action: 'replace', match: 'old', text: 'new', relativeRef: 'item-2' },
+    { ...base, action: 'activate', text: 'hi' },
+    { ...base, action: 'open', text: 'hi' },
+    { ...base, action: 'move-before' },
+    { ...base, action: 'move-before', relativeRef: 'item-1' },
+    { ...base, action: 'move-after', relativeRef: 'bad ref' },
+    { ...base, action: 'grow', relativeRef: 'item-2' },
+    // Text/match bounds and control characters
+    { ...base, action: 'append', text: '' },
+    { ...base, action: 'append', text: '  \t\r\n ' },
+    { ...base, action: 'append', text: 'a'.repeat(4001) },
+    { ...base, action: 'append', text: '😀'.repeat(2001) },
+    { ...base, action: 'append', text: 'a\u0000b' },
+    { ...base, action: 'append', text: 'a\u000bb' },
+    { ...base, action: 'append', text: 'a\u007fb' },
+    { ...base, action: 'replace', match: 'a\u001bb', text: 'ok' },
+  ];
+  for (const command of invalid) {
+    assert.equal(isWorkspaceCommand(command), false);
+    const problems = workspaceCommandProblems(command);
+    assert.ok(problems.length > 0, `expected diagnostic for invalid control command ${JSON.stringify(command)}`);
+  }
+
+  // Diagnostics never echo sensitive text, match or untrusted action values
+  const secret = 'PRIVATE_DRAFT_SECRET_991';
+  const badText = workspaceCommandProblems({ ...base, action: 'append', text: `${secret}\u0007` });
+  assert.ok(badText.length > 0);
+  assert.equal(JSON.stringify(badText).includes(secret), false);
+  const badAction = workspaceCommandProblems({ ...base, action: secret, viewId: 'v1' });
+  assert.equal(JSON.stringify(badAction).includes(secret), false);
+  assert.ok(isWorkspaceControlText('😀'.repeat(2000)));
+  assert.equal(isWorkspaceControlText('😀'.repeat(2001)), false);
+});
+
+test('show-data validates topic-specific options, strict NFC notePath, desktop-only target and stays out of v1 tool schema', () => {
+  // Keep show-data out of workspaceCommandSchema in Phase 1 so it cannot bypass origin on the existing backend.
+  assert.equal(workspaceCommandSchema.properties.operation.enum.includes('show-data'), false);
+  // Preserve legacy show(viewId).
+  assert.ok(isWorkspaceCommand({ commandId: 'legacy-show', operation: 'show', viewId: 'mainView' }));
+
+  const base = { commandId: 'sd-1', operation: 'show-data' };
+  const valid = [
+    { ...base, topic: 'steps' },
+    { ...base, topic: 'steps', period: 'today', target: 'desktop' },
+    { ...base, topic: 'sleep', period: 'week' },
+    { ...base, topic: 'usage', period: 'last_month' },
+    { ...base, topic: 'training', period: 'month', muscle: 'upper chest' },
+    { ...base, topic: 'tasks', period: 'today', scope: 'work', filter: 'overdue' },
+    { ...base, topic: 'calendar', period: 'tomorrow', filter: 'free' },
+    { ...base, topic: 'note', notePath: 'Personal/Trip Plan.md' },
+    { ...base, topic: 'note', notePath: 'Notes/caf\u00e9.MD', target: 'desktop' },
+    { ...base, topic: 'note', notePath: `${'a'.repeat(177)}.md` },
+  ];
+  for (const command of valid) {
+    assert.ok(isWorkspaceCommand(command));
+    assert.deepEqual(workspaceCommandProblems(command), []);
+  }
+
+  const invalid = [
+    { ...base },
+    { ...base, topic: 'unknown' },
+    { ...base, topic: 'steps', target: 'active' },
+    { ...base, topic: 'steps', target: 'phone' },
+    { ...base, topic: 'steps', target: 'all' },
+    { ...base, topic: 'steps', period: 'year' },
+    { ...base, topic: 'steps', muscle: 'quads' },
+    { ...base, topic: 'steps', scope: 'work' },
+    { ...base, topic: 'steps', filter: 'overdue' },
+    { ...base, topic: 'steps', notePath: 'Personal/A.md' },
+    { ...base, topic: 'training', muscle: '   ' },
+    { ...base, topic: 'training', muscle: 'a'.repeat(65) },
+    { ...base, topic: 'training', muscle: 'legs\narms' },
+    { ...base, topic: 'tasks', filter: 'free' },
+    { ...base, topic: 'tasks', scope: 'team' },
+    { ...base, topic: 'calendar', filter: 'overdue' },
+    { ...base, topic: 'calendar', scope: 'personal' },
+    { ...base, topic: 'note' },
+    { ...base, topic: 'note', notePath: 'Personal/A.md', period: 'today' },
+    { ...base, topic: 'note', notePath: 'Personal/A.md', scope: 'all' },
+    { ...base, topic: 'note', notePath: 'Personal/A.md', filter: 'overdue' },
+    { ...base, topic: 'note', notePath: 'Personal/A.md', muscle: 'back' },
+    { ...base, topic: 'note', notePath: 'Personal/A.md', extra: 1 },
+  ];
+  for (const command of invalid) {
+    assert.equal(isWorkspaceCommand(command), false);
+    const problems = workspaceCommandProblems(command);
+    assert.ok(problems.length > 0, `expected diagnostic for invalid show-data command ${JSON.stringify(command)}`);
+  }
+
+  const badPaths = [
+    '',
+    '.md',
+    'Personal/note.txt',
+    '/Personal/note.md',
+    'Personal//note.md',
+    'Personal/note.md/',
+    'C:/Personal/note.md',
+    'c:note.md',
+    'Personal\\note.md',
+    './note.md',
+    '../note.md',
+    'Personal/../note.md',
+    'Personal/./note.md',
+    '.obsidian/note.md',
+    'Personal/.hidden.md',
+    'Notes/cafe\u0301.md', // NFD
+    'Personal/note.md?raw=1',
+    'Personal/note.md#heading',
+    'Personal/note%201.md',
+    'Personal/note\n1.md',
+    'Personal/note\u007f.md',
+    `${'a'.repeat(178)}.md`, // 181 chars
+  ];
+  for (const notePath of badPaths) {
+    assert.equal(isWorkspaceNotePath(notePath), false, `expected invalid notePath: ${JSON.stringify(notePath)}`);
+    assert.equal(isWorkspaceCommand({ ...base, topic: 'note', notePath }), false);
+    const problems = workspaceCommandProblems({ ...base, topic: 'note', notePath });
+    assert.ok(problems.length > 0);
+    if (notePath.length > 4) {
+      assert.equal(JSON.stringify(problems).includes(notePath), false);
+    }
+  }
 });

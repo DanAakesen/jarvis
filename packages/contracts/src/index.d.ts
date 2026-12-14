@@ -682,17 +682,46 @@ export interface WorkspaceDevice {
 export const workspaceDeviceKinds: readonly WorkspaceDeviceKind[];
 export const workspaceCommandTargets: readonly WorkspaceCommandTarget[];
 
-export type WorkspaceControlAction = 'open' | 'select' | 'resume';
+export type WorkspaceControlV1Action = 'open' | 'select' | 'resume';
+export type WorkspaceControlExtendedAction =
+  | 'activate' | 'enable' | 'disable' | 'append' | 'replace' | 'save' | 'grow' | 'shrink' | 'move-before' | 'move-after';
+export type WorkspaceControlAction = WorkspaceControlV1Action | WorkspaceControlExtendedAction;
+export const workspaceControlV1Actions: readonly WorkspaceControlV1Action[];
+export const workspaceControlExtendedActions: readonly WorkspaceControlExtendedAction[];
 export const workspaceControlActions: readonly WorkspaceControlAction[];
+
+export type WorkspaceShowDataTopic = 'steps' | 'sleep' | 'training' | 'tasks' | 'calendar' | 'usage' | 'note';
+export type WorkspaceShowDataPeriod = 'today' | 'tomorrow' | 'last_month' | 'week' | 'month';
+export type WorkspaceShowDataScope = 'work' | 'personal' | 'all';
+export type WorkspaceShowDataFilter = 'overdue' | 'free';
+export const workspaceShowDataTopics: readonly WorkspaceShowDataTopic[];
+export const workspaceShowDataPeriods: readonly WorkspaceShowDataPeriod[];
+export const workspaceShowDataScopes: readonly WorkspaceShowDataScope[];
+export const workspaceShowDataFilters: readonly WorkspaceShowDataFilter[];
+
+export function isWorkspaceNotePath(value: unknown): value is string;
+export function isWorkspaceControlText(value: unknown): value is string;
+
+export type WorkspaceControlShowDataCapability =
+  | { topic: 'steps' | 'sleep' | 'usage'; periods?: readonly WorkspaceShowDataPeriod[] }
+  | { topic: 'training'; periods?: readonly WorkspaceShowDataPeriod[]; muscle?: true }
+  | { topic: 'tasks'; periods?: readonly WorkspaceShowDataPeriod[]; scopes?: readonly WorkspaceShowDataScope[]; filters?: readonly ['overdue'] }
+  | { topic: 'calendar'; periods?: readonly WorkspaceShowDataPeriod[]; filters?: readonly ['free'] }
+  | { topic: 'note' };
+
 export interface WorkspaceControlEntry {
   /** Opaque per-client reference, valid only for the revision it was sent with. */
   ref: string;
   /** Compact user-facing label; never a note body, hidden field or history. */
   label: string;
   actions: readonly WorkspaceControlAction[];
+  /** Required on v2 toggle entries (which offer both `enable` and `disable`); forbidden otherwise. */
+  checked?: boolean;
 }
-/** What the focused Windows surface offers for context-aware control (#2553). Ephemeral: never logged or stored. */
+/** What the focused Windows surface offers for context-aware control (#2553, #2563). Ephemeral: never logged or stored. */
 export interface WorkspaceControlContext {
+  /** Omitted on v1; `2` when the backend advertised `windowsControlVersion: 2`. */
+  version?: 2;
   revision: string;
   /** The focused Windows surface by its own name, such as tasks, notes or chat. */
   surface: string;
@@ -700,6 +729,8 @@ export interface WorkspaceControlContext {
   targets: readonly WorkspaceControlEntry[];
   /** Recent items, most recent first (at most 10). */
   recent: readonly WorkspaceControlEntry[];
+  /** Optional v2 bounded show-data capabilities (at most 7 unique topics). Omitted means no show-data. */
+  showData?: readonly WorkspaceControlShowDataCapability[];
 }
 export const workspaceControlContextSchema: Readonly<Record<string, unknown>>;
 export function isWorkspaceControlContext(value: unknown): value is WorkspaceControlContext;
@@ -773,7 +804,17 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'navigate'; page: Exclude<WorkspaceNavigationPage, 'settings' | 'factory'> }
   | { commandId: string; operation: 'voice-window'; target?: 'phone'; action: 'previous' | 'next' | 'close' }
   /** Acts on one target the snapshot's controlContext advertised: same revision, a listed ref and one of its actions. */
-  | { commandId: string; operation: 'control'; revision: string; ref: string; action: WorkspaceControlAction }
+  | { commandId: string; operation: 'control'; revision: string; ref: string; action: WorkspaceControlV1Action }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'activate' | 'enable' | 'disable' | 'save' | 'grow' | 'shrink' }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'append'; text: string }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'replace'; match: string; text: string }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'move-before' | 'move-after'; relativeRef: string }
+  /** Opens a bounded Windows data surface or note by topic (#2563). */
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'steps' | 'sleep' | 'usage'; period?: WorkspaceShowDataPeriod }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'training'; period?: WorkspaceShowDataPeriod; muscle?: string }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'tasks'; period?: WorkspaceShowDataPeriod; scope?: WorkspaceShowDataScope; filter?: 'overdue' }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'calendar'; period?: WorkspaceShowDataPeriod; filter?: 'free' }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'note'; notePath: string }
   | { commandId: string; operation: 'conversation'; action: 'show' | 'hide' }
   | { commandId: string; operation: 'session'; action: 'voice'; value: 'end' }
   | { commandId: string; operation: 'session'; action: 'camera'; value: 'front' | 'rear' | 'off' }
@@ -1091,7 +1132,7 @@ export type NowSseEvent =
   | { event: 'voice-wake'; data: JarvisVoiceWakeEvent }
   | { event: 'job'; data: BackgroundJob }
   | { event: 'jarvis-activity'; data: JarvisActivityEvent }
-  | { event: 'workspace-ready'; data: { sessionId: string; trustedBlobHost?: string } }
+  | { event: 'workspace-ready'; data: { sessionId: string; trustedBlobHost?: string; windowsControlVersion?: 2 } }
   | { event: 'workspace-command'; data: { command: WorkspaceCommand; expiresAt: number } }
   | { event: 'workspace-cancel'; data: { commandId: string } };
 export type WorkspaceSseEvent = Extract<NowSseEvent, { event: 'workspace-command' | 'workspace-cancel' }>;
