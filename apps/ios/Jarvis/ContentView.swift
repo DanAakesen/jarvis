@@ -764,7 +764,7 @@ struct ContentView: View {
     private func loadVoicePanelFixture() {
         let decoder = JSONDecoder()
         let weather = """
-        {"version":1,"title":"Synthetic hourly forecast","renderer":"chart","source":{"id":"weather-fixture","status":"complete"},"data":{"kind":"line","series":[{"name":"Temperature (°C)","points":[{"x":"00:00","y":-1},{"x":"01:00","y":-1},{"x":"02:00","y":0},{"x":"03:00","y":0},{"x":"04:00","y":0},{"x":"05:00","y":1},{"x":"06:00","y":1},{"x":"07:00","y":2},{"x":"08:00","y":3},{"x":"09:00","y":4},{"x":"10:00","y":5},{"x":"11:00","y":6},{"x":"12:00","y":6},{"x":"13:00","y":6},{"x":"14:00","y":5},{"x":"15:00","y":5},{"x":"16:00","y":4},{"x":"17:00","y":3},{"x":"18:00","y":3},{"x":"19:00","y":2},{"x":"20:00","y":2},{"x":"21:00","y":1},{"x":"22:00","y":1},{"x":"23:00","y":0}]}]}}
+        {"version":1,"title":"Synthetic hourly forecast","renderer":"chart","source":{"id":"now","status":"complete"},"data":{"kind":"line","series":[{"name":"Temperature (°C)","points":[{"x":"00:00","y":-1},{"x":"01:00","y":-1},{"x":"02:00","y":0},{"x":"03:00","y":0},{"x":"04:00","y":0},{"x":"05:00","y":1},{"x":"06:00","y":1},{"x":"07:00","y":2},{"x":"08:00","y":3},{"x":"09:00","y":4},{"x":"10:00","y":5},{"x":"11:00","y":6},{"x":"12:00","y":6},{"x":"13:00","y":6},{"x":"14:00","y":5},{"x":"15:00","y":5},{"x":"16:00","y":4},{"x":"17:00","y":3},{"x":"18:00","y":3},{"x":"19:00","y":2},{"x":"20:00","y":2},{"x":"21:00","y":1},{"x":"22:00","y":1},{"x":"23:00","y":0}]}]}}
         """
         let chart = """
         {"version":1,"title":"Synthetic rainfall","renderer":"chart","source":{"id":"now","status":"complete"},"data":{"kind":"bar","series":[{"name":"Rain (mm)","points":[{"x":"Monday","y":6},{"x":"Tuesday","y":2},{"x":"Wednesday","y":8}]}]}}

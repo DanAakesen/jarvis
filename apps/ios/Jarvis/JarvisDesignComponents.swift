@@ -512,6 +512,7 @@ struct JarvisPanelBackground<S: Shape>: View {
             }
             .overlay { shape.stroke(palette.line, lineWidth: 1) }
             .shadow(color: palette.shadowCard, radius: 1, y: 1)
+            .accessibilityHidden(true)
     }
 }
 

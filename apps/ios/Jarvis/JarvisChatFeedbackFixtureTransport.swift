@@ -188,7 +188,8 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
 
     private func pagedHistoryResponse(for url: URL) throws -> HTTPResponse {
         let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        let limit = queryItems.first(where: { $0.name == "limit" }).flatMap { Int($0.value ?? "") } ?? 50
+        let requestedLimit = queryItems.first(where: { $0.name == "limit" }).flatMap { Int($0.value ?? "") } ?? 50
+        let limit = max(1, min(requestedLimit, 50))
         let beforeID = queryItems.first(where: { $0.name == "before" }).flatMap { Int($0.value ?? "") }
         let sessionFilter = queryItems.first(where: { $0.name == "sessionId" })?.value
 

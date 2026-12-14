@@ -74,6 +74,7 @@ struct JarvisChatFollowLatest: ViewModifier {
     var isEnabled = true
     var windowIsExpanded = false
     var focusRequest: JarvisChatFocusRequest?
+    var latestMessageID: String?
     var prependAnchor: JarvisChatPrependAnchor?
     var followsCarPlayVoice = false
     @Environment(\.scenePhase) private var scenePhase
@@ -95,7 +96,10 @@ struct JarvisChatFollowLatest: ViewModifier {
                 }
             }
             .scrollPosition($position)
-            .defaultScrollAnchor(isEnabled && focusRequest == nil ? .bottom : nil, for: .initialOffset)
+            .defaultScrollAnchor(
+                isEnabled && (focusRequest == nil || focusRequest?.messageID == latestMessageID) ? .bottom : nil,
+                for: .initialOffset
+            )
             .onScrollPhaseChange { _, new in
                 let phase = ChatFollowState.Phase(new)
                 if phase == .tracking || phase == .dragging {
@@ -164,20 +168,34 @@ struct JarvisChatFollowLatest: ViewModifier {
                 }
             }
             .onChange(of: focusRequest, initial: true) { _, request in
-                if request != nil && !followsCarPlayVoice {
-                    alignmentTask?.cancel()
-                    prependTask?.cancel()
+                guard let request, !followsCarPlayVoice else { return }
+                alignmentTask?.cancel()
+                prependTask?.cancel()
+                if request.messageID == latestMessageID {
+                    alignmentRetries = 0
+                    follow.jumpedToLatest()
+                } else {
                     follow.notificationMessageOpened()
                 }
             }
             .task(id: focusRequest) {
                 guard !followsCarPlayVoice, let focusRequest else { return }
-                await Task.yield()
-                guard !Task.isCancelled, scenePhase == .active else { return }
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    proxy.scrollTo(focusRequest.messageID, anchor: .center)
+                if focusRequest.messageID == latestMessageID {
+                    alignmentRetries = 0
+                    follow.jumpedToLatest()
+                    scheduleFollowBottom(materialize: true)
+                    return
+                }
+                // Run two layout passes so LazyVStack finishes measuring target row heights after cold mount
+                // or cross-page loads instead of settling at an estimated offset.
+                for _ in 0..<2 {
+                    await Task.yield()
+                    guard !Task.isCancelled, scenePhase == .active else { return }
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        proxy.scrollTo(focusRequest.messageID, anchor: .center)
+                    }
                 }
             }
             .onChange(of: prependAnchor) { _, anchor in

@@ -225,7 +225,7 @@ struct JarvisNoteEditorSheet: View {
         .jarvisBottomChoice { anchor in
             anchor.confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
                 Button(copy.discard, role: .destructive) { dismiss() }
-                Button(copy[.keepEditing], role: .cancel) {}
+                Button(copy[.keepEditing]) {}
             }
         }
         .sheet(isPresented: $folderPickerPresented) {

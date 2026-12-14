@@ -668,7 +668,7 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertTrue(linkedNotes.waitForExistence(timeout: 10), "Linked notes missing in open-note editor")
         XCTAssertTrue(editorBody.waitForExistence(timeout: 10), "Note body editor missing in open-note editor")
         XCTAssertTrue(element("sheet.confirm").exists, "Save checkmark must remain intact in open-note editor")
-        XCTAssertTrue(element("sheet.close").exists, "Close button must remain intact in open-note editor")
+        XCTAssertTrue(element("sheet.cancel").exists, "Close button must remain intact in open-note editor")
 
         let baselineBodies = editorBodyTexts()
         XCTAssertFalse(baselineBodies.isEmpty, "Note body editor must expose baseline text")

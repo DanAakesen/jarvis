@@ -38,16 +38,24 @@ final class JarvisChatRegressionUITests: XCTestCase {
         // Scroll to the top of the first unified page: Load earlier messages must exist (no session isolation).
         let transcript = app.scrollViews["chat.transcript"]
         XCTAssertTrue(transcript.waitForExistence(timeout: 5))
-        let loadOlder = scrollUpToFind(app.buttons["chat.loadOlder"], in: transcript, maxSwipes: 18)
+        let loadOlder = scrollUpToFind(app.buttons["chat.loadOlder"], in: transcript, maxSwipes: 18, fast: true)
         XCTAssertTrue(loadOlder.exists, "Load earlier messages was missing after rollover-session reply notification")
 
         // Tapping Load earlier messages prepends page 2 without dragging back to the bottom.
         loadOlder.tap()
-        let olderRow = textContaining("Synthetic paged history 70.")
         XCTAssertTrue(
-            waitUntil(timeout: 6) { olderRow.exists || self.app.buttons["chat.loadOlder"].exists },
-            "Prepending earlier messages did not load unified earlier history"
+            waitUntil(timeout: 6) {
+                let button = self.app.buttons["chat.loadOlder"]
+                return !button.exists || !button.isHittable || button.frame.maxY < transcript.frame.minY
+            },
+            "Prepending earlier messages did not anchor above the newly loaded unified page"
         )
+        let olderRow = scrollUpToFind(
+            textContaining("Synthetic paged history 70."),
+            in: transcript,
+            maxSwipes: 8
+        )
+        XCTAssertTrue(olderRow.exists, "Prepending earlier messages did not load unified earlier history")
         XCTAssertTrue(
             waitUntil(timeout: 3) { self.jumpToLatestButton.exists },
             "Prepending earlier messages unexpectedly dragged Chat back to the bottom"
@@ -197,7 +205,14 @@ final class JarvisChatRegressionUITests: XCTestCase {
     }
 
     private func textContaining(_ substring: String) -> XCUIElement {
-        app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", substring)).firstMatch
+        app.descendants(matching: .any)
+            .matching(NSPredicate(
+                format: "(elementType == %lu OR elementType == %lu) AND label CONTAINS %@",
+                XCUIElement.ElementType.staticText.rawValue,
+                XCUIElement.ElementType.textView.rawValue,
+                substring
+            ))
+            .firstMatch
     }
 
     private func assertClearsDock(_ element: XCUIElement, dock: XCUIElement, context: String) {
@@ -211,10 +226,19 @@ final class JarvisChatRegressionUITests: XCTestCase {
         )
     }
 
-    private func scrollUpToFind(_ target: XCUIElement, in scrollView: XCUIElement, maxSwipes: Int) -> XCUIElement {
+    private func scrollUpToFind(
+        _ target: XCUIElement,
+        in scrollView: XCUIElement,
+        maxSwipes: Int,
+        fast: Bool = false
+    ) -> XCUIElement {
         for _ in 0..<maxSwipes {
             if target.exists && target.isHittable { return target }
-            scrollView.swipeDown()
+            if fast {
+                scrollView.swipeDown(velocity: .fast)
+            } else {
+                scrollView.swipeDown()
+            }
         }
         return target
     }

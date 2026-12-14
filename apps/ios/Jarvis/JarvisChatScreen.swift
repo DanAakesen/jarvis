@@ -388,19 +388,20 @@ struct JarvisChatScreen: View {
                             .jarvisPadding(.bottom, .medium)
                         }
                         ForEach(Array(model.renderedRows.enumerated()), id: \.element.id) { index, row in
-                            if let label = dayDividerLabel(at: index) {
-                                JarvisChatDayDivider(label: label)
-                                    .accessibilityIdentifier("chat.day.\(row.id)")
-                            }
-                            messageRow(row)
-                                .id(row.message.id)
-                            if !row.unansweredTools.isEmpty && !model.isSending {
-                                completedTools(row.unansweredTools, messageID: "unanswered-\(row.id)")
-                            }
+                            JarvisChatTranscriptRow(
+                                row: row,
+                                dayDivider: dayDividerLabel(at: index),
+                                appLanguage: appLanguage,
+                                isSending: model.isSending,
+                                expandedTools: $expandedTools,
+                                expandedBlockDataIDs: $model.expandedBlockDataIDs,
+                                selectedTimestampID: $selectedTimestampID,
+                                onExpandBlock: { expandedChatBlock = $0 },
+                                loadAttachment: { try await model.attachmentImageData($0) },
+                                timeString: timeString
+                            )
+                            .id(row.message.id)
                         }
-                        // The messages are their own type (#2454): inside the transcript's type they made the
-                        // conversation too large to build safely on the phone. Erased once, as a list, never per row.
-                        .jarvisTypeBoundary()
                         if model.isSending || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
                             JarvisThemeVStack(alignment: .leading, spacing: .small) {
                                 if model.isSending, let startedAt = model.turnStartedAt {
@@ -468,6 +469,7 @@ struct JarvisChatScreen: View {
                     jumpToLatestTitle: JarvisChatLocalization.string(.jumpToLatest, language: appLanguage),
                     windowIsExpanded: expandedChatBlock != nil,
                     focusRequest: model.replyFocusRequest,
+                    latestMessageID: model.renderedRows.last?.id,
                     prependAnchor: model.prependAnchor,
                     followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true
                 ))
@@ -489,135 +491,6 @@ struct JarvisChatScreen: View {
         return JarvisChatTime.dayLabel(date)
     }
 
-    @ViewBuilder
-    private func messageRow(_ row: RenderedChatRow) -> some View {
-        let images = row.message.attachments.filter { $0.contentType.hasPrefix("image/") }
-        let files = row.message.attachments.filter { !$0.contentType.hasPrefix("image/") }
-        let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let singleResult = row.message.blocks.count == 1 && row.message.role != .dan
-        let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
-        // A reply with its own Tool activity row carries its time at the end of that row (#2436).
-        let timeInTools = !singleResult && !row.replyTools.isEmpty && row.message.role == .jarvis
-        VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
-            if hasText && !textBesideMenu {
-                messageText(row)
-            }
-            if !singleResult && !row.replyTools.isEmpty {
-                completedTools(row.replyTools, messageID: row.id, time: timeInTools ? row.message.at : nil)
-            }
-            if !row.message.blocks.isEmpty {
-                JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                    ForEach(row.message.blocks) { block in
-                        JarvisChatBlockView(
-                            block: block,
-                            language: appLanguage,
-                            showsData: Binding(
-                                get: { model.expandedBlockDataIDs.contains(block.id) },
-                                set: { isOpen in
-                                    if isOpen { model.expandedBlockDataIDs.insert(block.id) }
-                                    else { model.expandedBlockDataIDs.remove(block.id) }
-                                }
-                            ),
-                            hasLead: singleResult && (hasText || !row.replyTools.isEmpty),
-                            leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                                .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
-                            toggleWindow: { expandedChatBlock = block }
-                        ) {
-                            if !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
-                            else if textBesideMenu { messageText(row) }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if !row.message.attachments.isEmpty {
-                VStack(alignment: row.message.role == .dan ? .trailing : .leading,
-                       spacing: theme.spacing.small) {
-                    ForEach(images, id: \.id) { attachment in
-                        JarvisChatPhotoPreview(
-                            name: attachment.name,
-                            size: JarvisChatScreenMetrics.chatMessagePhotoSize,
-                            language: appLanguage,
-                            loadData: {
-                                if let preview = row.message.previewData[attachment.id] { return preview }
-                                return try await model.attachmentImageData(attachment)
-                            }
-                        )
-                        .accessibilityIdentifier("chat.attachment.\(attachment.id)")
-                    }
-                    if !files.isEmpty {
-                        JarvisThemeHStack(spacing: .small) {
-                            ForEach(files, id: \.id) { attachment in
-                                Label(attachment.name, systemImage: "doc")
-                                    .font(JarvisFont.font(.caption))
-                                    .lineLimit(1)
-                                    .accessibilityLabel(attachment.name)
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
-            }
-            if !timeInTools && (row.message.role == .jarvis || selectedTimestampID == row.id) {
-                messageTime(row.message.at, messageID: row.id)
-                    .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
-    }
-
-    private func messageText(_ row: RenderedChatRow) -> some View {
-        messageBubble(text: row.message.text, role: row.message.role,
-                      note: row.message.interrupted ? copy(.turnPartial) : nil,
-                      messageID: row.message.id, onTap: { toggleTimestamp(row.id) })
-            .accessibilityAction(named: copy(.turnShowTime)) { toggleTimestamp(row.id) }
-    }
-
-    private func toggleTimestamp(_ id: String) {
-        selectedTimestampID = selectedTimestampID == id ? nil : id
-    }
-
-    private func messageTime(_ at: String, messageID: String) -> some View {
-        JarvisChatMeta(text: timeString(at))
-            .accessibilityLabel("Message time, \(timeString(at))")
-            .accessibilityIdentifier("chat.timestamp.\(messageID)")
-    }
-
-    /// The Tool activity row of a reply. With `time` the reply's time sits at the end of the same row, on its
-    /// baseline, and the expanded list opens below the row, so the time never moves.
-    private func completedTools(_ tools: [ChatHistoryToolCall], messageID: String, time: String? = nil) -> some View {
-        let expanded = expandedTools.contains(messageID)
-        // The header is a tool row too: the same height, icon column and gap as the rows it opens (#2436).
-        return JarvisThemeVStack(alignment: .leading, spacing: .compact) {
-            HStack(alignment: .center, spacing: theme.spacing.small) {
-                JarvisRowButton(identifier: "chat.tools.\(messageID)", isCompact: true, action: {
-                    if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
-                }) {
-                    JarvisThemeHStack(spacing: .compact) {
-                        JarvisIcon(.wrenchAndScrewdriver)
-                            .modifier(JarvisToolIconColumn())
-                        Text(copy(.toolActivity))
-                        JarvisIcon(expanded ? .chevronDown : .chevronRight)
-                            .accessibilityHidden(true)
-                    }
-                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
-                    .foregroundStyle(design.palette.inkFaint)
-                    .modifier(JarvisToolRowHeight())
-                }
-                .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
-                if let time {
-                    Spacer(minLength: theme.spacing.small)
-                    messageTime(time, messageID: messageID)
-                }
-            }
-            if expanded {
-                JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(tools),
-                                          language: appLanguage, identifierPrefix: "chat.\(messageID)")
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private func messageBubble(
         text: String,
         role: ConversationRole,
@@ -625,39 +498,13 @@ struct JarvisChatScreen: View {
         messageID: String,
         onTap: (() -> Void)? = nil
     ) -> some View {
-        let isUser = role == .dan
-        let content = JarvisThemeVStack(alignment: .leading, spacing: .small) {
-            JarvisThemeHStack(alignment: .center, spacing: .small) {
-                messageText(text, role: role, messageID: messageID, onTap: onTap)
-                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.bodySize))
-                    .foregroundStyle(design.palette.ink)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: isUser ? nil : .infinity, alignment: .leading)
-            }
-            if let note {
-                Text(note)
-                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
-                    .foregroundStyle(design.palette.inkFaint)
-            }
-        }
-        return Group {
-            if isUser {
-                JarvisChatUserBubble { content }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("You: \(text)")
-                    .accessibilityIdentifier("chat.message.user")
-            } else {
-                content
-                    .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .leading)
-                    .accessibilityElement(children: .contain)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-    }
-
-    private func messageText(_ text: String, role: ConversationRole, messageID: String, onTap: (() -> Void)?) -> some View {
-        JarvisSelectableReply(text: text, identifier: "chat.reply.\(messageID)",
-                              rendersMarkdown: role == .jarvis, onTap: onTap)
+        JarvisChatMessageBubble(
+            text: text,
+            role: role,
+            note: note,
+            messageID: messageID,
+            onTap: onTap
+        )
     }
 
     private var turnStatus: some View {
@@ -1094,6 +941,221 @@ struct JarvisChatScreen: View {
                 return
             }
         }
+    }
+}
+
+/// One history row in the scrolling transcript. Kept as a concrete `View` instead of wrapping the parent `ForEach`
+/// in `AnyView` so `ScrollViewProxy.scrollTo` resolves unmaterialized lazy row IDs while keeping `JarvisChatScreen`'s
+/// view type small (#2454).
+struct JarvisChatTranscriptRow: View {
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisDesign) private var design
+
+    let row: RenderedChatRow
+    let dayDivider: String?
+    let appLanguage: JarvisAppLanguage
+    let isSending: Bool
+    @Binding var expandedTools: Set<String>
+    @Binding var expandedBlockDataIDs: Set<String>
+    @Binding var selectedTimestampID: String?
+    let onExpandBlock: (ChatBlock) -> Void
+    let loadAttachment: (ChatHistoryAttachment) async throws -> Data
+    let timeString: (String) -> String
+
+    private func copy(_ key: JarvisChatLocalizationKey) -> String {
+        JarvisChatLocalization.string(key, language: appLanguage)
+    }
+
+    var body: some View {
+        VStack(spacing: theme.spacing.large) {
+            if let dayDivider {
+                JarvisChatDayDivider(label: dayDivider)
+                    .accessibilityIdentifier("chat.day.\(row.id)")
+            }
+            messageRow
+            if !row.unansweredTools.isEmpty && !isSending {
+                completedTools(row.unansweredTools, messageID: "unanswered-\(row.id)")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var messageRow: some View {
+        let images = row.message.attachments.filter { $0.contentType.hasPrefix("image/") }
+        let files = row.message.attachments.filter { !$0.contentType.hasPrefix("image/") }
+        let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let singleResult = row.message.blocks.count == 1 && row.message.role != .dan
+        let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
+        // A reply with its own Tool activity row carries its time at the end of that row (#2436).
+        let timeInTools = !singleResult && !row.replyTools.isEmpty && row.message.role == .jarvis
+        VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
+            if hasText && !textBesideMenu {
+                messageText
+            }
+            if !singleResult && !row.replyTools.isEmpty {
+                completedTools(row.replyTools, messageID: row.id, time: timeInTools ? row.message.at : nil)
+            }
+            if !row.message.blocks.isEmpty {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    ForEach(row.message.blocks) { block in
+                        JarvisChatBlockView(
+                            block: block,
+                            language: appLanguage,
+                            showsData: Binding(
+                                get: { expandedBlockDataIDs.contains(block.id) },
+                                set: { isOpen in
+                                    if isOpen { expandedBlockDataIDs.insert(block.id) }
+                                    else { expandedBlockDataIDs.remove(block.id) }
+                                }
+                            ),
+                            hasLead: singleResult && (hasText || !row.replyTools.isEmpty),
+                            leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
+                            toggleWindow: { onExpandBlock(block) }
+                        ) {
+                            if !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
+                            else if textBesideMenu { messageText }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !row.message.attachments.isEmpty {
+                VStack(alignment: row.message.role == .dan ? .trailing : .leading,
+                       spacing: theme.spacing.small) {
+                    ForEach(images, id: \.id) { attachment in
+                        JarvisChatPhotoPreview(
+                            name: attachment.name,
+                            size: JarvisChatScreenMetrics.chatMessagePhotoSize,
+                            language: appLanguage,
+                            loadData: {
+                                if let preview = row.message.previewData[attachment.id] { return preview }
+                                return try await loadAttachment(attachment)
+                            }
+                        )
+                        .accessibilityIdentifier("chat.attachment.\(attachment.id)")
+                    }
+                    if !files.isEmpty {
+                        JarvisThemeHStack(spacing: .small) {
+                            ForEach(files, id: \.id) { attachment in
+                                Label(attachment.name, systemImage: "doc")
+                                    .font(JarvisFont.font(.caption))
+                                    .lineLimit(1)
+                                    .accessibilityLabel(attachment.name)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+            }
+            if !timeInTools && (row.message.role == .jarvis || selectedTimestampID == row.id) {
+                messageTime(row.message.at, messageID: row.id)
+                    .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+    }
+
+    private var messageText: some View {
+        JarvisChatMessageBubble(
+            text: row.message.text,
+            role: row.message.role,
+            note: row.message.interrupted ? copy(.turnPartial) : nil,
+            messageID: row.message.id,
+            onTap: { toggleTimestamp(row.id) }
+        )
+        .accessibilityAction(named: copy(.turnShowTime)) { toggleTimestamp(row.id) }
+    }
+
+    private func toggleTimestamp(_ id: String) {
+        selectedTimestampID = selectedTimestampID == id ? nil : id
+    }
+
+    private func messageTime(_ at: String, messageID: String) -> some View {
+        JarvisChatMeta(text: timeString(at))
+            .accessibilityLabel("Message time, \(timeString(at))")
+            .accessibilityIdentifier("chat.timestamp.\(messageID)")
+    }
+
+    /// The Tool activity row of a reply. With `time` the reply's time sits at the end of the same row, on its
+    /// baseline, and the expanded list opens below the row, so the time never moves.
+    private func completedTools(_ tools: [ChatHistoryToolCall], messageID: String, time: String? = nil) -> some View {
+        let expanded = expandedTools.contains(messageID)
+        // The header is a tool row too: the same height, icon column and gap as the rows it opens (#2436).
+        return JarvisThemeVStack(alignment: .leading, spacing: .compact) {
+            HStack(alignment: .center, spacing: theme.spacing.small) {
+                JarvisRowButton(identifier: "chat.tools.\(messageID)", isCompact: true, action: {
+                    if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
+                }) {
+                    JarvisThemeHStack(spacing: .compact) {
+                        JarvisIcon(.wrenchAndScrewdriver)
+                            .modifier(JarvisToolIconColumn())
+                        Text(copy(.toolActivity))
+                        JarvisIcon(expanded ? .chevronDown : .chevronRight)
+                            .accessibilityHidden(true)
+                    }
+                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                    .foregroundStyle(design.palette.inkFaint)
+                    .modifier(JarvisToolRowHeight())
+                }
+                .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
+                if let time {
+                    Spacer(minLength: theme.spacing.small)
+                    messageTime(time, messageID: messageID)
+                }
+            }
+            if expanded {
+                JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(tools),
+                                          language: appLanguage, identifierPrefix: "chat.\(messageID)")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct JarvisChatMessageBubble: View {
+    @Environment(\.jarvisDesign) private var design
+
+    let text: String
+    let role: ConversationRole
+    var note: String? = nil
+    let messageID: String
+    var onTap: (() -> Void)? = nil
+
+    var body: some View {
+        let isUser = role == .dan
+        let content = JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            JarvisThemeHStack(alignment: .center, spacing: .small) {
+                JarvisSelectableReply(
+                    text: text,
+                    identifier: "chat.reply.\(messageID)",
+                    rendersMarkdown: role == .jarvis,
+                    onTap: onTap
+                )
+                .font(JarvisFont.font(size: JarvisChatThreadMetrics.bodySize))
+                .foregroundStyle(design.palette.ink)
+                .textSelection(.enabled)
+                .frame(maxWidth: isUser ? nil : .infinity, alignment: .leading)
+            }
+            if let note {
+                Text(note)
+                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                    .foregroundStyle(design.palette.inkFaint)
+            }
+        }
+        Group {
+            if isUser {
+                JarvisChatUserBubble { content }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("You: \(text)")
+                    .accessibilityIdentifier("chat.message.user")
+            } else {
+                content
+                    .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .leading)
+                    .accessibilityElement(children: .contain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     }
 }
 
