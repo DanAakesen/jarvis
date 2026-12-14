@@ -178,8 +178,16 @@ final class GeneratedChartPresentationTests: XCTestCase {
             accuracy: 0.001
         )
 
-        // Dense 6-tick axis keeps all ticks at standard size and thins with guaranteed clearance at AccessibilityL/AX5.
-        let axis = GeneratedChartYAxis.compute(values: [-4, -2, 0, 2, 4, 6], includeZero: false)
+        // 1-2-5 nice-number stepping chooses step 5 (4 ticks) for span 10, and step 2 (6 ticks) for [-3, 5].
+        let wideAxis = GeneratedChartYAxis.compute(values: [-4, -2, 0, 2, 4, 6], includeZero: false)
+        XCTAssertEqual(wideAxis.step, 5)
+        XCTAssertEqual(wideAxis.ticks, [-5, 0, 5, 10])
+
+        // Dense 6-tick axis keeps all ticks at standard size and thins with guaranteed clearance across yAxis.range
+        // (including top headroom and bottom padding) at AccessibilityL/AX5 and compact plot heights.
+        let axis = GeneratedChartYAxis.compute(values: [-3, -1, 1, 3, 5], includeZero: false)
+        XCTAssertEqual(axis.step, 2)
+        XCTAssertEqual(axis.ticks, [-4, -2, 0, 2, 4, 6])
         XCTAssertGreaterThanOrEqual(axis.ticks.count, 5)
         let standardTicks = axis.fittedTicks(availableHeight: 168, scaledMicroFontSize: 12)
         XCTAssertEqual(standardTicks, axis.ticks)
@@ -187,13 +195,14 @@ final class GeneratedChartPresentationTests: XCTestCase {
         for (height, micro) in [(axlHeight, 23.0), (ax5Height, 32.0), (140.0, 26.0)] {
             let fitted = axis.fittedTicks(availableHeight: height, scaledMicroFontSize: micro, minimumGap: 4)
             XCTAssertGreaterThanOrEqual(fitted.count, 2)
+            XCTAssertLessThan(fitted.count, axis.ticks.count)
             XCTAssertEqual(fitted.first, axis.ticks.first)
             XCTAssertEqual(fitted.last, axis.ticks.last)
             let labelHeight = (micro * 1.3).rounded(.up)
             let usableVertical = max(0, height - labelHeight - 10)
-            let span = (axis.ticks.last ?? 1) - (axis.ticks.first ?? 0)
+            let domainSpan = axis.range.upperBound - axis.range.lowerBound
             for pair in zip(fitted, fitted.dropFirst()) {
-                let pixelGap = ((pair.1 - pair.0) / span) * usableVertical
+                let pixelGap = ((pair.1 - pair.0) / domainSpan) * usableVertical
                 XCTAssertGreaterThanOrEqual(
                     pixelGap + 0.001,
                     labelHeight + 4,

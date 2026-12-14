@@ -108,7 +108,15 @@ public struct GeneratedChartYAxis: Equatable, Sendable {
         guard usableVertical > 0, slot.isFinite, slot > 0 else {
             return [ticks[0], ticks[ticks.count - 1]]
         }
-        let stepPixels = usableVertical / Double(ticks.count - 1)
+        let stepPixels: Double
+        let domainSpan = range.upperBound - range.lowerBound
+        let tickSpan = ticks[ticks.count - 1] - ticks[0]
+        let effectiveSpan = domainSpan.isFinite && domainSpan > tickSpan ? domainSpan : tickSpan
+        if effectiveSpan.isFinite, effectiveSpan > 0, step.isFinite, step > 0 {
+            stepPixels = (step / effectiveSpan) * usableVertical
+        } else {
+            stepPixels = usableVertical / Double(ticks.count - 1)
+        }
         let rawRatio = stepPixels > 0 ? ceil(slot / stepPixels) : Double(ticks.count)
         let boundedStep = min(max(rawRatio.isFinite ? rawRatio : Double(ticks.count), 1), Double(ticks.count))
         let minIndexStep = Int(boundedStep)
