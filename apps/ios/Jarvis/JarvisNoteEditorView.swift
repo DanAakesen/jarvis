@@ -23,12 +23,14 @@ struct JarvisNoteEditorSheet: View {
     let graph: KnowledgeGraph?
     let onSaved: (VaultNote) -> Void
     let onDeleted: ((String) -> Void)?
+    let onRelatedChanged: (() -> Void)?
 
     init(
         client: JarvisNotesClient, copy: JarvisNotesCopy, mode: Mode,
         graph: KnowledgeGraph? = nil,
         onSaved: @escaping (VaultNote) -> Void,
-        onDeleted: ((String) -> Void)? = nil
+        onDeleted: ((String) -> Void)? = nil,
+        onRelatedChanged: (() -> Void)? = nil
     ) {
         self.client = client
         self.copy = copy
@@ -36,6 +38,7 @@ struct JarvisNoteEditorSheet: View {
         self.graph = graph
         self.onSaved = onSaved
         self.onDeleted = onDeleted
+        self.onRelatedChanged = onRelatedChanged
     }
 
     var body: some View {
@@ -48,7 +51,7 @@ struct JarvisNoteEditorSheet: View {
         case let .edit(note):
             JarvisNoteEditSheet(
                 client: client, copy: copy, initial: note, graph: graph,
-                onSaved: onSaved, onDeleted: onDeleted
+                onSaved: onSaved, onDeleted: onDeleted, onRelatedChanged: onRelatedChanged
             )
         }
     }
@@ -103,6 +106,7 @@ struct JarvisNoteEditSheet: View {
     let copy: JarvisNotesCopy
     let onSaved: (VaultNote) -> Void
     let onDeleted: ((String) -> Void)?
+    let onRelatedChanged: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.jarvisDesign) private var design
@@ -136,12 +140,14 @@ struct JarvisNoteEditSheet: View {
         client: JarvisNotesClient, copy: JarvisNotesCopy, initial: VaultNote,
         graph: KnowledgeGraph? = nil,
         onSaved: @escaping (VaultNote) -> Void,
-        onDeleted: ((String) -> Void)? = nil
+        onDeleted: ((String) -> Void)? = nil,
+        onRelatedChanged: (() -> Void)? = nil
     ) {
         self.client = client
         self.copy = copy
         self.onSaved = onSaved
         self.onDeleted = onDeleted
+        self.onRelatedChanged = onRelatedChanged
         let parts = JarvisNoteParts(initial.content)
         let startFolder = initial.path.split(separator: "/").dropLast().joined(separator: "/")
         _parts = State(initialValue: parts)
@@ -156,7 +162,9 @@ struct JarvisNoteEditSheet: View {
 
     private var bodyText: String { JarvisMarkdownBlock.document(blocks) }
 
-    private var noteTitle: String { draftTitle.isEmpty ? copy.untitled : draftTitle }
+    private var trimmedTitle: String { draftTitle.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var noteTitle: String { trimmedTitle.isEmpty ? copy.untitled : trimmedTitle }
 
     private var isPinned: Bool {
         JarvisSharedNotes.shared.current.pinnedNotePaths.contains(baseline.path)
@@ -177,9 +185,16 @@ struct JarvisNoteEditSheet: View {
         JarvisNoteSavePolicy.isOwnerEdit(draft: draftContent, baseline: baseline.content) || notePath != baseline.path
     }
 
+    private var blockReason: JarvisNoteSavePolicy.EditBlockReason? {
+        JarvisNoteSavePolicy.editBlockReason(draftTitle: draftTitle, draftContent: draftContent)
+    }
+
     private var blockedReason: String? {
-        if draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return copy[.saveNeedsTitle] }
-        return JarvisNotesLogic.validNoteText(draftContent) ? nil : copy.unavailable
+        switch blockReason {
+        case .missingTitle: copy[.saveNeedsTitle]
+        case .invalidContent: copy[.saveInvalidText]
+        case nil: nil
+        }
     }
 
     private var locationText: String {
@@ -187,12 +202,21 @@ struct JarvisNoteEditSheet: View {
     }
 
     private var headerFreshness: (state: JarvisFreshnessState, text: String) {
-        if saving { return (.partial, copy.saving) }
-        if failure == .refused { return (.failed, copy.refusedState) }
-        if failure != nil { return (.failed, "Not saved") }
-        if blockedReason != nil, isDirty { return (.stale, "Add a title") }
-        if isDirty { return (.stale, copy.unsaved) }
-        return (.live, copy.saved)
+        switch JarvisNoteSavePolicy.editStatus(
+            saving: saving,
+            failureRefused: failure == .refused,
+            hasFailure: failure != nil,
+            blockReason: blockReason,
+            isDirty: isDirty
+        ) {
+        case .saving: return (.partial, copy.saving)
+        case .refused: return (.failed, copy.refusedState)
+        case .failed: return (.failed, copy[.notSaved])
+        case .needsTitle: return (.stale, copy[.addTitle])
+        case .invalidContent: return (.failed, copy[.notSaved])
+        case .unsaved: return (.stale, copy.unsaved)
+        case .saved: return (.live, copy.saved)
+        }
     }
 
     private var titleBinding: Binding<String> {
@@ -236,7 +260,26 @@ struct JarvisNoteEditSheet: View {
         .sheet(item: $sheet) { presented in sheetContent(presented).jarvisTypeBoundary() }
         .sheet(item: $linkedNote) { next in
             NavigationStack {
-                JarvisNoteEditorSheet(client: client, copy: copy, mode: .edit(next), graph: graph) { _ in }
+                JarvisNoteEditorSheet(
+                    client: client, copy: copy, mode: .edit(next), graph: graph,
+                    onSaved: { refreshed in
+                        if next.path == baseline.path, !isDirty {
+                            applyLatest(refreshed)
+                        }
+                        Task { await refreshRelatedState() }
+                    },
+                    onDeleted: { deletedPath in
+                        if deletedPath == baseline.path {
+                            onDeleted?(deletedPath)
+                            dismiss()
+                        } else {
+                            Task { await refreshRelatedState() }
+                        }
+                    },
+                    onRelatedChanged: {
+                        Task { await refreshRelatedState() }
+                    }
+                )
             }
         }
         .sheet(item: $conflict) { latest in
@@ -293,7 +336,8 @@ struct JarvisNoteEditSheet: View {
         let position = min(find?.index ?? 0, max(total - 1, 0)) + 1
         let query = Binding(get: { find?.query ?? "" }, set: { find = JarvisNoteFind(query: $0, index: 0) })
         return VStack(spacing: theme.spacing.small) {
-            if let blockedReason, isDirty, !draftTitle.isEmpty {
+            if JarvisNoteSavePolicy.showsFooterBlockReason(blockReason: blockReason, isDirty: isDirty),
+               let blockedReason {
                 Text(blockedReason)
                     .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(design.palette.inkMuted)
@@ -341,7 +385,7 @@ struct JarvisNoteEditSheet: View {
         case let .notSignedIn(text): (message, showsRetry) = (text, false)
         }
         return JarvisNoteEditBanner(
-            copy: copy, message: message, showsRetry: showsRetry,
+            copy: copy, message: message, showsRetry: showsRetry && blockedReason == nil,
             onContinue: { failure = nil },
             onRetry: { Task { await retry() } }
         )
@@ -413,7 +457,10 @@ struct JarvisNoteEditSheet: View {
 
     private func togglePin() {
         let pin = !isPinned
-        Task { await JarvisSharedNotes.shared.change(.init(pin ? .pinNote : .unpinNote, path: baseline.path), client: client) }
+        Task {
+            await JarvisSharedNotes.shared.change(.init(pin ? .pinNote : .unpinNote, path: baseline.path), client: client)
+            onRelatedChanged?()
+        }
     }
 
     @MainActor
@@ -423,6 +470,13 @@ struct JarvisNoteEditSheet: View {
         } catch {
             showToast(copy.message(for: error))
         }
+    }
+
+    @MainActor
+    private func refreshRelatedState() async {
+        if let freshGraph = try? await client.graph() { graph = freshGraph }
+        await loadMoveTargets()
+        onRelatedChanged?()
     }
 
     @MainActor
@@ -660,7 +714,7 @@ struct JarvisNoteEditSheet: View {
     /// Retry first checks what the vault holds, so a write that actually succeeded is never repeated or reported as a failure.
     @MainActor
     private func retry() async {
-        guard !saving, !deleting else { return }
+        guard !saving, !deleting, blockedReason == nil else { return }
         let path = notePath
         saving = true
         defer { saving = false }
@@ -700,16 +754,26 @@ struct JarvisNoteEditSheet: View {
         guard !busy, !saving, !deleting else { return }
         busy = true
         defer { busy = false }
-        let directory = baseline.path.split(separator: "/").dropLast().joined(separator: "/")
+        let directory = folder
         for number in 2...9 {
             let title = noteTitle + " \(number)"
             guard let path = JarvisNotesLogic.notePath(folder: directory, title: title) else { break }
             var copyParts = parts
             copyParts.body = bodyText
+            let content = copyParts.content(editedTitle: title, path: baseline.path)
+            guard JarvisNotesLogic.validNoteText(content) else {
+                showToast(copy[.saveInvalidText])
+                return
+            }
             do {
-                _ = try await client.createNote(path: path, content: copyParts.content(editedTitle: title, path: baseline.path))
+                _ = try await client.createNote(path: path, content: content)
                 await JarvisAppCache.invalidateAll(.notes)
-                if let created = try? await client.readNote(path: path) { linkedNote = created }
+                await refreshRelatedState()
+                do {
+                    linkedNote = try await client.readNote(path: path)
+                } catch {
+                    showToast(copy.message(for: error))
+                }
                 return
             } catch {
                 let exists = (error as? JarvisNotesClientError) == .destinationExists
@@ -729,11 +793,7 @@ struct JarvisNoteEditSheet: View {
         do {
             let latest = try await client.readNote(path: baseline.path)
             try await client.deleteNote(path: latest.path, sha: latest.sha)
-            await JarvisAppCache.invalidateAll(.notes)
-            await JarvisAppCache.invalidateAll(.tasks)
-            if isPinned {
-                await JarvisSharedNotes.shared.change(.init(.unpinNote, path: latest.path), client: client)
-            }
+            await JarvisAppCache.removeDeletedNote(path: latest.path, client: client)
             onDeleted?(latest.path)
             dismiss()
         } catch {
@@ -814,7 +874,7 @@ struct JarvisNoteCreateSheet: View {
 
     private var blockedReason: String? {
         if notePath == nil { return copy[.saveNeedsTitle] }
-        return JarvisNotesLogic.validNoteText(draftContent) ? nil : copy.unavailable
+        return JarvisNotesLogic.validNoteText(draftContent) ? nil : copy[.saveInvalidText]
     }
 
     private var location: String {
@@ -966,7 +1026,7 @@ struct JarvisNoteCreateSheet: View {
         }
         return JarvisInlineBanner(message: message, identifier: "editor.failure") {
             JarvisLabelledButton(title: copy[.continueEditing], isCompact: true) { failure = nil }
-            if showsRetry {
+            if showsRetry, blockedReason == nil {
                 JarvisLabelledButton(title: copy.retry, identifier: "editor.retry", isEmphasised: true, isCompact: true) {
                     Task { await retry() }
                 }
@@ -1061,7 +1121,7 @@ struct JarvisNoteCreateSheet: View {
 
     @MainActor
     private func retry() async {
-        guard !saving, let path = notePath else { return }
+        guard !saving, blockedReason == nil, let path = notePath else { return }
         saving = true
         defer { saving = false }
         failure = nil
@@ -1082,7 +1142,7 @@ struct JarvisNoteCreateSheet: View {
 
 /// "This note changed": the draft stays, the latest version is shown beside it, and nothing is saved until the owner picks.
 struct JarvisNoteConflictSheet: View {
-    @Environment(\.jarvisTheme) private var theme
+    @ScaledMetric(relativeTo: JarvisFont.textStyle(.micro)) private var diffMarkerWidth: CGFloat = CGFloat(NoteSpace.s4)
     let copy: JarvisNotesCopy
     let draft: String
     let latest: VaultNote
@@ -1145,6 +1205,31 @@ struct JarvisNoteConflictSheet: View {
         .accessibilityElement(children: .combine)
     }
 
+    private func diffRow(_ row: JarvisLineDiffRow) -> some View {
+        let icon: JarvisIconName = row.kind == .added ? .plus : row.kind == .removed ? .minus : .circleFill
+        let iconColor: Color = row.kind == .same ? Color.secondary.opacity(0.4) : Color.primary
+        let textColor: Color = row.kind == .same ? Color.secondary : Color.primary
+        let rowBackground: Color = row.kind == .same ? Color.clear : Color.primary.opacity(0.08)
+        let prefix = row.kind == .added ? copy[.onlyInDraft] : row.kind == .removed ? copy[.onlyInLatest] : ""
+        let accessibilityText = prefix.isEmpty ? row.text : prefix + " " + row.text
+        return HStack(alignment: .firstTextBaseline, spacing: NoteSpace.s2) {
+            JarvisIcon(icon)
+                .font(JarvisFont.font(.micro))
+                .frame(width: diffMarkerWidth)
+                .foregroundStyle(iconColor)
+                .accessibilityHidden(true)
+            Text(row.text.isEmpty ? " " : row.text)
+                .font(JarvisFont.font(.bodySmall, mono: true))
+                .foregroundStyle(textColor)
+                .strikethrough(row.kind == .removed)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .jarvisPadding(.vertical, .xxSmall)
+        .background(rowBackground)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+    }
+
     @ViewBuilder
     private var review: some View {
         if draft == latest.content {
@@ -1153,24 +1238,7 @@ struct JarvisNoteConflictSheet: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(rows) { row in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            JarvisIcon(row.kind == .added ? .plus : row.kind == .removed ? .minus : .circleFill)
-                                .font(JarvisFont.font(.micro))
-                                .frame(width: JarvisNoteEditorLayout.scaledSpacing(14, theme))
-                                .foregroundStyle(row.kind == .same ? Color.secondary.opacity(0.4) : Color.primary)
-                                .accessibilityHidden(true)
-                            Text(row.text.isEmpty ? " " : row.text)
-                                .font(JarvisFont.font(.bodySmall, mono: true))
-                                .foregroundStyle(row.kind == .same ? Color.secondary : Color.primary)
-                                .strikethrough(row.kind == .removed)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .jarvisPadding(.vertical, .xxSmall)
-                        .background(row.kind == .same ? Color.clear : Color.primary.opacity(0.08))
-                        .accessibilityElement(children: .combine)
-                        .accessibilityLabel(
-                            (row.kind == .added ? copy[.onlyInDraft] : row.kind == .removed ? copy[.onlyInLatest] : "") + " " + row.text
-                        )
+                        diffRow(row)
                     }
                 }
             }

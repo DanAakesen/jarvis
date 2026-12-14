@@ -241,11 +241,14 @@ struct JarvisNotesArea: View {
         if let client {
             switch presented {
             case let .newNote(folder, staged):
-                JarvisNoteEditorSheet(client: client, copy: copy, mode: .create(folder: folder, staged: staged)) { _ in
-                    sheet = nil
-                    successConfirmation = JarvisSuccessConfirmation(message: copy.saved)
-                    refreshVersion += 1
-                }
+                JarvisNoteEditorSheet(
+                    client: client, copy: copy, mode: .create(folder: folder, staged: staged),
+                    onSaved: { _ in
+                        sheet = nil
+                        successConfirmation = JarvisSuccessConfirmation(message: copy.saved)
+                        refreshVersion += 1
+                    }
+                )
             case .newTask:
                 JarvisTaskEditorSheet(client: client, copy: copy, scope: .work) {
                     sheet = nil

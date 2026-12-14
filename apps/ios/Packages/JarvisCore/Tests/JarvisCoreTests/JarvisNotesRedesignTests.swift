@@ -302,4 +302,89 @@ final class JarvisNotesRedesignTests: XCTestCase {
         XCTAssertEqual(targets.map(\.depth), [0, 1, 1, 0])
         XCTAssertEqual(targets.first?.count, 2)
     }
+
+    func testEditBlockReasonAndStatusSeparateMissingTitleFromRejectedBody() {
+        // Empty and whitespace-only titles both classify as missingTitle and render once in the header (never duplicated in footer).
+        for blankTitle in ["", "   ", " \t\n "] {
+            let reason = JarvisNoteSavePolicy.editBlockReason(draftTitle: blankTitle, draftContent: "Synthetic body text.")
+            XCTAssertEqual(reason, .missingTitle)
+            XCTAssertEqual(
+                JarvisNoteSavePolicy.editStatus(saving: false, failureRefused: false, hasFailure: false, blockReason: reason, isDirty: true),
+                .needsTitle
+            )
+            XCTAssertFalse(JarvisNoteSavePolicy.showsFooterBlockReason(blockReason: reason, isDirty: true))
+        }
+
+        // Rejected body text (NUL scalar or over 256 KB) with a valid title must never blame the title.
+        let nulBody = "# Synthetic long handbook\n\nSection 1\u{0000}corrupt"
+        let oversizedBody = "# Synthetic long handbook\n\n" + String(repeating: "a", count: JarvisNotesLogic.maximumNoteBytes + 1)
+        for badContent in [nulBody, oversizedBody] {
+            let reason = JarvisNoteSavePolicy.editBlockReason(draftTitle: "Synthetic long handbook", draftContent: badContent)
+            XCTAssertEqual(reason, .invalidContent)
+            XCTAssertEqual(
+                JarvisNoteSavePolicy.editStatus(saving: false, failureRefused: false, hasFailure: false, blockReason: reason, isDirty: true),
+                .invalidContent
+            )
+            XCTAssertTrue(JarvisNoteSavePolicy.showsFooterBlockReason(blockReason: reason, isDirty: true))
+        }
+
+        // Valid edits transition cleanly between saved, unsaved, saving, refused and failed without footer block text.
+        let validReason = JarvisNoteSavePolicy.editBlockReason(
+            draftTitle: "Synthetic long handbook",
+            draftContent: "# Synthetic long handbook\n\nSection 1: Synthetic rollout check\n"
+        )
+        XCTAssertNil(validReason)
+        XCTAssertFalse(JarvisNoteSavePolicy.showsFooterBlockReason(blockReason: validReason, isDirty: true))
+        XCTAssertEqual(
+            JarvisNoteSavePolicy.editStatus(saving: false, failureRefused: false, hasFailure: false, blockReason: nil, isDirty: false),
+            .saved
+        )
+        XCTAssertEqual(
+            JarvisNoteSavePolicy.editStatus(saving: false, failureRefused: false, hasFailure: false, blockReason: nil, isDirty: true),
+            .unsaved
+        )
+        XCTAssertEqual(
+            JarvisNoteSavePolicy.editStatus(saving: true, failureRefused: false, hasFailure: false, blockReason: .invalidContent, isDirty: true),
+            .saving
+        )
+        XCTAssertEqual(
+            JarvisNoteSavePolicy.editStatus(saving: false, failureRefused: true, hasFailure: true, blockReason: nil, isDirty: true),
+            .refused
+        )
+        XCTAssertEqual(
+            JarvisNoteSavePolicy.editStatus(saving: false, failureRefused: false, hasFailure: true, blockReason: nil, isDirty: true),
+            .failed
+        )
+
+        // Localized strings resolve to real copy rather than raw keys.
+        XCTAssertNotEqual(JarvisNotesLocalization.string(.addTitle), JarvisNotesLocalizationKey.addTitle.rawValue)
+        XCTAssertNotEqual(JarvisNotesLocalization.string(.notSaved), JarvisNotesLocalizationKey.notSaved.rawValue)
+        XCTAssertNotEqual(JarvisNotesLocalization.string(.saveInvalidText), JarvisNotesLocalizationKey.saveInvalidText.rawValue)
+    }
+
+    func testRemoveNotePreferenceCleansUnpinnedNoteRecentVisitsAndPinnedTasks() throws {
+        let visitDate = try XCTUnwrap(JarvisNotesGrouping.date("2026-11-05T09:00:00Z"))
+        let pinnedPath = "Work/Projects/long-handbook.md"
+        let unpinnedDeletedPath = "Work/Projects/release.md"
+        var preferences = JarvisNotesPreferences()
+
+        preferences.apply(.init(.pinNote, path: pinnedPath))
+        preferences.apply(.visit(pinnedPath, at: visitDate))
+        preferences.apply(.visit(unpinnedDeletedPath, at: visitDate))
+        preferences.apply(.init(.pinTask, id: "\(pinnedPath)#task-keep"))
+        preferences.apply(.init(.pinTask, id: "\(unpinnedDeletedPath)#task-a"))
+        preferences.apply(.init(.pinTask, id: "\(unpinnedDeletedPath)#task-b"))
+
+        XCTAssertFalse(preferences.pinnedNotePaths.contains(unpinnedDeletedPath))
+        XCTAssertTrue(preferences.recentVisits.contains { $0.path == unpinnedDeletedPath })
+        XCTAssertEqual(preferences.pinnedTaskIds.filter { $0.hasPrefix(unpinnedDeletedPath + "#") }.count, 2)
+
+        preferences.apply(.init(.removeNote, path: unpinnedDeletedPath))
+
+        XCTAssertFalse(preferences.recentVisits.contains { $0.path == unpinnedDeletedPath })
+        XCTAssertTrue(preferences.pinnedTaskIds.filter { $0.hasPrefix(unpinnedDeletedPath + "#") }.isEmpty)
+        XCTAssertEqual(preferences.pinnedNotePaths, [pinnedPath])
+        XCTAssertEqual(preferences.pinnedTaskIds, ["\(pinnedPath)#task-keep"])
+        XCTAssertEqual(preferences.recentVisits.map(\.path), [pinnedPath])
+    }
 }

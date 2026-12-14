@@ -778,7 +778,7 @@ final class JarvisNavigationUITests: XCTestCase {
         let pinnedTile = revealPinnedTile(pinnedIdentifier, in: homeScroll, bounds: bounds)
         XCTAssertTrue(pinnedTile.waitForExistence(timeout: 10), "Synthetic pinned long note tile did not appear on Home")
         XCTAssertTrue(pinnedTile.isHittable, "Synthetic pinned long note tile must be hittable on Home")
-        XCTAssertTrue(pinnedTile.label.localizedCaseInsensitiveContains("Long operating handbook"),
+        XCTAssertTrue(pinnedTile.label.localizedCaseInsensitiveContains("Synthetic long handbook"),
                       "Synthetic pinned note tile must be populated with its note title: \(pinnedTile.label)")
         pinnedTile.tap()
 
@@ -786,7 +786,7 @@ final class JarvisNavigationUITests: XCTestCase {
                               aboveTabBar: false, bounds: bounds)
         let baselineBodies = editorBodyTexts()
         XCTAssertFalse(baselineBodies.isEmpty, "Note body editor must expose baseline text")
-        XCTAssertTrue(baselineBodies.joined(separator: "\n").contains("Paragraph 01"),
+        XCTAssertTrue(baselineBodies.joined(separator: "\n").contains("Section 1: Synthetic rollout check"),
                       "Opened pinned note must show its synthetic body text")
         XCTAssertFalse(element("sheet.confirm").exists,
                        "Clean open note from Home must not show an extra Save button until edited")
@@ -961,13 +961,15 @@ final class JarvisNavigationUITests: XCTestCase {
                        "[\(route)] Back must stay aligned with toolbar after dismissing keyboard")
 
         // Linked notes (with count) and Move to folder remain accessible via More without a persistent bar.
+        // Require BOTH the identifier and the localized count so an unloaded graph cannot pass on identifier alone.
         noteMore.tap()
+        let expectedLinksLabel = "Linked notes (\(expectedLinkCount))"
         let linksMenuItem = app.buttons.matching(
-            NSPredicate(format: "identifier == 'note.more.links' OR label CONTAINS %@", "Linked notes (\(expectedLinkCount))")
+            NSPredicate(format: "identifier == 'note.more.links' AND label CONTAINS %@", expectedLinksLabel)
         ).firstMatch
         let moveMenuItem = app.buttons.matching(NSPredicate(format: "label == 'Move to folder'")).firstMatch
         XCTAssertTrue(linksMenuItem.waitForExistence(timeout: 5),
-                      "[\(route)] Linked notes (\(expectedLinkCount)) must be accessible in More")
+                      "[\(route)] \(expectedLinksLabel) (identifier note.more.links) must appear in More once graph loads")
         XCTAssertTrue(moveMenuItem.exists, "[\(route)] Move to folder must remain accessible in More")
         linksMenuItem.tap()
         let connectionsSheet = element("connections.sheet")

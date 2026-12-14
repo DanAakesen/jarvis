@@ -665,10 +665,19 @@ struct JarvisTodayScreen: View {
                     client: client, copy: JarvisNotesCopy(language: language), mode: .edit(note),
                     onSaved: { _ in
                         sheet = nil
-                        Task { await model.refreshPinnedNotes(force: true) }
+                        Task {
+                            await model.refreshPinnedNotes(force: true)
+                            await model.refreshTasks()
+                        }
                     },
                     onDeleted: { _ in
                         sheet = nil
+                        Task {
+                            await model.refreshPinnedNotes(force: true)
+                            await model.refreshTasks()
+                        }
+                    },
+                    onRelatedChanged: {
                         Task {
                             await model.refreshPinnedNotes(force: true)
                             await model.refreshTasks()
