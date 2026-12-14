@@ -95,8 +95,9 @@ extension JarvisNotesArea {
 
     /// One floating bar above the navigation: Notes, Tasks and Graph, then Search. Search turns the bar into the field.
     /// The bar goes while the keyboard is up. Its surface is solid, so rows scrolling underneath cannot be read through
-    /// it. Tasks keeps its menu in the bar; Graph also has the plus. Notes has the round plus on its list, and Tasks
-    /// leaves the plus to the Tasks page (`showsDockPlus`), so the dock never opens the old task sheet from Tasks.
+    /// it. Tasks keeps its menu in the bar; Graph also has the plus. Notes floats Back (inside a folder, on the left)
+    /// and the round plus (on the right) just above the bar, and Tasks leaves the plus to the Tasks page (`showsDockPlus`),
+    /// so the dock never opens the old task sheet from Tasks.
     @ViewBuilder
     var dock: some View {
         Group {
@@ -107,44 +108,63 @@ extension JarvisNotesArea {
                 }
                 .padding(.horizontal, NoteSpace.s3)
                 .padding(.bottom, theme.spacing.small)
+                .environment(\.jarvisFloatingBarOpaque, true)
             } else if !keyboard.isVisible {
-                JarvisFloatingBar(isHug: true, showsSearch: false) {
-                    JarvisFloatingBarTabs(
-                        title: copy.title,
-                        items: JarvisNotesTab.allCases.map {
-                            JarvisTabItem(tag: $0, title: copy.title(for: $0), identifier: "notes.tab.\($0.rawValue)")
-                        },
-                        selection: $selectedTab, isHug: true
-                    )
-                    JarvisFloatingBarSeparator()
-                    JarvisFloatingBarButton(title: copy.search, systemImage: "magnifyingglass", identifier: "notes.search") {
-                        isSearchOpen = true
-                    }
+                VStack(spacing: theme.spacing.small) {
                     if selectedTab == .notes {
-                        notesLevelButton
-                    } else {
-                        headerMenu
+                        notesFloatingActions.jarvisTypeBoundary()
                     }
-                    if showsDockPlus {
-                        plusMenu
+                    JarvisFloatingBar(isHug: true, showsSearch: false) {
+                        JarvisFloatingBarTabs(
+                            title: copy.title,
+                            items: JarvisNotesTab.allCases.map {
+                                JarvisTabItem(tag: $0, title: copy.title(for: $0), identifier: "notes.tab.\($0.rawValue)")
+                            },
+                            selection: $selectedTab, isHug: true
+                        )
+                        JarvisFloatingBarSeparator()
+                        JarvisFloatingBarButton(title: copy.search, systemImage: "magnifyingglass", identifier: "notes.search") {
+                            isSearchOpen = true
+                        }
+                        if selectedTab == .notes {
+                            notesLevelButton
+                        } else {
+                            headerMenu
+                        }
+                        if showsDockPlus {
+                            plusMenu
+                        }
                     }
+                    .environment(\.jarvisFloatingBarOpaque, true)
                 }
                 .padding(.bottom, theme.spacing.small)
             }
         }
-        .environment(\.jarvisFloatingBarOpaque, true)
     }
 
-    /// On the Notes list: inside a folder, back up one level; at the top, the tags (they were a chip before build 191).
+    /// Floating actions just above the Notes bar: Back on the left inside a nested folder, New note on the right.
+    private var notesFloatingActions: some View {
+        HStack(spacing: theme.spacing.small) {
+            if !selectedFolder.isEmpty {
+                let parent = JarvisNotesPresentation.parentFolder(of: selectedFolder) ?? ""
+                let place = parent.isEmpty ? copy.allNotes : (parent.split(separator: "/").last.map(String.init) ?? parent)
+                JarvisIconButton(
+                    title: copy.backTo(place), systemImage: "chevron.left", identifier: "notes.folder.up", isFloating: true
+                ) {
+                    selectedFolder = parent
+                }
+            }
+            Spacer(minLength: 0)
+            newNoteButton
+        }
+        .padding(.horizontal, theme.spacing.large)
+    }
+
+    /// At the top level of Notes, the bar holds Tags (they were a chip before build 191). Inside a folder, Back floats
+    /// on the left above the bar so there is no duplicate chevron inside the bar.
     @ViewBuilder
     private var notesLevelButton: some View {
-        if !selectedFolder.isEmpty {
-            let parent = JarvisNotesPresentation.parentFolder(of: selectedFolder) ?? ""
-            let place = parent.isEmpty ? copy.allNotes : (parent.split(separator: "/").last.map(String.init) ?? parent)
-            JarvisFloatingBarButton(title: copy.backTo(place), systemImage: "chevron.left", identifier: "notes.folder.up") {
-                selectedFolder = parent
-            }
-        } else if client != nil {
+        if selectedFolder.isEmpty, client != nil {
             JarvisFloatingBarButton(title: copy.tagsTitle, systemImage: "tag", identifier: "notes.tags") { sheet = .tags }
         }
     }

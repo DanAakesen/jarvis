@@ -87,14 +87,11 @@ extension JarvisNotesArea {
                 if !groups.isEmpty { noteGroupsSection(groups).jarvisTypeBoundary() }
             }
             .padding(.horizontal, theme.spacing.large)
-            .padding(.bottom, NoteSpace.s8 + NoteSpace.s7)
+            .padding(.bottom, NoteSpace.s6)
         }
         .refreshable { await loadSelectedTab(force: true) }
         .task(id: "\(selectedFolder)|\(graph == nil && failedReads.contains(.graph))") { await loadFallbackDirectories() }
         .accessibilityIdentifier("notes.scroll")
-        .overlay(alignment: .bottomTrailing) {
-            if !keyboard.isVisible { newNoteButton.jarvisTypeBoundary() }
-        }
     }
 
     private func noteGroupsSection(_ groups: [JarvisNoteGroup]) -> some View {
@@ -351,13 +348,11 @@ extension JarvisNotesArea {
     // MARK: New note, toast and delete with undo
 
     /// The shared floating plus: the same size and surface as the plus on Factory, Calendar and Tasks.
-    private var newNoteButton: some View {
+    var newNoteButton: some View {
         JarvisIconButton(
             title: copy.newNote, systemImage: JarvisNoteGlyph.add, identifier: "notes.plus",
             isDisabled: client == nil || signInUnavailable, isPrimary: true, isFloating: true
         ) { startNewNote() }
-        .padding(.trailing, NoteSpace.s4)
-        .padding(.bottom, NoteSpace.s2)
     }
 
     func startNewNote() {

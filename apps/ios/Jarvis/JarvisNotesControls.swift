@@ -8,6 +8,7 @@ import SwiftUI
 
 /// One icon action inside the editor accessory: a plain 44 pt target, no extra glass.
 struct JarvisAccessoryToolButton: View {
+    @Environment(\.jarvisDesign) private var design
     let title: String
     let systemImage: String
     var identifier: String
@@ -22,8 +23,8 @@ struct JarvisAccessoryToolButton: View {
                 else { Image(systemName: systemImage) }
             }
                 .font(.system(size: JarvisSwiftUITheme.baseline.size.icon, weight: .regular))
-                .foregroundStyle(Color.primary.opacity(isDisabled ? 0.4 : 1))
-                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
+                .foregroundStyle(design.palette.ink.opacity(isDisabled ? 0.4 : 1))
+                .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -34,6 +35,7 @@ struct JarvisAccessoryToolButton: View {
 }
 
 struct JarvisAccessoryToolMenu<Content: View>: View {
+    @Environment(\.jarvisDesign) private var design
     let title: String
     let systemImage: String
     var identifier: String
@@ -45,11 +47,11 @@ struct JarvisAccessoryToolMenu<Content: View>: View {
         } label: {
             Image(systemName: systemImage)
                 .font(.system(size: JarvisSwiftUITheme.baseline.size.icon, weight: .regular))
-                .foregroundStyle(JarvisTextTone.primary.style)
-                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
+                .foregroundStyle(design.palette.ink)
+                .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
         }
-        .tint(Color.primary)
+        .tint(design.palette.ink)
         .accessibilityLabel(title)
         .accessibilityIdentifier(identifier)
     }

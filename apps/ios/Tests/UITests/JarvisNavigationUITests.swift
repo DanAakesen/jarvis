@@ -419,6 +419,137 @@ final class JarvisNavigationUITests: XCTestCase {
                       "Back from X updates must return to Proactive > Settings")
     }
 
+    /// Real-tap regression for Notes Back placement and open-note editor toolbar legibility (#2498, #2530):
+    /// 1. Nested Notes folders show one shared floating Back button on the left just above the Notes bar (no back at
+    ///    root, no duplicate chevron in the bar) and step up one folder per tap.
+    /// 2. Pushed open note (`JarvisNotePageView`) floats Back on the left just above its Pin/More bar and returns to
+    ///    the same nested folder.
+    /// 3. Modal open-note editor (`JarvisNoteEditorSheet`, from a pinned Home note) floats Back on the left above
+    ///    Linked notes and the frosted formatting toolbar, never overlaps the tools, dismisses cleanly when untouched,
+    ///    and asks before discarding an unsaved edit without silently saving or losing the draft.
+    func testNotesFloatingBackAndEditorToolbar() {
+        launch([
+            "--ui-test-navigation", "--ui-test-today",
+            "--screenshot-notes-fixture", "--screenshot-notes-pinned",
+            "--appearance-material=device-profile-a",
+        ])
+        let bounds = app.frame
+
+        // 1. Notes Library root vs nested folders: floating Back above the Notes bar on the left, none at root.
+        // Opening Notes also refreshes the fixture's pinned note preferences into JarvisSharedNotes for Home.
+        openFromWheel("navigation.notes", picture: nil)
+        XCTAssertTrue(screen(.notes).waitForExistence(timeout: 15), "Notes did not open from More")
+        XCTAssertTrue(element("notes.scroll").waitForExistence(timeout: 15), "Notes list did not load")
+        XCTAssertFalse(element("notes.folder.up").exists, "Folder Back must not appear at the vault root")
+        XCTAssertTrue(element("notes.tags").waitForExistence(timeout: 5), "Tags button must appear at the vault root")
+        XCTAssertTrue(element("notes.plus").waitForExistence(timeout: 5), "Floating + must appear on Notes")
+
+        tapElement("notes.folder.Work")
+        XCTAssertTrue(element("notes.folder.Work/Projects").waitForExistence(timeout: 10), "Work folder did not open")
+        tapElement("notes.folder.Work/Projects")
+        XCTAssertTrue(element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10),
+                      "Nested Work/Projects folder did not open")
+
+        let folderBackMatches = app.buttons.matching(identifier: "notes.folder.up")
+        XCTAssertEqual(folderBackMatches.count, 1, "Nested folder must show exactly one Back button (no duplicate chevron)")
+        let folderBack = element("notes.folder.up")
+        let plusButton = element("notes.plus")
+        let notesTab = element("notes.tab.notes")
+        XCTAssertFalse(element("notes.tags").exists, "Root Tags button must not appear inside a nested folder")
+        XCTAssertLessThan(folderBack.frame.midX, bounds.midX, "Folder Back must sit on the left: \(folderBack.frame)")
+        XCTAssertLessThanOrEqual(folderBack.frame.maxY, notesTab.frame.minY + 1,
+                                 "Folder Back must float above the Notes bar: \(folderBack.frame) vs \(notesTab.frame)")
+        XCTAssertEqual(folderBack.frame.midY, plusButton.frame.midY, accuracy: 6,
+                       "Folder Back and + must align on the row above the Notes bar")
+        XCTAssertFalse(folderBack.frame.intersects(plusButton.frame), "Folder Back and + must not overlap")
+        picture("notes-nested-folder-back")
+
+        // 2. Pushed open note (`JarvisNotePageView`): floating Back on the left above Pin/More, returns to folder.
+        tapElement("notes.note.Work/Projects/release.md")
+        let noteBack = element("note.back")
+        let notePin = element("note.pin")
+        XCTAssertTrue(noteBack.waitForExistence(timeout: 10), "Floating Back missing on opened note")
+        XCTAssertTrue(notePin.waitForExistence(timeout: 10), "Pin action missing in open-note bottom bar")
+        XCTAssertTrue(element("note.more").exists, "More menu missing in open-note bottom bar")
+        XCTAssertLessThan(noteBack.frame.midX, bounds.midX, "Open-note Back must sit on the left: \(noteBack.frame)")
+        XCTAssertLessThanOrEqual(noteBack.frame.maxY, notePin.frame.minY + 1,
+                                 "Open-note Back must float above its bottom bar: \(noteBack.frame) vs \(notePin.frame)")
+        XCTAssertFalse(noteBack.frame.intersects(notePin.frame), "Open-note Back must not overlap Pin")
+        picture("notes-open-note-back")
+
+        tapElement("note.back")
+        XCTAssertTrue(element("notes.note.Work/Projects/release.md").waitForExistence(timeout: 10),
+                      "Open-note Back must return to the nested folder the note was opened from")
+
+        // Step up one folder at a time: Work/Projects -> Work -> root (Back disappears).
+        tapElement("notes.folder.up")
+        XCTAssertTrue(element("notes.folder.Work/Projects").waitForExistence(timeout: 5),
+                      "Folder Back must move up one level to Work")
+        XCTAssertTrue(element("notes.folder.up").exists, "Folder Back must stay visible in Work")
+        tapElement("notes.folder.up")
+        XCTAssertTrue(waitUntil(timeout: 5) { !self.element("notes.folder.up").exists },
+                      "Folder Back must disappear once back at the vault root")
+        XCTAssertTrue(element("notes.tags").waitForExistence(timeout: 5), "Tags button must return at the vault root")
+
+        // 3. Return to Home and open a pinned note into JarvisNoteEditorSheet.
+        tapIcon("today")
+        XCTAssertTrue(screen(.today).waitForExistence(timeout: 10), "Home did not reopen from Notes")
+        let pinnedTile = element("today.pin.Work/Planning agenda.md")
+        for _ in 0..<5 where !pinnedTile.exists || !pinnedTile.isHittable {
+            element("today.scroll").swipeUp(velocity: .fast)
+        }
+        XCTAssertTrue(pinnedTile.waitForExistence(timeout: 10), "Synthetic pinned note tile did not appear on Home")
+        tapElement("today.pin.Work/Planning agenda.md")
+
+        let editorBack = element("editor.back")
+        let editorToolbar = element("editor.toolbar")
+        let linkedNotes = element("editor.linkedNotes")
+        XCTAssertTrue(editorBack.waitForExistence(timeout: 10), "Floating Back missing in open-note editor")
+        XCTAssertTrue(editorToolbar.waitForExistence(timeout: 10), "Formatting toolbar missing in open-note editor")
+        XCTAssertTrue(linkedNotes.waitForExistence(timeout: 10), "Linked notes missing in open-note editor")
+        XCTAssertTrue(element("sheet.confirm").exists, "Save checkmark must remain intact in open-note editor")
+        XCTAssertTrue(element("sheet.close").exists, "Close button must remain intact in open-note editor")
+
+        XCTAssertLessThan(editorBack.frame.midX, bounds.midX, "Editor Back must float on the left: \(editorBack.frame)")
+        XCTAssertLessThanOrEqual(editorBack.frame.maxY, linkedNotes.frame.minY + 1,
+                                 "Editor Back must sit above Linked notes: \(editorBack.frame) vs \(linkedNotes.frame)")
+        XCTAssertLessThanOrEqual(linkedNotes.frame.maxY, editorToolbar.frame.minY + 1,
+                                 "Linked notes must sit above formatting toolbar: \(linkedNotes.frame) vs \(editorToolbar.frame)")
+        XCTAssertFalse(editorBack.frame.intersects(editorToolbar.frame), "Editor Back must not overlap formatting toolbar")
+        XCTAssertFalse(linkedNotes.frame.intersects(editorToolbar.frame), "Linked notes must not overlap formatting toolbar")
+        for tool in ["editor.heading", "editor.bold", "editor.italic", "editor.checklist", "editor.link", "editor.format"] {
+            let button = element(tool)
+            XCTAssertTrue(button.exists, "Editor tool \(tool) is missing")
+            XCTAssertTrue(editorToolbar.frame.insetBy(dx: -2, dy: -2).contains(button.frame),
+                          "Editor tool \(tool) overflows toolbar: \(button.frame) in \(editorToolbar.frame)")
+        }
+        picture("notes-editor-sheet-toolbar")
+
+        // Untouched Back dismisses cleanly back to Home.
+        tapElement("editor.back")
+        XCTAssertTrue(waitUntil(timeout: 5) { !editorToolbar.exists && self.screen(.today).exists },
+                      "Clean Back in open-note editor must return to Home")
+
+        // Dirty edit: Back must ask before discarding (no silent save, no lost draft).
+        tapElement("today.pin.Work/Planning agenda.md")
+        XCTAssertTrue(editorToolbar.waitForExistence(timeout: 10), "Open-note editor did not reopen")
+        tapElement("editor.heading")
+        XCTAssertTrue(editorBack.waitForExistence(timeout: 5), "Editor Back must remain reachable after formatting")
+        tapElement("editor.back")
+        let keepEditing = app.buttons["Keep editing"]
+        let discard = app.buttons["Discard"]
+        XCTAssertTrue(keepEditing.waitForExistence(timeout: 5), "Dirty Back must offer Keep editing")
+        XCTAssertTrue(discard.exists, "Dirty Back must offer Discard")
+        keepEditing.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !keepEditing.exists }, "Discard sheet did not close on Keep editing")
+        XCTAssertTrue(editorToolbar.exists, "Keep editing must leave the open-note editor open with the draft")
+        tapElement("editor.back")
+        XCTAssertTrue(discard.waitForExistence(timeout: 5), "Second dirty Back must still confirm discard")
+        discard.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !editorToolbar.exists && self.screen(.today).exists },
+                      "Confirming Discard must return to Home")
+    }
+
     private func copenhagenDayIdentifier(_ date: Date) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "Europe/Copenhagen") ?? TimeZone(secondsFromGMT: 0)!

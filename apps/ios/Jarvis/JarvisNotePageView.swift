@@ -443,16 +443,29 @@ struct JarvisNotePageView: View {
                 onCustomise: { sheet = .tools }, onHide: { focus = nil }
             )
         } else {
-            navigationBar
+            VStack(spacing: theme.spacing.small) {
+                noteBackRow
+                navigationBar
+            }
+            .padding(.bottom, theme.spacing.small)
         }
+    }
+
+    private var noteBackRow: some View {
+        HStack(spacing: theme.spacing.small) {
+            JarvisIconButton(
+                title: copy.notes, systemImage: "chevron.left", identifier: "note.back",
+                isDisabled: closing, isFloating: true
+            ) {
+                Task { await close() }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, theme.spacing.large)
     }
 
     private var navigationBar: some View {
         JarvisFloatingBar(isHug: true, showsSearch: false) {
-            JarvisFloatingBarButton(
-                title: copy.notes, systemImage: "chevron.left", showsTitle: true, identifier: "note.back"
-            ) { Task { await close() } }
-            JarvisFloatingBarSeparator()
             JarvisFloatingBarButton(
                 title: isPinned ? copy.unpin : copy.pin, systemImage: isPinned ? "pin.fill" : "pin",
                 isExpanded: isPinned, identifier: "note.pin"
@@ -460,7 +473,6 @@ struct JarvisNotePageView: View {
             .disabled(baseline == nil)
             moreMenu
         }
-        .padding(.bottom, theme.spacing.small)
     }
 
     private var moreMenu: some View {

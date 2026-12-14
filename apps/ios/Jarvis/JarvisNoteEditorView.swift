@@ -30,6 +30,7 @@ struct JarvisNoteEditorSheet: View {
     let onSaved: (VaultNote) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var keyboard = JarvisKeyboardObserver()
     @FocusState private var focus: Field?
     @State private var parts: JarvisNoteParts
     @State private var draftTitle: String
@@ -176,19 +177,35 @@ struct JarvisNoteEditorSheet: View {
                         }
                     }
                 }
-            }.frame(maxHeight: .infinity)
+                .padding(.bottom, NoteSpace.s6)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .frame(maxHeight: .infinity)
             if let blockedReason, !draftTitle.isEmpty { Text(blockedReason).font(JarvisFont.font(.bodySmall)) }
             if let failure { banner(failure) }
         }
         .jarvisPadding(.horizontal, .large)
         .jarvisPadding(.top, .medium)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 6) {
-                if !isCreating { linkedNotes }
+            VStack(spacing: theme.spacing.small) {
+                HStack(spacing: theme.spacing.small) {
+                    JarvisIconButton(
+                        title: copy.back, systemImage: "chevron.left", identifier: "editor.back",
+                        isDisabled: saving, isFloating: true, action: cancel
+                    )
+                    Spacer(minLength: 0)
+                }
+                if !isCreating, !keyboard.isVisible { linkedNotes }
                 HStack(spacing: 0) { tools }
-                    .frame(maxWidth: .infinity)
-                    .jarvisGlassSurface()
-            }.jarvisPadding(.horizontal, .large)
+                    .environment(\.jarvisInsideFloatingSurface, true)
+                    .padding(.horizontal, theme.spacing.xSmall)
+                    .frame(maxWidth: .infinity, minHeight: JarvisShellMetrics.floatingBarHeight)
+                    .background { JarvisFloatingBarChrome() }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("editor.toolbar")
+            }
+            .jarvisPadding(.horizontal, .large)
+            .padding(.bottom, theme.spacing.small)
         }
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden()
@@ -290,6 +307,7 @@ struct JarvisNoteEditorSheet: View {
             }.frame(maxHeight: JarvisNoteEditorLayout.scaledSpacing(120, theme))
         } label: { Label(copy[.linkedNotes] + "  " + String(unique.count), systemImage: "link").foregroundStyle(JarvisTextTone.primary.style) }
             .padding(.horizontal).jarvisPadding(.vertical, .listRowVertical).jarvisDashboardSurface()
+            .accessibilityIdentifier("editor.linkedNotes")
     }
 
     private var linkPicker: some View {
@@ -342,6 +360,7 @@ struct JarvisNoteEditorSheet: View {
 
     private func cancel() {
         guard !saving else { return }
+        focus = nil
         if isDirty { discardPresented = true } else { dismiss() }
     }
 
