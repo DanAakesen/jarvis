@@ -175,8 +175,8 @@ public enum VoiceCaptionLayout {
         }
         let safeLineSpacing = lineSpacing.isFinite ? max(0, lineSpacing) : 0
         let safeBottom = bottomPadding.isFinite ? max(0, bottomPadding) : 0
-        let headerLineHeight = ceil(scaledOlderFontSize * 1.25)
-        let currentReadableHeight = ceil(scaledCurrentFontSize * 1.45)
+        let headerLineHeight = (scaledOlderFontSize * 1.25).rounded(.up)
+        let currentReadableHeight = (scaledCurrentFontSize * 1.45).rounded(.up)
         let needed = headerLineHeight + safeLineSpacing + currentReadableHeight + safeBottom
         return needed.isFinite ? max(safeBase, needed) : safeBase
     }

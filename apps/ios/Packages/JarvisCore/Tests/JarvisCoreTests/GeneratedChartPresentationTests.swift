@@ -189,7 +189,7 @@ final class GeneratedChartPresentationTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(fitted.count, 2)
             XCTAssertEqual(fitted.first, axis.ticks.first)
             XCTAssertEqual(fitted.last, axis.ticks.last)
-            let labelHeight = ceil(micro * 1.3)
+            let labelHeight = (micro * 1.3).rounded(.up)
             let usableVertical = max(0, height - labelHeight - 10)
             let span = (axis.ticks.last ?? 1) - (axis.ticks.first ?? 0)
             for pair in zip(fitted, fitted.dropFirst()) {
