@@ -83,6 +83,7 @@ struct JarvisChatFollowLatest: ViewModifier {
     @State private var latestViewport: ChatFollowState.Viewport?
     @State private var alignmentTask: Task<Void, Never>?
     @State private var prependTask: Task<Void, Never>?
+    @State private var focusTask: Task<Void, Never>?
     @State private var alignmentRetries = 0
     @State private var lastAlignedBottom: Double?
 
@@ -105,6 +106,7 @@ struct JarvisChatFollowLatest: ViewModifier {
                 if phase == .tracking || phase == .dragging {
                     alignmentTask?.cancel()
                     prependTask?.cancel()
+                    focusTask?.cancel()
                 }
                 if follow.scrollPhaseChanged(phase) {
                     scheduleFollowBottom(materialize: false)
@@ -129,14 +131,23 @@ struct JarvisChatFollowLatest: ViewModifier {
             }
             .onChange(of: followsCarPlayVoice, initial: true) { _, active in
                 if active {
+                    focusTask?.cancel()
                     alignmentRetries = 0
                     follow.jumpedToLatest()
                     scheduleFollowBottom(materialize: true)
                 }
             }
-            .onChange(of: scenePhase) { _, _ in
+            .onChange(of: scenePhase) { _, phase in
+                guard phase == .active else { return }
                 alignmentRetries = 0
-                scheduleFollowBottom(materialize: false)
+                switch follow.sceneActivated(followsCarPlayVoice: followsCarPlayVoice) {
+                case .none:
+                    break
+                case .followLatest:
+                    scheduleFollowBottom(materialize: latestViewport == nil)
+                case .scrollToOlder(let target):
+                    scheduleOlderFocus(target)
+                }
             }
             .onChange(of: contentState) { _, _ in
                 alignmentRetries = 0
@@ -151,57 +162,33 @@ struct JarvisChatFollowLatest: ViewModifier {
                 }
             }
             .onChange(of: sendRevision) { _, _ in
+                focusTask?.cancel()
                 alignmentRetries = 0
                 follow.messageSent()
                 scheduleFollowBottom(materialize: true)
             }
             .onChange(of: keyboardRevision) { _, _ in
+                focusTask?.cancel()
                 alignmentRetries = 0
                 follow.keyboardOpened()
                 scheduleFollowBottom(materialize: false)
             }
             .onChange(of: isEnabled) { _, enabled in
                 if enabled {
+                    focusTask?.cancel()
                     alignmentRetries = 0
                     follow = ChatFollowState()
                     scheduleFollowBottom(materialize: true)
                 }
             }
             .onChange(of: focusRequest, initial: true) { _, request in
-                guard let request, !followsCarPlayVoice else { return }
-                alignmentTask?.cancel()
-                prependTask?.cancel()
-                if request.messageID == latestMessageID {
-                    alignmentRetries = 0
-                    follow.jumpedToLatest()
-                } else {
-                    follow.notificationMessageOpened()
-                }
-            }
-            .task(id: focusRequest) {
-                guard !followsCarPlayVoice, let focusRequest else { return }
-                if focusRequest.messageID == latestMessageID {
-                    alignmentRetries = 0
-                    follow.jumpedToLatest()
-                    scheduleFollowBottom(materialize: true)
-                    return
-                }
-                // Run two layout passes so LazyVStack finishes measuring target row heights after cold mount
-                // or cross-page loads instead of settling at an estimated offset.
-                for _ in 0..<2 {
-                    await Task.yield()
-                    guard !Task.isCancelled, scenePhase == .active else { return }
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        proxy.scrollTo(focusRequest.messageID, anchor: .center)
-                    }
-                }
+                handleFocusRequest(request)
             }
             .onChange(of: prependAnchor) { _, anchor in
                 guard let anchor else { return }
                 alignmentTask?.cancel()
                 prependTask?.cancel()
+                focusTask?.cancel()
                 follow.olderMessagesPrepended()
                 scrollToPrependAnchor(anchor.messageID)
                 prependTask = Task { @MainActor in
@@ -213,6 +200,7 @@ struct JarvisChatFollowLatest: ViewModifier {
             .onDisappear {
                 alignmentTask?.cancel()
                 prependTask?.cancel()
+                focusTask?.cancel()
             }
             .overlay(alignment: .bottomTrailing) {
                 if isEnabled && !followsCarPlayVoice && follow.shouldShowJumpToLatest {
@@ -221,6 +209,7 @@ struct JarvisChatFollowLatest: ViewModifier {
                         systemImage: "arrow.down",
                         identifier: "chat.jumpToLatest"
                     ) {
+                        focusTask?.cancel()
                         alignmentRetries = 0
                         follow.jumpedToLatest()
                         scheduleFollowBottom(materialize: true)
@@ -229,6 +218,57 @@ struct JarvisChatFollowLatest: ViewModifier {
                     .jarvisPadding(.bottom, .medium)
                 }
             }
+    }
+
+    private func handleFocusRequest(_ request: JarvisChatFocusRequest?) {
+        focusTask?.cancel()
+        if request != nil && !followsCarPlayVoice {
+            alignmentTask?.cancel()
+            prependTask?.cancel()
+        }
+        let target = request.map { ChatFollowState.FocusTarget(revision: $0.revision, messageID: $0.messageID) }
+        switch follow.requestFocus(
+            target,
+            latestMessageID: latestMessageID,
+            isSceneActive: scenePhase == .active,
+            followsCarPlayVoice: followsCarPlayVoice
+        ) {
+        case .none:
+            break
+        case .followLatest:
+            alignmentRetries = 0
+            scheduleFollowBottom(materialize: true)
+        case .scrollToOlder(let olderTarget):
+            scheduleOlderFocus(olderTarget)
+        }
+    }
+
+    private func scheduleOlderFocus(_ target: ChatFollowState.FocusTarget) {
+        guard isEnabled, !followsCarPlayVoice else { return }
+        alignmentTask?.cancel()
+        prependTask?.cancel()
+        focusTask?.cancel()
+        // Run two layout passes so LazyVStack finishes measuring target row heights after cold mount
+        // or cross-page loads instead of settling at an estimated offset.
+        focusTask = Task { @MainActor in
+            var didScroll = false
+            for _ in 0..<2 {
+                await Task.yield()
+                guard !Task.isCancelled, isEnabled, !followsCarPlayVoice else { return }
+                guard scenePhase == .active else {
+                    if !didScroll {
+                        follow.deferOlderFocusIfUnapplied(target, followsCarPlayVoice: followsCarPlayVoice)
+                    }
+                    return
+                }
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    proxy.scrollTo(target.messageID, anchor: .center)
+                }
+                didScroll = true
+            }
+        }
     }
 
     private func scrollToPrependAnchor(_ messageID: String) {

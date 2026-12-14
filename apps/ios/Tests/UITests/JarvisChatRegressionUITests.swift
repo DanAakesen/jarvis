@@ -63,22 +63,26 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "Prepending earlier messages unexpectedly dragged Chat back to the bottom"
         )
 
-        // Warm active Chat reply notification targeting an older message (30) across unified pages.
+        // Warm active Chat reply notification targeting a genuinely unloaded older message (10, in page 3: 1...20).
+        let olderTarget = reply(id: "10")
+        XCTAssertFalse(
+            olderTarget.exists,
+            "Older target 10 should still be unloaded before warm reply notification walks unified page 3"
+        )
         postDarwinNotification("com.jarvis.uitests.open-reply-older")
-        let olderTarget = reply(id: "30")
         XCTAssertTrue(
-            waitForReply(olderTarget, containing: "Synthetic older target 30 in earlier unified history.", timeout: 10),
-            "Warm reply notification did not jump to older target 30"
+            waitForReply(olderTarget, containing: "Synthetic older target 10 in earlier unified history.", timeout: 10),
+            "Warm reply notification did not walk earlier unified history and jump to older target 10"
         )
         assertVisibleInTranscript(
             olderTarget,
             transcript: transcript,
             dock: dock,
-            context: "warm reply notification targeting older message 30"
+            context: "warm reply notification targeting unloaded older message 10"
         )
         XCTAssertTrue(
             waitUntil(timeout: 4) { self.jumpToLatestButton.exists },
-            "Jump to latest button did not appear after jumping to older message 30"
+            "Jump to latest button did not appear after jumping to older message 10"
         )
 
         // Tapping Jump to latest returns cleanly to true bottom and clears the arrow.

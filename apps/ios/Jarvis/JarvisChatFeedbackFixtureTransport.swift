@@ -165,8 +165,8 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
                 let text: String
                 if index == 120 {
                     text = "Synthetic push reply 120 from the rollover session."
-                } else if index == 30 {
-                    text = "Synthetic older target 30 in earlier unified history."
+                } else if index == 10 {
+                    text = "Synthetic older target 10 in earlier unified history."
                 } else {
                     text = "Synthetic paged history \(index). " +
                         String(repeating: "Unified timeline context stays reachable across sessions. ", count: 3)
@@ -215,7 +215,7 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
                 Self.postSimulatorReplyNotification(sessionID: "99", messageID: "120")
             },
             ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-reply-older") {
-                Self.postSimulatorReplyNotification(sessionID: "12", messageID: "30")
+                Self.postSimulatorReplyNotification(sessionID: "12", messageID: "10")
             },
             ChatFixtureCompletionObserver(name: "com.jarvis.uitests.open-reply-missing") {
                 Self.postSimulatorReplyNotification(sessionID: "99", messageID: "9999")

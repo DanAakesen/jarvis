@@ -216,4 +216,104 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertTrue(state.isFollowing)
         XCTAssertFalse(state.shouldShowJumpToLatest)
     }
+
+    func testInactiveOlderFocusRunsExactlyOnceOnSceneActivationAndNeverReplays() {
+        var state = ChatFollowState()
+        let olderTarget = ChatFollowState.FocusTarget(revision: 1, messageID: "10")
+
+        // Notification arrives while scene is inactive: pause follow and queue the older target.
+        XCTAssertEqual(
+            state.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            .none
+        )
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertEqual(state.pendingOlderFocus, olderTarget)
+
+        // First transition to active consumes the pending older target once.
+        XCTAssertEqual(state.sceneActivated(followsCarPlayVoice: false), .scrollToOlder(olderTarget))
+        XCTAssertNil(state.pendingOlderFocus)
+        XCTAssertFalse(state.isFollowing)
+
+        // Later background -> active cycles must never replay the already-applied focus target.
+        XCTAssertEqual(state.sceneActivated(followsCarPlayVoice: false), .none)
+        XCTAssertNil(state.pendingOlderFocus)
+    }
+
+    func testNewerFocusSupersedesPendingOlderFocusWhileInactive() {
+        var state = ChatFollowState()
+        let firstOlder = ChatFollowState.FocusTarget(revision: 1, messageID: "30")
+        let secondOlder = ChatFollowState.FocusTarget(revision: 2, messageID: "10")
+        let latestTarget = ChatFollowState.FocusTarget(revision: 3, messageID: "120")
+
+        XCTAssertEqual(
+            state.requestFocus(firstOlder, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            .none
+        )
+        XCTAssertEqual(
+            state.requestFocus(secondOlder, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            .none
+        )
+        XCTAssertEqual(state.pendingOlderFocus, secondOlder)
+
+        // A newer focus targeting the latest row clears the pending older row and resumes following on activation.
+        XCTAssertEqual(
+            state.requestFocus(latestTarget, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            .none
+        )
+        XCTAssertNil(state.pendingOlderFocus)
+        XCTAssertTrue(state.isFollowing)
+        XCTAssertEqual(state.sceneActivated(followsCarPlayVoice: false), .followLatest)
+
+        // Clearing focus (nil, e.g. proactive refresh) also drops any queued older target.
+        XCTAssertEqual(
+            state.requestFocus(secondOlder, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            .none
+        )
+        XCTAssertEqual(
+            state.requestFocus(nil, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            .none
+        )
+        XCTAssertNil(state.pendingOlderFocus)
+        XCTAssertEqual(state.sceneActivated(followsCarPlayVoice: false), .none)
+    }
+
+    func testManualScrollPrependAndCarPlayCancelPendingOlderFocus() {
+        let olderTarget = ChatFollowState.FocusTarget(revision: 1, messageID: "10")
+
+        // Manual touch/drag cancels pending older focus.
+        var manualState = ChatFollowState()
+        _ = manualState.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false)
+        manualState.scrollPhaseChanged(.tracking)
+        XCTAssertNil(manualState.pendingOlderFocus)
+        XCTAssertEqual(manualState.sceneActivated(followsCarPlayVoice: false), .none)
+
+        // Prepending earlier history cancels pending older focus.
+        var prependState = ChatFollowState()
+        _ = prependState.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false)
+        prependState.olderMessagesPrepended()
+        XCTAssertNil(prependState.pendingOlderFocus)
+        XCTAssertEqual(prependState.sceneActivated(followsCarPlayVoice: false), .none)
+
+        // CarPlay voice ownership ignores new older focus and cancels any pending older focus on activation.
+        var carPlayState = ChatFollowState()
+        _ = carPlayState.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false)
+        XCTAssertEqual(carPlayState.sceneActivated(followsCarPlayVoice: true), .followLatest)
+        XCTAssertNil(carPlayState.pendingOlderFocus)
+        XCTAssertEqual(
+            carPlayState.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: true),
+            .none
+        )
+        XCTAssertNil(carPlayState.pendingOlderFocus)
+
+        // Mid-yield deactivation re-defers an unapplied older focus once unless CarPlay or manual scroll intervened.
+        var midYield = ChatFollowState()
+        XCTAssertEqual(
+            midYield.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false),
+            .scrollToOlder(olderTarget)
+        )
+        midYield.deferOlderFocusIfUnapplied(olderTarget, followsCarPlayVoice: false)
+        XCTAssertEqual(midYield.pendingOlderFocus, olderTarget)
+        XCTAssertEqual(midYield.sceneActivated(followsCarPlayVoice: false), .scrollToOlder(olderTarget))
+        XCTAssertEqual(midYield.sceneActivated(followsCarPlayVoice: false), .none)
+    }
 }

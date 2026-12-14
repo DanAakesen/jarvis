@@ -25,11 +25,28 @@ public struct ChatFollowState: Equatable, Sendable {
         public var isAtBottom: Bool { distanceFromBottom <= ChatFollowState.bottomTolerance }
     }
 
+    public struct FocusTarget: Equatable, Sendable {
+        public let revision: Int
+        public let messageID: String
+
+        public init(revision: Int, messageID: String) {
+            self.revision = revision
+            self.messageID = messageID
+        }
+    }
+
+    public enum FocusAction: Equatable, Sendable {
+        case none
+        case followLatest
+        case scrollToOlder(FocusTarget)
+    }
+
     private enum Gesture: Equatable, Sendable { case none, touch, scroll }
 
     public private(set) var isFollowing = true
     public private(set) var hasNewMessages = false
     public private(set) var lastViewport: Viewport?
+    public private(set) var pendingOlderFocus: FocusTarget?
     private var gesture = Gesture.none
     private var isProgrammaticScroll = false
     private var selectedMessages: Set<String> = []
@@ -67,9 +84,11 @@ public struct ChatFollowState: Equatable, Sendable {
         case .tracking:
             isProgrammaticScroll = false
             gesture = .touch
+            pendingOlderFocus = nil
         case .dragging:
             isProgrammaticScroll = false
             gesture = .scroll
+            pendingOlderFocus = nil
         case .coasting:
             isProgrammaticScroll = false
             if gesture != .scroll { gesture = .none }
@@ -125,6 +144,7 @@ public struct ChatFollowState: Equatable, Sendable {
         gesture = .none
         isProgrammaticScroll = false
         hasNewMessages = false
+        pendingOlderFocus = nil
         selectedMessages.removeAll()
     }
 
@@ -140,11 +160,65 @@ public struct ChatFollowState: Equatable, Sendable {
         selectedMessages.removeAll()
     }
 
+    /// Resolves a notification focus target against current scene activity and CarPlay ownership.
+    /// Older targets requested while inactive are queued once and superseded by any newer target,
+    /// manual scroll, jump/send/keyboard, prepend, or CarPlay activation.
+    @discardableResult
+    public mutating func requestFocus(
+        _ target: FocusTarget?,
+        latestMessageID: String?,
+        isSceneActive: Bool,
+        followsCarPlayVoice: Bool
+    ) -> FocusAction {
+        guard !followsCarPlayVoice else {
+            pendingOlderFocus = nil
+            return .none
+        }
+        guard let target else {
+            pendingOlderFocus = nil
+            return .none
+        }
+        if target.messageID == latestMessageID {
+            pendingOlderFocus = nil
+            jumpedToLatest()
+            return isSceneActive ? .followLatest : .none
+        }
+        notificationMessageOpened()
+        if isSceneActive {
+            pendingOlderFocus = nil
+            return .scrollToOlder(target)
+        }
+        pendingOlderFocus = target
+        return .none
+    }
+
+    /// Consumes any deferred older notification focus exactly once when the scene becomes active,
+    /// never replaying it on subsequent background/foreground transitions.
+    @discardableResult
+    public mutating func sceneActivated(followsCarPlayVoice: Bool) -> FocusAction {
+        if followsCarPlayVoice {
+            pendingOlderFocus = nil
+            return .followLatest
+        }
+        if let target = pendingOlderFocus {
+            pendingOlderFocus = nil
+            return .scrollToOlder(target)
+        }
+        return shouldFollow ? .followLatest : .none
+    }
+
+    /// Re-queues an older focus if the scene turned inactive during a layout yield before the first scroll ran.
+    public mutating func deferOlderFocusIfUnapplied(_ target: FocusTarget, followsCarPlayVoice: Bool) {
+        guard !followsCarPlayVoice, !isFollowing, gesture == .none else { return }
+        pendingOlderFocus = target
+    }
+
     /// Prepending earlier history keeps the reader anchored to their current row instead of pulling back to bottom.
     public mutating func olderMessagesPrepended() {
         isFollowing = false
         gesture = .none
         isProgrammaticScroll = false
+        pendingOlderFocus = nil
     }
 
     /// The keyboard came up under the composer: the owner is writing, so the latest message must stay in view.
