@@ -304,7 +304,9 @@ struct JarvisPinnedNoteTile: View {
                 JarvisIcon(opening ? .hourglass : .docText)
                 Spacer()
                 if showsPin { JarvisIcon(.pinFill).font(JarvisFont.font(.caption)) }
-            }.foregroundStyle(JarvisPalette.shared.primaryColor)
+            }
+            .foregroundStyle(JarvisPalette.shared.primaryColor)
+            .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(JarvisFont.font(.heading))

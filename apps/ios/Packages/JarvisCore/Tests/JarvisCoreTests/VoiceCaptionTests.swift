@@ -252,4 +252,36 @@ final class VoiceCaptionTests: XCTestCase {
         follow.resumedCompactMode()
         XCTAssertTrue(follow.shouldFollow)
     }
+
+    func testShortCaptionTopPaddingCentersShortLinesAndDropsToZeroOnOverflow() {
+        // Short two-line caption inside a 322 pt compact area (like build 210 capture163) gets optical vertical padding
+        // so it no longer leaves a large empty band above the bottom controls, while leaving >= contentHeight below.
+        let shortPadding = VoiceCaptionLayout.shortCaptionTopPadding(
+            availableHeight: 322, headerHeight: 20, contentHeight: 48, lineSpacing: 6
+        )
+        XCTAssertEqual(shortPadding, (322 - 74) * VoiceCaptionLayout.shortCaptionCenterRatio, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(322 - shortPadding - 20 - 6, 48)
+
+        // Overflowing streamed caption or AccessibilityL text drops padding straight to 0 without oscillation.
+        XCTAssertEqual(
+            VoiceCaptionLayout.shortCaptionTopPadding(
+                availableHeight: 322, headerHeight: 20, contentHeight: 572, lineSpacing: 6
+            ),
+            0
+        )
+        XCTAssertEqual(
+            VoiceCaptionLayout.shortCaptionTopPadding(
+                availableHeight: 110, headerHeight: 34, contentHeight: 90, lineSpacing: 6
+            ),
+            0
+        )
+        // Missing header does not add stray line spacing.
+        XCTAssertEqual(
+            VoiceCaptionLayout.shortCaptionTopPadding(
+                availableHeight: 200, headerHeight: 0, contentHeight: 50, lineSpacing: 6
+            ),
+            150 * VoiceCaptionLayout.shortCaptionCenterRatio,
+            accuracy: 0.001
+        )
+    }
 }

@@ -132,13 +132,16 @@ extension JarvisNotesArea {
                                      count: libraryTypeSize.isAccessibilitySize ? 1 : 2), spacing: theme.spacing.small) {
                 ForEach(tiles) { tile in
                     let location = JarvisNoteTitle.location(path: tile.path)
+                    let locationLabel = location.isEmpty ? copy.vaultRoot : location
                     let busy = openingNotePaths.contains(tile.path)
                     Button { Task { await openNote(path: tile.path) } } label: {
-                        JarvisPinnedNoteTile(title: tile.title, location: location.isEmpty ? copy.vaultRoot : location,
+                        JarvisPinnedNoteTile(title: tile.title, location: locationLabel,
                                              opening: busy)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("\(tile.title), \(locationLabel)")
+                    .accessibilityIdentifier("notes.pin." + tile.path)
                     .jarvisDashboardSurface()
                     .jarvisPinnedNoteMenu(copy: copy, onUnpin: {
                         Task { await setPinned(tile.path, pinned: false) }
@@ -146,7 +149,6 @@ extension JarvisNotesArea {
                         Task { await deleteNoteWithUndo(path: tile.path) }
                     })
                     .disabled(busy)
-                    .accessibilityIdentifier("notes.pin." + tile.path)
                 }
             }
         }

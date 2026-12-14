@@ -368,16 +368,20 @@ struct JarvisTodayScreen: View {
                                          count: typeSize.isAccessibilitySize ? 1 : 2), spacing: theme.spacing.small) {
                     ForEach(model.pinnedNotePaths, id: \.self) { path in
                         let location = JarvisNoteTitle.location(path: path)
+                        let title = model.pinnedNoteTitles[path] ?? JarvisNoteTitle.fileTitle(path: path)
+                        let locationLabel = location.isEmpty ? strings.vaultRoot : location
                         Button {
                             pinError = nil
                             pinAction = .open(path)
                         } label: {
-                            JarvisPinnedNoteTile(title: model.pinnedNoteTitles[path] ?? JarvisNoteTitle.fileTitle(path: path),
-                                                 location: location.isEmpty ? strings.vaultRoot : location,
+                            JarvisPinnedNoteTile(title: title,
+                                                 location: locationLabel,
                                                  opening: pinAction?.path == path || deletingPin == path)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("\(title), \(locationLabel)")
+                        .accessibilityIdentifier("today.pin." + path)
                         .jarvisDashboardSurface()
                         .jarvisPinnedNoteMenu(copy: strings, onUnpin: {
                             pinError = nil
@@ -390,7 +394,6 @@ struct JarvisTodayScreen: View {
                             pinAction = .delete(path)
                         })
                         .disabled(deletingPin != nil || pinAction?.path == path)
-                        .accessibilityIdentifier("today.pin." + path)
                         // On the tile whose menu asked for it, so it opens there (build 188).
                         .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
                             get: { pendingPinDeletion?.path == path }, set: { if !$0 { pendingPinDeletion = nil } }

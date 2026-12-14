@@ -113,6 +113,10 @@ public struct VoiceCaptionCompactFollow: Equatable, Sendable {
         follow.shouldFollow
     }
 
+    public var needsBottomAlignment: Bool {
+        follow.needsBottomAlignment
+    }
+
     @discardableResult
     public mutating func captionChanged(to current: VoiceCaptionEntry?) -> Bool {
         guard let current else {
@@ -146,5 +150,27 @@ public struct VoiceCaptionCompactFollow: Equatable, Sendable {
 
     public mutating func resumedCompactMode() {
         follow.messageSent()
+    }
+}
+
+/// Layout maths for compact Voice captions so short lines sit optically balanced between the state row and the bottom
+/// controls while overflowing captions pin their history toggle at the top and use the full scroll height.
+public enum VoiceCaptionLayout {
+    /// Optical vertical centering ratio (< 0.5 keeps short captions slightly above geometric centre, matching the
+    /// approved Voice phone design while removing the large dead void above the bottom controls).
+    public static let shortCaptionCenterRatio = 0.42
+
+    public static func shortCaptionTopPadding(
+        availableHeight: Double,
+        headerHeight: Double,
+        contentHeight: Double,
+        lineSpacing: Double
+    ) -> Double {
+        guard availableHeight > 0, contentHeight > 0 else { return 0 }
+        let headerBlock = headerHeight > 0 ? headerHeight + max(0, lineSpacing) : 0
+        let total = headerBlock + contentHeight
+        let spare = availableHeight - total
+        guard spare > 1 else { return 0 }
+        return spare * shortCaptionCenterRatio
     }
 }
