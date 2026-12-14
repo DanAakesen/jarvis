@@ -15,7 +15,10 @@ import type { NutritionStore } from '../nutrition/store.js';
 import { resolveHealthOwner } from '../owner.js';
 import { favoriteFingerprint, projectNutritionRecord } from '../records.js';
 import { activeHealthSession, currentHealthMessage } from './context.js';
-import { energyTextPattern, evaluatePhotoLabelNutrients, groundedLabelNutrients, hasExplicitExactPortion, hasUncertainPortion, productMatchesMealName } from './food-label.js';
+import {
+  buildTargetMealHints, energyTextPattern, evaluatePhotoLabelNutrients, groundedLabelNutrients,
+  hasExplicitExactPortion, hasForeignFoodQuantity, hasUncertainPortion, productMatchesMealName,
+} from './food-label.js';
 import { readOwnerMessageById } from '../../core/owner-message.js';
 export function activeFoodSession(request: FastifyRequest, source: ConversationMessage, signal: AbortSignal, clock: number) {
   return activeHealthSession(request, source, signal, clock, true);
@@ -129,6 +132,8 @@ const basisSchema = z.object({
   proteinGrams: grams, carbohydratesGrams: grams, fatGrams: grams, fiberGrams: grams,
   consumedQuantity: z.number().gt(0).max(10000).optional(),
   consumedUnit: z.enum(['g', 'kg', 'ml', 'cl', 'dl', 'l', 'serving', 'package']).optional(),
+  packageQuantity: z.number().gt(0).max(10000).optional(),
+  packageUnit: z.enum(['g', 'kg', 'ml', 'cl', 'dl', 'l']).optional(),
   itemCount: z.number().gt(0).max(100).optional(),
   portionQuote: z.string().trim().min(1).max(120).optional(),
 }).strict();
@@ -154,6 +159,7 @@ interface PhotoTarget {
   readonly attachment: { readonly id: string; readonly contentType: PhotoLabelContentType };
   readonly isPreceding: boolean;
   readonly ownerTurns: readonly FoodSourceMessage[];
+  readonly targetHints: ReadonlySet<string>;
 }
 
 interface PendingPhotoPortion {
@@ -180,119 +186,59 @@ function eligibleImages(source: FoodSourceMessage): { readonly id: string; reado
 const directPhotoPronounPattern = /\b(?:it|den|det|same|samme)\b/iu;
 const bareDemonstrativePattern = /\b(?:this|that|these|those|denne|dette)(?:\s*(?:$|[.,!?;:]|(?:for|to|as|at|in|on|til|som|på|please|tak)\b)|\s+(?:one|whole|entire|full|bottle|tub|pack|package|box|can|bag|bar|container|serving|servings|portion|portioner|flaske(?:n)?|bøtte(?:n)?|pakke(?:n)?|dåse(?:n)?|pose(?:n)?)\b)/iu;
 const ofDemonstrativePattern = /\b(?:of|af)\s+(?:this|that|these|those|it|denne|dette|den|det)\b/iu;
-const explicitContainerPattern = /\b(?:the\s+(?:whole|entire|full)\s+(?:bottle|tub|pack|package|box|can|bag|bar|thing|one)|whole\s+(?:bottle|tub|pack|package|box|can|bag)|hele\s+(?:flasken|bøtten|pakken|dåsen|posen))\b/iu;
-const referenceStopwords = new Set([
-  'the', 'and', 'for', 'with', 'from', 'have', 'had', 'ate', 'drank', 'log', 'save', 'add', 'please',
-  'what', 'yes', 'breakfast', 'lunch', 'dinner', 'snack', 'today', 'yesterday', 'actually', 'only', 'just',
-  'this', 'that', 'these', 'those', 'here', 'there', 'about', 'some', 'like', 'look', 'see', 'into', 'onto',
-  'jeg', 'fik', 'spiste', 'drak', 'gem', 'tilføj', 'tak', 'hvad', 'morgenmad', 'frokost', 'aftensmad', 'faktisk',
-  'denne', 'dette', 'disse', 'her', 'der', 'noget', 'lidt', 'med', 'fra', 'over', 'ikke', 'den', 'det', 'dem',
-]);
+const explicitContainerPattern = /\b(?:the\s+(?:whole|entire|full)\s+(?:bottle|tub|pack|package|box|can|bag|bar|thing|one)|whole\s+(?:bottle|tub|pack|package|box|can|bag)|hele\s+(?:flasken|bøtten|pakken|dåsen|posen)|en\s+hel\s+(?:flaske|bøtte|pakke|dåse|pose)|all\s+of\s+it)\b/iu;
 
-const mealContinuationWords = new Set([
-  'bottle', 'bottles', 'tub', 'tubs', 'pack', 'packs', 'package', 'packages', 'box', 'boxes',
-  'can', 'cans', 'bag', 'bags', 'bar', 'bars', 'jar', 'jars', 'carton', 'cartons', 'container', 'containers',
-  'bowl', 'bowls', 'spoon', 'spoons', 'spoonful', 'spoonfuls', 'serving', 'servings', 'portion', 'portions',
-  'portioner', 'flaske', 'flasken', 'flasker', 'bøtte', 'bøtten', 'bøtter', 'pakke', 'pakken', 'pakker',
-  'dåse', 'dåsen', 'dåser', 'pose', 'posen', 'poser', 'kasse', 'kassen', 'kasser', 'bæger', 'bægre', 'skål', 'skefuld',
-  'whole', 'entire', 'full', 'hele', 'half', 'halv', 'halvt', 'halve', 'halvdelen', 'quarter', 'kvart', 'third', 'tredjedel',
-  'finished', 'tømte', 'eaten', 'consumed', 'thing', 'one', 'same', 'samme', 'grams', 'gram', 'liters', 'litres',
-  'kcal', 'calories', 'kalorier', 'protein', 'carbs', 'fat', 'fiber', 'diary', 'record', 'registrer',
-  'bit', 'little', 'splash', 'dash', 'handful', 'couple', 'few', 'smule', 'par', 'around', 'roughly',
-  'approx', 'approximately', 'maybe', 'probably', 'cirka', 'omtrent', 'måske', 'vist', 'bought', 'købte',
-]);
-
-function contentWords(text: string): Set<string> {
-  return new Set(
-    (text.toLowerCase().match(/[\p{L}]{3,}/gu) ?? []).filter(word => !referenceStopwords.has(word)),
-  );
-}
-
-function mealSpecificWords(photoSourceText: string, mealName: string, productName?: string | null): Set<string> {
-  const words = new Set<string>();
-  for (const part of [photoSourceText, mealName, productName ?? '']) {
-    for (const word of contentWords(part)) words.add(word);
-  }
-  return words;
-}
-
-function allowedMealWords(photoSourceText: string, mealName: string, productName?: string | null): Set<string> {
-  const allowed = mealSpecificWords(photoSourceText, mealName, productName);
-  for (const word of mealContinuationWords) allowed.add(word);
-  return allowed;
-}
-
-function hasForeignContentWords(text: string, allowed: ReadonlySet<string>): boolean {
-  for (const word of contentWords(text)) {
-    if (!allowed.has(word)) return true;
+function sharesHintWord(text: string, hints: ReadonlySet<string>): boolean {
+  if (hints.size === 0) return false;
+  for (const word of text.toLowerCase().match(/[\p{L}]{3,}/gu) ?? []) {
+    if (hints.has(word)) return true;
   }
   return false;
 }
 
-function filterBoundInterveningTurns(
-  interveningNewestFirst: readonly FoodSourceMessage[],
+function precedingPhotoReferenced(sourceText: string, photoSourceText: string): boolean {
+  if (!sourceText.trim()) return true;
+  if (directPhotoPronounPattern.test(sourceText) || bareDemonstrativePattern.test(sourceText) ||
+      ofDemonstrativePattern.test(sourceText) || explicitContainerPattern.test(sourceText)) return true;
+  return sharesHintWord(sourceText, buildTargetMealHints(photoSourceText));
+}
+
+function resolveEffectivePhotoPortion(
+  ownerTurns: readonly FoodSourceMessage[],
+  hints: ReadonlySet<string>,
+): { readonly kind: 'uncertain' } | { readonly kind: 'exact'; readonly text: string } | { readonly kind: 'none'; readonly text: '' } {
+  for (const turn of ownerTurns) {
+    if (hasUncertainPortion(turn.text)) return { kind: 'uncertain' };
+    if (hasExplicitExactPortion(turn.text, hints)) return { kind: 'exact', text: turn.text };
+  }
+  return { kind: 'none', text: '' };
+}
+
+function collectBoundInterveningTurns(
+  chronologicalTurns: readonly FoodSourceMessage[],
   photoSourceText: string,
-  mealName: string,
-  productName?: string | null,
+  hints: ReadonlySet<string>,
 ): FoodSourceMessage[] {
-  if (interveningNewestFirst.length === 0) return [];
-  const specific = mealSpecificWords(photoSourceText, mealName, productName);
-  const allowed = allowedMealWords(photoSourceText, mealName, productName);
   const bound: FoodSourceMessage[] = [];
   let topicBroken = false;
-  for (let i = interveningNewestFirst.length - 1; i >= 0; i -= 1) {
-    const turn = interveningNewestFirst[i]!;
-    if (hasForeignContentWords(turn.text, allowed)) {
+  for (const turn of chronologicalTurns) {
+    if (hasForeignFoodQuantity(turn.text, hints)) {
       topicBroken = true;
       continue;
     }
-    const namesMeal = [...contentWords(turn.text)].some(word => specific.has(word) && !mealContinuationWords.has(word));
+    const namesMeal = sharesHintWord(turn.text, hints);
     if (topicBroken) {
       if (!namesMeal) continue;
       topicBroken = false;
       bound.push(turn);
       continue;
     }
-    if (precedingPhotoReferenced(turn.text, photoSourceText) || hasUncertainPortion(turn.text) || hasExplicitExactPortion(turn.text) || namesMeal) {
+    if (hasUncertainPortion(turn.text) || hasExplicitExactPortion(turn.text, hints) ||
+        precedingPhotoReferenced(turn.text, photoSourceText) || namesMeal) {
       bound.push(turn);
     }
   }
   return bound.reverse();
-}
-
-function isPurePortionFollowUp(text: string): boolean {
-  if (!hasExplicitExactPortion(text)) return false;
-  const stripped = text
-    .replace(/\b(?:log|save|add|record|yes|yeah|ok|okay|please|actually|only|just|the|whole|entire|full|for|as|to|my|diary|breakfast|lunch|dinner|snack|today|yesterday|servings?|portions?|portioner|tub|bottle|pack|package|box|can|bag|bøtte(?:n)?|flaske(?:n)?|pakke(?:n)?|hele|ja|gem|tilføj|registrer|tak|faktisk|kun|til|som|morgenmad|frokost|aftensmad|mellemmåltid|idag|igår)\b/giu, ' ')
-    .replace(/\b\d+(?:[.,]\d+)?\s*(?:g|grams?|gram|kg|ml|cl|dl|l|liters?|litres?|x|×)?\b/giu, ' ')
-    .replace(/[\p{P}\p{S}\s]+/gu, '');
-  return stripped.length === 0;
-}
-
-function precedingPhotoReferenced(sourceText: string, photoSourceText: string): boolean {
-  if (!sourceText.trim()) return true;
-  if (directPhotoPronounPattern.test(sourceText)) return true;
-  if (bareDemonstrativePattern.test(sourceText)) return true;
-  if (ofDemonstrativePattern.test(sourceText)) return true;
-  if (explicitContainerPattern.test(sourceText)) return true;
-  if (isPurePortionFollowUp(sourceText)) return true;
-  const photoWords = contentWords(photoSourceText);
-  if (photoWords.size > 0) {
-    for (const word of contentWords(sourceText)) {
-      if (photoWords.has(word)) return true;
-    }
-  }
-  return false;
-}
-
-function resolveEffectivePhotoPortion(
-  ownerTurns: readonly FoodSourceMessage[],
-): { readonly kind: 'uncertain' } | { readonly kind: 'exact'; readonly text: string } | { readonly kind: 'none'; readonly text: '' } {
-  for (const turn of ownerTurns) {
-    if (hasUncertainPortion(turn.text)) return { kind: 'uncertain' };
-    if (hasExplicitExactPortion(turn.text)) return { kind: 'exact', text: turn.text };
-  }
-  return { kind: 'none', text: '' };
 }
 
 async function resolveInteractivePhotoTarget(
@@ -307,9 +253,13 @@ async function resolveInteractivePhotoTarget(
   const currentImages = eligibleImages(source);
   if (attachmentId) {
     const match = currentImages.find(entry => entry.id.toLowerCase() === attachmentId.toLowerCase());
-    if (match) return { target: { source, attachment: match, isPreceding: false, ownerTurns: [source] } };
+    if (match) {
+      const targetHints = buildTargetMealHints(source.text, mealName);
+      return { target: { source, attachment: match, isPreceding: false, ownerTurns: [source], targetHints } };
+    }
   } else if (currentImages.length === 1) {
-    return { target: { source, attachment: currentImages[0]!, isPreceding: false, ownerTurns: [source] } };
+    const targetHints = buildTargetMealHints(source.text, mealName);
+    return { target: { source, attachment: currentImages[0]!, isPreceding: false, ownerTurns: [source], targetHints } };
   } else if (currentImages.length > 1) {
     return { target: 'ambiguous' };
   }
@@ -335,37 +285,59 @@ async function resolveInteractivePhotoTarget(
     source.at.getTime() - m.at.getTime() <= precedingPhotoWindowMs &&
     clock - m.at.getTime() <= precedingPhotoWindowMs;
 
-  // Explicit attachmentId selects the image only; intervening turns are included only when bound to this meal.
+  // Explicit attachmentId selects that image only. Intervening turns after a newer photo (photo B)
+  // never supply portions to an older photo A, and foreign-meal weights are isolated.
   if (attachmentId) {
-    const intervening: FoodSourceMessage[] = [];
-    for (const candidate of prior) {
+    let matchIndex = -1;
+    let matchedAttachment: { readonly id: string; readonly contentType: PhotoLabelContentType } | undefined;
+    for (let i = 0; i < prior.length; i += 1) {
+      const candidate = prior[i]!;
       if (candidate.role !== 'dan' || !isFresh(candidate)) continue;
       let images: { readonly id: string; readonly contentType: PhotoLabelContentType }[];
       try { images = eligibleImages(candidate as FoodSourceMessage); } catch { continue; }
       const match = images.find(entry => entry.id.toLowerCase() === attachmentId.toLowerCase());
       if (match) {
-        const bound = filterBoundInterveningTurns(intervening, candidate.text, mealName);
-        return {
-          target: {
-            source: candidate as FoodSourceMessage,
-            attachment: match,
-            isPreceding: true,
-            ownerTurns: [source, ...bound, candidate as FoodSourceMessage],
-          },
-        };
+        matchIndex = i;
+        matchedAttachment = match;
+        break;
       }
-      intervening.push(candidate as FoodSourceMessage);
     }
-    return { target: undefined, invalidatePending: Boolean(pending) };
+    if (matchIndex === -1 || !matchedAttachment) {
+      return { target: undefined, invalidatePending: Boolean(pending) };
+    }
+    const candidate = prior[matchIndex]! as FoodSourceMessage;
+    const targetHints = buildTargetMealHints(candidate.text, mealName);
+    const chronologicalAfterPhotoA: FoodSourceMessage[] = [];
+    for (let i = matchIndex - 1; i >= 0; i -= 1) {
+      const turn = prior[i]!;
+      if (turn.role !== 'dan') continue;
+      if (!isFresh(turn)) break;
+      try {
+        if (eligibleImages(turn as FoodSourceMessage).length > 0) break;
+      } catch {
+        break;
+      }
+      chronologicalAfterPhotoA.push(turn as FoodSourceMessage);
+    }
+    const bound = collectBoundInterveningTurns(chronologicalAfterPhotoA, candidate.text, targetHints);
+    return {
+      target: {
+        source: candidate,
+        attachment: matchedAttachment,
+        isPreceding: true,
+        ownerTurns: [source, ...bound, candidate],
+        targetHints,
+      },
+    };
   }
 
   // Scoped continuation after needs_portion: requires both the originating photo and request to remain
-  // visible in bounded history, with no intervening owner turn, newer photo, or unrelated food topic.
+  // visible in bounded history, with no intervening owner turn, newer photo, or foreign-meal quantity.
   let invalidatePending = false;
   if (pending) {
     const photoInHistory = prior.some(m => m.role === 'dan' && m.id === pending.source.id);
     const requestInHistory = prior.some(m => m.role === 'dan' && m.id === pending.requestId);
-    const allowed = allowedMealWords(pending.source.text, mealName, pending.productName);
+    const targetHints = buildTargetMealHints(pending.source.text, mealName, pending.productName);
     const mealMatches = productMatchesMealName(pending.productName, mealName) || productMatchesMealName(pending.mealName, mealName);
     const hasInterveningOwnerTurnAfterRequest = prior.some(
       m => m.role === 'dan' && BigInt(m.id) > BigInt(pending.requestId),
@@ -391,14 +363,15 @@ async function resolveInteractivePhotoTarget(
     if (photoInHistory && requestInHistory && isFresh(pending.source) &&
         BigInt(pending.source.id) < BigInt(source.id) && mealMatches &&
         !hasInterveningOwnerTurnAfterRequest && !supersededByNewPhoto &&
-        !hasForeignContentWords(source.text, allowed)) {
-      const bound = filterBoundInterveningTurns(interveningBeforeRequest, pending.source.text, mealName, pending.productName);
+        !hasForeignFoodQuantity(source.text, targetHints)) {
+      const bound = collectBoundInterveningTurns([...interveningBeforeRequest].reverse(), pending.source.text, targetHints);
       return {
         target: {
           source: pending.source,
           attachment: pending.attachment,
           isPreceding: true,
           ownerTurns: [source, ...bound, pending.source],
+          targetHints,
         },
       };
     }
@@ -406,7 +379,7 @@ async function resolveInteractivePhotoTarget(
   }
 
   // Without an explicit attachmentId or valid pending portion prompt, bind to the latest fresh owner photo
-  // only when the current turn and every intervening owner turn stay on that meal without unrelated food topics.
+  // only when the current turn and intervening turns stay on that meal without foreign food quantities.
   const interveningOwnerTurns: FoodSourceMessage[] = [];
   let latestIndex = -1;
   let latestImages: { readonly id: string; readonly contentType: PhotoLabelContentType }[] = [];
@@ -436,11 +409,15 @@ async function resolveInteractivePhotoTarget(
     } catch { break; }
   }
 
-  const allowed = allowedMealWords(latestOwner.text, mealName);
-  if (hasForeignContentWords(source.text, allowed) || !precedingPhotoReferenced(source.text, latestOwner.text)) {
+  const targetHints = buildTargetMealHints(latestOwner.text, mealName);
+  const immediatePortionCorrection = interveningOwnerTurns.length === 0 &&
+    hasExplicitExactPortion(latestOwner.text, targetHints) &&
+    hasExplicitExactPortion(source.text, targetHints);
+  if (hasForeignFoodQuantity(source.text, targetHints) ||
+      (!immediatePortionCorrection && !precedingPhotoReferenced(source.text, latestOwner.text))) {
     return { target: undefined, invalidatePending };
   }
-  if (interveningOwnerTurns.some(turn => hasForeignContentWords(turn.text, allowed) || !precedingPhotoReferenced(turn.text, latestOwner.text))) {
+  if (interveningOwnerTurns.some(turn => hasForeignFoodQuantity(turn.text, targetHints) || !precedingPhotoReferenced(turn.text, latestOwner.text))) {
     return { target: undefined, invalidatePending };
   }
 
@@ -450,6 +427,7 @@ async function resolveInteractivePhotoTarget(
       attachment: latestImages[0]!,
       isPreceding: true,
       ownerTurns: [source, ...interveningOwnerTurns, latestOwner],
+      targetHints,
     },
     invalidatePending,
   };
@@ -509,7 +487,7 @@ export function healthFoodTool(
 
   return {
     name: 'health_food',
-    description: 'Log food immediately when Dan requests it and the nutrition and consumed portion are clear. Pass mealDate for the requested Copenhagen calendar day (YYYY-MM-DD) and occurredAt with an offset for a stated time. Resolve relative dates from his original request. For log_exact, pass label with the product name and totals for the portion eaten; when scaling from per-100g, per-100ml, per-amount (basisQuantity + basisUnit), per-serving (with basisQuantity when the label states per N units) or kJ figures from Dan or a printed product-label photo, also pass label.basis with the single source column values, consumedQuantity, consumedUnit (g/kg/ml/cl/dl/l/serving/package, itemCount when multiple equal items are weighed, and portionQuote quoting the consumed portion phrase from Dan’s message). Pass label.attachmentId from [Attachment id=...] to bind a specific photo. Omit unlisted nutrients. For a simple verbatim list, log_exact without label also works. For log_favorite, pass the saved favoriteName without date words. If the portion, photo or a required value needs estimating, use health_food_review log_estimate and wait for Dan to agree. A nutrition question alone calls for an answer.',
+    description: 'Log food immediately when Dan requests it and the nutrition and consumed portion are clear. Pass mealDate for the requested Copenhagen calendar day (YYYY-MM-DD) and occurredAt with an offset for a stated time. Resolve relative dates from his original request. For log_exact, pass label with the product name and totals for the portion actually eaten; when scaling from per-100g, per-100ml, per-amount (basisQuantity + basisUnit), per-serving (with basisQuantity when per N units) or kJ figures from Dan or a label photo, pass label.basis with the printed column values, actual consumedQuantity + consumedUnit (g/kg/ml/cl/dl/l/serving/package — distinct from package size, printed rates, guesses or other meals; add packageQuantity + packageUnit for a package fraction, itemCount for weighed equal items, and verbatim portionQuote from Dan’s own message). Pass label.attachmentId from [Attachment id=...] to select a specific photo. Omit unlisted nutrients. For a simple verbatim list, log_exact without label also works. For log_favorite, pass the saved favoriteName without date words. If the consumed portion is uncertain, guessed or missing, or a required nutrient must be estimated, use health_food_review log_estimate and wait for Dan to agree (or ask only for the missing portion). A nutrition question alone calls for an answer.',
     inputSchema: inlineJsonValueSchema(z.toJSONSchema(directFood, { target: 'draft-7', io: 'input', override: ({ zodSchema, jsonSchema }) => {
       if (zodSchema !== grams.unwrap()) return;
       delete jsonSchema.anyOf;
@@ -606,7 +584,7 @@ export function healthFoodTool(
             if (resolution.invalidatePending) pendingPhotoPortions.delete(pendingKey);
             const photoTarget = resolution.target;
             if (!photoTarget || photoTarget === 'ambiguous') return needsEstimate;
-            const portion = resolveEffectivePhotoPortion(photoTarget.ownerTurns);
+            const portion = resolveEffectivePhotoPortion(photoTarget.ownerTurns, photoTarget.targetHints);
             if (portion.kind === 'uncertain') {
               pendingPhotoPortions.delete(pendingKey);
               return needsEstimate;
@@ -614,7 +592,7 @@ export function healthFoodTool(
             const facts = await readVerifiedPhotoLabel(request, owner, photoTarget.attachment, signal, clock);
             if (!facts) return needsEstimate;
             const photoStatus = evaluatePhotoLabelNutrients(
-              facts, portion.text, mealName, nutrients, basis,
+              facts, portion.text, mealName, nutrients, basis, photoTarget.targetHints,
             );
             if (photoStatus === 'missing_portion') {
               if (pendingPhotoPortions.size >= maxPhotoLabelCacheEntries) {

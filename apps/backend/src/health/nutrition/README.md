@@ -29,38 +29,50 @@ retain the `daily` namespace.
   interactive owner PI Chat and Voice turns, PI handles the conversational request once without
   a second language-interpretation model for saved favourites, exact labels backed by grounded
   evidence, and staging a non-committing estimate:
-  - Text/voice labels are verified with positive-evidence deterministic arithmetic against explicit
-    structured `label.basis` (`total`, `per_serving` with optional `basisQuantity` for rates such
-    as `per 2 biscuits`, `per_100g`, `per_100ml`, `per_amount` with `basisQuantity`/`basisUnit`,
-    `consumedUnit` including `serving` or explicit `package`, optional `itemCount`, and optional
-    verbatim `portionQuote` naming the owner-turn consumed-portion span distinct from the label
-    denominator) or verbatim owner-stated totals, binding energy, macros and denominator to one
-    consistent source column and dimension. Generic articles, product/package size descriptions
-    (`It's a 500ml bottle`, `this 1kg tub`), container-of-item phrases (`a bowl/pack of biscuits`,
-    `a box of bars`), vague household measures (`a spoonful`, `2 of these`), rate-noun repetition
-    (`Log biscuits, 120 kcal per 2 biscuits`) and English `to` (even alongside Danish food names;
-    `to` counts as `2` only when directly counting a Danish plural item such as `to yoghurter`)
-    never substantiate a consumed quantity; unscaled rates and cross-column merges are rejected.
-  - Current and recent fresh owner product-label photos (preceding photo eligibility window: 10
-    minutes, non-future, explicitly referenced, bound by `attachmentId` for image selection only,
-    or continuing an unexpired session-scoped `needs_portion` prompt whose originating photo and
-    request remain visible in bounded history with no newer photo, history error or unrelated
-    turn) are verified by reading the attachment bytes once through the structured
-    [label photo reader](photo-label.ts) (reusing `ImageJsonModel`, `chooseMealPhotoModel` and
-    `vision` usage accounting; caching only bounded structured facts for 15 minutes separately from
-    preceding-photo eligibility, and zeroing raw bytes in `finally`). Portion evidence scans the
-    selected owner photo turn and only same-meal intervening owner turns through the current turn
-    (never Jarvis replies or unrelated meal/drink turns), so the latest relevant consumed amount
-    or uncertainty carries into follow-ups such as "Log it" and natural direct replies after
-    `needs_portion` (`I had 250g`, `Jeg fik 250g`, `Jeg spiste 250g`) commit without requiring an
-    ID. Missing `servingsPerPackage`, package-size descriptions and bare package mentions (`a tub
-    of skyr`, `this 1kg tub`) remain unknown and return `needs_portion`; text-grounded exact
-    values, uncertain portions, ambiguous multi-photo turns and unrelated screenshots make zero
-    vision calls. Generic screen-summary prose, Jarvis replies, plate/receipt photos,
-    unreadable/stale/ambiguous photos and storage or history read failures never bypass exact
-    validation; aborts propagate and transient errors are not cached. Verified label photos keep
-    `photo` (Chat) or `mixed` (Voice + photo) capture method and `photo-label` provenance, while
-    owner-stated exact numbers keep `user-exact`.
+  - **PI vs deterministic server boundary:** PI performs the single semantic interpretation of
+    Dan's Chat or Voice request and supplies structured consumption evidence in `label.basis`
+    (`kind`, `basisQuantity`/`basisUnit`, `energy`/`energyUnit`, printed macros, actual
+    `consumedQuantity` + `consumedUnit` including `serving` or `package`, optional
+    `packageQuantity` + `packageUnit` for package fractions, optional `itemCount` for weighed
+    equal items, and optional verbatim `portionQuote` from Dan's own message) plus optional
+    `label.attachmentId` to select a specific photo. Both live Chat and Voice PI turns receive
+    this contract via `buildPiContext` and the `health_food` schema/description.
+  - **Deterministic server validation:** Text/voice labels are verified with positive-evidence
+    arithmetic against `label.basis` or verbatim owner-stated totals, binding energy, macros,
+    package fraction/size and denominator to one consistent source column and dimension, and
+    checking any `portionQuote` verbatim against the full non-rate owner turn (never Jarvis
+    replies). Package capacity descriptions (`It's a 500ml bottle`, `The bottle is 500ml`,
+    `What's in this 1kg skyr?`, `This tub is 1kg`, `I bought 1kg skyr`), container-of-item
+    phrases (`a bowl/pack of biscuits`, `a box of bars`), vague household measures (`a spoonful`,
+    `2 of these`), rate-noun repetition (`Log biscuits, 120 kcal per 2 biscuits`), foreign-meal
+    weights (`200g chicken` when logging skyr, `500ml water` when logging a shake) and English
+    prepositional `to` (`to lunch`) never substantiate a consumed quantity, while fractional
+    package phrases (`half of the 500ml bottle`, `half a 500ml bottle`, `en halv 500ml flaske`,
+    `half of the 1kg tub`) scale by the stated fraction and Danish clause-level numeric `to`
+    works across arbitrary Danish nouns without a closed noun list.
+  - **Photo label verification and session binding:** Current and recent fresh owner
+    product-label photos (10-minute non-future eligibility window) are verified once through the
+    structured [label photo reader](photo-label.ts) (reusing `ImageJsonModel`,
+    `chooseMealPhotoModel` and `vision` usage accounting; caching bounded facts for 15 minutes
+    and zeroing raw bytes in `finally`). An explicit `attachmentId` selects that image only:
+    turns on or after any newer photo (photo B) never supply portions to an older photo A, and
+    foreign-meal quantities in the current or intervening turns are isolated rather than merged.
+    Unexpired session-scoped `needs_portion` continuations require the originating photo and
+    request in bounded history with no newer photo, history error, intervening owner turn, or
+    foreign-meal quantity, and accept natural replies with ordinary fillers (`I had two servings`,
+    `Jeg fik halvanden portion`, `Sorry, I meant 150g`, `Okay, 250g`, `Jeg fik kun 250g`,
+    `I ate all of it`, `Jeg spiste en hel bøtte`) without requiring an ID. Missing
+    `servingsPerPackage` or capacity-only descriptions return `needs_portion`; uncertain or
+    guessed portions (`about half`, `I guess I drank about half`) preserve uncertainty and return
+    `needs_estimate` with zero vision calls. Verified label photos keep `photo` (Chat) or `mixed`
+    (Voice + photo) capture method and `photo-label` provenance; owner-stated exact numbers keep
+    `user-exact`.
+  - **Residual semantic limits:** Deterministic validation cannot resolve implicit multi-sentence
+    co-reference across arbitrary unrelated foods without a meal name, pronoun, or active
+    `needs_portion` prompt, nor can it prove an unstated package weight that appears neither on
+    the verified photo nor in Dan's words. In those ambiguous cases the server fails closed to
+    `needs_portion` or `needs_estimate` so Dan either gives the missing amount or confirms an
+    estimate rather than silently logging an assumed full package.
   - Unclear `log_exact` calls without `label` return structured `needs_label_or_estimate`, and
     saving an estimate (`confirm_estimate`) still requires owner confirmation against the actual
     proposal. Relative dates use the original request, and `log_estimate` returns

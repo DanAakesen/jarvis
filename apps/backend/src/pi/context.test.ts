@@ -53,6 +53,14 @@ describe('the trusted PI owner context', () => {
     expect(context).not.toContain('harness web tools');
   });
 
+  it('instructs Chat and Voice PI to separate actual consumed portions from package capacity and pass structured food evidence', () => {
+    const context = buildPiContext(defaultSettings);
+    expect(context).toContain('Food logging with health_food log_exact:');
+    expect(context).toContain('consumedQuantity + consumedUnit');
+    expect(context).toContain('portionQuote');
+    expect(context).toContain('health_food_review log_estimate');
+  });
+
   it('keeps literal profile markers and companion wording inside the trusted Soul block', () => {
     const settings = {
       ...defaultSettings,
