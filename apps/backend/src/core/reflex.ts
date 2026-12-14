@@ -7,7 +7,7 @@ import { isWorkspaceFastPathOperation } from './workspace-commands.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
 import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
-import { webDestinationFor, type WebDestination } from './web-destinations.js';
+import { namesTrustedWebDestination, webOpenRequest, type WebDestination } from './web-destinations.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -34,6 +34,8 @@ export interface ReflexTarget {
    * explain (a refusal).
    */
   readonly turnReply?: (outcome: ToolCallOutcome, result: unknown) => string | undefined;
+  /** What a turn-ending target does, in words Decision can judge the whole message against (see `whole_request`). */
+  readonly turnScope?: string;
 }
 
 export interface ReflexClassification {
@@ -266,6 +268,8 @@ export function createJevReflexClassifier(
         choices[target.choice] = `${target.description ?? target.tool.name} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`;
       }
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
+      // A turn-ending target is judged against the message in its own words, so the question stands without the route.
+      const turnScopes = targets.flatMap(({ turnReply, turnScope }) => turnReply && turnScope ? [turnScope] : []);
       const questions: Record<string, unknown> = {
         addressed: {
           type: 'noul',
@@ -285,10 +289,10 @@ export function createJevReflexClassifier(
           instructions: 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. For an ordinal such as "the second one", count only the listed items with the requested action, as their descriptions number them; if the reference is ambiguous, use main_agent.',
           criteria: choices,
         },
-        ...(targets.some(({ turnReply }) => turnReply) ? {
+        ...(turnScopes.length > 0 ? {
           whole_request: {
             type: 'noul',
-            instructions: 'Does the route you chose, by itself, do everything Dan asks for in this message, leaving nothing else to do: no search, playback, sign-in, clicking, second site, other browser or app, question or later step? For main_agent answer 0.',
+            instructions: `Is Dan's whole message only a request for Jarvis to ${turnScopes.join(', or to ')}? Answer 1 only if doing exactly that leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else, such as a search, playing something, signing in, clicking or typing on a page, another website, Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it.`,
           },
         } : {}),
         needs_confirmation: {
@@ -629,7 +633,9 @@ export function logReflexDecision(
     latencyMs: Math.min(600_000, Math.max(0, performance.now() - startedAt)),
     ...(timings ? { decisionMs: milliseconds(timings.decisionMs) } : {}),
     ...(timings?.actionMs === undefined ? {} : { actionMs: milliseconds(timings.actionMs) }),
-    ...(action?.reply ? { completedTurn: true } : {}),
+    // The action wrote a finished reply. Whether the turn then ends with it, or steering or a stop hands it to PI or
+    // ends it, is logged where the turn ends (chat.fast_path_turn, voice.fast_path_turn).
+    ...(action?.reply ? { replyReady: true } : {}),
   }, 'reflex.decision');
 }
 
@@ -672,7 +678,15 @@ function safeHttpUrl(value: string): boolean {
   }
 }
 
-export async function reflexTargets(request: FastifyRequest, browserGoal?: string): Promise<ReflexTarget[]> {
+export interface ReflexTargetOptions {
+  /**
+   * False when the turn carries an attachment or a picture or camera frame Dan chose: then no target may answer the turn
+   * by itself (a web destination), so the whole message, with what he attached, reaches PI.
+   */
+  readonly turnEnding?: boolean;
+}
+
+export async function reflexTargets(request: FastifyRequest, browserGoal?: string, options: ReflexTargetOptions = {}): Promise<ReflexTarget[]> {
   const workspace = request.principal
     ? request.server.workspaceCommands.snapshot(request.principal.objectId) : undefined;
   let taskIds: string[] = [];
@@ -693,21 +707,28 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
   }
   const origin = windowsTurn.getStore();
   const windows = origin !== undefined && origin.ownerId === request.principal?.objectId;
-  // On Windows the internal browser can only act without a url in a tab shared with this turn. A message that names one
-  // web destination (an address Dan wrote, or a trusted site by name) may instead open exactly that destination in the
-  // internal browser: in the tab shared with this turn, the unshared originating tab or a new tab. The compact widget has
-  // no internal browser and another shared screen leaves the turn to PI. Opening it is then the only browser choice: no
-  // generic browser task or PC app may handle the same words, so nothing but the verified address can be opened.
+  // On Windows the internal browser can only act without a url in a tab shared with this turn. A message that is only a
+  // request to open one web destination (an address Dan wrote, or a trusted site by name; see webOpenRequest) may instead
+  // open exactly that destination in the internal browser: in the tab shared with this turn, the unshared originating tab
+  // or a new tab. The compact widget has no internal browser, another shared screen leaves the turn to PI, and a turn with
+  // an attachment or a chosen picture is PI's whole. Opening it is then the only browser choice: no generic browser task
+  // or PC app may handle the same words, so nothing but the verified address can be opened. A message that names a
+  // trusted site but asks for more or something else never gets a PC app choice for it either (unless it asks for an
+  // app), so a mistaken Decision cannot open the site another way; a page task on a shared tab keeps its browser choice.
   const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
-  const destination = windows && (sharedTab || !request.requireSharedScreenContext) && origin?.surface !== 'widget' &&
-    browserGoal !== undefined ? webDestinationFor(browserGoal) : undefined;
+  const destination = windows && options.turnEnding !== false && (sharedTab || !request.requireSharedScreenContext) &&
+    origin?.surface !== 'widget' && browserGoal !== undefined ? webOpenRequest(browserGoal) : undefined;
   const browserTarget = (!windows || sharedTab) && !destination;
+  const appName = requestedAppName(browserGoal);
+  const namesSite = windows && browserGoal !== undefined && namesTrustedWebDestination(browserGoal);
   return createReflexTargets(
     request.server.jarvisTools.list(), taskIds, browserTarget ? browserGoal : undefined, workspace,
-    requestedAppName(browserGoal),
+    // An empty name offers no app (undefined would fall back to the default, read from the same words).
+    namesSite && !(appName && explicitAppName(appName)) ? '' : appName,
     windows ? {
       windows: true,
       health: request.server.jarvisTools.get('health_query')?.moduleId === 'health',
+      ...(sharedTab ? { sharedTab: true } : {}),
       ...(destination ? { webDestination: { ...destination, sharedTab } } : {}),
     } : undefined,
   );
@@ -721,8 +742,10 @@ export interface WindowsReflexOptions {
   readonly windows: true;
   /** Health is a page only when its module is enabled. */
   readonly health?: boolean;
-  /** The one web destination the message names, on a non-widget turn with no shared screen or a shared tab (#2553). */
+  /** The one web destination the message only asks to open, on a non-widget turn with no shared screen or a shared tab (#2553). */
   readonly webDestination?: WebDestination & { readonly sharedTab: boolean };
+  /** An internal browser tab is shared with this turn, so a generic browser task acts on its page. */
+  readonly sharedTab?: boolean;
 }
 
 /**
@@ -741,14 +764,17 @@ export function webOpenReply(name: string, outcome: ToolCallOutcome, result: unk
         ? `Opened ${name}, but it is showing ${stop}. I left it there without clicking anything.`
         : `Opened ${name}, but I could not confirm that the right page loaded. I did nothing else.`;
     }
-    return `I asked the browser to open ${name}, but could not confirm that it did. I did not try again.`;
+    return `I asked the browser to open ${name}, but could not confirm that it did. I did not try again; check the browser first.`;
   }
   if (outcome === 'error') {
     if (typeof value?.failure === 'string' && value.failure.startsWith('Opened ')) {
-      return `Opened ${name}, but I could not read the page to confirm it loaded. I did nothing else.`;
+      // The open was confirmed; only the read after it failed or ran out of time.
+      return /time limit/u.test(value.failure)
+        ? `Opened ${name}, but the page did not finish loading in time for me to check it. I did nothing else and did not try again.`
+        : `Opened ${name}, but I could not read the page to confirm it loaded. I did nothing else and did not try again.`;
     }
     if (value?.outcomeUnknown === true) {
-      return `I asked the browser to open ${name}, but it did not confirm, so I cannot tell whether it opened. Check the browser before I try again.`;
+      return `I asked the browser to open ${name}, but it did not confirm, so I cannot tell whether it opened. I did not try again; check the browser first.`;
     }
     return `I could not open ${name}: the browser did not accept the request.`;
   }
@@ -763,9 +789,11 @@ export function webOpenReply(name: string, outcome: ToolCallOutcome, result: unk
 function createWebDestinationTargets(tool: RegisteredTool, windows: WindowsReflexOptions): ReflexTarget[] {
   const destination = windows.webDestination;
   if (!destination) return [];
+  const scope = `open ${destination.name} (${destination.url}) in the Jarvis internal browser${destination.sharedTab ? ', in the tab Dan shared with this turn' : ''}`;
   return [{
     choice: 'open_web_address', tool, arguments: { goal: `Open ${destination.url}`, url: destination.url },
-    description: `open ${destination.name} (${destination.url}) in the Jarvis internal browser${destination.sharedTab ? ', in the tab shared with this turn' : ''}, and nothing more`,
+    description: `${scope}, and nothing more`,
+    turnScope: scope,
     turnReply: (outcome, result) => webOpenReply(destination.name, outcome, result),
   }];
 }
@@ -880,6 +908,10 @@ export function createReflexTargets(
         choice: `target_${targets.length}`,
         tool,
         arguments: { goal: browserGoal.trim() },
+        // On Windows this runs on the shared tab's current page only: it has no address to open.
+        ...(windows?.sharedTab ? {
+          description: 'do this on the page already in the internal browser tab Dan shared with this turn (it cannot open another website, browser or app)',
+        } : {}),
       });
       continue;
     }
@@ -914,6 +946,11 @@ function requestedAppName(text: string | undefined): string | undefined {
         return code < 32 || code === 127;
       })) return undefined;
   return name;
+}
+
+/** An app name that says it is an app ("the Orca app"), not a website. */
+function explicitAppName(value: string): boolean {
+  return /\s(?:app|appen|application|program|programmet)$/iu.test(value.trim());
 }
 
 function isEdgeAppName(value: string): boolean {
@@ -956,6 +993,8 @@ export interface ReflexTurnOptions {
   /** How long target building and the decision may take; the action itself runs to its own receipt. */
   readonly budgetMs: number;
   readonly onLatency?: (phase: 'reflex_targets' | 'jev' | 'reflex_action', startedAt: number) => void;
+  /** See ReflexTargetOptions.turnEnding. */
+  readonly turnEnding?: boolean;
 }
 
 /**
@@ -985,7 +1024,7 @@ export async function runReflexTurn(
     const targetsStartedAt = performance.now();
     let targets: ReflexTarget[];
     try {
-      const resolvedTargets = await raceWithAbort(reflexTargets(request, text), classificationSignal);
+      const resolvedTargets = await raceWithAbort(reflexTargets(request, text, { turnEnding: options.turnEnding !== false }), classificationSignal);
       if (resolvedTargets === undefined) return null;
       targets = resolvedTargets;
     } finally {
@@ -1034,11 +1073,16 @@ export async function runReflexTurn(
 export interface WindowsFastPathOutcome {
   readonly reply?: string;
   readonly note?: string;
+  /** With a reply: what the next PI turn of the session is told about this one (fastPathAnswerNote). */
+  readonly answerNote?: string;
 }
 
 /** The outcome of a fast-path action for its turn: its own reply when it ends the turn, otherwise PI's note. */
 export function windowsFastPathOutcome(action: ReflexActionResult | null): WindowsFastPathOutcome {
-  if (action?.reply) return { reply: action.reply };
+  if (action?.reply) {
+    const answerNote = fastPathAnswerNote(action);
+    return { reply: action.reply, ...(answerNote ? { answerNote } : {}) };
+  }
   const note = reflexTurnNote(action);
   return note ? { note } : {};
 }
@@ -1086,4 +1130,45 @@ export function reflexTurnNote(action: ReflexActionResult | null): string | unde
   return `[Already acted on for this message by the fast decision path, before this turn: ${action.note} ` +
     'Do not repeat it or redo it another way. Tell Dan the outcome as the receipt states it, and only handle any part of his request it did not cover. ' +
     'If the outcome is not confirmed, say so and check before retrying.]';
+}
+
+/**
+ * The last turn the Windows fast path answered by itself, per owner, channel and conversation session (#2553). PI keeps
+ * its own conversation and never saw that turn, so the next message PI handles in the same session is given it once, as
+ * a trusted note built from the receipt: "search for jazz there" or "close it" then refers to the page that was opened.
+ * It is held in memory only, never crosses sessions or owners, is replaced by a newer answered turn and expires.
+ */
+const answeredTurns = new Map<string, { readonly note: string; readonly at: number }>();
+const answeredTurnTtlMs = 30 * 60_000;
+const maxAnsweredTurns = 64;
+
+function answeredTurnKey(ownerId: string, channel: 'chat' | 'voice', sessionId: string): string {
+  return [ownerId.toLowerCase(), channel, sessionId].join('\u0000');
+}
+
+/** The trusted note about a turn the fast path answered without PI, built from its receipt and reply. */
+export function fastPathAnswerNote(action: ReflexActionResult): string | undefined {
+  if (!action.reply) return undefined;
+  const value = record(action.result);
+  const tabId = typeof value?.tabId === 'string' && /^web-[a-f0-9-]{36}$/iu.test(value.tabId) ? value.tabId : undefined;
+  return `[Dan's previous message in this conversation was answered by the fast decision path without you, so it is not in your conversation. ${action.note}` +
+    `${tabId ? ` The page is in internal browser tab ${tabId}.` : ''} Jarvis told Dan: ${JSON.stringify(action.reply)} ` +
+    'If Dan now refers to "it", "there" or "that page", he means that page: check it before acting, and do not open it again unless he asks.]';
+}
+
+/** Remembers a turn the fast path answered without PI, for the next PI turn of the same session. */
+export function rememberFastPathAnswer(ownerId: string, channel: 'chat' | 'voice', sessionId: string, note: string | undefined): void {
+  if (!note) return;
+  const key = answeredTurnKey(ownerId, channel, sessionId);
+  answeredTurns.delete(key);
+  answeredTurns.set(key, { note, at: Date.now() });
+  while (answeredTurns.size > maxAnsweredTurns) answeredTurns.delete(answeredTurns.keys().next().value!);
+}
+
+/** The note for the turn the fast path answered just before this one in the same session, given once. */
+export function takeFastPathAnswer(ownerId: string, channel: 'chat' | 'voice', sessionId: string): string | undefined {
+  const key = answeredTurnKey(ownerId, channel, sessionId);
+  const entry = answeredTurns.get(key);
+  answeredTurns.delete(key);
+  return entry && Date.now() - entry.at <= answeredTurnTtlMs ? entry.note : undefined;
 }

@@ -125,7 +125,7 @@ const events = new Set([
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
-  'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'pi.turn', 'pi.budget_unreadable',
+  'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
   'pi.unbacked_action_claim',
@@ -950,7 +950,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['action', 'question', 'other'].includes(String(input.intent))) fields.intent = input.intent;
     if (['jev', 'microsoft'].includes(String(input.provider))) fields.provider = input.provider;
     if (['<0.5', '0.5–0.8', '>0.8'].includes(String(input.confidence))) fields.confidence = input.confidence;
-    for (const key of ['addressed', 'completeCommand', 'executed', 'completedTurn']) {
+    for (const key of ['addressed', 'completeCommand', 'executed', 'replyReady']) {
       if (typeof input[key] === 'boolean') fields[key] = input[key];
     }
     for (const key of ['decisionMs', 'actionMs']) {
@@ -1112,7 +1112,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
   }
-  if (input.msg === 'pi.turn' || input.msg === 'voice.pi_turn' || input.msg === 'voice.fast_path_turn') {
+  if (input.msg === 'pi.turn' || input.msg === 'voice.pi_turn' || input.msg === 'voice.fast_path_turn' ||
+      input.msg === 'chat.fast_path_turn') {
     if (input.channel === 'chat' || input.channel === 'voice') fields.channel = input.channel;
     if (['ok', 'failed', 'cancelled', 'timeout', 'superseded'].includes(String(input.outcome))) fields.outcome = input.outcome;
     if (typeof input.estimated === 'boolean') fields.estimated = input.estimated;

@@ -889,7 +889,7 @@ describe('GPT-Live authoritative client events', () => {
         { kind: 'inspect', frameTab: shared ? tabId : frames[0]!.tabId, frameGrant: shared ? grant : undefined },
       ]);
       const entries = logs.flatMap(chunk => chunk.split('\n').filter(Boolean)).map(line => JSON.parse(line) as Record<string, unknown>);
-      expect(entries.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ source: 'voice-final', executed: true, completedTurn: true,
+      expect(entries.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ source: 'voice-final', executed: true, replyReady: true,
         decisionMs: expect.any(Number), actionMs: expect.any(Number) });
       // Timed on the relay's own clock from when Decision started, so it is exactly Decision plus the open: a regression to
       // mixing the relay clock with the process clock, or to timing only the handover to speech, changes these numbers.
@@ -897,7 +897,21 @@ describe('GPT-Live authoritative client events', () => {
         transcriptToDoneMs: 70 });
       expect(entries.some(({ msg }) => msg === 'voice.pi_turn')).toBe(false);
       expect(JSON.stringify(entries).toLowerCase()).not.toContain('orca.dev');
-    });
+
+      // PI never saw that turn, so the next one it handles in this call is told, once, what was opened and said.
+      say(relay, 'docs-input', 'Search the docs there', 300, 400);
+      delegate(relay, 'delegate-docs', 400);
+      await until(() => inputs.length === 1, 'PI turn after the open');
+      say(relay, 'thanks-input', 'Close it', 600, 700);
+      delegate(relay, 'delegate-thanks', 700);
+      await until(() => inputs.length === 2, 'second PI turn');
+      expect(inputs.map(({ text }) => text)).toEqual(['Search the docs there', 'Close it']);
+      expect(inputs[0]!.fastPathNote).toMatch(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u);
+      expect(inputs[0]!.fastPathNote).toContain('Jarvis told Dan: "Opened Orca."');
+      expect(inputs[0]!.fastPathNote).toContain(`The page is in internal browser tab ${frames[0]!.tabId}.`);
+      expect(inputs[1]!.fastPathNote).toBeUndefined();
+      expect(frames.filter(({ kind }) => kind === 'open')).toHaveLength(1);
+    }, 20_000);
 
     it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {
       const logs: string[] = [];

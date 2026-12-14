@@ -28,26 +28,42 @@ export interface WebDestination {
 /** Longer than any plain request to open one site; a longer message is left to PI. */
 const maxMessageLength = 200;
 
-const addressLikePattern = /^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+(?::\d+)?(?:[/?#].*)?$/iu;
+/**
+ * The shape of a whole message that only asks to open one site, in English or Danish: an optional "Jarvis" and polite
+ * lead, one open verb, the site (optionally "the"), an optional "page/site" noun, an optional "in the (internal) browser"
+ * and an optional polite tail. Anything else in the message (a second clause, a time, a negation, a question about the
+ * site, another browser or an app) does not fit, so the message is left to PI whole. This is the strict explicit
+ * navigation structure (`explicitNavigationAddress`) widened only by politeness, never by other requests.
+ */
+const openRequestPattern = new RegExp([
+  '^(?:(?:hey|hi|ok|okay)\\s+)?(?:jarvis\\s+)?(?:please\\s+)?',
+  '(?:(?<ask>could|can|would|will)\\s+you\\s+(?:please\\s+)?|(?<askDa>kan|vil|gider|kunne)\\s+du\\s+(?:lige\\s+|venligst\\s+)?|venligst\\s+)?',
+  '(?:open(?:\\s+up)?|go\\s+to|navigate\\s+to|visit|load|pull\\s+up|bring\\s+up|take\\s+me\\s+to|head\\s+to|',
+  'åbn|åbne|gå\\s+til|gå\\s+ind\\s+på|naviger\\s+til|navigere\\s+til|besøg|besøge|indlæs|indlæse|hent|hente)\\s+',
+  '(?:the\\s+)?(?<site>.+?)',
+  '(?:\\s+(?:page|site|website|webpage|homepage|home\\s+page|side|siden|hjemmeside|hjemmesiden|webside|websiden))?',
+  '(?:\\s+(?:in|i)\\s+(?:the\\s+|your\\s+|my\\s+)?(?:jarvis\\s+)?(?:internal\\s+)?(?:browser|browseren))?',
+  '(?:\\s+(?:for\\s+me|for\\s+mig|please|venligst|now|nu|tak|lige))*$',
+].join(''), 'u');
 
-/** A bare host with nothing after it but an optional `/`. */
-function bareHost(token: string): string | undefined {
-  const match = /^([\p{L}\p{N}.-]+)\/?$/iu.exec(token);
-  return match?.[1]?.toLowerCase();
+function normalized(text: string): string {
+  return text.toLowerCase().normalize('NFKC').replace(/[\s,]+/gu, ' ').trim();
 }
 
-function words(text: string): string {
-  return ` ${text.toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
+function trustedSite(site: string): TrustedWebDestination | undefined {
+  const host = site.replace(/\/$/u, '');
+  return trustedWebDestinations.find(({ names, hosts }) => names.includes(site) || hosts.includes(host));
 }
 
 /**
- * The one web destination a short message names, or nothing. An address Dan wrote with `https://`, `http://` or `www.`
- * counts only in a navigation-only message, and is kept as written (`explicitNavigationAddress`). Otherwise the message
- * must name exactly one trusted destination, by name or by its bare address, and no other address of any kind: two
- * sites, an unknown domain, a file name, an address with a path or a site Jarvis does not know leave the whole message
- * to PI. This finds candidates only; whether the message asks to open it, and nothing more, is Decision's to judge.
+ * The one web destination a message asks Jarvis to open, and nothing else, or nothing. An address Dan wrote with
+ * `https://`, `http://` or `www.` counts only in a plain open (`explicitNavigationAddress`) and is kept as written.
+ * Otherwise the whole message must be a request to open exactly one trusted site, by name or bare address, in the shape
+ * of `openRequestPattern`, such as "Open YouTube", "go to orca.dev" or "Could you pull up you tube for me?". A question
+ * mark is allowed only after a polite "could you"/"kan du" lead. Decision still has to choose to open it and judge that
+ * it is the whole request; this only decides whether the choice is offered at all.
  */
-export function webDestinationFor(text: string): WebDestination | undefined {
+export function webOpenRequest(text: string): WebDestination | undefined {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > maxMessageLength || /[\r\n]/u.test(trimmed)) return undefined;
   const explicit = explicitNavigationAddress(trimmed);
@@ -56,25 +72,22 @@ export function webDestinationFor(text: string): WebDestination | undefined {
     const known = trustedWebDestinations.find(({ hosts }) => hosts.includes(host));
     return { name: known?.name ?? host.replace(/^www\./u, ''), url: explicit };
   }
+  if (/["“”'‘’`<>@]|:\/\//u.test(trimmed)) return undefined;
+  const question = /\?$/u.test(trimmed);
+  const message = normalized(trimmed.replace(/(?<![.!?])[.!?]$/u, ''));
+  const match = openRequestPattern.exec(message);
+  if (!match?.groups) return undefined;
+  if (question && !match.groups.ask && !match.groups.askDa) return undefined;
+  const destination = trustedSite(match.groups.site!);
+  return destination ? { name: destination.name, url: destination.url } : undefined;
+}
 
-  const found = new Set<TrustedWebDestination>();
-  for (const raw of trimmed.split(/\s+/u)) {
-    const token = raw.replace(/^[("'“‘<[]+/u, '').replace(/[)"'”’>\].,!?;:]+$/u, '');
-    if (!token.includes('.') && !token.includes('://') && !token.includes('@')) continue;
-    // A written address (scheme or www.) counts only in a plain request to open it, which the strict test above takes.
-    if (token.includes('@') || token.includes('://') || /^www\./iu.test(token)) return undefined;
-    if (!addressLikePattern.test(token)) continue;
-    const host = bareHost(token);
-    const destination = host === undefined ? undefined : trustedWebDestinations.find(({ hosts }) => hosts.includes(host));
-    // An address that is not exactly a trusted landing page cannot be resolved without guessing.
-    if (!destination) return undefined;
-    found.add(destination);
-  }
-  const spoken = words(trimmed);
-  for (const destination of trustedWebDestinations) {
-    if (destination.names.some((name) => spoken.includes(` ${name} `))) found.add(destination);
-  }
-  if (found.size !== 1) return undefined;
-  const [destination] = found;
-  return { name: destination!.name, url: destination!.url };
+/**
+ * Whether a message names a trusted site anywhere, by name or address. Such a message is never handed to a PC app opener
+ * instead (unless it explicitly asks for an app), so an ineligible request about the site cannot open something else.
+ */
+export function namesTrustedWebDestination(text: string): boolean {
+  const spoken = ` ${normalized(text).replace(/[^\p{L}\p{N}.]+/gu, ' ').replace(/\.(?=\s|$)/gu, '')} `;
+  return trustedWebDestinations.some(({ names, hosts }) =>
+    [...names, ...hosts].some((name) => spoken.includes(` ${name} `)));
 }

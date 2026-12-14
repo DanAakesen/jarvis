@@ -13,7 +13,7 @@ import { createVoiceCredentialCache } from './credential-cache.js';
 import { createSessionLimits, SESSION_LIMIT_CHECK_MS, type SessionEndReason } from './session-limits.js';
 import { createVoiceStatusAnnouncer } from './status-updates.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
-import { startWindowsVoiceFastPath } from '../core/reflex.js';
+import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer } from '../core/reflex.js';
 import {
   commentaryParts, dataSize, FOUNDRY_VOICE_SCOPE, GPT_LIVE_DEPLOYMENT, isCompatibleLiveSessionFormat,
   endLateVoiceSession, LiveVoiceUsageTracker, parseVoiceEvent,
@@ -782,8 +782,24 @@ function registerVoiceRoute(
       const visualContext = fastPath?.reply ? undefined
         : group.windowsOrigin ? await windowsCapture : iphoneCapture?.context;
       if (signal.aborted || controller.signal.aborted || !termination.isActive ||
-          pendingDelegationGroup !== group) return;
+          pendingDelegationGroup !== group) {
+        // The fast path's reply was ready but is never spoken: the call ended or Dan's newer turn took over.
+        if (fastPath?.reply) {
+          log.info({ channel: 'voice', outcome: pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
+            termination.isActive ? 'superseded' : 'cancelled', transcriptToDoneMs: Math.round(clock.now() - fastPathStartedAt) },
+          'voice.fast_path_turn');
+        }
+        return;
+      }
       iphoneCapture?.commit();
+      const owner = request.principal!.objectId;
+      // A turn the fast path answered just before this one in the session never reached PI; PI hears it once now.
+      const earlierAnswer = fastPath?.reply ? undefined : takeFastPathAnswer(owner, 'voice', message.sessionId);
+      const turnFastPath = earlierAnswer
+        ? { ...fastPath, note: fastPath?.note ? `${earlierAnswer}
+${fastPath.note}` : earlierAnswer }
+        : fastPath;
+      if (fastPath?.reply) rememberFastPathAnswer(owner, 'voice', message.sessionId, fastPath.answerNote);
       piTurns.start({
         ...(visualContext ? {visualContext} : {}),
         text: turnText,
@@ -792,7 +808,7 @@ function registerVoiceRoute(
         delegationId,
         ...(group.carPlay ? { voiceSurface: 'carplay' as const } : {}),
         ...(group.windowsOrigin ? { windowsOrigin: group.windowsOrigin } : {}),
-        ...(fastPath ? { fastPath } : {}),
+        ...(turnFastPath ? { fastPath: turnFastPath } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         startedAt: fastPath?.reply ? fastPathStartedAt : clock.now(),
       });
