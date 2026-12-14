@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { windowsTurn } from './windows-origin.js';
+import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcNotOpen } from './desktop-pc.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
@@ -2372,7 +2372,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
     tools: [
       {
         name: 'browser_do',
-        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Go to a website and read or act on it ("open the browser and go to …", "open …", "show me …"). On Windows desktop Chat turns, this defaults to the internal browser — a pane with a separate session without Dan’s sign-ins. An unshared tab can only navigate, read, follow links, scroll and wait (form controls, typing, selecting, keys and focused typing require a shared tab). A shared tab can activate any listed control (links, submit/action controls, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from goal (replaces the field’s content) and submit by activating the page’s own submit control, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, single printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible actions require confirmation and are refused for now; password, payment-card and one-time/verification code fields and values are never available. It navigates and works in the shared internal browser tab when one is shared, or opens url in the internal browser otherwise. The compact Windows widget has no internal browser pane: tell Dan so and offer Chrome or desktop Chat. Set surface to "chrome" ONLY when Dan explicitly asks for the external browser (Chrome) ("in Chrome", "in my browser", "external"); for anything the internal browser cannot do (form controls/typing/keys on an unshared tab, submitting without a page submit control, unsupported shortcuts such as Alt/Win/F1–F12/Insert/other Ctrl chords, or anything needing Dan’s sign-ins), tell him so and ask whether to use Chrome instead of starting a task that must fail after navigation or switching silently. From iPhone or web, this uses the external browser (Chrome) on the PC. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use default mode "act" when navigating, typing or changing the page. Use only fresh, observed elements; on the external browser (Chrome), requested actions execute without another confirmation on signed-in turns, whereas on the internal browser irreversible actions and Enter/Space are refused for now. Stops on unsafe input, low confidence, time or step limits.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Go to a website and read or act on it ("open the browser and go to …", "open …", "show me …"). On Windows desktop Chat turns, this defaults to the internal browser — a pane with a separate session without Dan’s sign-ins. An unshared tab can only navigate, read, follow links, scroll and wait (form controls, typing, selecting, keys and focused typing require a shared tab). A shared tab can activate any listed control (links, submit/action controls, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from goal (replaces the field’s content) and submit by activating the page’s own submit control, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, single printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible actions require confirmation and are refused for now; password, payment-card and one-time/verification code fields and values are never available. It navigates and works in the shared internal browser tab when one is shared, or opens url in the internal browser otherwise. The compact Windows widget has no internal browser pane: tell Dan so and offer Chrome or desktop Chat. Set surface to "chrome" ONLY when Dan explicitly asks for the external browser (Chrome) ("in Chrome", "in my browser", "external"); for anything the internal browser cannot do (form controls/typing/keys on an unshared tab, submitting without a page submit control, unsupported shortcuts such as Alt/Win/F1–F12/Insert/other Ctrl chords, or anything needing Dan’s sign-ins), tell him so and ask whether to use Chrome instead of starting a task that must fail after navigation or switching silently. From iPhone or web, this uses the external browser (Chrome) on the PC. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use default mode "act" when navigating, typing or changing the page. Use only fresh, observed elements; on the external browser (Chrome), requested actions execute without another confirmation on signed-in turns, whereas on the internal browser irreversible actions and Enter/Space are refused for now. Stops on unsafe input, low confidence, time or step limits. Set newTab true with url ONLY when Dan explicitly asks for a new tab: in the Windows app it opens url in a new internal browser tab of the same app, never in the tab he is on and never under its share, so that new tab is unshared.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -2381,6 +2381,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             url: { type: 'string', minLength: 1, maxLength: 2_048 },
             tabId: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' },
             surface: { type: 'string', enum: ['chrome', 'panel'] },
+            newTab: { type: 'boolean' },
           },
           required: ['goal'],
           additionalProperties: false,
@@ -2393,10 +2394,30 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
               (input.mode !== undefined && input.mode !== 'act' && input.mode !== 'observe') ||
               (input.url !== undefined && typeof input.url !== 'string') ||
               (input.tabId !== undefined && typeof input.tabId !== 'string') ||
-              (input.surface !== undefined && input.surface !== 'chrome' && input.surface !== 'panel')) {
+              (input.surface !== undefined && input.surface !== 'chrome' && input.surface !== 'panel') ||
+              (input.newTab !== undefined && typeof input.newTab !== 'boolean')) {
             throw new ToolRefusal('Provide a browser goal and, optionally, mode, URL or tab.');
           }
           const origin = windowsTurn.getStore();
+          if (input.newTab === true) {
+            // An explicit new tab (#2553): created fresh in the Windows app that started the turn, never the tab Dan is on,
+            // never under its share and never in Chrome. It runs as a turn bound to no tab, so the open is `create: true`
+            // with a new tab ID and no grant, and everything after it treats the new tab as unshared.
+            if (!origin || input.surface === 'chrome') {
+              throw new ToolRefusal('A new internal browser tab needs the Jarvis app on the PC. Leave newTab out to use the external browser (Chrome) when Dan asked for it.');
+            }
+            if (origin.surface === 'widget') {
+              throw new ToolRefusal('The compact Windows widget has no internal browser pane. Tell Dan this and offer to use the external browser (Chrome) (with surface "chrome") or open desktop Chat to use the internal browser.');
+            }
+            if (input.url === undefined || input.tabId !== undefined || input.mode === 'observe') {
+              throw new ToolRefusal('newTab opens a web address in a new internal browser tab: pass url, and leave tabId and mode "observe" out.');
+            }
+            refuseGmailComputerAccess(input.goal, input.url, input.tabTitle);
+            const vision = await visionSettings(request);
+            const fresh: WindowsTurnOrigin = { clientId: origin.clientId, ownerId: origin.ownerId, surface: 'desktop' };
+            return windowsTurn.run(fresh, () => panelTask.run({ navigated: false }, () =>
+              agent.runTask({ goal: input.goal as string, url: input.url as string }, request, signal, vision)));
+          }
           if (input.surface === 'panel' && !origin) {
             throw new ToolRefusal('The internal browser is only available from the Jarvis app on the PC. Leave surface out or use "chrome" to use the external browser (Chrome).');
           }

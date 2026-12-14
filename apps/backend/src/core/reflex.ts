@@ -789,12 +789,16 @@ export function webOpenReply(name: string, outcome: ToolCallOutcome, result: unk
 function createWebDestinationTargets(tool: RegisteredTool, windows: WindowsReflexOptions): ReflexTarget[] {
   const destination = windows.webDestination;
   if (!destination) return [];
-  const scope = `open ${destination.name} (${destination.url}) in the Jarvis internal browser${destination.sharedTab ? ', in the tab Dan shared with this turn' : ''}`;
+  // Asked for a new tab: a fresh tab of the same Windows app, never the tab Dan is on or its share (browser_do newTab).
+  const scope = destination.newTab
+    ? `open ${destination.name} (${destination.url}) in a new tab of the Jarvis internal browser`
+    : `open ${destination.name} (${destination.url}) in the Jarvis internal browser${destination.sharedTab ? ', in the tab Dan shared with this turn' : ''}`;
   return [{
-    choice: 'open_web_address', tool, arguments: { goal: `Open ${destination.url}`, url: destination.url },
+    choice: 'open_web_address', tool,
+    arguments: { goal: `Open ${destination.url}`, url: destination.url, ...(destination.newTab ? { newTab: true } : {}) },
     description: `${scope}, and nothing more`,
     turnScope: scope,
-    turnReply: (outcome, result) => webOpenReply(destination.name, outcome, result),
+    turnReply: (outcome, result) => webOpenReply(destination.newTab ? `${destination.name} in a new tab` : destination.name, outcome, result),
   }];
 }
 

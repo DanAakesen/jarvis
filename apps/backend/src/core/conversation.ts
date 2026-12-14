@@ -866,9 +866,12 @@ ${fastPathNote}` : earlierAnswer;
                 rememberSharedScreen(turnMessageId, request.sharedScreenContext);
                 sharedScreenMessages.add(turnMessageId);
               }
+              // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
+              const screenNote = origin ? app.workspaceCommands.windowsScreen(origin) : undefined;
               agentIterator = agent.stream({
                 messageId: turnMessageId,
                 ...(origin ? { windowsSurface: origin.surface } : {}),
+                ...(screenNote ? { windowsScreen: screenNote } : {}),
                 ...(fastPathNote && turnMessageId === userMessage.id ? { fastPathNote } : {}),
                 ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
                 requestId: request.id,

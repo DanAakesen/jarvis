@@ -15,8 +15,9 @@ function locationText(location: WorkspaceViewLocation): string {
   ].filter(Boolean).join(', ');
 }
 
-function quotedTitle(title: string): string {
-  return JSON.stringify(title.slice(0, 80)).replace(/[<>&\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu,
+/** Untrusted screen text as a JSON string, with markup and direction-changing characters escaped. */
+export function quotedTitle(title: string, maxLength = 80): string {
+  return JSON.stringify(title.slice(0, maxLength)).replace(/[<>&\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu,
     (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 

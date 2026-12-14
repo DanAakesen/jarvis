@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import type { BrowserActionInput } from './browser-agent.js';
 
@@ -14,8 +14,17 @@ type Pending = {
   session: string;
   tabId: string;
   kind: WindowsBrowserRequest['kind'];
-  settle: (success: boolean, value?: unknown) => void;
+  grant?: string;
+  settle: (success: boolean, value?: unknown, ended?: Ended) => void;
+  cancel: () => void;
 };
+/** How an operation ended without its receipt, for the bounded diagnostic line. */
+type Ended = 'receipt' | 'timeout' | 'cancelled' | 'revoked' | 'disconnected';
+/** The fixed not-performed codes a receipt may carry; anything else is logged only as `failed`. */
+const receiptReasons = new Set(['sharing_ended', 'widget_mode', 'tab_limit', 'pane_unavailable', 'tab_unavailable', 'invalid_address',
+  'action_unavailable', 'tab_exists', 'page_changed', 'confirmation_required', 'covered', 'blocked']);
+/** Grants a Voice call revoked (unshared, switched, refused or ended), kept only to refuse their late use. */
+const maxRevokedGrants = 256;
 
 function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -55,17 +64,38 @@ function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | un
 export class WindowsBrowserChannel {
   private readonly connections = new Map<string, { owner: string; send: Sender }>();
   private readonly pending = new Map<string, Pending>();
+  private readonly revoked = new Set<string>();
+  /**
+   * Set to the app's logger when the app builds the broker. One line per operation: its fixed kind, how it ended (`ok`, a fixed receipt code,
+   * `failed`, `timeout`, `cancelled`, `revoked`, `disconnected` or `unsent`) and how long it took; never an address, tab,
+   * grant, page content or free text (#2553).
+   */
+  log?: Pick<FastifyBaseLogger, 'info'>;
+
+  /**
+   * Ends a share grant at once (#2553): every pending read or action under it stops as "sharing ended" and is cancelled
+   * on the client, and any later request that still carries it is refused before it is sent.
+   */
+  revokeGrant(grant: string): void {
+    this.revoked.delete(grant);
+    this.revoked.add(grant);
+    while (this.revoked.size > maxRevokedGrants) this.revoked.delete(this.revoked.values().next().value!);
+    for (const call of [...this.pending.values()]) if (call.grant === grant) call.cancel();
+  }
 
   connect(owner: string, session: string, send: Sender): () => void {
     this.connections.set(session, { owner, send });
     return () => {
       this.connections.delete(session);
-      for (const call of this.pending.values()) if (call.session === session) call.settle(false);
+      for (const call of [...this.pending.values()]) if (call.session === session) call.settle(false, undefined, 'disconnected');
     };
   }
 
   async request(owner: string, session: string, request: WindowsBrowserRequest, signal: AbortSignal, grant?: string): Promise<unknown> {
     signal.throwIfAborted();
+    if (grant && this.revoked.has(grant)) {
+      throw new ToolRefusal('Sharing ended for this tab. Ask Dan to share the tab again.');
+    }
     const connection = this.connections.get(session);
     if (connection?.owner !== owner) throw new ToolRefusal('The originating internal browser is disconnected.');
     if (this.pending.size >= 16) throw new ToolRefusal('The internal browser is busy.');
@@ -78,18 +108,28 @@ export class WindowsBrowserChannel {
     }
     const id = randomUUID();
     const expiresAt = Date.now() + 10_000;
+    const startedAt = performance.now();
     return new Promise((resolve, reject) => {
       let sent = false;
-      const stop = () => {
+      const stopAs = (ended: Ended) => () => {
         if (!this.pending.has(id)) return;
-        settle(false);
+        settle(false, undefined, ended);
         try { connection.send({ id, kind: 'cancel' }); } catch { /* The disconnected client also drops its pending work. */ }
       };
-      const timer = setTimeout(stop, expiresAt - Date.now());
-      const settle = (success: boolean, value?: unknown) => {
+      const stop = stopAs('cancelled');
+      const timer = setTimeout(stopAs('timeout'), expiresAt - Date.now());
+      const settle = (success: boolean, value?: unknown, ended: Ended = 'receipt') => {
         if (!this.pending.delete(id)) return;
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
+        const reason = !success && ended === 'receipt' && value && typeof value === 'object' && !Array.isArray(value)
+          ? (value as Record<string, unknown>).reason : undefined;
+        this.log?.info({
+          kind: request.kind,
+          outcome: !sent ? 'unsent' : ended !== 'receipt' ? ended : success ? 'ok'
+            : typeof reason === 'string' && receiptReasons.has(reason) ? reason : 'failed',
+          ms: Math.round(performance.now() - startedAt),
+        }, 'windows_browser.operation');
         if (success) resolve(value);
         else if (!sent) reject(new ToolFailure('The internal browser could not accept the requested operation.'));
         else {
@@ -111,7 +151,13 @@ export class WindowsBrowserChannel {
           }
         }
       };
-      this.pending.set(id, { owner, session, tabId: request.tabId, kind: request.kind, settle });
+      const revoke = () => {
+        if (!this.pending.has(id)) return;
+        // A read simply stops; an open or action already sent may have taken effect, so its outcome stays unknown.
+        settle(false, request.kind === 'inspect' ? { reason: 'sharing_ended' } : undefined, 'revoked');
+        try { connection.send({ id, kind: 'cancel' }); } catch { /* The disconnected client also drops its pending work. */ }
+      };
+      this.pending.set(id, { owner, session, tabId: request.tabId, kind: request.kind, ...(grant ? { grant } : {}), settle, cancel: revoke });
       signal.addEventListener('abort', stop, { once: true });
       try {
         sent = connection.send({ ...request, id, expiresAt, ...(grant ? { grant } : {}) });

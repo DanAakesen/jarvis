@@ -121,7 +121,7 @@ const events = new Set([
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
   'pc_act.step', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
-  'browser_do.fast_open', 'reflex.decision',
+  'browser_do.fast_open', 'reflex.decision', 'windows_browser.operation', 'voice.windows_context',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
@@ -172,6 +172,13 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
     (typeof value === 'string' && categories.has(key))));
 }
+
+/** How a Windows internal-browser frame ended: sent or not, a receipt, its fixed not-performed reason, or no receipt. */
+const windowsBrowserOutcomes = new Set([
+  'ok', 'failed', 'unsent', 'timeout', 'cancelled', 'revoked', 'disconnected',
+  'sharing_ended', 'widget_mode', 'tab_limit', 'pane_unavailable', 'tab_unavailable', 'invalid_address',
+  'action_unavailable', 'tab_exists', 'page_changed', 'confirmation_required', 'covered', 'blocked',
+]);
 
 /** Tries one budget check run used (#2518); the monitor stops at four. */
 const budgetCheckAttempts = (value: unknown) => Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 10;
@@ -321,6 +328,23 @@ function safeBoardDuration(value: unknown): value is number {
 }
 
 function safeFields(input: Record<string, unknown>, historical = false): Record<string, unknown> {
+  // One Windows internal-browser frame (#2553): its fixed kind, how it ended and how long it took, so a receipt that never
+  // came (timeout) is told apart from a refusal; never its tab, address, grant or page.
+  if (input.msg === 'windows_browser.operation') {
+    const fields: Record<string, unknown> = {};
+    if (['open', 'inspect', 'act'].includes(String(input.kind))) fields.kind = input.kind;
+    if (typeof input.outcome === 'string' && windowsBrowserOutcomes.has(input.outcome)) fields.outcome = input.outcome;
+    if (Number.isSafeInteger(input.ms) && Number(input.ms) >= 0 && Number(input.ms) <= 600_000) fields.ms = input.ms;
+    return fields;
+  }
+  // A later Windows Voice context (#2553): only whether it was applied and why not; never the tab, origin or grant.
+  if (input.msg === 'voice.windows_context') {
+    const fields: Record<string, unknown> = {};
+    if (safeRequestId(input.reqId)) fields.reqId = input.reqId;
+    if (['shared', 'unshared', 'unbound', 'stale', 'refused'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    if (input.language === 'en' || input.language === 'da') fields.language = input.language;
+    return fields;
+  }
   if (input.msg === 'reply_notification.delivery_outcome') {
     const fields: Record<string, unknown> = {};
     if (['accepted', 'retry', 'failed', 'expired', 'invalid_token'].includes(String(input.outcome))) {

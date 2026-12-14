@@ -24,6 +24,8 @@ export interface PiVoiceTurn {
   readonly proactiveContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
+  /** The originating Windows screen and its select controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
+  readonly windowsScreen?: string;
   /**
    * The settled Windows Decision fast path for this message: a finished reply is spoken as the whole answer and PI never
    * starts; a note tells PI what was already done.
@@ -140,6 +142,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           ...(turn.visualContext ? {visualContext:turn.visualContext} : {}),
           ...(turn.windowsOrigin?.grant ? { windowsVoiceTabShared: true } : {}),
           ...(turn.windowsOrigin ? { windowsSurface: turn.windowsOrigin.surface } : {}),
+          ...(turn.windowsOrigin && turn.windowsScreen ? { windowsScreen: turn.windowsScreen } : {}),
           ...(fastPathNote ? { fastPathNote } : {}),
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
           ...(options.tool ? { onToolActivity } : {}),

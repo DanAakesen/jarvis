@@ -23,7 +23,15 @@ export interface WebDestination {
   /** What Dan calls it, for the reply: the site name, or the host of an address he wrote. */
   readonly name: string;
   readonly url: string;
+  /** Dan asked for a new tab ("in a new tab", "i en ny fane"): it opens in a fresh internal browser tab, never the current one. */
+  readonly newTab?: true;
 }
+
+/**
+ * The one place a plain open may say where it opens: "in a new (internal) (browser) tab" or Danish "i en ny (browser)fane",
+ * once, as its own words. The rest of the message must still be a plain open, and Decision still chooses whether to open it.
+ */
+const newTabPhrase = /(?<=\s)(?:in\s+(?:a\s+)?new\s+(?:(?:jarvis\s+)?(?:internal\s+)?browser\s+)?tab|i\s+en\s+ny\s+(?:browser)?fane)(?=[\s.!?]|$)/giu;
 
 /** Longer than any plain request to open one site; a longer message is left to PI. */
 const maxMessageLength = 200;
@@ -66,6 +74,12 @@ function trustedSite(site: string): TrustedWebDestination | undefined {
 export function webOpenRequest(text: string): WebDestination | undefined {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > maxMessageLength || /[\r\n]/u.test(trimmed)) return undefined;
+  const newTabMentions = trimmed.match(newTabPhrase)?.length ?? 0;
+  if (newTabMentions > 1) return undefined;
+  if (newTabMentions === 1) {
+    const rest = webOpenRequest(trimmed.replace(newTabPhrase, ' ').replace(/\s+/gu, ' ').replace(/\s+(?=[.!?]$)/u, ''));
+    return rest ? { ...rest, newTab: true } : undefined;
+  }
   const explicit = explicitNavigationAddress(trimmed);
   if (explicit) {
     const host = new URL(explicit).hostname;
