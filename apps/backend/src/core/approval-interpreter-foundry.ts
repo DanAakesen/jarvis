@@ -31,6 +31,26 @@ export interface ApprovalModelSelection {
   readonly maxCompletionTokens: number;
 }
 
+export const foundryJsonCompletionFailureReasons = [
+  'model_unavailable',
+  'invalid_model_selection',
+  'request_too_large',
+  'invalid_token',
+  'http_error',
+  'redirected',
+  'invalid_response',
+  'missing_usage',
+  'invalid_choice',
+] as const;
+
+export type FoundryJsonCompletionFailureReason = typeof foundryJsonCompletionFailureReasons[number];
+
+export interface FoundryJsonCompletionFailure {
+  readonly reason: FoundryJsonCompletionFailureReason;
+  readonly statusCode?: number;
+  readonly model?: string;
+}
+
 export interface FoundryApprovalModelOptions {
   readonly endpoint: URL;
   readonly scope: string;
@@ -38,6 +58,7 @@ export interface FoundryApprovalModelOptions {
   /** Undefined means no usable model is configured: the interpreter then fails closed. */
   readonly selectModel: (signal: AbortSignal) => Promise<ApprovalModelSelection | undefined>;
   readonly recordUsage: (usage: FoundryModelUsage) => Promise<void>;
+  readonly onFailure?: (failure: FoundryJsonCompletionFailure) => void;
   readonly fetcher?: typeof fetch;
   readonly maxContentBytes?: number;
   readonly responseSchema?: { readonly name: string; readonly schema: Record<string, unknown> };
@@ -90,6 +111,10 @@ async function boundedJson(response: Response): Promise<unknown> {
   }
 }
 
+function safeStatusCode(value: number): number | undefined {
+  return Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
+}
+
 /**
  * One tool-free, bounded chat completion. It returns the model's text only: the interpreter validates the verdict, so a
  * model that ignores its instructions, refuses, is cut off or is filtered can only ever produce 'neither'. Usage is
@@ -100,12 +125,34 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
   const fetcher = options.fetcher ?? fetch;
   const maxContentBytes = options.maxContentBytes ?? MAX_CONTENT_BYTES;
   if (!Number.isInteger(maxContentBytes) || maxContentBytes < 1 || maxContentBytes > 16 * 1024) throw new RangeError('Invalid JSON completion content limit');
+  const reportFailure = (
+    reason: FoundryJsonCompletionFailureReason,
+    details?: { readonly statusCode?: number; readonly model?: string },
+  ) => {
+    const statusCode = details?.statusCode === undefined ? undefined : safeStatusCode(details.statusCode);
+    const model = details?.model !== undefined && details.model.length <= MAX_APPROVAL_MODEL_NAME_CHARS ? details.model : undefined;
+    try {
+      options.onFailure?.({
+        reason,
+        ...(statusCode !== undefined ? { statusCode } : {}),
+        ...(model !== undefined ? { model } : {}),
+      });
+    } catch {
+      // Never let a diagnostic callback change fail-closed behaviour.
+    }
+  };
   return async (prompt, signal) => {
     signal.throwIfAborted();
     const selected = await options.selectModel(signal);
-    if (!selected) return undefined;
+    if (!selected) {
+      reportFailure('model_unavailable');
+      return undefined;
+    }
     signal.throwIfAborted();
-    if (selected.model.length > MAX_APPROVAL_MODEL_NAME_CHARS || selected.reasoningEffort.length > 16) return undefined;
+    if (selected.model.length > MAX_APPROVAL_MODEL_NAME_CHARS || selected.reasoningEffort.length > 16) {
+      reportFailure('invalid_model_selection');
+      return undefined;
+    }
     const body = JSON.stringify({
       model: selected.model,
       reasoning_effort: selected.reasoningEffort,
@@ -118,10 +165,16 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
         { role: 'user', content: prompt.user },
       ],
     });
-    if (Buffer.byteLength(body, 'utf8') > MAX_APPROVAL_REQUEST_BYTES) return undefined;
+    if (Buffer.byteLength(body, 'utf8') > MAX_APPROVAL_REQUEST_BYTES) {
+      reportFailure('request_too_large', { model: selected.model });
+      return undefined;
+    }
     const token = await options.getToken(options.scope, signal);
     signal.throwIfAborted();
-    if (typeof token !== 'string' || token.trim().length === 0 || /[\r\n]/u.test(token)) return undefined;
+    if (typeof token !== 'string' || token.trim().length === 0 || /[\r\n]/u.test(token)) {
+      reportFailure('invalid_token', { model: selected.model });
+      return undefined;
+    }
 
     const response = await fetcher(options.endpoint, {
       method: 'POST',
@@ -132,12 +185,26 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     });
     if (!response.ok || response.redirected) {
       await response.body?.cancel().catch(() => undefined);
+      reportFailure(response.redirected ? 'redirected' : 'http_error', {
+        statusCode: response.status,
+        model: selected.model,
+      });
       return undefined;
     }
 
-    const result = record(await boundedJson(response));
-    const tokens = record(result.usage);
-    if (!count(tokens.prompt_tokens) || !count(tokens.completion_tokens)) return undefined;
+    let result: Record<string, unknown>;
+    let tokens: Record<string, unknown>;
+    try {
+      result = record(await boundedJson(response));
+      tokens = record(result.usage);
+    } catch (error) {
+      if (!signal.aborted) reportFailure('invalid_response', { model: selected.model });
+      throw error;
+    }
+    if (!count(tokens.prompt_tokens) || !count(tokens.completion_tokens)) {
+      reportFailure('missing_usage', { model: selected.model });
+      return undefined;
+    }
     await options.recordUsage({
       role: 'chat',
       model: selected.model,
@@ -147,13 +214,24 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     });
     signal.throwIfAborted();
 
-    if (!Array.isArray(result.choices) || result.choices.length !== 1) return undefined;
-    const choice = record(result.choices[0]);
-    const message = record(choice.message);
+    if (!Array.isArray(result.choices) || result.choices.length !== 1) {
+      reportFailure('invalid_choice', { model: selected.model });
+      return undefined;
+    }
+    let choice: Record<string, unknown>;
+    let message: Record<string, unknown>;
+    try {
+      choice = record(result.choices[0]);
+      message = record(choice.message);
+    } catch (error) {
+      reportFailure('invalid_choice', { model: selected.model });
+      throw error;
+    }
     const toolCalls = message.tool_calls;
     if (choice.finish_reason !== 'stop' || message.refusal ||
         (toolCalls != null && (!Array.isArray(toolCalls) || toolCalls.length > 0)) || message.function_call ||
         typeof message.content !== 'string' || Buffer.byteLength(message.content, 'utf8') > maxContentBytes) {
+      reportFailure('invalid_choice', { model: selected.model });
       return undefined;
     }
     return message.content;
