@@ -196,6 +196,7 @@ import { createScreenFrameUsageStore } from './database/screen-usage-store.js';
 import { createBackgroundJobStore } from './database/background-job-store.js';
 import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
 import { chooseMealPhotoModel, createMealPhotoEstimator } from './health/nutrition/photo-estimate.js';
+import { createNutritionLabelPhotoReader } from './health/nutrition/photo-label.js';
 import { createScreenVisionModule, ScreenVisionService } from './vision/screen.js';
 import { createVisionWatchModule, VisionWatchService } from './vision/watch.js';
 import { createMemoryWebSearchStore, createTavilyProvider, createWebSearchModule } from './core/web-search.js';
@@ -1493,6 +1494,14 @@ try {
       ...(vaultClient ? { gymVault: { vault: vaultClient } } : {}),
       ...(screenVisionModel && settingsStore && usageStore?.recordFoundryUsage ? {
         mealPhotoEstimate: createMealPhotoEstimator({
+          model: screenVisionModel,
+          selectModel: async () => {
+            const catalogue = await modelCatalogue.read();
+            return chooseMealPhotoModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.vision);
+          },
+          recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+        }),
+        nutritionLabelPhoto: createNutritionLabelPhotoReader({
           model: screenVisionModel,
           selectModel: async () => {
             const catalogue = await modelCatalogue.read();

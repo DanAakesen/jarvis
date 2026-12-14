@@ -8,6 +8,7 @@ import { HealthReadModel } from './health/read-model.js';
 import { createHealthModules } from './index.js';
 import { FridaLookupAdapter } from './nutrition/frida.js';
 import type { EstimateMealPhoto } from './nutrition/photo-estimate.js';
+import type { ReadNutritionLabelPhoto } from './nutrition/photo-label.js';
 import type { NutritionSuggestionSources } from './nutrition/suggestion-adapter.js';
 import { NutritionTargetsStore, type NutritionTargetsAccess } from './nutrition/targets-store.js';
 import { resolveHealthOwner } from './owner.js';
@@ -25,6 +26,7 @@ export interface HealthCompositionOptions {
   readonly gymVault?: HealthGymVault;
   readonly healthTextModel?: ApprovalModelPort;
   readonly mealPhotoEstimate?: EstimateMealPhoto;
+  readonly nutritionLabelPhoto?: ReadNutritionLabelPhoto;
 }
 
 const uuid = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/iu;
@@ -42,7 +44,8 @@ export function composeHealth(options: HealthCompositionOptions): BackendModule 
   const { pool } = options;
   const data = { ...createHealthData(pool, options.ownerObjectId, Date.now, new FridaLookupAdapter(),
     options.gymVault), ...(options.healthTextModel ? { healthTextModel: options.healthTextModel } : {}),
-    ...(options.mealPhotoEstimate ? { mealPhotoEstimate: options.mealPhotoEstimate } : {}) };
+    ...(options.mealPhotoEstimate ? { mealPhotoEstimate: options.mealPhotoEstimate } : {}),
+    ...(options.nutritionLabelPhoto ? { nutritionLabelPhoto: options.nutritionLabelPhoto } : {}) };
   // createHealthData applies this check to its own accessors; the two composed here get the same one.
   const owned = (request: FastifyRequest) => {
     if (resolveHealthOwner(request).toLowerCase() !== options.ownerObjectId.toLowerCase()) throw new AuthenticationDenied(403);

@@ -57,10 +57,11 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   }
 }
 
-/** One JPEG and a system prompt in, one JSON object answer out. The caller owns the prompt and validates the answer. */
+/** One image (JPEG/PNG/WebP) and a system prompt in, one JSON object answer out. The caller owns the prompt and validates the answer. */
 export interface ImageJsonModel {
   imageJson(input: {
     readonly image: Buffer;
+    readonly contentType?: 'image/jpeg' | 'image/png' | 'image/webp';
     readonly model: string;
     readonly reasoningEffort: string;
     readonly system: string;
@@ -243,8 +244,9 @@ export function createFoundryScreenVisionModel(
         };
       });
     },
-    async imageJson({ image, model, reasoningEffort, system, maxCompletionTokens, signal }) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(model) || !/^[a-z]{1,16}$/u.test(reasoningEffort) ||
+    async imageJson({ image, contentType = 'image/jpeg', model, reasoningEffort, system, maxCompletionTokens, signal }) {
+      if ((contentType !== 'image/jpeg' && contentType !== 'image/png' && contentType !== 'image/webp') ||
+          !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(model) || !/^[a-z]{1,16}$/u.test(reasoningEffort) ||
           !Number.isSafeInteger(maxCompletionTokens) || maxCompletionTokens < 1 || maxCompletionTokens > 8_192) {
         throw new Error('Invalid image model request');
       }
@@ -263,7 +265,7 @@ export function createFoundryScreenVisionModel(
             { role: 'system', content: system },
             { role: 'user', content: [{
               type: 'image_url',
-              image_url: { url: `data:image/jpeg;base64,${image.toString('base64')}`, detail: 'auto' },
+              image_url: { url: `data:${contentType};base64,${image.toString('base64')}`, detail: 'auto' },
             }] },
           ],
           response_format: { type: 'json_object' },

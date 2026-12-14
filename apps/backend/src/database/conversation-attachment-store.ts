@@ -258,7 +258,8 @@ export class ConversationAttachmentStore {
     return this.createReadUrl(blobName, signal);
   }
 
-  async readImageBytes(ownerObjectId: string, id: string): Promise<Buffer | null> {
+  async readImageBytes(ownerObjectId: string, id: string, signal?: AbortSignal): Promise<Buffer | null> {
+    signal?.throwIfAborted();
     if (!attachmentId(id) || !ownerId(ownerObjectId)) return null;
     const { recordset } = await databaseReadRequest(this.options.pool)
       .input('id', sql.VarChar(36), id)
@@ -268,11 +269,13 @@ export class ConversationAttachmentStore {
         WHERE id = @id AND owner_object_id = @owner AND message_id IS NOT NULL
           AND status = N'ready' AND content_type IN (N'image/png', N'image/jpeg', N'image/webp')
           AND expires_at > SYSUTCDATETIME();`);
+    signal?.throwIfAborted();
     const row = recordset[0];
     if (!row || row.blob_name !== `attachments/${id}` ||
         row.size_bytes < 1 || row.size_bytes > 10 * 1024 * 1024) return null;
+    const abortSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000);
     return this.options.container.getBlockBlobClient(row.blob_name)
-      .downloadToBuffer(0, row.size_bytes, { abortSignal: AbortSignal.timeout(30_000) });
+      .downloadToBuffer(0, row.size_bytes, { abortSignal });
   }
 
   async delete(ownerObjectId: string, id: string): Promise<boolean> {

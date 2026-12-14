@@ -10,11 +10,12 @@ import { dayKey } from '../../proactive/time.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { describesEstimate, exactLabelIntent, explicitFoodCommand, favoriteIntent, mealOccurrence, optionalIntent } from '../nutrition/intent.js';
 import { canonicalJson, prepareMeal, resolveNutrients, type FoodDefinition, type MealInput } from '../nutrition/model.js';
+import type { NutritionLabelPhotoFacts, PhotoLabelContentType, ReadNutritionLabelPhoto } from '../nutrition/photo-label.js';
 import type { NutritionStore } from '../nutrition/store.js';
 import { resolveHealthOwner } from '../owner.js';
 import { favoriteFingerprint, projectNutritionRecord } from '../records.js';
 import { activeHealthSession, currentHealthMessage } from './context.js';
-import { energyTextPattern, groundedLabelNutrients } from './food-label.js';
+import { energyTextPattern, groundedLabelNutrients, groundedPhotoLabelNutrients } from './food-label.js';
 import { readOwnerMessageById } from '../../core/owner-message.js';
 export function activeFoodSession(request: FastifyRequest, source: ConversationMessage, signal: AbortSignal, clock: number) {
   return activeHealthSession(request, source, signal, clock, true);
@@ -120,17 +121,21 @@ export async function proposeFoodEstimate(store: Pick<NutritionStore, 'stageEsti
 
 const grams = z.number().min(0).max(1000).nullable().optional();
 const basisSchema = z.object({
-  kind: z.enum(['total', 'per_100g', 'per_100ml', 'per_serving']),
+  kind: z.enum(['total', 'per_100g', 'per_100ml', 'per_amount', 'per_serving']),
+  basisQuantity: z.number().gt(0).max(10000).optional(),
+  basisUnit: z.enum(['g', 'kg', 'ml', 'cl', 'dl', 'l']).optional(),
   energy: z.number().min(0).max(50000),
   energyUnit: z.enum(['kcal', 'kj']).default('kcal'),
   proteinGrams: grams, carbohydratesGrams: grams, fatGrams: grams, fiberGrams: grams,
   consumedQuantity: z.number().gt(0).max(10000).optional(),
   consumedUnit: z.enum(['g', 'kg', 'ml', 'cl', 'dl', 'l', 'serving']).optional(),
+  itemCount: z.number().gt(0).max(100).optional(),
 }).strict();
 const labelSchema = z.object({
   mealName: z.string().trim().min(1).max(2000), energyKcal: z.number().min(0).max(10000),
   proteinGrams: grams, carbohydratesGrams: grams, fatGrams: grams, fiberGrams: grams,
   basis: basisSchema.optional(),
+  attachmentId: z.string().uuid().optional(),
 }).strict();
 const directFood = z.object({
   operation: z.enum(['log_exact', 'log_favorite']), label: labelSchema.optional(),
@@ -138,14 +143,146 @@ const directFood = z.object({
   favoriteName: z.string().trim().min(1).max(256).optional(),
 }).strict();
 
+const maxPhotoLabelCacheEntries = 64;
+const photoLabelCacheTtlMs = 15 * 60_000;
+const precedingPhotoWindowMs = 10 * 60_000;
+const eligibleLabelImageTypes = new Set<PhotoLabelContentType>(['image/jpeg', 'image/png', 'image/webp']);
+
+interface PhotoTarget {
+  readonly source: FoodSourceMessage;
+  readonly attachment: { readonly id: string; readonly contentType: PhotoLabelContentType };
+  readonly isPreceding: boolean;
+}
+
+function eligibleImages(source: FoodSourceMessage): { readonly id: string; readonly contentType: PhotoLabelContentType }[] {
+  const { fingerprint } = sourceAttachments(source);
+  return fingerprint
+    .filter((entry): entry is { id: string; contentType: PhotoLabelContentType; size: number } =>
+      eligibleLabelImageTypes.has(entry.contentType as PhotoLabelContentType))
+    .map(({ id, contentType }) => ({ id, contentType }));
+}
+
+async function resolveInteractivePhotoTarget(
+  request: FastifyRequest,
+  source: FoodSourceMessage,
+  attachmentId: string | undefined,
+  clock: number,
+): Promise<PhotoTarget | 'ambiguous' | undefined> {
+  const currentImages = eligibleImages(source);
+  if (attachmentId) {
+    const match = currentImages.find(entry => entry.id.toLowerCase() === attachmentId.toLowerCase());
+    if (match) return { source, attachment: match, isPreceding: false };
+  } else if (currentImages.length === 1) {
+    return { source, attachment: currentImages[0]!, isPreceding: false };
+  } else if (currentImages.length > 1) {
+    return 'ambiguous';
+  }
+
+  const history = await request.server.conversationStore?.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20 });
+  const prior = (history?.messages ?? [])
+    .filter(m => m.sessionId === source.sessionId && /^[1-9]\d{0,18}$/u.test(m.id) && BigInt(m.id) < BigInt(source.id))
+    .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? 1 : -1);
+
+  const isFresh = (m: ConversationMessage): boolean =>
+    m.at instanceof Date && Number.isFinite(m.at.getTime()) &&
+    m.at.getTime() <= source.at.getTime() && m.at.getTime() <= clock &&
+    source.at.getTime() - m.at.getTime() <= precedingPhotoWindowMs &&
+    clock - m.at.getTime() <= precedingPhotoWindowMs;
+
+  if (attachmentId) {
+    for (const candidate of prior) {
+      if (candidate.role !== 'dan' || !isFresh(candidate)) continue;
+      let images: { readonly id: string; readonly contentType: PhotoLabelContentType }[];
+      try { images = eligibleImages(candidate as FoodSourceMessage); } catch { continue; }
+      const match = images.find(entry => entry.id.toLowerCase() === attachmentId.toLowerCase());
+      if (match) return { source: candidate as FoodSourceMessage, attachment: match, isPreceding: true };
+    }
+    return undefined;
+  }
+
+  let latestIndex = -1;
+  let latestImages: { readonly id: string; readonly contentType: PhotoLabelContentType }[] = [];
+  for (let i = 0; i < prior.length; i += 1) {
+    const candidate = prior[i]!;
+    if (candidate.role !== 'dan' || !isFresh(candidate)) continue;
+    let images: { readonly id: string; readonly contentType: PhotoLabelContentType }[];
+    try { images = eligibleImages(candidate as FoodSourceMessage); } catch { continue; }
+    if (images.length > 0) {
+      latestIndex = i;
+      latestImages = images;
+      break;
+    }
+  }
+  if (latestIndex === -1) return undefined;
+  if (latestImages.length > 1) return 'ambiguous';
+
+  // Multiple consecutive owner photo messages with no assistant reply between them are ambiguous without attachmentId.
+  for (let i = latestIndex + 1; i < prior.length; i += 1) {
+    const older = prior[i]!;
+    if (older.role !== 'dan') break;
+    if (!isFresh(older)) break;
+    try {
+      if (eligibleImages(older as FoodSourceMessage).length > 0) return 'ambiguous';
+    } catch { break; }
+  }
+
+  return { source: prior[latestIndex] as FoodSourceMessage, attachment: latestImages[0]!, isPreceding: true };
+}
+
 export function isInteractivePiTurn(request: FastifyRequest): boolean {
   return isPiCall(request) && request.jarvisPi === 'turn';
 }
 
-export function healthFoodTool(nutrition: DirectNutrition, now: () => number = Date.now): JarvisTool {
+export function healthFoodTool(
+  nutrition: DirectNutrition,
+  now: () => number = Date.now,
+  readPhotoLabel?: ReadNutritionLabelPhoto,
+): JarvisTool {
+  const photoLabelCache = new Map<string, { readonly expiresAt: number; readonly label: NutritionLabelPhotoFacts | null }>();
+
+  async function readVerifiedPhotoLabel(
+    request: FastifyRequest,
+    owner: string,
+    attachment: { readonly id: string; readonly contentType: PhotoLabelContentType },
+    signal: AbortSignal,
+    clock: number,
+  ): Promise<NutritionLabelPhotoFacts | null> {
+    signal.throwIfAborted();
+    if (!readPhotoLabel || !request.server.conversationAttachments) return null;
+    const cacheKey = `${owner.toLowerCase()}:${attachment.id.toLowerCase()}`;
+    const cached = photoLabelCache.get(cacheKey);
+    if (cached && cached.expiresAt > clock) return cached.label;
+    if (cached) photoLabelCache.delete(cacheKey);
+
+    let bytes: Buffer | null;
+    try {
+      bytes = await request.server.conversationAttachments.readImageBytes(owner, attachment.id, signal);
+    } catch (error) {
+      if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+      return null;
+    }
+    if (!bytes || bytes.length === 0) return null;
+
+    try {
+      signal.throwIfAborted();
+      const { label } = await readPhotoLabel(bytes, attachment.contentType, signal);
+      if (photoLabelCache.size >= maxPhotoLabelCacheEntries) {
+        const oldest = photoLabelCache.keys().next().value;
+        if (oldest !== undefined) photoLabelCache.delete(oldest);
+      }
+      photoLabelCache.set(cacheKey, { expiresAt: clock + photoLabelCacheTtlMs, label });
+      return label;
+    } catch (error) {
+      if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+      return null;
+    } finally {
+      bytes.fill(0);
+    }
+  }
+
   return {
     name: 'health_food',
-    description: 'Log food immediately when Dan requests it and the nutrition and consumed portion are clear. Pass mealDate for the requested Copenhagen calendar day (YYYY-MM-DD) and occurredAt with an offset for a stated time. Resolve relative dates from his original request. For log_exact, pass label with the product name and totals for the portion eaten; when scaling from per-100g, per-100ml, per-serving or kJ figures stated by Dan, also pass label.basis with the stated basis values, consumedQuantity and consumedUnit. Omit unlisted nutrients. For a simple verbatim list, log_exact without label also works. For log_favorite, pass the saved favoriteName without date words. If the portion, photo or a required value needs estimating, use health_food_review log_estimate and wait for Dan to agree. A nutrition question alone calls for an answer.',
+    description: 'Log food immediately when Dan requests it and the nutrition and consumed portion are clear. Pass mealDate for the requested Copenhagen calendar day (YYYY-MM-DD) and occurredAt with an offset for a stated time. Resolve relative dates from his original request. For log_exact, pass label with the product name and totals for the portion eaten; when scaling from per-100g, per-100ml, per-amount (basisQuantity + basisUnit), per-serving or kJ figures from Dan or a printed product-label photo, also pass label.basis with the single source column values, consumedQuantity, consumedUnit (and itemCount when multiple equal items are weighed). Pass label.attachmentId to pick a specific photo when multiple photos exist. Omit unlisted nutrients. For a simple verbatim list, log_exact without label also works. For log_favorite, pass the saved favoriteName without date words. If the portion, photo or a required value needs estimating, use health_food_review log_estimate and wait for Dan to agree. A nutrition question alone calls for an answer.',
     inputSchema: inlineJsonValueSchema(z.toJSONSchema(directFood, { target: 'draft-7', io: 'input', override: ({ zodSchema, jsonSchema }) => {
       if (zodSchema !== grams.unwrap()) return;
       delete jsonSchema.anyOf;
@@ -167,7 +304,8 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
       const store = nutrition(request);
       const existing = await store.intake(key, signal);
       if (existing) return foodReceipt(existing, key, sourceFingerprint, input.operation);
-      const session = await activeFoodSession(request, source, signal, now());
+      const clock = now();
+      const session = await activeFoodSession(request, source, signal, clock);
       if (interactivePi && !source.text.trim() && !hasPhoto) throw foodRequestRefusal();
       const commandFood = explicitFoodCommand(source.text);
       const occurredAt = mealOccurrence(source.text, source.at, input.mealDate, input.occurredAt);
@@ -190,9 +328,10 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
       }
       let exact: FoodDefinition | undefined;
       let photoSource = !interactivePi && hasPhoto ? source : undefined;
+      let photoAttachmentId: string | undefined;
       if (input.label) {
         if (input.operation !== 'log_exact') throw new ToolRefusal('Use log_exact for a product label.');
-        const { mealName, basis, ...nutrients } = input.label;
+        const { mealName, basis, attachmentId, ...nutrients } = input.label;
         const needsEstimate = {
           status: 'needs_estimate',
           intakeLogged: false,
@@ -218,16 +357,24 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
             if (pointsToPhoto || previousLabelVerified) photoSource = previousPhoto;
           }
         }
-        const stated = !photoSource && !basis && commandFood ? optionalIntent(exactLabelIntent, source.text) : null;
+        const stated = !photoSource && !basis && !attachmentId && commandFood ? optionalIntent(exactLabelIntent, source.text) : null;
         const verifiedLabel = stated !== null && stated.mealName.toLowerCase() === mealName.toLowerCase() &&
           Object.entries(nutrients).every(([key, value]) => value == null || stated[key as keyof typeof nutrients] === value);
         if (interactivePi) {
           signal.throwIfAborted();
-          // Interactive PI only commits exact totals grounded in owner-stated values. Conversation attachments currently store
-          // generic screen-summary prose rather than structured verified nutrition-label extraction, so photo-only turns fail
-          // closed to the non-committing estimate proposal and owner confirmation flow.
           if (describesEstimate(source.text)) return needsEstimate;
-          if (!verifiedLabel && !groundedLabelNutrients(source.text, nutrients, basis)) {
+          const photoTarget = await resolveInteractivePhotoTarget(request, source, attachmentId, clock);
+          const textGrounded = verifiedLabel || (!attachmentId && groundedLabelNutrients(source.text, nutrients, basis));
+          let photoGrounded = false;
+          if (photoTarget && photoTarget !== 'ambiguous' && (!photoTarget.isPreceding || !textGrounded)) {
+            const facts = await readVerifiedPhotoLabel(request, owner, photoTarget.attachment, signal, clock);
+            if (facts && groundedPhotoLabelNutrients(facts, source.text, mealName, nutrients, basis, photoTarget.isPreceding)) {
+              photoGrounded = true;
+              photoSource = photoTarget.source;
+              photoAttachmentId = photoTarget.attachment.id;
+            }
+          }
+          if (!photoGrounded && !textGrounded) {
             return needsEstimate;
           }
         } else if (!previousLabelVerified && (!commandFood || describesEstimate(source.text) || !photoSource && !verifiedLabel)) {
@@ -244,7 +391,7 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
             throw foodRequestRefusal();
           }
         }
-        if (stated && verifiedLabel) exact = stated;
+        if (stated && verifiedLabel && !photoSource) exact = stated;
         else {
           const { values, confidence, provenance } = resolveNutrients(nutrients, null, photoSource ? 'photo-label' : 'user-exact');
           exact = { mealName, mealType: null, components: [], ...values, confidence, provenance };
@@ -288,7 +435,7 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
         ...definition, id: digest, idempotencyKey: key,
         occurredAt,
         captureMethod: photoSource ? session.channel === 'voice' ? 'mixed' : 'photo' : session.channel === 'voice' ? 'voice' : 'text',
-        provenance: { ...definition.provenance, jarvisIntake: { sourceMessageId: source.id, sourceFingerprint, operation: input.operation, ...(photoSource ? { labelSourceMessageId: photoSource.id } : {}), ...(favorite ? { favoriteId: favorite.id } : {}) } },
+        provenance: { ...definition.provenance, jarvisIntake: { sourceMessageId: source.id, sourceFingerprint, operation: input.operation, ...(photoSource ? { labelSourceMessageId: photoSource.id } : {}), ...(photoAttachmentId ? { labelAttachmentId: photoAttachmentId } : {}), ...(favorite ? { favoriteId: favorite.id } : {}) } },
       }, source.at.toISOString());
       if (intake.confidence !== 'accurate') return proposeFoodEstimate(store, source, intake, signal);
       let committed: Record<string, unknown>;

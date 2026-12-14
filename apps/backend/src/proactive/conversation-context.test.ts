@@ -1,8 +1,30 @@
 import { describe, expect, it } from 'vitest';
-import { createProactiveConversationContext } from './conversation-context.js';
+import { createProactiveConversationContext, findingMaterial, type ConversationSelection } from './conversation-context.js';
+import type { Item } from './types.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
+const findingA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const findingB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const now = new Date('2026-11-20T10:00:00.000Z');
+
+function makeFinding(id: string, title: string): Item {
+  return {
+    id,
+    kind: 'finding',
+    category: 'deadline',
+    urgency: 'normal',
+    title,
+    body: `${title} body`,
+    dueAt: null,
+    dedupeKey: id,
+    evidence: [],
+    state: 'new',
+    snoozedUntil: null,
+    feedback: null,
+    createdAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+  };
+}
 
 describe('proactive conversation context', () => {
   it('gives Chat and Voice the exact outgoing suggestion, evidence and follow-up IDs', async () => {
@@ -53,5 +75,48 @@ describe('proactive conversation context', () => {
     );
     await expect(context.read('22222222-2222-4222-8222-222222222222')).resolves.toBeUndefined();
     await expect(context.read(owner)).resolves.toBeUndefined();
+  });
+
+  it('tracks open-time and first-render finding material across mutations, restarts, supersession, expiry, and cross-owner reads', async () => {
+    let clock = new Date(now.getTime());
+    let storedSelection: ConversationSelection | undefined;
+    const itemA = makeFinding(findingA, 'Renew passport');
+    const itemB = makeFinding(findingB, 'Flight check-in');
+    const items = new Map<string, Item>([[findingA, itemA], [findingB, itemB]]);
+    const selections = {
+      async read() { return storedSelection; },
+      async select(sel: ConversationSelection) { storedSelection = sel; return true; },
+    };
+
+    const ctx = createProactiveConversationContext(owner, { async get(id) { return items.get(id); } }, selections, undefined, () => clock);
+    expect(await ctx.select(owner, findingA)).toBe(true);
+    const initialMaterial = findingMaterial(itemA);
+    expect(await ctx.openedFinding?.(owner)).toMatchObject({ itemId: findingA, material: initialMaterial });
+    expect(await ctx.openedFinding?.('22222222-2222-4222-8222-222222222222')).toBeUndefined();
+
+    // Mutating the finding after select must NOT overwrite the open-time material even after read().
+    items.set(findingA, { ...itemA, title: 'Renew passport urgently', urgency: 'high' });
+    await ctx.read(owner);
+    expect(await ctx.openedFinding?.(owner)).toMatchObject({ itemId: findingA, material: initialMaterial });
+
+    // After a process restart (new context with persisted selection), unseen selection fails closed until first live-turn read().
+    const restarted = createProactiveConversationContext(owner, { async get(id) { return items.get(id); } }, selections, undefined, () => clock);
+    expect(await restarted.openedFinding?.(owner)).toBeUndefined();
+    await restarted.read(owner);
+    const renderedMaterial = findingMaterial(items.get(findingA)!);
+    expect(await restarted.openedFinding?.(owner)).toMatchObject({ itemId: findingA, material: renderedMaterial });
+    // Subsequent mutation + reread on the same selection does not overwrite the earlier rendered snapshot.
+    items.set(findingA, { ...itemA, title: 'Renew passport today', urgency: 'high' });
+    await restarted.read(owner);
+    expect(await restarted.openedFinding?.(owner)).toMatchObject({ itemId: findingA, material: renderedMaterial });
+
+    // Superseding with finding B replaces the active selection.
+    clock = new Date(clock.getTime() + 60_000);
+    expect(await restarted.select(owner, findingB)).toBe(true);
+    expect(await restarted.openedFinding?.(owner)).toMatchObject({ itemId: findingB, material: findingMaterial(itemB) });
+
+    // Expiring past 24 hours clears the active opened finding.
+    clock = new Date(clock.getTime() + 24 * 60 * 60_000 + 1);
+    expect(await restarted.openedFinding?.(owner)).toBeUndefined();
   });
 });
