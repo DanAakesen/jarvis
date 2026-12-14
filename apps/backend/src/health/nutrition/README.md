@@ -24,18 +24,21 @@ retain the `daily` namespace.
   above the kcal); anything else is `could_not_estimate`. One estimate runs at a time. The spend
   is recorded under the vision role in Usage, outside the Proactive budget, and the
   `health.meal_estimate` log line holds only the outcome, model and token counts.
-- Chat and Voice save clear labels from photos, text and saved favourites directly
+- Chat and Voice save clear labels from owner-stated exact numbers and saved favourites directly
   on the requested Copenhagen calendar day. On direct interactive owner PI Chat and
   Voice turns, PI handles the conversational request once without a second language-interpretation
-  model for saved favourites, exact labels backed by a current owner photo, an evidence-bound
-  fresh preceding owner photo (within 10 minutes, substantiated by the photo's cached vision
-  description or Jarvis's readout rather than an unrelated recent photo), or deterministically
-  grounded owner text/voice quantities (verbatim totals, kJ-to-kcal conversion, per-serving
-  multiplication and per-100g/ml scaling under one consistent scale factor), as well as staging
-  a non-committing estimate; ungrounded, stale-photo, wrong-arithmetic or uncertain figures
-  route to the estimate proposal path without a second intent model, and saving an estimate
-  (`confirm_estimate`) still requires owner confirmation against the actual proposal. Relative dates use the
-  original request.
+  model for saved favourites, exact labels backed by deterministically grounded owner text/voice
+  quantities (verbatim totals, kJ-to-kcal conversion, and explicit structured `label.basis`
+  validation for `total`, `per_serving`, `per_100g`, and `per_100ml` under one consistent unit
+  dimension and scale factor), and staging a non-committing estimate. Because `conversation_attachments`
+  stores only generic screen-summary prose rather than structured verified label extraction,
+  photo-only turns (current or prior photos) and Jarvis reply prose never bypass exact validation
+  on interactive PI — they route to the estimate proposal path without a second intent model,
+  while owner-stated exact numbers still stand on their own (`user-exact`). Unclear `log_exact`
+  calls without `label` return structured `needs_label_or_estimate`, and saving an estimate
+  (`confirm_estimate`) still requires owner confirmation against the actual proposal. Relative dates
+  use the original request, and `log_estimate` returns `mealDate`/`occurredAt` so revisions across
+  midnight carry forward the proposal's date explicitly without matching repeated meals by name.
   A day or clock time stated at the end of a simple log command takes precedence over the tool’s proposed occurrence.
   Estimates show the assumed portion, nutrients and date. Dan can approve in his own
   words, revise the portion or decline. Chat and Voice can recover an estimate shown

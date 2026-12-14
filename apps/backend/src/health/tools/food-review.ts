@@ -39,7 +39,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
   offerModel?: ApprovalModelPort): JarvisTool {
   return {
     name: 'health_food_review',
-    description: 'Estimate food from text, voice or photos with log_estimate, confirm a pending estimate, or edit and delete logged meals. For edits or deletions, find the row using health_nutrition_history get_nutrition_history or its recent receipt. Supply mealName plus estimated calories/macros or referenceComponents. Use food.mealDate for any requested Copenhagen day and food.occurredAt for a stated time. Show the assumed portion, nutrients and date, ask whether to save, and wait. When Dan agrees in his own words to an estimate already shown, even in plain chat, call confirm_estimate immediately. He can set the meal, day or time in the same reply. Use confirm_estimate for a decline too. If he changes the portion, show a revised estimate and wait again. Report a save only on a committed receipt. For nutrition questions, answer without logging. Clear labels and saved favourites go directly through health_food. To correct or remove a logged meal, use the matching non-deleted row idempotency_key and revision as idempotencyKey and expectedRevision. For correct pass only requested changes. If several meals match, ask which one.',
+    description: 'Estimate food from text, voice or photos with log_estimate, confirm a pending estimate, or edit and delete logged meals. For edits or deletions, find the row using health_nutrition_history get_nutrition_history or its recent receipt. Supply mealName plus estimated calories/macros or referenceComponents. Use food.mealDate for any requested Copenhagen day and food.occurredAt for a stated time. When revising a pending estimate, carry forward its food.mealDate or food.occurredAt unless Dan changes the day or time. Show the assumed portion, nutrients and date, ask whether to save, and wait. When Dan agrees in his own words to an estimate already shown, even in plain chat, call confirm_estimate immediately. He can set the meal, day or time in the same reply. Use confirm_estimate for a decline too. If he changes the portion, show a revised estimate and wait again. Report a save only on a committed receipt. For nutrition questions, answer without logging. Clear labels and saved favourites go directly through health_food. To correct or remove a logged meal, use the matching non-deleted row idempotency_key and revision as idempotencyKey and expectedRevision. For correct pass only requested changes. If several meals match, ask which one.',
     inputSchema: foodReviewInputSchema,
     bodyLimit: 96 * 1024,
     sensitive: true,
@@ -227,19 +227,14 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       let previousOccurrence = revisedOccurrence;
       if (change.operation === 'log_estimate') {
         if (interactivePi && !source.text.trim() && !identity.hasPhoto) throw foodRequestRefusal();
-        const command = explicitFoodCommand(source.text);
-        const prior = await store.pendingEstimate(source.sessionId, source.id, signal, true);
-        const candidate = (previous?: string) => {
-          const occurredAt = mealOccurrence(source.text, source.at, change.food.mealDate, change.food.occurredAt, previous);
-          return { operation: 'log_estimate', mealName: change.food.mealName, mealDate: dayKey(new Date(occurredAt)),
-            occurredAt, ownerPhoto: identity.hasPhoto };
-        };
-        if (interactivePi) {
-          if (!previousOccurrence && prior && prior.decision !== 'approve' && BigInt(prior.messageId) < BigInt(source.id) &&
-              prior.meal.mealName.trim().toLowerCase() === change.food.mealName.trim().toLowerCase()) {
-            previousOccurrence = prior.meal.occurredAt;
-          }
-        } else {
+        if (!interactivePi) {
+          const command = explicitFoodCommand(source.text);
+          const prior = await store.pendingEstimate(source.sessionId, source.id, signal, true);
+          const candidate = (previous?: string) => {
+            const occurredAt = mealOccurrence(source.text, source.at, change.food.mealDate, change.food.occurredAt, previous);
+            return { operation: 'log_estimate', mealName: change.food.mealName, mealDate: dayKey(new Date(occurredAt)),
+              occurredAt, ownerPhoto: identity.hasPhoto };
+          };
           if (foodRequest !== 'new' && !previousOccurrence && prior && prior.decision !== 'approve' && BigInt(prior.messageId) < BigInt(source.id)) {
             const revision = await ownerRequestedFood(request, source, { ...candidate(prior.meal.occurredAt),
               verify: 'Only approve a request to revise this pending estimate. A new meal is a separate request.',

@@ -14,7 +14,7 @@ import type { NutritionStore } from '../nutrition/store.js';
 import { resolveHealthOwner } from '../owner.js';
 import { favoriteFingerprint, projectNutritionRecord } from '../records.js';
 import { activeHealthSession, currentHealthMessage } from './context.js';
-import { energyTextPattern, groundedLabelNutrients, photoEvidenceSubstantiatesLabel } from './food-label.js';
+import { energyTextPattern, groundedLabelNutrients } from './food-label.js';
 import { readOwnerMessageById } from '../../core/owner-message.js';
 export function activeFoodSession(request: FastifyRequest, source: ConversationMessage, signal: AbortSignal, clock: number) {
   return activeHealthSession(request, source, signal, clock, true);
@@ -113,14 +113,24 @@ export function foodReceipt(row: Record<string, unknown>, key: string, sourceFin
 
 export async function proposeFoodEstimate(store: Pick<NutritionStore, 'stageEstimate'>, source: ConversationMessage, meal: MealInput, signal: AbortSignal) {
   const draft = await store.stageEstimate(source.sessionId, source.id, meal, signal);
-  return { status: 'awaiting_confirmation', intakeLogged: false, mealName: draft.mealName, components: draft.components,
+  return { status: 'awaiting_confirmation', intakeLogged: false, mealName: draft.mealName,
+    mealDate: draft.mealDate, occurredAt: draft.occurredAt, components: draft.components,
     presentation: `Estimated ${draft.mealName} · ${draft.mealDate}\n${nutritionSummary(draft)}\nSave this estimate?` };
 }
 
 const grams = z.number().min(0).max(1000).nullable().optional();
+const basisSchema = z.object({
+  kind: z.enum(['total', 'per_100g', 'per_100ml', 'per_serving']),
+  energy: z.number().min(0).max(50000),
+  energyUnit: z.enum(['kcal', 'kj']).default('kcal'),
+  proteinGrams: grams, carbohydratesGrams: grams, fatGrams: grams, fiberGrams: grams,
+  consumedQuantity: z.number().gt(0).max(10000).optional(),
+  consumedUnit: z.enum(['g', 'kg', 'ml', 'cl', 'dl', 'l', 'serving']).optional(),
+}).strict();
 const labelSchema = z.object({
   mealName: z.string().trim().min(1).max(2000), energyKcal: z.number().min(0).max(10000),
   proteinGrams: grams, carbohydratesGrams: grams, fatGrams: grams, fiberGrams: grams,
+  basis: basisSchema.optional(),
 }).strict();
 const directFood = z.object({
   operation: z.enum(['log_exact', 'log_favorite']), label: labelSchema.optional(),
@@ -135,7 +145,7 @@ export function isInteractivePiTurn(request: FastifyRequest): boolean {
 export function healthFoodTool(nutrition: DirectNutrition, now: () => number = Date.now): JarvisTool {
   return {
     name: 'health_food',
-    description: 'Log food immediately when Dan requests it and the nutrition and consumed portion are clear. Pass mealDate for the requested Copenhagen calendar day (YYYY-MM-DD) and occurredAt with an offset for a stated time. Resolve relative dates from his original request. For log_exact, read all package photos together and pass label with the product name and totals for the portion eaten. Front and back show one product. Omit unlisted nutrients. For clear text or voice quantities, pass label or use log_exact alone for a simple list. For log_favorite, pass the saved favoriteName without date words. If the portion or a required value needs estimating, use health_food_review log_estimate and wait for Dan to agree. A nutrition question alone calls for an answer.',
+    description: 'Log food immediately when Dan requests it and the nutrition and consumed portion are clear. Pass mealDate for the requested Copenhagen calendar day (YYYY-MM-DD) and occurredAt with an offset for a stated time. Resolve relative dates from his original request. For log_exact, pass label with the product name and totals for the portion eaten; when scaling from per-100g, per-100ml, per-serving or kJ figures stated by Dan, also pass label.basis with the stated basis values, consumedQuantity and consumedUnit. Omit unlisted nutrients. For a simple verbatim list, log_exact without label also works. For log_favorite, pass the saved favoriteName without date words. If the portion, photo or a required value needs estimating, use health_food_review log_estimate and wait for Dan to agree. A nutrition question alone calls for an answer.',
     inputSchema: inlineJsonValueSchema(z.toJSONSchema(directFood, { target: 'draft-7', io: 'input', override: ({ zodSchema, jsonSchema }) => {
       if (zodSchema !== grams.unwrap()) return;
       delete jsonSchema.anyOf;
@@ -179,26 +189,10 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
             !await ownerRequestedFood(request, source, { ...candidate, favoriteName: name }, signal)) throw foodRequestRefusal();
       }
       let exact: FoodDefinition | undefined;
-      let photoSource = hasPhoto ? source : undefined;
+      let photoSource = !interactivePi && hasPhoto ? source : undefined;
       if (input.label) {
         if (input.operation !== 'log_exact') throw new ToolRefusal('Use log_exact for a product label.');
-        let previousPhoto: FoodSourceMessage | undefined;
-        let photoJarvisReplies: string[] = [];
-        if (!photoSource && !energyTextPattern.test(source.text)) {
-          const history = await request.server.conversationStore?.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20 });
-          const prior = (history?.messages ?? [])
-            .filter(m => m.sessionId === source.sessionId && /^[1-9]\d{0,18}$/u.test(m.id) && BigInt(m.id) < BigInt(source.id))
-            .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
-          const previous = [...prior].reverse().find(m => m.role === 'dan');
-          if (previous && sourceAttachments(previous).hasPhoto) {
-            previousPhoto = previous;
-            photoJarvisReplies = prior
-              .filter(m => m.role === 'jarvis' && BigInt(m.id) > BigInt(previous.id))
-              .map(m => m.text.trim())
-              .filter(Boolean);
-          }
-        }
-        const { mealName, ...nutrients } = input.label;
+        const { mealName, basis, ...nutrients } = input.label;
         const needsEstimate = {
           status: 'needs_estimate',
           intakeLogged: false,
@@ -206,41 +200,17 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
           next: 'Estimate the requested portion with health_food_review log_estimate for the requested meal date, then ask Dan to confirm.',
         };
         let previousLabelVerified = false;
-        if (previousPhoto) {
-          const pointsToPhoto = Boolean(commandFood && /^(?:this|that|it|det|den)(?:\s+(?:please|tak))?$/iu.test(commandFood));
-          if (interactivePi) {
-            const freshPhoto = source.at.getTime() - previousPhoto.at.getTime() <= 600_000;
-            if (freshPhoto && !describesEstimate(source.text) && !describesEstimate(previousPhoto.text)) {
-              const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
-              const imageAttachments = (previousPhoto.attachments ?? []).filter(att => imageTypes.has(att.contentType));
-              const attachmentStore = request.server.conversationAttachments;
-              const attachmentDescriptions: string[] = [];
-              if (attachmentStore && imageAttachments.length > 0) {
-                for (const att of imageAttachments) {
-                  const stored = await attachmentStore.read(owner, att.id);
-                  if (stored?.status === 'ready' && stored.content.trim()) {
-                    attachmentDescriptions.push(stored.content.trim());
-                  }
-                }
-              }
-              const hasServerEvidence = attachmentDescriptions.length > 0 || photoJarvisReplies.length > 0;
-              if (hasServerEvidence) {
-                if (photoEvidenceSubstantiatesLabel({
-                  mealName,
-                  nutrients,
-                  sourceText: source.text,
-                  photoCaption: previousPhoto.text.trim(),
-                  attachmentNames: imageAttachments.map(att => att.name),
-                  attachmentDescriptions,
-                  jarvisReplies: photoJarvisReplies,
-                })) {
-                  photoSource = previousPhoto;
-                }
-              } else if (!attachmentStore && pointsToPhoto) {
-                photoSource = previousPhoto;
-              }
-            }
-          } else {
+        if (!interactivePi) {
+          let previousPhoto: FoodSourceMessage | undefined;
+          if (!photoSource && !energyTextPattern.test(source.text)) {
+            const history = await request.server.conversationStore?.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20 });
+            const previous = (history?.messages ?? [])
+              .filter(m => m.role === 'dan' && m.sessionId === source.sessionId && /^[1-9]\d{0,18}$/u.test(m.id) && BigInt(m.id) < BigInt(source.id))
+              .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? 1 : -1)[0];
+            if (previous && sourceAttachments(previous).hasPhoto) previousPhoto = previous;
+          }
+          if (previousPhoto) {
+            const pointsToPhoto = Boolean(commandFood && /^(?:this|that|it|det|den)(?:\s+(?:please|tak))?$/iu.test(commandFood));
             previousLabelVerified = !pointsToPhoto && await ownerRequestedFood(request, source, {
               ...candidate, label: input.label, previousOwnerPhoto: { caption: previousPhoto.text.slice(0, 2000), messageId: previousPhoto.id },
               verify: 'The owner asks to log the known portion of the product in this preceding photo.',
@@ -248,12 +218,16 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
             if (pointsToPhoto || previousLabelVerified) photoSource = previousPhoto;
           }
         }
-        const stated = !photoSource && commandFood ? optionalIntent(exactLabelIntent, source.text) : null;
+        const stated = !photoSource && !basis && commandFood ? optionalIntent(exactLabelIntent, source.text) : null;
         const verifiedLabel = stated !== null && stated.mealName.toLowerCase() === mealName.toLowerCase() &&
           Object.entries(nutrients).every(([key, value]) => value == null || stated[key as keyof typeof nutrients] === value);
         if (interactivePi) {
+          signal.throwIfAborted();
+          // Interactive PI only commits exact totals grounded in owner-stated values. Conversation attachments currently store
+          // generic screen-summary prose rather than structured verified nutrition-label extraction, so photo-only turns fail
+          // closed to the non-committing estimate proposal and owner confirmation flow.
           if (describesEstimate(source.text)) return needsEstimate;
-          if (!photoSource && !verifiedLabel && !groundedLabelNutrients(source.text, nutrients)) {
+          if (!verifiedLabel && !groundedLabelNutrients(source.text, nutrients, basis)) {
             return needsEstimate;
           }
         } else if (!previousLabelVerified && (!commandFood || describesEstimate(source.text) || !photoSource && !verifiedLabel)) {
@@ -276,7 +250,7 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
           exact = { mealName, mealType: null, components: [], ...values, confidence, provenance };
         }
       } else if (input.operation === 'log_exact') {
-        if (!commandFood && (interactivePi || !await ownerRequestedFood(request, source, candidate, signal))) throw foodRequestRefusal();
+        if (!interactivePi && !commandFood && !await ownerRequestedFood(request, source, candidate, signal)) throw foodRequestRefusal();
         try { exact = exactLabelIntent(source.text); }
         catch (error) {
           if (!(error instanceof ToolRefusal)) throw error;

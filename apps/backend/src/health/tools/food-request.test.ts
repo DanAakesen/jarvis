@@ -182,6 +182,7 @@ function piTurn(
     approvalModel?: ApprovalModelPort;
     offerModel?: ApprovalModelPort;
     attachmentDescriptions?: Readonly<Record<string, { status: 'uploaded' | 'ready' | 'failed'; content: string }>>;
+    attachmentReadError?: Error;
   } = {},
 ) {
   let submitted = new Date('2026-12-01T22:58:00Z');
@@ -217,9 +218,10 @@ function piTurn(
         getSession: async () => ({ id: '4', channel, endedAt: options.endedAt ?? null }),
         getDanMessagesAfter: async () => [],
       },
-      ...(options.attachmentDescriptions ? {
+      ...(options.attachmentDescriptions || options.attachmentReadError ? {
         conversationAttachments: {
           read: async (requestedOwner: string, attachmentId: string) => {
+            if (options.attachmentReadError) throw options.attachmentReadError;
             if (requestedOwner !== owner) return null;
             const entry = options.attachmentDescriptions?.[attachmentId];
             if (!entry) return null;
@@ -291,56 +293,121 @@ describe('interactive owner PI ordinary food actions without second-model re-int
     expect(publish).not.toHaveBeenCalled();
   });
 
-  it('logs genuine exact labels from a current photo, evidence-bound preceding photo follow-ups, and verbatim Danish/English text without a second model', async () => {
-    const photo = [{ id: '33333333-3333-4333-8333-333333333332', name: 'skyr.jpg', contentType: 'image/jpeg', size: 1200 }];
-    const photoSession = piTurn('chat', 'Put this skyr in for breakfast', { attachments: photo });
-    expect(await photoSession.direct.execute({
+  it('fails closed on unverified current or preceding photos, Jarvis replies, generic vision prose, and attachment errors, while keeping owner-stated exact numbers working', async () => {
+    const skyrPhoto = [{ id: '33333333-3333-4333-8333-333333333332', name: 'skyr.jpg', contentType: 'image/jpeg', size: 1200 }];
+    const platePhoto = [{ id: '33333333-3333-4333-8333-333333333334', name: 'plate.jpg', contentType: 'image/jpeg', size: 1200 }];
+    const receiptPhoto = [{ id: '33333333-3333-4333-8333-333333333335', name: 'receipt.jpg', contentType: 'image/jpeg', size: 1200 }];
+
+    // Current photo alone (no owner-stated exact numbers) cannot bypass exact validation.
+    const currentPhotoOnly = piTurn('chat', 'Put this skyr in for breakfast', { attachments: skyrPhoto });
+    expect(await currentPhotoOnly.direct.execute({
       operation: 'log_exact',
       label: { mealName: 'Skyr', energyKcal: 130, proteinGrams: 18 },
-    }, photoSession.request, signal)).toMatchObject({
-      status: 'committed',
-      record: { meal_name: 'Skyr', energy_kcal: 130, protein_grams: 18, capture_method: 'photo' },
-    });
-    expect(photoSession.approvalModel).not.toHaveBeenCalled();
+    }, currentPhotoOnly.request, signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(currentPhotoOnly.approvalModel).not.toHaveBeenCalled();
+    expect(currentPhotoOnly.publish).not.toHaveBeenCalled();
 
-    const followUp = piTurn('chat', 'What is in this?', { attachments: photo });
-    followUp.next('That skyr has 130 kcal and 18 g protein.', 'jarvis', 1);
-    const daFollowUp = followUp.next('Fint, skriv den ind til morgenmad', 'dan', 2);
-    expect(await followUp.direct.execute({
+    // Jarvis reply ("around 520 kcal") on a plate photo followed by "Log it" is NEVER ground truth.
+    const jarvisEstimateReply = piTurn('chat', 'What is on my plate?', { attachments: platePhoto });
+    jarvisEstimateReply.next('That looks like around 520 kcal and 32 g protein.', 'jarvis', 1);
+    expect(await jarvisEstimateReply.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Pasta plate', energyKcal: 520, proteinGrams: 32 },
+    }, jarvisEstimateReply.next('Log it', 'dan', 2), signal))
+      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(jarvisEstimateReply.approvalModel).not.toHaveBeenCalled();
+
+    // Generic screen-summary attachment prose is not verified structured label extraction.
+    const genericProse = piTurn('chat', 'What is in this?', {
+      attachments: skyrPhoto,
+      attachmentDescriptions: {
+        [skyrPhoto[0]!.id]: { status: 'ready', content: 'Arla Skyr: 130 kcal, 18 g protein.' },
+      },
+    });
+    genericProse.next('That skyr has 130 kcal and 18 g protein.', 'jarvis', 1);
+    expect(await genericProse.direct.execute({
       operation: 'log_exact',
       label: { mealName: 'Skyr', energyKcal: 130, proteinGrams: 18 },
-    }, daFollowUp, signal)).toMatchObject({
-      status: 'committed',
-      record: { meal_name: 'Skyr', energy_kcal: 130, protein_grams: 18, capture_method: 'photo' },
-    });
-    expect(followUp.approvalModel).not.toHaveBeenCalled();
+    }, genericProse.next('Fint, skriv den ind til morgenmad', 'dan', 2), signal))
+      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(genericProse.approvalModel).not.toHaveBeenCalled();
 
-    // Preserves bare "Log that" referencing a fresh photo even without cached attachment text or a Jarvis reply.
-    const bareDeictic = piTurn('chat', 'What is in this?', { attachments: photo });
+    // Missing attachment store + "Log that" escape is removed.
+    const bareDeictic = piTurn('chat', 'What is in this?', { attachments: skyrPhoto });
     expect(await bareDeictic.direct.execute({
       operation: 'log_exact',
       label: { mealName: 'Skyr', energyKcal: 130, proteinGrams: 18 },
-    }, bareDeictic.next('Log that', 'dan', 2), signal)).toMatchObject({
-      status: 'committed',
-      record: { meal_name: 'Skyr', energy_kcal: 130, protein_grams: 18, capture_method: 'photo' },
-    });
+    }, bareDeictic.next('Log that', 'dan', 2), signal))
+      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
     expect(bareDeictic.approvalModel).not.toHaveBeenCalled();
 
-    // Binds cached attachment vision description for per-100g scaling on a follow-up specifying consumed weight.
-    const visionPhoto = piTurn('chat', 'Check this label', {
-      attachments: photo,
-      attachmentDescriptions: {
-        [photo[0]!.id]: { status: 'ready', content: 'Arla Skyr. Per 100 g: 65 kcal, 11 g protein.' },
-      },
+    // Receipt photo, unrelated food with coincidental calories, and stale/future photos all fail closed.
+    const receipt = piTurn('chat', 'Save this receipt', {
+      attachments: receiptPhoto,
+      attachmentDescriptions: { [receiptPhoto[0]!.id]: { status: 'ready', content: 'Netto receipt 87.50 DKK.' } },
     });
-    expect(await visionPhoto.direct.execute({
+    expect(await receipt.direct.execute({
       operation: 'log_exact',
-      label: { mealName: 'Skyr', energyKcal: 130, proteinGrams: 22 },
-    }, visionPhoto.next('I ate 200 g of that', 'dan', 2), signal)).toMatchObject({
-      status: 'committed',
-      record: { meal_name: 'Skyr', energy_kcal: 130, protein_grams: 22, capture_method: 'photo' },
+      label: { mealName: 'Sandwich', energyKcal: 500 },
+    }, receipt.next('Log that', 'dan', 2), signal))
+      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+
+    const coincidental = piTurn('chat', 'What is in this?', {
+      attachments: skyrPhoto,
+      attachmentDescriptions: { [skyrPhoto[0]!.id]: { status: 'ready', content: 'Arla Skyr: 130 kcal, 18 g protein.' } },
     });
-    expect(visionPhoto.approvalModel).not.toHaveBeenCalled();
+    expect(await coincidental.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Banana', energyKcal: 130 },
+    }, coincidental.next('I had a banana for a snack', 'dan', 2), signal))
+      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+
+    const stale = piTurn('chat', 'What is in this?', {
+      attachments: skyrPhoto,
+      attachmentDescriptions: { [skyrPhoto[0]!.id]: { status: 'ready', content: 'Arla Skyr: 130 kcal, 18 g protein.' } },
+    });
+    expect(await stale.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Skyr', energyKcal: 130, proteinGrams: 18 },
+    }, stale.next('Log that', 'dan', 11), signal))
+      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+
+    // Throwing attachment store and future-timestamped prior photo both fail closed cleanly.
+    const throwingStore = piTurn('chat', 'What is in this?', {
+      attachments: skyrPhoto,
+      attachmentReadError: new Error('blob store unavailable'),
+    });
+    expect(await throwingStore.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Skyr', energyKcal: 130 },
+    }, throwingStore.next('Log that', 'dan', 2), signal))
+      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+
+    const futurePhoto = piTurn('chat', 'What is in this?', { attachments: skyrPhoto });
+    expect(await futurePhoto.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Skyr', energyKcal: 130 },
+    }, futurePhoto.next('Log that', 'dan', -2), signal))
+      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+
+    // Pre-aborted signal is respected and never commits.
+    const aborted = new AbortController();
+    aborted.abort(new Error('cancelled'));
+    await expect(currentPhotoOnly.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Skyr', energyKcal: 130 },
+    }, currentPhotoOnly.request, aborted.signal)).rejects.toThrow(/cancelled/u);
+
+    // Owner-stated exact numbers stand on their own (with or without a photo) and commit as user-exact.
+    const ownerNumbersWithPhoto = piTurn('chat', 'Log this skyr: 130 kcal, 18 g protein', { attachments: skyrPhoto });
+    expect(await ownerNumbersWithPhoto.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Skyr', energyKcal: 130, proteinGrams: 18 },
+    }, ownerNumbersWithPhoto.request, signal)).toMatchObject({
+      status: 'committed',
+      record: { meal_name: 'Skyr', energy_kcal: 130, protein_grams: 18, capture_method: 'text' },
+    });
+    expect(ownerNumbersWithPhoto.approvalModel).not.toHaveBeenCalled();
 
     const voiceText = piTurn('voice', 'Jeg fik en skyr til morgenmad, 130 kcal, 18 g protein og 0,5 g fedt');
     expect(await voiceText.direct.execute({
@@ -351,126 +418,82 @@ describe('interactive owner PI ordinary food actions without second-model re-int
       record: { meal_name: 'Skyr', energy_kcal: 130, protein_grams: 18, fat_grams: 0.5, capture_method: 'voice' },
     });
     expect(voiceText.approvalModel).not.toHaveBeenCalled();
+
+    // Unclear natural PI text on log_exact without label returns structured needs_label_or_estimate (not command-language refusal).
+    const unclearNoLabel = piTurn('chat', 'I had something light for lunch');
+    expect(await unclearNoLabel.direct.execute({ operation: 'log_exact' }, unclearNoLabel.request, signal))
+      .toMatchObject({ status: 'needs_label_or_estimate', intakeLogged: false });
+    expect(unclearNoLabel.approvalModel).not.toHaveBeenCalled();
   });
 
-  it('rejects ambiguous unrelated recent photos and stale preceding photos to estimates without a second intent call', async () => {
-    const skyrPhoto = [{ id: '33333333-3333-4333-8333-333333333334', name: 'skyr.jpg', contentType: 'image/jpeg', size: 1200 }];
-    const receiptPhoto = [{ id: '33333333-3333-4333-8333-333333333335', name: 'receipt.jpg', contentType: 'image/jpeg', size: 1200 }];
-
-    // Unrelated follow-up < 10 min after a food photo must not silently inherit the photo as exact evidence.
-    const unrelatedAfterFood = piTurn('chat', 'What is in this?', {
-      attachments: skyrPhoto,
-      attachmentDescriptions: {
-        [skyrPhoto[0]!.id]: { status: 'ready', content: 'Arla Skyr: 130 kcal, 18 g protein.' },
-      },
-    });
-    unrelatedAfterFood.next('That skyr has 130 kcal and 18 g protein.', 'jarvis', 1);
-    expect(await unrelatedAfterFood.direct.execute({
-      operation: 'log_exact',
-      label: { mealName: 'Chicken sandwich', energyKcal: 650, proteinGrams: 35 },
-    }, unrelatedAfterFood.next('I had a chicken sandwich for lunch', 'dan', 2), signal))
-      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
-    expect(unrelatedAfterFood.approvalModel).not.toHaveBeenCalled();
-    expect(unrelatedAfterFood.publish).not.toHaveBeenCalled();
-
-    // Coincidental calorie match on a different named food must not bind the preceding Skyr photo.
-    const coincidental = piTurn('chat', 'What is in this?', {
-      attachments: skyrPhoto,
-      attachmentDescriptions: {
-        [skyrPhoto[0]!.id]: { status: 'ready', content: 'Arla Skyr: 130 kcal, 18 g protein.' },
-      },
-    });
-    coincidental.next('That skyr has 130 kcal and 18 g protein.', 'jarvis', 1);
-    expect(await coincidental.direct.execute({
-      operation: 'log_exact',
-      label: { mealName: 'Banana', energyKcal: 130 },
-    }, coincidental.next('I had a banana for a snack', 'dan', 2), signal))
-      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
-    expect(coincidental.approvalModel).not.toHaveBeenCalled();
-
-    // Unrelated non-food photo (receipt) cannot substantiate "Log that" with food numbers.
-    const nonFood = piTurn('chat', 'Save this receipt', {
-      attachments: receiptPhoto,
-      attachmentDescriptions: {
-        [receiptPhoto[0]!.id]: { status: 'ready', content: 'Netto grocery receipt total 87.50 DKK.' },
-      },
-    });
-    expect(await nonFood.direct.execute({
-      operation: 'log_exact',
-      label: { mealName: 'Sandwich', energyKcal: 500 },
-    }, nonFood.next('Log that', 'dan', 2), signal))
-      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
-    expect(nonFood.approvalModel).not.toHaveBeenCalled();
-
-    // Unrelated follow-up < 10 min after a photo with no stored description or Jarvis reply also fails closed.
-    const noEvidenceUnrelated = piTurn('chat', 'Look at this', { attachments: skyrPhoto });
-    expect(await noEvidenceUnrelated.direct.execute({
-      operation: 'log_exact',
-      label: { mealName: 'Chicken sandwich', energyKcal: 650 },
-    }, noEvidenceUnrelated.next('I had a chicken sandwich for lunch', 'dan', 2), signal))
-      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
-    expect(noEvidenceUnrelated.approvalModel).not.toHaveBeenCalled();
-
-    // Stale preceding photo (> 10 min) routes to estimate without calling ownerRequestedFood.
-    const stale = piTurn('chat', 'What is in this?', {
-      attachments: skyrPhoto,
-      attachmentDescriptions: {
-        [skyrPhoto[0]!.id]: { status: 'ready', content: 'Arla Skyr: 130 kcal, 18 g protein.' },
-      },
-    });
-    stale.next('That skyr has 130 kcal and 18 g protein.', 'jarvis', 1);
-    expect(await stale.direct.execute({
-      operation: 'log_exact',
-      label: { mealName: 'Skyr', energyKcal: 130, proteinGrams: 18 },
-    }, stale.next('Log that', 'dan', 11), signal))
-      .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
-    expect(stale.approvalModel).not.toHaveBeenCalled();
-    expect(stale.publish).not.toHaveBeenCalled();
-  });
-
-  it('deterministically validates per-serving multiplication, per-100g/ml scaling, and kJ conversion without a second intent call', async () => {
-    const perServingDa = piTurn(
-      'voice',
-      'Jeg fik to yoghurter på 150 kcal og 10 g protein hver. De skal med i min maddagbog under sidste fredag klokken otte.',
-    );
-    expect(await perServingDa.direct.execute({
-      operation: 'log_exact',
-      label: { mealName: 'Yoghurts', energyKcal: 300, proteinGrams: 20 },
-    }, perServingDa.request, signal)).toMatchObject({
-      status: 'committed',
-      record: { energy_kcal: 300, protein_grams: 20, capture_method: 'voice' },
-    });
-    expect(perServingDa.approvalModel).not.toHaveBeenCalled();
-
+  it('deterministically validates structured basis for per-serving, per-100g/ml, kJ conversion, dual-column, and locale numbers without a second intent call', async () => {
     const perServingEn = piTurn('chat', 'Add 2 bars of 210 kcal and 20 g protein each to my diary');
     expect(await perServingEn.direct.execute({
       operation: 'log_exact',
-      label: { mealName: 'Protein bars', energyKcal: 420, proteinGrams: 40 },
+      label: {
+        mealName: 'Protein bars', energyKcal: 420, proteinGrams: 40,
+        basis: { kind: 'per_serving', energy: 210, energyUnit: 'kcal', proteinGrams: 20, consumedQuantity: 2, consumedUnit: 'serving' },
+      },
     }, perServingEn.request, signal)).toMatchObject({
       status: 'committed',
       record: { energy_kcal: 420, protein_grams: 40 },
     });
     expect(perServingEn.approvalModel).not.toHaveBeenCalled();
 
+    const perServingFraction = piTurn('chat', 'Ate 1/2 bar, 400 kcal per bar');
+    expect(await perServingFraction.direct.execute({
+      operation: 'log_exact',
+      label: {
+        mealName: 'Bar', energyKcal: 200,
+        basis: { kind: 'per_serving', energy: 400, energyUnit: 'kcal', consumedQuantity: 0.5, consumedUnit: 'serving' },
+      },
+    }, perServingFraction.request, signal)).toMatchObject({
+      status: 'committed',
+      record: { energy_kcal: 200 },
+    });
+
     const per100g = piTurn('chat', 'Jeg spiste 250 g skyr med 65 kcal og 11 g protein pr. 100 g');
     expect(await per100g.direct.execute({
       operation: 'log_exact',
-      label: { mealName: 'Skyr', energyKcal: 163, proteinGrams: 27.5 },
+      label: {
+        mealName: 'Skyr', energyKcal: 163, proteinGrams: 27.5,
+        basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 250, consumedUnit: 'g' },
+      },
     }, per100g.request, signal)).toMatchObject({
       status: 'committed',
       record: { energy_kcal: 163, protein_grams: 27.5 },
     });
     expect(per100g.approvalModel).not.toHaveBeenCalled();
 
+    const per100gKg = piTurn('chat', 'Log 0.250 kg skyr, 65 kcal per 100 g');
+    expect(await per100gKg.direct.execute({
+      operation: 'log_exact',
+      label: {
+        mealName: 'Skyr', energyKcal: 163,
+        basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', consumedQuantity: 0.25, consumedUnit: 'kg' },
+      },
+    }, per100gKg.request, signal)).toMatchObject({ status: 'committed', record: { energy_kcal: 163 } });
+
     const per100ml = piTurn('chat', 'Drank a 500 ml bottle, 81 kcal and 9.6 g protein per 100 ml');
     expect(await per100ml.direct.execute({
       operation: 'log_exact',
-      label: { mealName: 'Protein shake', energyKcal: 405, proteinGrams: 48 },
+      label: {
+        mealName: 'Protein shake', energyKcal: 405, proteinGrams: 48,
+        basis: { kind: 'per_100ml', energy: 81, energyUnit: 'kcal', proteinGrams: 9.6, consumedQuantity: 500, consumedUnit: 'ml' },
+      },
     }, per100ml.request, signal)).toMatchObject({
       status: 'committed',
       record: { energy_kcal: 405, protein_grams: 48 },
     });
-    expect(per100ml.approvalModel).not.toHaveBeenCalled();
+
+    const per100mlLitres = piTurn('chat', 'Drak 0,5 l juice, 42 kcal pr. 100 ml');
+    expect(await per100mlLitres.direct.execute({
+      operation: 'log_exact',
+      label: {
+        mealName: 'Juice', energyKcal: 210,
+        basis: { kind: 'per_100ml', energy: 42, energyUnit: 'kcal', consumedQuantity: 0.5, consumedUnit: 'l' },
+      },
+    }, per100mlLitres.request, signal)).toMatchObject({ status: 'committed', record: { energy_kcal: 210 } });
 
     const kjDirect = piTurn('chat', 'My snack label says 840 kJ and 12 g protein');
     expect(await kjDirect.direct.execute({
@@ -480,46 +503,140 @@ describe('interactive owner PI ordinary food actions without second-model re-int
       status: 'committed',
       record: { energy_kcal: 201, protein_grams: 12 },
     });
-    expect(kjDirect.approvalModel).not.toHaveBeenCalled();
 
     const kjPer100g = piTurn('voice', 'Jeg fik 250 g skyr, 272 kJ og 11 g protein pr. 100 g');
     expect(await kjPer100g.direct.execute({
       operation: 'log_exact',
-      label: { mealName: 'Skyr', energyKcal: 163, proteinGrams: 27.5 },
+      label: {
+        mealName: 'Skyr', energyKcal: 163, proteinGrams: 27.5,
+        basis: { kind: 'per_100g', energy: 272, energyUnit: 'kj', proteinGrams: 11, consumedQuantity: 250, consumedUnit: 'g' },
+      },
     }, kjPer100g.request, signal)).toMatchObject({
+      status: 'committed',
+      record: { energy_kcal: 163, protein_grams: 27.5, capture_method: 'voice' },
+    });
+
+    // Dual-column label with explicit 250 g eaten accepts only the consistent per-100g calculation.
+    const dualColumn = piTurn('chat', '250 g skyr, 65 kcal and 11 g protein per 100 g, 130 kcal and 22 g protein per 200 g tub');
+    expect(await dualColumn.direct.execute({
+      operation: 'log_exact',
+      label: {
+        mealName: 'Skyr', energyKcal: 163, proteinGrams: 27.5,
+        basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 250, consumedUnit: 'g' },
+      },
+    }, dualColumn.request, signal)).toMatchObject({
       status: 'committed',
       record: { energy_kcal: 163, protein_grams: 27.5 },
     });
-    expect(kjPer100g.approvalModel).not.toHaveBeenCalled();
+
+    // Locale thousands & decimal separators (1,200 kcal / 1.200 kcal / 1.200,5 kcal).
+    const thousandsEn = piTurn('chat', 'Dinner box label: 1,200 kcal and 45 g protein');
+    expect(await thousandsEn.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Dinner box', energyKcal: 1200, proteinGrams: 45 },
+    }, thousandsEn.request, signal)).toMatchObject({ status: 'committed', record: { energy_kcal: 1200, protein_grams: 45 } });
+
+    const thousandsDa = piTurn('chat', 'Aftensmad: 1.200,5 kcal');
+    expect(await thousandsDa.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Aftensmad', energyKcal: 1200.5 },
+    }, thousandsDa.request, signal)).toMatchObject({ status: 'committed', record: { energy_kcal: 1200.5 } });
   });
 
-  it('blocks guessed figures, wrong arithmetic, unmentioned macros, and uncertain portions to estimates without a second model', async () => {
-    const cases: readonly { text: string; label: { mealName: string; energyKcal: number; proteinGrams?: number }; attachments?: PiMessage['attachments'] }[] = [
+  it('blocks heuristic traps, dual-column misuse, dimension mismatches, wrong math, and malformed numbers to estimates without a second model', async () => {
+    const cases: readonly { text: string; label: Record<string, unknown> }[] = [
+      // Guessed figures and unmentioned macros
       { text: 'I had a big burger for lunch', label: { mealName: 'Burger', energyKcal: 850 } },
       { text: 'I had a 200 kcal yoghurt', label: { mealName: 'Yoghurt', energyKcal: 200, proteinGrams: 15 } },
-      { text: 'Jeg fik to yoghurter på 150 kcal og 10 g protein hver.', label: { mealName: 'Yoghurts', energyKcal: 450, proteinGrams: 20 } },
-      { text: 'I had 2 bars of 150 kcal and 10 g protein each', label: { mealName: 'Bars', energyKcal: 300, proteinGrams: 10 } },
-      { text: '250 g skyr, 65 kcal per 100 g', label: { mealName: 'Skyr', energyKcal: 260 } },
-      { text: 'This yoghurt is 80 kcal per 100 g', label: { mealName: 'Yoghurt', energyKcal: 200 } },
-      { text: 'Log 150 kcal per bar to my diary', label: { mealName: 'Bar', energyKcal: 300 } },
-      { text: 'Label says 840 kJ', label: { mealName: 'Snack', energyKcal: 300 } },
-      { text: 'I had about 250 g skyr, 65 kcal per 100 g', label: { mealName: 'Skyr', energyKcal: 163 } },
+      // "meal 2" must never multiply 400 kcal -> 800 kcal
+      { text: 'Log meal 2: 400 kcal', label: { mealName: 'Meal 2', energyKcal: 800 } },
       {
-        text: 'I drank roughly half of this bottle',
-        label: { mealName: 'Shake', energyKcal: 210 },
-        attachments: [{ id: '33333333-3333-4333-8333-333333333333', name: 'shake.jpg', contentType: 'image/jpeg', size: 900 }],
+        text: 'Log meal 2: 400 kcal each',
+        label: {
+          mealName: 'Meal 2', energyKcal: 800,
+          basis: { kind: 'per_serving', energy: 400, energyUnit: 'kcal', consumedQuantity: 2, consumedUnit: 'serving' },
+        },
       },
+      // "half a sandwich, 200 kcal" must never double-halve to 100 kcal
+      { text: 'half a sandwich, 200 kcal', label: { mealName: 'Half sandwich', energyKcal: 100 } },
+      {
+        text: 'half a sandwich, 200 kcal',
+        label: {
+          mealName: 'Half sandwich', energyKcal: 100,
+          basis: { kind: 'per_serving', energy: 200, energyUnit: 'kcal', consumedQuantity: 0.5, consumedUnit: 'serving' },
+        },
+      },
+      // Dual-column: 250 g eaten must NOT accept 65, 130, wrong column energy (130/100g -> 325), or wrong column macro (22/100g -> 55)
+      { text: '250 g skyr, 65 kcal per 100 g and 130 kcal per 200 g tub', label: { mealName: 'Skyr', energyKcal: 65 } },
+      { text: '250 g skyr, 65 kcal per 100 g and 130 kcal per 200 g tub', label: { mealName: 'Skyr', energyKcal: 130 } },
+      {
+        text: '250 g skyr, 65 kcal per 100 g and 130 kcal per 200 g tub',
+        label: {
+          mealName: 'Skyr', energyKcal: 130,
+          basis: { kind: 'per_serving', energy: 130, energyUnit: 'kcal', consumedQuantity: 1, consumedUnit: 'serving' },
+        },
+      },
+      {
+        text: '250 g skyr, 65 kcal per 100 g and 130 kcal per 200 g tub',
+        label: {
+          mealName: 'Skyr', energyKcal: 325,
+          basis: { kind: 'per_100g', energy: 130, energyUnit: 'kcal', consumedQuantity: 250, consumedUnit: 'g' },
+        },
+      },
+      {
+        text: '250 g skyr, 65 kcal and 11 g protein per 100 g, 130 kcal and 22 g protein per 200 g tub',
+        label: {
+          mealName: 'Skyr', energyKcal: 163, proteinGrams: 55,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 22, consumedQuantity: 250, consumedUnit: 'g' },
+        },
+      },
+      // Explicit quantity cannot be ignored
+      { text: '250 g skyr, 65 kcal per 100 g', label: { mealName: 'Skyr', energyKcal: 65 } },
+      { text: '2 bars of 150 kcal each', label: { mealName: 'Bars', energyKcal: 150 } },
+      // Dimension & unit mismatches
+      {
+        text: '250 ml milk, 65 kcal per 100 g',
+        label: {
+          mealName: 'Milk', energyKcal: 163,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', consumedQuantity: 250, consumedUnit: 'ml' },
+        },
+      },
+      {
+        text: 'Label says 840 kJ',
+        label: {
+          mealName: 'Snack', energyKcal: 840,
+          basis: { kind: 'total', energy: 840, energyUnit: 'kcal' },
+        },
+      },
+      // Wrong arithmetic, missing count, spelled-out word count without digits, malformed locale number, uncertain portion
+      {
+        text: 'I had 2 bars of 150 kcal and 10 g protein each',
+        label: {
+          mealName: 'Bars', energyKcal: 300, proteinGrams: 10,
+          basis: { kind: 'per_serving', energy: 150, energyUnit: 'kcal', proteinGrams: 10, consumedQuantity: 2, consumedUnit: 'serving' },
+        },
+      },
+      { text: 'Log 150 kcal per bar to my diary', label: { mealName: 'Bar', energyKcal: 300 } },
+      {
+        text: 'Jeg fik to yoghurter på 150 kcal og 10 g protein hver.',
+        label: {
+          mealName: 'Yoghurts', energyKcal: 300, proteinGrams: 20,
+          basis: { kind: 'per_serving', energy: 150, energyUnit: 'kcal', proteinGrams: 10, consumedQuantity: 2, consumedUnit: 'serving' },
+        },
+      },
+      { text: 'Snack label: 1.2.3 kcal', label: { mealName: 'Snack', energyKcal: 123 } },
+      { text: 'I had about 250 g skyr, 65 kcal per 100 g', label: { mealName: 'Skyr', energyKcal: 163 } },
     ];
     for (const item of cases) {
-      const turn = piTurn('chat', item.text, item.attachments ? { attachments: item.attachments } : {});
-      expect(await turn.direct.execute({ operation: 'log_exact', label: item.label }, turn.request, signal))
+      const turn = piTurn('chat', item.text);
+      expect(await turn.direct.execute({ operation: 'log_exact', label: item.label }, turn.request, signal), item.text)
         .toMatchObject({ status: 'needs_estimate', intakeLogged: false });
       expect(turn.approvalModel).not.toHaveBeenCalled();
       expect(turn.publish).not.toHaveBeenCalled();
     }
   });
 
-  it('prepares non-committing estimates without a second model and still requires owner confirmation to save them', async () => {
+  it('prepares non-committing estimates without a second model, keeps midnight date via explicit mealDate/occurredAt across renames without misdating repeated meals, and still requires owner confirmation to save', async () => {
     const confirmOffer = vi.fn(async () => JSON.stringify({
       status: 'approved', offerMessageId: '3', food: null, mealType: 'dinner', mealDate: null, localTime: null,
     }));
@@ -531,32 +648,46 @@ describe('interactive owner PI ordinary food actions without second-model re-int
 
     const staged = await review.execute({
       change: { operation: 'log_estimate', food: { mealName: 'Suppe', energyKcal: 320, occurredAt: '2026-12-01T19:30:00+01:00' } },
-    }, request, signal);
-    expect(staged).toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false, mealName: 'Suppe' });
+    }, request, signal) as { status: string; intakeLogged: boolean; mealName: string; mealDate: string; occurredAt: string };
+    expect(staged).toMatchObject({
+      status: 'awaiting_confirmation', intakeLogged: false, mealName: 'Suppe',
+      mealDate: '2026-12-01', occurredAt: '2026-12-01T18:30:00.000Z',
+    });
     expect(approvalModel).not.toHaveBeenCalled();
     expect(confirmOffer).not.toHaveBeenCalled();
     expect(publish).not.toHaveBeenCalled();
 
-    // Even after a Jarvis reply exists, staging a revised estimate does not invoke offerModel or commit.
+    // After midnight, revising AND renaming the estimate carries forward the original date via explicit occurredAt.
     next('Jeg estimerer 320 kcal for suppen. Skal jeg logge den?', 'jarvis', 1);
-    const revisedTurn = next('Lad os sige halv portion i stedet', 'dan', 5);
+    const revisedTurn = next('Det var faktisk tomatsuppe, lad os sige halv portion', 'dan', 65);
     const revised = await review.execute({
-      change: { operation: 'log_estimate', food: { mealName: 'Suppe', energyKcal: 160 } },
+      change: { operation: 'log_estimate', food: { mealName: 'Tomatsuppe', energyKcal: 160, occurredAt: staged.occurredAt } },
     }, revisedTurn, signal);
-    expect(revised).toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false, mealName: 'Suppe' });
+    expect(revised).toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false, mealName: 'Tomatsuppe', mealDate: '2026-12-01' });
     expect((await nutrition.pendingEstimate('4', '3', signal))?.meal)
-      .toMatchObject({ energyKcal: 160, mealDate: '2026-12-01', occurredAt: '2026-12-01T18:30:00.000Z' });
+      .toMatchObject({ mealName: 'Tomatsuppe', energyKcal: 160, mealDate: '2026-12-01', occurredAt: '2026-12-01T18:30:00.000Z' });
     expect(approvalModel).not.toHaveBeenCalled();
     expect(confirmOffer).not.toHaveBeenCalled();
     expect(publish).not.toHaveBeenCalled();
 
     // Saving the estimate still requires explicit confirmation verified against the actual proposal.
-    next('Halv portion er cirka 160 kcal. Skal jeg gemme den?', 'jarvis', 1);
+    next('Halv portion tomatsuppe er cirka 160 kcal. Skal jeg gemme den?', 'jarvis', 1);
     const confirmTurn = next('Ja, gem den til aftensmad', 'dan', 2);
     const saved = await review.execute({ change: { operation: 'confirm_estimate' } }, confirmTurn, signal);
-    expect(saved).toMatchObject({ status: 'committed', record: { meal_name: 'Suppe', energy_kcal: 160, meal_type: 'dinner' } });
+    expect(saved).toMatchObject({ status: 'committed', record: { meal_name: 'Tomatsuppe', energy_kcal: 160, meal_type: 'dinner', meal_date: '2026-12-01' } });
     expect(confirmOffer).toHaveBeenCalledOnce();
     expect(publish).toHaveBeenCalledOnce();
+
+    // A repeated meal with the same mealName on a new day is NOT dragged back to the prior day's pending draft.
+    const repeat = piTurn('chat', 'Had soup late tonight', { offerModel: confirmOffer });
+    await repeat.review.execute({
+      change: { operation: 'log_estimate', food: { mealName: 'Suppe', energyKcal: 320, occurredAt: '2026-12-01T23:50:00+01:00' } },
+    }, repeat.request, signal);
+    const nextDayTurn = repeat.next('I had soup again today', 'dan', 70);
+    const freshEstimate = await repeat.review.execute({
+      change: { operation: 'log_estimate', food: { mealName: 'Suppe', energyKcal: 300 } },
+    }, nextDayTurn, signal);
+    expect(freshEstimate).toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false, mealName: 'Suppe', mealDate: '2026-12-02' });
   });
 
   it('refuses background wakes, external connectors, phone sessions, ended sessions, and unauthorized callers', async () => {

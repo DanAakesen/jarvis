@@ -128,8 +128,11 @@ describe('proactive_item_feedback interactive owner PI', () => {
     { channel: 'chat' as const, text: 'Yeah that was actually really helpful', action: 'useful' as const },
     { channel: 'voice' as const, text: 'Det passer altså ikke', action: 'wrong' as const },
     { channel: 'chat' as const, text: 'Got it, thanks', action: 'seen' as const },
-  ])('handles natural %s follow-up (%s) on an authenticated interactive PI turn without command syntax', async ({ channel, text, action }) => {
-    const { capability, applyFeedback, addTurn } = createHarness();
+  ])('handles natural %s follow-up (%s) on an authenticated interactive PI turn after prior recall without requiring spoken IDs', async ({ channel, text, action }) => {
+    const { capability, items, applyFeedback, addTurn } = createHarness();
+    const recallTurn = addTurn('What findings do I have?', { channel, jarvisPi: 'turn' });
+    await capability.remember(recallTurn.request, signal, [items.get(findingA)!]);
+
     const snoozeUntil = new Date(Date.now() + 2 * 3_600_000).toISOString();
     const { request } = addTurn(text, { channel, jarvisPi: 'turn' });
     const result = await capability.tool.execute(
@@ -149,8 +152,49 @@ describe('proactive_item_feedback interactive owner PI', () => {
     expect(applyFeedback).toHaveBeenCalledOnce();
   });
 
-  it('replays the same feedback idempotently and refuses a changed target or action on the same owner message', async () => {
+  it('allows an explicit finding UUID in the owner message without prior recall', async () => {
     const { capability, applyFeedback, addTurn } = createHarness();
+    const { request } = addTurn(`Dismiss ${findingA}`, { jarvisPi: 'turn' });
+    const result = await capability.tool.execute({ itemId: findingA, action: 'dismiss' }, request, signal);
+    expect(result).toMatchObject({ itemId: findingA, action: 'dismiss', saved: true, state: 'dismissed' });
+    expect(applyFeedback).toHaveBeenCalledOnce();
+  });
+
+  it('refuses absent or expired recall on natural interactive PI follow-ups', async () => {
+    const { capability, items, applyFeedback, addTurn } = createHarness();
+
+    // No prior recall and no explicit UUID in owner text.
+    const withoutRecall = addTurn('Never mind, drop that one', { jarvisPi: 'turn' });
+    await expect(
+      capability.tool.execute({ itemId: findingA, action: 'dismiss' }, withoutRecall.request, signal),
+    ).rejects.toThrow(/Recall the current findings/u);
+
+    // Expired recall (> 15 minutes) cannot skip material freshness.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-01T10:00:00Z'));
+      const expiredHarness = createHarness();
+      const recallTurn = expiredHarness.addTurn('What findings do I have?', { jarvisPi: 'turn' });
+      await expiredHarness.capability.remember(recallTurn.request, signal, [expiredHarness.items.get(findingA)!]);
+      vi.advanceTimersByTime(16 * 60_000);
+      const lateFollowUp = expiredHarness.addTurn('Drop that one', { jarvisPi: 'turn' });
+      await expect(
+        expiredHarness.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, lateFollowUp.request, signal),
+      ).rejects.toThrow(/Recall the current findings/u);
+      expect(expiredHarness.applyFeedback).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(items.get(findingA)?.state).toBe('new');
+    expect(applyFeedback).not.toHaveBeenCalled();
+  });
+
+  it('replays the same feedback idempotently and refuses a changed target or action on the same owner message', async () => {
+    const { capability, items, applyFeedback, addTurn } = createHarness();
+    const recallTurn = addTurn('Show findings', { jarvisPi: 'turn' });
+    await capability.remember(recallTurn.request, signal, [items.get(findingA)!, items.get(findingB)!]);
+
     const { request } = addTurn('Drop the passport alert', { jarvisPi: 'turn' });
     const first = await capability.tool.execute({ itemId: findingA, action: 'dismiss' }, request, signal);
     expect(first).toMatchObject({ itemId: findingA, saved: true, state: 'dismissed' });
@@ -168,23 +212,37 @@ describe('proactive_item_feedback interactive owner PI', () => {
     expect(applyFeedback).toHaveBeenCalledOnce();
   });
 
-  it('refuses when the recalled finding changed before feedback is applied', async () => {
+  it('refuses when the recalled finding changed and does not let a same-turn reread mask the change or substitute for prior recall', async () => {
     const { capability, items, applyFeedback, addTurn } = createHarness();
     const recallTurn = addTurn('What findings do I have?', { jarvisPi: 'turn' });
     await capability.remember(recallTurn.request, signal, [items.get(findingA)!]);
 
     const current = items.get(findingA)!;
-    items.set(findingA, { ...current, title: 'Renew passport urgently', urgency: 'high' });
+    const mutated = { ...current, title: 'Renew passport urgently', urgency: 'high' as const };
+    items.set(findingA, mutated);
 
     const followup = addTurn('Sure, dismiss that one', { jarvisPi: 'turn' });
+    // Even if PI silently re-reads the mutated finding on the same turn, the earlier user-visible recall governs freshness.
+    await capability.remember(followup.request, signal, [mutated]);
     await expect(
       capability.tool.execute({ itemId: findingA, action: 'dismiss' }, followup.request, signal),
     ).rejects.toThrow(/changed since recall/u);
+
+    // A same-turn reread with no prior user-visible recall is also refused.
+    const freshHarness = createHarness();
+    const singleTurn = freshHarness.addTurn('Dismiss that finding', { jarvisPi: 'turn' });
+    await freshHarness.capability.remember(singleTurn.request, signal, [freshHarness.items.get(findingA)!]);
+    await expect(
+      freshHarness.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, singleTurn.request, signal),
+    ).rejects.toThrow(/Recall the current findings/u);
+    expect(freshHarness.applyFeedback).not.toHaveBeenCalled();
     expect(applyFeedback).not.toHaveBeenCalled();
   });
 
   it('refuses when the finding mutates concurrently right before persistence', async () => {
     const harness = createHarness();
+    const recallTurn = harness.addTurn('Show findings', { jarvisPi: 'turn' });
+    await harness.capability.remember(recallTurn.request, signal, [harness.items.get(findingA)!]);
     harness.applyFeedback.mockResolvedValueOnce(undefined);
     const turn = harness.addTurn('Drop it', { jarvisPi: 'turn' });
 
@@ -195,6 +253,9 @@ describe('proactive_item_feedback interactive owner PI', () => {
 
   it('enforces snooze time bounds and refuses missing or non-finding targets', async () => {
     const { capability, items, applyFeedback, addTurn } = createHarness();
+    const recallTurn = addTurn('Show findings', { jarvisPi: 'turn' });
+    await capability.remember(recallTurn.request, signal, [items.get(findingA)!]);
+
     const { request } = addTurn('Push it to next month', { jarvisPi: 'turn' });
     const tooFar = new Date(Date.now() + 9 * 24 * 3_600_000).toISOString();
     const inPast = new Date(Date.now() - 60_000).toISOString();
