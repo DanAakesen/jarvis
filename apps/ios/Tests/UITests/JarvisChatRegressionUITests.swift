@@ -132,15 +132,20 @@ final class JarvisChatRegressionUITests: XCTestCase {
 
         let dock = app.descendants(matching: .any)["chat.dock"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
+        let initialBottom = reply(id: "40")
+        XCTAssertTrue(
+            waitForReply(initialBottom, containing: "Synthetic history 40.", timeout: 10),
+            "Initial settled history row 40 did not appear"
+        )
+        assertClearsDock(initialBottom, dock: dock, context: "initial settled bottom")
         XCTAssertTrue(
             waitUntil(timeout: 4) { !self.jumpToLatestButton.exists },
             "False jump-to-bottom arrow appeared at initial settled bottom"
         )
 
         // Send a synthetic prompt while pinned at bottom.
-        let input = app.descendants(matching: .any)["chat.input"]
-        XCTAssertTrue(input.waitForExistence(timeout: 5), "Chat input did not appear")
-        input.tap()
+        let input = app.textViews["chat.input"]
+        focusChatInput(input)
         input.typeText("Show synthetic telemetry")
         let sendButton = app.buttons["chat.send"]
         XCTAssertTrue(sendButton.waitForExistence(timeout: 5), "Send button did not enable")
@@ -263,6 +268,34 @@ final class JarvisChatRegressionUITests: XCTestCase {
 
     private func replyText(_ element: XCUIElement) -> String {
         (element.value as? String) ?? ""
+    }
+
+    private func hasKeyboardFocus(_ element: XCUIElement) -> Bool {
+        guard element.exists else { return false }
+        let selector = NSSelectorFromString("hasKeyboardFocus")
+        if element.responds(to: selector),
+           let focused = element.value(forKey: "hasKeyboardFocus") as? Bool {
+            return focused
+        }
+        let plus = app.buttons["chat.plus"]
+        let expanded = plus.exists && !plus.frame.isEmpty && !element.frame.isEmpty
+            && plus.frame.minY >= element.frame.maxY - 2
+        return app.keyboards.firstMatch.exists || expanded
+    }
+
+    private func focusChatInput(_ input: XCUIElement) {
+        XCTAssertTrue(input.waitForExistence(timeout: 5), "Chat input did not appear")
+        XCTAssertTrue(
+            waitUntil(timeout: 5) { input.exists && input.isHittable && !input.frame.isEmpty },
+            "Chat input was not hittable before typing"
+        )
+        for _ in 0..<2 {
+            input.tap()
+            if waitUntil(timeout: 4) { self.hasKeyboardFocus(input) } {
+                return
+            }
+        }
+        XCTFail("Chat input did not acquire keyboard focus after tapping (frame: \(input.frame))")
     }
 
     private func waitForReply(_ element: XCUIElement, containing expected: String, timeout: TimeInterval) -> Bool {

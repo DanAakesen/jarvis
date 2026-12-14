@@ -60,4 +60,75 @@ final class ChatComposerDraftTests: XCTestCase {
         XCTAssertFalse(draft.restore(sent, revision: revision))
         XCTAssertEqual(draft.text, "")
     }
+
+    func testFocusSyncPreservesTapFirstResponderDuringUnrelatedViewUpdates() {
+        var sync = ComposerFocusSync(isFocused: false)
+        // A tap makes the UITextView first responder before SwiftUI's binding reflects true.
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: false, isDisabled: false, isFirstResponder: true),
+            .syncBindingFocused
+        )
+        // A back-to-back updateUIView before the deferred binding write must still preserve focus.
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: false, isDisabled: false, isFirstResponder: true),
+            .syncBindingFocused
+        )
+        sync.didSyncFocused()
+        // Once SwiftUI catches up with wantsFocus == true, no redundant responder churn occurs.
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: true, isDisabled: false, isFirstResponder: true),
+            .none
+        )
+    }
+
+    func testFocusSyncResignsOnExplicitSwiftUIBlurEvenAcrossRepeatedUpdates() {
+        var sync = ComposerFocusSync(isFocused: false)
+        sync.didSyncFocused()
+
+        // SwiftUI explicitly flips isFocused true -> false (e.g. voice call or send handoff).
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: false, isDisabled: false, isFirstResponder: true),
+            .resignFirstResponder(clearBinding: false)
+        )
+        // A second updateUIView before the async resign runs must keep resigning, not re-focus.
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: false, isDisabled: false, isFirstResponder: true),
+            .resignFirstResponder(clearBinding: false)
+        )
+        sync.didEndEditing(duringUpdate: false)
+        // A fresh tap after resign is preserved again.
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: false, isDisabled: false, isFirstResponder: true),
+            .syncBindingFocused
+        )
+    }
+
+    func testFocusSyncProgrammaticFocusDisabledAndBlurDuringUpdate() {
+        var sync = ComposerFocusSync(isFocused: false)
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: true, isDisabled: false, isFirstResponder: false),
+            .becomeFirstResponder
+        )
+        // Window attachment retries programmatic focus while still not first responder.
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: true, isDisabled: false, isFirstResponder: false),
+            .becomeFirstResponder
+        )
+        sync.didSyncFocused()
+        // Ending editing during updateUIView clears the binding instead of immediately refocusing.
+        sync.didEndEditing(duringUpdate: true)
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: true, isDisabled: false, isFirstResponder: false),
+            .syncBindingBlurred
+        )
+        sync.didEndEditing(duringUpdate: false)
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: false, isDisabled: false, isFirstResponder: false),
+            .none
+        )
+        XCTAssertEqual(
+            sync.reconcile(wantsFocus: true, isDisabled: true, isFirstResponder: true),
+            .resignFirstResponder(clearBinding: true)
+        )
+    }
 }

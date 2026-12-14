@@ -57,3 +57,87 @@ public final class ChatComposerDraft {
 
     public init() {}
 }
+
+/// Reconciles SwiftUI's focus binding with UIKit's first responder so an unrelated view update
+/// never resigns a native composer that just became first responder from a tap, while explicit
+/// SwiftUI focus/blur changes and disabled transitions still drive UIKit deterministically.
+public struct ComposerFocusSync: Equatable, Sendable {
+    public enum Action: Equatable, Sendable {
+        case none
+        case becomeFirstResponder
+        case resignFirstResponder(clearBinding: Bool)
+        case syncBindingFocused
+        case syncBindingBlurred
+    }
+
+    private var lastSyncedFocus: Bool
+    private var pendingResign = false
+    private var pendingSyncBlur = false
+
+    public init(isFocused: Bool = false) {
+        self.lastSyncedFocus = isFocused
+    }
+
+    /// Record that UIKit began editing and SwiftUI's focus binding is now `true`.
+    public mutating func didSyncFocused() {
+        lastSyncedFocus = true
+        pendingResign = false
+        pendingSyncBlur = false
+    }
+
+    /// Record that UIKit ended editing. When `duringUpdate` is true, SwiftUI's binding cannot be
+    /// written synchronously, so keep it from re-focusing until the deferred blur sync lands.
+    public mutating func didEndEditing(duringUpdate: Bool) {
+        lastSyncedFocus = false
+        pendingResign = false
+        pendingSyncBlur = duringUpdate
+    }
+
+    /// Decide how `updateUIView` or `onWindowReady` should reconcile SwiftUI state with UIKit.
+    public mutating func reconcile(
+        wantsFocus: Bool,
+        isDisabled: Bool,
+        isFirstResponder: Bool
+    ) -> Action {
+        let bindingChanged = wantsFocus != lastSyncedFocus
+        if isDisabled {
+            lastSyncedFocus = false
+            pendingResign = isFirstResponder
+            pendingSyncBlur = false
+            if isFirstResponder || wantsFocus {
+                return .resignFirstResponder(clearBinding: wantsFocus)
+            }
+            return .none
+        }
+
+        if pendingSyncBlur {
+            if !wantsFocus || isFirstResponder {
+                pendingSyncBlur = false
+            } else {
+                return .syncBindingBlurred
+            }
+        }
+
+        if wantsFocus {
+            lastSyncedFocus = true
+            pendingResign = false
+            return isFirstResponder ? .none : .becomeFirstResponder
+        }
+
+        if isFirstResponder {
+            if bindingChanged || pendingResign {
+                lastSyncedFocus = false
+                pendingResign = true
+                return .resignFirstResponder(clearBinding: false)
+            }
+            // Keep lastSyncedFocus false until the deferred sync writes SwiftUI's binding so a
+            // back-to-back updateUIView on the same frame never mistakes it for an explicit blur.
+            return .syncBindingFocused
+        }
+
+        lastSyncedFocus = false
+        pendingResign = false
+        return .none
+    }
+}
+
