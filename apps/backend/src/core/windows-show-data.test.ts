@@ -1,3 +1,4 @@
+import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import {
@@ -7,8 +8,19 @@ import {
   type WorkspaceSnapshot,
 } from '@jarvis/contracts';
 import { AuthenticationDenied } from '../auth/verify.js';
+import { HealthQueryService } from '../health/query.js';
+import { gymTools } from '../health/tools/gym.js';
+import { healthQueryTool } from '../health/tools/query.js';
+import { createGitHubVaultClient } from '../vault/github-client.js';
+import {
+  createVaultModule,
+  VaultHistoryAuthorizationError,
+  type VaultNoteHistoryReader,
+} from '../vault/index.js';
+import type { VaultIndexStore } from '../vault/index-store.js';
 import { VOICE_SUBPROTOCOL } from '../websocket.js';
 import { ToolFailure, type JarvisTool, type RegisteredTool, type ToolRegistry } from './tool-registry.js';
+import { getUsageTool, type UsageStore } from './usage.js';
 import type { UsageBilling } from './usage-billing.js';
 import {
   WindowsShowDataError,
@@ -63,6 +75,8 @@ interface InjectResponse {
 interface MockFixtureOptions {
   readonly tools?: readonly JarvisTool[];
   readonly usageBilling?: UsageBilling | null;
+  readonly usageStore?: UsageStore | null;
+  readonly vaultNoteHistory?: VaultNoteHistoryReader | null;
   readonly routes?: readonly string[];
   readonly inject?: (opts: { method?: string; url: string; headers?: Record<string, string> }) => Promise<InjectResponse> | InjectResponse;
   readonly principal?: { readonly objectId: string } | null;
@@ -131,6 +145,8 @@ function makeRequest(options: MockFixtureOptions = {}) {
       ownerObjectId: OWNER_ID,
       jarvisTools: registry,
       usageBilling: options.usageBilling ?? null,
+      usageStore: options.usageStore ?? null,
+      ...(options.vaultNoteHistory ? { vaultNoteHistory: options.vaultNoteHistory } : {}),
       hasRoute: ({ method, url }: { method: string; url: string }) => routeSet.has(`${method.toUpperCase()} ${url}`),
       ...(injectSpy ? { inject: injectSpy } : {}),
     },
@@ -568,25 +584,45 @@ describe('windows-show-data v2 capability snapshot gating', () => {
     const healthSpy = vi.fn(async (input: unknown) => {
       const req = input as { source?: string };
       if (req.source === 'daily.health.sleep') {
-        return { items: [{ sleep_date: '2026-04-14', asleep_hours: 7.5 }, { sleep_date: '2026-04-15', asleep_hours: 7.5 }], next: null };
+        return {
+          status: 'available',
+          items: [{ sleep_date: '2026-04-14', asleep_hours: 7.5 }, { sleep_date: '2026-04-15', asleep_hours: 7.5 }],
+          coverage: { hasMore: false, next: null },
+        };
       }
-      return { items: [{ metric_date: '2026-04-15', metric_name: 'step_count', value: 5200 }], next: null };
+      return {
+        status: 'available',
+        items: [{ metric_date: '2026-04-15', metric_name: 'step_count', value: 5200 }],
+        coverage: { hasMore: false, next: null },
+      };
     });
     const gymSpy = vi.fn(async () => ({
-      items: [{ gymDay: '2026-04-10', muscleGroups: ['Chest'], durationMinutes: 50, deletedAt: null }],
+      items: [{ startedAt: '2026-04-10T15:00:00.000Z', muscleGroups: ['Chest'], durationMinutes: 50, deletedAt: null }],
       hasMore: false,
       limited: false,
     }));
     const calendarSpy = vi.fn(async () => ({
-      events: [{ summary: 'Lunch', startLocal: '2026-04-15 12:30' }],
+      timeZone: 'Europe/Copenhagen',
+      events: [{ subject: 'Lunch', startLocal: '2026-04-15 12:30' }],
       truncated: false,
     }));
     const usageSpy = vi.fn(async () => ({
-      total: { dkk: 12, usd: 1.75, estimatedEntries: 0 },
+      period: 'current_month',
+      from: '2026-04-01T00:00:00.000Z',
+      to: '2026-04-15T10:00:00.000Z',
+      total: { dkk: 12, usd: 1.75, estimatedEntries: 0, unverifiedEntries: 0, costStatus: 'measured' },
+      unpricedToolCalls: [],
       truncated: false,
     }));
+    const vaultNoteHistory: VaultNoteHistoryReader = {
+      editedNotesInRange: vi.fn(async () => ({
+        status: 'ok' as const,
+        notes: [{ path: 'Work/Daily Brief.md', title: 'Daily Brief' }],
+      })),
+    };
     const { request } = makeRequest({
       routes: ['GET /vault/tasks'],
+      vaultNoteHistory,
       tools: [
         makeTool('health_query', healthSpy),
         makeTool('gym_sessions', gymSpy),
@@ -597,13 +633,7 @@ describe('windows-show-data v2 capability snapshot gating', () => {
         if (url.startsWith('/vault/tasks')) {
           return { statusCode: 200, body: { items: [{ text: 'Review brief', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: null }], truncated: false } };
         }
-        return {
-          statusCode: 200,
-          body: {
-            notes: [{ path: 'Work/Daily Brief.md', title: 'Daily Brief', folder: 'Work', directory: 'Work', updatedAt: '2026-04-14T10:00:00.000Z' }],
-            hasMore: false,
-          },
-        };
+        return { statusCode: 404, body: {} };
       },
     });
 
@@ -620,20 +650,22 @@ describe('windows-show-data v2 capability snapshot gating', () => {
       snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
     });
     expect(sleepRes.command).toEqual({ operation: 'show-data', topic: 'sleep', period: 'week' });
+    expect(sleepRes.answer).toContain('the past 7 days');
 
     const trainingRes = await resolveWindowsShowData(request, { topic: 'training', muscle: 'Chest' }, new AbortController().signal, {
       now: fixedNow,
       snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
     });
     expect(trainingRes.command).toEqual({ operation: 'show-data', topic: 'training', period: 'month', muscle: 'Chest' });
-    expect(trainingRes.answer).toContain('1 Chest training session');
+    expect(trainingRes.answer).toContain('1 Chest manual training session');
+    expect(trainingRes.answer).toContain('the past 30 days');
 
     const tasksRes = await resolveWindowsShowData(request, { topic: 'tasks' }, new AbortController().signal, {
       now: fixedNow,
       snapshot: REAL_V2_CONTROL_CONTEXT,
     });
     expect(tasksRes.command).toEqual({ operation: 'show-data', topic: 'tasks' });
-    expect(tasksRes.answer).toContain('1 open task');
+    expect(tasksRes.answer).toContain('1 open Vault task');
 
     const calRes = await resolveWindowsShowData(request, { topic: 'calendar' }, new AbortController().signal, {
       now: fixedNow,
@@ -646,6 +678,7 @@ describe('windows-show-data v2 capability snapshot gating', () => {
       snapshot: REAL_V2_CONTROL_CONTEXT,
     });
     expect(usageRes.command).toEqual({ operation: 'show-data', topic: 'usage', period: 'month' });
+    expect(usageRes.answer).toContain('month-to-date');
 
     const noteRes = await resolveWindowsShowData(request, { topic: 'note', period: 'yesterday' }, new AbortController().signal, {
       now: fixedNow,
@@ -653,16 +686,31 @@ describe('windows-show-data v2 capability snapshot gating', () => {
     });
     expect(noteRes.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Work/Daily Brief.md' });
 
-    // intent: 'view' with default period against real WorkspaceSnapshot (does not call data tool, still enforces snapshot)
+    // intent: 'view' with omitted period keeps period omitted (never forces an unsupported default)
     const gymCallsBefore = gymSpy.mock.calls.length;
+    const weekOnlyTrainingSnapshot: WindowsCapabilitySnapshotV2 = {
+      version: 2,
+      showData: [{ topic: 'training', periods: ['week'], muscle: true }],
+    };
     const trainingView = await resolveWindowsShowData(
       request,
       { topic: 'training', muscle: 'Chest', intent: 'view' },
       new AbortController().signal,
-      { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
+      { now: fixedNow, snapshot: weekOnlyTrainingSnapshot },
     );
-    expect(trainingView.command).toEqual({ operation: 'show-data', topic: 'training', period: 'month', muscle: 'Chest' });
+    expect(trainingView.command).toEqual({ operation: 'show-data', topic: 'training', muscle: 'Chest' });
+    expect('period' in trainingView.command).toBe(false);
     expect(trainingView.answer).toContain('Opening Chest training view');
+    expect(gymSpy).toHaveBeenCalledTimes(gymCallsBefore);
+
+    // intent: 'data' with omitted period checks the snapshot for the topic's data default and never substitutes an unadvertised period
+    await expectShowDataError(
+      resolveWindowsShowData(request, { topic: 'training', muscle: 'Chest', intent: 'data' }, new AbortController().signal, {
+        now: fixedNow,
+        snapshot: weekOnlyTrainingSnapshot,
+      }),
+      'capability_unavailable',
+    );
     expect(gymSpy).toHaveBeenCalledTimes(gymCallsBefore);
 
     const noteView = await resolveWindowsShowData(
@@ -678,40 +726,62 @@ describe('windows-show-data v2 capability snapshot gating', () => {
 describe('windows-show-data authorization and abort handling', () => {
   const fixedNow = () => new Date('2026-04-15T10:00:00Z');
 
-  it('rejects unauthenticated, wrong-owner, service-principal, and background-wake requests before calling tools', async () => {
-    const toolSpy = vi.fn(async () => ({ items: [], next: null }));
+  it('rejects unauthenticated, wrong-owner, bare agent, service-principal, and background-wake requests before calling tools or billing', async () => {
+    const toolSpy = vi.fn(async () => ({ status: 'empty', items: [], coverage: { hasMore: false, next: null } }));
+    const azureSpy = vi.fn();
+    const usageBilling: UsageBilling = {
+      azure: azureSpy,
+      github: vi.fn(),
+      close: async () => undefined,
+    };
     const cases: MockFixtureOptions[] = [
       { principal: null, agentPrincipal: null },
       { principal: { objectId: '00000000-0000-4000-8000-000000000001' } },
+      { principal: null, agentPrincipal: { kind: 'jarvis-agent' } },
       { extraRequest: { runnerPrincipal: { kind: 'runner' } } },
       { extraRequest: { pcBridgePrincipal: { kind: 'pc' } } },
+      { extraRequest: { phoneEventGridPrincipal: { kind: 'phone-event-grid' } } },
+      { extraRequest: { deployPrincipal: { kind: 'deploy' } } },
+      { extraRequest: { nutritionExportPrincipal: { kind: 'nutrition-export' } } },
       { extraRequest: { healthConnectorPrincipal: { kind: 'jarvis-daily-connector', objectId: OWNER_ID } } },
       { extraRequest: { piMcpAccess: true } },
       { principal: { objectId: OWNER_ID }, agentPrincipal: { kind: 'jarvis-agent' } },
+      { principal: { objectId: OWNER_ID }, extraRequest: { jarvisPi: 'wake' } },
       { principal: null, agentPrincipal: { kind: 'jarvis-agent' }, extraRequest: { jarvisPi: 'wake' } },
       { principal: null, agentPrincipal: { kind: 'unknown-agent' } },
     ];
     for (const fixture of cases) {
-      const { request } = makeRequest({ ...fixture, tools: [makeTool('health_query', toolSpy)] });
+      const { request } = makeRequest({
+        ...fixture,
+        usageBilling,
+        tools: [makeTool('health_query', toolSpy), makeTool('get_usage', toolSpy)],
+      });
       await expectShowDataError(
         resolveWindowsShowData(request, { topic: 'steps', period: 'today' }, new AbortController().signal, { now: fixedNow }),
         'unauthorized',
       );
+      await expectShowDataError(
+        resolveWindowsShowData(request, { topic: 'usage', period: 'month' }, new AbortController().signal, { now: fixedNow }),
+        'unauthorized',
+      );
     }
     expect(toolSpy).not.toHaveBeenCalled();
+    expect(azureSpy).not.toHaveBeenCalled();
   });
 
   it('rejects agentPrincipal without owner credentials on note lookup and surfaces AuthenticationDenied from tools', async () => {
+    const historySpy = vi.fn();
     const { request: agentReq } = makeRequest({
       principal: null,
       agentPrincipal: { kind: 'jarvis-agent' },
       headers: {},
-      inject: () => ({ statusCode: 200, body: { notes: [], hasMore: false } }),
+      vaultNoteHistory: { editedNotesInRange: historySpy },
     });
     await expectShowDataError(
       resolveWindowsShowData(agentReq, { topic: 'note', period: 'yesterday' }, new AbortController().signal, { now: fixedNow }),
       'unauthorized',
     );
+    expect(historySpy).not.toHaveBeenCalled();
 
     const { request: deniedToolReq } = makeRequest({
       tools: [makeTool('health_query', async () => { throw new AuthenticationDenied(403); })],
@@ -722,16 +792,33 @@ describe('windows-show-data authorization and abort handling', () => {
     );
   });
 
-  it('honors pre-aborted and mid-flight AbortSignal for both tool calls and note inject calls', async () => {
+  it('honors pre-aborted and mid-flight AbortSignal without triggering downstream calls after cancellation', async () => {
     const preAborted = new AbortController();
     preAborted.abort();
-    const toolSpy = vi.fn(async () => ({ items: [], next: null }));
+    const toolSpy = vi.fn(async () => ({ status: 'empty', items: [], coverage: { hasMore: false, next: null } }));
     const { request: req1 } = makeRequest({ tools: [makeTool('health_query', toolSpy)] });
     await expectShowDataError(
       resolveWindowsShowData(req1, { topic: 'steps', period: 'today' }, preAborted.signal, { now: fixedNow }),
       'aborted',
     );
     expect(toolSpy).not.toHaveBeenCalled();
+
+    // Mid-flight abort during first health_query page must NOT invoke page 2
+    const pageAbort = new AbortController();
+    const pagedHealth = vi.fn(async () => {
+      pageAbort.abort();
+      return {
+        status: 'available',
+        items: [{ sleep_date: '2026-04-09', asleep_hours: 7 }],
+        coverage: { hasMore: true, next: { date: '2026-04-09', key: '2026-04-09' } },
+      };
+    });
+    const { request: reqPage } = makeRequest({ tools: [makeTool('health_query', pagedHealth)] });
+    await expectShowDataError(
+      resolveWindowsShowData(reqPage, { topic: 'sleep', period: 'week' }, pageAbort.signal, { now: fixedNow }),
+      'aborted',
+    );
+    expect(pagedHealth).toHaveBeenCalledTimes(1);
 
     // Mid-flight abort during hanging tool call
     const controller = new AbortController();
@@ -742,14 +829,38 @@ describe('windows-show-data authorization and abort handling', () => {
     controller.abort();
     await expectShowDataError(pendingTool, 'aborted');
 
-    // Mid-flight abort during hanging /notes inject call
+    // Mid-flight abort during hanging note history lookup
     const noteController = new AbortController();
     const { request: req3 } = makeRequest({
-      inject: () => new Promise(() => { /* never settles */ }),
+      vaultNoteHistory: {
+        editedNotesInRange: () => new Promise(() => { /* never settles */ }),
+      },
     });
     const pendingNote = resolveWindowsShowData(req3, { topic: 'note', period: 'yesterday' }, noteController.signal, { now: fixedNow });
     noteController.abort();
     await expectShowDataError(pendingNote, 'aborted');
+
+    // Mid-flight abort after get_usage must NOT invoke usageBilling.azure
+    const usageAbort = new AbortController();
+    const azureSpy = vi.fn();
+    const { request: req4 } = makeRequest({
+      tools: [makeTool('get_usage', async () => {
+        usageAbort.abort();
+        return {
+          period: 'current_month',
+          from: '2026-04-01T00:00:00.000Z',
+          to: '2026-04-15T10:00:00.000Z',
+          total: { dkk: 10, usd: 1.5, estimatedEntries: 0, unverifiedEntries: 0, costStatus: 'measured' },
+          truncated: false,
+        };
+      })],
+      usageBilling: { azure: azureSpy, github: vi.fn(), close: async () => undefined },
+    });
+    await expectShowDataError(
+      resolveWindowsShowData(req4, { topic: 'usage', period: 'month' }, usageAbort.signal, { now: fixedNow }),
+      'aborted',
+    );
+    expect(azureSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -766,8 +877,9 @@ describe('windows-show-data topic resolvers', () => {
         limit: 100,
       });
       return {
+        status: 'available',
         items: [{ metric_date: '2026-04-15', metric_name: 'step_count', value: 8420, unit: 'count' }],
-        next: null,
+        coverage: { hasMore: false, next: null },
       };
     });
     const { request, logCalls } = makeRequest({ tools: [makeTool('health_query', execute)] });
@@ -781,40 +893,71 @@ describe('windows-show-data topic resolvers', () => {
 
     // Empty observation must not invent zero steps
     const { request: emptyReq } = makeRequest({
-      tools: [makeTool('health_query', async () => ({ items: [], next: null }))],
+      tools: [makeTool('health_query', async () => ({ status: 'empty', items: [], coverage: { hasMore: false, next: null } }))],
     });
     const empty = await resolveWindowsShowData(emptyReq, { topic: 'steps', period: 'today' }, new AbortController().signal, { now: fixedNow });
-    expect(empty.answer).toContain('No steps recorded');
+    expect(empty.answer).toContain('No retained Apple Health step records');
     expect(empty.answer).not.toContain('0 steps');
   });
 
-  it('resolves sleep trend from health_query across paginated results', async () => {
+  it('resolves sleep trend across coverage.next pagination and fails closed on partial, loop, or truncated pages', async () => {
     const execute = vi.fn()
       .mockResolvedValueOnce({
+        status: 'available',
         items: [
           { sleep_date: '2026-04-09', asleep_hours: 6.5 },
           { sleep_date: '2026-04-10', asleep_hours: 6.75 },
         ],
-        next: { date: '2026-04-10', key: '2026-04-10' },
+        coverage: { hasMore: true, next: { date: '2026-04-10', key: '2026-04-10' } },
       })
       .mockResolvedValueOnce({
+        status: 'available',
         items: [
           { sleep_date: '2026-04-13', total_sleep_hours: 7.5 },
           { sleep_date: '2026-04-15', asleep_hours: 8.0 },
         ],
-        next: null,
+        coverage: { hasMore: false, next: null },
       });
     const { request } = makeRequest({ tools: [makeTool('health_query', execute)] });
     const result = await resolveWindowsShowData(request, { topic: 'sleep' }, new AbortController().signal, { now: fixedNow });
 
     expect(result.command).toEqual({ operation: 'show-data', topic: 'sleep', period: 'week' });
     expect(execute).toHaveBeenCalledTimes(2);
-    expect(result.answer).toContain('4 nights');
+    expect(result.answer).toContain('4 retained Apple Health nights');
+    expect(result.answer).toContain('the past 7 days');
     expect(result.answer).toContain('trending up');
     expect(result.answer).toContain('2026-04-15 8 h');
+
+    // Cursor loop must fail closed instead of looping or returning partial totals
+    const loopingHealth = vi.fn(async () => ({
+      status: 'available',
+      items: [{ sleep_date: '2026-04-10', asleep_hours: 7 }],
+      coverage: { hasMore: true, next: { date: '2026-04-10', key: '2026-04-10' } },
+    }));
+    const { request: loopReq } = makeRequest({ tools: [makeTool('health_query', loopingHealth)] });
+    await expectShowDataError(
+      resolveWindowsShowData(loopReq, { topic: 'sleep', period: 'week' }, new AbortController().signal, { now: fixedNow }),
+      'upstream_unavailable',
+    );
+    expect(loopingHealth).toHaveBeenCalledTimes(2);
+
+    // status: 'partial' without next cursor, hasMore without next, detailMetricsTruncated, and missing coverage all fail closed
+    const incompletePayloads = [
+      { status: 'partial', items: [{ sleep_date: '2026-04-10', asleep_hours: 7 }], coverage: { hasMore: false, next: null } },
+      { status: 'available', items: [{ sleep_date: '2026-04-10', asleep_hours: 7 }], coverage: { hasMore: true, next: null } },
+      { status: 'available', items: [{ sleep_date: '2026-04-10', asleep_hours: 7 }], coverage: { hasMore: false, next: null, detailMetricsTruncated: true } },
+      { items: [{ sleep_date: '2026-04-10', asleep_hours: 7 }], next: null }, // legacy invalid shape
+    ];
+    for (const payload of incompletePayloads) {
+      const { request: badReq } = makeRequest({ tools: [makeTool('health_query', async () => payload)] });
+      await expectShowDataError(
+        resolveWindowsShowData(badReq, { topic: 'sleep', period: 'week' }, new AbortController().signal, { now: fixedNow }),
+        'upstream_unavailable',
+      );
+    }
   });
 
-  it('resolves Chest training for last calendar month (including year rollover & leap year) and guards truncation', async () => {
+  it('resolves Chest training from startedAt (no gymDay), guards limited/truncated coverage, and scopes to manual sessions', async () => {
     expect(previousCalendarMonth('2026-01-10')).toEqual({ monthKey: '2025-12', startDate: '2025-12-01', endDate: '2025-12-31' });
     expect(previousCalendarMonth('2024-03-05')).toEqual({ monthKey: '2024-02', startDate: '2024-02-01', endDate: '2024-02-29' });
 
@@ -822,11 +965,12 @@ describe('windows-show-data topic resolvers', () => {
       expect(input).toEqual({ operation: 'list', limit: 100, muscleGroup: 'Chest' });
       return {
         items: [
-          { gymDay: '2026-04-02', muscleGroups: ['Chest', 'Triceps'], durationMinutes: 60, deletedAt: null },
-          { gymDay: '2026-03-27', muscleGroups: ['Chest'], durationMinutes: 55, deletedAt: null },
-          { gymDay: '2026-03-14', muscleGroups: ['Chest', 'Core'], durationMinutes: 50, deletedAt: null },
-          { gymDay: '2026-03-05', muscleGroups: ['Chest'], durationMinutes: 45, deletedAt: '2026-03-06T00:00:00Z' },
-          { gymDay: '2026-02-28', muscleGroups: ['Chest'], durationMinutes: 60, deletedAt: null },
+          { startedAt: '2026-04-02T16:00:00.000Z', muscleGroups: ['Chest', 'Triceps'], durationMinutes: 60, deletedAt: null },
+          { startedAt: '2026-03-27T17:30:00.000Z', muscleGroups: ['Chest'], durationMinutes: 55, deletedAt: null },
+          // 2026-03-13T23:30:00Z is 2026-03-14 00:30 CET in Europe/Copenhagen!
+          { startedAt: '2026-03-13T23:30:00.000Z', muscleGroups: ['Chest', 'Core'], durationMinutes: 50, deletedAt: null },
+          { startedAt: '2026-03-05T10:00:00.000Z', muscleGroups: ['Chest'], durationMinutes: 45, deletedAt: '2026-03-06T00:00:00Z' },
+          { startedAt: '2026-02-28T10:00:00.000Z', muscleGroups: ['Chest'], durationMinutes: 60, deletedAt: null },
         ],
         hasMore: false,
         limited: false,
@@ -840,25 +984,45 @@ describe('windows-show-data topic resolvers', () => {
       { now: fixedNow },
     );
     expect(result.command).toEqual({ operation: 'show-data', topic: 'training', period: 'last_month', muscle: 'Chest' });
-    expect(result.answer).toContain('2 Chest training sessions in last month (2026-03)');
+    expect(result.answer).toContain('2 Chest manual training sessions in last calendar month (2026-03)');
     expect(result.answer).toContain('2026-03-14, 2026-03-27');
     expect(result.answer).toContain('105 min');
+    expect(result.answer).toContain('Apple Health watch workouts are not included');
 
-    // Bounded history that didn't even reach last month must fail explicitly instead of claiming 0 sessions
-    const { request: truncatedReq } = makeRequest({
+    // Limited + empty, limited + never reached endDate, limited + zero matches inside window, and missing startedAt all fail closed
+    const badGymPayloads = [
+      { items: [], hasMore: true, limited: true },
+      { items: [{ startedAt: '2026-04-10T10:00:00.000Z', muscleGroups: ['Chest'], durationMinutes: 40, deletedAt: null }], hasMore: true, limited: true },
+      { items: [{ startedAt: '2026-03-20T10:00:00.000Z', muscleGroups: ['Back'], durationMinutes: 40, deletedAt: null }], hasMore: true, limited: true },
+      { items: [{ gymDay: '2026-03-20', muscleGroups: ['Chest'], durationMinutes: 40, deletedAt: null }], hasMore: false, limited: false },
+    ];
+    for (const payload of badGymPayloads) {
+      const { request: badReq } = makeRequest({ tools: [makeTool('gym_sessions', async () => payload)] });
+      await expectShowDataError(
+        resolveWindowsShowData(badReq, { topic: 'training', period: 'last_month', muscle: 'Chest' }, new AbortController().signal, { now: fixedNow }),
+        'upstream_unavailable',
+      );
+    }
+
+    // Limited + non-empty match within range explicitly labels "At least N ... (history truncated)"
+    const { request: partialGymReq } = makeRequest({
       tools: [makeTool('gym_sessions', async () => ({
-        items: [{ gymDay: '2026-04-10', muscleGroups: ['Chest'], durationMinutes: 40, deletedAt: null }],
+        items: [{ startedAt: '2026-03-20T10:00:00.000Z', muscleGroups: ['Chest'], durationMinutes: 45, deletedAt: null }],
         hasMore: true,
         limited: true,
       }))],
     });
-    await expectShowDataError(
-      resolveWindowsShowData(truncatedReq, { topic: 'training', period: 'last_month', muscle: 'Chest' }, new AbortController().signal, { now: fixedNow }),
-      'upstream_unavailable',
+    const partialGym = await resolveWindowsShowData(
+      partialGymReq,
+      { topic: 'training', period: 'last_month', muscle: 'Chest' },
+      new AbortController().signal,
+      { now: fixedNow },
     );
+    expect(partialGym.answer).toContain('At least 1 Chest manual training session');
+    expect(partialGym.answer).toContain('omitted by history limit');
   });
 
-  it('resolves overdue Work tasks respecting owner date/time boundaries and preferring owner /vault/tasks route', async () => {
+  it('resolves overdue Work tasks via owner /vault/tasks only, rejects truncated results, and never falls back to vault_search', async () => {
     const taskPayload = {
       items: [
         { text: 'Submit Q1 report', scope: 'work', done: false, dueDate: '2026-04-14', dueAt: null },
@@ -887,7 +1051,7 @@ describe('windows-show-data topic resolvers', () => {
 
     expect(injectSpy).toHaveBeenCalledTimes(1);
     expect(result.command).toEqual({ operation: 'show-data', topic: 'tasks', scope: 'work', filter: 'overdue' });
-    expect(result.answer).toContain('2 overdue Work tasks');
+    expect(result.answer).toContain('2 overdue Work Vault tasks');
     expect(result.answer).toContain('Submit Q1 report');
     expect(result.answer).toContain('Morning deadline');
     expect(result.answer).not.toContain('Afternoon deadline');
@@ -895,24 +1059,26 @@ describe('windows-show-data topic resolvers', () => {
     expect(result.answer).not.toContain('Personal overdue');
     expect(logCalls).toHaveLength(0);
 
-    // Also works through vault_search tool when called via jarvis-agent (no /vault/tasks owner route)
-    const vaultSearch = vi.fn(async (input: unknown) => {
-      expect(input).toEqual({ kind: 'tasks', state: 'open', k: 40 });
-      return { ...taskPayload, truncated: true };
+    // No 40-result vault_search fallback when /vault/tasks route is absent
+    const vaultSearchSpy = vi.fn();
+    const { request: noRouteReq } = makeRequest({
+      tools: [makeTool('vault_search', vaultSearchSpy)],
     });
-    const { request: agentReq } = makeRequest({
-      principal: null,
-      agentPrincipal: { kind: 'jarvis-agent' },
-      tools: [makeTool('vault_search', vaultSearch)],
-    });
-    const agentResult = await resolveWindowsShowData(
-      agentReq,
-      { topic: 'tasks', scope: 'work', filter: 'overdue' },
-      new AbortController().signal,
-      { now: fixedNow },
+    await expectShowDataError(
+      resolveWindowsShowData(noRouteReq, { topic: 'tasks', scope: 'work', filter: 'overdue' }, new AbortController().signal, { now: fixedNow }),
+      'capability_unavailable',
     );
-    expect(agentResult.answer).toContain('2 overdue Work tasks');
-    expect(agentResult.answer).toContain('task list truncated');
+    expect(vaultSearchSpy).not.toHaveBeenCalled();
+
+    // Truncated /vault/tasks response must fail closed instead of claiming absence or partial totals
+    const { request: truncatedTasksReq } = makeRequest({
+      routes: ['GET /vault/tasks'],
+      inject: () => ({ statusCode: 200, body: { items: [], truncated: true } }),
+    });
+    await expectShowDataError(
+      resolveWindowsShowData(truncatedTasksReq, { topic: 'tasks', scope: 'work', filter: 'overdue' }, new AbortController().signal, { now: fixedNow }),
+      'upstream_unavailable',
+    );
 
     // Tasks due tomorrow scoped to Work (uses owner timezone for dueAt)
     const tomorrowPayload = {
@@ -940,7 +1106,7 @@ describe('windows-show-data topic resolvers', () => {
       period: 'tomorrow',
       scope: 'work',
     });
-    expect(tomorrowResult.answer).toContain('2 open Work tasks due tomorrow (2026-04-16)');
+    expect(tomorrowResult.answer).toContain('2 open Work Vault tasks due tomorrow (2026-04-16)');
     expect(tomorrowResult.answer).toContain('Tomorrow morning sync');
     expect(tomorrowResult.answer).toContain('Late tonight UTC is tomorrow CEST');
     expect(tomorrowResult.answer).not.toContain('Due today only');
@@ -1005,7 +1171,7 @@ describe('windows-show-data topic resolvers', () => {
       },
     });
     expect(isValidWindowsShowDataCommand(result.command)).toBe(true);
-    expect(result.answer).toContain('Personal calendar free periods of at least 15 minutes');
+    expect(result.answer).toContain('Personal calendar free periods of at least 15 minutes (default)');
     expect(result.answer).toContain('tomorrow (2026-03-29)');
     expect(result.answer).toContain('09:00–12:00');
     expect(result.answer).toContain('15:00–24:00');
@@ -1131,11 +1297,12 @@ describe('windows-show-data topic resolvers', () => {
     }
   });
 
-  it('resolves ordinary calendar last_month view without availability', async () => {
+  it('resolves ordinary calendar views using subject (not summary), forward 7-day label, truncation guard, and error preservation', async () => {
     const listEvents = vi.fn(async (input: unknown) => {
       expect(input).toEqual({ start: '2026-03-01', end: '2026-03-31', maxResults: 100 });
       return {
-        events: [{ summary: 'Dentist', startLocal: '2026-03-12 10:00' }],
+        timeZone: 'Europe/Copenhagen',
+        events: [{ subject: 'Dentist', startLocal: '2026-03-12 10:00' }],
         truncated: false,
       };
     });
@@ -1149,14 +1316,57 @@ describe('windows-show-data topic resolvers', () => {
     expect(result.command).toEqual({ operation: 'show-data', topic: 'calendar', period: 'last_month' });
     expect('availability' in result.command).toBe(false);
     expect(isValidWindowsShowDataCommand(result.command)).toBe(true);
-    expect(result.answer).toContain('1 personal calendar event for 2026-03-01 to 2026-03-31');
+    expect(result.answer).toContain('1 personal calendar event for last calendar month (2026-03-01 to 2026-03-31)');
+    expect(result.answer).toContain('Dentist');
+
+    // Forward 7-day calendar week explicitly labeled "the next 7 days"
+    const weekCal = vi.fn(async () => ({
+      timeZone: 'Europe/Copenhagen',
+      events: [{ subject: 'Trip', startLocal: '2026-04-18 09:00' }],
+      truncated: true,
+    }));
+    const { request: weekReq } = makeRequest({ tools: [makeTool('calendar_list_events', weekCal)] });
+    const weekRes = await resolveWindowsShowData(
+      weekReq,
+      { topic: 'calendar', period: 'week' },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(weekRes.answer).toContain('At least 1 personal calendar event for the next 7 days');
+    expect(weekRes.answer).toContain('Trip');
+    expect(weekRes.answer).toContain('list truncated');
+
+    // Truncated + empty calendar list must fail closed instead of claiming no events
+    const { request: truncEmptyReq } = makeRequest({
+      tools: [makeTool('calendar_list_events', async () => ({ timeZone: 'Europe/Copenhagen', events: [], truncated: true }))],
+    });
+    await expectShowDataError(
+      resolveWindowsShowData(truncEmptyReq, { topic: 'calendar', period: 'today' }, new AbortController().signal, { now: fixedNow }),
+      'upstream_unavailable',
+    );
+
+    // ToolFailure error message from calendar service is preserved on WindowsShowDataError
+    const { request: failCalReq } = makeRequest({
+      tools: [makeTool('calendar_find_free_slots', async () => {
+        throw new ToolFailure('Personal calendar coverage was incomplete because one calendar failed to load.');
+      })],
+    });
+    const preserved = await expectShowDataError(
+      resolveWindowsShowData(failCalReq, { topic: 'calendar', period: 'tomorrow', filter: 'free' }, new AbortController().signal, { now: fixedNow }),
+      'upstream_unavailable',
+    );
+    expect(preserved.message).toContain('Personal calendar coverage was incomplete');
   });
 
-  it('resolves usage costs from get_usage and usageBilling without fabricating unavailable values', async () => {
+  it('resolves usage costs with UTC vs local ranges, null currency safety, unverified/unpriced disclosure, and Copenhagen month boundary', async () => {
     const getUsage = vi.fn(async (input: unknown) => {
       expect(input).toEqual({ period: 'current_month' });
       return {
-        total: { dkk: 142.5, usd: 20.75, estimatedEntries: 1 },
+        period: 'current_month',
+        from: '2026-04-01T00:00:00.000Z',
+        to: '2026-04-15T10:00:00.000Z',
+        total: { dkk: 142.5, usd: 20.75, estimatedEntries: 1, unverifiedEntries: 2, costStatus: 'unverified' },
+        unpricedToolCalls: [{ tool: 'x_read', calls: 3 }],
         truncated: false,
       };
     });
@@ -1202,11 +1412,85 @@ describe('windows-show-data topic resolvers', () => {
       { now: fixedNow },
     );
     expect(result.command).toEqual({ operation: 'show-data', topic: 'usage', period: 'month' });
+    expect(result.answer).toContain('month-to-date');
     expect(result.answer).toContain('142.50 DKK');
     expect(result.answer).toContain('20.75 USD');
-    expect(result.answer).toContain('includes estimates');
+    expect(result.answer).toContain('UTC 2026-04-01 to 2026-04-15');
+    expect(result.answer).toContain('unverified pricing');
+    expect(result.answer).toContain('1 estimated entry');
+    expect(result.answer).toContain('2 unverified entries');
+    expect(result.answer).toContain('unpriced tool group');
     expect(result.answer).toContain('310.25 DKK');
+    expect(result.answer).toContain('Europe/Copenhagen 2026-04-01 to 2026-04-15');
     expect(result.answer).toContain('2026-04-14');
+    expect(result.answer).toContain('not combined');
+
+    // Copenhagen month boundary (2026-04-30T22:30:00Z is 2026-05-01 00:30 CEST) + null Azure currency (never assumes USD!)
+    const boundaryNow = () => new Date('2026-04-30T22:30:00Z');
+    const nullCurrencyBilling: UsageBilling = {
+      azure: vi.fn(async () => ({
+        period: 'current_month' as const,
+        groupBy: 'service' as const,
+        timeZone: 'Europe/Copenhagen',
+        today: '2026-05-01',
+        bill: {
+          status: 'ok' as const,
+          fetchedAt: '2026-04-30T22:30:00Z',
+          stale: false,
+          currency: null,
+          from: '2026-05-01',
+          to: '2026-05-01',
+          days: 1,
+          billedThrough: null,
+          total: 0,
+          previous: null,
+          groups: [],
+          groupCount: 0,
+          series: [],
+          daily: [],
+        },
+        budget: { status: 'not_connected' as const, reason: 'none', checkedAt: '2026-04-30T22:30:00Z' },
+      })),
+      github: vi.fn(async () => ({ status: 'not_connected' as const, reason: 'none', checkedAt: '' })),
+      close: async () => undefined,
+    };
+    const { request: boundaryReq } = makeRequest({
+      tools: [makeTool('get_usage', async () => ({
+        period: 'current_month',
+        from: '2026-04-01T00:00:00.000Z',
+        to: '2026-04-30T22:30:00.000Z',
+        total: { dkk: 99, usd: 14, estimatedEntries: 0, unverifiedEntries: 0, costStatus: 'measured' },
+        unpricedToolCalls: [],
+        truncated: false,
+      }))],
+      usageBilling: nullCurrencyBilling,
+    });
+    const boundaryRes = await resolveWindowsShowData(
+      boundaryReq,
+      { topic: 'usage', period: 'month' },
+      new AbortController().signal,
+      { now: boundaryNow },
+    );
+    expect(boundaryRes.answer).toContain('UTC 2026-04-01 to 2026-04-30');
+    expect(boundaryRes.answer).toContain('Europe/Copenhagen 2026-05-01 to 2026-05-01');
+    expect(boundaryRes.answer).toContain('no billed cost recorded (currency unspecified)');
+    expect(boundaryRes.answer).toContain('Ranges differ');
+    expect(boundaryRes.answer).not.toContain('0.00 USD');
+
+    // Truncated get_usage must fail closed instead of returning understated totals
+    const { request: truncUsageReq } = makeRequest({
+      tools: [makeTool('get_usage', async () => ({
+        period: 'current_month',
+        from: '2026-04-01T00:00:00.000Z',
+        to: '2026-04-15T10:00:00.000Z',
+        total: { dkk: 50, usd: 7.25, estimatedEntries: 0, unverifiedEntries: 0, costStatus: 'measured' },
+        truncated: true,
+      }))],
+    });
+    await expectShowDataError(
+      resolveWindowsShowData(truncUsageReq, { topic: 'usage', period: 'month' }, new AbortController().signal, { now: fixedNow }),
+      'upstream_unavailable',
+    );
 
     // Unavailable Azure bill with working model usage is disclosed explicitly, never fabricated as 0
     const unavailableBilling: UsageBilling = {
@@ -1222,7 +1506,13 @@ describe('windows-show-data topic resolvers', () => {
       close: async () => undefined,
     };
     const { request: partialUsageReq } = makeRequest({
-      tools: [makeTool('get_usage', async () => ({ total: { dkk: 50, usd: 7.25, estimatedEntries: 0 }, truncated: false }))],
+      tools: [makeTool('get_usage', async () => ({
+        period: 'last_month',
+        from: '2026-03-01T00:00:00.000Z',
+        to: '2026-04-01T00:00:00.000Z',
+        total: { dkk: 50, usd: 7.25, estimatedEntries: 0, unverifiedEntries: 0, costStatus: 'measured' },
+        truncated: false,
+      }))],
       usageBilling: unavailableBilling,
     });
     const partialUsage = await resolveWindowsShowData(
@@ -1232,35 +1522,25 @@ describe('windows-show-data topic resolvers', () => {
       { now: fixedNow },
     );
     expect(partialUsage.answer).toContain('50.00 DKK');
-    expect(partialUsage.answer).toContain('Azure bill: currently unavailable');
+    expect(partialUsage.answer).toContain('Azure bill (Europe/Copenhagen): currently unavailable');
   });
 });
 
-describe('windows-show-data note resolution (actual edit metadata, timezone, ambiguity)', () => {
+describe('windows-show-data note resolution (authoritative commit history, timezone, ambiguity)', () => {
   // 2026-04-15T10:00:00Z => today is 2026-04-15, yesterday is 2026-04-14 in Europe/Copenhagen (CEST +02:00)
   // Yesterday window in UTC: [2026-04-13T22:00:00Z, 2026-04-14T22:00:00Z)
   const fixedNow = () => new Date('2026-04-15T10:00:00Z');
 
-  it('resolves the unique note edited yesterday using owner timezone boundaries (including Voice WebSocket token)', async () => {
-    const pages = [
-      {
-        notes: [
-          // 2026-04-14T22:15:00Z is 2026-04-15 00:15 CEST => TODAY, must NOT match yesterday!
-          { path: 'Work/Midnight Today.md', title: 'Midnight Today', folder: 'Work', directory: 'Work', updatedAt: '2026-04-14T22:15:00.000Z' },
-          // 2026-04-13T22:30:00Z is 2026-04-14 00:30 CEST => YESTERDAY, MUST match!
-          { path: 'Work/Architecture Brief.md', title: 'Architecture Brief', folder: 'Work', directory: 'Work', updatedAt: '2026-04-13T22:30:00.000Z' },
-        ],
-        hasMore: true,
-      },
-      {
-        notes: [
-          // 2026-04-13T21:59:00Z is 2026-04-13 23:59 CEST => two days ago, stops pagination!
-          { path: 'Personal/Earlier.md', title: 'Earlier', folder: 'Personal', directory: 'Personal', updatedAt: '2026-04-13T21:59:00.000Z' },
-        ],
-        hasMore: true,
-      },
-    ];
-    let pageCalls = 0;
+  it('resolves the unique note edited yesterday via authoritative vaultNoteHistory (never /notes?sort=updated)', async () => {
+    const editedNotesInRange = vi.fn(async (_req: FastifyRequest, startUtc: Date, endUtcExclusive: Date) => {
+      expect(startUtc.toISOString()).toBe('2026-04-13T22:00:00.000Z');
+      expect(endUtcExclusive.toISOString()).toBe('2026-04-14T22:00:00.000Z');
+      return {
+        status: 'ok' as const,
+        notes: [{ path: 'Work/Architecture Brief.md', title: 'Architecture Brief' }],
+      };
+    });
+    const injectSpy = vi.fn();
     const { request, logCalls } = makeRequest({
       method: 'GET',
       routeUrl: '/voice',
@@ -1268,11 +1548,8 @@ describe('windows-show-data note resolution (actual edit metadata, timezone, amb
         upgrade: 'websocket',
         'sec-websocket-protocol': `${VOICE_SUBPROTOCOL}, jarvis.auth.aaa.bbb.ccc`,
       },
-      inject: ({ url, headers }) => {
-        expect(headers?.authorization).toBe('Bearer aaa.bbb.ccc');
-        expect(url).toContain('/notes?sort=updated&limit=100');
-        return { statusCode: 200, body: pages[pageCalls++]! };
-      },
+      vaultNoteHistory: { editedNotesInRange },
+      inject: injectSpy,
     });
 
     const result = await resolveWindowsShowData(
@@ -1282,7 +1559,8 @@ describe('windows-show-data note resolution (actual edit metadata, timezone, amb
       { now: fixedNow },
     );
 
-    expect(pageCalls).toBe(2);
+    expect(editedNotesInRange).toHaveBeenCalledTimes(1);
+    expect(injectSpy).not.toHaveBeenCalled();
     // Outgoing note command MUST contain ONLY operation, topic, notePath (no period!)
     expect(result.command).toEqual({
       operation: 'show-data',
@@ -1297,16 +1575,15 @@ describe('windows-show-data note resolution (actual edit metadata, timezone, amb
 
   it('throws explicit ambiguous error without leaking paths/titles when multiple notes were edited yesterday', async () => {
     const { request, logCalls } = makeRequest({
-      inject: () => ({
-        statusCode: 200,
-        body: {
+      vaultNoteHistory: {
+        editedNotesInRange: async () => ({
+          status: 'ok',
           notes: [
-            { path: 'Work/Secret Project Alpha.md', title: 'Secret Project Alpha', folder: 'Work', directory: 'Work', updatedAt: '2026-04-14T14:00:00.000Z' },
-            { path: 'Personal/Private Diary.md', title: 'Private Diary', folder: 'Personal', directory: 'Personal', updatedAt: '2026-04-14T08:00:00.000Z' },
+            { path: 'Work/Secret Project Alpha.md', title: 'Secret Project Alpha' },
+            { path: 'Personal/Private Diary.md', title: 'Private Diary' },
           ],
-          hasMore: false,
-        },
-      }),
+        }),
+      },
     });
 
     const err = await expectShowDataError(
@@ -1319,41 +1596,36 @@ describe('windows-show-data note resolution (actual edit metadata, timezone, amb
     expect(logCalls).toHaveLength(0);
   });
 
-  it('throws not_found when no note was edited yesterday, and upstream_unavailable when page bound is exceeded', async () => {
+  it('maps empty history to not_found, incomplete history to upstream_unavailable, missing adapter to capability_unavailable, and auth error to unauthorized', async () => {
     const { request: noneReq } = makeRequest({
-      inject: () => ({
-        statusCode: 200,
-        body: {
-          notes: [
-            { path: 'Work/Old.md', title: 'Old', folder: 'Work', directory: 'Work', updatedAt: '2026-04-10T10:00:00.000Z' },
-          ],
-          hasMore: false,
-        },
-      }),
+      vaultNoteHistory: { editedNotesInRange: async () => ({ status: 'ok', notes: [] }) },
     });
     await expectShowDataError(
       resolveWindowsShowData(noneReq, { topic: 'note', period: 'yesterday' }, new AbortController().signal, { now: fixedNow }),
       'not_found',
     );
 
-    let pagesSeen = 0;
-    const { request: boundedReq } = makeRequest({
-      inject: () => {
-        pagesSeen += 1;
-        return {
-          statusCode: 200,
-          body: {
-            notes: [{ path: `Work/Today-${pagesSeen}.md`, title: `Today ${pagesSeen}`, folder: 'Work', directory: 'Work', updatedAt: '2026-04-15T08:00:00.000Z' }],
-            hasMore: true,
-          },
-        };
-      },
+    const { request: incompleteReq } = makeRequest({
+      vaultNoteHistory: { editedNotesInRange: async () => ({ status: 'incomplete', reason: 'truncated' }) },
     });
     await expectShowDataError(
-      resolveWindowsShowData(boundedReq, { topic: 'note', period: 'yesterday' }, new AbortController().signal, { now: fixedNow }),
+      resolveWindowsShowData(incompleteReq, { topic: 'note', period: 'yesterday' }, new AbortController().signal, { now: fixedNow }),
       'upstream_unavailable',
     );
-    expect(pagesSeen).toBe(10);
+
+    const { request: missingAdapterReq } = makeRequest({});
+    await expectShowDataError(
+      resolveWindowsShowData(missingAdapterReq, { topic: 'note', period: 'yesterday' }, new AbortController().signal, { now: fixedNow }),
+      'capability_unavailable',
+    );
+
+    const { request: authErrReq } = makeRequest({
+      vaultNoteHistory: { editedNotesInRange: async () => { throw new VaultHistoryAuthorizationError(); } },
+    });
+    await expectShowDataError(
+      resolveWindowsShowData(authErrReq, { topic: 'note', period: 'yesterday' }, new AbortController().signal, { now: fixedNow }),
+      'unauthorized',
+    );
   });
 
   it('resolves unique note by noteTitle, ignores body-only search matches, and rejects ambiguous titles or unsafe paths', async () => {
@@ -1490,16 +1762,15 @@ describe('windows-show-data view intent and failure isolation (no fallback, no r
   const fixedNow = () => new Date('2026-04-15T10:00:00Z');
 
   it('distinguishes view-only requests from data requests while still verifying capability and resolving notePath', async () => {
-    const stepsSpy = vi.fn(async () => ({ items: [], next: null }));
+    const stepsSpy = vi.fn(async () => ({ status: 'empty', items: [], coverage: { hasMore: false, next: null } }));
     const { request } = makeRequest({
       tools: [makeTool('health_query', stepsSpy)],
-      inject: () => ({
-        statusCode: 200,
-        body: {
-          notes: [{ path: 'Work/Yesterday.md', title: 'Yesterday', folder: 'Work', directory: 'Work', updatedAt: '2026-04-14T12:00:00.000Z' }],
-          hasMore: false,
-        },
-      }),
+      vaultNoteHistory: {
+        editedNotesInRange: async () => ({
+          status: 'ok',
+          notes: [{ path: 'Work/Yesterday.md', title: 'Yesterday' }],
+        }),
+      },
     });
 
     const viewOnly = await resolveWindowsShowData(
@@ -1512,7 +1783,7 @@ describe('windows-show-data view intent and failure isolation (no fallback, no r
     expect(viewOnly.answer).toContain('Opening steps view');
     expect(stepsSpy).not.toHaveBeenCalled();
 
-    // Note view-only STILL resolves authoritative server notePath
+    // Note view-only STILL resolves authoritative server notePath via commit history
     const noteView = await resolveWindowsShowData(
       request,
       { topic: 'note', period: 'yesterday', intent: 'view' },
@@ -1539,10 +1810,355 @@ describe('windows-show-data view intent and failure isolation (no fallback, no r
 
     const failingTool = vi.fn(async () => { throw new ToolFailure('Upstream failed'); });
     const { request: failReq } = makeRequest({ tools: [makeTool('health_query', failingTool)] });
-    await expectShowDataError(
+    const err = await expectShowDataError(
       resolveWindowsShowData(failReq, { topic: 'sleep', period: 'week' }, new AbortController().signal, { now: fixedNow }),
       'upstream_unavailable',
     );
+    expect(err.message).toContain('Upstream failed');
     expect(failingTool).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('windows-show-data offline integration with real backend tools and vault history module', () => {
+  const fixedNow = () => new Date('2026-04-15T10:00:00Z');
+
+  it('integrates with real HealthQueryService + healthQueryTool for paginated sleep and steps', async () => {
+    const service = new HealthQueryService({
+      health: () => ({
+        history: async (kind, range) => {
+          if (kind === 'metrics') {
+            return {
+              items: [
+                {
+                  metric_date: '2026-04-15',
+                  metric_name: 'step_count',
+                  value: 9321,
+                  unit: 'count',
+                  min_value: null,
+                  avg_value: null,
+                  max_value: null,
+                  sample_count: 10,
+                  fields: null,
+                  ingestion_id: 'ing-1',
+                  updated_at: '2026-04-15T09:50:00Z',
+                },
+              ],
+              next: null,
+            };
+          }
+          if (!range.after) {
+            return {
+              items: [
+                {
+                  sleep_date: '2026-04-10',
+                  asleep_hours: 6.5,
+                  in_bed_hours: 7.2,
+                  deep_hours: 1.1,
+                  rem_hours: 1.5,
+                  core_hours: 3.9,
+                  awake_hours: 0.4,
+                  sleep_start: '2026-04-09T23:00:00Z',
+                  sleep_end: '2026-04-10T06:12:00Z',
+                  sources: ['Watch'],
+                  sourcesTruncated: false,
+                  ingestion_id: 'ing-2',
+                  updated_at: '2026-04-10T07:00:00Z',
+                },
+              ],
+              next: { date: '2026-04-10', key: '2026-04-10' },
+            };
+          }
+          return {
+            items: [
+              {
+                sleep_date: '2026-04-15',
+                asleep_hours: 7.75,
+                in_bed_hours: 8.2,
+                deep_hours: 1.4,
+                rem_hours: 1.8,
+                core_hours: 4.55,
+                awake_hours: 0.3,
+                sleep_start: '2026-04-14T22:45:00Z',
+                sleep_end: '2026-04-15T06:57:00Z',
+                sources: ['Watch'],
+                sourcesTruncated: false,
+                ingestion_id: 'ing-3',
+                updated_at: '2026-04-15T07:10:00Z',
+              },
+            ],
+            next: null,
+          };
+        },
+        metricCatalog: async () => ({ items: [], next: null }),
+        workoutDetail: async () => null,
+        workoutMetrics: async () => ({ items: [], truncated: false }),
+        heartRate: async () => ({ items: [], next: null }),
+        sync: async () => ({ feeds: [], heartbeat: null, inbox: null }),
+      }),
+      nutrition: () => ({
+        history: async () => ({ rows: [], nextCursor: null }),
+        days: async () => ({ rows: [], nextCursor: null }),
+        favorites: async () => ({ rows: [], nextId: null }),
+        plans: async () => ({ rows: [], nextId: null }),
+      }),
+      briefs: () => ({
+        history: async () => ({ rows: [], nextCursor: null }),
+        detail: async () => null,
+      }),
+    } as unknown as ConstructorParameters<typeof HealthQueryService>[0], () => fixedNow().getTime());
+
+    const { request } = makeRequest({
+      tools: [healthQueryTool(service)],
+    });
+
+    const stepsRes = await resolveWindowsShowData(request, { topic: 'steps', period: 'today' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
+    });
+    expect(stepsRes.answer).toContain('9,321 steps');
+
+    const sleepRes = await resolveWindowsShowData(request, { topic: 'sleep', period: 'week' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
+    });
+    expect(sleepRes.answer).toContain('2 retained Apple Health nights');
+    expect(sleepRes.answer).toContain('2026-04-15 7 h 45 min');
+  });
+
+  it('integrates with real gymTools (sessions) using real startedAt payloads', async () => {
+    const tools = gymTools({
+      lifts: () => ({
+        history: async () => ({ items: [], hasMore: false }),
+        create: async () => { throw new Error('unused'); },
+        update: async () => null,
+        delete: async () => null,
+      }),
+      workouts: () => ({
+        history: async () => ({
+          items: [
+            {
+              id: 's1',
+              startedAt: '2026-03-19T16:30:00.000Z',
+              endedAt: '2026-03-19T17:25:00.000Z',
+              durationMinutes: 55,
+              muscleGroups: ['Chest', 'Triceps'],
+              sessionType: 'strength',
+              note: null,
+              deletedAt: null,
+              createdAt: '2026-03-19T17:25:00.000Z',
+              updatedAt: '2026-03-19T17:25:00.000Z',
+            },
+            {
+              id: 's2',
+              startedAt: '2026-04-03T16:30:00.000Z',
+              endedAt: '2026-04-03T17:20:00.000Z',
+              durationMinutes: 50,
+              muscleGroups: ['Chest'],
+              sessionType: 'strength',
+              note: null,
+              deletedAt: null,
+              createdAt: '2026-04-03T17:20:00.000Z',
+              updatedAt: '2026-04-03T17:20:00.000Z',
+            },
+          ],
+          hasMore: false,
+        }),
+        create: async () => { throw new Error('unused'); },
+        update: async () => null,
+        delete: async () => null,
+      }),
+    } as unknown as Parameters<typeof gymTools>[0]);
+    const { request } = makeRequest({ tools });
+    const res = await resolveWindowsShowData(
+      request,
+      { topic: 'training', period: 'last_month', muscle: 'Chest' },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
+    );
+    expect(res.command).toEqual({ operation: 'show-data', topic: 'training', period: 'last_month', muscle: 'Chest' });
+    expect(res.answer).toContain('1 Chest manual training session in last calendar month (2026-03)');
+    expect(res.answer).toContain('2026-03-19');
+    expect(res.answer).toContain('55 min');
+  });
+
+  it('integrates with real getUsageTool and surfaces UTC range, estimated pricing, and unpriced tool calls', async () => {
+    const usageStore: UsageStore = {
+      list: async () => ({
+        entries: [
+          {
+            id: '1',
+            createdAt: '2026-04-10T10:00:00.000Z',
+            source: 'chat',
+            role: 'chat',
+            model: 'gpt-test',
+            inputTokens: 1000,
+            outputTokens: 200,
+            costUsd: 0.25,
+            costDkk: 1.75,
+            usageStatus: 'measured',
+            costStatus: 'estimated',
+          },
+        ],
+        totalEntries: '1',
+        toolCalls: [{ tool: 'x_read', calls: 2 }],
+      }),
+    };
+    const { request } = makeRequest({
+      tools: [getUsageTool],
+      usageStore,
+    });
+    const res = await resolveWindowsShowData(
+      request,
+      { topic: 'usage', period: 'month' },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
+    );
+    expect(res.command).toEqual({ operation: 'show-data', topic: 'usage', period: 'month' });
+    expect(res.answer).toContain('1.75 DKK');
+    expect(res.answer).toContain('0.25 USD');
+    expect(res.answer).toContain('estimated pricing');
+    expect(res.answer).toContain('unpriced tool group');
+    expect(res.answer).toContain('UTC');
+  });
+
+  it('integrates with real createVaultModule + createGitHubVaultClient for authoritative yesterday note history', async () => {
+    const shaToday = 'a'.repeat(40);
+    const shaYesterdayEdit = 'b'.repeat(40);
+    const shaYesterdayCreate = 'c'.repeat(40);
+    const shaYesterdayStructural = 'd'.repeat(40);
+    const shaOlder = 'e'.repeat(40);
+
+    const commitsBySha: Record<string, unknown> = {
+      [shaToday]: {
+        sha: shaToday,
+        commit: { committer: { date: '2026-04-15T07:30:00Z' }, message: 'jarvis: rename note' },
+        parents: [{ sha: shaYesterdayEdit }],
+        files: [
+          // The note edited yesterday was renamed today — should resolve to its CURRENT path!
+          { filename: 'Work/Q2 Architecture v2.md', previous_filename: 'Work/Q2 Architecture.md', status: 'renamed', changes: 0 },
+          // Another note edited yesterday was deleted today — should be excluded!
+          { filename: 'Work/Removed Today.md', status: 'removed', changes: 5 },
+        ],
+      },
+      [shaYesterdayEdit]: {
+        sha: shaYesterdayEdit,
+        commit: { committer: { date: '2026-04-14T14:00:00Z' }, message: 'update architecture notes' },
+        parents: [{ sha: shaYesterdayCreate }],
+        files: [
+          { filename: 'Work/Q2 Architecture.md', status: 'modified', changes: 12, patch: 'private diff never logged' },
+          { filename: 'Work/Removed Today.md', status: 'modified', changes: 3 },
+          // Non-note / excluded path is ignored
+          { filename: '.obsidian/workspace.json', status: 'modified', changes: 2 },
+        ],
+      },
+      [shaYesterdayCreate]: {
+        sha: shaYesterdayCreate,
+        commit: { committer: { date: '2026-04-14T11:00:00Z' }, message: 'new note' },
+        parents: [{ sha: shaYesterdayStructural }],
+        files: [
+          // Creation only, NOT an edit -> must be excluded
+          { filename: 'Work/Brand New.md', status: 'added', changes: 20 },
+        ],
+      },
+      [shaYesterdayStructural]: {
+        sha: shaYesterdayStructural,
+        commit: { committer: { date: '2026-04-14T09:00:00Z' }, message: 'jarvis: rename note' },
+        parents: [{ sha: shaOlder }],
+        files: [
+          // Structural rename / link rewrite -> must be excluded
+          { filename: 'Work/Link Target.md', status: 'modified', changes: 2 },
+        ],
+      },
+    };
+
+    const blobArch = '1'.repeat(40);
+    const blobNew = '2'.repeat(40);
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/git/trees/')) {
+        return new Response(JSON.stringify({
+          truncated: false,
+          tree: [
+            { path: 'Work/Q2 Architecture v2.md', sha: blobArch, type: 'blob', mode: '100644', size: 120 },
+            { path: 'Work/Brand New.md', sha: blobNew, type: 'blob', mode: '100644', size: 80 },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/commits?')) {
+        return new Response(JSON.stringify([
+          { sha: shaToday, commit: { committer: { date: '2026-04-15T07:30:00Z' }, message: 'jarvis: rename note' }, parents: [{ sha: shaYesterdayEdit }] },
+          { sha: shaYesterdayEdit, commit: { committer: { date: '2026-04-14T14:00:00Z' }, message: 'update architecture notes' }, parents: [{ sha: shaYesterdayCreate }] },
+          { sha: shaYesterdayCreate, commit: { committer: { date: '2026-04-14T11:00:00Z' }, message: 'new note' }, parents: [{ sha: shaYesterdayStructural }] },
+          { sha: shaYesterdayStructural, commit: { committer: { date: '2026-04-14T09:00:00Z' }, message: 'jarvis: rename note' }, parents: [{ sha: shaOlder }] },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      const match = /\/commits\/([0-9a-f]{40})$/u.exec(url);
+      if (match && commitsBySha[match[1]!]) {
+        return new Response(JSON.stringify(commitsBySha[match[1]!]), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const client = createGitHubVaultClient({
+      tokenIssuer: { issueForContentsWrite: async () => 'synthetic-token' },
+      fetcher,
+    });
+    const indexStore = {
+      files: async () => [
+        { path: 'Work/Q2 Architecture v2.md', blobSha: blobArch, titleMissing: false, embeddingMissing: false },
+        { path: 'Work/Brand New.md', blobSha: blobNew, titleMissing: false, embeddingMissing: false },
+      ],
+      deleteFiles: async () => undefined,
+      graphFiles: async () => [
+        { path: 'Work/Q2 Architecture v2.md', title: 'Q2 Architecture v2', folder: 'Work', directory: 'Work', updatedAt: new Date('2026-04-15T07:30:00Z') },
+        { path: 'Work/Brand New.md', title: 'Brand New', folder: 'Work', directory: 'Work', updatedAt: new Date('2026-04-14T11:00:00Z') },
+      ],
+    } as unknown as VaultIndexStore;
+
+    const app = Fastify();
+    app.decorate('ownerObjectId', OWNER_ID);
+    const mod = createVaultModule({
+      client,
+      indexStore,
+      memoryStore: { getSourceMessage: async () => null },
+    });
+    await mod.synchronize(new AbortController().signal);
+    await mod.registerRoutes(app);
+
+    try {
+      const { request } = makeRequest({
+        vaultNoteHistory: app.vaultNoteHistory,
+      });
+      const res = await resolveWindowsShowData(
+        request,
+        { topic: 'note', period: 'yesterday' },
+        new AbortController().signal,
+        { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
+      );
+      expect(res.command).toEqual({
+        operation: 'show-data',
+        topic: 'note',
+        notePath: 'Work/Q2 Architecture v2.md',
+      });
+      expect(res.answer).toContain('Q2 Architecture v2');
+      expect(res.answer).toContain('2026-04-14');
+
+      // Direct call with non-owner principal is rejected by the internal adapter itself
+      const { request: nonOwnerReq } = makeRequest({
+        principal: null,
+        agentPrincipal: { kind: 'jarvis-agent' },
+        vaultNoteHistory: app.vaultNoteHistory,
+      });
+      await expect(
+        app.vaultNoteHistory!.editedNotesInRange(
+          nonOwnerReq,
+          new Date('2026-04-13T22:00:00Z'),
+          new Date('2026-04-14T22:00:00Z'),
+          new AbortController().signal,
+        ),
+      ).rejects.toBeInstanceOf(VaultHistoryAuthorizationError);
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -291,3 +291,100 @@ describe('vault client binary read', () => {
     expect(read?.bytes.equals(bytes)).toBe(true);
   });
 });
+
+describe('vault client commit history', () => {
+  it('paginates commitsSince across Link rel=next, respects maxPages, and reports incomplete when truncated', async () => {
+    const commitA = '1'.repeat(40);
+    const commitB = '2'.repeat(40);
+    const commitC = '3'.repeat(40);
+    const urls: string[] = [];
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = String(input);
+      urls.push(url);
+      if (new URL(url).searchParams.get('page') === '1') {
+        return new Response(JSON.stringify([
+          { sha: commitA, commit: { committer: { date: '2026-04-15T08:00:00Z' }, message: 'edit today' }, parents: [{ sha: commitB }] },
+        ]), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            link: '<https://api.github.com/repos/DanAakesen/vault/commits?page=2>; rel="next"',
+          },
+        });
+      }
+      return json([
+        { sha: commitB, commit: { committer: { date: '2026-04-14T10:00:00Z' }, message: 'edit yesterday' }, parents: [{ sha: commitC }] },
+      ]);
+    }) as typeof fetch;
+
+    const client = createGitHubVaultClient({ tokenIssuer: { issueForContentsWrite: async () => 'token' }, fetcher });
+    const full = await client.commitsSince!(new Date('2026-04-13T22:00:00Z'), signal, { maxPages: 3 });
+    expect(full.complete).toBe(true);
+    expect(full.commits).toEqual([
+      { sha: commitA, committedAt: new Date('2026-04-15T08:00:00Z'), message: 'edit today', parents: [commitB] },
+      { sha: commitB, committedAt: new Date('2026-04-14T10:00:00Z'), message: 'edit yesterday', parents: [commitC] },
+    ]);
+    expect(urls.every((u) => u.includes('/repos/DanAakesen/vault/commits?'))).toBe(true);
+
+    // Bounded to 1 page while rel="next" exists -> complete: false
+    const bounded = await client.commitsSince!(new Date('2026-04-13T22:00:00Z'), signal, { maxPages: 1 });
+    expect(bounded.complete).toBe(false);
+    expect(bounded.commits).toHaveLength(1);
+  });
+
+  it('reads commitDetails without retaining diff patches and marks 300-file or oversized commits truncated', async () => {
+    const commitSha = '4'.repeat(40);
+    const parentSha = '5'.repeat(40);
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith(`/commits/${commitSha}`)) {
+        return json({
+          sha: commitSha,
+          commit: { committer: { date: '2026-04-14T11:00:00Z' }, message: 'update plan' },
+          parents: [{ sha: parentSha }],
+          files: [
+            {
+              filename: 'Work/Plan.md',
+              status: 'modified',
+              changes: 4,
+              additions: 2,
+              deletions: 2,
+              patch: '@@ -1 +1 @@\n-private text should never be retained',
+            },
+            {
+              filename: 'Work/Renamed.md',
+              previous_filename: 'Work/Old.md',
+              status: 'renamed',
+              changes: 0,
+            },
+          ],
+        });
+      }
+      if (url.endsWith(`/commits/${parentSha}`)) {
+        return json({
+          sha: parentSha,
+          commit: { committer: { date: '2026-04-14T09:00:00Z' }, message: 'huge commit' },
+          parents: [{ sha: '6'.repeat(40) }],
+          files: Array.from({ length: 300 }, (_, i) => ({ filename: `Work/F${i}.md`, status: 'modified', changes: 1 })),
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-length': String(3 * 1024 * 1024) } });
+    }) as typeof fetch;
+
+    const client = createGitHubVaultClient({ tokenIssuer: { issueForContentsWrite: async () => 'token' }, fetcher });
+    const details = await client.commitDetails!(commitSha, signal);
+    expect(details.truncated).toBe(false);
+    expect(details.files).toEqual([
+      { path: 'Work/Plan.md', status: 'modified', changes: 4 },
+      { path: 'Work/Renamed.md', previousPath: 'Work/Old.md', status: 'renamed', changes: 0 },
+    ]);
+    expect(JSON.stringify(details)).not.toContain('private text');
+
+    const capped = await client.commitDetails!(parentSha, signal);
+    expect(capped.truncated).toBe(true);
+
+    const oversized = await client.commitDetails!('7'.repeat(40), signal);
+    expect(oversized.truncated).toBe(true);
+    expect(oversized.files).toEqual([]);
+  });
+});

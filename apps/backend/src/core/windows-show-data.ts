@@ -16,6 +16,7 @@ import {
 } from '@jarvis/contracts';
 import { AuthenticationDenied } from '../auth/verify.js';
 import type { AzureUsagePeriod } from '../operations/azure-cost.js';
+import { VaultHistoryAuthorizationError } from '../vault/index.js';
 import { VOICE_SUBPROTOCOL } from '../websocket.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import {
@@ -75,9 +76,21 @@ export type WindowsShowDataSnapshotInput =
 
 /**
  * Structural input for `resolveWindowsShowData` per #2563 v2 contract.
+ *
+ * Period semantics aligned with Windows views:
+ * - `steps`, `sleep`, `training` (`DesktopHealth`): `today` (steps only), `week` = rolling past 7 days,
+ *   `month` = rolling past 30 days, `last_month` = previous calendar month.
+ * - `usage` (`DesktopUsage`): `week` = rolling past 7 days (`7d`), `month` = month-to-date (`current_month`),
+ *   `last_month` = previous calendar month (`last_month`).
+ * - `calendar` (`DesktopCalendar`): `today`, `tomorrow`, `week` = forward next 7 days,
+ *   `month` = forward next 30 days, `last_month` = previous calendar month.
+ * - `tasks`: optional `period` (`today` | `tomorrow`) mutually exclusive with `filter: 'overdue'`;
+ *   omitted period targets all open tasks.
+ * - `intent: 'view'` preserves omitted `period` on non-free topics without forcing an unsupported default;
+ *   `intent: 'data'` (default) applies the topic's data default only when advertised by the snapshot.
  * - Note targets accept only server-side `period: 'yesterday'` or `noteTitle`, never raw `notePath`.
  * - Calendar `filter: 'free'` accepts only `period: 'today' | 'tomorrow'` and optional server-only
- *   `durationMinutes` (integer 15..480); never accepts `availability` from caller/model/snapshot.
+ *   `durationMinutes` (integer 15..480, defaults to 15 when omitted); never accepts `availability` as input.
  */
 export type WindowsDataRequest =
   | {
@@ -142,22 +155,27 @@ export type WindowsDataRequest =
     readonly intent?: WindowsShowDataIntent;
   };
 
-/** Plain outgoing #2563 v2 `show-data` command without `commandId` (broker attaches `commandId`). */
+/**
+ * Plain outgoing #2563 v2 `show-data` command without `commandId` (broker attaches `commandId`).
+ * Non-free topics allow omitted `period` for `intent: 'view'` requests so view-only navigation never
+ * forces an unadvertised default period. `calendar` with `filter: 'free'` always carries `period` and
+ * server-populated `availability`.
+ */
 export type WindowsShowDataCommand =
   | {
     readonly operation: 'show-data';
     readonly topic: 'steps';
-    readonly period: WindowsShowDataStepsPeriod;
+    readonly period?: WindowsShowDataStepsPeriod;
   }
   | {
     readonly operation: 'show-data';
     readonly topic: 'sleep';
-    readonly period: WindowsShowDataTrendPeriod;
+    readonly period?: WindowsShowDataTrendPeriod;
   }
   | {
     readonly operation: 'show-data';
     readonly topic: 'training';
-    readonly period: WindowsShowDataTrendPeriod;
+    readonly period?: WindowsShowDataTrendPeriod;
     readonly muscle?: WorkoutMuscleGroup;
   }
   | {
@@ -177,7 +195,7 @@ export type WindowsShowDataCommand =
   | {
     readonly operation: 'show-data';
     readonly topic: 'calendar';
-    readonly period: WindowsShowDataCalendarPeriod;
+    readonly period?: WindowsShowDataCalendarPeriod;
     readonly filter?: undefined;
   }
   | {
@@ -190,7 +208,7 @@ export type WindowsShowDataCommand =
   | {
     readonly operation: 'show-data';
     readonly topic: 'usage';
-    readonly period: WindowsShowDataTrendPeriod;
+    readonly period?: WindowsShowDataTrendPeriod;
   }
   | {
     readonly operation: 'show-data';
@@ -227,9 +245,9 @@ export class WindowsShowDataError extends Error {
   constructor(
     code: WindowsShowDataErrorCode,
     message: string,
-    details?: { readonly topic?: WindowsShowDataTopic; readonly candidateCount?: number },
+    details?: { readonly topic?: WindowsShowDataTopic; readonly candidateCount?: number; readonly cause?: unknown },
   ) {
-    super(message);
+    super(message, details?.cause !== undefined ? { cause: details.cause } : undefined);
     this.name = 'WindowsShowDataError';
     this.code = code;
     if (details?.topic !== undefined) this.topic = details.topic;
@@ -239,8 +257,7 @@ export class WindowsShowDataError extends Error {
 
 const MAX_MUSCLE_LENGTH = 64;
 const MAX_NOTE_TITLE_LENGTH = 200;
-const MAX_HEALTH_PAGES = 5;
-const MAX_NOTE_PAGES = 10;
+const MAX_HEALTH_PAGES = 10;
 const MAX_NOTE_TITLE_PAGES = 5;
 const NOTES_PAGE_LIMIT = 100;
 const LOOKUP_TIMEOUT_MS = 15_000;
@@ -301,13 +318,12 @@ export function isValidWindowsShowDataCommand(value: unknown): value is WindowsS
 
   switch (value.topic) {
     case 'steps':
-      return typeof value.period === 'string' && STEPS_PERIODS.has(value.period);
+      return value.period === undefined || (typeof value.period === 'string' && STEPS_PERIODS.has(value.period));
     case 'sleep':
     case 'usage':
-      return typeof value.period === 'string' && TREND_PERIODS.has(value.period);
+      return value.period === undefined || (typeof value.period === 'string' && TREND_PERIODS.has(value.period));
     case 'training':
-      return typeof value.period === 'string' &&
-        TREND_PERIODS.has(value.period) &&
+      return (value.period === undefined || (typeof value.period === 'string' && TREND_PERIODS.has(value.period))) &&
         (value.muscle === undefined ||
           (typeof value.muscle === 'string' && workoutMuscleGroups.includes(value.muscle as WorkoutMuscleGroup)));
     case 'tasks': {
@@ -319,7 +335,7 @@ export function isValidWindowsShowDataCommand(value: unknown): value is WindowsS
     }
     case 'calendar':
       if (value.filter === 'free') return true;
-      return typeof value.period === 'string' && CALENDAR_PERIODS.has(value.period);
+      return value.period === undefined || (typeof value.period === 'string' && CALENDAR_PERIODS.has(value.period));
     case 'note':
       return true;
     default:
@@ -472,12 +488,15 @@ export function assertSnapshotSupportsShowData(snapshot: unknown, command: Windo
     case 'steps':
     case 'sleep':
     case 'usage':
-      assertSnapshotSupports(snapshot, { topic: command.topic, period: command.period });
+      assertSnapshotSupports(snapshot, {
+        topic: command.topic,
+        ...(command.period !== undefined ? { period: command.period } : {}),
+      });
       return;
     case 'training':
       assertSnapshotSupports(snapshot, {
         topic: 'training',
-        period: command.period,
+        ...(command.period !== undefined ? { period: command.period } : {}),
         ...(command.muscle ? { muscle: command.muscle } : {}),
       });
       return;
@@ -492,7 +511,7 @@ export function assertSnapshotSupportsShowData(snapshot: unknown, command: Windo
     case 'calendar':
       assertSnapshotSupports(snapshot, {
         topic: 'calendar',
-        period: command.period,
+        ...(command.period !== undefined ? { period: command.period } : {}),
         ...(command.filter ? { filter: command.filter } : {}),
       });
       return;
@@ -577,11 +596,11 @@ function parseDurationMinutes(value: unknown): number {
 }
 
 type ValidatedRequest =
-  | { readonly topic: 'steps'; readonly period: WindowsShowDataStepsPeriod; readonly intent: WindowsShowDataIntent }
-  | { readonly topic: 'sleep'; readonly period: WindowsShowDataTrendPeriod; readonly intent: WindowsShowDataIntent }
+  | { readonly topic: 'steps'; readonly period?: WindowsShowDataStepsPeriod; readonly intent: WindowsShowDataIntent }
+  | { readonly topic: 'sleep'; readonly period?: WindowsShowDataTrendPeriod; readonly intent: WindowsShowDataIntent }
   | {
     readonly topic: 'training';
-    readonly period: WindowsShowDataTrendPeriod;
+    readonly period?: WindowsShowDataTrendPeriod;
     readonly muscle?: WorkoutMuscleGroup;
     readonly intent: WindowsShowDataIntent;
   }
@@ -601,7 +620,7 @@ type ValidatedRequest =
   }
   | {
     readonly topic: 'calendar';
-    readonly period: WindowsShowDataCalendarPeriod;
+    readonly period?: WindowsShowDataCalendarPeriod;
     readonly filter?: undefined;
     readonly intent: WindowsShowDataIntent;
   }
@@ -613,7 +632,7 @@ type ValidatedRequest =
     readonly explicitDuration: boolean;
     readonly intent: WindowsShowDataIntent;
   }
-  | { readonly topic: 'usage'; readonly period: WindowsShowDataTrendPeriod; readonly intent: WindowsShowDataIntent }
+  | { readonly topic: 'usage'; readonly period?: WindowsShowDataTrendPeriod; readonly intent: WindowsShowDataIntent }
   | { readonly topic: 'note'; readonly period: 'yesterday'; readonly intent: WindowsShowDataIntent }
   | { readonly topic: 'note'; readonly noteTitle: string; readonly intent: WindowsShowDataIntent };
 
@@ -622,15 +641,15 @@ export function validateWindowsDataRequest(input: unknown): WindowsDataRequest {
   const parsed = parseRequest(input);
   switch (parsed.topic) {
     case 'steps':
-      return { topic: 'steps', period: parsed.period, intent: parsed.intent };
+      return { topic: 'steps', ...(parsed.period !== undefined ? { period: parsed.period } : {}), intent: parsed.intent };
     case 'sleep':
-      return { topic: 'sleep', period: parsed.period, intent: parsed.intent };
+      return { topic: 'sleep', ...(parsed.period !== undefined ? { period: parsed.period } : {}), intent: parsed.intent };
     case 'usage':
-      return { topic: 'usage', period: parsed.period, intent: parsed.intent };
+      return { topic: 'usage', ...(parsed.period !== undefined ? { period: parsed.period } : {}), intent: parsed.intent };
     case 'training':
       return {
         topic: 'training',
-        period: parsed.period,
+        ...(parsed.period !== undefined ? { period: parsed.period } : {}),
         ...(parsed.muscle ? { muscle: parsed.muscle } : {}),
         intent: parsed.intent,
       };
@@ -661,7 +680,7 @@ export function validateWindowsDataRequest(input: unknown): WindowsDataRequest {
       }
       return {
         topic: 'calendar',
-        period: parsed.period,
+        ...(parsed.period !== undefined ? { period: parsed.period } : {}),
         intent: parsed.intent,
       };
     case 'note':
@@ -683,46 +702,57 @@ function parseRequest(input: unknown): ValidatedRequest {
     case 'steps': {
       assertAllowedKeys(input, ['topic', 'period', 'intent'], 'steps');
       const intent = parseIntent(input.intent, 'steps');
-      const period = input.period === undefined ? 'today' : input.period;
-      if (typeof period !== 'string' || !STEPS_PERIODS.has(period)) {
+      if (input.period === undefined) {
+        return { topic: 'steps', ...(intent === 'data' ? { period: 'today' as const } : {}), intent };
+      }
+      if (typeof input.period !== 'string' || !STEPS_PERIODS.has(input.period)) {
         throw new WindowsShowDataError(
           'invalid_request',
           'Period for "steps" must be today, week, or month.',
           { topic: 'steps' },
         );
       }
-      return { topic: 'steps', period: period as WindowsShowDataStepsPeriod, intent };
+      return { topic: 'steps', period: input.period as WindowsShowDataStepsPeriod, intent };
     }
     case 'sleep':
     case 'usage': {
       assertAllowedKeys(input, ['topic', 'period', 'intent'], topic);
       const intent = parseIntent(input.intent, topic);
       const defaultPeriod: WindowsShowDataTrendPeriod = topic === 'sleep' ? 'week' : 'month';
-      const period = input.period === undefined ? defaultPeriod : input.period;
-      if (typeof period !== 'string' || !TREND_PERIODS.has(period)) {
+      if (input.period === undefined) {
+        return { topic, ...(intent === 'data' ? { period: defaultPeriod } : {}), intent };
+      }
+      if (typeof input.period !== 'string' || !TREND_PERIODS.has(input.period)) {
         throw new WindowsShowDataError(
           'invalid_request',
           `Period for "${topic}" must be week, month, or last_month.`,
           { topic },
         );
       }
-      return { topic, period: period as WindowsShowDataTrendPeriod, intent };
+      return { topic, period: input.period as WindowsShowDataTrendPeriod, intent };
     }
     case 'training': {
       assertAllowedKeys(input, ['topic', 'period', 'muscle', 'intent'], 'training');
       const intent = parseIntent(input.intent, 'training');
-      const period = input.period === undefined ? 'month' : input.period;
-      if (typeof period !== 'string' || !TREND_PERIODS.has(period)) {
+      const muscle = input.muscle === undefined ? undefined : parseCanonicalMuscle(input.muscle);
+      if (input.period === undefined) {
+        return {
+          topic: 'training',
+          ...(intent === 'data' ? { period: 'month' as const } : {}),
+          ...(muscle ? { muscle } : {}),
+          intent,
+        };
+      }
+      if (typeof input.period !== 'string' || !TREND_PERIODS.has(input.period)) {
         throw new WindowsShowDataError(
           'invalid_request',
           'Period for "training" must be week, month, or last_month.',
           { topic: 'training' },
         );
       }
-      const muscle = input.muscle === undefined ? undefined : parseCanonicalMuscle(input.muscle);
       return {
         topic: 'training',
-        period: period as WindowsShowDataTrendPeriod,
+        period: input.period as WindowsShowDataTrendPeriod,
         ...(muscle ? { muscle } : {}),
         intent,
       };
@@ -809,8 +839,10 @@ function parseRequest(input: unknown): ValidatedRequest {
           { topic: 'calendar' },
         );
       }
-      const period = input.period === undefined ? 'today' : input.period;
-      if (typeof period !== 'string' || !CALENDAR_PERIODS.has(period)) {
+      if (input.period === undefined) {
+        return { topic: 'calendar', ...(intent === 'data' ? { period: 'today' as const } : {}), intent };
+      }
+      if (typeof input.period !== 'string' || !CALENDAR_PERIODS.has(input.period)) {
         throw new WindowsShowDataError(
           'invalid_request',
           'Period for "calendar" must be today, tomorrow, week, month, or last_month.',
@@ -819,7 +851,7 @@ function parseRequest(input: unknown): ValidatedRequest {
       }
       return {
         topic: 'calendar',
-        period: period as WindowsShowDataCalendarPeriod,
+        period: input.period as WindowsShowDataCalendarPeriod,
         intent,
       };
     }
@@ -872,9 +904,10 @@ function assertNotAborted(signal: AbortSignal, topic?: WindowsShowDataTopic): vo
 function assertOwnerAuthorized(request: FastifyRequest, topic?: WindowsShowDataTopic): void {
   const owner = request.server?.ownerObjectId;
   const user = request.principal;
-  const agent = request.agentPrincipal;
   if (
     !owner ||
+    !user ||
+    request.agentPrincipal ||
     request.nutritionExportPrincipal ||
     request.runnerPrincipal ||
     request.pcBridgePrincipal ||
@@ -883,21 +916,14 @@ function assertOwnerAuthorized(request: FastifyRequest, topic?: WindowsShowDataT
     request.healthConnectorPrincipal ||
     request.piMcpAccess ||
     request.jarvisPi === 'wake' ||
-    (user && agent)
+    user.objectId.toLowerCase() !== owner.toLowerCase()
   ) {
     throw new WindowsShowDataError(
       'unauthorized',
-      'Only an authenticated owner turn may resolve Windows data.',
+      'Only a verified signed-in owner turn may resolve Windows data.',
       topic ? { topic } : undefined,
     );
   }
-  if (user && user.objectId.toLowerCase() === owner.toLowerCase()) return;
-  if (agent?.kind === 'jarvis-agent') return;
-  throw new WindowsShowDataError(
-    'unauthorized',
-    'Only an authenticated owner turn may resolve Windows data.',
-    topic ? { topic } : undefined,
-  );
 }
 
 /**
@@ -983,6 +1009,20 @@ function getRequiredTool(
   return tool;
 }
 
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function preserveServiceMessage(error: Error, fallback: string): string {
+  const normalized = error.message.replace(/[\r\n\t]+/gu, ' ').trim();
+  if (!normalized || hasControlChars(normalized)) return fallback;
+  return normalized.length <= 240 ? normalized : `${normalized.slice(0, 237)}...`;
+}
+
 async function invokeTool(
   tool: JarvisTool,
   input: Record<string, unknown>,
@@ -1005,18 +1045,33 @@ async function invokeTool(
   } catch (error) {
     if (error instanceof WindowsShowDataError) throw error;
     if (callerSignal.aborted) {
-      throw new WindowsShowDataError('aborted', 'Windows data lookup was cancelled.', { topic });
+      throw new WindowsShowDataError('aborted', 'Windows data lookup was cancelled.', { topic, cause: error });
     }
     if (error instanceof AuthenticationDenied) {
-      throw new WindowsShowDataError('unauthorized', `${serviceLabel} access was denied.`, { topic });
+      throw new WindowsShowDataError(
+        'unauthorized',
+        preserveServiceMessage(error, `${serviceLabel} access was denied.`),
+        { topic, cause: error },
+      );
     }
     if (error instanceof ToolRefusal) {
-      throw new WindowsShowDataError('invalid_request', `${serviceLabel} rejected the request.`, { topic });
+      throw new WindowsShowDataError(
+        'invalid_request',
+        preserveServiceMessage(error, `${serviceLabel} rejected the request.`),
+        { topic, cause: error },
+      );
     }
     if (error instanceof ToolFailure) {
-      throw new WindowsShowDataError('upstream_unavailable', `${serviceLabel} is currently unavailable.`, { topic });
+      throw new WindowsShowDataError(
+        'upstream_unavailable',
+        preserveServiceMessage(error, `${serviceLabel} is currently unavailable.`),
+        { topic, cause: error },
+      );
     }
-    throw new WindowsShowDataError('upstream_unavailable', `${serviceLabel} failed to return data.`, { topic });
+    throw new WindowsShowDataError('upstream_unavailable', `${serviceLabel} failed to return data.`, {
+      topic,
+      cause: error,
+    });
   }
 }
 
@@ -1099,43 +1154,87 @@ function formatMoney(amount: number, currency: string): string {
   return `${rounded.toFixed(2)} ${currency.toUpperCase()}`;
 }
 
-function periodPhrase(period: WindowsShowDataPeriod): string {
+function topicPeriodLabel(topic: Exclude<WindowsShowDataTopic, 'note'>, period: WindowsShowDataPeriod): string {
+  if (topic === 'calendar') {
+    switch (period) {
+      case 'today': return 'today';
+      case 'tomorrow': return 'tomorrow';
+      case 'week': return 'the next 7 days';
+      case 'month': return 'the next 30 days';
+      case 'last_month': return 'last calendar month';
+    }
+  }
+  if (topic === 'usage') {
+    switch (period) {
+      case 'week': return 'the past 7 days';
+      case 'month': return 'month-to-date';
+      case 'last_month': return 'last calendar month';
+      case 'today': return 'today';
+      case 'tomorrow': return 'tomorrow';
+    }
+  }
   switch (period) {
     case 'today': return 'today';
     case 'tomorrow': return 'tomorrow';
     case 'week': return 'the past 7 days';
-    case 'month': return 'this month';
-    case 'last_month': return 'last month';
+    case 'month': return 'the past 30 days';
+    case 'last_month': return 'last calendar month';
   }
 }
 
 function viewOnlyAnswer(parsed: Exclude<ValidatedRequest, { topic: 'note' }>): string {
   switch (parsed.topic) {
     case 'steps':
-      return `Opening steps view for ${periodPhrase(parsed.period)}.`;
+      return parsed.period
+        ? `Opening steps view for ${topicPeriodLabel('steps', parsed.period)}.`
+        : 'Opening steps view.';
     case 'sleep':
-      return `Opening sleep view for ${periodPhrase(parsed.period)}.`;
-    case 'training':
-      return parsed.muscle
-        ? `Opening ${parsed.muscle} training view for ${periodPhrase(parsed.period)}.`
-        : `Opening training view for ${periodPhrase(parsed.period)}.`;
+      return parsed.period
+        ? `Opening sleep view for ${topicPeriodLabel('sleep', parsed.period)}.`
+        : 'Opening sleep view.';
+    case 'training': {
+      const subject = parsed.muscle ? `${parsed.muscle} training` : 'training';
+      return parsed.period
+        ? `Opening ${subject} view for ${topicPeriodLabel('training', parsed.period)}.`
+        : `Opening ${subject} view.`;
+    }
     case 'tasks': {
       const parts: string[] = [];
       if (parsed.filter === 'overdue') parts.push('overdue');
       if (parsed.scope === 'work') parts.push('Work');
       else if (parsed.scope === 'personal') parts.push('Personal');
-      const periodSuffix = parsed.period ? ` for ${periodPhrase(parsed.period)}` : '';
+      const periodSuffix = parsed.period ? ` for ${topicPeriodLabel('tasks', parsed.period)}` : '';
       return parts.length > 0
         ? `Opening ${parts.join(' ')} tasks${periodSuffix}.`
         : `Opening tasks view${periodSuffix}.`;
     }
     case 'calendar':
-      return parsed.filter === 'free'
-        ? `Opening personal calendar free periods for ${periodPhrase(parsed.period)}.`
-        : `Opening calendar view for ${periodPhrase(parsed.period)}.`;
+      if (parsed.filter === 'free') {
+        return `Opening personal calendar free periods for ${topicPeriodLabel('calendar', parsed.period)}.`;
+      }
+      return parsed.period
+        ? `Opening calendar view for ${topicPeriodLabel('calendar', parsed.period)}.`
+        : 'Opening calendar view.';
     case 'usage':
-      return `Opening usage costs view for ${periodPhrase(parsed.period)}.`;
+      return parsed.period
+        ? `Opening usage costs view for ${topicPeriodLabel('usage', parsed.period)}.`
+        : 'Opening usage costs view.';
   }
+}
+
+function canonicalCursorKey(cursor: Record<string, unknown>): string {
+  const canonicalize = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonicalize);
+    if (isPlainRecord(value)) {
+      const sorted: Record<string, unknown> = {};
+      for (const key of Object.keys(value).sort()) {
+        sorted[key] = canonicalize(value[key]);
+      }
+      return sorted;
+    }
+    return value;
+  };
+  return JSON.stringify(canonicalize(cursor));
 }
 
 async function queryAllHealthPages(
@@ -1144,11 +1243,13 @@ async function queryAllHealthPages(
   request: FastifyRequest,
   signal: AbortSignal,
   topic: WindowsShowDataTopic,
-): Promise<{ readonly items: Record<string, unknown>[]; readonly truncated: boolean }> {
+): Promise<Record<string, unknown>[]> {
   const items: Record<string, unknown>[] = [];
-  let cursor: unknown = undefined;
-  let truncated = false;
+  const seenCursors = new Set<string>();
+  let cursor: Record<string, unknown> | undefined = undefined;
+
   for (let page = 0; page < MAX_HEALTH_PAGES; page += 1) {
+    assertNotAborted(signal, topic);
     const raw = await invokeTool(
       tool,
       { ...baseInput, limit: 100, ...(cursor !== undefined ? { cursor } : {}) },
@@ -1157,21 +1258,64 @@ async function queryAllHealthPages(
       topic,
       'Health service',
     );
-    if (!isPlainRecord(raw) || !Array.isArray(raw.items)) {
+    if (
+      !isPlainRecord(raw) ||
+      !Array.isArray(raw.items) ||
+      (raw.status !== 'available' && raw.status !== 'empty' && raw.status !== 'partial') ||
+      !isPlainRecord(raw.coverage) ||
+      typeof raw.coverage.hasMore !== 'boolean'
+    ) {
       throw new WindowsShowDataError('upstream_unavailable', 'Health service returned an invalid payload.', { topic });
+    }
+    if (raw.coverage.detailMetricsTruncated === true) {
+      throw new WindowsShowDataError('upstream_unavailable', 'Health service returned truncated detail metrics.', { topic });
     }
     for (const item of raw.items) {
       if (isPlainRecord(item)) items.push(item);
     }
-    const next = raw.next ?? null;
-    if (next === null) {
-      truncated = false;
-      break;
+
+    const hasMore = raw.coverage.hasMore;
+    const rawNext = raw.coverage.next;
+    if (rawNext !== null && rawNext !== undefined && !isPlainRecord(rawNext)) {
+      throw new WindowsShowDataError('upstream_unavailable', 'Health service returned an invalid pagination cursor.', { topic });
     }
-    cursor = next;
-    truncated = true;
+    const nextCursor = rawNext ?? null;
+
+    if ((hasMore || raw.status === 'partial') && nextCursor === null) {
+      throw new WindowsShowDataError(
+        'upstream_unavailable',
+        'Health service returned partial coverage without a continuation cursor.',
+        { topic },
+      );
+    }
+    if (!hasMore && nextCursor !== null) {
+      throw new WindowsShowDataError(
+        'upstream_unavailable',
+        'Health service returned an inconsistent pagination cursor.',
+        { topic },
+      );
+    }
+    if (!hasMore) {
+      return items;
+    }
+
+    const key = canonicalCursorKey(nextCursor!);
+    if (seenCursors.has(key)) {
+      throw new WindowsShowDataError(
+        'upstream_unavailable',
+        'Health service pagination repeated a cursor.',
+        { topic },
+      );
+    }
+    seenCursors.add(key);
+    cursor = nextCursor!;
   }
-  return { items, truncated };
+
+  throw new WindowsShowDataError(
+    'upstream_unavailable',
+    'Health query exceeded the page limit; full coverage is unavailable.',
+    { topic },
+  );
 }
 
 async function resolveSteps(
@@ -1181,12 +1325,17 @@ async function resolveSteps(
   signal: AbortSignal,
 ): Promise<WindowsShowDataResolution> {
   const tool = getRequiredTool(request, 'health_query', 'steps', 'Health query service');
-  const command: WindowsShowDataCommand = { operation: 'show-data', topic: 'steps', period: parsed.period };
+  const command: WindowsShowDataCommand = {
+    operation: 'show-data',
+    topic: 'steps',
+    ...(parsed.period !== undefined ? { period: parsed.period } : {}),
+  };
   if (parsed.intent === 'view') {
     return { command, answer: viewOnlyAnswer(parsed) };
   }
-  const { startDate, endDate } = resolveHistoricalDateRange(todayKey, parsed.period);
-  const { items, truncated } = await queryAllHealthPages(
+  const period = parsed.period ?? 'today';
+  const { startDate, endDate } = resolveHistoricalDateRange(todayKey, period);
+  const items = await queryAllHealthPages(
     tool,
     { source: healthQuerySources.metrics, startDate, endDate, metric: 'step_count' },
     request,
@@ -1201,25 +1350,25 @@ async function resolveSteps(
     .filter((row) => isValidDateKey(row.date) && row.date >= startDate && row.date <= endDate && row.value !== null)
     .sort((left, right) => left.date.localeCompare(right.date));
 
-  if (parsed.period === 'today') {
+  if (period === 'today') {
     const todayRows = observations.filter((row) => row.date === todayKey);
     const latest = todayRows.at(-1);
     if (!latest || latest.value === null) {
-      return { command, answer: `No steps recorded for today (${todayKey}) yet.` };
+      return { command, answer: `No retained Apple Health step records for today (${todayKey}) yet.` };
     }
-    return { command, answer: `Today (${todayKey}): ${formatInteger(latest.value)} steps.` };
+    return { command, answer: `Today (${todayKey}): ${formatInteger(latest.value)} steps in retained Apple Health records.` };
   }
 
+  const label = topicPeriodLabel('steps', period);
   if (observations.length === 0) {
-    return { command, answer: `No step records found for ${startDate} to ${endDate}.` };
+    return { command, answer: `No retained Apple Health step records found for ${label} (${startDate} to ${endDate}).` };
   }
   const total = observations.reduce((sum, row) => sum + row.value!, 0);
   const avg = total / observations.length;
   const latest = observations.at(-1)!;
-  const partialNote = truncated ? ' (partial: pagination limit reached)' : '';
   return {
     command,
-    answer: `Steps (${startDate} to ${endDate}): ${formatInteger(total)} total across ${observations.length} day${observations.length === 1 ? '' : 's'} (avg ${formatInteger(avg)}/day, latest ${latest.date}: ${formatInteger(latest.value!)})${partialNote}.`,
+    answer: `Steps over ${label} (${startDate} to ${endDate}, retained Apple Health records): ${formatInteger(total)} total across ${observations.length} day${observations.length === 1 ? '' : 's'} (avg ${formatInteger(avg)}/day, latest ${latest.date}: ${formatInteger(latest.value!)}).`,
   };
 }
 
@@ -1230,12 +1379,17 @@ async function resolveSleep(
   signal: AbortSignal,
 ): Promise<WindowsShowDataResolution> {
   const tool = getRequiredTool(request, 'health_query', 'sleep', 'Health query service');
-  const command: WindowsShowDataCommand = { operation: 'show-data', topic: 'sleep', period: parsed.period };
+  const command: WindowsShowDataCommand = {
+    operation: 'show-data',
+    topic: 'sleep',
+    ...(parsed.period !== undefined ? { period: parsed.period } : {}),
+  };
   if (parsed.intent === 'view') {
     return { command, answer: viewOnlyAnswer(parsed) };
   }
-  const { startDate, endDate } = resolveHistoricalDateRange(todayKey, parsed.period);
-  const { items, truncated } = await queryAllHealthPages(
+  const period = parsed.period ?? 'week';
+  const { startDate, endDate } = resolveHistoricalDateRange(todayKey, period);
+  const items = await queryAllHealthPages(
     tool,
     { source: healthQuerySources.sleep, startDate, endDate },
     request,
@@ -1256,12 +1410,13 @@ async function resolveSleep(
       isValidDateKey(row.date) && row.date >= startDate && row.date <= endDate && row.hours !== null)
     .sort((left, right) => left.date.localeCompare(right.date));
 
+  const label = topicPeriodLabel('sleep', period);
   if (nights.length === 0) {
-    return { command, answer: `No sleep records found for ${startDate} to ${endDate}.` };
+    return { command, answer: `No retained Apple Health sleep records found for ${label} (${startDate} to ${endDate}).` };
   }
   if (nights.length === 1) {
     const only = nights[0]!;
-    return { command, answer: `Sleep on ${only.date}: ${formatHours(only.hours)}.` };
+    return { command, answer: `Retained Apple Health sleep on ${only.date} (${label}): ${formatHours(only.hours)}.` };
   }
   const avg = nights.reduce((sum, night) => sum + night.hours, 0) / nights.length;
   const min = Math.min(...nights.map((night) => night.hours));
@@ -1277,10 +1432,9 @@ async function resolveSleep(
     : delta > 0
       ? `trending up (+${delta.toFixed(1)} h)`
       : `trending down (${delta.toFixed(1)} h)`;
-  const partialNote = truncated ? ' (partial: pagination limit reached)' : '';
   return {
     command,
-    answer: `Sleep trend (${startDate} to ${endDate}, ${nights.length} nights): average ${formatHours(avg)}, range ${formatHours(min)}–${formatHours(max)}, latest ${latest.date} ${formatHours(latest.hours)}, ${trendLabel}${partialNote}.`,
+    answer: `Sleep trend over ${label} (${startDate} to ${endDate}, ${nights.length} retained Apple Health nights): average ${formatHours(avg)}, range ${formatHours(min)}–${formatHours(max)}, latest ${latest.date} ${formatHours(latest.hours)}, ${trendLabel}.`,
   };
 }
 
@@ -1295,13 +1449,14 @@ async function resolveTraining(
   const command: WindowsShowDataCommand = {
     operation: 'show-data',
     topic: 'training',
-    period: parsed.period,
+    ...(parsed.period !== undefined ? { period: parsed.period } : {}),
     ...(parsed.muscle ? { muscle: parsed.muscle } : {}),
   };
   if (parsed.intent === 'view') {
     return { command, answer: viewOnlyAnswer(parsed) };
   }
-  const { startDate, endDate } = resolveHistoricalDateRange(todayKey, parsed.period);
+  const period = parsed.period ?? 'month';
+  const { startDate, endDate } = resolveHistoricalDateRange(todayKey, period);
   const raw = await invokeTool(
     tool,
     {
@@ -1318,31 +1473,41 @@ async function resolveTraining(
     throw new WindowsShowDataError('upstream_unavailable', 'Training sessions service returned an invalid payload.', { topic: 'training' });
   }
   const limited = raw.limited === true || raw.hasMore === true;
-  const activeEntries = raw.items
-    .filter((item): item is Record<string, unknown> => isPlainRecord(item) && (item.deletedAt === null || item.deletedAt === undefined))
-    .map((item) => {
-      let day: string | null = null;
-      if (typeof item.gymDay === 'string' && isValidDateKey(item.gymDay)) {
-        day = item.gymDay;
-      } else if (typeof item.startedAt === 'string') {
-        const parsedMs = Date.parse(item.startedAt);
-        if (Number.isFinite(parsedMs)) day = localDateKey(new Date(parsedMs), timeZone);
-      }
-      const muscleGroups = Array.isArray(item.muscleGroups)
-        ? item.muscleGroups.filter((entry): entry is string => typeof entry === 'string')
-        : [];
-      const durationMinutes = typeof item.durationMinutes === 'number' && Number.isFinite(item.durationMinutes)
-        ? item.durationMinutes
-        : null;
-      return { day, muscleGroups, durationMinutes };
-    })
-    .filter((entry): entry is { day: string; muscleGroups: string[]; durationMinutes: number | null } => entry.day !== null);
+  const activeEntries: { day: string; muscleGroups: string[]; durationMinutes: number | null }[] = [];
+  for (const item of raw.items) {
+    if (!isPlainRecord(item)) {
+      throw new WindowsShowDataError('upstream_unavailable', 'Training sessions service returned a malformed session entry.', { topic: 'training' });
+    }
+    if (item.deletedAt !== null && item.deletedAt !== undefined) continue;
+    if (typeof item.startedAt !== 'string') {
+      throw new WindowsShowDataError('upstream_unavailable', 'Training sessions service returned a session without startedAt.', { topic: 'training' });
+    }
+    const parsedMs = Date.parse(item.startedAt);
+    if (!Number.isFinite(parsedMs)) {
+      throw new WindowsShowDataError('upstream_unavailable', 'Training sessions service returned an invalid startedAt timestamp.', { topic: 'training' });
+    }
+    const day = localDateKey(new Date(parsedMs), timeZone);
+    const muscleGroups = Array.isArray(item.muscleGroups)
+      ? item.muscleGroups.filter((entry): entry is string => typeof entry === 'string')
+      : [];
+    const durationMinutes = typeof item.durationMinutes === 'number' && Number.isFinite(item.durationMinutes)
+      ? item.durationMinutes
+      : null;
+    activeEntries.push({ day, muscleGroups, durationMinutes });
+  }
 
   const oldestDay = activeEntries.reduce<string | null>(
     (oldest, entry) => (oldest === null || entry.day < oldest ? entry.day : oldest),
     null,
   );
-  // If bounded history stopped before even reaching the requested window, refuse rather than reporting a false zero.
+  // Bounded/truncated history cannot prove there were no workouts when it stopped before or inside the period.
+  if (limited && activeEntries.length === 0) {
+    throw new WindowsShowDataError(
+      'upstream_unavailable',
+      'Training history was truncated before returning sessions; cannot verify whether workouts occurred.',
+      { topic: 'training' },
+    );
+  }
   if (limited && oldestDay !== null && oldestDay > endDate) {
     throw new WindowsShowDataError(
       'upstream_unavailable',
@@ -1357,17 +1522,26 @@ async function resolveTraining(
       (!parsed.muscle || entry.muscleGroups.includes(parsed.muscle)))
     .sort((left, right) => left.day.localeCompare(right.day));
 
-  const periodLabel = parsed.period === 'last_month'
-    ? `last month (${previousCalendarMonth(todayKey).monthKey})`
-    : `${startDate} to ${endDate}`;
-  const subject = parsed.muscle ? `${parsed.muscle} training` : 'training';
   const mayBeTruncated = limited && (oldestDay === null || oldestDay >= startDate);
-  const truncationNote = mayBeTruncated ? ' (older sessions in this period may be omitted by history limit)' : '';
+  if (matching.length === 0 && mayBeTruncated) {
+    throw new WindowsShowDataError(
+      'upstream_unavailable',
+      'Training history limit was reached inside the requested period; cannot prove no manual workouts occurred.',
+      { topic: 'training' },
+    );
+  }
+
+  const label = topicPeriodLabel('training', period);
+  const periodLabel = period === 'last_month'
+    ? `${label} (${previousCalendarMonth(todayKey).monthKey})`
+    : `${label} (${startDate} to ${endDate})`;
+  const subject = parsed.muscle ? `${parsed.muscle} manual training` : 'manual training';
+  const scopeCaveat = ' Apple Health watch workouts are not included.';
 
   if (matching.length === 0) {
     return {
       command,
-      answer: `No ${subject} sessions recorded for ${periodLabel}${truncationNote}.`,
+      answer: `No ${subject} sessions recorded for ${periodLabel}.${scopeCaveat}`,
     };
   }
   const totalMinutes = matching.reduce((sum, entry) => sum + (entry.durationMinutes ?? 0), 0);
@@ -1380,9 +1554,11 @@ async function resolveTraining(
     : measuredDurations > 0 && totalMinutes > 0
       ? `, ${totalMinutes} min across ${measuredDurations} timed session${measuredDurations === 1 ? '' : 's'}`
       : '';
+  const countPrefix = mayBeTruncated ? `At least ${matching.length}` : `${matching.length}`;
+  const truncationNote = mayBeTruncated ? ' (older sessions in this period may be omitted by history limit)' : '';
   return {
     command,
-    answer: `${matching.length} ${subject} session${matching.length === 1 ? '' : 's'} in ${periodLabel}${dateSummary}${durationSummary}${truncationNote}.`,
+    answer: `${countPrefix} ${subject} session${matching.length === 1 ? '' : 's'} in ${periodLabel}${dateSummary}${durationSummary}${truncationNote}.${scopeCaveat}`,
   };
 }
 
@@ -1427,14 +1603,10 @@ async function resolveTasks(
   signal: AbortSignal,
 ): Promise<WindowsShowDataResolution> {
   const hasOwnerRoute = Boolean(
-    request.principal &&
-    !request.agentPrincipal &&
-    extractOriginatingAuthorization(request) &&
     typeof request.server?.hasRoute === 'function' &&
     request.server.hasRoute({ method: 'GET', url: '/vault/tasks' }),
   );
-  const vaultSearchTool = request.server?.jarvisTools?.get('vault_search');
-  if (!hasOwnerRoute && !vaultSearchTool) {
+  if (!hasOwnerRoute) {
     throw new WindowsShowDataError('capability_unavailable', 'Vault tasks service is unavailable.', { topic: 'tasks' });
   }
   const command: WindowsShowDataCommand = parsed.filter === 'overdue'
@@ -1453,20 +1625,17 @@ async function resolveTasks(
   if (parsed.intent === 'view') {
     return { command, answer: viewOnlyAnswer(parsed) };
   }
-  const raw = hasOwnerRoute
-    ? await injectOwnerJsonGet(request, '/vault/tasks?state=open', signal, 'tasks', 'Vault tasks service')
-    : await invokeTool(
-      vaultSearchTool!,
-      { kind: 'tasks', state: 'open', k: 40 },
-      request,
-      signal,
-      'tasks',
-      'Vault tasks service',
-    );
+  const raw = await injectOwnerJsonGet(request, '/vault/tasks?state=open', signal, 'tasks', 'Vault tasks service');
   if (!isPlainRecord(raw) || !Array.isArray(raw.items)) {
     throw new WindowsShowDataError('upstream_unavailable', 'Vault tasks service returned an invalid payload.', { topic: 'tasks' });
   }
-  const truncated = raw.truncated === true;
+  if (raw.truncated === true) {
+    throw new WindowsShowDataError(
+      'upstream_unavailable',
+      'Vault tasks list was truncated; cannot report complete task results.',
+      { topic: 'tasks' },
+    );
+  }
   const tasks: NormalizedTask[] = raw.items
     .filter(isPlainRecord)
     .map((item): NormalizedTask => {
@@ -1505,11 +1674,12 @@ async function resolveTasks(
   if (parsed.scope === 'work') descriptorParts.push('Work');
   else if (parsed.scope === 'personal') descriptorParts.push('Personal');
   const descriptor = descriptorParts.join(' ');
-  const periodSuffix = parsed.period && targetDueKey ? ` due ${periodPhrase(parsed.period)} (${targetDueKey})` : '';
-  const truncationNote = truncated ? ' (task list truncated)' : '';
+  const periodSuffix = parsed.period && targetDueKey
+    ? ` due ${topicPeriodLabel('tasks', parsed.period)} (${targetDueKey})`
+    : '';
 
   if (matched.length === 0) {
-    return { command, answer: `No ${descriptor} tasks${periodSuffix} found${truncationNote}.` };
+    return { command, answer: `No ${descriptor} Vault tasks${periodSuffix} found.` };
   }
   const preview = matched.slice(0, 5).map((task) =>
     task.dueDate ? `${task.text} (due ${task.dueDate})` : task.text,
@@ -1517,7 +1687,7 @@ async function resolveTasks(
   const moreNote = matched.length > 5 ? ` and ${matched.length - 5} more` : '';
   return {
     command,
-    answer: `${matched.length} ${descriptor} task${matched.length === 1 ? '' : 's'}${periodSuffix}: ${preview.join('; ')}${moreNote}${truncationNote}.`,
+    answer: `${matched.length} ${descriptor} Vault task${matched.length === 1 ? '' : 's'}${periodSuffix}: ${preview.join('; ')}${moreNote}.`,
   };
 }
 
@@ -1561,16 +1731,41 @@ async function resolveCalendar(
     if (raw.slots.length > MAX_AVAILABILITY_SLOTS) {
       throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service exceeded maximum slot limit.', { topic: 'calendar' });
     }
-    let slotTz = timeZone;
-    if (raw.timeZone !== undefined) {
-      if (typeof raw.timeZone !== 'string' || !raw.timeZone.trim()) {
-        throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned an invalid time zone.', { topic: 'calendar' });
-      }
-      try {
-        slotTz = assertValidTimeZone(raw.timeZone.trim());
-      } catch {
-        throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned an invalid time zone.', { topic: 'calendar' });
-      }
+    if (typeof raw.timeZone !== 'string' || !raw.timeZone.trim()) {
+      throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service did not return a valid time zone.', { topic: 'calendar' });
+    }
+    let slotTz: string;
+    try {
+      slotTz = assertValidTimeZone(raw.timeZone.trim());
+    } catch {
+      throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned an invalid time zone.', { topic: 'calendar' });
+    }
+    if (slotTz !== timeZone) {
+      throw new WindowsShowDataError(
+        'upstream_unavailable',
+        `Calendar free-slot time zone (${slotTz}) does not match owner time zone (${timeZone}).`,
+        { topic: 'calendar' },
+      );
+    }
+    const returnedStart = typeof raw.start === 'string'
+      ? raw.start
+      : typeof raw.startDateTime === 'string'
+        ? raw.startDateTime
+        : undefined;
+    const returnedEnd = typeof raw.end === 'string'
+      ? raw.end
+      : typeof raw.endDateTime === 'string'
+        ? raw.endDateTime
+        : undefined;
+    if (
+      (returnedStart !== undefined && Date.parse(returnedStart) !== windowStart.getTime()) ||
+      (returnedEnd !== undefined && Date.parse(returnedEnd) !== windowEnd.getTime())
+    ) {
+      throw new WindowsShowDataError(
+        'upstream_unavailable',
+        'Calendar free-slot service returned a range that does not match the requested owner day.',
+        { topic: 'calendar' },
+      );
     }
 
     const slots: WindowsCalendarAvailabilitySlot[] = [];
@@ -1599,11 +1794,14 @@ async function resolveCalendar(
       filter: 'free',
       availability,
     };
-    const periodLabel = `${periodPhrase(parsed.period)} (${startDate})`;
+    const periodLabel = `${topicPeriodLabel('calendar', parsed.period)} (${startDate})`;
+    const durationLabel = parsed.explicitDuration
+      ? `at least ${minimumMinutes} minutes`
+      : `at least ${minimumMinutes} minutes (default)`;
     if (slots.length === 0) {
       return {
         command,
-        answer: `No free periods of at least ${minimumMinutes} minutes in your personal calendar ${periodLabel} (${slotTz}). Work calendar is not included.`,
+        answer: `No free periods of ${durationLabel} in your personal calendar ${periodLabel} (${slotTz}). Work calendar is not included.`,
       };
     }
     const formatted = slots.map(({ start, end }) => {
@@ -1619,20 +1817,21 @@ async function resolveCalendar(
     });
     return {
       command,
-      answer: `Personal calendar free periods of at least ${minimumMinutes} minutes ${periodLabel} (${slotTz}): ${formatted.join(', ')}. Work calendar is not included.`,
+      answer: `Personal calendar free periods of ${durationLabel} ${periodLabel} (${slotTz}): ${formatted.join(', ')}. Work calendar is not included.`,
     };
   }
 
   const command: WindowsShowDataCommand = {
     operation: 'show-data',
     topic: 'calendar',
-    period: parsed.period,
+    ...(parsed.period !== undefined ? { period: parsed.period } : {}),
   };
   const tool = getRequiredTool(request, 'calendar_list_events', 'calendar', 'Calendar events service');
   if (parsed.intent === 'view') {
     return { command, answer: viewOnlyAnswer(parsed) };
   }
-  const { startDate, endDate } = resolveCalendarDateRange(todayKey, parsed.period);
+  const period = parsed.period ?? 'today';
+  const { startDate, endDate } = resolveCalendarDateRange(todayKey, period);
   const raw = await invokeTool(
     tool,
     { start: startDate, end: endDate, maxResults: 100 },
@@ -1644,16 +1843,47 @@ async function resolveCalendar(
   if (!isPlainRecord(raw) || !Array.isArray(raw.events)) {
     throw new WindowsShowDataError('upstream_unavailable', 'Calendar events service returned an invalid payload.', { topic: 'calendar' });
   }
+  if (raw.timeZone !== undefined) {
+    if (typeof raw.timeZone !== 'string' || !raw.timeZone.trim()) {
+      throw new WindowsShowDataError('upstream_unavailable', 'Calendar events service returned an invalid time zone.', { topic: 'calendar' });
+    }
+    let eventTz: string;
+    try {
+      eventTz = assertValidTimeZone(raw.timeZone.trim());
+    } catch {
+      throw new WindowsShowDataError('upstream_unavailable', 'Calendar events service returned an invalid time zone.', { topic: 'calendar' });
+    }
+    if (eventTz !== timeZone) {
+      throw new WindowsShowDataError(
+        'upstream_unavailable',
+        `Calendar events time zone (${eventTz}) does not match owner time zone (${timeZone}).`,
+        { topic: 'calendar' },
+      );
+    }
+  }
   const events = raw.events.filter(isPlainRecord);
+  const truncated = raw.truncated === true;
+  if (truncated && events.length === 0) {
+    throw new WindowsShowDataError(
+      'upstream_unavailable',
+      'Personal calendar events response was truncated before returning events.',
+      { topic: 'calendar' },
+    );
+  }
+  const label = topicPeriodLabel('calendar', period);
   const periodLabel = startDate === endDate
-    ? `${periodPhrase(parsed.period)} (${startDate})`
-    : `${startDate} to ${endDate}`;
-  const truncated = raw.truncated === true ? ' (truncated)' : '';
+    ? `${label} (${startDate})`
+    : `${label} (${startDate} to ${endDate})`;
   if (events.length === 0) {
-    return { command, answer: `No personal calendar events scheduled for ${periodLabel}.` };
+    return {
+      command,
+      answer: `No personal calendar events scheduled for ${periodLabel}. Work calendar is not included.`,
+    };
   }
   const summary = events.slice(0, 5).map((event) => {
-    const title = typeof event.summary === 'string' && event.summary.trim() ? event.summary.trim() : 'Untitled event';
+    const title = typeof event.subject === 'string' && event.subject.trim()
+      ? event.subject.trim()
+      : 'Untitled event';
     const when = typeof event.startLocal === 'string'
       ? event.startLocal
       : typeof event.start === 'string'
@@ -1662,9 +1892,11 @@ async function resolveCalendar(
     return when ? `${when} ${title}` : title;
   });
   const more = events.length > 5 ? ` and ${events.length - 5} more` : '';
+  const countPrefix = truncated ? `At least ${events.length}` : `${events.length}`;
+  const truncatedNote = truncated ? ' (list truncated)' : '';
   return {
     command,
-    answer: `${events.length} personal calendar event${events.length === 1 ? '' : 's'} for ${periodLabel}: ${summary.join('; ')}${more}${truncated}.`,
+    answer: `${countPrefix} personal calendar event${events.length === 1 ? '' : 's'} for ${periodLabel}: ${summary.join('; ')}${more}${truncatedNote}. Work calendar is not included.`,
   };
 }
 
@@ -1679,70 +1911,151 @@ function mapUsagePeriod(period: WindowsShowDataTrendPeriod): {
   }
 }
 
+function extractUtcDatePart(iso: unknown): string | null {
+  if (typeof iso !== 'string') return null;
+  const datePart = iso.slice(0, 10);
+  return isValidDateKey(datePart) ? datePart : null;
+}
+
+function summarizeUnpricedToolCalls(raw: unknown): string | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  let totalCalls = 0;
+  let parsedAny = false;
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    const parsedCount = typeof item.count === 'number'
+      ? item.count
+      : typeof item.count === 'string' && /^\d+$/u.test(item.count.trim())
+        ? Number.parseInt(item.count.trim(), 10)
+        : NaN;
+    if (Number.isFinite(parsedCount) && parsedCount > 0) {
+      totalCalls += parsedCount;
+      parsedAny = true;
+    }
+  }
+  if (parsedAny && totalCalls > 0) {
+    return `${totalCalls} unpriced tool call${totalCalls === 1 ? '' : 's'} (cost unverified)`;
+  }
+  return `${raw.length} unpriced tool group${raw.length === 1 ? '' : 's'} (cost unverified)`;
+}
+
 async function resolveUsage(
   request: FastifyRequest,
   parsed: Extract<ValidatedRequest, { topic: 'usage' }>,
   signal: AbortSignal,
 ): Promise<WindowsShowDataResolution> {
-  const { modelPeriod, azurePeriod } = mapUsagePeriod(parsed.period);
   const usageTool = request.server?.jarvisTools?.get('get_usage');
   const billing = request.server?.usageBilling ?? null;
-  if (!usageTool && !(billing && azurePeriod)) {
+  if (!usageTool && !billing) {
     throw new WindowsShowDataError('capability_unavailable', 'Usage cost service is unavailable.', { topic: 'usage' });
   }
-  const command: WindowsShowDataCommand = { operation: 'show-data', topic: 'usage', period: parsed.period };
+  const command: WindowsShowDataCommand = {
+    operation: 'show-data',
+    topic: 'usage',
+    ...(parsed.period !== undefined ? { period: parsed.period } : {}),
+  };
   if (parsed.intent === 'view') {
     return { command, answer: viewOnlyAnswer(parsed) };
   }
+  // Enforce verified signed-in owner before reading owner-only Azure billing.
+  assertOwnerAuthorized(request, 'usage');
+  assertNotAborted(signal, 'usage');
+
+  const period = parsed.period ?? 'month';
+  const { modelPeriod, azurePeriod } = mapUsagePeriod(period);
+  const modelRaw = usageTool
+    ? await invokeTool(usageTool, { period: modelPeriod }, request, signal, 'usage', 'Usage service')
+    : undefined;
+  assertNotAborted(signal, 'usage');
 
   const boundedSignal = AbortSignal.any([signal, AbortSignal.timeout(LOOKUP_TIMEOUT_MS)]);
-  const [modelRaw, azureRaw] = await Promise.all([
-    usageTool
-      ? invokeTool(usageTool, { period: modelPeriod }, request, signal, 'usage', 'Usage service')
-      : Promise.resolve(undefined),
-    billing && azurePeriod
-      ? raceWithSignal(billing.azure(azurePeriod, 'service'), boundedSignal, signal, 'usage').catch((error) => {
-        if (error instanceof WindowsShowDataError) throw error;
-        if (signal.aborted) {
-          throw new WindowsShowDataError('aborted', 'Windows data lookup was cancelled.', { topic: 'usage' });
-        }
-        throw new WindowsShowDataError('upstream_unavailable', 'Azure billing service is currently unavailable.', { topic: 'usage' });
-      })
-      : Promise.resolve(undefined),
-  ]);
+  const azureRaw = billing
+    ? await raceWithSignal(billing.azure(azurePeriod, 'service'), boundedSignal, signal, 'usage').catch((error) => {
+      if (error instanceof WindowsShowDataError) throw error;
+      if (signal.aborted) {
+        throw new WindowsShowDataError('aborted', 'Windows data lookup was cancelled.', { topic: 'usage', cause: error });
+      }
+      throw new WindowsShowDataError('upstream_unavailable', 'Azure billing service is currently unavailable.', {
+        topic: 'usage',
+        cause: error,
+      });
+    })
+    : undefined;
+  assertNotAborted(signal, 'usage');
 
   const segments: string[] = [];
+  let modelUtcRange: { readonly from: string; readonly to: string } | null = null;
+  let azureLocalRange: { readonly from: string; readonly to: string; readonly timeZone: string } | null = null;
 
   if (modelRaw !== undefined) {
     if (!isPlainRecord(modelRaw) || !isPlainRecord(modelRaw.total)) {
       throw new WindowsShowDataError('upstream_unavailable', 'Usage service returned an invalid payload.', { topic: 'usage' });
+    }
+    if (modelRaw.truncated === true) {
+      throw new WindowsShowDataError(
+        'upstream_unavailable',
+        'AI usage history was truncated; full spend total is unavailable.',
+        { topic: 'usage' },
+      );
     }
     const dkk = typeof modelRaw.total.dkk === 'number' && Number.isFinite(modelRaw.total.dkk) ? modelRaw.total.dkk : null;
     const usd = typeof modelRaw.total.usd === 'number' && Number.isFinite(modelRaw.total.usd) ? modelRaw.total.usd : null;
     if (dkk === null || usd === null) {
       throw new WindowsShowDataError('upstream_unavailable', 'Usage service returned incomplete totals.', { topic: 'usage' });
     }
-    const notes: string[] = [];
-    if (typeof modelRaw.total.estimatedEntries === 'number' && modelRaw.total.estimatedEntries > 0) {
-      notes.push('includes estimates');
+    const fromDate = extractUtcDatePart(modelRaw.from);
+    const toDate = extractUtcDatePart(modelRaw.to);
+    if (fromDate && toDate) {
+      modelUtcRange = { from: fromDate, to: toDate };
     }
-    if (modelRaw.truncated === true) notes.push('truncated');
-    const noteSuffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
-    segments.push(`AI usage: ${formatMoney(dkk, 'DKK')} (${formatMoney(usd, 'USD')})${noteSuffix}`);
+    const notes: string[] = [];
+    const costStatus = modelRaw.total.costStatus;
+    if (costStatus === 'unverified') {
+      notes.push('unverified pricing');
+    } else if (costStatus === 'estimated') {
+      notes.push('estimated pricing');
+    }
+    if (typeof modelRaw.total.estimatedEntries === 'number' && modelRaw.total.estimatedEntries > 0) {
+      notes.push(`${modelRaw.total.estimatedEntries} estimated entr${modelRaw.total.estimatedEntries === 1 ? 'y' : 'ies'}`);
+    }
+    if (typeof modelRaw.total.unverifiedEntries === 'number' && modelRaw.total.unverifiedEntries > 0) {
+      notes.push(`${modelRaw.total.unverifiedEntries} unverified entr${modelRaw.total.unverifiedEntries === 1 ? 'y' : 'ies'}`);
+    }
+    const unpricedSummary = summarizeUnpricedToolCalls(modelRaw.unpricedToolCalls);
+    if (unpricedSummary) {
+      notes.push(unpricedSummary);
+    }
+    const rangeLabel = modelUtcRange ? ` (UTC ${modelUtcRange.from} to ${modelUtcRange.to})` : ' (UTC)';
+    const noteSuffix = notes.length > 0 ? ` [${notes.join('; ')}]` : '';
+    segments.push(`AI usage${rangeLabel}: ${formatMoney(dkk, 'DKK')} (${formatMoney(usd, 'USD')})${noteSuffix}`);
   }
 
   if (azureRaw !== undefined) {
     const bill = azureRaw.bill;
+    const azureTz = typeof azureRaw.timeZone === 'string' && azureRaw.timeZone.trim()
+      ? azureRaw.timeZone.trim()
+      : DEFAULT_OWNER_TIME_ZONE;
     if (bill.status === 'ok') {
-      const currency = bill.currency ?? 'USD';
+      if (isValidDateKey(bill.from) && isValidDateKey(bill.to)) {
+        azureLocalRange = { from: bill.from, to: bill.to, timeZone: azureTz };
+      }
+      const azureRangeLabel = azureLocalRange
+        ? ` (${azureLocalRange.timeZone} ${azureLocalRange.from} to ${azureLocalRange.to})`
+        : ` (${azureTz})`;
+      const currency = typeof bill.currency === 'string' && bill.currency.trim() ? bill.currency.trim() : null;
       const staleNote = bill.stale ? ' (cached)' : '';
       const throughNote = bill.billedThrough ? `, billed through ${bill.billedThrough}` : '';
-      segments.push(`Azure bill: ${formatMoney(bill.total, currency)}${throughNote}${staleNote}`);
+      const amountLabel = currency
+        ? formatMoney(bill.total, currency)
+        : bill.total === 0
+          ? 'no billed cost recorded (currency unspecified)'
+          : `${(Math.round(bill.total * 100) / 100).toFixed(2)} (currency unspecified)`;
+      segments.push(`Azure bill${azureRangeLabel}: ${amountLabel}${throughNote}${staleNote}`);
     } else if (bill.status === 'unavailable') {
       if (modelRaw === undefined) {
         throw new WindowsShowDataError('upstream_unavailable', 'Azure billing data is currently unavailable.', { topic: 'usage' });
       }
-      segments.push('Azure bill: currently unavailable');
+      segments.push(`Azure bill (${azureTz}): currently unavailable`);
     } else if (bill.status === 'not_connected' && modelRaw === undefined) {
       throw new WindowsShowDataError('capability_unavailable', 'Usage billing is not connected.', { topic: 'usage' });
     }
@@ -1751,9 +2064,15 @@ async function resolveUsage(
   if (segments.length === 0) {
     throw new WindowsShowDataError('capability_unavailable', 'Usage cost service is unavailable.', { topic: 'usage' });
   }
+  const rangeMismatchNote = modelUtcRange && azureLocalRange &&
+    (modelUtcRange.from !== azureLocalRange.from || modelUtcRange.to !== azureLocalRange.to)
+    ? ` Ranges differ between UTC AI usage and ${azureLocalRange.timeZone} Azure billing, so totals are reported separately and not combined.`
+    : modelUtcRange && azureLocalRange
+      ? ' Reported separately (not combined).'
+      : '';
   return {
     command,
-    answer: `Usage costs (${periodPhrase(parsed.period)}): ${segments.join('; ')}.`,
+    answer: `Usage costs (${topicPeriodLabel('usage', period)}): ${segments.join('; ')}.${rangeMismatchNote}`,
   };
 }
 
@@ -1795,57 +2114,65 @@ async function resolveNote(
   signal: AbortSignal,
 ): Promise<WindowsShowDataResolution> {
   if ('period' in parsed) {
-    const yesterdayKey = shiftDateKey(todayKey, -1);
-    const yesterdayStartMs = localDayStart(yesterdayKey, timeZone).getTime();
-    const yesterdayEndExclusiveMs = localDayStart(todayKey, timeZone).getTime();
-
-    const matches: IndexedNoteSummary[] = [];
-    const seenPaths = new Set<string>();
-    let offset = 0;
-    let completedWindow = false;
-
-    for (let page = 0; page < MAX_NOTE_PAGES; page += 1) {
-      const raw = await injectOwnerJsonGet(
-        request,
-        `/notes?sort=updated&limit=${NOTES_PAGE_LIMIT}&offset=${offset}`,
-        signal,
-        'note',
-        'Vault notes index',
-      );
-      const { notes, hasMore } = parseNotesPage(raw);
-      for (const note of notes) {
-        if (seenPaths.has(note.path)) continue;
-        seenPaths.add(note.path);
-        if (note.updatedMs >= yesterdayStartMs && note.updatedMs < yesterdayEndExclusiveMs) {
-          matches.push(note);
-        }
-      }
-      const reachedBeforeYesterday = notes.length === 0 || notes.at(-1)!.updatedMs < yesterdayStartMs;
-      if (!hasMore || reachedBeforeYesterday) {
-        completedWindow = true;
-        break;
-      }
-      offset += notes.length;
-    }
-
-    if (!completedWindow) {
+    const history = request.server?.vaultNoteHistory;
+    if (!history) {
       throw new WindowsShowDataError(
-        'upstream_unavailable',
-        'Too many recently edited notes to determine a unique note edited yesterday.',
+        'capability_unavailable',
+        'Vault note commit history service is unavailable.',
         { topic: 'note' },
       );
     }
-    if (matches.length === 0) {
-      throw new WindowsShowDataError('not_found', `No note was edited yesterday (${yesterdayKey}).`, { topic: 'note' });
-    }
-    if (matches.length > 1) {
+    const yesterdayKey = shiftDateKey(todayKey, -1);
+    const startUtc = localDayStart(yesterdayKey, timeZone);
+    const endUtcExclusive = localDayStart(todayKey, timeZone);
+    const boundedSignal = AbortSignal.any([signal, AbortSignal.timeout(LOOKUP_TIMEOUT_MS)]);
+
+    let historyResult;
+    try {
+      historyResult = await raceWithSignal(
+        history.editedNotesInRange(request, startUtc, endUtcExclusive, boundedSignal),
+        boundedSignal,
+        signal,
+        'note',
+      );
+    } catch (error) {
+      if (error instanceof WindowsShowDataError) throw error;
+      if (signal.aborted) {
+        throw new WindowsShowDataError('aborted', 'Windows data lookup was cancelled.', { topic: 'note', cause: error });
+      }
+      if (error instanceof VaultHistoryAuthorizationError || error instanceof AuthenticationDenied) {
+        throw new WindowsShowDataError(
+          'unauthorized',
+          'Vault note history access was denied.',
+          { topic: 'note', cause: error },
+        );
+      }
       throw new WindowsShowDataError(
-        'ambiguous',
-        `Multiple notes (${matches.length}) were edited yesterday (${yesterdayKey}); specify which note to open.`,
-        { topic: 'note', candidateCount: matches.length },
+        'upstream_unavailable',
+        'Vault note commit history is temporarily unavailable.',
+        { topic: 'note', cause: error },
       );
     }
-    const chosen = matches[0]!;
+    assertNotAborted(signal, 'note');
+
+    if (historyResult.status !== 'ok') {
+      throw new WindowsShowDataError(
+        'upstream_unavailable',
+        'Vault commit history was incomplete; could not determine a unique note edited yesterday.',
+        { topic: 'note' },
+      );
+    }
+    if (historyResult.notes.length === 0) {
+      throw new WindowsShowDataError('not_found', `No note was edited yesterday (${yesterdayKey}).`, { topic: 'note' });
+    }
+    if (historyResult.notes.length > 1) {
+      throw new WindowsShowDataError(
+        'ambiguous',
+        `Multiple notes (${historyResult.notes.length}) were edited yesterday (${yesterdayKey}); specify which note to open.`,
+        { topic: 'note', candidateCount: historyResult.notes.length },
+      );
+    }
+    const chosen = historyResult.notes[0]!;
     if (!isValidNotePath(chosen.path)) {
       throw new WindowsShowDataError('upstream_unavailable', 'Resolved note path failed safety validation.', { topic: 'note' });
     }
@@ -1862,6 +2189,7 @@ async function resolveNote(
   let completedScan = false;
 
   for (let page = 0; page < MAX_NOTE_TITLE_PAGES; page += 1) {
+    assertNotAborted(signal, 'note');
     const raw = await injectOwnerJsonGet(
       request,
       `/notes?query=${encodeURIComponent(parsed.noteTitle)}&sort=updated&limit=${NOTES_PAGE_LIMIT}&offset=${offset}`,
@@ -1875,9 +2203,16 @@ async function resolveNote(
       seenPaths.add(note.path);
       candidates.push(note);
     }
-    if (!hasMore || notes.length === 0) {
+    if (!hasMore) {
       completedScan = true;
       break;
+    }
+    if (notes.length === 0) {
+      throw new WindowsShowDataError(
+        'upstream_unavailable',
+        'Vault notes index returned an empty page while reporting more results.',
+        { topic: 'note' },
+      );
     }
     offset += notes.length;
   }
@@ -1949,12 +2284,15 @@ export async function resolveWindowsShowData(
       case 'steps':
       case 'sleep':
       case 'usage':
-        assertSnapshotSupports(options.snapshot, { topic: parsed.topic, period: parsed.period });
+        assertSnapshotSupports(options.snapshot, {
+          topic: parsed.topic,
+          ...(parsed.period !== undefined ? { period: parsed.period } : {}),
+        });
         break;
       case 'training':
         assertSnapshotSupports(options.snapshot, {
           topic: 'training',
-          period: parsed.period,
+          ...(parsed.period !== undefined ? { period: parsed.period } : {}),
           ...(parsed.muscle ? { muscle: parsed.muscle } : {}),
         });
         break;
@@ -1969,7 +2307,7 @@ export async function resolveWindowsShowData(
       case 'calendar':
         assertSnapshotSupports(options.snapshot, {
           topic: 'calendar',
-          period: parsed.period,
+          ...(parsed.period !== undefined ? { period: parsed.period } : {}),
           ...(parsed.filter ? { filter: parsed.filter } : {}),
         });
         break;
