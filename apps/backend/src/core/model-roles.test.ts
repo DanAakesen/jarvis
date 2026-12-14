@@ -72,7 +72,6 @@ describe('approval interpreter JSON-mode prompts and Foundry completion failures
       { family: 'food', intent: 'food_request' },
       { family: 'vault_export', intent: 'vault_note_request' },
       { family: 'vault_export', intent: 'vault_task_request' },
-      { family: 'vault_export', intent: 'vault_task_edit_request' },
     ];
 
     for (const [index, entry] of cases.entries()) {
@@ -94,7 +93,7 @@ describe('approval interpreter JSON-mode prompts and Foundry completion failures
       expect(seen[0]!.system).toMatch(/\bjson\b/iu);
     }
 
-    for (const intent of ['vault_note_request', 'vault_task_request', 'vault_task_edit_request'] as const) {
+    for (const intent of ['vault_note_request', 'vault_task_request'] as const) {
       const prompt = buildVaultExportApprovalPrompt({
         intent,
         summary: '{"destinationPath":"Personal/Fixture.md"}',
