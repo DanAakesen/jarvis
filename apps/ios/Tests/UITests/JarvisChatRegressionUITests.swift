@@ -373,13 +373,23 @@ final class JarvisChatRegressionUITests: XCTestCase {
 
         let input = app.textViews["chat.input"]
         focusChatInput(input)
+        let dismissStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+        let dismissEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
         for _ in 0..<4 {
-            transcript.swipeDown()
-            if jumpToLatestButton.exists { break }
+            if hasKeyboardFocus(input) {
+                dismissStart.press(forDuration: 0.05, thenDragTo: dismissEnd)
+            } else {
+                transcript.swipeDown()
+            }
+            if !hasKeyboardFocus(input) && jumpToLatestButton.exists { break }
         }
         XCTAssertTrue(
+            waitUntil(timeout: 5) { !self.hasKeyboardFocus(input) },
+            "Interactive scroll did not dismiss composer keyboard focus before Step 3 manual return"
+        )
+        XCTAssertTrue(
             jumpToLatestButton.waitForExistence(timeout: 5),
-            "Jump arrow did not appear after scrolling up from focused composer"
+            "Jump arrow did not appear after scrolling up and dismissing focused composer"
         )
         manuallyScrollBackToBottom(transcript: transcript, finalTimestamp: finalTimestamp, dock: dock, fast: false)
         assertClearsDock(finalReply, dock: dock, context: "after keyboard collapse and manual scroll back down")
@@ -580,11 +590,10 @@ final class JarvisChatRegressionUITests: XCTestCase {
                 start.press(forDuration: 0.05, thenDragTo: end)
             }
         }
-        // One final manual push at the bottom exercises rubber-band bounce and deceleration settling.
+        // Only fast return performs an extra bottom push to exercise rubber-band bounce and deceleration settling;
+        // slow manual return stops immediately at first clearance so an extra drag cannot mask a lingering arrow.
         if fast {
             transcript.swipeUp()
-        } else {
-            start.press(forDuration: 0.05, thenDragTo: end)
         }
     }
 

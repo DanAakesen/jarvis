@@ -158,8 +158,7 @@ public struct ChatFollowState: Equatable, Sendable {
                 awaitingPostIdleBottomSettle = false
             } else {
                 // If SwiftUI delivers .idle one tick before the final settled downward geometry frame,
-                // allow that trailing downward scroll frame (never a layout shrink or programmatic move)
-                // to resume following cleanly.
+                // allow only the very next non-programmatic, non-shrinking downward frame to resume follow.
                 awaitingPostIdleBottomSettle = maySettleDownward
             }
             return shouldFollow && (hadGesture || needsBottomAlignment)
@@ -179,28 +178,28 @@ public struct ChatFollowState: Equatable, Sendable {
                     isFollowing = true
                     hasNewMessages = false
                 }
-            } else if movedUp && !new.isAtBottom {
-                // Bottom rubber-band bounce-back during LazyVStack/UITextView wrapped-link growth, or
-                // bounce/reflow during a downward coast, is not a user scroll up into history.
-                let isBottomBounceDuringGrowth = old.offset > old.bottom
-                    && new.bottom > old.bottom
+            } else if movedUp {
+                // Only treat an upward offset delta as rubber-band bounce when bottom actually grew during late
+                // LazyVStack/UITextView reflow and offset stayed near the prior bottom; constant-bottom reversals
+                // (even within bottomTolerance or starting in .coasting) must switch direction to .up.
+                let isBottomBounceDuringGrowth = new.bottom > old.bottom
                     && new.offset >= old.bottom - Self.followAlignmentTolerance
-                let isDownwardCoastBounce = gesture == .coasting && gestureDirection == .down
-                if !isBottomBounceDuringGrowth && !isDownwardCoastBounce {
+                    && (old.offset > old.bottom || (gesture == .coasting && gestureDirection == .down))
+                if !isBottomBounceDuringGrowth {
                     gestureDirection = .up
-                    isFollowing = false
+                    if !new.isAtBottom {
+                        isFollowing = false
+                    }
                 }
-            } else if new.isAtBottom && (gestureDirection == .down || !movedUp) {
+            } else if new.isAtBottom && new.bottom >= old.bottom && gestureDirection == .down {
                 isFollowing = true
                 hasNewMessages = false
             }
         } else if awaitingPostIdleBottomSettle {
-            if !isProgrammaticScroll && movedDown && new.isAtBottom {
-                awaitingPostIdleBottomSettle = false
+            awaitingPostIdleBottomSettle = false
+            if !isProgrammaticScroll && new.bottom >= old.bottom && movedDown && new.isAtBottom {
                 isFollowing = true
                 hasNewMessages = false
-            } else if !movedDown || isProgrammaticScroll {
-                awaitingPostIdleBottomSettle = false
             }
         }
         if old.top != new.top || old.bottom != new.bottom {

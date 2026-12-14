@@ -423,26 +423,55 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertFalse(state.scrollPhaseChanged(.idle))
         XCTAssertTrue(state.shouldShowJumpToLatest)
 
-        // User drags back down, but SwiftUI delivers .idle one frame before the final settled bottom geometry.
+        // True late manual settle: .idle fires one frame before the final settled downward geometry.
         let approaching = ChatFollowState.Viewport(offset: 250, top: 0, bottom: 300)
         state.scrollPhaseChanged(.dragging)
         XCTAssertFalse(state.viewportChanged(from: older, to: approaching))
         XCTAssertFalse(state.scrollPhaseChanged(.idle))
         XCTAssertFalse(state.isFollowing)
 
-        // Final settled downward frame lands inside bottomTolerance -> resumes follow and aligns cleanly.
         let settledNearBottom = ChatFollowState.Viewport(offset: 290, top: 0, bottom: 300)
         XCTAssertTrue(state.viewportChanged(from: approaching, to: settledNearBottom))
         XCTAssertTrue(state.isFollowing)
         XCTAssertFalse(state.shouldShowJumpToLatest)
         XCTAssertTrue(state.messageArrived())
 
-        // Verify a post-idle layout shrink (not downward scroll motion) still never resumes following.
+        // Armed post-idle latch must reject a shrinking bottom (keyboard/Now/tool collapse) even with downward jitter.
+        let farOlder = ChatFollowState.Viewport(offset: 100, top: 0, bottom: 300)
+        let partialDown = ChatFollowState.Viewport(offset: 240, top: 0, bottom: 300)
         state.scrollPhaseChanged(.dragging)
-        _ = state.viewportChanged(from: latest, to: older)
+        _ = state.viewportChanged(from: settledNearBottom, to: farOlder)
         XCTAssertFalse(state.scrollPhaseChanged(.idle))
-        let shrunk = ChatFollowState.Viewport(offset: 180, top: 0, bottom: 180)
-        XCTAssertFalse(state.viewportChanged(from: older, to: shrunk))
+        state.scrollPhaseChanged(.dragging)
+        _ = state.viewportChanged(from: farOlder, to: partialDown)
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertFalse(state.isFollowing)
+
+        let collapsedWithJitter = ChatFollowState.Viewport(offset: 240.5, top: 0, bottom: 255)
+        XCTAssertFalse(state.viewportChanged(from: partialDown, to: collapsedWithJitter))
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertFalse(state.viewportChanged(from: collapsedWithJitter, to: .init(offset: 240.5, top: 0, bottom: 300)))
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+        XCTAssertFalse(state.messageArrived())
+
+        // First post-idle viewport update consumes the latch even when still off bottom so later moves never resume.
+        state.scrollPhaseChanged(.dragging)
+        _ = state.viewportChanged(from: farOlder, to: partialDown)
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        let stillOffBottom = ChatFollowState.Viewport(offset: 250, top: 0, bottom: 300)
+        XCTAssertFalse(state.viewportChanged(from: partialDown, to: stillOffBottom))
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertFalse(state.viewportChanged(from: stillOffBottom, to: settledNearBottom))
+        XCTAssertFalse(state.isFollowing)
+
+        // Programmatic move clears the armed latch and never resumes following.
+        state.scrollPhaseChanged(.dragging)
+        _ = state.viewportChanged(from: farOlder, to: partialDown)
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        state.scrollPhaseChanged(.programmatic)
+        XCTAssertFalse(state.viewportChanged(from: partialDown, to: settledNearBottom))
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
         XCTAssertFalse(state.isFollowing)
     }
 
@@ -503,5 +532,51 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertFalse(state.isFollowing)
         XCTAssertFalse(state.scrollPhaseChanged(.idle))
         XCTAssertTrue(state.shouldShowJumpToLatest)
+    }
+
+    func testConstantBottomReversalWithinToleranceOrInCoastingPausesFollowWithoutSnappingBack() {
+        let withinTolerance = ChatFollowState.Viewport(offset: 282, top: 0, bottom: 300)
+        let farUp = ChatFollowState.Viewport(offset: 20, top: 0, bottom: 300)
+
+        // Case 1: Drag down 180 -> 300, reverse within 28pt tolerance (300 -> 282) without lifting,
+        // then lift into upward .coasting (282 -> 180 -> 20) at unchanged bottom 300.
+        var reversedInDrag = ChatFollowState()
+        reversedInDrag.scrollPhaseChanged(.dragging)
+        _ = reversedInDrag.viewportChanged(from: latest, to: older)
+        XCTAssertFalse(reversedInDrag.scrollPhaseChanged(.idle))
+
+        reversedInDrag.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(reversedInDrag.viewportChanged(from: older, to: latest))
+        XCTAssertTrue(reversedInDrag.isFollowing)
+        XCTAssertFalse(reversedInDrag.viewportChanged(from: latest, to: withinTolerance))
+        reversedInDrag.scrollPhaseChanged(.coasting)
+        XCTAssertFalse(reversedInDrag.viewportChanged(from: withinTolerance, to: older))
+        XCTAssertFalse(reversedInDrag.isFollowing)
+        XCTAssertFalse(reversedInDrag.viewportChanged(from: older, to: farUp))
+        XCTAssertFalse(reversedInDrag.isFollowing)
+        XCTAssertFalse(reversedInDrag.scrollPhaseChanged(.idle))
+        XCTAssertFalse(reversedInDrag.isFollowing)
+        XCTAssertTrue(reversedInDrag.shouldShowJumpToLatest)
+        XCTAssertFalse(reversedInDrag.messageArrived())
+
+        // Case 2: Drag down 180 -> 300, then first upward frame arrives only after entering .coasting
+        // (300 -> 180 -> 20) at constant bottom 300.
+        var reversedInCoast = ChatFollowState()
+        reversedInCoast.scrollPhaseChanged(.dragging)
+        _ = reversedInCoast.viewportChanged(from: latest, to: older)
+        XCTAssertFalse(reversedInCoast.scrollPhaseChanged(.idle))
+
+        reversedInCoast.scrollPhaseChanged(.dragging)
+        XCTAssertFalse(reversedInCoast.viewportChanged(from: older, to: latest))
+        XCTAssertTrue(reversedInCoast.isFollowing)
+        reversedInCoast.scrollPhaseChanged(.coasting)
+        XCTAssertFalse(reversedInCoast.viewportChanged(from: latest, to: older))
+        XCTAssertFalse(reversedInCoast.isFollowing)
+        XCTAssertFalse(reversedInCoast.viewportChanged(from: older, to: farUp))
+        XCTAssertFalse(reversedInCoast.isFollowing)
+        XCTAssertFalse(reversedInCoast.scrollPhaseChanged(.idle))
+        XCTAssertFalse(reversedInCoast.isFollowing)
+        XCTAssertTrue(reversedInCoast.shouldShowJumpToLatest)
+        XCTAssertFalse(reversedInCoast.messageArrived())
     }
 }
