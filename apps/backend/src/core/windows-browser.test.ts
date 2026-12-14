@@ -18,6 +18,7 @@ import {
   isSafeKeySequence,
 } from './keyboard-actions.js';
 import { confirmToolCall } from './tool-calls.js';
+import { classifyResultStatus } from '../pi/action-outcome.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
@@ -2134,20 +2135,49 @@ describe('opening one web destination through the Windows Decision fast path, in
     }
 
     // Identified Windows commands with missing, ambiguous, unsupported, confirmation-required, or low-confidence return
-    // clear terminal results directly (0 tool calls, 0 PI fallback).
-    const terminalCases: Array<[string, Parameters<ReturnType<typeof fixture>['decision']>, string]> = [
-      ['missing', [windowsTerminalChoices.missing], 'missing'],
-      ['ambiguous', [windowsTerminalChoices.ambiguous], 'ambiguous'],
-      ['unsupported', [windowsTerminalChoices.unsupported], 'unsupported'],
-      ['confirmation-required', ['open_web_youtube', true, { needsConfirmation: true }], 'refused'],
-      ['low-confidence', ['open_web_youtube', true, { confidence: 0.6 }], 'ambiguous'],
+    // clear terminal results directly with canonical refusal status + reason (0 tool calls, 0 PI fallback/retry).
+    const terminalCases: Array<[
+      string,
+      Parameters<ReturnType<typeof fixture>['decision']>,
+      string,
+      string,
+    ]> = [
+      ['missing', [windowsTerminalChoices.missing], 'missing', 'missing'],
+      ['missing-low-confidence', [windowsTerminalChoices.missing, true, { confidence: 0.6 }], 'ambiguous', 'ambiguous'],
+      ['ambiguous', [windowsTerminalChoices.ambiguous], 'ambiguous', 'ambiguous'],
+      ['unsupported', [windowsTerminalChoices.unsupported], 'unsupported', 'unsupported'],
+      ['confirmation-required', ['open_web_youtube', true, { needsConfirmation: true }], 'refused', 'confirmation_required'],
+      ['low-confidence', ['open_web_youtube', true, { confidence: 0.6 }], 'ambiguous', 'ambiguous'],
     ];
-    for (const [index, [label, args, status]] of terminalCases.entries()) {
-      const { panel, chrome, request, decision } = fixture();
+    for (const [index, [label, args, status, reason]] of terminalCases.entries()) {
+      const { panel, chrome, decide, rows, activityEvents, request, decision } = fixture();
       const action = await chat(request(), decision(...args), 'Do the Windows command', `9308${index}`);
-      expect(action, label).toMatchObject({ tool: 'windows_command', terminalStatus: status, reply: expect.any(String) });
+      expect(action, label).toMatchObject({
+        tool: 'windows_command',
+        outcome: 'refused',
+        terminalStatus: status,
+        arguments: { status: 'refused', reason },
+        result: { status: 'refused', reason, refused: action?.reply },
+        reply: expect.any(String),
+      });
+      const result = action!.result as { status: string; reason: string; refused: string };
+      expect(classifyResultStatus(result.status), label).toBe('not_done');
+      const refusedConfirmation = confirmToolCall('windows_command', action!.outcome, action!.result);
+      expect(refusedConfirmation, label).toBe(`Not done. ${action!.reply}`);
+      expect(refusedConfirmation, label).not.toMatch(/^Done\b/u);
+      const statusConfirmation = confirmToolCall('windows_command', 'ok', action!.result);
+      expect(statusConfirmation, label).toBe(`Not done. ${reason}`);
+      expect(statusConfirmation, label).not.toMatch(/^Done\b/u);
+      expect(windowsFastPathOutcome(action), label).toEqual({
+        reply: action!.reply,
+        terminalStatus: status,
+        answerNote: expect.stringMatching(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u),
+      });
       expect(panel, label).not.toHaveBeenCalled();
       expect(chrome, label).not.toHaveBeenCalled();
+      expect(decide, label).not.toHaveBeenCalled();
+      expect(rows, label).toEqual([]);
+      expect(activityEvents, label).toEqual([]);
     }
 
     // Typed receipt mappers cover every terminal status without guesswork.

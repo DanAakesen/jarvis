@@ -566,6 +566,23 @@ export function windowsNoExecReply(status: WindowsCommandNoExecReason, surface?:
     : 'That Windows app or browser command is not supported here, so nothing was changed.';
 }
 
+function windowsNoExecAction(
+  terminalStatus: WindowsCommandNoExecReason | 'refused',
+  reason: WindowsCommandNoExecReason | 'confirmation_required',
+  reply: string,
+  note: string,
+): ReflexActionResult {
+  return {
+    tool: 'windows_command',
+    arguments: { status: 'refused', reason },
+    result: { status: 'refused', reason, refused: reply },
+    outcome: 'refused',
+    terminalStatus,
+    reply,
+    note,
+  };
+}
+
 /**
  * Resolves an identified Windows app command that cannot execute (missing, ambiguous, unsupported,
  * confirmation-required, or low-confidence command selection) into a clear terminal result with
@@ -582,45 +599,36 @@ function resolveWindowsNoExecTerminal(
   if (classification.terminalCommand) {
     // Mixed request asking for separately requested analysis beyond the app command stays on PI.
     if (classification.wholeRequest !== true) return null;
-    const status: WindowsCommandNoExecReason = classification.confidence >= jevChoiceConfidenceThreshold
+    const reason: WindowsCommandNoExecReason = classification.confidence >= jevChoiceConfidenceThreshold
       ? classification.terminalCommand
       : 'ambiguous';
-    const reply = windowsNoExecReply(status, origin?.surface);
-    return {
-      tool: 'windows_command',
-      arguments: { status },
-      result: { status },
-      outcome: 'refused',
-      terminalStatus: status,
+    const reply = windowsNoExecReply(reason, origin?.surface);
+    return windowsNoExecAction(
+      reason,
+      reason,
       reply,
-      note: `Fast path resolved Windows command as ${status} without running a tool: ${reply}`,
-    };
+      `Fast path resolved Windows command as ${reason} without running a tool: ${reply}`,
+    );
   }
   if (classification.target?.windowsCommand !== true) return null;
   if (classification.wholeRequest !== true) return null;
   if (classification.needsConfirmation) {
     const reply = 'I did not run that command because it requires explicit confirmation. Nothing was changed.';
-    return {
-      tool: 'windows_command',
-      arguments: { status: 'refused', reason: 'confirmation_required' },
-      result: { status: 'refused', reason: 'confirmation_required' },
-      outcome: 'refused',
-      terminalStatus: 'refused',
+    return windowsNoExecAction(
+      'refused',
+      'confirmation_required',
       reply,
-      note: `Fast path refused Windows command (confirmation required) without running a tool: ${reply}`,
-    };
+      `Fast path refused Windows command (confirmation required) without running a tool: ${reply}`,
+    );
   }
   if (classification.confidence < jevChoiceConfidenceThreshold) {
     const reply = windowsNoExecReply('ambiguous', origin?.surface);
-    return {
-      tool: 'windows_command',
-      arguments: { status: 'ambiguous' },
-      result: { status: 'ambiguous' },
-      outcome: 'refused',
-      terminalStatus: 'ambiguous',
+    return windowsNoExecAction(
+      'ambiguous',
+      'ambiguous',
       reply,
-      note: `Fast path resolved Windows command as ambiguous (low confidence) without running a tool: ${reply}`,
-    };
+      `Fast path resolved Windows command as ambiguous (low confidence) without running a tool: ${reply}`,
+    );
   }
   return null;
 }
