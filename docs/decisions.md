@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-14 · Jarvis interprets direct task requests once ([#2565](https://github.com/DanAakesen/jarvis/issues/2565))
+
+A second model could refuse a task after Jarvis had already understood it. At the owner's request, [#2566](https://github.com/DanAakesen/jarvis/pull/2566) (`2f75e6803`) gives PI the same responsibility for ordinary Chat and Voice tasks as for standalone reminders. Creating, editing and completing tasks, including timed reminders and follow-ups, no longer requires a second interpretation of the conversation. The server verifies the active owner turn, target, version and write result. Tests exercised direct creation and edits with the secondary interpreter unavailable.
+
+This supersedes the [7 December export rule](#2026-12-07--private-memory-and-vault-export-intent) only for direct interactive task writes. Private note exports and background continuations using an earlier owner message retain their checks. Permanent deletion still requires confirmation. The unused task edit verifier was removed. Remaining JSON-mode requests explicitly ask for JSON and log only approved failure metadata.
+
 ### 2026-12-14 · Mid-call Windows Voice tab sharing, default selected-tab reuse, explicit new tabs and PI screen controls ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
 
 [PR #2562](https://github.com/DanAakesen/jarvis/pull/2562) (`3dacee9a4`, [deployed on 14 December](https://github.com/DanAakesen/jarvis/actions/runs/49259001112)) lets Windows Voice change its tab, surface and share mid-call only through `jarvis.voice.windows.context`. Each message is a full replacement with a strictly increasing per-socket revision; it applies to the next utterance only and never retargets an utterance already heard. Any replaced, dropped, refused, cross-tab-reused or ended grant is revoked immediately (including on graceful `jarvis.session.end`), cancelling pending browser reads and rejecting already-revoked grants. When `windowsVoiceContextUpdates` is advertised, the client binds first audio without a grant and sends revision 1 with the grant; the server's `applied` result gates the client's shared indicator.
