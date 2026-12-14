@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { windowsTurn } from './windows-origin.js';
+import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcNotOpen } from './desktop-pc.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
@@ -1055,7 +1055,11 @@ function validateTabs(value: unknown): value is { tabs: BrowserTab[]; nextOffset
  * Set while a task runs in the Windows app's internal browser: by default on Windows desktop Chat turns (or `surface: "panel"`),
  * or on a shared internal browser tab. Explicit `surface: "chrome"` bypasses this and uses the external browser (Chrome).
  */
-const panelTask = new AsyncLocalStorage<{ navigated: boolean; createdTabId?: string }>();
+/**
+ * One internal-browser task: whether it navigated, the tab it opened (`turnTabId`: a new tab, or for a turn with no tab of
+ * its own the tab Dan last selected, #2553) and whether Dan explicitly asked for a new tab (`fresh`).
+ */
+const panelTask = new AsyncLocalStorage<{ navigated: boolean; turnTabId?: string; fresh?: true }>();
 
 type BrowserRunPhase = 'starting' | 'opening' | 'listing_tabs' | 'reading' | 'deciding' | 'acting' | 'verifying';
 
@@ -1205,6 +1209,8 @@ export function detectBrowserInterstitial(snapshot: Pick<BrowserSnapshot, 'url' 
   return undefined;
 }
 
+const noTabIdMessage = 'This turn has no originating internal browser tab, so it cannot name a tab. Omit tabId and pass url: it opens in the internal browser tab Dan last selected, or in a new tab when he has none.';
+
 function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress): BrowserExecutor {
   const panel = panelTask.getStore();
   const origin = panel ? windowsTurn.getStore() : undefined;
@@ -1216,7 +1222,7 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
           ? 'This turn’s share grant only covers the shared internal browser tab.'
           : 'This turn belongs to a different internal browser tab.');
       }
-      if (!origin.tabId && tabId !== panel!.createdTabId) {
+      if (!origin.tabId && tabId !== panel!.turnTabId) {
         throw new ToolRefusal('This turn has no originating internal browser tab, so it cannot read another tab.');
       }
       if (!origin.grant && !panel!.navigated) {
@@ -1238,15 +1244,26 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
             throw new ToolRefusal('This internal browser tab is not shared with this turn. Ask Dan to share the tab first.');
           }
         } else {
-          if (input.tabId !== undefined && input.tabId !== panel!.createdTabId) {
-            throw new ToolRefusal('This turn has no originating internal browser tab, so it cannot target an existing tab. Omit tabId and pass url to open a new internal browser tab.');
+          if (input.tabId !== undefined && input.tabId !== panel!.turnTabId) {
+            throw new ToolRefusal(noTabIdMessage);
           }
-          if (!input.url && !panel!.createdTabId) {
-            throw new ToolRefusal('This turn has no originating internal browser tab. Pass url to open a new internal browser tab.');
+          if (!input.url && !panel!.turnTabId) {
+            throw new ToolRefusal('This turn has no originating internal browser tab. Pass url to open it in the internal browser.');
           }
         }
-        const creating = !origin.tabId && !panel!.createdTabId && !!input.url;
-        const tabId = origin.tabId ?? panel!.createdTabId ?? (creating ? 'web-' + randomUUID() : undefined);
+        // A plain open from a turn with no tab of its own reuses the tab Dan last selected in the same app, unshared, and
+        // creates a tab only when that app shows none or Dan asked for a new one (#2553). The tab comes from the app's own
+        // snapshot, never from the model, and an unavailable tab is refused by the app rather than silently duplicated.
+        let creating = false;
+        let tabId = origin.tabId ?? panel!.turnTabId;
+        if (!tabId && input.url) {
+          const selected = panel!.fresh ? null : broker.windowsWebTab(origin);
+          if (selected === undefined) {
+            throw new ToolRefusal('Dan’s Windows app has not reported its internal browser tabs, so nothing was opened. Try again in a moment.');
+          }
+          creating = selected === null;
+          tabId = selected ?? 'web-' + randomUUID();
+        }
         if (!tabId || !/^web-[a-f0-9-]{36}$/iu.test(tabId)) throw new ToolRefusal('Open a tab in the internal browser or provide a web address.');
         if (input.url) {
           const url = safeUrl(input.url);
@@ -1256,7 +1273,8 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
             if (!signal.aborted) progress.inFlight = 'open';
           }
           const openStartedAt = performance.now();
-          const opened = await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url, create: creating }, signal);
+          const opened = await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url, create: creating }, signal,
+            panel!.fresh ? { freshTab: true } : undefined);
           if (progress) {
             progress.inFlight = undefined;
             progress.openMs = performance.now() - openStartedAt;
@@ -1271,7 +1289,7 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
               : 'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
             { outcomeUnknown: true });
           }
-          if (creating) panel!.createdTabId = tabId;
+          panel!.turnTabId = tabId;
           panel!.navigated = true;
           if (progress) progress.navigatedUrl = url;
         }
@@ -2372,7 +2390,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
     tools: [
       {
         name: 'browser_do',
-        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Go to a website and read or act on it ("open the browser and go to …", "open …", "show me …"). On Windows desktop Chat turns, this defaults to the internal browser — a pane with a separate session without Dan’s sign-ins. An unshared tab can only navigate, read, follow links, scroll and wait (form controls, typing, selecting, keys and focused typing require a shared tab). A shared tab can activate any listed control (links, submit/action controls, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from goal (replaces the field’s content) and submit by activating the page’s own submit control, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, single printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible actions require confirmation and are refused for now; password, payment-card and one-time/verification code fields and values are never available. It navigates and works in the shared internal browser tab when one is shared, or opens url in the internal browser otherwise. The compact Windows widget has no internal browser pane: tell Dan so and offer Chrome or desktop Chat. Set surface to "chrome" ONLY when Dan explicitly asks for the external browser (Chrome) ("in Chrome", "in my browser", "external"); for anything the internal browser cannot do (form controls/typing/keys on an unshared tab, submitting without a page submit control, unsupported shortcuts such as Alt/Win/F1–F12/Insert/other Ctrl chords, or anything needing Dan’s sign-ins), tell him so and ask whether to use Chrome instead of starting a task that must fail after navigation or switching silently. From iPhone or web, this uses the external browser (Chrome) on the PC. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use default mode "act" when navigating, typing or changing the page. Use only fresh, observed elements; on the external browser (Chrome), requested actions execute without another confirmation on signed-in turns, whereas on the internal browser irreversible actions and Enter/Space are refused for now. Stops on unsafe input, low confidence, time or step limits.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Go to a website and read or act on it ("open the browser and go to …", "open …", "show me …"). On Windows desktop Chat turns, this defaults to the internal browser — a pane with a separate session without Dan’s sign-ins. An unshared tab can only navigate, read, follow links, scroll and wait (form controls, typing, selecting, keys and focused typing require a shared tab). A shared tab can activate any listed control (links, submit/action controls, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from goal (replaces the field’s content) and submit by activating the page’s own submit control, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, single printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible actions require confirmation and are refused for now; password, payment-card and one-time/verification code fields and values are never available. It navigates and works in the internal browser tab the turn came from (shared or not); otherwise it opens url in the internal browser tab Dan last selected (unshared) and in a new tab only when he has none. The compact Windows widget has no internal browser pane: tell Dan so and offer Chrome or desktop Chat. Set surface to "chrome" ONLY when Dan explicitly asks for the external browser (Chrome) ("in Chrome", "in my browser", "external"); for anything the internal browser cannot do (form controls/typing/keys on an unshared tab, submitting without a page submit control, unsupported shortcuts such as Alt/Win/F1–F12/Insert/other Ctrl chords, or anything needing Dan’s sign-ins), tell him so and ask whether to use Chrome instead of starting a task that must fail after navigation or switching silently. From iPhone or web, this uses the external browser (Chrome) on the PC. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use default mode "act" when navigating, typing or changing the page. Use only fresh, observed elements; on the external browser (Chrome), requested actions execute without another confirmation on signed-in turns, whereas on the internal browser irreversible actions and Enter/Space are refused for now. Stops on unsafe input, low confidence, time or step limits. Set newTab true with url ONLY when Dan explicitly asks for a new tab: in the Windows app it opens url in a new internal browser tab of the same app, never in the tab he is on and never under its share, so that new tab is unshared.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -2381,6 +2399,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             url: { type: 'string', minLength: 1, maxLength: 2_048 },
             tabId: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' },
             surface: { type: 'string', enum: ['chrome', 'panel'] },
+            newTab: { type: 'boolean' },
           },
           required: ['goal'],
           additionalProperties: false,
@@ -2393,10 +2412,30 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
               (input.mode !== undefined && input.mode !== 'act' && input.mode !== 'observe') ||
               (input.url !== undefined && typeof input.url !== 'string') ||
               (input.tabId !== undefined && typeof input.tabId !== 'string') ||
-              (input.surface !== undefined && input.surface !== 'chrome' && input.surface !== 'panel')) {
+              (input.surface !== undefined && input.surface !== 'chrome' && input.surface !== 'panel') ||
+              (input.newTab !== undefined && typeof input.newTab !== 'boolean')) {
             throw new ToolRefusal('Provide a browser goal and, optionally, mode, URL or tab.');
           }
           const origin = windowsTurn.getStore();
+          if (input.newTab === true) {
+            // An explicit new tab (#2553): created fresh in the Windows app that started the turn, never the tab Dan is on,
+            // never under its share and never in Chrome. It runs as a turn bound to no tab, so the open is `create: true`
+            // with a new tab ID and no grant, and everything after it treats the new tab as unshared.
+            if (!origin || input.surface === 'chrome') {
+              throw new ToolRefusal('A new internal browser tab needs the Jarvis app on the PC. Leave newTab out to use the external browser (Chrome) when Dan asked for it.');
+            }
+            if (origin.surface === 'widget') {
+              throw new ToolRefusal('The compact Windows widget has no internal browser pane. Tell Dan this and offer to use the external browser (Chrome) (with surface "chrome") or open desktop Chat to use the internal browser.');
+            }
+            if (input.url === undefined || input.tabId !== undefined || input.mode === 'observe') {
+              throw new ToolRefusal('newTab opens a web address in a new internal browser tab: pass url, and leave tabId and mode "observe" out.');
+            }
+            refuseGmailComputerAccess(input.goal, input.url, input.tabTitle);
+            const vision = await visionSettings(request);
+            const fresh: WindowsTurnOrigin = { clientId: origin.clientId, ownerId: origin.ownerId, surface: 'desktop' };
+            return windowsTurn.run(fresh, () => panelTask.run({ navigated: false, fresh: true }, () =>
+              agent.runTask({ goal: input.goal as string, url: input.url as string }, request, signal, vision)));
+          }
           if (input.surface === 'panel' && !origin) {
             throw new ToolRefusal('The internal browser is only available from the Jarvis app on the PC. Leave surface out or use "chrome" to use the external browser (Chrome).');
           }
@@ -2426,7 +2465,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             }, request, signal, vision);
           }
           if (useInternal && !origin!.tabId && input.tabId !== undefined) {
-            throw new ToolRefusal('This turn has no originating internal browser tab, so it cannot target an existing tab. Omit tabId and pass url to open a new internal browser tab.');
+            throw new ToolRefusal(noTabIdMessage);
           }
           const task: BrowserClauseInput = {
             goal: input.goal,

@@ -414,6 +414,8 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('onConversationSessionEnded', options.onConversationSessionEnded ?? (() => {}));
   const workspaceCommands = options.workspaceCommands ?? new WorkspaceCommandBroker();
   app.decorate('workspaceCommands', workspaceCommands);
+  // Each Windows internal-browser frame is logged by fixed kind and outcome only (#2553).
+  workspaceCommands.windowsBrowser.log ??= app.log;
   app.decorate('appleMapsServer', options.appleMapsServer ?? null);
   app.decorate('workspaceHtmlArtifacts', options.workspaceHtmlArtifacts ?? null);
   app.addHook('onClose', async () => { workspaceCommands.dispose(); });

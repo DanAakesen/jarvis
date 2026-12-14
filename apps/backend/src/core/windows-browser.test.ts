@@ -22,6 +22,7 @@ import { runFastPathToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { WorkspaceCommandBroker } from './workspace-commands.js';
 import {
   createJevReflexClassifier, findChatReflexReplay, reflexTurnNote, registerChatReflex, runReflexTurn, startWindowsVoiceFastPath,
   webOpenReply, windowsFastPathOutcome, windowsReflexBudgetMs, type ReflexClassifier,
@@ -53,6 +54,244 @@ describe('Windows pane operations', () => {
     abort.abort();
     await expect(next).rejects.toThrow();
     expect(cancellations).toEqual([frame!.id]);
+  });
+
+  it('ends a revoked grant at once for waiting and later operations, and logs each operation only by fixed kind and outcome', async () => {
+    vi.useFakeTimers();
+    try {
+      const channel = new WindowsBrowserChannel();
+      const lines: unknown[] = [];
+      channel.log = { info: (fields: unknown, message?: string) => { lines.push([fields, message]); } } as never;
+      const sessionId = randomUUID();
+      const frames: Array<WindowsBrowserFrame | { id: string; kind: 'cancel' }> = [];
+      channel.connect('owner', sessionId, (frame) => { frames.push(frame); return true; });
+      const grant = randomUUID();
+      const other = randomUUID();
+      const [first, second, third] = ['web-' + randomUUID(), 'web-' + randomUUID(), 'web-' + randomUUID()];
+      const signal = new AbortController().signal;
+      const read = channel.request('owner', sessionId, { kind: 'inspect', tabId: first }, signal, grant);
+      const open = channel.request('owner', sessionId, { kind: 'open', tabId: second, url: 'https://www.youtube.com/', create: false }, signal, grant);
+      const unrelated = channel.request('owner', sessionId, { kind: 'inspect', tabId: third }, signal, other);
+      channel.revokeGrant(grant);
+      // A read just stops; an open already sent may have happened, so it is never reported as not done.
+      await expect(read).rejects.toThrow(/Sharing ended for this tab/u);
+      await expect(open).rejects.toMatchObject({ outcomeUnknown: true });
+      expect(frames.filter(({ kind }) => kind === 'cancel')).toHaveLength(2);
+      await expect(channel.request('owner', sessionId, { kind: 'inspect', tabId: first }, signal, grant)).rejects.toThrow(/Sharing ended/u);
+      expect(frames.filter(({ kind }) => kind !== 'cancel')).toHaveLength(3);
+      // Another grant is untouched: its refusal code and a timeout are told apart.
+      const unrelatedFrame = frames.find((frame) => frame.kind === 'inspect' && frame.tabId === third)!;
+      expect(channel.receipt('owner', sessionId, unrelatedFrame.id, third, false, { reason: 'tab_limit' })).toBe(true);
+      await expect(unrelated).rejects.toThrow(/tab limit/u);
+      const slow = channel.request('owner', sessionId, { kind: 'open', tabId: first, url: 'https://orca.dev/', create: true }, signal);
+      const slowFailure = expect(slow).rejects.toMatchObject({ outcomeUnknown: true });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await slowFailure;
+      expect(lines.map(([fields, message]) => [{ ...(fields as Record<string, unknown>), ms: 0 }, message])).toEqual([
+        [{ kind: 'inspect', outcome: 'revoked', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'revoked', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'inspect', outcome: 'tab_limit', ms: 0 }, 'windows_browser.operation'],
+        [{ kind: 'open', outcome: 'timeout', ms: 0 }, 'windows_browser.operation'],
+      ]);
+      for (const secret of [grant, other, first, second, third, 'youtube', 'orca']) expect(JSON.stringify(lines)).not.toContain(secret);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('opens an explicit new tab for PI fresh in the originating app without the shared tab’s grant, and the broker refuses any other create', async () => {
+    const owner = 'owner';
+    const clientId = randomUUID();
+    const tabId = 'web-' + randomUUID();
+    const grant = randomUUID();
+    const broker = new WorkspaceCommandBroker();
+    const connection: { sessionId: string } = broker.connect(owner, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) setImmediate(() => broker.acknowledge(owner, connection.sessionId, data.command.commandId, true));
+      return true;
+    }, false, clientId);
+    broker.updateSnapshot(owner, connection.sessionId, { device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Docs' }], contextPanelOpen: false }, clientId);
+    const frames: WindowsBrowserFrame[] = [];
+    broker.windowsBrowser.connect(owner, connection.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      frames.push(frame);
+      setImmediate(() => broker.windowsBrowser.receipt(owner, connection.sessionId, frame.id, frame.tabId, true, frame.kind === 'open'
+        ? { tabId: frame.tabId }
+        : { tabId: frame.tabId, snapshotId: randomUUID(), title: 'YouTube', url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] }));
+      return true;
+    });
+    const chrome = vi.fn(async () => { throw Error('chrome'); });
+    const request = {
+      principal: { objectId: owner },
+      server: { ownerObjectId: owner, workspaceCommands: broker, jarvisTools: { get: () => ({ execute: chrome }) }, settingsStore: undefined },
+      requireSharedScreenContext: true,
+      sharedScreenContext: { screenDescription: 'The docs tab', windowsTab: { id: tabId, grant } },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+    const agent = createBrowserAgent({ decide: async () => ({ operation: 'done', confidence: 1 }) }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) });
+    const browserDo = createBrowserAgentModule(agent).tools.find((tool) => tool.name === 'browser_do')!;
+    const shared: WindowsTurnOrigin = { ownerId: owner, clientId, surface: 'browser', tabId, grant };
+    const signal = new AbortController().signal;
+
+    const opened = await windowsTurn.run(shared, () =>
+      browserDo.execute({ goal: 'Open YouTube in a new tab', url: 'https://www.youtube.com/', newTab: true }, request, signal));
+    const fresh = frames[0]!.tabId;
+    expect(fresh).not.toBe(tabId);
+    expect(opened).toMatchObject({ status: 'completed', browser: 'internal browser', tabId: fresh });
+    // PI's own run then reads the new tab to verify; every frame is for that tab alone, never under the share's grant.
+    expect(frames[0]).toMatchObject({ kind: 'open', tabId: fresh, url: 'https://www.youtube.com/', create: true });
+    expect(frames.every((frame) => frame.tabId === fresh && frame.grant === undefined && frame.kind !== 'act')).toBe(true);
+    expect(chrome).not.toHaveBeenCalled();
+    const sent = frames.length;
+
+    // Only with a url, never with a tab, a look, Chrome, the widget or outside the Windows app; nothing is sent.
+    for (const [input, origin, message] of [
+      [{ goal: 'Open a new tab', newTab: true }, shared, /pass url/u],
+      [{ goal: 'x', url: 'https://www.youtube.com/', newTab: true, tabId }, shared, /pass url/u],
+      [{ goal: 'x', url: 'https://www.youtube.com/', newTab: true, surface: 'chrome' }, shared, /needs the Jarvis app on the PC/u],
+      [{ goal: 'x', url: 'https://www.youtube.com/', newTab: true }, { ownerId: owner, clientId, surface: 'widget' }, /compact Windows widget/u],
+      [{ goal: 'x', url: 'https://www.youtube.com/', newTab: true }, undefined, /needs the Jarvis app on the PC/u],
+    ] as const) {
+      await expect(windowsTurn.run(origin, () => browserDo.execute(input, request, signal))).rejects.toThrow(message);
+    }
+    // The broker creates a tab only for a turn bound to no tab and no share, under an ID the app does not show yet, and
+    // without Dan asking for a new tab only when the app shows none; a turn without a tab reaches only a tab the app lists.
+    const open = (id: string, create: boolean) => ({ kind: 'open' as const, tabId: id, url: 'https://www.youtube.com/', create });
+    const desktopOrigin = { ownerId: owner, clientId, surface: 'desktop' } as const;
+    for (const [origin, request, options] of [
+      [shared, open('web-' + randomUUID(), true), { freshTab: true }], [{ ...shared, grant: undefined }, open('web-' + randomUUID(), true), { freshTab: true }],
+      [{ ...desktopOrigin, grant }, open('web-' + randomUUID(), true), { freshTab: true }], [desktopOrigin, open(tabId, true), { freshTab: true }],
+      [desktopOrigin, open('web-' + randomUUID(), true), {}],
+      [desktopOrigin, open('web-' + randomUUID(), false), {}], [{ ...desktopOrigin, grant }, open(tabId, false), {}],
+    ] as const) {
+      expect(() => broker.requestWindowsBrowser(origin as WindowsTurnOrigin, request, signal, options))
+        .toThrow(/fresh and without|unavailable|not open in Dan/u);
+    }
+    expect(frames).toHaveLength(sent);
+    broker.dispose();
+  });
+
+  it('reuses the tab Dan last selected for a plain open without a tab of its own, and creates one only when the app has none (#2553)', async () => {
+    const owner = 'owner';
+    const clientId = randomUUID();
+    const [older, selected, foreignTab] = ['web-' + randomUUID(), 'web-' + randomUUID(), 'web-' + randomUUID()];
+    const broker = new WorkspaceCommandBroker();
+    const acks = (connection: { sessionId: string }) => (event: string, data: unknown) => {
+      if (event === 'workspace-command' && typeof data === 'object' && data !== null && 'command' in data) {
+        setImmediate(() => broker.acknowledge(owner, connection.sessionId, (data as { command: { commandId: string } }).command.commandId, true));
+      }
+      return true;
+    };
+    const connection: { sessionId: string } = broker.connect(owner, (event, data) => acks(connection)(event, data), false, clientId);
+    // The app lists the tab Dan last selected first among its web tabs, after other windows such as Notes.
+    const show = (windows: string[]) => broker.updateSnapshot(owner, connection.sessionId, { device: { kind: 'desktop' },
+      windows: windows.map((viewId) => ({ viewId, title: 'Window' })), contextPanelOpen: false }, clientId);
+    show(['notes', selected, older]);
+    // Another Windows app of the same owner, newer and with its own tab: never this turn's.
+    const foreign: { sessionId: string } = broker.connect(owner, (event, data) => acks(foreign)(event, data), false, randomUUID());
+    broker.updateSnapshot(owner, foreign.sessionId, { device: { kind: 'desktop' }, windows: [{ viewId: foreignTab, title: 'Other' }], contextPanelOpen: false }, foreign.sessionId);
+    const frames: WindowsBrowserFrame[] = [];
+    const closed = new Set<string>();
+    broker.windowsBrowser.connect(owner, connection.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      frames.push(frame);
+      setImmediate(() => {
+        if (frame.kind === 'open' && closed.has(frame.tabId)) {
+          broker.windowsBrowser.receipt(owner, connection.sessionId, frame.id, frame.tabId, false, { reason: 'tab_unavailable' });
+        } else {
+          broker.windowsBrowser.receipt(owner, connection.sessionId, frame.id, frame.tabId, true, frame.kind === 'open' ? { tabId: frame.tabId }
+            : frame.kind === 'act' ? { acted: true, action: frame.input.action }
+              : { tabId: frame.tabId, snapshotId: randomUUID(), title: 'YouTube', url: 'https://www.youtube.com/',
+                elements: [{ index: 0, role: 'button', name: 'More videos', value: '' }] });
+        }
+      });
+      return true;
+    });
+    const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
+    const chrome = vi.fn(async () => { throw Error('chrome'); });
+    const request = (shared?: { id: string; grant: string }) => ({
+      principal: { objectId: owner },
+      server: { ownerObjectId: owner, workspaceCommands: broker, jarvisTools: { get: () => ({ execute: chrome }) }, settingsStore: undefined },
+      ...(shared ? { requireSharedScreenContext: true, sharedScreenContext: { screenDescription: 'The shared tab', windowsTab: shared } } : {}),
+      log: { info: vi.fn(), warn: vi.fn() },
+    }) as unknown as FastifyRequest;
+    const agent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) });
+    const browserDo = createBrowserAgentModule(agent).tools.find((tool) => tool.name === 'browser_do')!;
+    const signal = new AbortController().signal;
+    const hidden: WindowsTurnOrigin = { ownerId: owner, clientId, surface: 'desktop' };
+    const open = { goal: 'Open https://www.youtube.com/', url: 'https://www.youtube.com/' };
+    const run = (origin: WindowsTurnOrigin, input: Record<string, unknown>, shared?: { id: string; grant: string }) =>
+      windowsTurn.run(origin, () => browserDo.execute(input, request(shared), signal));
+    const sent = () => frames.splice(0).map(({ kind, tabId, grant, ...rest }) => ({ kind, tabId, grant, ...('create' in rest ? { create: rest.create } : {}),
+      ...('input' in rest ? { action: rest.input.action } : {}) }));
+
+    // Hidden panel, Home or Notes: the selected tab is revealed and reused, unshared; never the older or another app's tab.
+    await expect(run(hidden, open)).resolves.toMatchObject({ status: 'completed', tabId: selected });
+    expect(sent()).toEqual([
+      { kind: 'open', tabId: selected, grant: undefined, create: false },
+      { kind: 'inspect', tabId: selected, grant: undefined },
+    ]);
+    // A focused unshared tab is the turn's own tab, whatever the app lists first.
+    await expect(run({ ...hidden, surface: 'browser', tabId: older }, open)).resolves.toMatchObject({ tabId: older });
+    expect(sent()).toEqual([
+      { kind: 'open', tabId: older, grant: undefined, create: false },
+      { kind: 'inspect', tabId: older, grant: undefined },
+    ]);
+    // A tab the model names is never trusted, and reading a hidden tab without opening anything is never a share.
+    await expect(run(hidden, { ...open, tabId: older })).rejects.toThrow(/cannot name a tab/u);
+    await expect(run(hidden, { goal: 'What is on the page?', mode: 'observe' })).rejects.toThrow(/no originating internal browser tab/u);
+    expect(sent()).toEqual([]);
+    // The selected tab was closed: the app refuses it and nothing else opens, so no silent duplicate.
+    closed.add(selected);
+    await expect(run(hidden, open)).rejects.toThrow(/no longer available, so nothing was opened there/u);
+    expect(sent()).toEqual([{ kind: 'open', tabId: selected, grant: undefined, create: false }]);
+    // Once the app reports the change, the tab it now lists first is used.
+    show(['notes', older]);
+    await expect(run(hidden, open)).resolves.toMatchObject({ tabId: older });
+    expect(sent()[0]).toEqual({ kind: 'open', tabId: older, grant: undefined, create: false });
+    // An explicit new tab is fresh and leaves the selected tab alone.
+    await run(hidden, { ...open, newTab: true });
+    const [fresh] = sent();
+    expect(fresh).toEqual({ kind: 'open', tabId: expect.stringMatching(/^web-/u), grant: undefined, create: true });
+    expect([older, selected, foreignTab]).not.toContain(fresh!.tabId);
+    // With no web tab in the app, a plain open creates one there, never in the other app.
+    show(['notes']);
+    await run(hidden, open);
+    const [created] = sent();
+    expect(created).toEqual({ kind: 'open', tabId: expect.stringMatching(/^web-/u), grant: undefined, create: true });
+    expect(created!.tabId).not.toBe(foreignTab);
+    // An app that has not reported its tabs, or hit the 32-window cap without listing any web tab, gets no silent create.
+    await expect(run({ ...hidden, clientId: randomUUID() }, open)).rejects.toThrow(/has not reported its internal browser tabs/u);
+    show(Array.from({ length: 32 }, (_, index) => `visual-${index}`));
+    expect(broker.windowsWebTab(hidden)).toBeUndefined();
+    await expect(run(hidden, open)).rejects.toThrow(/has not reported its internal browser tabs/u);
+    expect(sent()).toEqual([]);
+    // An explicit new tab still works when 32 non-web windows fill the snapshot.
+    await run(hidden, { ...open, newTab: true });
+    expect(sent()[0]).toEqual({ kind: 'open', tabId: expect.stringMatching(/^web-/u), grant: undefined, create: true });
+
+    // A shared tab keeps its share for opens, clicks and scrolls, all under its grant on that tab alone; explicit newTab
+    // still opens a fresh unshared tab without touching the shared one.
+    show(['notes', selected, older]);
+    closed.clear();
+    const grant = randomUUID();
+    await expect(run({ ...hidden, surface: 'browser', tabId: older, grant }, open, { id: older, grant }))
+      .resolves.toMatchObject({ status: 'completed', tabId: older });
+    expect(sent()).toEqual([
+      { kind: 'open', tabId: older, grant, create: false },
+      { kind: 'inspect', tabId: older, grant },
+    ]);
+    await run({ ...hidden, surface: 'browser', tabId: older, grant }, { ...open, newTab: true }, { id: older, grant });
+    const [freshFromShared] = sent();
+    expect(freshFromShared).toEqual({ kind: 'open', tabId: expect.stringMatching(/^web-/u), grant: undefined, create: true });
+    expect([older, selected, foreignTab]).not.toContain(freshFromShared!.tabId);
+    decide.mockResolvedValueOnce({ operation: 'click', targetIndex: 0, confidence: 1 } as never)
+      .mockResolvedValueOnce({ operation: 'scroll_down', targetIndex: 0, confidence: 1 } as never);
+    await run({ ...hidden, surface: 'browser', tabId: older, grant }, { goal: 'Click More videos, then scroll down' }, { id: older, grant });
+    const shared = sent();
+    expect(shared.filter(({ kind }) => kind === 'act').map(({ action }) => action)).toEqual(['click', 'scroll']);
+    expect(shared.every(({ tabId, grant: frameGrant }) => tabId === older && frameGrant === grant)).toBe(true);
+    expect(chrome).not.toHaveBeenCalled();
+    broker.dispose();
   });
 
   it('marks failed and timed-out internal open and act receipts as outcomeUnknown while keeping inspect failures plain', async () => {
@@ -295,17 +534,37 @@ describe('Windows pane operations', () => {
       throw Error('Unexpected op');
     });
     const chrome = vi.fn(async () => { throw Error('chrome'); });
-    const request = { principal:{objectId:'owner'}, server:{ownerObjectId:'owner',workspaceCommands:{requestWindowsBrowser:panel,execute:async()=>undefined},
-      jarvisTools:{get:()=>({execute:chrome})},settingsStore:undefined}, log:{info:vi.fn(),warn:vi.fn()} } as unknown as FastifyRequest;
+    let selected: string | null | undefined = null;
+    const request = { principal:{objectId:'owner'}, server:{ownerObjectId:'owner',workspaceCommands:{requestWindowsBrowser:panel,execute:async()=>undefined,
+      windowsWebTab:()=>selected}, jarvisTools:{get:()=>({execute:chrome})},settingsStore:undefined}, log:{info:vi.fn(),warn:vi.fn()} } as unknown as FastifyRequest;
     const agent = createBrowserAgent({decide:async()=>({operation:'done',confidence:1})},{generateText:async()=>null,verifyCompletion:async()=>({status:'complete'})});
     const browserDo = createBrowserAgentModule(agent).tools.find(tool=>tool.name==='browser_do')!;
 
-    // Default on desktop turns goes to the internal browser (opens a new pane tab, create: true) without calling Chrome.
+    // Default on desktop turns goes to the internal browser without calling Chrome: with no internal browser tab in the app,
+    // it opens a new one (create: true).
     const fromDesktop = await windowsTurn.run(desktopOrigin, () =>
       browserDo.execute({ goal: 'Open the article', url: 'https://example.org/article' }, request, new AbortController().signal));
     expect(fromDesktop).toMatchObject({ status: 'completed', browser: 'internal browser' });
     expect(panel.mock.calls[0]?.[1]).toMatchObject({ kind: 'open', url: 'https://example.org/article', create: true });
+    expect(panel.mock.calls[0]?.[3]).toBeUndefined();
     expect(chrome).not.toHaveBeenCalled();
+    // With a tab in the app, the tab Dan last selected is reused (create: false), unshared and revealed by the app (#2553).
+    panel.mockClear();
+    selected = 'web-' + randomUUID();
+    await expect(windowsTurn.run(desktopOrigin, () =>
+      browserDo.execute({ goal: 'Open the article', url: 'https://example.org/article' }, request, new AbortController().signal)))
+      .resolves.toMatchObject({ status: 'completed', tabId: selected });
+    expect(panel.mock.calls[0]?.slice(0, 2)).toEqual([desktopOrigin, { kind: 'open', tabId: selected, url: 'https://example.org/article', create: false }]);
+    expect(panel.mock.calls.slice(1).map(([origin, op]) => [origin, op])).toEqual(
+      panel.mock.calls.slice(1).map(() => [desktopOrigin, { kind: 'inspect', tabId: selected }]));
+    // When the app's tabs are unknown, nothing opens: never a guessed tab and never a silent new one.
+    panel.mockClear();
+    selected = undefined;
+    await expect(windowsTurn.run(desktopOrigin, () =>
+      browserDo.execute({ goal: 'Open the article', url: 'https://example.org/article' }, request, new AbortController().signal)))
+      .rejects.toThrow(/has not reported its internal browser tabs, so nothing was opened/u);
+    expect(panel).not.toHaveBeenCalled();
+    selected = null;
 
     // Widget has no internal browser pane: omitted surface and surface:"panel" refuse immediately without calling panel or Chrome.
     panel.mockClear();
@@ -357,7 +616,7 @@ describe('Windows pane operations', () => {
       await expect(windowsTurn.run(desktopOrigin, () =>
         browserDo.execute(input, request, new AbortController().signal)))
         .rejects.toSatisfy((error: unknown) =>
-          error instanceof ToolRefusal && /cannot target an existing tab/u.test(error.message));
+          error instanceof ToolRefusal && /cannot name a tab/u.test(error.message));
     }
     expect(panel).not.toHaveBeenCalled();
   });
@@ -1578,7 +1837,8 @@ describe('opening one web destination through the Windows Decision fast path, in
     elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] });
 
   /** The real browser_do tool behind the real fast path, with a synthetic internal browser, Chrome and PC app tool. */
-  function fixture(receipts: { open?: (op: WindowsBrowserRequest) => unknown; inspect?: (op: WindowsBrowserRequest) => unknown } = {}) {
+  function fixture(receipts: { open?: (op: WindowsBrowserRequest) => unknown; inspect?: (op: WindowsBrowserRequest) => unknown } = {},
+    selectedTab: string | null | 'unreported' = null) {
     const panel = vi.fn(async (_origin: WindowsTurnOrigin, op: WindowsBrowserRequest) => {
       if (op.kind === 'open') return receipts.open ? receipts.open(op) : { tabId: op.tabId };
       if (op.kind === 'inspect') return receipts.inspect ? receipts.inspect(op) : page(op.tabId, 'https://www.youtube.com/');
@@ -1608,7 +1868,7 @@ describe('opening one web destination through the Windows Decision fast path, in
       ...(otherScreen ? { requireSharedScreenContext: true, sharedScreenContext: { screenDescription: 'Shared Chrome tab' } } : {}),
       server: {
         ownerObjectId: owner,
-        workspaceCommands: { snapshot: () => undefined, requestWindowsBrowser: panel, execute: async () => undefined },
+        workspaceCommands: { snapshot: () => undefined, requestWindowsBrowser: panel, execute: async () => undefined, windowsWebTab: () => selectedTab === 'unreported' ? undefined : selectedTab },
         jarvisTools: {
           list: () => [browserDo, pcOpen],
           get: (name: string) => name === 'browser_do' ? browserDo : name.startsWith('pc_')
@@ -1702,6 +1962,112 @@ describe('opening one web destination through the Windows Decision fast path, in
     expect(repeat.panel).toHaveBeenCalledTimes(2);
   });
 
+  it('opens an explicit new tab fresh in the originating app, never in the tab Dan is on or under its share, in Chat and Voice (#2553)', async () => {
+    const cases: Array<[text: string, url: string, name: string]> = [
+      ['Open YouTube in a new tab', 'https://www.youtube.com/', 'YouTube'],
+      ['open youtube.com in a new browser tab please', 'https://www.youtube.com/', 'YouTube'],
+      ['Åbn Orca i en ny fane', 'https://orca.dev/', 'Orca'],
+      ['Open https://example.org/docs in a new tab', 'https://example.org/docs', 'example.org'],
+    ];
+    let index = 0;
+    for (const [text, url, name] of cases) {
+      expect(webOpenRequest(text), text).toEqual({ name, url, newTab: true });
+      for (const channel of ['chat', 'voice'] as const) {
+        for (const tab of ['none', 'unshared', 'shared'] as const) {
+          const label = `${channel}, ${tab} tab: ${text}`;
+          const { panel, chrome, decide, request, offered, decision } = fixture({ inspect: (op) => page(op.tabId, url) });
+          const tabId = 'web-' + randomUUID();
+          const grant = randomUUID();
+          const origin: WindowsTurnOrigin = tab === 'none' ? desktop : { ...desktop, surface: 'browser', tabId };
+          const messageId = `9316${index += 1}`;
+          const reply = channel === 'chat'
+            ? (await chat(request('/chat', tab === 'shared' ? { id: tabId, grant } : undefined), decision('open_web_address'), text, messageId, origin))?.reply
+            : (await voice(request('/voice/relay'), decision('open_web_address'), text, messageId, tab === 'shared' ? { ...origin, grant } : origin)).reply;
+          expect(offered, label).toEqual([[{ choice: 'open_web_address', arguments: { goal: `Open ${url}`, url, newTab: true } }]]);
+          expect(reply, label).toBe(`Opened ${name} in a new tab.`);
+          // The same Windows app, as its desktop: no tab of its own and no grant, so the open makes a fresh tab.
+          const fresh = panel.mock.calls[0]![1].tabId;
+          expect(fresh, label).not.toBe(tabId);
+          expect(panel.mock.calls.map(([turn, op]) => ({ turn, op })), label).toEqual([
+            { turn: { clientId: desktop.clientId, ownerId: owner, surface: 'desktop' }, op: { kind: 'open', tabId: fresh, url, create: true } },
+            { turn: { clientId: desktop.clientId, ownerId: owner, surface: 'desktop' }, op: { kind: 'inspect', tabId: fresh } },
+          ]);
+          expect(decide, label).not.toHaveBeenCalled();
+          expect(chrome, label).not.toHaveBeenCalled();
+        }
+      }
+    }
+
+    // Never success on a wrong, absent or refused receipt for the new tab: an unconfirmed open is said to be unknown, and a
+    // refusal (here the tab limit) leaves the turn to PI with that refusal, never a second open.
+    const unknown = 'I asked the browser to open YouTube in a new tab, but it did not confirm, so I cannot tell whether it opened. ' +
+      'I did not try again; check the browser first.';
+    for (const [open, outcome, reply] of [
+      [(op: WindowsBrowserRequest) => ({ tabId: `${op.tabId}-other` }), 'error', unknown],
+      [() => undefined, 'error', unknown],
+      [() => { throw new ToolRefusal('The internal browser already has its most tabs open.'); }, 'refused', undefined],
+    ] as const) {
+      const { panel, request, decision } = fixture({ open });
+      const action = await chat(request(), decision('open_web_address'), 'Open YouTube in a new tab', `9317${index += 1}`);
+      expect(action).toMatchObject({ outcome });
+      expect(action?.reply).toBe(reply);
+      expect(panel.mock.calls.filter(([, op]) => op.kind === 'open')).toHaveLength(1);
+    }
+
+    // PI never runs, and a repeat for the same message gets the receipt instead of a second new tab.
+    const finish = registerChatReflex('93180');
+    const repeat = fixture();
+    finish(await chat(repeat.request(), repeat.decision('open_web_address'), 'Open YouTube in a new tab', '93180'));
+    await expect(findChatReflexReplay('93180', 'browser_do', { goal: 'Open YouTube', url: 'https://www.youtube.com/', newTab: true }))
+      .resolves.toMatchObject({ outcome: 'refused', result: { fastPath: { outcome: 'ok' } } });
+    expect(repeat.panel.mock.calls.filter(([, op]) => op.kind === 'open')).toHaveLength(1);
+
+    // The widget has no internal browser to open a tab in.
+    const widget = fixture();
+    await chat(widget.request(), widget.decision('open_web_address'), 'Open YouTube in a new tab', '93181', { ...desktop, surface: 'widget' });
+    expect(widget.offered.at(-1)!.filter(({ choice }) => choice === 'open_web_address')).toEqual([]);
+    expect(widget.panel).not.toHaveBeenCalled();
+  });
+
+  it('reuses the tab Dan last selected for a plain open from the desktop, in Chat and Voice, and opens nothing when the app’s tabs are unknown (#2553)', async () => {
+    const selected = 'web-' + randomUUID();
+    let index = 0;
+    for (const [text, url, name] of [
+      ['Open youtube.com', 'https://www.youtube.com/', 'YouTube'],
+      ['go to https://example.org/docs', 'https://example.org/docs', 'example.org'],
+      ['Kan du åbne YouTube for mig?', 'https://www.youtube.com/', 'YouTube'],
+    ] as const) {
+      for (const channel of ['chat', 'voice'] as const) {
+        const label = `${channel}: ${text}`;
+        const { panel, chrome, decide, request, decision } = fixture({ inspect: (op) => page(op.tabId, url) }, selected);
+        const messageId = `9319${index += 1}`;
+        const reply = channel === 'chat'
+          ? (await chat(request(), decision('open_web_address'), text, messageId))?.reply
+          : (await voice(request('/voice/relay'), decision('open_web_address'), text, messageId)).reply;
+        expect(reply, label).toBe(`Opened ${name}.`);
+        expect(panel.mock.calls.map(([turn, op]) => ({ turn, op })), label).toEqual([
+          { turn: desktop, op: { kind: 'open', tabId: selected, url, create: false } },
+          { turn: desktop, op: { kind: 'inspect', tabId: selected } },
+        ]);
+        expect(decide, label).not.toHaveBeenCalled();
+        expect(chrome, label).not.toHaveBeenCalled();
+      }
+    }
+    // An explicit new tab still makes a fresh one beside it.
+    const fresh = fixture({}, selected);
+    await chat(fresh.request(), fresh.decision('open_web_address'), 'Open YouTube in a new tab', '93195');
+    expect(fresh.panel.mock.calls[0]?.[1]).toEqual({ kind: 'open', tabId: expect.not.stringMatching(selected), url: 'https://www.youtube.com/', create: true });
+    // The app has not reported its tabs: nothing opens and the refusal goes to PI, never a guessed or new tab.
+    for (const channel of ['chat', 'voice'] as const) {
+      const unknown = fixture({}, 'unreported');
+      const action = channel === 'chat'
+        ? await chat(unknown.request(), unknown.decision('open_web_address'), 'Open YouTube', `93196${channel}`)
+        : await voice(unknown.request('/voice/relay'), unknown.decision('open_web_address'), 'Open YouTube', `93196${channel}`);
+      expect(action?.reply, channel).toBeUndefined();
+      expect(unknown.panel, channel).not.toHaveBeenCalled();
+    }
+  });
+
   it('opens the destination in the tab shared with the turn, in Chat and Voice, and stops on a consent page without acting', async () => {
     const consent = (op: WindowsBrowserRequest) => ({ tabId: op.tabId, snapshotId: randomUUID(), title: 'Before you continue to YouTube',
       url: 'https://consent.youtube.com/m', elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }] });
@@ -1750,6 +2116,10 @@ describe('opening one web destination through the Windows Decision fast path, in
       `Open YouTube ${'please '.repeat(30)}`, 'Open dan@example.com', 'Open https://user:pass@example.org/',
       'Åbn YouTube og søg efter jazz', 'Åbn ikke YouTube', 'Mind mig om at åbne YouTube', 'Åbn YouTube i Chrome',
       'Åbn YouTube klokken 17', 'Hvad er Orca?', 'Åbn Orca-appen',
+      // A new tab is only a place to open one site, never more of the request or a second new tab.
+      'Open YouTube in a new tab and search for jazz', "Don't open YouTube in a new tab", 'Open YouTube in a new tab in Chrome',
+      'Open YouTube in a new tab in a new tab', 'Open a new tab', 'Open YouTube in a new window', 'Remind me to open YouTube in a new tab',
+      'Åbn YouTube i en ny fane og søg efter jazz', 'Åbn ikke YouTube i en ny fane',
     ];
     let index = 0;
     for (const text of ineligible) {
@@ -2230,9 +2600,9 @@ describe('the real Windows Chat turn for a web destination', () => {
       expect(turn.decide, label).not.toHaveBeenCalled();
       expect(turn.frames.map(({ kind, tabId, ...rest }) => ({ kind, tabId,
         ...('url' in rest ? { url: rest.url, create: rest.create } : {}), grant: rest.grant })), label).toEqual([
-        { kind: 'open', tabId: shared ? turn.tabId : expect.stringMatching(/^web-/u), url: 'https://www.youtube.com/', create: !shared,
-          grant: shared ? turn.grant : undefined },
-        { kind: 'inspect', tabId: shared ? turn.tabId : turn.frames[0]!.tabId, grant: shared ? turn.grant : undefined },
+        // Without a share, the tab the app lists as last selected is reused, unshared (#2553); with one, it is the shared tab.
+        { kind: 'open', tabId: turn.tabId, url: 'https://www.youtube.com/', create: false, grant: shared ? turn.grant : undefined },
+        { kind: 'inspect', tabId: turn.tabId, grant: shared ? turn.grant : undefined },
       ]);
       expect(turn.rows, label).toHaveLength(1);
       // The reply is streamed, stored as the answer to Dan's message and finishes the turn.
@@ -2257,6 +2627,27 @@ describe('the real Windows Chat turn for a web destination', () => {
       }
       expect(JSON.stringify(turn.logs).toLowerCase(), label).not.toContain('youtube');
     }
+  });
+
+  it('opens an explicit new tab from a shared tab as a fresh unshared tab of the same app, never touching the shared one (#2553)', async () => {
+    const turn = await windowsChatApp();
+    const events = await turn.turn('Open YouTube in a new tab', { shared: true });
+    expect(turn.order).toEqual(['decision', 'open', 'inspect']);
+    expect(turn.piInputs).toEqual([]);
+    expect(turn.decide).not.toHaveBeenCalled();
+    const fresh = turn.frames[0]!.tabId;
+    expect(fresh).not.toBe(turn.tabId);
+    expect(turn.frames).toEqual([
+      expect.objectContaining({ kind: 'open', tabId: fresh, url: 'https://www.youtube.com/', create: true }),
+      expect.objectContaining({ kind: 'inspect', tabId: fresh }),
+    ]);
+    expect(turn.frames.every(({ grant }) => grant === undefined)).toBe(true);
+    expect(events.find(({ name }) => name === 'delta')?.data).toEqual({ text: 'Opened YouTube in a new tab.' });
+    // Each frame is logged by its fixed kind and outcome only.
+    expect(turn.logs.filter(({ msg }) => msg === 'windows_browser.operation').map(({ kind, outcome }) => [kind, outcome]))
+      .toEqual([['open', 'ok'], ['inspect', 'ok']]);
+    expect(JSON.stringify(turn.logs)).not.toContain(turn.grant);
+    expect(JSON.stringify(turn.logs)).not.toContain(fresh);
   });
 
   it('leaves a request that is more than the open to PI, which runs once and opens nothing first', async () => {

@@ -344,6 +344,28 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret|token/iu);
   });
 
+  it('exports Windows browser frames and Voice context updates only by fixed kind, outcome and duration (#2553)', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const sensitive = { tabId: 'web-private', url: 'https://private.example/secret', grant: 'secret-grant', title: 'Private Page' };
+    logger.info({ kind: 'open', outcome: 'timeout', ms: 10_023, ...sensitive }, 'windows_browser.operation');
+    logger.info({ kind: 'inspect', outcome: 'tab_limit', ms: 12, ...sensitive }, 'windows_browser.operation');
+    logger.info({ kind: 'private', outcome: 'private', ms: -1, ...sensitive }, 'windows_browser.operation');
+    logger.info({ outcome: 'refused', language: 'da', windowsTabGrant: 'secret-grant', ...sensitive }, 'voice.windows_context');
+    logger.info({ outcome: 'private', ...sensitive }, 'voice.windows_context');
+    const base = { level: 30, time: expect.any(Number), service: 'jarvis-backend' };
+    expect(records.map((r) => JSON.parse(r))).toEqual([
+      { ...base, msg: 'windows_browser.operation', kind: 'open', outcome: 'timeout', ms: 10_023 },
+      { ...base, msg: 'windows_browser.operation', kind: 'inspect', outcome: 'tab_limit', ms: 12 },
+      { ...base, msg: 'windows_browser.operation' },
+      { ...base, msg: 'voice.windows_context', outcome: 'refused', language: 'da' },
+      { ...base, msg: 'voice.windows_context' },
+    ]);
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret/iu);
+  });
+
   it.each([
     { event: 'image_generation.failed', fields: { reason: 'provider_http_error', status: 429 } },
   ])('exports only safe generation diagnostics for $event', ({ event, fields }) => {
