@@ -651,4 +651,164 @@ final class ChatTranscriptTests: XCTestCase {
             XCTAssertFalse(coordinator.isLoadingOlder)
         }
     }
+
+    func testReplyNotificationCancellationAndSupersessionPreservePendingTargetAndHandoffGate() {
+        // Test 91 integrated path 1: Cancelled initial notification load (tab switch destroys screen) must not
+        // acknowledge ContentView's openingReplyTarget, must keep isReadyForHandoff == false, and must let the
+        // recreated screen (or surviving model retry with isLoading restored) finish and acknowledge revision 1.
+        do {
+            var openingReplyTarget: String? = "older-msg-1"
+            let replyOpenRevision = 1
+            func acknowledgeRoot(_ revision: Int) {
+                guard revision == replyOpenRevision else { return }
+                openingReplyTarget = nil
+            }
+
+            // First screen instance: initial load cancels mid-flight.
+            var coordinator = ChatHistoryLoadCoordinator()
+            var tracker = ChatReplyOpenTracker(initialRevision: replyOpenRevision)
+            var didLoad = true
+            var isLoading = true
+            var isReadyForHandoff = false
+            var modelReplyTarget: String? = openingReplyTarget
+
+            let gen1 = coordinator.beginPrimaryLoad()
+            modelReplyTarget = nil
+            let cancelledCleanup = coordinator.finishPrimaryLoad(gen1, completed: false)
+            if cancelledCleanup.clearLoading { isLoading = false }
+            if cancelledCleanup.markReadyForHandoff { isReadyForHandoff = true }
+            if cancelledCleanup.allowInitialLoadRetry {
+                didLoad = false
+                if modelReplyTarget == nil { modelReplyTarget = openingReplyTarget }
+            }
+            if let ack = tracker.acknowledgeIfCurrent(
+                revision: replyOpenRevision,
+                currentRevision: replyOpenRevision,
+                hasTarget: openingReplyTarget != nil,
+                completed: false
+            ) {
+                acknowledgeRoot(ack)
+            }
+
+            XCTAssertFalse(isLoading)
+            XCTAssertFalse(didLoad)
+            XCTAssertFalse(isReadyForHandoff, "Cancelled initial load must not unlock handoff sends early")
+            XCTAssertEqual(modelReplyTarget, "older-msg-1")
+            XCTAssertEqual(openingReplyTarget, "older-msg-1", "Cancelled initial load must not clear root target")
+
+            // Retry path on surviving model restores isLoading = messages.isEmpty before finishing.
+            didLoad = true
+            let retryGen = coordinator.beginPrimaryLoad()
+            let messagesAreEmpty = true
+            isLoading = messagesAreEmpty
+            XCTAssertTrue(isLoading)
+            let retryCleanup = coordinator.finishPrimaryLoad(retryGen, completed: true)
+            if retryCleanup.clearLoading { isLoading = false }
+            if retryCleanup.markReadyForHandoff { isReadyForHandoff = true }
+            XCTAssertFalse(isLoading)
+            XCTAssertTrue(isReadyForHandoff)
+
+            // Recreated screen path after tab switch: fresh screen still receives openingReplyTarget and acknowledges
+            // once its own load completes.
+            var recreatedTracker = ChatReplyOpenTracker(initialRevision: replyOpenRevision)
+            let ack = recreatedTracker.acknowledgeIfCurrent(
+                revision: replyOpenRevision,
+                currentRevision: replyOpenRevision,
+                hasTarget: openingReplyTarget != nil,
+                completed: true
+            )
+            XCTAssertEqual(ack, 1)
+            if let ack { acknowledgeRoot(ack) }
+            XCTAssertNil(openingReplyTarget)
+            // Duplicate acknowledgement for the same revision is ignored.
+            XCTAssertNil(recreatedTracker.acknowledgeIfCurrent(
+                revision: 1,
+                currentRevision: 1,
+                hasTarget: true,
+                completed: true
+            ))
+        }
+
+        // Test 91 integrated path 2: Warm notification (revision 2) supersedes in-flight cold load (revision 1);
+        // stale revision 1 completion cannot clear revision 2's target or flip loading/handoff, while revision 2
+        // cancellation preserves target 2 and revision 2 completion unlocks handoff and clears root target.
+        do {
+            var openingReplyTarget: String? = "older-msg-1"
+            var replyOpenRevision = 1
+            func acknowledgeRoot(_ revision: Int) {
+                guard revision == replyOpenRevision else { return }
+                openingReplyTarget = nil
+            }
+
+            var coordinator = ChatHistoryLoadCoordinator()
+            var tracker = ChatReplyOpenTracker(initialRevision: 1)
+            var isLoading = true
+            var isReadyForHandoff = false
+            var didLoad = true
+
+            let coldGen = coordinator.beginPrimaryLoad()
+
+            // Warm tap arrives before cold load finishes.
+            openingReplyTarget = "older-msg-2"
+            replyOpenRevision = 2
+            XCTAssertTrue(tracker.beginWarmOpen(revision: 2, hasTarget: true))
+            let warmGen = coordinator.beginPrimaryLoad()
+
+            // Stale cold load exits first: must not clear isLoading, reset didLoad, mark ready, or acknowledge.
+            let staleColdCleanup = coordinator.finishPrimaryLoad(coldGen, completed: false)
+            XCTAssertFalse(staleColdCleanup.clearLoading)
+            XCTAssertFalse(staleColdCleanup.allowInitialLoadRetry)
+            XCTAssertFalse(staleColdCleanup.markReadyForHandoff)
+            XCTAssertNil(tracker.acknowledgeIfCurrent(
+                revision: 1,
+                currentRevision: replyOpenRevision,
+                hasTarget: openingReplyTarget != nil,
+                completed: true
+            ))
+            acknowledgeRoot(1) // Even a direct stale root callback must not clear revision 2.
+            XCTAssertEqual(openingReplyTarget, "older-msg-2")
+            XCTAssertTrue(isLoading)
+            XCTAssertFalse(isReadyForHandoff)
+
+            // Warm load cancels (e.g. tab switch before warm load finishes): keeps target 2 and allows cold retry.
+            let cancelledWarmCleanup = coordinator.finishPrimaryLoad(warmGen, completed: false)
+            XCTAssertTrue(cancelledWarmCleanup.clearLoading)
+            XCTAssertTrue(cancelledWarmCleanup.allowInitialLoadRetry)
+            XCTAssertFalse(cancelledWarmCleanup.markReadyForHandoff)
+            if cancelledWarmCleanup.clearLoading { isLoading = false }
+            if cancelledWarmCleanup.allowInitialLoadRetry, !isReadyForHandoff { didLoad = false }
+            XCTAssertFalse(didLoad)
+            XCTAssertFalse(isReadyForHandoff)
+            XCTAssertEqual(openingReplyTarget, "older-msg-2")
+
+            // Fresh load for revision 2 completes genuinely: marks handoff ready and clears root target.
+            let finalGen = coordinator.beginPrimaryLoad()
+            let finalCleanup = coordinator.finishPrimaryLoad(finalGen, completed: true)
+            XCTAssertTrue(finalCleanup.clearLoading)
+            XCTAssertFalse(finalCleanup.allowInitialLoadRetry)
+            XCTAssertTrue(finalCleanup.markReadyForHandoff)
+            if finalCleanup.markReadyForHandoff { isReadyForHandoff = true }
+            let ack = tracker.acknowledgeIfCurrent(
+                revision: 2,
+                currentRevision: replyOpenRevision,
+                hasTarget: openingReplyTarget != nil,
+                completed: true
+            )
+            XCTAssertEqual(ack, 2)
+            if let ack { acknowledgeRoot(ack) }
+            XCTAssertTrue(isReadyForHandoff)
+            XCTAssertNil(openingReplyTarget)
+        }
+
+        // Test 91 integrated path 3: client == nil (completed: false) must not falsely acknowledge a pending target.
+        do {
+            var tracker = ChatReplyOpenTracker(initialRevision: 3)
+            XCTAssertNil(tracker.acknowledgeIfCurrent(
+                revision: 3,
+                currentRevision: 3,
+                hasTarget: true,
+                completed: false
+            ))
+        }
+    }
 }

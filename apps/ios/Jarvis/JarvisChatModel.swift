@@ -261,23 +261,28 @@ final class JarvisChatModel: ObservableObject {
         return nowFeed?.items.first?.title ?? "Background activity"
     }
 
-    func load() async {
-        guard !didLoad else { return }
+    @discardableResult
+    func load() async -> Bool {
+        guard !didLoad else { return false }
         didLoad = true
-        defer { isReadyForHandoff = true }
         guard let client else {
             historyError = startupError ?? "Chat is unavailable."
             isLoading = false
-            return
+            isReadyForHandoff = true
+            return false
         }
 
         let generation = beginHistoryLoad()
+        isLoading = messages.isEmpty
         var completedHistoryLoad = false
         let initialReplyTarget = replyTarget
         defer {
             let cleanup = historyCoordinator.finishPrimaryLoad(generation, completed: completedHistoryLoad)
             if cleanup.clearLoading {
                 isLoading = false
+            }
+            if cleanup.markReadyForHandoff {
+                isReadyForHandoff = true
             }
             if cleanup.allowInitialLoadRetry {
                 didLoad = false
@@ -293,23 +298,25 @@ final class JarvisChatModel: ObservableObject {
         } else {
             do {
                 let page = try await client.history()
-                guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
+                guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return false }
                 apply(page, replacing: true)
                 historyPaging.replaceHistory(nextCursor: page.nextCursor)
                 historyError = nil
                 completedHistoryLoad = true
             } catch {
-                guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
+                guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return false }
                 historyError = message(for: error)
                 completedHistoryLoad = true
             }
         }
-        guard historyCoordinator.isCurrentGeneration(generation) else { return }
+        guard completedHistoryLoad, historyCoordinator.isCurrentGeneration(generation) else { return false }
         endPrimaryHistoryLoad(generation)
         isLoading = false
+        isReadyForHandoff = true
         await refreshActivity()
 
         await reattachActiveTurnIfNeeded()
+        return historyCoordinator.isCurrentGeneration(generation)
     }
 
     private static var piWarmThrottle = PiWarmThrottle()
@@ -388,12 +395,31 @@ final class JarvisChatModel: ObservableObject {
         replyTarget = nil
         didLoad = true
         isLoading = messages.isEmpty
+        var completedAttempt = false
         defer {
-            endPrimaryHistoryLoad(generation)
-            if historyCoordinator.isCurrentGeneration(generation) { isLoading = false }
+            let cleanup = historyCoordinator.finishPrimaryLoad(generation, completed: completedAttempt)
+            if cleanup.clearLoading {
+                isLoading = false
+            }
+            if cleanup.markReadyForHandoff {
+                isReadyForHandoff = true
+            }
+            if cleanup.allowInitialLoadRetry, !isReadyForHandoff {
+                didLoad = false
+                if replyTarget == nil {
+                    replyTarget = target
+                }
+            }
+        }
+        guard client != nil else {
+            await loadReplyTarget(target, generation: generation)
+            isReadyForHandoff = true
+            return false
         }
         await loadReplyTarget(target, generation: generation)
-        return historyCoordinator.isCurrentGeneration(generation) && replyFocusRequest?.messageID == target.messageID
+        guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return false }
+        completedAttempt = true
+        return true
     }
 
     func openProactiveContext() async {
@@ -407,14 +433,21 @@ final class JarvisChatModel: ObservableObject {
         let generation = beginHistoryLoad()
         isLoading = messages.isEmpty
         if messages.isEmpty { historyError = nil }
+        var completedRefresh = false
         defer {
-            endPrimaryHistoryLoad(generation)
-            if historyCoordinator.isCurrentGeneration(generation) { isLoading = false }
+            let cleanup = historyCoordinator.finishPrimaryLoad(generation, completed: completedRefresh)
+            if cleanup.clearLoading { isLoading = false }
+            if cleanup.markReadyForHandoff { isReadyForHandoff = true }
+            if cleanup.allowInitialLoadRetry, !isReadyForHandoff {
+                didLoad = false
+            }
         }
         await refreshHistory(.normal, supersedingGeneration: generation)
         guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
+        completedRefresh = true
         endPrimaryHistoryLoad(generation)
         isLoading = false
+        isReadyForHandoff = true
         await refreshActivity()
     }
 

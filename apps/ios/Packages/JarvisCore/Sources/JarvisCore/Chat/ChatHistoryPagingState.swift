@@ -1,3 +1,37 @@
+/// Tracks reply-notification open attempts across cold load and warm revision updates so only a genuinely finished
+/// attempt for the current revision acknowledges the pending target in the app root.
+public struct ChatReplyOpenTracker: Equatable, Sendable {
+    public private(set) var handledRevision: Int
+    public private(set) var reportedRevision: Int?
+
+    public init(initialRevision: Int) {
+        handledRevision = initialRevision
+    }
+
+    public mutating func beginWarmOpen(revision: Int, hasTarget: Bool) -> Bool {
+        guard revision != handledRevision, hasTarget else { return false }
+        handledRevision = revision
+        return true
+    }
+
+    public mutating func acknowledgeIfCurrent(
+        revision: Int,
+        currentRevision: Int,
+        hasTarget: Bool,
+        completed: Bool
+    ) -> Int? {
+        guard completed,
+              hasTarget,
+              revision == currentRevision,
+              revision == handledRevision,
+              reportedRevision != revision else {
+            return nil
+        }
+        reportedRevision = revision
+        return revision
+    }
+}
+
 public enum ChatHistoryPagingError: Error, Equatable, Sendable {
     case repeatedCursor
 }
@@ -27,10 +61,16 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
     public struct PrimaryLoadCleanup: Equatable, Sendable {
         public let clearLoading: Bool
         public let allowInitialLoadRetry: Bool
+        public let markReadyForHandoff: Bool
 
-        public init(clearLoading: Bool, allowInitialLoadRetry: Bool) {
+        public init(
+            clearLoading: Bool,
+            allowInitialLoadRetry: Bool,
+            markReadyForHandoff: Bool = false
+        ) {
             self.clearLoading = clearLoading
             self.allowInitialLoadRetry = allowInitialLoadRetry
+            self.markReadyForHandoff = markReadyForHandoff
         }
     }
 
@@ -64,14 +104,22 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
     }
 
     /// Completes or cancels a primary history load without letting a superseded load clear a newer load's busy state.
-    /// When the initial `load()` cancels before applying either history or an error on the current generation,
-    /// `allowInitialLoadRetry` permits the surviving model to re-run `load()` instead of remaining stuck.
+    /// When a load cancels before applying either history or an error on the current generation, `allowInitialLoadRetry`
+    /// permits retry while `markReadyForHandoff` stays `false` so handoff sends wait for a completed load.
     public mutating func finishPrimaryLoad(_ generation: Int, completed: Bool) -> PrimaryLoadCleanup {
         endPrimaryLoad(generation)
         guard isCurrentGeneration(generation) else {
-            return PrimaryLoadCleanup(clearLoading: false, allowInitialLoadRetry: false)
+            return PrimaryLoadCleanup(
+                clearLoading: false,
+                allowInitialLoadRetry: false,
+                markReadyForHandoff: false
+            )
         }
-        return PrimaryLoadCleanup(clearLoading: true, allowInitialLoadRetry: !completed)
+        return PrimaryLoadCleanup(
+            clearLoading: true,
+            allowInitialLoadRetry: !completed,
+            markReadyForHandoff: completed
+        )
     }
 
     public func isCurrentGeneration(_ generation: Int) -> Bool {

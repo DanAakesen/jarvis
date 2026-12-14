@@ -67,7 +67,7 @@ struct JarvisChatScreen: View {
     private let replyTarget: JarvisReplyNotificationTarget?
     private let replyOpenRevision: Int
     private let proactiveOpenRevision: Int
-    private let onReplyTargetOpened: (() -> Void)?
+    private let onReplyTargetOpened: ((Int) -> Void)?
     private let voiceModel: VoiceScreenModel?
     let onNavigate: (JarvisDestination) -> Void
     @Binding private var handoff: JarvisChatHandoff?
@@ -79,9 +79,9 @@ struct JarvisChatScreen: View {
     @State private var sendRevision = 0
     @State private var keyboardRevision = 0
     @State private var liveToolsExpanded = true
-    @State private var handledReplyOpenRevision: Int
+    @State private var replyOpenTracker: ChatReplyOpenTracker
+    @State private var replyOpenTask: Task<Void, Never>?
     @State private var handledProactiveOpenRevision: Int
-    @State private var reportedReplyOpenRevision: Int?
 
     private var reduceMotion: Bool {
         systemReduceMotion || (JarvisChatFeedbackFixtureTransport.isEnabled &&
@@ -98,7 +98,7 @@ struct JarvisChatScreen: View {
         replyTarget: JarvisReplyNotificationTarget? = nil,
         replyOpenRevision: Int = 0,
         proactiveOpenRevision: Int = 0,
-        onReplyTargetOpened: (() -> Void)? = nil,
+        onReplyTargetOpened: ((Int) -> Void)? = nil,
         handoff: Binding<JarvisChatHandoff?> = .constant(nil),
         onNavigate: @escaping (JarvisDestination) -> Void
     ) {
@@ -119,7 +119,7 @@ struct JarvisChatScreen: View {
         self.voiceModel = voiceModel
         self.onNavigate = onNavigate
         _handoff = handoff
-        _handledReplyOpenRevision = State(initialValue: replyOpenRevision)
+        _replyOpenTracker = State(initialValue: ChatReplyOpenTracker(initialRevision: replyOpenRevision))
         _handledProactiveOpenRevision = State(initialValue: proactiveOpenRevision)
     }
 
@@ -188,9 +188,12 @@ struct JarvisChatScreen: View {
         }
         .task {
             let initialReplyRevision = replyOpenRevision
-            await model.load()
+            let hasInitialReplyTarget = replyTarget != nil
+            let completedInitialLoad = await model.load()
+            if hasInitialReplyTarget && completedInitialLoad {
+                reportReplyTargetOpenedIfNeeded(revision: initialReplyRevision, completed: true)
+            }
             await model.resumeIfSuspended()
-            reportReplyTargetOpenedIfNeeded(revision: initialReplyRevision)
             if let initialActivitySheet {
                 presentedSheet = .activity(initialActivitySheet)
             }
@@ -204,11 +207,15 @@ struct JarvisChatScreen: View {
             await model.watchActivity()
         }
         .onChange(of: replyOpenRevision) { _, revision in
-            guard revision != handledReplyOpenRevision, let target = replyTarget else { return }
-            handledReplyOpenRevision = revision
-            Task {
-                await model.openReplyTarget(target)
-                reportReplyTargetOpenedIfNeeded(revision: revision)
+            guard let target = replyTarget,
+                  replyOpenTracker.beginWarmOpen(revision: revision, hasTarget: true) else {
+                return
+            }
+            replyOpenTask?.cancel()
+            replyOpenTask = Task {
+                let completed = await model.openReplyTarget(target)
+                guard completed, !Task.isCancelled else { return }
+                reportReplyTargetOpenedIfNeeded(revision: revision, completed: true)
             }
         }
         .onChange(of: proactiveOpenRevision) { _, revision in
@@ -312,6 +319,8 @@ struct JarvisChatScreen: View {
         }
         .onDisappear {
             guard expandedChatBlock == nil else { return }
+            replyOpenTask?.cancel()
+            replyOpenTask = nil
             dictation.stop()
             model.suspendObservation()
             model.stopLiveStream()
@@ -325,14 +334,16 @@ struct JarvisChatScreen: View {
         navigation.openFactoryTask(taskID)
     }
 
-    private func reportReplyTargetOpenedIfNeeded(revision: Int) {
-        guard replyTarget != nil,
-              revision == handledReplyOpenRevision,
-              reportedReplyOpenRevision != revision else {
+    private func reportReplyTargetOpenedIfNeeded(revision: Int, completed: Bool) {
+        guard let acknowledgedRevision = replyOpenTracker.acknowledgeIfCurrent(
+            revision: revision,
+            currentRevision: replyOpenRevision,
+            hasTarget: replyTarget != nil,
+            completed: completed
+        ) else {
             return
         }
-        reportedReplyOpenRevision = revision
-        onReplyTargetOpened?()
+        onReplyTargetOpened?(acknowledgedRevision)
     }
 
     @ViewBuilder

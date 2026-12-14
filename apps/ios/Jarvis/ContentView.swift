@@ -756,7 +756,8 @@ struct ContentView: View {
         }
     }
 
-    private func replyTargetOpened() {
+    private func replyTargetOpened(revision: Int) {
+        guard revision == replyOpenRevision else { return }
         openingReplyTarget = nil
     }
 
