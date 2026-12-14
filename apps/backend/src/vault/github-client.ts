@@ -8,6 +8,7 @@ export const MAX_VAULT_FILE_BYTES = 256 * 1024;
 const apiOrigin = 'https://api.github.com';
 const maxTreeResponseBytes = 10 * 1024 * 1024;
 const maxContentsResponseBytes = 400 * 1024;
+const maxHistoryResponseBytes = 2 * 1024 * 1024;
 const tokenLifetimeMs = 50 * 60 * 1000;
 
 export interface VaultTreeFile {
@@ -76,6 +77,45 @@ export interface VaultCommit {
   readonly parent?: string;
   readonly updatedAt: Date;
   readonly message: string;
+}
+
+export interface VaultCommitRangeEntry {
+  readonly sha: string;
+  readonly parents: readonly string[];
+  readonly committedAt: Date;
+  readonly message: string;
+}
+
+export type VaultCommitFileStatus = 'added' | 'modified' | 'removed' | 'renamed' | 'copied' | 'changed';
+
+export interface VaultCommitFileChange {
+  readonly path: string;
+  readonly previousPath?: string;
+  readonly status: VaultCommitFileStatus;
+  readonly changes: number;
+}
+
+export interface VaultCommitRangeResult {
+  readonly commits: readonly VaultCommitRangeEntry[];
+  readonly complete: boolean;
+}
+
+export interface VaultCommitDetails extends VaultCommitRangeEntry {
+  readonly files: readonly VaultCommitFileChange[];
+  readonly truncated: boolean;
+}
+
+/**
+ * Narrow internal read-only commit history access for authoritative bounded-day edit lookups.
+ * Optional on the client type so existing test doubles continue to type-check.
+ */
+export interface VaultCommitHistoryAccess {
+  commitsSince(
+    since: Date,
+    signal: AbortSignal,
+    options?: { readonly until?: Date; readonly maxPages?: number },
+  ): Promise<VaultCommitRangeResult>;
+  commitDetails(sha: string, signal: AbortSignal): Promise<VaultCommitDetails>;
 }
 
 export class VaultAppNotInstalledError extends Error {
@@ -552,7 +592,161 @@ export function createGitHubVaultClient(options: {
       return commitSha.toLowerCase();
     },
   };
-  const withBlobs: typeof client & Partial<VaultBlobAccess> = Object.assign(client, blobAccess);
+  const commitFileStatuses = new Set<VaultCommitFileStatus>([
+    'added',
+    'modified',
+    'removed',
+    'renamed',
+    'copied',
+    'changed',
+  ]);
+  const hasNextLink = (header: string | null): boolean =>
+    typeof header === 'string' && /<[^>]+>\s*;\s*rel="next"/iu.test(header);
+  const parseCommitRangeEntry = (entry: unknown): VaultCommitRangeEntry => {
+    const commit = object(entry);
+    const details = object(commit?.commit);
+    const committer = object(details?.committer);
+    const author = object(details?.author);
+    const sha = commit?.sha;
+    const rawDate = typeof committer?.date === 'string' ? committer.date : author?.date;
+    const message = details?.message;
+    if (typeof sha !== 'string' || !/^[\da-f]{40}$/iu.test(sha) ||
+        typeof rawDate !== 'string' || !Number.isFinite(Date.parse(rawDate)) ||
+        typeof message !== 'string' || !Array.isArray(commit?.parents)) {
+      throw new Error('GitHub commit history entry is invalid');
+    }
+    const parents: string[] = [];
+    for (const parent of commit.parents) {
+      const parentSha = object(parent)?.sha;
+      if (typeof parentSha !== 'string' || !/^[\da-f]{40}$/iu.test(parentSha)) {
+        throw new Error('GitHub commit parent reference is invalid');
+      }
+      parents.push(parentSha.toLowerCase());
+    }
+    return {
+      sha: sha.toLowerCase(),
+      parents,
+      committedAt: new Date(rawDate),
+      message: message.slice(0, 500),
+    };
+  };
+
+  const historyAccess: VaultCommitHistoryAccess = {
+    async commitsSince(since, signal, rangeOptions) {
+      if (!(since instanceof Date) || !Number.isFinite(since.getTime())) {
+        throw new TypeError('Invalid commit history start timestamp');
+      }
+      const until = rangeOptions?.until;
+      if (until !== undefined && (!(until instanceof Date) || !Number.isFinite(until.getTime()) || until.getTime() < since.getTime())) {
+        throw new TypeError('Invalid commit history end timestamp');
+      }
+      const maxPages = rangeOptions?.maxPages ?? 5;
+      if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 10) {
+        throw new RangeError('Invalid commit history page limit');
+      }
+      const perPage = 100;
+      const commits: VaultCommitRangeEntry[] = [];
+      const seen = new Set<string>();
+      for (let page = 1; page <= maxPages; page += 1) {
+        signal.throwIfAborted();
+        const query = new URLSearchParams({
+          sha: VAULT_BRANCH,
+          since: since.toISOString(),
+          per_page: String(perPage),
+          page: String(page),
+        });
+        if (until !== undefined) query.set('until', until.toISOString());
+        const { response, value } = await request(
+          `/repos/${VAULT_REPOSITORY}/commits?${query}`,
+          signal,
+          undefined,
+          maxHistoryResponseBytes,
+        );
+        if (!response.ok || !Array.isArray(value) || value.length > perPage) {
+          throw new Error('Could not read vault commit history');
+        }
+        for (const entry of value) {
+          const parsed = parseCommitRangeEntry(entry);
+          if (!seen.has(parsed.sha)) {
+            seen.add(parsed.sha);
+            commits.push(parsed);
+          }
+        }
+        const nextLink = hasNextLink(response.headers.get('link'));
+        if (!nextLink && value.length < perPage) {
+          return { commits, complete: true };
+        }
+        if (page === maxPages) {
+          return { commits, complete: false };
+        }
+      }
+      return { commits, complete: false };
+    },
+
+    async commitDetails(sha, signal) {
+      if (!/^[\da-f]{40}$/iu.test(sha)) throw new TypeError('Invalid vault commit identifier');
+      signal.throwIfAborted();
+      let response: Response;
+      let value: unknown;
+      try {
+        ({ response, value } = await request(
+          `/repos/${VAULT_REPOSITORY}/commits/${sha.toLowerCase()}`,
+          signal,
+          undefined,
+          maxHistoryResponseBytes,
+        ));
+      } catch (error) {
+        if (error instanceof ResponseTooLargeError) {
+          return {
+            sha: sha.toLowerCase(),
+            parents: [],
+            committedAt: new Date(0),
+            message: '',
+            files: [],
+            truncated: true,
+          };
+        }
+        throw error;
+      }
+      if (!response.ok) throw new Error('Could not read vault commit details');
+      const base = parseCommitRangeEntry(value);
+      const rawFiles = object(value)?.files;
+      if (!Array.isArray(rawFiles)) {
+        return { ...base, files: [], truncated: true };
+      }
+      const nextLink = hasNextLink(response.headers.get('link'));
+      let truncated = nextLink || rawFiles.length >= 300;
+      const files: VaultCommitFileChange[] = [];
+      for (const entry of rawFiles) {
+        const item = object(entry);
+        const filename = item?.filename;
+        const status = item?.status;
+        const changes = item?.changes;
+        const previousFilename = item?.previous_filename;
+        if (typeof filename !== 'string' || !filename.trim() ||
+            typeof status !== 'string' || !commitFileStatuses.has(status as VaultCommitFileStatus) ||
+            typeof changes !== 'number' || !Number.isInteger(changes) || changes < 0 ||
+            (previousFilename !== undefined && (typeof previousFilename !== 'string' || !previousFilename.trim()))) {
+          truncated = true;
+          break;
+        }
+        // Intentionally ignore patch/diff text and raw URLs so private note contents are never retained.
+        files.push({
+          path: filename,
+          ...(previousFilename !== undefined ? { previousPath: previousFilename } : {}),
+          status: status as VaultCommitFileStatus,
+          changes,
+        });
+      }
+      return { ...base, files, truncated };
+    },
+  };
+
+  const withBlobs: typeof client & Partial<VaultBlobAccess> & Partial<VaultCommitHistoryAccess> = Object.assign(
+    client,
+    blobAccess,
+    historyAccess,
+  );
   return withBlobs;
 }
 

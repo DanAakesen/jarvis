@@ -50,6 +50,7 @@ import {
   VaultTokenError,
   VaultWriteConflictError,
   createGitHubVaultClient,
+  type VaultCommitDetails,
   type VaultFile,
   type VaultTreeEntry,
   type VaultTreeRewrite,
@@ -118,6 +119,112 @@ const piTaskCreateSchema = {
 export type VaultFolderChange =
   | { readonly op: 'rename'; readonly from: string; readonly to: string }
   | { readonly op: 'remove'; readonly path: string };
+
+export interface VaultEditedNoteMatch {
+  readonly path: string;
+  readonly title: string;
+}
+
+export type VaultEditedNotesResult =
+  | { readonly status: 'ok'; readonly notes: readonly VaultEditedNoteMatch[] }
+  | { readonly status: 'incomplete'; readonly reason: string };
+
+export class VaultHistoryAuthorizationError extends Error {
+  constructor(message = 'Verified signed-in owner authorization is required for vault edit history.') {
+    super(message);
+    this.name = 'VaultHistoryAuthorizationError';
+  }
+}
+
+/**
+ * Narrow internal owner-authorized read-only adapter for authoritative bounded-day note edit lookup.
+ * Not exposed as an HTTP route or model-facing tool.
+ */
+export interface VaultNoteHistoryReader {
+  editedNotesInRange(
+    request: FastifyRequest,
+    startUtc: Date,
+    endUtcExclusive: Date,
+    signal: AbortSignal,
+  ): Promise<VaultEditedNotesResult>;
+}
+
+declare module 'fastify' {
+  interface FastifyInstance {
+    vaultNoteHistory?: VaultNoteHistoryReader;
+  }
+}
+
+const maxHistoryCommitsPerLookup = 60;
+const maxHistoryPagesPerLookup = 5;
+const bulkBackfillFileThreshold = 25;
+const renameCommitPrefix = 'jarvis: rename note\n\n';
+const structuralCommitPattern = /^(?:jarvis:\s*(?:rename note|rename folder|delete folder|create folder|rename task list note|merge legacy task list note|backfill|migrate|import)|backfill\b|initial (?:commit|import)\b|vault backfill\b)/iu;
+const bulkBackfillMessagePattern = /\b(?:backfill|migrat(?:e|ion)|bulk|import|normalize|reformat|sync)\b/iu;
+
+function isVerifiedOriginatingOwner(request: FastifyRequest, ownerObjectId: string): boolean {
+  if (!ownerObjectId || !request.principal) return false;
+  if (
+    request.agentPrincipal ||
+    request.nutritionExportPrincipal ||
+    request.runnerPrincipal ||
+    request.pcBridgePrincipal ||
+    request.phoneEventGridPrincipal ||
+    request.deployPrincipal ||
+    request.healthConnectorPrincipal ||
+    request.piMcpAccess ||
+    request.jarvisPi === 'wake'
+  ) {
+    return false;
+  }
+  return request.principal.objectId.toLowerCase() === ownerObjectId.toLowerCase();
+}
+
+function parseRenameCommitPair(message: string): { from: string; to: string } | null {
+  if (!message.startsWith(renameCommitPrefix)) return null;
+  try {
+    const parsed = JSON.parse(message.slice(renameCommitPrefix.length)) as { from?: unknown; to?: unknown };
+    if (typeof parsed.from === 'string' && parsed.from.trim() && typeof parsed.to === 'string' && parsed.to.trim()) {
+      return { from: parsed.from, to: parsed.to };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function isBackfillOrStructuralCommit(details: VaultCommitDetails): boolean {
+  if (details.parents.length === 0) return true;
+  const trimmed = details.message.trim();
+  if (structuralCommitPattern.test(trimmed)) return true;
+  if (details.files.length >= bulkBackfillFileThreshold && bulkBackfillMessagePattern.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function applyPathTracking(editedPaths: Set<string>, details: VaultCommitDetails): void {
+  const renamePair = parseRenameCommitPair(details.message);
+  if (renamePair && editedPaths.has(renamePair.from)) {
+    editedPaths.delete(renamePair.from);
+    editedPaths.add(renamePair.to);
+  }
+  const renamedSources = new Set<string>();
+  for (const file of details.files) {
+    if (file.status === 'renamed' && file.previousPath) {
+      renamedSources.add(file.previousPath);
+      if (editedPaths.has(file.previousPath)) {
+        editedPaths.delete(file.previousPath);
+        editedPaths.add(file.path);
+      }
+    }
+  }
+  for (const file of details.files) {
+    if (file.status === 'removed' && !renamedSources.has(file.path) && renamePair?.from !== file.path) {
+      editedPaths.delete(file.path);
+    }
+  }
+}
 
 const folderRules: FolderRules = { isNote: isIndexedNotePath, visibleSegment: visibleDirectorySegment };
 
@@ -2539,6 +2646,115 @@ export function createVaultModule(options: {
     },
     reembed,
     registerRoutes: async (app) => {
+      const vaultNoteHistory: VaultNoteHistoryReader = {
+        async editedNotesInRange(request, startUtc, endUtcExclusive, signal) {
+          if (!isVerifiedOriginatingOwner(request, app.ownerObjectId)) {
+            throw new VaultHistoryAuthorizationError();
+          }
+          signal.throwIfAborted();
+          if (
+            !(startUtc instanceof Date) ||
+            !(endUtcExclusive instanceof Date) ||
+            !Number.isFinite(startUtc.getTime()) ||
+            !Number.isFinite(endUtcExclusive.getTime()) ||
+            startUtc.getTime() >= endUtcExclusive.getTime()
+          ) {
+            return { status: 'incomplete', reason: 'invalid_time_range' };
+          }
+          if (indexStatus !== 'ready') {
+            return { status: 'incomplete', reason: 'vault_index_not_ready' };
+          }
+          if (!options.client.commitsSince || !options.client.commitDetails) {
+            return { status: 'incomplete', reason: 'history_client_unavailable' };
+          }
+          const range = await options.client.commitsSince(startUtc, signal, { maxPages: maxHistoryPagesPerLookup });
+          if (!range.complete) {
+            return { status: 'incomplete', reason: 'commit_list_truncated' };
+          }
+          const startMs = startUtc.getTime();
+          const endMs = endUtcExclusive.getTime();
+          const windowCommits = range.commits
+            .filter((commit) => {
+              const ms = commit.committedAt.getTime();
+              return ms >= startMs && ms < endMs;
+            })
+            .sort((left, right) => left.committedAt.getTime() - right.committedAt.getTime());
+          if (windowCommits.length === 0) {
+            return { status: 'ok', notes: [] };
+          }
+          const subsequentCommits = range.commits
+            .filter((commit) => commit.committedAt.getTime() >= endMs)
+            .sort((left, right) => left.committedAt.getTime() - right.committedAt.getTime());
+          if (windowCommits.length + subsequentCommits.length > maxHistoryCommitsPerLookup) {
+            return { status: 'incomplete', reason: 'commit_history_limit_exceeded' };
+          }
+
+          const editedPaths = new Set<string>();
+          for (const commit of windowCommits) {
+            signal.throwIfAborted();
+            if (commit.parents.length > 1) {
+              return { status: 'incomplete', reason: 'merge_commit_in_window' };
+            }
+            const details = await options.client.commitDetails(commit.sha, signal);
+            if (details.truncated || details.parents.length > 1) {
+              return { status: 'incomplete', reason: 'commit_files_incomplete' };
+            }
+            applyPathTracking(editedPaths, details);
+            if (isBackfillOrStructuralCommit(details)) continue;
+            for (const file of details.files) {
+              if (file.status === 'modified' && file.changes > 0) {
+                editedPaths.add(file.path);
+              } else if (file.status === 'renamed' && file.changes > 0) {
+                editedPaths.add(file.path);
+              }
+            }
+          }
+
+          if (editedPaths.size === 0) {
+            return { status: 'ok', notes: [] };
+          }
+
+          for (const commit of subsequentCommits) {
+            signal.throwIfAborted();
+            if (commit.parents.length > 1) {
+              return { status: 'incomplete', reason: 'merge_commit_after_window' };
+            }
+            const details = await options.client.commitDetails(commit.sha, signal);
+            if (details.truncated || details.parents.length > 1) {
+              return { status: 'incomplete', reason: 'subsequent_commit_incomplete' };
+            }
+            applyPathTracking(editedPaths, details);
+            if (editedPaths.size === 0) {
+              return { status: 'ok', notes: [] };
+            }
+          }
+
+          signal.throwIfAborted();
+          const eligibleCandidates = [...editedPaths].filter((path) => isIndexedNotePath(path)).sort();
+          if (eligibleCandidates.length === 0) {
+            return { status: 'ok', notes: [] };
+          }
+          const indexedFiles = await options.indexStore.graphFiles(signal);
+          const indexedByPath = new Map<string, VaultEditedNoteMatch>();
+          for (const file of indexedFiles) {
+            if (!isIndexedNotePath(file.path)) continue;
+            const summary = noteSummary(file);
+            indexedByPath.set(summary.path, { path: summary.path, title: summary.title });
+          }
+          const matches: VaultEditedNoteMatch[] = [];
+          for (const path of eligibleCandidates) {
+            const found = indexedByPath.get(path);
+            if (!found) {
+              return { status: 'incomplete', reason: 'vault_index_out_of_sync' };
+            }
+            matches.push(found);
+          }
+          return { status: 'ok', notes: matches };
+        },
+      };
+      if (!app.hasDecorator('vaultNoteHistory')) {
+        app.decorate('vaultNoteHistory', vaultNoteHistory);
+      }
       const ownerOnly = (request: FastifyRequest, reply: import('fastify').FastifyReply): boolean => {
         if (!request.principal || request.principal.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
           void reply.code(403).send({ error: 'Forbidden' });
