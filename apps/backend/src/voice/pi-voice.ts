@@ -24,10 +24,16 @@ export interface PiVoiceTurn {
   readonly proactiveContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
-  /** The Windows Decision fast path for this message; PI starts once it settles and is told what it already did. */
-  readonly fastPath?: Promise<string | undefined>;
+  /**
+   * The settled Windows Decision fast path for this message: a finished reply is spoken as the whole answer and PI never
+   * starts; a note tells PI what was already done.
+   */
+  readonly fastPath?: import('../core/reflex.js').WindowsFastPathOutcome;
   readonly visualContext?: import('../core/visual-context.js').VisualContext;
-  /** `performance.now()` when the final transcript arrived, so the log can say how long Dan waited. */
+  /**
+   * When the turn started, read from the same clock as `now` (the relay passes its own), so the log can say how long Dan waited.
+   * A turn the fast path answered starts when Decision started; any other turn when PI is handed the request.
+   */
   readonly startedAt: number;
 }
 
@@ -39,6 +45,8 @@ export interface PiVoiceToolActivity {
 
 export interface PiVoiceTurnLog {
   readonly reqId: string;
+  /** `fast_path` when the Decision fast path answered the turn and PI did not run. */
+  readonly engine: 'pi' | 'fast_path';
   readonly outcome: 'ok' | 'failed' | 'timeout' | 'cancelled' | 'superseded';
   readonly transcriptToFirstTextMs: number | null;
   readonly transcriptToDoneMs: number;
@@ -116,46 +124,46 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     let acknowledged = false;
     let timeoutSpoken = false;
     let reply: string | undefined;
+    const engine = turn.fastPath?.reply ? 'fast_path' : 'pi';
     try {
       signal.throwIfAborted();
-      const fastPathNote = turn.fastPath ? await Promise.race([
-        turn.fastPath.catch(() => undefined),
-        new Promise<never>((_, reject) => {
-          if (signal.aborted) reject(signal.reason);
-          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-        }),
-      ]) : undefined;
-      signal.throwIfAborted();
+      const fastPathNote = turn.fastPath?.note;
       let partial = '';
-      for await (const chunk of options.agent.stream({
-        messageId: turn.messageId, requestId, sessionId: turn.sessionId, text: turn.text, channel: 'voice', deadlineAt,
-        ...(turn.voiceSurface ? { voiceSurface: turn.voiceSurface } : {}),
-        ...(turn.visualContext ? {visualContext:turn.visualContext} : {}),
-        ...(turn.windowsOrigin?.grant ? { windowsVoiceTabShared: true } : {}),
-        ...(turn.windowsOrigin ? { windowsSurface: turn.windowsOrigin.surface } : {}),
-        ...(fastPathNote ? { fastPathNote } : {}),
-        ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
-        ...(options.tool ? { onToolActivity } : {}),
-        onTurnDeadline(text) {
-          if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
-          timeoutSpoken = true;
-          options.speak(text, turn.delegationId);
-        },
-      }, '', signal)) {
-        signal.throwIfAborted();
-        if (typeof chunk === 'string') {
-          firstTextMs ??= Math.round(now() - turn.startedAt);
-          partial += chunk;
-          continue;
-        }
-        // The note before a tool call is also part of the streamed text; take it out of the answer wherever it sits. A note is
-        // sent only for a short segment, so text before it may be an unannounced longer one that stays in the answer.
-        const note = chunk.text.trimStart();
-        const at = partial.indexOf(note);
-        if (at >= 0) partial = partial.slice(0, at) + partial.slice(at + note.length);
-        if (chunk.type === 'acknowledgment' && !acknowledged && chunk.text.trim() && at >= 0) {
-          acknowledged = true;
-          options.speak(chunk.text.trim(), turn.delegationId);
+      // The fast path already did the whole request and wrote the answer from its receipt: PI does not start.
+      if (turn.fastPath?.reply) {
+        firstTextMs = Math.round(now() - turn.startedAt);
+        partial = turn.fastPath.reply;
+      } else {
+        for await (const chunk of options.agent.stream({
+          messageId: turn.messageId, requestId, sessionId: turn.sessionId, text: turn.text, channel: 'voice', deadlineAt,
+          ...(turn.voiceSurface ? { voiceSurface: turn.voiceSurface } : {}),
+          ...(turn.visualContext ? {visualContext:turn.visualContext} : {}),
+          ...(turn.windowsOrigin?.grant ? { windowsVoiceTabShared: true } : {}),
+          ...(turn.windowsOrigin ? { windowsSurface: turn.windowsOrigin.surface } : {}),
+          ...(fastPathNote ? { fastPathNote } : {}),
+          ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
+          ...(options.tool ? { onToolActivity } : {}),
+          onTurnDeadline(text) {
+            if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
+            timeoutSpoken = true;
+            options.speak(text, turn.delegationId);
+          },
+        }, '', signal)) {
+          signal.throwIfAborted();
+          if (typeof chunk === 'string') {
+            firstTextMs ??= Math.round(now() - turn.startedAt);
+            partial += chunk;
+            continue;
+          }
+          // The note before a tool call is also part of the streamed text; take it out of the answer wherever it sits. A note is
+          // sent only for a short segment, so text before it may be an unannounced longer one that stays in the answer.
+          const note = chunk.text.trimStart();
+          const at = partial.indexOf(note);
+          if (at >= 0) partial = partial.slice(0, at) + partial.slice(at + note.length);
+          if (chunk.type === 'acknowledgment' && !acknowledged && chunk.text.trim() && at >= 0) {
+            acknowledged = true;
+            options.speak(chunk.text.trim(), turn.delegationId);
+          }
         }
       }
       signal.throwIfAborted();
@@ -176,7 +184,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     if (outcome === 'ok' && !reply) { outcome = 'failed'; reply = failureCopy.no_reply.voice; }
     // A cancelled or superseded turn says nothing: the session ended, or Dan has already moved on.
     if (reply && !timeoutSpoken && !options.signal.aborted && !controller.signal.aborted) options.speak(reply, turn.delegationId);
-    options.log({ reqId: requestId, outcome, transcriptToFirstTextMs: firstTextMs, transcriptToDoneMs: Math.round(now() - turn.startedAt), acknowledged });
+    options.log({ reqId: requestId, engine, outcome, transcriptToFirstTextMs: firstTextMs, transcriptToDoneMs: Math.round(now() - turn.startedAt), acknowledged });
   }
 
   return {

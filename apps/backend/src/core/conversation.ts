@@ -35,9 +35,12 @@ import {
 } from './attachment-files.js';
 import type { ConversationAttachmentContext } from '../database/conversation-attachment-store.js';
 import {
+  fastPathAnswerNote,
   reflexTurnNote,
   registerChatReflex,
+  rememberFastPathAnswer,
   runReflexTurn,
+  takeFastPathAnswer,
   windowsReflexBudgetMs,
 } from './reflex.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
@@ -322,7 +325,7 @@ class EmptyReplyError extends Error {
 
 function logChatLatency(
   request: FastifyRequest,
-  phase: 'reflex_targets' | 'jev' | 'agent_first_byte' | 'turn_first_token' | 'turn_complete',
+  phase: 'reflex_targets' | 'jev' | 'reflex_action' | 'agent_first_byte' | 'turn_first_token' | 'turn_complete',
   startedAt: number,
 ): void {
   request.log.info({
@@ -755,11 +758,63 @@ return {
               source: 'chat',
               budgetMs: origin ? windowsReflexBudgetMs : chatReflexBudgetMs,
               onLatency: (phase, startedAt) => logChatLatency(request, phase, startedAt),
+              // An attachment or a picture Dan chose belongs to the request, so nothing may answer it without PI.
+              turnEnding: attachmentIds.length === 0 && visualContext === undefined,
             }));
             void reflex.then(finishReflex, () => finishReflex(null));
             // On Windows PI starts after the fast path and is told what it did, so it never opens the same thing twice.
-            if (origin) fastPathNote = reflexTurnNote(await reflex.catch(() => null));
+            // When that action answers the whole message (opening one web destination), the turn ends here with its
+            // reply instead, unless Dan added to the turn meanwhile: then PI handles the rest, told what was done.
+            if (origin) {
+              const action = await reflex.catch(() => null);
+              if (action?.reply && piRequested) {
+                activeTurn.phase = 'finishing';
+                await activeTurn.steeringWrites;
+              }
+              const answered = action?.reply !== undefined && piRequested && activeTurn.pendingFollowUps.length === 0 &&
+                !controller.signal.aborted;
+              if (action?.reply && piRequested && !answered) {
+                // The reply was ready, but Dan stopped the turn or added to it: PI handles it, told what was done.
+                request.log.info({ channel: 'chat', outcome: controller.signal.aborted ? 'cancelled' : 'superseded',
+                  totalMs: Math.round(performance.now() - turnStartedAt) }, 'chat.fast_path_turn');
+              }
+              if (action?.reply && answered) {
+                const replyText = action.reply;
+                yield streamEvent('delta', { text: replyText });
+                logChatLatency(request, 'turn_first_token', turnStartedAt);
+                if (app.replyNotificationsEnabled) await app.awaitReplyNotificationApproval(userMessage.id);
+                const assistantMessage = await store.addMessage({
+                  sessionId,
+                  role: 'jarvis',
+                  text: replyText,
+                  model: null,
+                  replyToTurnId: userMessage.id,
+                  ...(app.replyNotificationsEnabled ? {
+                    replyNotification: { ownerObjectId: request.principal!.objectId, turnMessageId: userMessage.id },
+                  } : {}),
+                });
+                if (!assistantMessage) throw new Error('Chat session ended');
+                publishActivity('ended');
+                try {
+                  app.notifyReply({ sessionId, messageId: assistantMessage.id });
+                } catch {
+                  request.log.warn('reply_notification.delivery_unavailable');
+                }
+                logChatLatency(request, 'turn_complete', turnStartedAt);
+                request.log.info({ channel: 'chat', outcome: 'ok', totalMs: Math.round(performance.now() - turnStartedAt) },
+                  'chat.fast_path_turn');
+                rememberFastPathAnswer(request.principal!.objectId, 'chat', sessionId, fastPathAnswerNote(action));
+                yield streamEvent('done', assistantMessage);
+                return;
+              }
+              activeTurn.phase = 'model';
+              fastPathNote = reflexTurnNote(action);
+            }
           }
+          // A turn the fast path answered just before this one in the session never reached PI; PI hears it once now.
+          const earlierAnswer = piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
+          if (earlierAnswer) fastPathNote = fastPathNote ? `${earlierAnswer}
+${fastPathNote}` : earlierAnswer;
           let turnMessageId = userMessage.id;
           let turnText = text;
           let isSteering = false;

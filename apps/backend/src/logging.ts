@@ -121,11 +121,11 @@ const events = new Set([
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
   'pc_act.step', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
-  'reflex.decision',
+  'browser_do.fast_open', 'reflex.decision',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
-  'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'pi.turn', 'pi.budget_unreadable',
+  'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
   'pi.unbacked_action_claim',
@@ -205,7 +205,7 @@ const reconciliationDecisions = new Set([
   'Ready', 'Running', 'PauseRequested', 'Paused', 'NeedsAttention', 'Done', 'Cancelled',
 ]);
 const chatLatencyPhases = new Set([
-  'reflex_targets', 'jev', 'agent_first_byte', 'turn_first_token', 'turn_complete',
+  'reflex_targets', 'jev', 'reflex_action', 'agent_first_byte', 'turn_first_token', 'turn_complete',
   'chat_history_verification', 'chat_context', 'tool_catalogue', 'settings',
   'turn_context', 'prompt_build', 'model_coordination', 'model_request', 'model_first_delta',
   'model_to_first_delta', 'agent_pre_model', 'agent_first_delta', 'agent_auth', 'session_start',
@@ -216,7 +216,7 @@ const reflexReasons = new Set([
   'low_confidence', 'confirmation_required', 'no_target', 'unsafe_target', 'unauthorized',
   'audit_unavailable', 'invalid_arguments', 'execution_failed', 'refused', 'error',
   'already_executed', 'shared_context_required', 'billing', 'auth', 'rate_limited', 'timeout',
-  'invalid_answer', 'network_error',
+  'invalid_answer', 'network_error', 'partial_request',
 ]);
 const visualPathReasons = new Set([
   'image_attached', 'image_request_accepted', 'image_context_limit',
@@ -950,8 +950,12 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['action', 'question', 'other'].includes(String(input.intent))) fields.intent = input.intent;
     if (['jev', 'microsoft'].includes(String(input.provider))) fields.provider = input.provider;
     if (['<0.5', '0.5–0.8', '>0.8'].includes(String(input.confidence))) fields.confidence = input.confidence;
-    for (const key of ['addressed', 'completeCommand', 'executed']) {
+    for (const key of ['addressed', 'completeCommand', 'executed', 'replyReady']) {
       if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
+    for (const key of ['decisionMs', 'actionMs']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600_000) fields[key] = value;
     }
     if (typeof input.tool === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(input.tool)) fields.tool = input.tool;
     if (typeof input.reason === 'string' &&
@@ -1079,6 +1083,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
   }
+  if (input.msg === 'browser_do.fast_open') {
+    if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
+    for (const key of ['openMs', 'readMs']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600_000) fields[key] = value;
+    }
+  }
   if (input.msg === 'browser_do.verification_failed') {
     if (typeof input.reason === 'string' && browserVerificationReasons.has(input.reason)) fields.reason = input.reason;
     if (Number.isInteger(input.statusCode) && Number(input.statusCode) >= 100 && Number(input.statusCode) <= 599) {
@@ -1101,7 +1112,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
   }
-  if (input.msg === 'pi.turn' || input.msg === 'voice.pi_turn') {
+  if (input.msg === 'pi.turn' || input.msg === 'voice.pi_turn' || input.msg === 'voice.fast_path_turn' ||
+      input.msg === 'chat.fast_path_turn') {
     if (input.channel === 'chat' || input.channel === 'voice') fields.channel = input.channel;
     if (['ok', 'failed', 'cancelled', 'timeout', 'superseded'].includes(String(input.outcome))) fields.outcome = input.outcome;
     if (typeof input.estimated === 'boolean') fields.estimated = input.estimated;

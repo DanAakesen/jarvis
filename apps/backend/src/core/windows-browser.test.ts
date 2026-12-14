@@ -1,6 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
 import type { FastifyRequest } from 'fastify';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { WorkspaceSnapshot } from '@jarvis/contracts';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { createLogger } from '../logging.js';
+import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
+import { createConversationModule } from './conversation.js';
+import type { ConversationStore } from './conversation-store.js';
+import type { ToolCallStore } from './tool-calls.js';
 import { createBrowserAgent, createBrowserAgentModule, createJevBrowserPlanner } from './browser-agent.js';
 import {
   isInternalBrowserConfirmationKeySequence,
@@ -13,7 +22,11 @@ import { runFastPathToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
-import { findChatReflexReplay, reflexTurnNote, registerChatReflex, runReflexTurn, startWindowsVoiceFastPath, windowsReflexBudgetMs, type ReflexClassifier } from './reflex.js';
+import {
+  createJevReflexClassifier, findChatReflexReplay, reflexTurnNote, registerChatReflex, runReflexTurn, startWindowsVoiceFastPath,
+  webOpenReply, windowsFastPathOutcome, windowsReflexBudgetMs, type ReflexClassifier,
+} from './reflex.js';
+import { namesTrustedWebDestination, webOpenRequest } from './web-destinations.js';
 
 describe('Windows pane operations', () => {
   it('accepts one exact owner/session/tab acknowledgement and cancels abandoned operations', async () => {
@@ -1558,15 +1571,15 @@ describe('Windows pane operations', () => {
   });
 });
 
-describe('opening a web address Dan wrote, through the Windows Decision fast path with no shared tab', () => {
+describe('opening one web destination through the Windows Decision fast path, in Chat and Voice', () => {
   const owner = 'owner';
   const desktop = { ownerId: owner, clientId: randomUUID(), surface: 'desktop' as const };
+  const page = (tabId: string, url: string) => ({ tabId, snapshotId: randomUUID(), title: 'Page', url,
+    elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] });
 
-  /** The real browser_do tool behind the real fast path, with a synthetic internal browser and Chrome. */
+  /** The real browser_do tool behind the real fast path, with a synthetic internal browser, Chrome and PC app tool. */
   function fixture(receipts: { open?: (op: WindowsBrowserRequest) => unknown; inspect?: (op: WindowsBrowserRequest) => unknown } = {}) {
-    const page = (tabId: string, url: string) => ({ tabId, snapshotId: randomUUID(), title: 'Page', url,
-      elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] });
-    const panel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+    const panel = vi.fn(async (_origin: WindowsTurnOrigin, op: WindowsBrowserRequest) => {
       if (op.kind === 'open') return receipts.open ? receipts.open(op) : { tabId: op.tabId };
       if (op.kind === 'inspect') return receipts.inspect ? receipts.inspect(op) : page(op.tabId, 'https://www.youtube.com/');
       throw Error('No page action may run for a navigation-only open');
@@ -1581,19 +1594,23 @@ describe('opening a web address Dan wrote, through the Windows Decision fast pat
     const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
     const agent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
     const browserDo = { ...createBrowserAgentModule(agent).tools.find(({ name }) => name === 'browser_do')!, moduleId: 'browser-agent' } as RegisteredTool;
+    // A PC app opener competes for "open <name>"; it must never take a website's name.
+    const pcOpen = { name: 'pc_open', moduleId: 'pc', description: 'Open an app', inputSchema: { type: 'object' },
+      execute: (input: unknown) => chrome('pc_open', input) } as unknown as RegisteredTool;
     const rows: unknown[] = [];
     const activityEvents: unknown[] = [];
-    const request = (route: '/chat' | '/voice/relay' = '/chat', shared?: { id: string; grant: string }) => ({
+    const request = (route: '/chat' | '/voice/relay' = '/chat', shared?: { id: string; grant: string }, otherScreen = false) => ({
       principal: { objectId: owner },
       routeOptions: { url: route },
       compileValidationSchema: () => () => true,
       log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
       ...(shared ? { requireSharedScreenContext: true, sharedScreenContext: { screenDescription: 'Shared tab', windowsTab: shared } } : {}),
+      ...(otherScreen ? { requireSharedScreenContext: true, sharedScreenContext: { screenDescription: 'Shared Chrome tab' } } : {}),
       server: {
         ownerObjectId: owner,
         workspaceCommands: { snapshot: () => undefined, requestWindowsBrowser: panel, execute: async () => undefined },
         jarvisTools: {
-          list: () => [browserDo],
+          list: () => [browserDo, pcOpen],
           get: (name: string) => name === 'browser_do' ? browserDo : name.startsWith('pc_')
             ? { execute: (input: unknown) => chrome(name, input) } : undefined,
         },
@@ -1603,77 +1620,302 @@ describe('opening a web address Dan wrote, through the Windows Decision fast pat
       },
     }) as unknown as FastifyRequest;
     const offered: Array<Array<{ choice: string; arguments: Readonly<Record<string, unknown>> }>> = [];
-    /** Decision's stand-in: it records the choices it was given and picks one by name, or the main agent. */
-    const decision = (choice: string): ReflexClassifier => ({
+    /**
+     * Decision's stand-in: it records the choices it was given and picks one by name (or the main agent), and says
+     * whether that choice is the whole request.
+     */
+    const decision = (choice: string, wholeRequest = true): ReflexClassifier => ({
       classify: async (_text, targets) => {
         offered.push(targets.map(({ choice: id, arguments: args }) => ({ choice: id, arguments: args })));
-        return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false,
+        return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest,
           target: targets.find(({ choice: id }) => id === choice) ?? null };
       },
     });
-    return { panel, chrome, decide, request, rows, activityEvents, offered, decision };
+    /**
+     * A mistaken Decision: it takes the site's open if offered, otherwise any browser or PC app choice, and calls it the
+     * whole request with full confidence. Only the server's own checks stand between it and opening the wrong thing.
+     */
+    const mistaken: ReflexClassifier = {
+      classify: async (_text, targets) => {
+        offered.push(targets.map(({ choice: id, arguments: args }) => ({ choice: id, arguments: args })));
+        return { addressed: true, intent: 'action', confidence: 1, needsConfirmation: false, wholeRequest: true,
+          target: targets.find(({ choice: id }) => id === 'open_web_address') ??
+            targets.find(({ tool }) => tool.name === 'browser_do' || tool.name === 'pc_open') ?? null };
+      },
+    };
+    return { panel, chrome, decide, request, rows, activityEvents, offered, decision, mistaken };
   }
 
   const chat = (request: FastifyRequest, classifier: ReflexClassifier, text: string, messageId: string, origin: WindowsTurnOrigin | null = desktop) =>
     windowsTurn.run(origin ?? undefined, () => runReflexTurn(request, classifier, text, messageId, new AbortController().signal, { source: 'chat', budgetMs: windowsReflexBudgetMs }));
+  const voice = (request: FastifyRequest, classifier: ReflexClassifier, text: string, messageId: string, origin: WindowsTurnOrigin = desktop) =>
+    startWindowsVoiceFastPath(request, classifier, text, messageId, origin, new AbortController().signal);
 
-  it('opens an explicit web address in a new internal browser tab from Chat (or in the originating unshared tab), tells PI, and never runs it again for the same message', async () => {
-    const { panel, chrome, decide, request, rows, activityEvents, offered, decision } = fixture();
-    const finish = registerChatReflex('9301');
-    const action = await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9301');
-    finish(action);
-    expect(offered[0]).toEqual([
-      { choice: 'open_web_address', arguments: { goal: 'Open https://www.youtube.com/', url: 'https://www.youtube.com/' } },
-    ]);
-    expect(action).toMatchObject({ tool: 'browser_do', outcome: 'ok',
-      result: { status: 'completed', navigated: true, acted: false, result: 'Opened https://www.youtube.com/ in the internal browser; nothing else was done.' } });
-    expect(panel.mock.calls.map(([, op]) => op.kind)).toEqual(['open', 'inspect']);
-    expect(panel.mock.calls[0]?.[1]).toMatchObject({ url: 'https://www.youtube.com/', create: true });
-    expect(decide).not.toHaveBeenCalled();
-    expect(chrome).not.toHaveBeenCalled();
-    expect(rows).toEqual([expect.objectContaining({ tool: 'browser_do', arguments: { redacted: true }, result: { redacted: true }, outcome: 'ok' })]);
-    expect(activityEvents).toContainEqual(expect.objectContaining({ type: 'tool-call-finished', toolName: 'browser_do', outcome: 'ok' }));
-    expect(reflexTurnNote(action)).toMatch(/^\[Already acted on for this message by the fast decision path.*Opened https:\/\/www\.youtube\.com\//u);
+  it('opens a named, bare or written destination from cold Chat and Voice only at its verified address, and ends the turn from the receipt', async () => {
+    const cases: Array<[text: string, url: string, name: string]> = [
+      ['Open YouTube', 'https://www.youtube.com/', 'YouTube'],
+      ['go to YouTube', 'https://www.youtube.com/', 'YouTube'],
+      ['open youtube.com', 'https://www.youtube.com/', 'YouTube'],
+      ['Could you pull up you tube for me?', 'https://www.youtube.com/', 'YouTube'],
+      ['Kan du åbne YouTube for mig?', 'https://www.youtube.com/', 'YouTube'],
+      ['Jarvis, please open the Orca website.', 'https://orca.dev/', 'Orca'],
+      ['Open https://www.youtube.com/', 'https://www.youtube.com/', 'YouTube'],
+      ['Open www.youtube.com', 'https://www.youtube.com/', 'YouTube'],
+      ['Open Orca', 'https://orca.dev/', 'Orca'],
+      ['go to orca.dev', 'https://orca.dev/', 'Orca'],
+      ['Open https://example.org/docs', 'https://example.org/docs', 'example.org'],
+    ];
+    for (const [index, [text, url, name]] of cases.entries()) {
+      for (const channel of ['chat', 'voice'] as const) {
+        const { panel, chrome, decide, request, rows, offered, decision } = fixture({ inspect: (op) => page(op.tabId, url) });
+        const messageId = `9301${index}${channel === 'chat' ? 1 : 2}`;
+        const label = `${channel}: ${text}`;
+        const reply = channel === 'chat'
+          ? (await chat(request(), decision('open_web_address'), text, messageId))?.reply
+          : (await voice(request('/voice/relay'), decision('open_web_address'), text, messageId)).reply;
+        // The verified address is the only choice: no generic browser task and no PC app may take the same words.
+        expect(offered, label).toEqual([[{ choice: 'open_web_address', arguments: { goal: `Open ${url}`, url } }]]);
+        expect(reply, label).toBe(`Opened ${name}.`);
+        expect(panel.mock.calls.map(([, op]) => op), label).toEqual([
+          { kind: 'open', tabId: expect.stringMatching(/^web-/u), url, create: true },
+          { kind: 'inspect', tabId: expect.stringMatching(/^web-/u) },
+        ]);
+        expect(decide, label).not.toHaveBeenCalled();
+        expect(chrome, label).not.toHaveBeenCalled();
+        expect(rows, label).toEqual([expect.objectContaining({ tool: 'browser_do', arguments: { redacted: true }, outcome: 'ok' })]);
+      }
+    }
 
-    // PI asking again for the same message, even with other arguments, gets the receipt; a read-only look still runs.
-    await expect(findChatReflexReplay('9301', 'browser_do', { goal: 'Open YouTube', url: 'https://www.youtube.com/' }))
+    // From an unshared originating internal browser tab, the destination opens in that tab (create: false).
+    const { panel, request, decision } = fixture();
+    const tabId = 'web-' + randomUUID();
+    const action = await chat(request(), decision('open_web_address'), 'Open YouTube', '9302', { ...desktop, surface: 'browser', tabId });
+    expect(action).toMatchObject({ reply: 'Opened YouTube.', result: { status: 'completed', tabId } });
+    expect(panel.mock.calls[0]?.[1]).toEqual({ kind: 'open', tabId, url: 'https://www.youtube.com/', create: false });
+
+    // PI never runs for these turns; if anything asks again for the same message it gets the receipt, not a second open.
+    const finish = registerChatReflex('9303');
+    const repeat = fixture();
+    finish(await chat(repeat.request(), repeat.decision('open_web_address'), 'Open YouTube', '9303'));
+    await expect(findChatReflexReplay('9303', 'browser_do', { goal: 'Open YouTube', url: 'https://www.youtube.com/watch' }))
       .resolves.toMatchObject({ outcome: 'refused', result: { fastPath: { outcome: 'ok' } } });
-    await expect(findChatReflexReplay('9301', 'browser_do', { goal: 'Open https://www.youtube.com/', url: 'https://www.youtube.com/' }))
-      .resolves.toMatchObject({ outcome: 'ok' });
-    await expect(findChatReflexReplay('9301', 'browser_do', { goal: 'What is on the page?', mode: 'observe' })).resolves.toBeNull();
-    expect(panel).toHaveBeenCalledTimes(2);
-
-    // From an unshared originating internal browser tab, a www. web address navigates that originating tab (create: false).
-    const unsharedTabId = 'web-' + randomUUID();
-    const browserAction = await chat(request(), decision('open_web_address'), 'Open www.youtube.com', '9301b',
-      { ...desktop, surface: 'browser', tabId: unsharedTabId });
-    expect(browserAction).toMatchObject({ tool: 'browser_do', outcome: 'ok', result: { status: 'completed', tabId: unsharedTabId } });
-    expect(panel.mock.calls[2]?.[1]).toMatchObject({ kind: 'open', tabId: unsharedTabId, url: 'https://www.youtube.com/', create: false });
+    expect(repeat.panel).toHaveBeenCalledTimes(2);
   });
 
-  it('opens an explicit web address from Voice in the internal browser, and leaves Chrome requests and compact widget opens to PI', async () => {
-    const { panel, chrome, decide, request, offered, decision } = fixture();
-    const note = await startWindowsVoiceFastPath(request('/voice/relay'), decision('open_web_address'),
-      'Open https://www.youtube.com/', '9302', desktop, new AbortController().signal);
-    expect(offered[0]?.map(({ choice }) => choice)).toEqual(['open_web_address']);
-    expect(panel.mock.calls.map(([, op]) => op.kind)).toEqual(['open', 'inspect']);
-    expect(chrome).not.toHaveBeenCalled();
-    expect(decide).not.toHaveBeenCalled();
-    expect(note).toMatch(/^\[Already acted on.*Opened https:\/\/www\.youtube\.com\/ in the internal browser/u);
-    await expect(findChatReflexReplay('9302', 'browser_do', { goal: 'Open YouTube', url: 'https://www.youtube.com/' }))
-      .resolves.toMatchObject({ outcome: 'refused' });
+  it('opens the destination in the tab shared with the turn, in Chat and Voice, and stops on a consent page without acting', async () => {
+    const consent = (op: WindowsBrowserRequest) => ({ tabId: op.tabId, snapshotId: randomUUID(), title: 'Before you continue to YouTube',
+      url: 'https://consent.youtube.com/m', elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }] });
+    for (const channel of ['chat', 'voice'] as const) {
+      const { panel, chrome, decide, request, offered, decision } = fixture({ inspect: consent });
+      const tabId = 'web-' + randomUUID();
+      const grant = randomUUID();
+      const origin = { ...desktop, surface: 'browser' as const, tabId };
+      const turnRequest = channel === 'chat' ? request('/chat', { id: tabId, grant }) : request('/voice/relay');
+      const reply = channel === 'chat'
+        ? (await chat(turnRequest, decision('open_web_address'), 'Open YouTube', `9304${channel}`, origin))?.reply
+        : (await voice(turnRequest, decision('open_web_address'), 'Open YouTube', `9304${channel}`, { ...origin, grant })).reply;
+      expect(offered, channel).toEqual([[{ choice: 'open_web_address', arguments: { goal: 'Open https://www.youtube.com/', url: 'https://www.youtube.com/' } }]]);
+      expect(panel.mock.calls.map(([turn, op]) => ({ grant: turn.grant, ...op })), channel).toEqual([
+        { grant, kind: 'open', tabId, url: 'https://www.youtube.com/', create: false },
+        { grant, kind: 'inspect', tabId },
+      ]);
+      expect(decide, channel).not.toHaveBeenCalled();
+      expect(chrome, channel).not.toHaveBeenCalled();
+      expect(reply, channel).toBe('Opened YouTube, but it is showing a consent page. I left it there without clicking anything.');
+      expect(turnRequest.log.warn, channel).toHaveBeenCalledWith({ reason: 'fast_path_stopped', surface: 'shared_internal_browser' }, 'browser_do.opened_unverified');
+      expect(turnRequest.log.info, channel).toHaveBeenCalledWith(
+        { surface: 'shared_internal_browser', openMs: expect.any(Number), readMs: expect.any(Number) }, 'browser_do.fast_open');
+    }
 
-    // Explicit Chrome requests and compact widget plain opens are never offered on the fast path; widget never routes a plain open to Chrome.
-    await expect(startWindowsVoiceFastPath(request('/voice/relay'), decision('open_web_address'),
-      'Open https://www.youtube.com/ in Chrome', '9302b', desktop, new AbortController().signal)).resolves.toBeUndefined();
-    expect(offered.at(-1)).toEqual([]);
-    await expect(chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9302c',
-      { ...desktop, surface: 'widget' })).resolves.toBeNull();
-    expect(offered.at(-1)).toEqual([]);
-    await expect(chat(request(), decision('open_web_address'), 'Open www.youtube.com', '9302d',
-      { ...desktop, surface: 'widget' })).resolves.toBeNull();
-    expect(offered.at(-1)).toEqual([]);
+    // An ordinary task on the shared tab keeps its generic browser choice.
+    const ordinary = fixture();
+    const tabId = 'web-' + randomUUID();
+    await chat(ordinary.request('/chat', { id: tabId, grant: randomUUID() }), ordinary.decision('main_agent'), 'Scroll down', '9305',
+      { ...desktop, surface: 'browser', tabId });
+    expect(ordinary.offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { goal: 'Scroll down' } }]);
+  });
+
+  it('offers the open only for a whole request to open one listed site, so even a mistaken Decision opens nothing else, in Chat and Voice, shared or not', async () => {
+    // Each names a listed site or an address, but asks for more, something else, or not in a plain open.
+    const ineligible = [
+      'Open YouTube and search for jazz', 'Open YouTube, then play some jazz', 'Open YouTube or Orca', 'Open youtube.com or vimeo.com',
+      "Don't open YouTube", 'Do not open YouTube', 'Never open Orca', 'Remind me to open YouTube', 'Open YouTube at 5 pm',
+      'Open YouTube tomorrow', 'Open YouTube in 10 minutes', 'Open YouTube if it is up', 'What is YouTube?', 'Is Orca down?',
+      'Tell me about Orca', 'Open YouTube?', 'Open YouTube in Chrome', 'Open YouTube in Edge', 'Open YouTube in Firefox',
+      'Open YouTube in the external browser', 'Open youtube.com/feed/subscriptions',
+      'Pause the YouTube video', 'Click the first YouTube result', 'Search YouTube for jazz', 'Sign in to Orca',
+      'Open https://www.youtube.com/ and click Sign in', 'Open https://www.youtube.com/ in Chrome', 'Open YouTube at https://vimeo.com/',
+      'Can you open https://www.youtube.com/?', "Don't open https://www.youtube.com/", 'Remind me to open https://www.youtube.com/',
+      'Open https://www.dr.dk/nyheder/indland/kæmpe-køer-på-motorvejen-efter-ulykke-ved-køge-bugt-politiet-efterlyser-vidner-til-uheldet-på-e45',
+      `Open YouTube ${'please '.repeat(30)}`, 'Open dan@example.com', 'Open https://user:pass@example.org/',
+      'Åbn YouTube og søg efter jazz', 'Åbn ikke YouTube', 'Mind mig om at åbne YouTube', 'Åbn YouTube i Chrome',
+      'Åbn YouTube klokken 17', 'Hvad er Orca?', 'Åbn Orca-appen',
+    ];
+    let index = 0;
+    for (const text of ineligible) {
+      expect(webOpenRequest(text), text).toBeUndefined();
+      for (const channel of ['chat', 'voice'] as const) {
+        for (const shared of [false, true]) {
+          const label = `${channel}${shared ? ', shared tab' : ''}: ${text}`;
+          const { panel, chrome, request, offered, mistaken } = fixture();
+          const tabId = 'web-' + randomUUID();
+          const grant = randomUUID();
+          const origin: WindowsTurnOrigin = shared ? { ...desktop, surface: 'browser', tabId } : desktop;
+          const messageId = `9306${index += 1}`;
+          const finish = registerChatReflex(messageId);
+          if (channel === 'chat') {
+            finish(await chat(request('/chat', shared ? { id: tabId, grant } : undefined), mistaken, text, messageId, origin));
+          } else {
+            await voice(request('/voice/relay'), mistaken, text, messageId, shared ? { ...origin, grant } : origin);
+          }
+          const choices = offered.at(-1)!;
+          // Checked before Decision answers: no open, and no PC app or browser task that could open the site instead.
+          expect(choices.filter(({ choice }) => choice === 'open_web_address'), label).toEqual([]);
+          expect(choices.filter(({ arguments: args }) => args.target === 'app'), label).toEqual([]);
+          // Only a shared tab keeps its page task, which acts on the page already there and has no address to open.
+          expect(choices, label).toEqual(shared ? [{ choice: expect.any(String), arguments: { goal: text.trim() } }] : []);
+          expect(panel.mock.calls.filter(([, op]) => op.kind === 'open'), label).toEqual([]);
+          expect(chrome, label).not.toHaveBeenCalled();
+        }
+      }
+    }
+
+    // A request Decision does not judge to be only the open opens nothing, however it is phrased.
+    for (const text of ['Open YouTube', 'Could you pull up you tube for me?']) {
+      const { panel, request, decision } = fixture();
+      const messageId = `9307${text.length}`;
+      const finish = registerChatReflex(messageId);
+      const action = await chat(request(), decision('open_web_address', false), text, messageId);
+      finish(action);
+      expect(action, text).toBeNull();
+      expect(panel, text).not.toHaveBeenCalled();
+      await expect(findChatReflexReplay(messageId, 'browser_do', { goal: text, url: 'https://www.youtube.com/' })).resolves.toBeNull();
+    }
+
+    const { panel, chrome, request, offered, decision } = fixture();
+    const webChoices = () => offered.at(-1)!.filter(({ choice }) => choice === 'open_web_address');
+    // A PC app keeps its own choice when no website is named, and an explicit app is an app, not the site.
+    await chat(request(), decision('main_agent'), 'Open Spotify', '9308');
+    expect(offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { target: 'app', value: 'Spotify' } }]);
+    for (const [text, value] of [['Open the Orca app', 'Orca app'], ['Open the YouTube app', 'YouTube app']]) {
+      await chat(request(), decision('main_agent'), text!, '9309');
+      expect(offered.at(-1), text).toEqual([{ choice: expect.any(String), arguments: { target: 'app', value } }]);
+    }
+    expect(namesTrustedWebDestination('Open the Orca app')).toBe(true);
+    // A site Jarvis does not know, a file name or a library name is never guessed.
+    for (const text of ['Open Vimeo', 'Open vimeo.com', 'Open report.pdf', 'Open Node.js']) {
+      await chat(request(), decision('open_web_address'), text, '9310');
+      expect(webChoices(), text).toEqual([]);
+    }
+    // No internal browser on the compact widget, another shared screen is PI's, iPhone and web keep their own route,
+    // another owner's origin is not this turn's Windows app, and an attachment or chosen picture keeps the turn for PI.
+    await chat(request(), decision('open_web_address'), 'Open YouTube', '9311', { ...desktop, surface: 'widget' });
+    expect(webChoices()).toEqual([]);
+    await chat(request('/chat', undefined, true), decision('open_web_address'), 'Open YouTube', '9312');
+    expect(webChoices()).toEqual([]);
+    await chat(request(), decision('open_web_address'), 'Open YouTube', '9313', null);
+    expect(webChoices()).toEqual([]);
+    await chat(request(), decision('open_web_address'), 'Open YouTube', '9314', { ...desktop, ownerId: 'someone-else' });
+    expect(webChoices()).toEqual([]);
+    await windowsTurn.run(desktop, () => runReflexTurn(request(), decision('open_web_address'), 'Open YouTube', '9315',
+      new AbortController().signal, { source: 'chat', budgetMs: windowsReflexBudgetMs, turnEnding: false }));
+    expect(webChoices()).toEqual([]);
+    expect(panel).not.toHaveBeenCalled();
     expect(chrome).not.toHaveBeenCalled();
+  });
+
+  it('asks Decision a self-contained whole-request question and opens only on a clear yes in its real answer', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const classifier = (wholeRequest: unknown) => createJevReflexClassifier(
+      async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev', token: 'tok' }),
+      (async (_url: unknown, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify({ answers: {
+          addressed: { type: 'noul', noul: 1 },
+          intent: { type: 'choice', choice: 'action', confidence: 1 },
+          target: { type: 'choice', choice: 'open_web_address', confidence: 1 },
+          needs_confirmation: { type: 'noul', noul: 0 },
+          ...(wholeRequest === undefined ? {} : { whole_request: wholeRequest }),
+        } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    );
+    const cases: Array<[answer: unknown, opens: boolean, reason: string]> = [
+      [{ type: 'noul', noul: 1 }, true, 'executed'],
+      [{ type: 'noul', noul: 0.9 }, true, 'executed'],
+      [{ type: 'noul', noul: 0.89 }, false, 'partial_request'],
+      [{ type: 'noul', noul: 0 }, false, 'partial_request'],
+      [undefined, false, 'invalid_answer'],
+      [{ type: 'noul', noul: '1' }, false, 'invalid_answer'],
+      [{ type: 'noul', noul: -0.1 }, false, 'invalid_answer'],
+      [{ type: 'noul', noul: 1.5 }, false, 'invalid_answer'],
+      [{ type: 'choice', choice: 'yes', confidence: 1 }, false, 'invalid_answer'],
+      ['yes', false, 'invalid_answer'],
+    ];
+    for (const [index, [answer, opens, reason]] of cases.entries()) {
+      const { panel, request } = fixture();
+      const turnRequest = request();
+      const label = JSON.stringify(answer) ?? 'missing';
+      const action = await chat(turnRequest, classifier(answer), 'Could you pull up you tube for me?', `9316${index}`);
+      expect(action?.reply, label).toBe(opens ? 'Opened YouTube.' : undefined);
+      expect(panel.mock.calls.filter(([, op]) => op.kind === 'open'), label).toHaveLength(opens ? 1 : 0);
+      expect(turnRequest.log.info, label).toHaveBeenCalledWith(expect.objectContaining({ reason }), 'reflex.decision');
+    }
+    // The question names the destination and the internal open itself, so it stands without the chosen route.
+    const question = (bodies[0]!.questions as Record<string, { type: string; instructions: string }>).whole_request!;
+    expect(question.type).toBe('noul');
+    expect(question.instructions).toContain("Is Dan's whole message only a request for Jarvis to open YouTube (https://www.youtube.com/) in the Jarvis internal browser?");
+    expect(question.instructions).toMatch(/Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it/u);
+    expect(question.instructions).not.toMatch(/route|you chose/u);
+    // Shared with this turn, the question says so; a turn with nothing that ends it is not asked at all.
+    const { request } = fixture();
+    const tabId = 'web-' + randomUUID();
+    await chat(request('/chat', { id: tabId, grant: randomUUID() }), classifier({ type: 'noul', noul: 1 }), 'Open YouTube', '93170',
+      { ...desktop, surface: 'browser', tabId });
+    expect((bodies.at(-1)!.questions as Record<string, { instructions: string }>).whole_request!.instructions)
+      .toContain('in the Jarvis internal browser, in the tab Dan shared with this turn?');
+    await chat(request('/chat', { id: tabId, grant: randomUUID() }), classifier(undefined), 'Scroll down', '93171',
+      { ...desktop, surface: 'browser', tabId });
+    expect(bodies.at(-1)!.questions).not.toHaveProperty('whole_request');
+  });
+
+  it('never reports success on a mismatched, missing, denied or refused receipt, mismatched read tab, or failed read', async () => {
+    const cases: Array<[Parameters<typeof fixture>[0], RegExp, string]> = [
+      [{ open: () => ({ tabId: 'web-' + randomUUID() }) }, /reported navigation in a different tab/u,
+        'I asked the browser to open YouTube, but it did not confirm, so I cannot tell whether it opened. I did not try again; check the browser first.'],
+      [{ open: () => undefined }, /did not confirm navigation; the page may have loaded/u,
+        'I asked the browser to open YouTube, but it did not confirm, so I cannot tell whether it opened. I did not try again; check the browser first.'],
+      [{ open: () => { throw new ToolFailure('The tab closed before answering.', { outcomeUnknown: true }); } }, /tab closed before answering/u,
+        'I asked the browser to open YouTube, but it did not confirm, so I cannot tell whether it opened. I did not try again; check the browser first.'],
+      [{ inspect: () => ({ tabId: 'web-' + randomUUID(), snapshotId: randomUUID(), title: 'Other', url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] }) },
+        /^Opened https:\/\/www\.youtube\.com\/ in the internal browser, but reading the page failed: The internal browser tab did not return a readable page/u,
+        'Opened YouTube, but I could not read the page to confirm it loaded. I did nothing else and did not try again.'],
+      [{ inspect: () => { throw new ToolFailure('The internal browser tab did not return a readable page.'); } },
+        /^Opened https:\/\/www\.youtube\.com\/ in the internal browser, but reading the page failed/u,
+        'Opened YouTube, but I could not read the page to confirm it loaded. I did nothing else and did not try again.'],
+    ];
+    for (const [receipts, message, reply] of cases) {
+      const { panel, decide, request, decision } = fixture(receipts);
+      const action = await chat(request(), decision('open_web_address'), 'Open YouTube', '9312');
+      expect(action).toMatchObject({ outcome: 'error', result: { failure: expect.stringMatching(message), outcomeUnknown: true }, reply });
+      expect(panel.mock.calls.filter(([, op]) => op.kind === 'open')).toHaveLength(1);
+      expect(decide).not.toHaveBeenCalled();
+    }
+    // An open the browser confirmed whose read then ran out of time is reported as exactly that.
+    expect(webOpenReply('YouTube', 'error', { failure: 'Opened https://www.youtube.com/ in the internal browser, then reached the 90-second time limit before later steps finished. Check the page before repeating.', outcomeUnknown: true }))
+      .toBe('Opened YouTube, but the page did not finish loading in time for me to check it. I did nothing else and did not try again.');
+    // A failure the browser reports before doing anything is said as such.
+    const failed = fixture({ open: () => { throw new ToolFailure('The internal browser pane is currently unavailable.'); } });
+    await expect(chat(failed.request(), failed.decision('open_web_address'), 'Open YouTube', '9313'))
+      .resolves.toMatchObject({ outcome: 'error', reply: 'I could not open YouTube: the browser did not accept the request.' });
+    // A refusal did nothing: PI explains it, told what happened so it does not repeat it blindly.
+    for (const reason of ['Nothing was opened.', 'Permission denied by Windows browser host.']) {
+      const refused = fixture({ open: () => { throw new ToolRefusal(reason); } });
+      const action = await chat(refused.request(), refused.decision('open_web_address'), 'Open YouTube', '9314');
+      expect(action).toMatchObject({ outcome: 'refused', result: { refused: reason } });
+      expect(action?.reply).toBeUndefined();
+      expect(windowsFastPathOutcome(action)).toEqual({ note: expect.stringMatching(/was refused.*Do not repeat the same browser work blindly/u) });
+      expect(refused.decide).not.toHaveBeenCalled();
+    }
   });
 
   it('stops after open and read on consent, sign-in, error, empty and cross-host redirect pages with honest opened_unverified and zero planner or page actions', async () => {
@@ -1792,7 +2034,7 @@ describe('opening a web address Dan wrote, through the Windows Decision fast pat
         elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }],
       }),
     });
-    const voiceNote = await startWindowsVoiceFastPath(voice.request('/voice/relay'), voice.decision('open_web_address'),
+    const voiceOutcome = await startWindowsVoiceFastPath(voice.request('/voice/relay'), voice.decision('open_web_address'),
       'Open https://www.youtube.com/', '9321', desktop, new AbortController().signal);
     expect(voice.panel.mock.calls.map(([, op]) => op.kind)).toEqual(['open', 'inspect']);
     expect(voice.decide).not.toHaveBeenCalled();
@@ -1800,85 +2042,10 @@ describe('opening a web address Dan wrote, through the Windows Decision fast pat
     expect(voice.activityEvents).toContainEqual(expect.objectContaining({
       type: 'tool-call-finished', source: 'voice', toolName: 'browser_do', outcome: 'ok', status: 'opened_unverified',
     }));
-    expect(voiceNote).toMatch(/Reached a consent page at https:\/\/consent\.youtube\.com\/m.*nothing was clicked or changed/u);
+    expect(voiceOutcome).toEqual({ reply: 'Opened YouTube, but it is showing a consent page. I left it there without clicking anything.',
+      answerNote: expect.stringMatching(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u) });
   });
 
-  it('rejects file-like words, embedded/email addresses, bare domains/names, and compound, negated, question or reminder messages without blocking PI via replay', async () => {
-    const { panel, chrome, request, offered, decision } = fixture();
-    const choices = () => offered.at(-1)!.filter(({ choice }) => choice.startsWith('open_web_address')).map(({ choice }) => choice);
-    const rejected = [
-      // Bare site names and bare domains without scheme or www.
-      'Open YouTube', 'Open youtube.com', 'Open youtube.com or vimeo.com', 'What time is it?',
-      // File-like words and 2-label www. names
-      'Open report.pdf', 'Open budget.xlsx', 'Open notes.md', 'Open Node.js',
-      'Open invoice.zip', 'Open clip.mov', 'Open .mov', 'Open www.pdf',
-      // Addresses embedded in email or other words, or with credentials
-      'Open dan@example.com', 'Open mailto:dan@example.com', 'Open foo@www.example.com',
-      'Open prefixhttps://example.org/', 'Open https://user:pass@example.org/',
-      // Compound, negated, question, reminder and Chrome-specific messages
-      'Open https://www.youtube.com/ and click Sign in',
-      'Open https://www.youtube.com/ and search for jazz',
-      'Open https://www.youtube.com/ or https://vimeo.com/',
-      "Don't open https://www.youtube.com/",
-      'Can you open https://www.youtube.com/?',
-      'Open https://www.youtube.com/?',
-      'Open https://www.youtube.com/? page',
-      'Open https://www.dr.dk/nyheder/indland/kæmpe-køer-på-motorvejen-efter-ulykke-ved-køge-bugt-politiet-efterlyser-vidner-til-uheldet-på-e45',
-      'Remind me to open https://www.youtube.com/',
-      'Open https://www.youtube.com/ in Chrome',
-    ];
-    for (const [index, text] of rejected.entries()) {
-      const messageId = `9303-${index}`;
-      const finish = registerChatReflex(messageId);
-      const action = await chat(request(), decision('open_web_address'), text, messageId);
-      finish(action);
-      expect(action, text).toBeNull();
-      expect(choices(), text).toEqual([]);
-      // Because nothing ran on the fast path, #2554 replay never blocks PI from handling the full request.
-      await expect(findChatReflexReplay(messageId, 'browser_do', { goal: text, url: 'https://www.youtube.com/' })).resolves.toBeNull();
-    }
-    // iPhone and web turns keep the old Chrome path; another owner's origin is not this turn's Windows app.
-    await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9304', null);
-    expect(offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { goal: 'Open https://www.youtube.com/' } }]);
-    await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9305', { ...desktop, ownerId: 'someone-else' });
-    expect(choices()).toEqual([]);
-    // A shared tab keeps the #2554 shared-tab route: no new tab is opened beside it.
-    const tabId = 'web-' + randomUUID();
-    await startWindowsVoiceFastPath(request('/voice/relay'), decision('main_agent'), 'Open https://www.youtube.com/', '9306',
-      { ...desktop, surface: 'browser', tabId, grant: randomUUID() }, new AbortController().signal);
-    expect(offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { goal: 'Open https://www.youtube.com/' } }]);
-    await chat(request('/chat', { id: tabId, grant: randomUUID() }), decision('main_agent'), 'Open https://www.youtube.com/', '9307',
-      { ...desktop, surface: 'browser', tabId });
-    expect(choices()).toEqual([]);
-    expect(panel).not.toHaveBeenCalled();
-    expect(chrome).not.toHaveBeenCalled();
-  });
-
-  it('never reports success on a mismatched, missing, denied or refused receipt, mismatched read tab, or failed read', async () => {
-    const cases: Array<[Parameters<typeof fixture>[0], RegExp]> = [
-      [{ open: () => ({ tabId: 'web-' + randomUUID() }) }, /reported navigation in a different tab/u],
-      [{ open: () => undefined }, /did not confirm navigation; the page may have loaded/u],
-      [{ open: () => { throw new ToolFailure('The tab closed before answering.', { outcomeUnknown: true }); } }, /tab closed before answering/u],
-      [{ inspect: () => ({ tabId: 'web-' + randomUUID(), snapshotId: randomUUID(), title: 'Other', url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] }) },
-        /^Opened https:\/\/www\.youtube\.com\/ in the internal browser, but reading the page failed: The internal browser tab did not return a readable page/u],
-      [{ inspect: () => { throw new ToolFailure('The internal browser tab did not return a readable page.'); } },
-        /^Opened https:\/\/www\.youtube\.com\/ in the internal browser, but reading the page failed/u],
-    ];
-    for (const [receipts, message] of cases) {
-      const { decide, request, decision } = fixture(receipts);
-      const action = await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', '9309');
-      expect(action).toMatchObject({ outcome: 'error', result: { failure: expect.stringMatching(message), outcomeUnknown: true } });
-      expect(reflexTurnNote(action)).toMatch(/If the outcome is not confirmed, say so and check before retrying/u);
-      expect(decide).not.toHaveBeenCalled();
-    }
-    for (const reason of ['Nothing was opened.', 'Permission denied by Windows browser host.']) {
-      const refused = fixture({ open: () => { throw new ToolRefusal(reason); } });
-      const action = await chat(refused.request(), refused.decision('open_web_address'), 'Open https://www.youtube.com/', '9310');
-      expect(action).toMatchObject({ outcome: 'refused', result: { refused: reason } });
-      expect(reflexTurnNote(action)).toMatch(/was refused.*Do not repeat the same browser work blindly/u);
-      expect(refused.decide).not.toHaveBeenCalled();
-    }
-  });
 
   it('stops intrinsically after open and read on any unshared Windows fast-path call even when the goal fails isNavigationOnlyGoal, while preserving shared-tab and PI calls', async () => {
     const encodedDrUrl = new URL('https://www.dr.dk/nyheder/indland/kæmpe-køer-på-motorvejen-efter-ulykke-ved-køge-bugt-politiet-efterlyser-vidner-til-uheldet-på-e45').href;
@@ -1926,6 +2093,16 @@ describe('opening a web address Dan wrote, through the Windows Decision fast pat
         { goal: 'Click Home on the shared page' }, sharedReq, new AbortController().signal)));
     expect(shared.decide).toHaveBeenCalledTimes(1);
 
+    // A fast-path call that opens an address in the shared tab stops after open and read as well, whatever its goal.
+    const sharedOpen = fixture({ inspect: (op) => page(op.tabId, 'https://other.example/landing') });
+    const sharedOpenReq = sharedOpen.request('/chat', { id: sharedTabId, grant: sharedGrant });
+    await expect(windowsTurn.run({ ...desktop, surface: 'browser', tabId: sharedTabId }, () =>
+      runFastPathToolCall(sharedOpenReq, () => sharedOpenReq.server.jarvisTools.get('browser_do')!.execute(
+        { goal: 'Open https://www.youtube.com/ and click Sign in', url: 'https://www.youtube.com/' }, sharedOpenReq, new AbortController().signal))))
+      .resolves.toMatchObject({ status: 'unverified', acted: false, navigated: true });
+    expect(sharedOpen.panel.mock.calls.map(([, op]) => op.kind)).toEqual(['open', 'inspect']);
+    expect(sharedOpen.decide).not.toHaveBeenCalled();
+
     // Standard PI (non-fast-path) calls on an unshared Windows tab still run the planner when the goal is not navigation-only.
     const pi = fixture();
     const piReq = pi.request();
@@ -1933,5 +2110,215 @@ describe('opening a web address Dan wrote, through the Windows Decision fast pat
     await windowsTurn.run(desktop, () =>
       piBrowserDo.execute({ goal: 'Open https://www.youtube.com/ and click Home', url: 'https://www.youtube.com/' }, piReq, new AbortController().signal));
     expect(pi.decide).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('the real Windows Chat turn for a web destination', () => {
+  const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+  const apps: Array<ReturnType<typeof buildApp>> = [];
+  let chatSessions = 0;
+  afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
+
+  /**
+   * Chat turns through the real route, reflex, browser_do and workspace broker. Only Decision, PI and the Windows app are
+   * stand-ins: the app answers each browser frame with a receipt, as the real client does over its receipt route. With
+   * `holdOpen` the open's receipt waits for `releaseOpen`, so a test can steer while the fast path runs.
+   */
+  async function windowsChatApp(options: { wholeRequest?: boolean; holdOpen?: boolean } = {}) {
+    const owner = config.auth.ownerObjectId;
+    const order: string[] = [];
+    const logs: Array<Record<string, unknown>> = [];
+    const messages: Array<{ id: string; sessionId: string; role: string; text: string; replyToTurnId?: string }> = [];
+    const store = {
+      getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+      addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
+        const message = { id: String(messages.length + 1), sessionId: input.sessionId, role: input.role, text: input.text,
+          model: input.model, at: new Date(), ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}) };
+        messages.push(message);
+        return message;
+      },
+      getDanMessagesAfter: async () => [],
+      readRecentUserMessages: async () => [],
+    } as unknown as ConversationStore;
+    const piInputs: ConversationAgentInput[] = [];
+    const piAgent: ConversationAgent = { async *stream(input) { order.push('pi'); piInputs.push(input); yield 'PI answered.'; } };
+    const reflexClassifier: ReflexClassifier = {
+      classify: async (_text, targets) => {
+        order.push('decision');
+        return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: options.wholeRequest ?? true,
+          target: targets.find(({ choice }) => choice === 'open_web_address') ?? null };
+      },
+    };
+    const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
+    const browserAgent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
+    const rows: unknown[] = [];
+    const logger = createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        for (const line of chunk.toString().split('\n').filter(Boolean)) logs.push(JSON.parse(line) as Record<string, unknown>);
+        done();
+      },
+    }));
+    const app = buildApp(config, logger, {
+      modules: [createConversationModule(), createBrowserAgentModule(browserAgent)],
+      auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      conversationStore: store, piAgent, reflexClassifier,
+      toolCallStore: { record: async (row: unknown) => { rows.push(row); } } as unknown as ToolCallStore,
+    });
+    apps.push(app);
+    const broker = app.workspaceCommands;
+    const lease = randomUUID();
+    const tabId = 'web-' + randomUUID();
+    const grant = randomUUID();
+    // The app applies each workspace command (the browser progress view) and acknowledges it, as the real client does.
+    const connection: { sessionId: string } = broker.connect(owner, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        setImmediate(() => broker.acknowledge(owner, connection.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, lease);
+    broker.updateSnapshot(owner, connection.sessionId, {
+      device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Start' }], contextPanelOpen: false,
+    } as WorkspaceSnapshot, lease);
+    const frames: WindowsBrowserFrame[] = [];
+    let releaseOpen = () => {};
+    const openReleased = options.holdOpen ? new Promise<void>((resolve) => { releaseOpen = resolve; }) : Promise.resolve();
+    broker.windowsBrowser.connect(owner, connection.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      frames.push(frame);
+      order.push(frame.kind);
+      void (frame.kind === 'open' ? openReleased : Promise.resolve()).then(() => setImmediate(() =>
+        broker.windowsBrowser.receipt(owner, connection.sessionId, frame.id, frame.tabId, true,
+          frame.kind === 'open' ? { tabId: frame.tabId } : { tabId: frame.tabId, snapshotId: randomUUID(), title: 'YouTube',
+            url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] })));
+      return true;
+    });
+    const headers = { authorization: 'Bearer a.b.c', 'content-type': 'application/json' };
+    // Each app gets its own Chat session, as real sessions are distinct.
+    const session = String(700 + (chatSessions += 1));
+    const turn = async (text: string, turnOptions: { shared?: boolean; sessionId?: string; extra?: Record<string, unknown> } = {}) => {
+      const response = await app.inject({
+        method: 'POST', url: `/conversation/sessions/${turnOptions.sessionId ?? session}/turns`, headers,
+        payload: {
+          text,
+          windowsOrigin: turnOptions.shared
+            ? { sessionId: connection.sessionId, surface: 'browser', tabId }
+            : { sessionId: connection.sessionId, surface: 'desktop' },
+          ...(turnOptions.shared ? { sharedScreenContext: { screenDescription: 'The owner shared the tab.', windowsTab: { id: tabId, grant } } } : {}),
+          ...turnOptions.extra,
+        },
+      });
+      return response.body.split('\n\n').filter(Boolean).map((frame) => ({
+        name: /^event: (.*)$/mu.exec(frame)![1]!, data: JSON.parse(/^data: (.*)$/mu.exec(frame)![1]!) as Record<string, unknown>,
+      }));
+    };
+    const steer = (text: string) => app.inject({ method: 'POST', url: `/conversation/sessions/${session}/steer`, headers, payload: { text } });
+    return { turn, steer, releaseOpen: () => releaseOpen(), messages, order, frames, piInputs, rows, logs, decide, tabId, grant };
+  }
+
+  async function windowsChat(text: string, options: { shared: boolean; wholeRequest: boolean }) {
+    const chat = await windowsChatApp({ wholeRequest: options.wholeRequest });
+    return { ...chat, events: await chat.turn(text, { shared: options.shared }) };
+  }
+
+  it('opens YouTube and ends the turn from the receipt without starting PI, with and without a shared tab', async () => {
+    for (const shared of [false, true]) {
+      const turn = await windowsChat('Open YouTube', { shared, wholeRequest: true });
+      const label = shared ? 'shared tab' : 'no shared tab';
+      // Decision, then the native open and its read; PI never starts and nothing acts on the page.
+      expect(turn.order, label).toEqual(['decision', 'open', 'inspect']);
+      expect(turn.piInputs, label).toEqual([]);
+      expect(turn.decide, label).not.toHaveBeenCalled();
+      expect(turn.frames.map(({ kind, tabId, ...rest }) => ({ kind, tabId,
+        ...('url' in rest ? { url: rest.url, create: rest.create } : {}), grant: rest.grant })), label).toEqual([
+        { kind: 'open', tabId: shared ? turn.tabId : expect.stringMatching(/^web-/u), url: 'https://www.youtube.com/', create: !shared,
+          grant: shared ? turn.grant : undefined },
+        { kind: 'inspect', tabId: shared ? turn.tabId : turn.frames[0]!.tabId, grant: shared ? turn.grant : undefined },
+      ]);
+      expect(turn.rows, label).toHaveLength(1);
+      // The reply is streamed, stored as the answer to Dan's message and finishes the turn.
+      expect(turn.events.filter(({ name }) => name !== 'tool_activity').map(({ name }) => name), label).toEqual(['user', 'delta', 'done']);
+      expect(turn.events.find(({ name }) => name === 'delta')?.data, label).toEqual({ text: 'Opened YouTube.' });
+      expect(turn.messages.map(({ role, text, replyToTurnId }) => ({ role, text, replyToTurnId })), label).toEqual([
+        { role: 'dan', text: 'Open YouTube', replyToTurnId: undefined },
+        { role: 'jarvis', text: 'Opened YouTube.', replyToTurnId: '1' },
+      ]);
+      // Content-free timings: the decision, the native open and read, the action and the whole turn, separately. The
+      // decision log says only that a reply was ready; the turn's own log says it ended with it.
+      const decision = turn.logs.find(({ msg }) => msg === 'reflex.decision');
+      expect(decision, label).toMatchObject({ source: 'chat', executed: true, replyReady: true,
+        decisionMs: expect.any(Number), actionMs: expect.any(Number) });
+      expect(decision, label).not.toHaveProperty('completedTurn');
+      expect(turn.logs.filter(({ msg }) => msg === 'chat.fast_path_turn'), label).toEqual([
+        expect.objectContaining({ channel: 'chat', outcome: 'ok', totalMs: expect.any(Number) })]);
+      expect(turn.logs.find(({ msg }) => msg === 'browser_do.fast_open'), label).toMatchObject({
+        surface: shared ? 'shared_internal_browser' : 'internal_browser', openMs: expect.any(Number), readMs: expect.any(Number) });
+      for (const phase of ['reflex_targets', 'jev', 'reflex_action', 'turn_complete']) {
+        expect(turn.logs.some((entry) => entry.msg === 'chat.latency' && entry.phase === phase), `${label}: ${phase}`).toBe(true);
+      }
+      expect(JSON.stringify(turn.logs).toLowerCase(), label).not.toContain('youtube');
+    }
+  });
+
+  it('leaves a request that is more than the open to PI, which runs once and opens nothing first', async () => {
+    const turn = await windowsChat('Open YouTube and search for jazz', { shared: false, wholeRequest: true });
+    expect(turn.order).toEqual(['decision', 'pi']);
+    expect(turn.frames).toEqual([]);
+    expect(turn.piInputs).toHaveLength(1);
+    expect(turn.piInputs[0]?.fastPathNote).toBeUndefined();
+    expect(turn.messages.at(-1)?.text).toBe('PI answered.');
+    expect(turn.logs.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ executed: false, reason: 'no_target' });
+    // Offered, but Decision does not call it the whole request: still nothing opens.
+    const declined = await windowsChat('Could you pull up you tube for me?', { shared: false, wholeRequest: false });
+    expect(declined.order).toEqual(['decision', 'pi']);
+    expect(declined.frames).toEqual([]);
+    expect(declined.logs.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ executed: false, reason: 'partial_request' });
+  });
+
+  it('leaves a turn with a picture Dan chose to PI whole, without opening anything', async () => {
+    const chat = await windowsChatApp();
+    await chat.turn('Open YouTube', { extra: { screenContext: 'A shared picture of a playlist.' } });
+    expect(chat.order).toEqual(['decision', 'pi']);
+    expect(chat.frames).toEqual([]);
+    expect(chat.piInputs).toHaveLength(1);
+  });
+
+  it('hands the turn to PI with the receipt when Dan steers while the open runs, and logs that it did not end the turn', async () => {
+    const chat = await windowsChatApp({ holdOpen: true });
+    const pending = chat.turn('Open YouTube');
+    await vi.waitFor(() => expect(chat.frames).toHaveLength(1));
+    expect((await chat.steer('and search for jazz')).statusCode).toBe(202);
+    chat.releaseOpen();
+    await pending;
+    // The open ran once; PI then answers the first message told what was done, and the added message after it.
+    expect(chat.order).toEqual(['decision', 'open', 'inspect', 'pi', 'pi']);
+    expect(chat.frames.filter(({ kind }) => kind === 'open')).toHaveLength(1);
+    expect(chat.piInputs.map(({ text }) => text)).toEqual(['Open YouTube', 'and search for jazz']);
+    expect(chat.piInputs[0]?.fastPathNote).toMatch(/^\[Already acted on for this message by the fast decision path.*Opened https:\/\/www\.youtube\.com\//u);
+    expect(chat.messages.some(({ text }) => text === 'Opened YouTube.')).toBe(false);
+    expect(chat.logs.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ executed: true, replyReady: true });
+    expect(chat.logs.filter(({ msg }) => msg === 'chat.fast_path_turn')).toEqual([
+      expect.objectContaining({ channel: 'chat', outcome: 'superseded', totalMs: expect.any(Number) })]);
+  });
+
+  it('tells the next PI turn of the same session, once, what a turn PI never saw opened', async () => {
+    const chat = await windowsChatApp();
+    await chat.turn('Open YouTube');
+    const openedTab = chat.frames[0]!.tabId;
+    // Another session never hears of it.
+    await chat.turn('Search for jazz there', { sessionId: '999' });
+    await chat.turn('Search for jazz there');
+    await chat.turn('Close it');
+    expect(chat.order).toEqual(['decision', 'open', 'inspect', 'decision', 'pi', 'decision', 'pi', 'decision', 'pi']);
+    expect(chat.piInputs.map(({ text }) => text)).toEqual(['Search for jazz there', 'Search for jazz there', 'Close it']);
+    expect(chat.piInputs[0]?.fastPathNote).toBeUndefined();
+    expect(chat.piInputs[1]?.fastPathNote).toMatch(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u);
+    expect(chat.piInputs[1]?.fastPathNote).toContain('Opened https://www.youtube.com/');
+    expect(chat.piInputs[1]?.fastPathNote).toContain(`The page is in internal browser tab ${openedTab}.`);
+    expect(chat.piInputs[1]?.fastPathNote).toContain('Jarvis told Dan: "Opened YouTube."');
+    expect(chat.piInputs[2]?.fastPathNote).toBeUndefined();
+    // History is untouched: one stored reply for the open, and PI's answers.
+    expect(chat.messages.filter(({ role }) => role === 'jarvis').map(({ text }) => text))
+      .toEqual(['Opened YouTube.', 'PI answered.', 'PI answered.', 'PI answered.']);
+    expect(JSON.stringify(chat.logs).toLowerCase()).not.toContain('youtube');
   });
 });

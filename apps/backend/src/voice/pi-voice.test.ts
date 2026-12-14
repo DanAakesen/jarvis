@@ -50,17 +50,21 @@ describe('PI voice turns', () => {
     expect(JSON.stringify(inputs)).not.toContain(grant);
     expect(windowsOriginForMessage('owner', turn.messageId)).toBeUndefined();
   });
-  it('starts PI only after the Windows fast path settles and tells it what was already done, so nothing opens twice', async () => {
+  it('speaks the Windows fast path answer without starting PI, and otherwise tells PI what was already done', async () => {
     const inputs: ConversationAgentInput[] = [];
-    let settle!: (note: string | undefined) => void;
-    const fastPath = new Promise<string | undefined>((resolve) => { settle = resolve; });
-    const { turns, settled } = setup({ async *stream(input) { inputs.push(input); yield 'Opened it.'; } });
-    turns.start({ ...turn, fastPath });
+    const { turns, spoken, logs, busy, settled } = setup({ async *stream(input) { inputs.push(input); yield 'PI answered.'; } });
+    turns.start({ ...turn, delegationId: 'delegate-1', fastPath: { reply: 'Opened YouTube.' } });
     await settled();
     expect(inputs).toEqual([]);
-    settle('[Already acted on for this message by the fast decision path, before this turn: done.]');
+    expect(spoken).toEqual(['Opened YouTube.']);
+    expect(logs).toEqual([{ reqId: expect.any(String), engine: 'fast_path', outcome: 'ok', transcriptToFirstTextMs: 100, transcriptToDoneMs: 100, acknowledged: false }]);
+    expect(busy).toEqual([true, false]);
+
+    turns.start({ ...turn, fastPath: { note: '[Already acted on for this message by the fast decision path, before this turn: done.]' } });
     await settled();
+    expect(inputs).toHaveLength(1);
     expect(inputs[0]).toMatchObject({ fastPathNote: expect.stringContaining('Already acted on') });
+    expect(logs[1]).toMatchObject({ engine: 'pi', outcome: 'ok' });
   });
   it('sends the utterance to the PI agent as a voice turn and speaks its answer', async () => {
     const inputs: ConversationAgentInput[] = [];
@@ -77,7 +81,7 @@ describe('PI voice turns', () => {
     expect(inputs[0]!.deadlineAt).toBeGreaterThanOrEqual(before + PI_VOICE_TURN_DEADLINE_MS);
     expect(inputs[0]!.deadlineAt).toBeLessThanOrEqual(after + PI_VOICE_TURN_DEADLINE_MS);
     expect(spoken).toEqual(['Two meetings today.']);
-    expect(logs).toEqual([{ reqId: inputs[0]!.requestId, outcome: 'ok', transcriptToFirstTextMs: 100, transcriptToDoneMs: 100, acknowledged: false }]);
+    expect(logs).toEqual([{ reqId: inputs[0]!.requestId, engine: 'pi', outcome: 'ok', transcriptToFirstTextMs: 100, transcriptToDoneMs: 100, acknowledged: false }]);
     expect(busy).toEqual([true, false]);
   });
 

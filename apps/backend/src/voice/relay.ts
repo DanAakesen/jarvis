@@ -13,7 +13,7 @@ import { createVoiceCredentialCache } from './credential-cache.js';
 import { createSessionLimits, SESSION_LIMIT_CHECK_MS, type SessionEndReason } from './session-limits.js';
 import { createVoiceStatusAnnouncer } from './status-updates.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
-import { startWindowsVoiceFastPath } from '../core/reflex.js';
+import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer } from '../core/reflex.js';
 import {
   commentaryParts, dataSize, FOUNDRY_VOICE_SCOPE, GPT_LIVE_DEPLOYMENT, isCompatibleLiveSessionFormat,
   endLateVoiceSession, LiveVoiceUsageTracker, parseVoiceEvent,
@@ -540,6 +540,8 @@ function registerVoiceRoute(
 
     const piTurns = createPiVoiceTurns({
       agent: piAgent,
+      // The relay's clock stamps each turn's start, so the turn's timings must be read from the same clock.
+      now: () => clock.now(),
       signal: controller.signal,
       speak: (text, delegationId) => sendCommentary(text, delegationId ?? null),
       // A side message: sent as it happens, never waited on, and nothing in the audio path waits for it.
@@ -558,6 +560,11 @@ function registerVoiceRoute(
         if (!active) statusAnnouncer?.flush();
       },
       log: (turn) => {
+        if (turn.engine === 'fast_path') {
+          // PI did not run, so this is no evidence about it either way.
+          log.info({ ...turn, channel: 'voice' }, 'voice.fast_path_turn');
+          return;
+        }
         log.info({ ...turn, channel: 'voice' }, 'voice.pi_turn');
         app.systemStatusReader.recordEvidence('foundry.voice', {
           status: turn.outcome === 'ok' ? 'ok'
@@ -756,19 +763,43 @@ function registerVoiceRoute(
       }, 'voice.pi_turn_started');
       const captureSignal = AbortSignal.any([signal, controller.signal]);
       if (group.windowsOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
-      // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up.
-      const fastPath = group.windowsOrigin && app.reflexClassifier
+      // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up. A turn it answers is
+      // timed from here, so its log covers Decision, the open and the read rather than only the handover to speech.
+      const fastPathStartedAt = clock.now();
+      const fastPathRun = group.windowsOrigin && app.reflexClassifier
         ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, group.windowsOrigin, captureSignal)
         : undefined;
       const iphoneCapture = !group.windowsOrigin && iphoneVision
         ? await iphoneVision.capture(group.id, turnText, captureSignal)
         : undefined;
-      const visualContext = group.windowsOrigin
-        ? await windowsVision.capture(sendClient, captureSignal, turnText)
-        : iphoneCapture?.context;
+      // A turn the fast path answers needs no frame: its capture is abandoned rather than waited for.
+      const windowsCaptureController = new AbortController();
+      const windowsCapture = group.windowsOrigin
+        ? windowsVision.capture(sendClient, AbortSignal.any([captureSignal, windowsCaptureController.signal]), turnText)
+        : undefined;
+      const fastPath = fastPathRun ? await fastPathRun : undefined;
+      if (fastPath?.reply) windowsCaptureController.abort();
+      const visualContext = fastPath?.reply ? undefined
+        : group.windowsOrigin ? await windowsCapture : iphoneCapture?.context;
       if (signal.aborted || controller.signal.aborted || !termination.isActive ||
-          pendingDelegationGroup !== group) return;
+          pendingDelegationGroup !== group) {
+        // The fast path's reply was ready but is never spoken: the call ended or Dan's newer turn took over.
+        if (fastPath?.reply) {
+          log.info({ channel: 'voice', outcome: pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
+            termination.isActive ? 'superseded' : 'cancelled', transcriptToDoneMs: Math.round(clock.now() - fastPathStartedAt) },
+          'voice.fast_path_turn');
+        }
+        return;
+      }
       iphoneCapture?.commit();
+      const owner = request.principal!.objectId;
+      // A turn the fast path answered just before this one in the session never reached PI; PI hears it once now.
+      const earlierAnswer = fastPath?.reply ? undefined : takeFastPathAnswer(owner, 'voice', message.sessionId);
+      const turnFastPath = earlierAnswer
+        ? { ...fastPath, note: fastPath?.note ? `${earlierAnswer}
+${fastPath.note}` : earlierAnswer }
+        : fastPath;
+      if (fastPath?.reply) rememberFastPathAnswer(owner, 'voice', message.sessionId, fastPath.answerNote);
       piTurns.start({
         ...(visualContext ? {visualContext} : {}),
         text: turnText,
@@ -777,9 +808,9 @@ function registerVoiceRoute(
         delegationId,
         ...(group.carPlay ? { voiceSurface: 'carplay' as const } : {}),
         ...(group.windowsOrigin ? { windowsOrigin: group.windowsOrigin } : {}),
-        ...(fastPath ? { fastPath } : {}),
+        ...(turnFastPath ? { fastPath: turnFastPath } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
-        startedAt: clock.now(),
+        startedAt: fastPath?.reply ? fastPathStartedAt : clock.now(),
       });
     };
 
