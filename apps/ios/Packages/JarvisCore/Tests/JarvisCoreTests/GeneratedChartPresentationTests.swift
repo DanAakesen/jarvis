@@ -100,4 +100,110 @@ final class GeneratedChartPresentationTests: XCTestCase {
             return XCTFail("Non-temperature hourly line chart must stay general")
         }
     }
+
+    func testLeadingTemperatureGutterAndNonFiniteInputsGuardXAxisTicks() {
+        let coldPoints = (0..<24).map { hour in
+            let label = String(format: "%02d:00", hour)
+            let temp = hour == 2 ? -12.0 : (hour == 14 ? 4.0 : Double(hour % 6) - 6.0)
+            return GeneratedChartPoint(x: .string(label), y: temp)
+        }
+        let warmPoints = (0..<24).map { hour in
+            let label = String(format: "%02d:00", hour)
+            return GeneratedChartPoint(x: .string(label), y: Double(hour % 5) + 4.0)
+        }
+        guard case .hourlyTemperature(let coldChart) = GeneratedChartPresentation.make(
+            data: GeneratedChartData(kind: .line, series: [GeneratedChartSeries(name: "Temperature (°C)", points: coldPoints)])
+        ),
+        case .hourlyTemperature(let warmChart) = GeneratedChartPresentation.make(
+            data: GeneratedChartData(kind: .line, series: [GeneratedChartSeries(name: "Temperature (°C)", points: warmPoints)])
+        ) else {
+            return XCTFail("Expected hourly temperature charts")
+        }
+
+        let enUS = Locale(identifier: "en_US")
+        let coldGutterStd = coldChart.estimatedLeadingAxisWidth(scaledMicroFontSize: 12, locale: enUS)
+        let warmGutterStd = warmChart.estimatedLeadingAxisWidth(scaledMicroFontSize: 12, locale: enUS)
+        XCTAssertGreaterThan(coldGutterStd, warmGutterStd, "Negative multi-digit ticks (-12°C) need a wider leading gutter")
+
+        // On 393 pt iPhone Pro (~325 pt chart width) at AccessibilityL, subtracting the leading negative-temperature
+        // gutter reduces the usable plot width and thins x-axis ticks before labels can collide.
+        let coldGutterAXL = coldChart.estimatedLeadingAxisWidth(scaledMicroFontSize: 21, locale: enUS)
+        XCTAssertGreaterThan(coldGutterAXL, coldGutterStd)
+        let ticksWithGutter = coldChart.xTickIndices(
+            availableWidth: 325,
+            scaledLabelWidth: 100,
+            baseLabelWidth: 58,
+            leadingAxisWidth: coldGutterAXL
+        )
+        let ticksWithoutGutter = coldChart.xTickIndices(
+            availableWidth: 325,
+            scaledLabelWidth: 100,
+            baseLabelWidth: 58,
+            leadingAxisWidth: 0
+        )
+        XCTAssertLessThanOrEqual(ticksWithGutter.count, ticksWithoutGutter.count)
+        XCTAssertEqual(ticksWithGutter.first, 0)
+        XCTAssertEqual(ticksWithGutter.last, 23)
+
+        // Non-finite, non-positive and overflowing inputs must never trap on Int conversion.
+        let edgeWidths: [Double] = [.nan, .infinity, -.infinity, -200, 0, 1e300]
+        for width in edgeWidths {
+            let ticks = coldChart.xTickIndices(
+                availableWidth: width,
+                scaledLabelWidth: width,
+                baseLabelWidth: width,
+                leadingAxisWidth: width
+            )
+            XCTAssertGreaterThanOrEqual(ticks.count, 2)
+            XCTAssertEqual(ticks.first, 0)
+            XCTAssertEqual(ticks.last, 23)
+        }
+    }
+
+    func testPlotHeightScalingAndYAxisTickThinningPreventVerticalAxisCollisions() {
+        // Standard 12 pt micro labels preserve baseHeight unchanged (no Chat/Voice regression).
+        XCTAssertEqual(
+            GeneratedHourlyTemperatureChart.plotHeight(baseHeight: 168, scaledMicroFontSize: 12),
+            168,
+            accuracy: 0.001
+        )
+        // AccessibilityL (24 pt micro) and AX5 (36 pt micro) grow chart height modestly within cap.
+        let axlHeight = GeneratedHourlyTemperatureChart.plotHeight(baseHeight: 168, scaledMicroFontSize: 24)
+        let ax5Height = GeneratedHourlyTemperatureChart.plotHeight(baseHeight: 168, scaledMicroFontSize: 36)
+        XCTAssertGreaterThan(axlHeight, 168)
+        XCTAssertLessThanOrEqual(ax5Height, 168 + 24)
+        XCTAssertEqual(
+            GeneratedHourlyTemperatureChart.plotHeight(baseHeight: 168, scaledMicroFontSize: .nan),
+            168,
+            accuracy: 0.001
+        )
+
+        // Dense 6-tick axis keeps all ticks at standard size and thins with guaranteed clearance at AccessibilityL/AX5.
+        let axis = GeneratedChartYAxis.compute(values: [-4, -2, 0, 2, 4, 6], includeZero: false)
+        XCTAssertGreaterThanOrEqual(axis.ticks.count, 5)
+        let standardTicks = axis.fittedTicks(availableHeight: 168, scaledMicroFontSize: 12)
+        XCTAssertEqual(standardTicks, axis.ticks)
+
+        for (height, micro) in [(axlHeight, 23.0), (ax5Height, 32.0), (140.0, 26.0)] {
+            let fitted = axis.fittedTicks(availableHeight: height, scaledMicroFontSize: micro, minimumGap: 4)
+            XCTAssertGreaterThanOrEqual(fitted.count, 2)
+            XCTAssertEqual(fitted.first, axis.ticks.first)
+            XCTAssertEqual(fitted.last, axis.ticks.last)
+            let labelHeight = ceil(micro * 1.3)
+            let usableVertical = max(0, height - labelHeight - 10)
+            let span = (axis.ticks.last ?? 1) - (axis.ticks.first ?? 0)
+            for pair in zip(fitted, fitted.dropFirst()) {
+                let pixelGap = ((pair.1 - pair.0) / span) * usableVertical
+                XCTAssertGreaterThanOrEqual(
+                    pixelGap + 0.001,
+                    labelHeight + 4,
+                    "Adjacent y-axis ticks \(pair.0) and \(pair.1) must not collide at micro=\(micro)"
+                )
+            }
+        }
+
+        // Non-finite / overflow inputs on fittedTicks must never trap.
+        XCTAssertEqual(axis.fittedTicks(availableHeight: .nan, scaledMicroFontSize: 20), [axis.ticks.first!, axis.ticks.last!])
+        XCTAssertEqual(axis.fittedTicks(availableHeight: 1e300, scaledMicroFontSize: 1e-300), axis.ticks)
+    }
 }

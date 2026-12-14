@@ -10,6 +10,8 @@ struct VoiceCaptionsView: View {
     /// When a Voice window is visible, earlier captions recede to at most one short previous line by default while
     /// keeping earlier history expandable on tap. With no window open, full scrollable captions stay visible.
     var isCompactForWindow = false
+    /// Dynamic Type–scaled minimum height reserved for compact captions beneath a Voice window.
+    var compactMinHeight: CGFloat = VoiceDesign.captionsCompactMinHeight
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -49,11 +51,13 @@ struct VoiceCaptionsView: View {
             }
         }
         // Keep the bottom separation from the floating Voice control row inside the reserved caption height budget
-        // so large-text compact mode stays within `captionsCompactMinHeight`.
+        // so large-text compact mode stays within `compactMinHeight`.
         .padding(.bottom, VoiceDesign.columnGap)
         .frame(maxWidth: .infinity)
         .frame(
-            minHeight: isCompactForWindow ? VoiceDesign.captionsCompactMinHeight : VoiceDesign.captionsHeight,
+            minHeight: isCompactForWindow
+                ? max(VoiceDesign.captionsCompactMinHeight, compactMinHeight)
+                : VoiceDesign.captionsHeight,
             maxHeight: .infinity
         )
         .jarvisMotion(.fast, value: showsEarlierHistory)

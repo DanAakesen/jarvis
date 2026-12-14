@@ -87,6 +87,43 @@ public struct GeneratedChartYAxis: Equatable, Sendable {
         let upper = max(tickMax, maximum) + topHeadroom
         return .init(range: lower...upper, ticks: ticks, step: step)
     }
+
+    /// Returns a thinned subset of `ticks` whose vertical spacing inside `availableHeight` keeps at least
+    /// `minimumGap` points between adjacent labels at `scaledMicroFontSize`, preserving the lowest and highest ticks.
+    public func fittedTicks(
+        availableHeight: Double,
+        scaledMicroFontSize: Double,
+        minimumGap: Double = 4
+    ) -> [Double] {
+        guard ticks.count > 2 else { return ticks }
+        guard availableHeight.isFinite, availableHeight > 0,
+              scaledMicroFontSize.isFinite, scaledMicroFontSize > 0 else {
+            return [ticks[0], ticks[ticks.count - 1]]
+        }
+        let safeGap = minimumGap.isFinite && minimumGap >= 0 ? minimumGap : 4
+        let labelHeight = ceil(scaledMicroFontSize * 1.3)
+        // Reserve bottom x-axis label height and top headroom out of the chart height before budgeting y-axis ticks.
+        let usableVertical = max(0, availableHeight - labelHeight - 10)
+        let slot = labelHeight + safeGap
+        guard usableVertical > 0, slot.isFinite, slot > 0 else {
+            return [ticks[0], ticks[ticks.count - 1]]
+        }
+        let stepPixels = usableVertical / Double(ticks.count - 1)
+        let rawRatio = stepPixels > 0 ? ceil(slot / stepPixels) : Double(ticks.count)
+        let boundedStep = min(max(rawRatio.isFinite ? rawRatio : Double(ticks.count), 1), Double(ticks.count))
+        let minIndexStep = Int(boundedStep)
+        guard minIndexStep > 1 else { return ticks }
+        var keptIndices: [Int] = [0]
+        var index = minIndexStep
+        while index < ticks.count - 1 {
+            if (ticks.count - 1) - index >= minIndexStep {
+                keptIndices.append(index)
+            }
+            index += minIndexStep
+        }
+        keptIndices.append(ticks.count - 1)
+        return keptIndices.map { ticks[$0] }
+    }
 }
 
 /// Structured hourly temperature series derived solely from explicit temperature degree units and hourly `x`
@@ -155,17 +192,60 @@ public struct GeneratedHourlyTemperatureChart: Equatable, Sendable {
         return indices
     }
 
-    /// Computes non-overlapping x-axis tick indices for `availableWidth` using the Dynamic Type–scaled label slot
-    /// width so large text sizes thin out cleanly (for example `00:00`, `12:00`, `23:00` or `00:00`, `23:00`) instead
-    /// of colliding horizontally.
+    /// Estimated horizontal width of the leading y-axis temperature gutter (longest formatted tick including minus
+    /// signs plus axis padding) so x-axis tick budgeting uses only the usable plot width.
+    public func estimatedLeadingAxisWidth(
+        scaledMicroFontSize: Double,
+        locale: Locale = .current
+    ) -> Double {
+        guard scaledMicroFontSize.isFinite, scaledMicroFontSize > 0 else { return 0 }
+        let maxChars = yAxis.ticks
+            .map { format($0, locale: locale).count }
+            .max() ?? 4
+        let glyphWidth = scaledMicroFontSize * 0.62
+        return ceil(Double(max(maxChars, 2)) * glyphWidth + 12)
+    }
+
+    /// Returns a chart height that keeps the inner plot readable when Accessibility Dynamic Type enlarges axis tick
+    /// labels while preserving `baseHeight` unchanged at standard sizes and avoiding vertical overflow on compact
+    /// stages.
+    public static func plotHeight(
+        baseHeight: Double,
+        scaledMicroFontSize: Double,
+        scalingThreshold: Double = 16,
+        maximumExtraHeight: Double = 24
+    ) -> Double {
+        let safeBase = baseHeight.isFinite && baseHeight > 0 ? baseHeight : 168
+        guard scaledMicroFontSize.isFinite, scaledMicroFontSize > 0,
+              scalingThreshold.isFinite, scalingThreshold > 0 else {
+            return safeBase
+        }
+        let safeMaxExtra = maximumExtraHeight.isFinite && maximumExtraHeight >= 0 ? maximumExtraHeight : 24
+        let extra = max(0, scaledMicroFontSize - scalingThreshold) * 0.75
+        return safeBase + min(safeMaxExtra, ceil(extra))
+    }
+
+    /// Computes non-overlapping x-axis tick indices for `availableWidth` minus `leadingAxisWidth` using the Dynamic
+    /// Type–scaled label slot width so large text sizes thin out cleanly (for example `00:00`, `12:00`, `23:00` or
+    /// `00:00`, `23:00`) instead of colliding horizontally. Guards non-finite, non-positive and overflowing inputs.
     public func xTickIndices(
         availableWidth: Double,
         scaledLabelWidth: Double,
-        baseLabelWidth: Double = 58
+        baseLabelWidth: Double = 58,
+        leadingAxisWidth: Double = 0
     ) -> [Int] {
-        let slot = max(baseLabelWidth, scaledLabelWidth * 0.85)
-        let budget = slot > 0 ? Int(floor(availableWidth / slot)) : 2
-        return xTickIndices(maxLabels: max(2, budget))
+        let safeBase = baseLabelWidth.isFinite && baseLabelWidth > 0 ? baseLabelWidth : 58
+        let safeScaled = scaledLabelWidth.isFinite && scaledLabelWidth > 0 ? scaledLabelWidth : safeBase
+        let safeLeading = leadingAxisWidth.isFinite && leadingAxisWidth > 0 ? leadingAxisWidth : 0
+        let usableWidth = availableWidth.isFinite ? max(0, availableWidth - safeLeading) : 0
+        let slot = max(safeBase, safeScaled * 0.85)
+        guard usableWidth > 0, slot.isFinite, slot > 0 else {
+            return xTickIndices(maxLabels: 2)
+        }
+        let rawBudget = floor(usableWidth / slot)
+        let maxPossible = Double(max(2, points.count))
+        let boundedBudget = min(max(rawBudget.isFinite ? rawBudget : 2, 2), maxPossible)
+        return xTickIndices(maxLabels: Int(boundedBudget))
     }
 
     public func format(_ value: Double, locale: Locale) -> String {

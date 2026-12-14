@@ -386,11 +386,16 @@ private struct TimelineRenderer: View {
 private struct ChartRenderer: View {
     @Environment(\.jarvisDesign) private var design
     @ScaledMetric(relativeTo: JarvisFont.textStyle(.micro)) private var scaledHourlyLabelWidth = GeneratedWorkspaceMetrics.hourlyLabelWidth
+    @ScaledMetric(relativeTo: JarvisFont.textStyle(.micro)) private var scaledGeneralLabelWidth = GeneratedWorkspaceMetrics.chartLabelWidth
+    @ScaledMetric(relativeTo: JarvisFont.textStyle(.micro)) private var scaledMicroFontSize = CGFloat(JarvisDesignTokens.typeStyle(.micro).size)
     let data: GeneratedChartData
     let language: JarvisAppLanguage
     let fitsVoiceWindow: Bool
     var externalValuesExpanded: Binding<Bool>? = nil
     @State private var selectedHourlyIndex: Int?
+    #if DEBUG && targetEnvironment(simulator)
+    @State private var hourlyPlotRect: CGRect = .zero
+    #endif
 
     var body: some View {
         let presentation = GeneratedChartPresentation.make(data: data)
@@ -603,7 +608,13 @@ private struct ChartRenderer: View {
         _ hourly: GeneratedHourlyTemperatureChart,
         selected: GeneratedHourlyTemperatureChart.Point?
     ) -> some View {
-        let plotHeight = fitsVoiceWindow ? GeneratedWorkspaceMetrics.voiceHourlyChartHeight : GeneratedWorkspaceMetrics.chartHeight
+        let basePlotHeight = fitsVoiceWindow
+            ? GeneratedWorkspaceMetrics.voiceHourlyChartHeight
+            : GeneratedWorkspaceMetrics.chartHeight
+        let plotHeight = CGFloat(GeneratedHourlyTemperatureChart.plotHeight(
+            baseHeight: Double(basePlotHeight),
+            scaledMicroFontSize: Double(scaledMicroFontSize)
+        ))
         return GeometryReader { geometry in
             let width = max(geometry.size.width, 1)
             hourlyChart(hourly, selected: selected, width: width, height: plotHeight)
@@ -625,14 +636,24 @@ private struct ChartRenderer: View {
             startPoint: .top,
             endPoint: .bottom
         )
+        let leadingAxisWidth = hourly.estimatedLeadingAxisWidth(
+            scaledMicroFontSize: Double(scaledMicroFontSize),
+            locale: language.locale
+        )
         let xTicks = hourly.xTickIndices(
             availableWidth: Double(width),
             scaledLabelWidth: Double(scaledHourlyLabelWidth),
-            baseLabelWidth: Double(GeneratedWorkspaceMetrics.hourlyLabelWidth)
+            baseLabelWidth: Double(GeneratedWorkspaceMetrics.hourlyLabelWidth),
+            leadingAxisWidth: leadingAxisWidth
+        )
+        let yTicks = hourly.yAxis.fittedTicks(
+            availableHeight: Double(height),
+            scaledMicroFontSize: Double(scaledMicroFontSize)
         )
         let lastIndex = max(hourly.points.count - 1, 1)
 
-        return Chart {
+        return ZStack(alignment: .topLeading) {
+            Chart {
             if let freezing = hourly.freezingReference {
                 RuleMark(y: .value(text(.baseline), freezing))
                     .lineStyle(
@@ -735,7 +756,7 @@ private struct ChartRenderer: View {
             }
         }
         .chartYAxis {
-            AxisMarks(position: .leading, values: hourly.yAxis.ticks) { value in
+            AxisMarks(position: .leading, values: yTicks) { value in
                 AxisGridLine()
                     .foregroundStyle(palette.grid)
                 AxisValueLabel {
@@ -750,9 +771,12 @@ private struct ChartRenderer: View {
         .chartLegend(.hidden)
         .chartOverlay { proxy in
             GeometryReader { geometry in
+                let resolvedPlot = proxy.plotFrame.map { geometry[$0] } ?? .zero
                 Rectangle()
                     .fill(.clear)
                     .contentShape(Rectangle())
+                    .onAppear { recordHourlyPlotRect(resolvedPlot) }
+                    .onChange(of: resolvedPlot) { _, next in recordHourlyPlotRect(next) }
                     // Single tap selects/clears; brief hold-and-drag scrubs hours without fighting
                     // multi-window horizontal swipes or vertical scrolling.
                     .onTapGesture(coordinateSpace: .local) { location in
@@ -780,6 +804,29 @@ private struct ChartRenderer: View {
         .frame(width: width, height: height)
         .accessibilityLabel(hourlyAccessibilitySummary(hourly))
         .accessibilityIdentifier("voice.chart.hourly")
+            simulatorPlotMarker
+        }
+        .frame(width: width, height: height)
+    }
+
+    private func recordHourlyPlotRect(_ plot: CGRect) {
+        #if DEBUG && targetEnvironment(simulator)
+        if hourlyPlotRect != plot { hourlyPlotRect = plot }
+        #endif
+    }
+
+    @ViewBuilder
+    private var simulatorPlotMarker: some View {
+        #if DEBUG && targetEnvironment(simulator)
+        if hourlyPlotRect.width > 0, hourlyPlotRect.height > 0 {
+            Color.clear
+                .frame(width: hourlyPlotRect.width, height: hourlyPlotRect.height)
+                .offset(x: hourlyPlotRect.minX, y: hourlyPlotRect.minY)
+                .allowsHitTesting(false)
+                .accessibilityElement()
+                .accessibilityIdentifier("voice.chart.hourly.plot")
+        }
+        #endif
     }
 
     private func hourlyIndex(
@@ -843,7 +890,11 @@ private struct ChartRenderer: View {
     }
 
     private func generalSection(yAxis: GeneratedChartYAxis) -> some View {
-        let plotHeight = fitsVoiceWindow ? GeneratedWorkspaceMetrics.voiceChartHeight : GeneratedWorkspaceMetrics.chartHeight
+        let basePlotHeight = fitsVoiceWindow ? GeneratedWorkspaceMetrics.voiceChartHeight : GeneratedWorkspaceMetrics.chartHeight
+        let plotHeight = CGFloat(GeneratedHourlyTemperatureChart.plotHeight(
+            baseHeight: Double(basePlotHeight),
+            scaledMicroFontSize: Double(scaledMicroFontSize)
+        ))
         return JarvisThemeVStack(alignment: .leading, spacing: .small) {
             GeometryReader { geometry in
                 let width = max(
@@ -934,7 +985,11 @@ private struct ChartRenderer: View {
         .chartXScale(domain: xDomain)
         .chartYScale(domain: yAxis.range)
         .chartXAxis {
-            let values = xAxisValues(maxLabels: fitsVoiceWindow ? max(2, Int(width / GeneratedWorkspaceMetrics.chartLabelWidth)) : 6)
+            let safeWidth = width.isFinite && width > 0 ? Double(width) : 0
+            let labelSlot = max(Double(GeneratedWorkspaceMetrics.chartLabelWidth), Double(scaledGeneralLabelWidth) * 0.85)
+            let rawBudget = labelSlot > 0 ? floor(safeWidth / labelSlot) : 2
+            let voiceBudget = Int(min(max(rawBudget.isFinite ? rawBudget : 2, 2), Double(max(2, chartPoints.count))))
+            let values = xAxisValues(maxLabels: fitsVoiceWindow ? voiceBudget : 6)
             AxisMarks(values: values) { value in
                 let number = value.as(Double.self)
                 // The first and last labels stay inside the plot bounds instead of clipping at the edges.
@@ -952,7 +1007,11 @@ private struct ChartRenderer: View {
             }
         }
         .chartYAxis {
-            AxisMarks(position: .leading, values: yAxis.ticks) { value in
+            let yTicks = yAxis.fittedTicks(
+                availableHeight: Double(height),
+                scaledMicroFontSize: Double(scaledMicroFontSize)
+            )
+            AxisMarks(position: .leading, values: yTicks) { value in
                 AxisGridLine()
                     .foregroundStyle(palette.grid)
                 AxisValueLabel {

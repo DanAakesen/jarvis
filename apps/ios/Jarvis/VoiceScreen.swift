@@ -43,6 +43,8 @@ struct VoiceScreenView: View {
     @State private var windowContentHeight: CGFloat?
     /// The state line as laid out, taller at large text, so the window under it never overlaps it.
     @State private var stateLineHeight: CGFloat?
+    @ScaledMetric(relativeTo: .body) private var scaledCaptionOlderSize = JarvisFont.readable(VoiceDesign.captionOlderSize)
+    @ScaledMetric(relativeTo: .body) private var scaledCaptionCurrentSize = JarvisFont.readable(VoiceDesign.captionCurrentSize)
 
     var body: some View {
         GeometryReader { geometry in
@@ -167,6 +169,16 @@ struct VoiceScreenView: View {
         model.isCaptionsEnabled && !isError && !expandedWindow
     }
 
+    private var compactCaptionsMinimumHeight: Double {
+        VoiceCaptionLayout.compactMinimumHeight(
+            scaledOlderFontSize: Double(scaledCaptionOlderSize),
+            scaledCurrentFontSize: Double(scaledCaptionCurrentSize),
+            lineSpacing: Double(VoiceDesign.captionLineSpacing),
+            bottomPadding: Double(VoiceDesign.columnGap),
+            baseMinimum: VoiceStageLayout.compactCaptionsMinHeight
+        )
+    }
+
     /// The stage uses the height down to the controls, so a tall phone shows no empty band above them, and closes up
     /// around a short window instead of leaving a gap under it. The camera and photo windows fill their slot.
     private func stageLayout(size: CGSize, insets: EdgeInsets) -> VoiceStageLayout {
@@ -177,7 +189,8 @@ struct VoiceScreenView: View {
             availableHeight: Double(size.height - controlsTopClearance(insets: insets) - VoiceDesign.columnTopInset),
             maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset),
             windowContentHeight: windowPresent && !fillsSlot ? windowContentHeight.map(Double.init) : nil,
-            stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight
+            stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight,
+            compactCaptionsMinimumHeight: compactCaptionsMinimumHeight
         )
     }
 
@@ -371,7 +384,11 @@ struct VoiceScreenView: View {
                 ))
 
                 if showsCaptionsArea {
-                    VoiceCaptionsView(model: model, isCompactForWindow: windowPresent)
+                    VoiceCaptionsView(
+                        model: model,
+                        isCompactForWindow: windowPresent,
+                        compactMinHeight: CGFloat(compactCaptionsMinimumHeight)
+                    )
                         .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
                         .transition(.opacity)
                 }

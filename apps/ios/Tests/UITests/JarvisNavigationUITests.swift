@@ -271,6 +271,8 @@ final class JarvisNavigationUITests: XCTestCase {
                                  "Chart plot, y-axis ticks and bottom x-axis labels must stay unclipped without scrolling (CC on)")
         XCTAssertLessThanOrEqual(chart.frame.maxY, pager.frame.minY + 1,
                                  "Chart must end cleanly above the page indicator and action row (CC on)")
+        assertHourlyPlotAndAxesClearance(chart: chart, scroll: panelScroll, pager: pager, context: "CC on")
+        assertPagerActionsContainedAndHittable(pager: pager, values: valuesButton, close: closeButton, context: "CC on")
         XCTAssertGreaterThanOrEqual(ccOnChartGap, -2, "Chart must not overlap the action row (CC on)")
         XCTAssertLessThanOrEqual(ccOnChartGap, 56,
                                  "Compact chart must fit tightly above Show values / Close content without a dead gap (CC on, gap=\(ccOnChartGap))")
@@ -374,11 +376,13 @@ final class JarvisNavigationUITests: XCTestCase {
         let ccOffChart = element("voice.chart.hourly")
         let ccOffScroll = app.scrollViews["voice.panel.scroll"].firstMatch
         let ccOffPager = element("voice.window.pager")
+        let ccOffValues = element("voice.window.values")
         let ccOffClose = element("voice.window.close")
         let ccOffState = element("voice.state")
         XCTAssertTrue(ccOffChart.waitForExistence(timeout: 5), "Hourly forecast chart missing with CC off")
         XCTAssertTrue(ccOffScroll.waitForExistence(timeout: 5), "Voice window scroll viewport missing with CC off")
         XCTAssertTrue(ccOffPager.waitForExistence(timeout: 5), "Voice window pager missing with CC off")
+        XCTAssertTrue(ccOffValues.waitForExistence(timeout: 5), "Show values action missing with CC off")
         XCTAssertTrue(ccOffClose.waitForExistence(timeout: 5), "Close content action missing with CC off")
         XCTAssertTrue(ccOffState.waitForExistence(timeout: 5), "Working state row missing with CC off")
         XCTAssertFalse(element("voice.captions.current").exists, "Captions should stay hidden when CC is off")
@@ -402,6 +406,8 @@ final class JarvisNavigationUITests: XCTestCase {
                                  "Chart plot and bottom x-axis labels must stay unclipped without scrolling (CC off)")
         XCTAssertLessThanOrEqual(ccOffChart.frame.maxY, ccOffPager.frame.minY + 1,
                                  "Chart must end cleanly above the page indicator and action row (CC off)")
+        assertHourlyPlotAndAxesClearance(chart: ccOffChart, scroll: ccOffScroll, pager: ccOffPager, context: "CC off")
+        assertPagerActionsContainedAndHittable(pager: ccOffPager, values: ccOffValues, close: ccOffClose, context: "CC off")
         XCTAssertGreaterThanOrEqual(ccOffChartGap, -2, "Chart must not overlap the action row (CC off)")
         XCTAssertLessThanOrEqual(ccOffChartGap, 56,
                                  "Compact chart must fit tightly above actions with CC off (gap=\(ccOffChartGap))")
@@ -462,14 +468,14 @@ final class JarvisNavigationUITests: XCTestCase {
                                  "Chart lower plot, 0°C/-2°C ticks and bottom time labels must be visible on initial presentation without scrolling at AccessibilityL")
         XCTAssertLessThanOrEqual(largeChart.frame.maxY, largePager.frame.minY + 1,
                                  "Chart must end cleanly above the page indicator hairline without slicing at AccessibilityL")
+        assertHourlyPlotAndAxesClearance(chart: largeChart, scroll: largeScroll, pager: largePager, context: "AccessibilityL CC on")
+        assertPagerActionsContainedAndHittable(pager: largePager, values: largeValues, close: largeClose, context: "AccessibilityL CC on")
         XCTAssertLessThanOrEqual(largePager.frame.minY - largeChart.frame.maxY, 56,
                                  "Compact chart must sit tightly above the pager without a dead gap at AccessibilityL")
         XCTAssertLessThanOrEqual(largeChart.frame.maxY, largeValues.frame.minY + 1,
                                  "Chart must not overlap Show values at AccessibilityL")
         XCTAssertLessThanOrEqual(largeChart.frame.maxY, largeClose.frame.minY + 1,
                                  "Chart must not overlap Close content at AccessibilityL")
-        XCTAssertTrue(largeValues.isHittable, "Show values must remain hittable at AccessibilityL")
-        XCTAssertTrue(largeClose.isHittable, "Close content must remain hittable at AccessibilityL")
         XCTAssertGreaterThanOrEqual(largeState.frame.height, 34,
                                     "Working row must have unclipped room at AccessibilityL")
         XCTAssertLessThanOrEqual(largePager.frame.maxY, largeState.frame.minY + 4,
@@ -491,6 +497,149 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertLessThanOrEqual(largeState.frame.maxY, largeEnd.frame.minY,
                                  "Working must stay cleanly above controls at AccessibilityL")
         picture("design-voice-weather-large")
+
+        // Expand Show values at AccessibilityL: values grid remains scrollable, Working and compact captions keep
+        // readable room for history + current line(s) above the footer, and toggling CC off/on restores cleanly.
+        largeValues.tap()
+        let expandedValues = element("voice.chart.values")
+        XCTAssertTrue(expandedValues.waitForExistence(timeout: 5),
+                      "Chart values did not expand at AccessibilityL")
+        _ = waitUntil(timeout: 4) {
+            largePager.frame.maxY <= largeState.frame.minY + 4
+                && largeCompactScroll.frame.height >= 44
+                && largeCompactScroll.frame.maxY <= largeEnd.frame.minY + 4
+        }
+        XCTAssertLessThanOrEqual(largePager.frame.maxY, largeState.frame.minY + 4,
+                                 "Expanded values pager must not overlap Working at AccessibilityL")
+        XCTAssertGreaterThanOrEqual(largeCompactScroll.frame.height, 44,
+                                    "Compact caption viewport must keep at least one full readable line below history when values expand at AccessibilityL")
+        XCTAssertLessThanOrEqual(largeCompactScroll.frame.maxY, largeEnd.frame.minY + 4,
+                                 "Compact captions must stay cleanly above Voice controls when values expand at AccessibilityL")
+        XCTAssertTrue(largeHistoryToggle.isHittable,
+                      "Earlier caption history toggle must remain hittable when values expand at AccessibilityL")
+        assertPagerActionsContainedAndHittable(pager: largePager, values: largeValues, close: largeClose,
+                                              context: "AccessibilityL expanded values")
+        largeScroll.swipeUp()
+        XCTAssertTrue(expandedValues.exists, "Expanded values must remain scrollable at AccessibilityL")
+        picture("design-voice-weather-large-values")
+
+        // Toggle CC off and back on while values are expanded, then collapse back to compact unclipped chart.
+        let ccButton = element("voice.captions")
+        XCTAssertTrue(ccButton.waitForExistence(timeout: 5), "CC toggle button missing at AccessibilityL")
+        ccButton.tap()
+        XCTAssertTrue(waitUntil(timeout: 4) { !largeCaption.exists },
+                      "Captions must hide when toggling CC off at AccessibilityL")
+        ccButton.tap()
+        XCTAssertTrue(largeCaption.waitForExistence(timeout: 5),
+                      "Captions must return when toggling CC back on at AccessibilityL")
+        largeValues.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !expandedValues.exists },
+                      "Chart values did not collapse at AccessibilityL")
+    }
+
+    /// Verifies Accessibility Large hourly weather chart with CC off reclaims orb area to keep the chart, axes,
+    /// Working row, pager actions and bottom controls unclipped (#2550).
+    func testVoiceWeatherWindowAccessibilityLargeCaptionsOff() {
+        app.terminate()
+        app.launchArguments = Self.voiceWeatherBaseArguments + [
+            "--screenshot-voice-captions-off",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL",
+        ]
+        app.launch()
+        XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30),
+                      "Voice weather window missing at AccessibilityL with CC off")
+        let chart = element("voice.chart.hourly")
+        let scroll = app.scrollViews["voice.panel.scroll"].firstMatch
+        let pager = element("voice.window.pager")
+        let values = element("voice.window.values")
+        let close = element("voice.window.close")
+        let state = element("voice.state")
+        let end = element("voice.end")
+        XCTAssertTrue(chart.waitForExistence(timeout: 5), "Hourly forecast chart missing at AccessibilityL CC off")
+        XCTAssertTrue(scroll.waitForExistence(timeout: 5), "Voice window scroll viewport missing at AccessibilityL CC off")
+        XCTAssertTrue(pager.waitForExistence(timeout: 5), "Voice window pager missing at AccessibilityL CC off")
+        XCTAssertTrue(values.waitForExistence(timeout: 5), "Show values missing at AccessibilityL CC off")
+        XCTAssertTrue(close.waitForExistence(timeout: 5), "Close content missing at AccessibilityL CC off")
+        XCTAssertTrue(state.waitForExistence(timeout: 5), "Working state row missing at AccessibilityL CC off")
+        XCTAssertTrue(end.waitForExistence(timeout: 5), "End control missing at AccessibilityL CC off")
+        XCTAssertFalse(element("voice.captions.current").exists, "Captions must stay hidden at AccessibilityL CC off")
+        _ = waitUntil(timeout: 5) {
+            chart.frame.height >= 168
+                && chart.frame.minY >= scroll.frame.minY - 1
+                && chart.frame.maxY <= scroll.frame.maxY + 1
+                && chart.frame.maxY <= pager.frame.minY + 1
+                && state.frame.maxY <= chart.frame.minY + 4
+                && pager.frame.maxY <= end.frame.minY + 4
+        }
+        XCTAssertGreaterThanOrEqual(chart.frame.height, 168,
+                                    "Hourly chart must retain full readable height at AccessibilityL CC off")
+        XCTAssertGreaterThanOrEqual(chart.frame.minY, scroll.frame.minY - 1,
+                                    "Chart top must stay inside the initial un-scrolled viewport at AccessibilityL CC off")
+        XCTAssertLessThanOrEqual(chart.frame.maxY, scroll.frame.maxY + 1,
+                                 "Chart plot and bottom x-axis labels must stay unclipped at AccessibilityL CC off")
+        XCTAssertLessThanOrEqual(chart.frame.maxY, pager.frame.minY + 1,
+                                 "Chart must end cleanly above the pager at AccessibilityL CC off")
+        XCTAssertLessThanOrEqual(state.frame.maxY, chart.frame.minY + 4,
+                                 "Working state row must stay cleanly above the chart at AccessibilityL CC off")
+        XCTAssertLessThanOrEqual(pager.frame.maxY, end.frame.minY + 4,
+                                 "Window pager must stay cleanly above Voice controls at AccessibilityL CC off")
+        assertHourlyPlotAndAxesClearance(chart: chart, scroll: scroll, pager: pager, context: "AccessibilityL CC off")
+        assertPagerActionsContainedAndHittable(pager: pager, values: values, close: close, context: "AccessibilityL CC off")
+        picture("design-voice-weather-large-cc-off")
+    }
+
+    private func assertHourlyPlotAndAxesClearance(
+        chart: XCUIElement,
+        scroll: XCUIElement,
+        pager: XCUIElement,
+        context: String
+    ) {
+        let plot = element("voice.chart.hourly.plot")
+        XCTAssertTrue(plot.waitForExistence(timeout: 5), "Rendered hourly plot frame marker missing (\(context))")
+        let leadingGutter = plot.frame.minX - chart.frame.minX
+        let bottomAxisBand = chart.frame.maxY - plot.frame.maxY
+        XCTAssertGreaterThanOrEqual(leadingGutter, 16,
+                                    "Leading y-axis temperature gutter must stay outside the plot (\(context), gutter=\(leadingGutter))")
+        XCTAssertGreaterThanOrEqual(bottomAxisBand, 12,
+                                    "Bottom x-axis time labels must reserve dedicated space below the plot (\(context), band=\(bottomAxisBand))")
+        XCTAssertGreaterThanOrEqual(plot.frame.width, 150,
+                                    "Inner hourly plot width must remain readable after leading gutter (\(context), width=\(plot.frame.width))")
+        XCTAssertGreaterThanOrEqual(plot.frame.height, 100,
+                                    "Inner hourly plot height must remain readable after axis labels (\(context), height=\(plot.frame.height))")
+        XCTAssertLessThanOrEqual(plot.frame.maxY, scroll.frame.maxY + 1,
+                                 "Inner hourly plot must stay unclipped inside scroll viewport (\(context))")
+        XCTAssertLessThanOrEqual(plot.frame.maxY, pager.frame.minY + 1,
+                                 "Inner hourly plot must end cleanly above pager (\(context))")
+    }
+
+    private func assertPagerActionsContainedAndHittable(
+        pager: XCUIElement,
+        values: XCUIElement?,
+        close: XCUIElement,
+        context: String
+    ) {
+        XCTAssertTrue(close.isHittable, "Close content must be hittable (\(context))")
+        XCTAssertGreaterThanOrEqual(close.frame.minY, pager.frame.minY - 2,
+                                    "Close content must stay contained within pager top (\(context))")
+        XCTAssertLessThanOrEqual(close.frame.maxY, pager.frame.maxY + 2,
+                                 "Close content must stay contained within pager bottom (\(context))")
+        XCTAssertGreaterThanOrEqual(close.frame.minX, pager.frame.minX - 2,
+                                    "Close content must stay contained within pager leading edge (\(context))")
+        XCTAssertLessThanOrEqual(close.frame.maxX, pager.frame.maxX + 2,
+                                 "Close content must stay contained within pager trailing edge (\(context))")
+        if let values {
+            XCTAssertTrue(values.isHittable, "Show values must be hittable (\(context))")
+            XCTAssertGreaterThanOrEqual(values.frame.minY, pager.frame.minY - 2,
+                                        "Show values must stay contained within pager top (\(context))")
+            XCTAssertLessThanOrEqual(values.frame.maxY, pager.frame.maxY + 2,
+                                     "Show values must stay contained within pager bottom (\(context))")
+            XCTAssertGreaterThanOrEqual(values.frame.minX, pager.frame.minX - 2,
+                                        "Show values must stay contained within pager leading edge (\(context))")
+            XCTAssertLessThanOrEqual(values.frame.maxX, pager.frame.maxX + 2,
+                                     "Show values must stay contained within pager trailing edge (\(context))")
+            XCTAssertFalse(values.frame.intersects(close.frame),
+                           "Show values and Close content must never overlap (\(context))")
+        }
     }
 
     /// Pictures for #2455 at the appearance extremes (`--appearance-material`): every setting at 0, every setting at

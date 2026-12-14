@@ -104,17 +104,122 @@ final class VoiceOrbPresentationTests: XCTestCase {
         XCTAssertEqual(VoiceStageLayout.columnTopInset + on.orbTopMargin + on.orbDiameter + on.orbBottomMargin,
                        on.windowTop + on.windowHeight, accuracy: 0.001)
 
-        // Content taller than the slot fills it as before, and a taller state line (large text) moves the window down.
-        XCTAssertEqual(
-            VoiceStageLayout.fitting(hasWindow: true, captionsVisible: false, availableHeight: tall,
-                                     maximumOrbDiameter: widest, windowContentHeight: 2_000),
-            VoiceStageLayout.fitting(hasWindow: true, captionsVisible: false, availableHeight: tall,
-                                     maximumOrbDiameter: widest)
-        )
+        // Content taller than the default CC-off slot reclaims orb space down to `minimumOrbDiameterWithWindow` while
+        // preserving the drawn gap below Working and ending cleanly above the bottom controls.
+        let reclaimed = VoiceStageLayout.fitting(hasWindow: true, captionsVisible: false, availableHeight: tall,
+                                                 maximumOrbDiameter: widest, windowContentHeight: 2_000)
+        XCTAssertEqual(reclaimed.orbDiameter, VoiceStageLayout.minimumOrbDiameterWithWindow, accuracy: 0.001)
+        XCTAssertGreaterThan(reclaimed.windowHeight, base.windowHeight)
+        XCTAssertEqual(reclaimed.windowTop + reclaimed.windowHeight, tall + VoiceStageLayout.columnTopInset, accuracy: 0.001)
+        let reclaimedStateBottom = VoiceStageLayout.columnTopInset + reclaimed.orbTopMargin + reclaimed.orbDiameter
+            + reclaimed.orbBottomMargin + VoiceStageLayout.columnGap + VoiceStageLayout.stateHeight
+        XCTAssertEqual(reclaimed.windowTop - reclaimedStateBottom, drawnGap, accuracy: 0.001)
+
         let large = VoiceStageLayout.fitting(hasWindow: true, captionsVisible: false, availableHeight: tall,
                                              maximumOrbDiameter: widest, stateLineHeight: 44)
         XCTAssertEqual(large.windowTop, base.windowTop + 24)
         XCTAssertEqual(large.windowTop + large.windowHeight, tall + VoiceStageLayout.columnTopInset, accuracy: 0.001)
+    }
+
+    func testCaptionsOffAtAccessibilityLargeReclaimsOrbSpaceToFitChartWithoutClipping() {
+        let base = VoiceStageLayout.make(hasWindow: true, captionsVisible: false)
+        let drawnGap = base.windowTop - (VoiceStageLayout.columnTopInset + base.orbTopMargin + base.orbDiameter
+            + base.orbBottomMargin + VoiceStageLayout.columnGap + VoiceStageLayout.stateHeight)
+        let accessibilityStateHeight = 42.0
+
+        // 393 pt and 402 pt iPhone Pro / Pro Max heights at AccessibilityL: a ~474–496 pt chart + pager exceeds the
+        // default ~414–428 pt CC-off slot when the 216 pt orb stays unshrunk.
+        for (available, widest, content) in [(656.0, 361.0, 474.0), (670.0, 370.0, 496.0)] {
+            let unmeasured = VoiceStageLayout.fitting(
+                hasWindow: true,
+                captionsVisible: false,
+                availableHeight: available,
+                maximumOrbDiameter: widest,
+                windowContentHeight: nil,
+                stateLineHeight: accessibilityStateHeight
+            )
+            let fitted = VoiceStageLayout.fitting(
+                hasWindow: true,
+                captionsVisible: false,
+                availableHeight: available,
+                maximumOrbDiameter: widest,
+                windowContentHeight: content,
+                stateLineHeight: accessibilityStateHeight
+            )
+            XCTAssertLessThan(unmeasured.windowHeight, content)
+            XCTAssertEqual(fitted.windowHeight, content, accuracy: 0.001)
+            XCTAssertGreaterThanOrEqual(fitted.orbDiameter, VoiceStageLayout.minimumOrbDiameterWithWindow - 0.001)
+            XCTAssertLessThan(fitted.orbDiameter, unmeasured.orbDiameter)
+            XCTAssertEqual(fitted.windowTop + fitted.windowHeight, available + VoiceStageLayout.columnTopInset, accuracy: 0.001)
+            let stateBottom = VoiceStageLayout.columnTopInset + fitted.orbTopMargin + fitted.orbDiameter
+                + fitted.orbBottomMargin + VoiceStageLayout.columnGap + accessibilityStateHeight
+            XCTAssertEqual(fitted.windowTop - stateBottom, drawnGap, accuracy: 0.001)
+        }
+
+        // Expanded hourly values exceed even the reclaimed slot: orb stops at safe minimum and controls stay protected.
+        let expanded = VoiceStageLayout.fitting(
+            hasWindow: true,
+            captionsVisible: false,
+            availableHeight: 656.0,
+            maximumOrbDiameter: 361.0,
+            windowContentHeight: 920.0,
+            stateLineHeight: accessibilityStateHeight
+        )
+        XCTAssertEqual(expanded.orbDiameter, VoiceStageLayout.minimumOrbDiameterWithWindow, accuracy: 0.001)
+        XCTAssertEqual(expanded.windowTop + expanded.windowHeight, 656.0 + VoiceStageLayout.columnTopInset, accuracy: 0.001)
+    }
+
+    func testCompactCaptionsMinimumHeightScalesForDynamicTypeAndProtectsReadableLines() {
+        // Standard Dynamic Type preserves the 96 pt baseline unchanged.
+        let standard = VoiceCaptionLayout.compactMinimumHeight(
+            scaledOlderFontSize: 13,
+            scaledCurrentFontSize: 18
+        )
+        XCTAssertEqual(standard, VoiceStageLayout.compactCaptionsMinHeight, accuracy: 0.001)
+
+        // Non-finite or non-positive inputs safely fall back to the baseline.
+        XCTAssertEqual(
+            VoiceCaptionLayout.compactMinimumHeight(scaledOlderFontSize: .nan, scaledCurrentFontSize: 18),
+            VoiceStageLayout.compactCaptionsMinHeight,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            VoiceCaptionLayout.compactMinimumHeight(scaledOlderFontSize: 13, scaledCurrentFontSize: .infinity),
+            VoiceStageLayout.compactCaptionsMinHeight,
+            accuracy: 0.001
+        )
+
+        // AccessibilityL (27.2/34.9 pt at iOS 1.94x body scale) and AX5 reserve enough vertical space for the history
+        // toggle + at least one full readable current line above bottom controls.
+        let accessibilityL = VoiceCaptionLayout.compactMinimumHeight(
+            scaledOlderFontSize: 27.2,
+            scaledCurrentFontSize: 34.9
+        )
+        XCTAssertGreaterThan(accessibilityL, VoiceStageLayout.compactCaptionsMinHeight)
+        let ax5 = VoiceCaptionLayout.compactMinimumHeight(
+            scaledOlderFontSize: 40.5,
+            scaledCurrentFontSize: 56
+        )
+        XCTAssertGreaterThan(ax5, accessibilityL)
+
+        // With Show values expanded at AccessibilityL (tall measured content), CC ON caps the window so the history
+        // row and readable current line stay intact above the bottom controls while expanded values stay scrollable.
+        let available = 656.0
+        let stateHeight = 42.0
+        let expandedCCOn = VoiceStageLayout.fitting(
+            hasWindow: true,
+            captionsVisible: true,
+            availableHeight: available,
+            maximumOrbDiameter: 361.0,
+            windowContentHeight: 920.0,
+            stateLineHeight: stateHeight,
+            compactCaptionsMinimumHeight: accessibilityL
+        )
+        let remainingCaptions = (available + VoiceStageLayout.columnTopInset)
+            - (expandedCCOn.windowTop + expandedCCOn.windowHeight)
+            - VoiceStageLayout.columnGap - stateHeight - VoiceStageLayout.stateToCaptionsGap
+        XCTAssertGreaterThanOrEqual(remainingCaptions, accessibilityL - 0.001)
+        XCTAssertGreaterThan(expandedCCOn.windowHeight, 480, "Expanded values window must remain generously scrollable")
     }
 
     func testStageLayoutReservesRoomForWorkingAndCompactCaptionsAtLargeText() {

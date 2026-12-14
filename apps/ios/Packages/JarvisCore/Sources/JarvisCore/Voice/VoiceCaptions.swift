@@ -156,6 +156,31 @@ public enum VoiceCaptionLayout {
     /// approved Voice phone design while removing the large dead void above the bottom controls).
     public static let shortCaptionCenterRatio = 0.42
 
+    /// Minimum height reserved for compact Voice captions under a window so the optional previous-line / history row
+    /// and at least one full readable current line remain visible as Dynamic Type scales up while preserving the 96 pt
+    /// standard baseline.
+    public static func compactMinimumHeight(
+        scaledOlderFontSize: Double,
+        scaledCurrentFontSize: Double,
+        lineSpacing: Double = 4,
+        bottomPadding: Double = 12,
+        baseMinimum: Double = VoiceStageLayout.compactCaptionsMinHeight
+    ) -> Double {
+        let safeBase = baseMinimum.isFinite && baseMinimum > 0
+            ? baseMinimum
+            : VoiceStageLayout.compactCaptionsMinHeight
+        guard scaledOlderFontSize.isFinite, scaledOlderFontSize > 0,
+              scaledCurrentFontSize.isFinite, scaledCurrentFontSize > 0 else {
+            return safeBase
+        }
+        let safeLineSpacing = lineSpacing.isFinite ? max(0, lineSpacing) : 0
+        let safeBottom = bottomPadding.isFinite ? max(0, bottomPadding) : 0
+        let headerLineHeight = ceil(scaledOlderFontSize * 1.25)
+        let currentReadableHeight = ceil(scaledCurrentFontSize * 1.45)
+        let needed = headerLineHeight + safeLineSpacing + currentReadableHeight + safeBottom
+        return needed.isFinite ? max(safeBase, needed) : safeBase
+    }
+
     public static func shortCaptionTopPadding(
         availableHeight: Double,
         headerHeight: Double,

@@ -307,56 +307,91 @@ struct VoiceWindowPager: View {
     @ViewBuilder
     private var singleRow: some View {
         if secondaryTitle == nil {
-            ZStack {
-                if count > 1 { dots }
-                HStack {
+            HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
+                if count > 1 {
+                    // Reserve symmetric width for Close so centered dots only use singleRow when they clear Close
+                    // on both sides; otherwise ViewThatFits falls back without overlap.
+                    closeButton(identifier: nil)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                    Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
+                    dots.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
+                } else {
                     Spacer(minLength: 0)
-                    closeButton.fixedSize(horizontal: true, vertical: false)
                 }
+                closeButton(identifier: "voice.window.close").fixedSize(horizontal: true, vertical: false)
             }
         } else {
             HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
                 secondaryButton.fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
                 if count > 1 {
-                    dots
+                    dots.fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
                 }
-                closeButton.fixedSize(horizontal: true, vertical: false)
+                closeButton(identifier: "voice.window.close").fixedSize(horizontal: true, vertical: false)
             }
         }
     }
 
+    @ViewBuilder
     private var stackedRow: some View {
-        ViewThatFits(in: .horizontal) {
-            VStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
-                if count > 1 { dots }
-                HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
-                    if secondaryTitle != nil {
+        if secondaryTitle != nil {
+            ViewThatFits(in: .horizontal) {
+                VStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
+                    if count > 1 { dotsRow }
+                    HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
                         secondaryButton.fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
+                        closeButton(identifier: "voice.window.close").fixedSize(horizontal: true, vertical: false)
                     }
+                }
+                // At Accessibility Large, pair non-truncating secondary + dots on line 1 when both fit cleanly so
+                // the chart keeps full plot and axis height above the pager.
+                VStack(spacing: 0) {
+                    HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
+                        secondaryButton.fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
+                        if count > 1 { dots.fixedSize(horizontal: true, vertical: false) }
+                    }
+                    closeButton(identifier: "voice.window.close")
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                // AX4/AX5, long localized labels, or many windows: separate dots, secondary and Close onto full-width
+                // rows so localized Show values never truncates and both actions stay hittable inside the pager.
+                VStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
+                    if count > 1 { dotsRow }
+                    secondaryButton.frame(maxWidth: .infinity, alignment: .leading)
+                    closeButton(identifier: "voice.window.close").frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
+                    if count > 1 { dots.fixedSize(horizontal: true, vertical: false) }
                     Spacer(minLength: CGFloat(JarvisDesignTokens.Space.s2))
-                    closeButton.fixedSize(horizontal: true, vertical: false)
+                    closeButton(identifier: "voice.window.close").fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
+                    if count > 1 { dotsRow }
+                    closeButton(identifier: "voice.window.close").frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
-            // When large Dynamic Type wraps the actions onto two lines, pair the page dots beside the leading action
-            // instead of adding a third vertical row so the chart keeps full plot and axis height above the pager.
-            VStack(spacing: 0) {
-                if secondaryTitle != nil {
-                    HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
-                        secondaryButton
-                        Spacer(minLength: 0)
-                        if count > 1 { dots }
-                    }
-                    closeButton.frame(maxWidth: .infinity, alignment: .trailing)
-                } else {
-                    HStack(spacing: CGFloat(JarvisDesignTokens.Space.s2)) {
-                        if count > 1 { dots }
-                        Spacer(minLength: 0)
-                        closeButton
-                    }
-                }
-            }
+        }
+    }
+
+    private var dotsRow: some View {
+        ViewThatFits(in: .horizontal) {
+            dots.fixedSize(horizontal: true, vertical: false)
+            Text("\(selectedIndex + 1)/\(count)")
+                .font(JarvisFont.font(.micro, mono: true))
+                .foregroundStyle(design.palette.inkFaint)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityHidden(true)
         }
     }
 
@@ -387,11 +422,11 @@ struct VoiceWindowPager: View {
         }
     }
 
-    private var closeButton: some View {
+    private func closeButton(identifier: String?) -> some View {
         JarvisLabelledButton(
             title: closeTitle,
             systemImage: "xmark",
-            identifier: "voice.window.close",
+            identifier: identifier,
             isCompact: true,
             role: .ghost,
             action: onClose
