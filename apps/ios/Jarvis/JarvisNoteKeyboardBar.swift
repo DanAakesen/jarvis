@@ -60,19 +60,31 @@ extension JarvisNoteTool {
 struct JarvisNoteKeyboardBar: View {
     let layout: JarvisNoteToolLayout
     let lit: Set<JarvisNoteTool>
+    var showsSaveAction = false
+    var saveTitle = "Save"
+    var isSaving = false
+    var isSaveDisabled = false
     let onTool: (JarvisNoteTool) -> Void
     let onCustomise: () -> Void
     let onHide: () -> Void
+    var onSave: (() -> Void)?
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: NoteSpace.s2) {
             JarvisNoteToolStrip(
                 layout: layout, lit: lit, onTool: onTool, onCustomise: onCustomise
             )
             .frame(maxWidth: .infinity, minHeight: JarvisShellMetrics.floatingBarHeight)
             .clipShape(Capsule())
             .background { JarvisFloatingBarChrome() }
+            if showsSaveAction, let onSave {
+                JarvisIconButton(
+                    title: saveTitle, systemImage: JarvisNoteGlyph.selected, identifier: "sheet.confirm",
+                    isBusy: isSaving, isDisabled: isSaveDisabled, isPrimary: true, isFloating: true,
+                    action: onSave
+                )
+            }
             Button(action: onHide) {
                 Image(systemName: JarvisNoteGlyph.hideKeyboard)
                     .font(JarvisFont.font(size: 15, weight: .regular))

@@ -661,10 +661,20 @@ struct JarvisTodayScreen: View {
             )
         case .pinnedNote(let note):
             if let client = model.notesClient {
-                JarvisNoteEditorSheet(client: client, copy: JarvisNotesCopy(language: language), mode: .edit(note)) { _ in
-                    sheet = nil
-                    Task { await model.refreshPinnedNotes(force: true) }
-                }
+                JarvisNoteEditorSheet(
+                    client: client, copy: JarvisNotesCopy(language: language), mode: .edit(note),
+                    onSaved: { _ in
+                        sheet = nil
+                        Task { await model.refreshPinnedNotes(force: true) }
+                    },
+                    onDeleted: { _ in
+                        sheet = nil
+                        Task {
+                            await model.refreshPinnedNotes(force: true)
+                            await model.refreshTasks()
+                        }
+                    }
+                )
             }
         }
     }

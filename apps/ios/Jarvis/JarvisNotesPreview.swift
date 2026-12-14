@@ -116,6 +116,9 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
             }
             inventory += ["Health", "Home", "Journal"]
             if ProcessInfo.processInfo.arguments.contains("--screenshot-notes-pinned") {
+                var handbookPin = NotePreferenceChange(.pinNote, path: "Work/Projects/long-handbook.md")
+                handbookPin.openedAt = timestamp
+                preferences.apply(handbookPin)
                 var pin = NotePreferenceChange(.pinNote, path: "Work/Planning agenda.md")
                 pin.openedAt = timestamp
                 preferences.apply(pin)
@@ -288,12 +291,17 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
             tasks.remove(at: index)
             return HTTPResponse(statusCode: 204, headers: [:], body: Data())
         case (.get, "/api/knowledge/graph"):
-            let linked: [[String: Any]] = {
-                guard let from = notes.firstIndex(where: { $0.path == "Work/Projects/release.md" }),
-                      let to = notes.firstIndex(where: { $0.path == "Personal/weekend.md" }) else { return [] }
+            let pairs = [
+                ("Work/Projects/release.md", "Personal/weekend.md"),
+                ("Work/Projects/long-handbook.md", "Work/Planning agenda.md"),
+                ("Work/Projects/long-handbook.md", "Work/Projects/release.md"),
+            ]
+            let linked: [[String: Any]] = pairs.flatMap { first, second -> [[String: Any]] in
+                guard let from = notes.firstIndex(where: { $0.path == first }),
+                      let to = notes.firstIndex(where: { $0.path == second }) else { return [] }
                 return [["source": nodeID(from), "target": nodeID(to), "type": "link"],
                         ["source": nodeID(to), "target": nodeID(from), "type": "link"]]
-            }()
+            }
             return try json(["nodes": notes.enumerated().map { index, note in
                 summary(note).merging(["id": nodeID(index), "degree": 0, "openTaskCount": 0]) { _, new in new }
             }, "edges": linked, "updatedAt": timestamp])
