@@ -27,11 +27,14 @@ retain the `daily` namespace.
 - Chat and Voice save clear labels from photos, text and saved favourites directly
   on the requested Copenhagen calendar day. On direct interactive owner PI Chat and
   Voice turns, PI handles the conversational request once without a second language-interpretation
-  model for saved favourites, exact labels backed by a current or fresh preceding owner photo
-  or verbatim owner nutrient numbers with units, and staging a non-committing estimate;
-  derived arithmetic text-label totals still run the exact-label verifier, guessed or
-  estimated figures are routed to estimates, and saving an estimate (`confirm_estimate`)
-  still requires owner confirmation against the actual proposal. Relative dates use the
+  model for saved favourites, exact labels backed by a current owner photo, an evidence-bound
+  fresh preceding owner photo (within 10 minutes, substantiated by the photo's cached vision
+  description or Jarvis's readout rather than an unrelated recent photo), or deterministically
+  grounded owner text/voice quantities (verbatim totals, kJ-to-kcal conversion, per-serving
+  multiplication and per-100g/ml scaling under one consistent scale factor), as well as staging
+  a non-committing estimate; ungrounded, stale-photo, wrong-arithmetic or uncertain figures
+  route to the estimate proposal path without a second intent model, and saving an estimate
+  (`confirm_estimate`) still requires owner confirmation against the actual proposal. Relative dates use the
   original request.
   A day or clock time stated at the end of a simple log command takes precedence over the tool’s proposed occurrence.
   Estimates show the assumed portion, nutrients and date. Dan can approve in his own
