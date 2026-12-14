@@ -113,10 +113,6 @@ public struct VoiceCaptionCompactFollow: Equatable, Sendable {
         follow.shouldFollow
     }
 
-    public var needsBottomAlignment: Bool {
-        follow.needsBottomAlignment
-    }
-
     @discardableResult
     public mutating func captionChanged(to current: VoiceCaptionEntry?) -> Bool {
         guard let current else {

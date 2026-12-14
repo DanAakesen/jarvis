@@ -48,14 +48,14 @@ struct VoiceCaptionsView: View {
                 fullHistoryBody.jarvisTypeBoundary()
             }
         }
+        // Keep the bottom separation from the floating Voice control row inside the reserved caption height budget
+        // so large-text compact mode stays within `captionsCompactMinHeight`.
+        .padding(.bottom, VoiceDesign.columnGap)
         .frame(maxWidth: .infinity)
         .frame(
             minHeight: isCompactForWindow ? VoiceDesign.captionsCompactMinHeight : VoiceDesign.captionsHeight,
             maxHeight: .infinity
         )
-        // Separate the caption scroll viewport from the floating footer's bottom safe-area edge so SwiftUI never
-        // extends the scroll container behind the Voice control row.
-        .padding(.bottom, VoiceDesign.columnGap)
         .jarvisMotion(.fast, value: showsEarlierHistory)
         .onAppear {
             follow = ChatFollowState()
@@ -66,6 +66,15 @@ struct VoiceCaptionsView: View {
             compactAlignmentTask = nil
             historyAlignmentTask?.cancel()
             historyAlignmentTask = nil
+        }
+        .onChange(of: usesRecededLayout) { _, receded in
+            if receded {
+                historyAlignmentTask?.cancel()
+                historyAlignmentTask = nil
+            } else {
+                compactAlignmentTask?.cancel()
+                compactAlignmentTask = nil
+            }
         }
         .onChange(of: isCompactForWindow) { _, compact in
             if !compact { showsEarlierHistory = false }
