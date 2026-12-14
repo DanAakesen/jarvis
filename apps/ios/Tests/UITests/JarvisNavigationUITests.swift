@@ -886,7 +886,7 @@ final class JarvisNavigationUITests: XCTestCase {
     /// preserving tap-to-open, deliberate hold-then-drag move (editable only), hold-empty-slot-to-create, sideways
     /// paging, and scrolling/tapping in Agenda and Month.
     func testCalendarScrollStartingOnEventsAndInteractions() {
-        launch(["--ui-test-navigation", "--screenshot-calendar-fixture", "--screenshot-calendar-mode=days"])
+        launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture", "--screenshot-calendar-mode=days"])
         openFromWheel("navigation.calendar", picture: nil)
         guard element("calendar.days").waitForExistence(timeout: 15) else {
             return XCTFail("Calendar 5-day view did not open")
@@ -1033,6 +1033,13 @@ final class JarvisNavigationUITests: XCTestCase {
                     _ = waitUntil(timeout: 1) { movedToast.exists || self.element("calendar.editor").exists }
                     XCTAssertFalse(movedToast.exists, "Read-only event must not move on hold-then-drag")
                     XCTAssertFalse(element("calendar.editor").exists, "Failed move on read-only event must not open the editor")
+
+                    // Tapping a read-only event still opens its details and closes cleanly via calendar.editor.done.
+                    scrollEventIntoView(readOnly, scrollFrame: scrollFrame, safeBottom: safeBottom)
+                    point(readOnly.frame.midX, readOnly.frame.midY).tap()
+                    XCTAssertTrue(element("calendar.editor").waitForExistence(timeout: 5), "Tapping a read-only event must open its details")
+                    tapElement("calendar.editor.done")
+                    XCTAssertTrue(waitUntil(timeout: 5) { !self.element("calendar.editor").exists }, "Read-only event details did not close on Done")
                     checkedReadOnly = true
                 }
             }

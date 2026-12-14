@@ -91,7 +91,7 @@ struct JarvisCalendarEditorBox: View {
                                message: "Change the event where it was made.")
             HStack {
                 Spacer()
-                JarvisLabelledButton(title: "Done", isCompact: true, role: .primary) {
+                JarvisLabelledButton(title: "Done", identifier: "calendar.editor.done", isCompact: true, role: .primary) {
                     Task { await model.closeEditor() }
                 }
             }

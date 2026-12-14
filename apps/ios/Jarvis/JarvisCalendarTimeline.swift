@@ -13,19 +13,38 @@ struct JarvisCalendarDays: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
-    @State private var dragging: String?
-    @State private var shift = CGSize.zero
+    @State private var interaction = JarvisCalendarEventMoveSession()
     @State private var hold: Hold?
     @State private var placed = false
-    /// When the last event hold-move ended or was cancelled, so releasing a held event never also triggers tap-to-open.
-    @State private var moveEndedAt = Date.distantPast
     @ScaledMetric(relativeTo: .caption) private var allDayLane = JarvisCalendarMetrics.minimumEventHeight
     @ScaledMetric(relativeTo: .caption) private var gridTop = JarvisCalendarMetrics.gridTopInset
     @ScaledMetric(relativeTo: .body) private var gutter = JarvisCalendarMetrics.gutterWidth
 
+    private struct CalendarWindowKey: Equatable {
+        let selectedDay: Date
+        let firstDay: Date
+    }
+
     private struct Hold: Equatable {
         let day: Date
         let minutes: Int
+    }
+
+    private var dragging: String? { interaction.activeEventID }
+    private var shift: CGSize {
+        CGSize(width: interaction.translationWidth, height: interaction.translationHeight)
+    }
+    private var windowKey: CalendarWindowKey {
+        CalendarWindowKey(selectedDay: model.selectedDay, firstDay: model.firstDay)
+    }
+    private var movableVisibleTimedEventIDs: Set<String> {
+        var ids: Set<String> = []
+        for day in days {
+            for entry in model.entries(on: day) where !entry.isAllDay && !model.isReadOnly(entry) {
+                ids.insert(entry.id)
+            }
+        }
+        return ids
     }
 
     private struct Slot: Identifiable {
@@ -72,7 +91,7 @@ struct JarvisCalendarDays: View {
                     }
                     .scrollIndicators(.hidden)
                     // Lock vertical scrolling only once a deliberate hold-move or blank-slot hold has begun.
-                    .scrollDisabled(dragging != nil || hold != nil)
+                    .scrollDisabled(interaction.isHandlingInteraction)
                     // The day view's identifier sits on its scroll view, a container VoiceOver does not stop on, so
                     // the day heads and events keep their own.
                     .accessibilityIdentifier("calendar.days")
@@ -97,7 +116,9 @@ struct JarvisCalendarDays: View {
         .padding(.trailing, theme.spacing.small)
         .jarvisMotion(.base, value: allDaySpans.isEmpty)
         // Moving an event or holding a slot keeps the sideways paging out of the way.
-        .onChange(of: dragging != nil || hold != nil) { _, handling in model.isHandlingEvent = handling }
+        .onChange(of: interaction.isHandlingInteraction) { _, handling in model.isHandlingEvent = handling }
+        .onChange(of: windowKey) { _, _ in resetInteraction() }
+        .onChange(of: movableVisibleTimedEventIDs) { _, ids in reconcileVisibleEvents(ids) }
         .onChange(of: model.editor?.occurrence.id) { _, editorID in
             if editorID != nil { resetInteraction() }
         }
@@ -108,10 +129,21 @@ struct JarvisCalendarDays: View {
     }
 
     private func resetInteraction() {
-        dragging = nil
-        shift = .zero
+        _ = interaction.cancelInteraction()
         hold = nil
-        model.isHandlingEvent = false
+        model.isHandlingEvent = interaction.isHandlingInteraction
+    }
+
+    private func reconcileVisibleEvents(_ visibleIDs: Set<String>) {
+        if interaction.reconcileVisibleTimedEvents(visibleIDs) {
+            model.isHandlingEvent = interaction.isHandlingInteraction
+        }
+    }
+
+    private func handleEventBlockDisappear(_ eventID: String) {
+        if interaction.handleBlockDisappear(eventID: eventID) {
+            model.isHandlingEvent = interaction.isHandlingInteraction
+        }
     }
 
     private func hourId(_ value: Int) -> String { "calendar.hour.\(value)" }
@@ -355,17 +387,15 @@ struct JarvisCalendarDays: View {
             .opacity(isPast && !isActive ? JarvisCalendarMetrics.pastOpacity : 1)
             .contentShape(shape)
             .onTapGesture {
-                guard JarvisCalendarEventMove.canOpenOnTap(
-                    activeDragID: dragging,
-                    isHoldingBlankSlot: hold != nil,
+                guard interaction.canOpenOnTap(
                     now: Date(),
-                    lastMoveEndedAt: moveEndedAt,
                     cooldown: JarvisCalendarMetrics.eventMoveTapCooldown
                 ) else { return }
                 model.open(entry)
             }
             .gesture(moveRecognizer(entry, column: column))
         }
+        .onDisappear { handleEventBlockDisappear(entry.id) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(entry.title), \(format.time(entry.start))")
         .accessibilityAddTraits(.isButton)
@@ -378,53 +408,51 @@ struct JarvisCalendarDays: View {
     /// UIKit resolves touches against the parent `ScrollView` pan gesture (#2395 pattern): an ordinary vertical
     /// swipe starting on any event (including read-only and overlapping blocks) scrolls the grid immediately.
     private func moveRecognizer(_ entry: JarvisTodayCalendarEntry, column: CGFloat) -> JarvisCalendarMoveRecognizer {
-        let isEnabled = JarvisCalendarEventMove.canRecognizeMove(
+        let isEnabled = interaction.canRecognizeMove(
             eventID: entry.id,
             isReadOnly: model.isReadOnly(entry),
-            activeDragID: dragging,
-            isHoldingBlankSlot: hold != nil,
             isEditorOpen: model.editor != nil
         )
         return JarvisCalendarMoveRecognizer(
             minimumDuration: JarvisCalendarMetrics.eventMoveHoldDuration,
             allowableMovement: JarvisCalendarMetrics.eventMoveAllowableMovement,
             isEnabled: isEnabled,
+            resetGeneration: interaction.resetGeneration,
             onBegin: {
-                guard JarvisCalendarEventMove.canRecognizeMove(
+                let token = interaction.beginMove(
                     eventID: entry.id,
                     isReadOnly: model.isReadOnly(entry),
-                    activeDragID: dragging,
-                    isHoldingBlankSlot: hold != nil,
                     isEditorOpen: model.editor != nil
-                ) else { return }
-                dragging = entry.id
-                shift = .zero
+                )
+                model.isHandlingEvent = interaction.isHandlingInteraction
+                return token
             },
-            onMove: { translation in
-                guard dragging == entry.id else { return }
-                shift = translation
+            onMove: { token, translation in
+                interaction.updateMove(
+                    token: token,
+                    eventID: entry.id,
+                    translationWidth: Double(translation.width),
+                    translationHeight: Double(translation.height)
+                )
             },
-            onEnd: { translation in
-                let active = dragging == entry.id
-                moveEndedAt = Date()
-                if active {
-                    dragging = nil
-                    shift = .zero
+            onEnd: { token, translation in
+                let target = interaction.endMove(
+                    token: token,
+                    eventID: entry.id,
+                    translationWidth: translation.map { Double($0.width) },
+                    translationHeight: translation.map { Double($0.height) },
+                    start: entry.start,
+                    columnWidth: Double(column),
+                    hourHeight: Double(hour),
+                    snapMinutes: JarvisCalendarMetrics.snapMinutes,
+                    isReadOnly: model.isReadOnly(entry),
+                    calendar: model.calendar,
+                    now: Date()
+                )
+                model.isHandlingEvent = interaction.isHandlingInteraction
+                if let target {
+                    model.requestMove(entry, to: target)
                 }
-                guard active, let translation,
-                      let target = JarvisCalendarEventMove.targetStart(
-                          from: entry.start,
-                          translationWidth: Double(translation.width),
-                          translationHeight: Double(translation.height),
-                          columnWidth: Double(column),
-                          hourHeight: Double(hour),
-                          snapMinutes: JarvisCalendarMetrics.snapMinutes,
-                          isReadOnly: model.isReadOnly(entry),
-                          calendar: model.calendar
-                      ) else {
-                    return
-                }
-                model.requestMove(entry, to: target)
             }
         )
     }
@@ -452,26 +480,42 @@ struct JarvisCalendarDays: View {
     // MARK: Hold to create
 
     private func blankPress(column: CGFloat) -> some View {
-        JarvisCalendarBlankPress(isEnabled: dragging == nil && model.editor == nil) { state, point in
-            switch state {
-            case .began, .changed:
-                guard dragging == nil, model.editor == nil else {
+        JarvisCalendarBlankPress(
+            isEnabled: dragging == nil && model.editor == nil,
+            resetGeneration: interaction.resetGeneration,
+            onBegin: {
+                let token = interaction.beginBlankHold(isEditorOpen: model.editor != nil)
+                model.isHandlingEvent = interaction.isHandlingInteraction
+                return token
+            },
+            update: { token, state, point in
+                switch state {
+                case .began, .changed:
+                    guard interaction.isActiveBlankHold(token: token), model.editor == nil else { return }
+                    if let target = slot(at: point, column: column) {
+                        hold = target
+                    } else {
+                        _ = interaction.endBlankHold(token: token)
+                        hold = nil
+                        model.isHandlingEvent = interaction.isHandlingInteraction
+                    }
+                case .ended:
+                    guard interaction.endBlankHold(token: token) else { return }
+                    let chosen = hold != nil && model.editor == nil ? slot(at: point, column: column) : nil
                     hold = nil
-                    return
+                    model.isHandlingEvent = interaction.isHandlingInteraction
+                    if let chosen {
+                        model.create(on: chosen.day, minutes: chosen.minutes,
+                                     endMinutes: min(24 * 60 - 1, chosen.minutes + JarvisCalendarMetrics.defaultEventMinutes))
+                    }
+                default:
+                    if interaction.endBlankHold(token: token) {
+                        hold = nil
+                        model.isHandlingEvent = interaction.isHandlingInteraction
+                    }
                 }
-                hold = slot(at: point, column: column)
-            case .ended:
-                let active = hold != nil && dragging == nil && model.editor == nil
-                let chosen = active ? slot(at: point, column: column) : nil
-                hold = nil
-                if let chosen {
-                    model.create(on: chosen.day, minutes: chosen.minutes,
-                                 endMinutes: min(24 * 60 - 1, chosen.minutes + JarvisCalendarMetrics.defaultEventMinutes))
-                }
-            default:
-                hold = nil
             }
-        }
+        )
         .frame(width: column * dayCount, height: gridHeight)
         .offset(x: gutter)
         .accessibilityHidden(true)
@@ -548,14 +592,18 @@ struct JarvisCalendarMoveRecognizer: UIGestureRecognizerRepresentable {
     let minimumDuration: TimeInterval
     let allowableMovement: CGFloat
     let isEnabled: Bool
-    let onBegin: () -> Void
-    let onMove: (_ translation: CGSize) -> Void
+    /// Incremented only when the owning view cancels an active interaction, so a still-mounted UIKit recogniser aborts
+    /// its in-flight touch sequence immediately rather than lingering in `.changed`.
+    let resetGeneration: UInt64
+    let onBegin: () -> UInt64?
+    let onMove: (_ token: UInt64, _ translation: CGSize) -> Void
     /// Non-nil translation when the finger lifts after a recognised hold; `nil` when cancelled or failed.
-    let onEnd: (_ translation: CGSize?) -> Void
+    let onEnd: (_ token: UInt64, _ translation: CGSize?) -> Void
 
     final class Recognizer: UILongPressGestureRecognizer {
         var start = CGPoint.zero
-        var isMoving = false
+        var activeToken: UInt64?
+        var lastResetGeneration: UInt64 = 0
     }
 
     func makeUIGestureRecognizer(context: Context) -> Recognizer {
@@ -563,12 +611,20 @@ struct JarvisCalendarMoveRecognizer: UIGestureRecognizerRepresentable {
         recognizer.minimumPressDuration = minimumDuration
         recognizer.allowableMovement = allowableMovement
         recognizer.isEnabled = isEnabled
+        recognizer.lastResetGeneration = resetGeneration
         return recognizer
     }
 
     func updateUIGestureRecognizer(_ recognizer: Recognizer, context: Context) {
         recognizer.minimumPressDuration = minimumDuration
         recognizer.allowableMovement = allowableMovement
+        if recognizer.lastResetGeneration != resetGeneration {
+            recognizer.lastResetGeneration = resetGeneration
+            if recognizer.activeToken != nil || recognizer.state == .began || recognizer.state == .changed {
+                recognizer.activeToken = nil
+                recognizer.isEnabled = false
+            }
+        }
         recognizer.isEnabled = isEnabled
     }
 
@@ -576,18 +632,24 @@ struct JarvisCalendarMoveRecognizer: UIGestureRecognizerRepresentable {
         let location = recognizer.location(in: nil)
         switch recognizer.state {
         case .began:
+            guard let token = onBegin() else {
+                recognizer.activeToken = nil
+                return
+            }
             recognizer.start = location
-            recognizer.isMoving = true
-            onBegin()
-            onMove(.zero)
-        case .changed where recognizer.isMoving:
-            onMove(CGSize(width: location.x - recognizer.start.x, height: location.y - recognizer.start.y))
-        case .ended where recognizer.isMoving:
-            recognizer.isMoving = false
-            onEnd(CGSize(width: location.x - recognizer.start.x, height: location.y - recognizer.start.y))
-        case .cancelled where recognizer.isMoving, .failed where recognizer.isMoving:
-            recognizer.isMoving = false
-            onEnd(nil)
+            recognizer.activeToken = token
+            onMove(token, .zero)
+        case .changed:
+            guard let token = recognizer.activeToken else { return }
+            onMove(token, CGSize(width: location.x - recognizer.start.x, height: location.y - recognizer.start.y))
+        case .ended:
+            guard let token = recognizer.activeToken else { return }
+            recognizer.activeToken = nil
+            onEnd(token, CGSize(width: location.x - recognizer.start.x, height: location.y - recognizer.start.y))
+        case .cancelled, .failed:
+            guard let token = recognizer.activeToken else { return }
+            recognizer.activeToken = nil
+            onEnd(token, nil)
         default:
             break
         }
@@ -597,19 +659,45 @@ struct JarvisCalendarMoveRecognizer: UIGestureRecognizerRepresentable {
 /// A stationary hold reports its place even when the finger lifts without moving.
 struct JarvisCalendarBlankPress: UIViewRepresentable {
     let isEnabled: Bool
-    let update: (UIGestureRecognizer.State, CGPoint) -> Void
+    let resetGeneration: UInt64
+    let onBegin: () -> UInt64?
+    let update: (UInt64, UIGestureRecognizer.State, CGPoint) -> Void
 
     final class TouchSurface: UIView {
-        var update: ((UIGestureRecognizer.State, CGPoint) -> Void)?
+        var onBegin: (() -> UInt64?)?
+        var update: ((UInt64, UIGestureRecognizer.State, CGPoint) -> Void)?
         var press: UILongPressGestureRecognizer?
+        var activeToken: UInt64?
+        var lastResetGeneration: UInt64 = 0
 
         @objc func handlePress(_ recognizer: UILongPressGestureRecognizer) {
-            update?(recognizer.state, recognizer.location(in: self))
+            let location = recognizer.location(in: self)
+            switch recognizer.state {
+            case .began:
+                guard let token = onBegin?() else {
+                    activeToken = nil
+                    return
+                }
+                activeToken = token
+                update?(token, .began, location)
+            case .changed:
+                guard let token = activeToken else { return }
+                update?(token, .changed, location)
+            case .ended, .cancelled, .failed:
+                guard let token = activeToken else { return }
+                activeToken = nil
+                update?(token, recognizer.state, location)
+            default:
+                break
+            }
         }
     }
 
     func makeUIView(context: Context) -> TouchSurface {
         let view = TouchSurface()
+        view.onBegin = onBegin
+        view.update = update
+        view.lastResetGeneration = resetGeneration
         let press = UILongPressGestureRecognizer(target: view, action: #selector(TouchSurface.handlePress(_:)))
         press.minimumPressDuration = JarvisCalendarMetrics.eventMoveHoldDuration
         press.allowableMovement = JarvisCalendarMetrics.eventMoveAllowableMovement
@@ -620,9 +708,17 @@ struct JarvisCalendarBlankPress: UIViewRepresentable {
     }
 
     func updateUIView(_ view: TouchSurface, context: Context) {
+        view.onBegin = onBegin
         view.update = update
         view.press?.minimumPressDuration = JarvisCalendarMetrics.eventMoveHoldDuration
         view.press?.allowableMovement = JarvisCalendarMetrics.eventMoveAllowableMovement
+        if view.lastResetGeneration != resetGeneration {
+            view.lastResetGeneration = resetGeneration
+            if view.activeToken != nil || view.press?.state == .began || view.press?.state == .changed {
+                view.activeToken = nil
+                view.press?.isEnabled = false
+            }
+        }
         view.press?.isEnabled = isEnabled
     }
 }
