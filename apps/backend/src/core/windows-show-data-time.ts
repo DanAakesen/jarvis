@@ -92,6 +92,29 @@ export function localDayStart(dateKey: string, timeZone: string): Date {
   return new Date(candidate);
 }
 
+export function weekStartDateKey(dateKey: string): string {
+  if (!isValidDateKey(dateKey)) {
+    throw new RangeError('Invalid date key.');
+  }
+  const [year, month, day] = dateKey.split('-').map(Number) as [number, number, number];
+  const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  // Monday-start ISO week, matching apps/windows home-data.mjs:17 and DesktopCalendar.tsx:45-48.
+  return shiftDateKey(dateKey, -((dow + 6) % 7));
+}
+
+export function calendarMonthRange(dateKey: string): InclusiveDateRange {
+  if (!isValidDateKey(dateKey)) {
+    throw new RangeError('Invalid date key.');
+  }
+  const [year, month] = dateKey.split('-').map(Number) as [number, number, number];
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const monthKey = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`;
+  return {
+    startDate: `${monthKey}-01`,
+    endDate: `${monthKey}-${String(lastDay).padStart(2, '0')}`,
+  };
+}
+
 export function previousCalendarMonth(todayKey: string): InclusiveDateRange & { readonly monthKey: string } {
   if (!isValidDateKey(todayKey)) {
     throw new RangeError('Invalid date key.');
@@ -138,10 +161,12 @@ export function resolveCalendarDateRange(
       const tomorrow = shiftDateKey(todayKey, 1);
       return { startDate: tomorrow, endDate: tomorrow };
     }
-    case 'week':
-      return { startDate: todayKey, endDate: shiftDateKey(todayKey, 6) };
+    case 'week': {
+      const monday = weekStartDateKey(todayKey);
+      return { startDate: monday, endDate: shiftDateKey(monday, 6) };
+    }
     case 'month':
-      return { startDate: todayKey, endDate: shiftDateKey(todayKey, 29) };
+      return calendarMonthRange(todayKey);
     case 'last_month': {
       const prev = previousCalendarMonth(todayKey);
       return { startDate: prev.startDate, endDate: prev.endDate };

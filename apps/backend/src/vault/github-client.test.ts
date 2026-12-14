@@ -320,16 +320,84 @@ describe('vault client commit history', () => {
     const client = createGitHubVaultClient({ tokenIssuer: { issueForContentsWrite: async () => 'token' }, fetcher });
     const full = await client.commitsSince!(new Date('2026-04-13T22:00:00Z'), signal, { maxPages: 3 });
     expect(full.complete).toBe(true);
+    expect(full.rootSha).toBe(commitA);
     expect(full.commits).toEqual([
       { sha: commitA, committedAt: new Date('2026-04-15T08:00:00Z'), message: 'edit today', parents: [commitB] },
       { sha: commitB, committedAt: new Date('2026-04-14T10:00:00Z'), message: 'edit yesterday', parents: [commitC] },
     ]);
-    expect(urls.every((u) => u.includes('/repos/DanAakesen/vault/commits?'))).toBe(true);
+    expect(urls).toHaveLength(2);
+    expect(new URL(urls[0]!).searchParams.get('sha')).toBe('master');
+    expect(new URL(urls[1]!).searchParams.get('sha')).toBe(commitA);
 
     // Bounded to 1 page while rel="next" exists -> complete: false
     const bounded = await client.commitsSince!(new Date('2026-04-13T22:00:00Z'), signal, { maxPages: 1 });
     expect(bounded.complete).toBe(false);
     expect(bounded.commits).toHaveLength(1);
+  });
+
+  it('marks commitsSince incomplete when pagination shifts across pages due to a moving branch', async () => {
+    const commitA = '1'.repeat(40);
+    const commitB = '2'.repeat(40);
+    const fetcher = (async (input: string | URL | Request) => {
+      const page = new URL(String(input)).searchParams.get('page');
+      if (page === '1') {
+        return new Response(JSON.stringify([
+          { sha: commitA, commit: { committer: { date: '2026-04-15T08:00:00Z' }, message: 'tip' }, parents: [{ sha: commitB }] },
+        ]), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            link: '<https://api.github.com/repos/DanAakesen/vault/commits?page=2>; rel="next"',
+          },
+        });
+      }
+      // Simulated moving-branch shift repeats commitA on page 2.
+      return json([
+        { sha: commitA, commit: { committer: { date: '2026-04-15T08:00:00Z' }, message: 'tip' }, parents: [{ sha: commitB }] },
+      ]);
+    }) as typeof fetch;
+
+    const client = createGitHubVaultClient({ tokenIssuer: { issueForContentsWrite: async () => 'token' }, fetcher });
+    const shifted = await client.commitsSince!(new Date('2026-04-13T22:00:00Z'), signal, { maxPages: 3 });
+    expect(shifted.complete).toBe(false);
+  });
+
+  it('preserves long rename JSON commit messages over 500 chars intact and flags messages exceeding the 4096-char bound', async () => {
+    const longSha = '8'.repeat(40);
+    const hugeSha = '9'.repeat(40);
+    const parentSha = 'a'.repeat(40);
+    const longFrom = `Work/${'deep-folder-segment/'.repeat(12)}Original-Note-Title.md`;
+    const longTo = `Work/${'deep-folder-segment/'.repeat(12)}Renamed-Note-Title.md`;
+    const longMessage = `jarvis: rename note\n\n${JSON.stringify({ from: longFrom, to: longTo, createdAt: '2026-04-14T10:00:00.000Z' })}`;
+    expect(longMessage.length).toBeGreaterThan(500);
+    const hugeMessage = `jarvis: rename note\n\n${'x'.repeat(5000)}`;
+
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith(`/commits/${longSha}`)) {
+        return json({
+          sha: longSha,
+          commit: { committer: { date: '2026-04-15T07:00:00Z' }, message: longMessage },
+          parents: [{ sha: parentSha }],
+          files: [{ filename: longTo, status: 'added', changes: 5 }],
+        });
+      }
+      return json({
+        sha: hugeSha,
+        commit: { committer: { date: '2026-04-15T07:05:00Z' }, message: hugeMessage },
+        parents: [{ sha: longSha }],
+        files: [],
+      });
+    }) as typeof fetch;
+
+    const client = createGitHubVaultClient({ tokenIssuer: { issueForContentsWrite: async () => 'token' }, fetcher });
+    const longDetails = await client.commitDetails!(longSha, signal);
+    expect(longDetails.message).toBe(longMessage);
+    expect(longDetails.messageTruncated).toBeUndefined();
+
+    const hugeDetails = await client.commitDetails!(hugeSha, signal);
+    expect(hugeDetails.message.length).toBe(4096);
+    expect(hugeDetails.messageTruncated).toBe(true);
   });
 
   it('reads commitDetails without retaining diff patches and marks 300-file or oversized commits truncated', async () => {

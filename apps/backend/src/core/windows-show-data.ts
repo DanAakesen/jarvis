@@ -77,18 +77,21 @@ export type WindowsShowDataSnapshotInput =
 /**
  * Structural input for `resolveWindowsShowData` per #2563 v2 contract.
  *
- * Period semantics aligned with Windows views:
- * - `steps`, `sleep`, `training` (`DesktopHealth`): `today` (steps only), `week` = rolling past 7 days,
- *   `month` = rolling past 30 days, `last_month` = previous calendar month.
+ * Period semantics aligned with Windows views (`df73dd0ae`):
+ * - `steps`, `sleep`, `training` (`DesktopHealth` / `guided-health.mjs`): `today` (steps only),
+ *   `week` = rolling past 7 days, `month` = rolling past 30 days (default for `sleep` and `training`),
+ *   `last_month` = previous calendar month.
  * - `usage` (`DesktopUsage`): `week` = rolling past 7 days (`7d`), `month` = month-to-date (`current_month`),
  *   `last_month` = previous calendar month (`last_month`).
- * - `calendar` (`DesktopCalendar`): `today`, `tomorrow`, `week` = forward next 7 days,
- *   `month` = forward next 30 days, `last_month` = previous calendar month.
- * - `tasks`: optional `period` (`today` | `tomorrow`) mutually exclusive with `filter: 'overdue'`;
- *   omitted period targets all open tasks.
+ * - `calendar` (`DesktopCalendar` / `home-data.mjs` / `guided-data-views.mjs`): `today`, `tomorrow`,
+ *   `week` = Monday–Sunday of the owner's current week, `month` = actual current calendar month,
+ *   `last_month` = previous calendar month.
+ * - `tasks` (`task-list.mjs`): optional `period` (`today` | `tomorrow`) mutually exclusive with
+ *   `filter: 'overdue'` (due date strictly before owner-local today); omitted period targets all open tasks.
  * - `intent: 'view'` preserves omitted `period` on non-free topics without forcing an unsupported default;
  *   `intent: 'data'` (default) applies the topic's data default only when advertised by the snapshot.
- * - Note targets accept only server-side `period: 'yesterday'` or `noteTitle`, never raw `notePath`.
+ * - Note targets accept only server-side `period: 'yesterday'` (based on Vault Git commit timestamps)
+ *   or `noteTitle`, never raw `notePath`.
  * - Calendar `filter: 'free'` accepts only `period: 'today' | 'tomorrow'` and optional server-only
  *   `durationMinutes` (integer 15..480, defaults to 15 when omitted); never accepts `availability` as input.
  */
@@ -718,7 +721,8 @@ function parseRequest(input: unknown): ValidatedRequest {
     case 'usage': {
       assertAllowedKeys(input, ['topic', 'period', 'intent'], topic);
       const intent = parseIntent(input.intent, topic);
-      const defaultPeriod: WindowsShowDataTrendPeriod = topic === 'sleep' ? 'week' : 'month';
+      // Both sleep (guided-health.mjs:257 rolling 30d) and usage default to 'month'.
+      const defaultPeriod: WindowsShowDataTrendPeriod = 'month';
       if (input.period === undefined) {
         return { topic, ...(intent === 'data' ? { period: defaultPeriod } : {}), intent };
       }
@@ -1159,8 +1163,8 @@ function topicPeriodLabel(topic: Exclude<WindowsShowDataTopic, 'note'>, period: 
     switch (period) {
       case 'today': return 'today';
       case 'tomorrow': return 'tomorrow';
-      case 'week': return 'the next 7 days';
-      case 'month': return 'the next 30 days';
+      case 'week': return 'this week';
+      case 'month': return 'this month';
       case 'last_month': return 'last calendar month';
     }
   }
@@ -1387,7 +1391,7 @@ async function resolveSleep(
   if (parsed.intent === 'view') {
     return { command, answer: viewOnlyAnswer(parsed) };
   }
-  const period = parsed.period ?? 'week';
+  const period = parsed.period ?? 'month';
   const { startDate, endDate } = resolveHistoricalDateRange(todayKey, period);
   const items = await queryAllHealthPages(
     tool,
@@ -1570,11 +1574,11 @@ interface NormalizedTask {
   readonly dueAt: string | null;
 }
 
-function isTaskOverdue(task: NormalizedTask, todayKey: string, nowMs: number): boolean {
+function isTaskOverdue(task: NormalizedTask, todayKey: string, timeZone: string): boolean {
   if (task.done) return false;
   if (task.dueAt !== null) {
     const dueMs = Date.parse(task.dueAt);
-    if (Number.isFinite(dueMs)) return dueMs < nowMs;
+    if (Number.isFinite(dueMs)) return localDateKey(new Date(dueMs), timeZone) < todayKey;
   }
   if (task.dueDate !== null && isValidDateKey(task.dueDate)) {
     return task.dueDate < todayKey;
@@ -1598,7 +1602,6 @@ async function resolveTasks(
   request: FastifyRequest,
   parsed: Extract<ValidatedRequest, { topic: 'tasks' }>,
   todayKey: string,
-  nowMs: number,
   timeZone: string,
   signal: AbortSignal,
 ): Promise<WindowsShowDataResolution> {
@@ -1663,7 +1666,7 @@ async function resolveTasks(
       ? shiftDateKey(todayKey, 1)
       : null;
   const matched = parsed.filter === 'overdue'
-    ? scoped.filter((task) => isTaskOverdue(task, todayKey, nowMs))
+    ? scoped.filter((task) => isTaskOverdue(task, todayKey, timeZone))
     : targetDueKey !== null
       ? scoped.filter((task) => isTaskDueOnDate(task, targetDueKey, timeZone))
       : scoped;
@@ -1917,6 +1920,24 @@ function extractUtcDatePart(iso: unknown): string | null {
   return isValidDateKey(datePart) ? datePart : null;
 }
 
+function extractUtcEndDatePart(
+  iso: unknown,
+  fromIso: unknown,
+  modelPeriod: '7d' | 'current_month' | 'last_month',
+): string | null {
+  if (typeof iso !== 'string') return null;
+  const toMs = Date.parse(iso);
+  if (!Number.isFinite(toMs)) return extractUtcDatePart(iso);
+  // get_usage returns an exclusive UTC midnight upper bound for last_month (e.g. April 1 00:00Z for March).
+  if (modelPeriod === 'last_month') {
+    const fromMs = typeof fromIso === 'string' ? Date.parse(fromIso) : NaN;
+    if (toMs % 86_400_000 === 0 && (!Number.isFinite(fromMs) || toMs > fromMs)) {
+      return extractUtcDatePart(new Date(toMs - 1).toISOString());
+    }
+  }
+  return extractUtcDatePart(iso);
+}
+
 function summarizeUnpricedToolCalls(raw: unknown): string | null {
   if (!Array.isArray(raw) || raw.length === 0) return null;
   let totalCalls = 0;
@@ -2004,7 +2025,7 @@ async function resolveUsage(
       throw new WindowsShowDataError('upstream_unavailable', 'Usage service returned incomplete totals.', { topic: 'usage' });
     }
     const fromDate = extractUtcDatePart(modelRaw.from);
-    const toDate = extractUtcDatePart(modelRaw.to);
+    const toDate = extractUtcEndDatePart(modelRaw.to, modelRaw.from, modelPeriod);
     if (fromDate && toDate) {
       modelUtcRange = { from: fromDate, to: toDate };
     }
@@ -2068,7 +2089,7 @@ async function resolveUsage(
     (modelUtcRange.from !== azureLocalRange.from || modelUtcRange.to !== azureLocalRange.to)
     ? ` Ranges differ between UTC AI usage and ${azureLocalRange.timeZone} Azure billing, so totals are reported separately and not combined.`
     : modelUtcRange && azureLocalRange
-      ? ' Reported separately (not combined).'
+      ? ` Reported separately in UTC and ${azureLocalRange.timeZone} (not combined).`
       : '';
   return {
     command,
@@ -2163,12 +2184,16 @@ async function resolveNote(
       );
     }
     if (historyResult.notes.length === 0) {
-      throw new WindowsShowDataError('not_found', `No note was edited yesterday (${yesterdayKey}).`, { topic: 'note' });
+      throw new WindowsShowDataError(
+        'not_found',
+        `No note edit was recorded in Vault Git commit history for yesterday (${yesterdayKey}, based on Git commit timestamps).`,
+        { topic: 'note' },
+      );
     }
     if (historyResult.notes.length > 1) {
       throw new WindowsShowDataError(
         'ambiguous',
-        `Multiple notes (${historyResult.notes.length}) were edited yesterday (${yesterdayKey}); specify which note to open.`,
+        `Multiple notes (${historyResult.notes.length}) were recorded as edited yesterday (${yesterdayKey}, based on Git commit timestamps); specify which note to open.`,
         { topic: 'note', candidateCount: historyResult.notes.length },
       );
     }
@@ -2178,7 +2203,7 @@ async function resolveNote(
     }
     return {
       command: { operation: 'show-data', topic: 'note', notePath: chosen.path },
-      answer: `Opening the note edited yesterday (${yesterdayKey}): ${chosen.title}.`,
+      answer: `Opening the note recorded as edited yesterday (${yesterdayKey}, based on Git commit timestamps): ${chosen.title}.`,
     };
   }
 
@@ -2331,7 +2356,7 @@ export async function resolveWindowsShowData(
     case 'training':
       return resolveTraining(request, parsed, todayKey, timeZone, signal);
     case 'tasks':
-      return resolveTasks(request, parsed, todayKey, now.getTime(), timeZone, signal);
+      return resolveTasks(request, parsed, todayKey, timeZone, signal);
     case 'calendar':
       return resolveCalendar(request, parsed, todayKey, timeZone, signal);
     case 'usage':

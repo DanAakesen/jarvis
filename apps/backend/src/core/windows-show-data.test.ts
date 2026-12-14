@@ -649,8 +649,8 @@ describe('windows-show-data v2 capability snapshot gating', () => {
       now: fixedNow,
       snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
     });
-    expect(sleepRes.command).toEqual({ operation: 'show-data', topic: 'sleep', period: 'week' });
-    expect(sleepRes.answer).toContain('the past 7 days');
+    expect(sleepRes.command).toEqual({ operation: 'show-data', topic: 'sleep', period: 'month' });
+    expect(sleepRes.answer).toContain('the past 30 days');
 
     const trainingRes = await resolveWindowsShowData(request, { topic: 'training', muscle: 'Chest' }, new AbortController().signal, {
       now: fixedNow,
@@ -921,10 +921,16 @@ describe('windows-show-data topic resolvers', () => {
     const { request } = makeRequest({ tools: [makeTool('health_query', execute)] });
     const result = await resolveWindowsShowData(request, { topic: 'sleep' }, new AbortController().signal, { now: fixedNow });
 
-    expect(result.command).toEqual({ operation: 'show-data', topic: 'sleep', period: 'week' });
+    expect(result.command).toEqual({ operation: 'show-data', topic: 'sleep', period: 'month' });
     expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ startDate: '2026-03-17', endDate: '2026-04-15' }),
+      expect.anything(),
+      expect.anything(),
+    );
     expect(result.answer).toContain('4 retained Apple Health nights');
-    expect(result.answer).toContain('the past 7 days');
+    expect(result.answer).toContain('the past 30 days');
     expect(result.answer).toContain('trending up');
     expect(result.answer).toContain('2026-04-15 8 h');
 
@@ -1026,7 +1032,8 @@ describe('windows-show-data topic resolvers', () => {
     const taskPayload = {
       items: [
         { text: 'Submit Q1 report', scope: 'work', done: false, dueDate: '2026-04-14', dueAt: null },
-        { text: 'Morning deadline', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: '2026-04-15T11:00:00+02:00' },
+        { text: 'Late yesterday deadline', scope: 'work', done: false, dueDate: '2026-04-14', dueAt: '2026-04-14T23:30:00+02:00' },
+        { text: 'Morning deadline', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: '2026-04-15T09:00:00+02:00' },
         { text: 'Afternoon deadline', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: '2026-04-15T16:00:00+02:00' },
         { text: 'Due today no time', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: null },
         { text: 'Completed old work', scope: 'work', done: true, dueDate: '2026-04-01', dueAt: null },
@@ -1053,7 +1060,9 @@ describe('windows-show-data topic resolvers', () => {
     expect(result.command).toEqual({ operation: 'show-data', topic: 'tasks', scope: 'work', filter: 'overdue' });
     expect(result.answer).toContain('2 overdue Work Vault tasks');
     expect(result.answer).toContain('Submit Q1 report');
-    expect(result.answer).toContain('Morning deadline');
+    expect(result.answer).toContain('Late yesterday deadline');
+    // Matches Windows task-list.mjs:11,27: due today at 09:00 is "Today", not "Overdue".
+    expect(result.answer).not.toContain('Morning deadline');
     expect(result.answer).not.toContain('Afternoon deadline');
     expect(result.answer).not.toContain('Due today no time');
     expect(result.answer).not.toContain('Personal overdue');
@@ -1319,12 +1328,15 @@ describe('windows-show-data topic resolvers', () => {
     expect(result.answer).toContain('1 personal calendar event for last calendar month (2026-03-01 to 2026-03-31)');
     expect(result.answer).toContain('Dentist');
 
-    // Forward 7-day calendar week explicitly labeled "the next 7 days"
-    const weekCal = vi.fn(async () => ({
-      timeZone: 'Europe/Copenhagen',
-      events: [{ subject: 'Trip', startLocal: '2026-04-18 09:00' }],
-      truncated: true,
-    }));
+    // Calendar week is Monday–Sunday (2026-04-13 to 2026-04-19 for Wednesday 2026-04-15), matching DesktopCalendar/home-data.mjs
+    const weekCal = vi.fn(async (input: unknown) => {
+      expect(input).toEqual({ start: '2026-04-13', end: '2026-04-19', maxResults: 100 });
+      return {
+        timeZone: 'Europe/Copenhagen',
+        events: [{ subject: 'Trip', startLocal: '2026-04-18 09:00' }],
+        truncated: true,
+      };
+    });
     const { request: weekReq } = makeRequest({ tools: [makeTool('calendar_list_events', weekCal)] });
     const weekRes = await resolveWindowsShowData(
       weekReq,
@@ -1332,9 +1344,55 @@ describe('windows-show-data topic resolvers', () => {
       new AbortController().signal,
       { now: fixedNow, snapshot: FULL_V2_SNAPSHOT },
     );
-    expect(weekRes.answer).toContain('At least 1 personal calendar event for the next 7 days');
+    expect(weekRes.answer).toContain('At least 1 personal calendar event for this week (2026-04-13 to 2026-04-19)');
     expect(weekRes.answer).toContain('Trip');
     expect(weekRes.answer).toContain('list truncated');
+
+    // Calendar month is actual calendar month (no spillover grid days), across year and DST boundaries
+    const monthQueries: unknown[] = [];
+    const boundaryCal = vi.fn(async (input: unknown) => {
+      monthQueries.push(input);
+      return { timeZone: 'Europe/Copenhagen', events: [], truncated: false };
+    });
+    const { request: boundaryCalReq } = makeRequest({ tools: [makeTool('calendar_list_events', boundaryCal)] });
+
+    const janWeek = await resolveWindowsShowData(
+      boundaryCalReq,
+      { topic: 'calendar', period: 'week' },
+      new AbortController().signal,
+      { now: () => new Date('2026-01-01T10:00:00Z'), snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(janWeek.answer).toContain('this week (2025-12-29 to 2026-01-04)');
+
+    const springDstWeek = await resolveWindowsShowData(
+      boundaryCalReq,
+      { topic: 'calendar', period: 'week' },
+      new AbortController().signal,
+      { now: () => new Date('2026-03-29T10:00:00Z'), snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(springDstWeek.answer).toContain('this week (2026-03-23 to 2026-03-29)');
+
+    const fallDstMonth = await resolveWindowsShowData(
+      boundaryCalReq,
+      { topic: 'calendar', period: 'month' },
+      new AbortController().signal,
+      { now: () => new Date('2026-10-25T10:00:00Z'), snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(fallDstMonth.answer).toContain('this month (2026-10-01 to 2026-10-31)');
+
+    const decMonth = await resolveWindowsShowData(
+      boundaryCalReq,
+      { topic: 'calendar', period: 'month' },
+      new AbortController().signal,
+      { now: () => new Date('2026-12-31T10:00:00Z'), snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(decMonth.answer).toContain('this month (2026-12-01 to 2026-12-31)');
+    expect(monthQueries).toEqual([
+      { start: '2025-12-29', end: '2026-01-04', maxResults: 100 },
+      { start: '2026-03-23', end: '2026-03-29', maxResults: 100 },
+      { start: '2026-10-01', end: '2026-10-31', maxResults: 100 },
+      { start: '2026-12-01', end: '2026-12-31', maxResults: 100 },
+    ]);
 
     // Truncated + empty calendar list must fail closed instead of claiming no events
     const { request: truncEmptyReq } = makeRequest({
@@ -1366,7 +1424,7 @@ describe('windows-show-data topic resolvers', () => {
         from: '2026-04-01T00:00:00.000Z',
         to: '2026-04-15T10:00:00.000Z',
         total: { dkk: 142.5, usd: 20.75, estimatedEntries: 1, unverifiedEntries: 2, costStatus: 'unverified' },
-        unpricedToolCalls: [{ tool: 'x_read', calls: 3 }],
+        unpricedToolCalls: [{ tool: 'x_read', count: '3', costStatus: 'unverified' }],
         truncated: false,
       };
     });
@@ -1419,11 +1477,69 @@ describe('windows-show-data topic resolvers', () => {
     expect(result.answer).toContain('unverified pricing');
     expect(result.answer).toContain('1 estimated entry');
     expect(result.answer).toContain('2 unverified entries');
-    expect(result.answer).toContain('unpriced tool group');
+    expect(result.answer).toContain('3 unpriced tool calls (cost unverified)');
     expect(result.answer).toContain('310.25 DKK');
     expect(result.answer).toContain('Europe/Copenhagen 2026-04-01 to 2026-04-15');
     expect(result.answer).toContain('2026-04-14');
-    expect(result.answer).toContain('not combined');
+    expect(result.answer).toContain('Reported separately in UTC and Europe/Copenhagen (not combined).');
+    expect(result.answer).not.toContain('Ranges differ');
+
+    // last_month: get_usage returns exclusive UTC midnight (April 1 00:00Z); must display inclusive March 31 without spurious mismatch
+    const lastMonthBilling: UsageBilling = {
+      azure: vi.fn(async (period) => {
+        expect(period).toBe('last_month');
+        return {
+          period: 'last_month',
+          groupBy: 'service',
+          timeZone: 'Europe/Copenhagen',
+          today: '2026-04-15',
+          bill: {
+            status: 'ok',
+            fetchedAt: '2026-04-15T10:00:00Z',
+            stale: false,
+            currency: 'DKK',
+            from: '2026-03-01',
+            to: '2026-03-31',
+            days: 31,
+            billedThrough: '2026-03-31',
+            total: 290,
+            previous: null,
+            groups: [],
+            groupCount: 0,
+            series: [],
+            daily: [],
+          },
+          budget: { status: 'not_connected', reason: 'none', checkedAt: '2026-04-15T10:00:00Z' },
+        };
+      }),
+      github: vi.fn(async () => ({ status: 'not_connected' as const, reason: 'none', checkedAt: '' })),
+      close: async () => undefined,
+    };
+    const { request: lastMonthReq } = makeRequest({
+      tools: [makeTool('get_usage', async (input) => {
+        expect(input).toEqual({ period: 'last_month' });
+        return {
+          period: 'last_month',
+          from: '2026-03-01T00:00:00.000Z',
+          to: '2026-04-01T00:00:00.000Z',
+          total: { dkk: 120, usd: 17.5, estimatedEntries: 0, unverifiedEntries: 0, costStatus: 'measured' },
+          unpricedToolCalls: [],
+          truncated: false,
+        };
+      })],
+      usageBilling: lastMonthBilling,
+    });
+    const lastMonthRes = await resolveWindowsShowData(
+      lastMonthReq,
+      { topic: 'usage', period: 'last_month' },
+      new AbortController().signal,
+      { now: fixedNow },
+    );
+    expect(lastMonthRes.answer).toContain('UTC 2026-03-01 to 2026-03-31');
+    expect(lastMonthRes.answer).not.toContain('2026-04-01');
+    expect(lastMonthRes.answer).toContain('Europe/Copenhagen 2026-03-01 to 2026-03-31');
+    expect(lastMonthRes.answer).not.toContain('Ranges differ');
+    expect(lastMonthRes.answer).toContain('Reported separately in UTC and Europe/Copenhagen (not combined).');
 
     // Copenhagen month boundary (2026-04-30T22:30:00Z is 2026-05-01 00:30 CEST) + null Azure currency (never assumes USD!)
     const boundaryNow = () => new Date('2026-04-30T22:30:00Z');
@@ -2000,7 +2116,7 @@ describe('windows-show-data offline integration with real backend tools and vaul
           },
         ],
         totalEntries: '1',
-        toolCalls: [{ tool: 'x_read', calls: 2 }],
+        toolCalls: [{ tool: 'x_read', count: '3', costStatus: 'unverified' }],
       }),
     };
     const { request } = makeRequest({
@@ -2017,8 +2133,18 @@ describe('windows-show-data offline integration with real backend tools and vaul
     expect(res.answer).toContain('1.75 DKK');
     expect(res.answer).toContain('0.25 USD');
     expect(res.answer).toContain('estimated pricing');
-    expect(res.answer).toContain('unpriced tool group');
+    expect(res.answer).toContain('3 unpriced tool calls (cost unverified)');
     expect(res.answer).toContain('UTC');
+
+    // Real getUsageTool with last_month emits exclusive UTC midnight; resolver displays inclusive end day
+    const lastMonthUsage = await resolveWindowsShowData(
+      request,
+      { topic: 'usage', period: 'last_month' },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
+    );
+    expect(lastMonthUsage.answer).toContain('3 unpriced tool calls (cost unverified)');
+    expect(lastMonthUsage.answer).toMatch(/UTC \d{4}-\d{2}-01 to \d{4}-\d{2}-(?:28|29|30|31)/u);
   });
 
   it('integrates with real createVaultModule + createGitHubVaultClient for authoritative yesterday note history', async () => {
@@ -2142,6 +2268,7 @@ describe('windows-show-data offline integration with real backend tools and vaul
       });
       expect(res.answer).toContain('Q2 Architecture v2');
       expect(res.answer).toContain('2026-04-14');
+      expect(res.answer).toContain('Git commit timestamps');
 
       // Direct call with non-owner principal is rejected by the internal adapter itself
       const { request: nonOwnerReq } = makeRequest({
@@ -2160,5 +2287,503 @@ describe('windows-show-data offline integration with real backend tools and vaul
     } finally {
       await app.close();
     }
+  });
+
+  it('tracks yesterday note edits by verified ancestry across same-second ties, clock skew, nonlinear/gap history, and atomic path transitions', async () => {
+    interface SyntheticCommit {
+      sha: string;
+      date: string;
+      message: string;
+      parents: string[];
+      files: Array<{ filename: string; previous_filename?: string; status: string; changes?: number }>;
+    }
+
+    async function runHistory(params: {
+      commits: SyntheticCommit[];
+      indexedPaths: string[];
+      commitListOverride?: Array<{ sha: string; date: string; message: string; parents: string[] }>;
+    }) {
+      const bySha = new Map(params.commits.map((c) => [c.sha, c]));
+      const listEntries = (params.commitListOverride ?? params.commits).map((c) => ({
+        sha: c.sha,
+        commit: { committer: { date: c.date }, message: c.message },
+        parents: c.parents.map((sha) => ({ sha })),
+      }));
+      const blobs = params.indexedPaths.map((path, idx) => ({
+        path,
+        sha: idx.toString(16).padStart(40, '0'),
+      }));
+      const fetcher = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('/git/trees/')) {
+          return new Response(JSON.stringify({
+            truncated: false,
+            tree: blobs.map((b) => ({ path: b.path, sha: b.sha, type: 'blob', mode: '100644', size: 64 })),
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.includes('/commits?')) {
+          return new Response(JSON.stringify(listEntries), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        const match = /\/commits\/([0-9a-f]{40})$/u.exec(url);
+        const detail = match ? bySha.get(match[1]!) : undefined;
+        if (detail) {
+          return new Response(JSON.stringify({
+            sha: detail.sha,
+            commit: { committer: { date: detail.date }, message: detail.message },
+            parents: detail.parents.map((sha) => ({ sha })),
+            files: detail.files.map((f) => ({ changes: 1, ...f })),
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const client = createGitHubVaultClient({
+        tokenIssuer: { issueForContentsWrite: async () => 'synthetic-token' },
+        fetcher,
+      });
+      const indexStore = {
+        files: async () => blobs.map((b) => ({ path: b.path, blobSha: b.sha, titleMissing: false, embeddingMissing: false })),
+        deleteFiles: async () => undefined,
+        graphFiles: async () => blobs.map((b) => ({
+          path: b.path,
+          title: b.path.slice(b.path.lastIndexOf('/') + 1, -3),
+          folder: b.path.includes('/') ? b.path.slice(0, b.path.indexOf('/')) : '',
+          directory: b.path.includes('/') ? b.path.slice(0, b.path.lastIndexOf('/')) : '',
+          updatedAt: new Date('2026-04-15T08:00:00Z'),
+        })),
+      } as unknown as VaultIndexStore;
+
+      const app = Fastify();
+      app.decorate('ownerObjectId', OWNER_ID);
+      const mod = createVaultModule({ client, indexStore, memoryStore: { getSourceMessage: async () => null } });
+      await mod.synchronize(new AbortController().signal);
+      await mod.registerRoutes(app);
+      try {
+        const { request } = makeRequest({ vaultNoteHistory: app.vaultNoteHistory });
+        return await resolveWindowsShowData(
+          request,
+          { topic: 'note', period: 'yesterday' },
+          new AbortController().signal,
+          { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
+        );
+      } finally {
+        await app.close();
+      }
+    }
+
+    const s1 = '1'.repeat(40);
+    const s2 = '2'.repeat(40);
+    const s3 = '3'.repeat(40);
+    const s4 = '4'.repeat(40);
+
+    // 1. Same-second parent edit then child rename (order comes from ancestry, not timestamp sort)
+    const sameSecondRename = await runHistory({
+      indexedPaths: ['Work/Renamed.md'],
+      commits: [
+        {
+          sha: s2,
+          date: '2026-04-14T14:00:00Z',
+          message: 'jarvis: rename note',
+          parents: [s1],
+          files: [{ filename: 'Work/Renamed.md', previous_filename: 'Work/Original.md', status: 'renamed' }],
+        },
+        {
+          sha: s1,
+          date: '2026-04-14T14:00:00Z',
+          message: 'edit note',
+          parents: [s4],
+          files: [{ filename: 'Work/Original.md', status: 'modified' }],
+        },
+      ],
+    });
+    expect(sameSecondRename.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Work/Renamed.md' });
+
+    // 2. Same-second parent edit then child delete -> not_found (with honest Git commit-time note)
+    const sameSecondDeleteErr = await expectShowDataError(
+      runHistory({
+        indexedPaths: ['Work/Other.md'],
+        commits: [
+          {
+            sha: s2,
+            date: '2026-04-14T14:00:00Z',
+            message: 'delete note',
+            parents: [s1],
+            files: [{ filename: 'Work/Original.md', status: 'removed' }],
+          },
+          {
+            sha: s1,
+            date: '2026-04-14T14:00:00Z',
+            message: 'edit note',
+            parents: [s4],
+            files: [{ filename: 'Work/Original.md', status: 'modified' }],
+          },
+        ],
+      }),
+      'not_found',
+    );
+    expect(sameSecondDeleteErr.message).toContain('Git commit timestamps');
+
+    // 3. Chain skew across midnight (22:00Z is Copenhagen midnight):
+    //    s1 (21:55Z, yesterday) edits A -> s2 (22:05Z, today) renames A->B & edits Today -> s3 (21:58Z, skewed back into yesterday) deletes B
+    await expectShowDataError(
+      runHistory({
+        indexedPaths: ['Work/Today.md'],
+        commits: [
+          {
+            sha: s3,
+            date: '2026-04-14T21:58:00Z',
+            message: 'delete moved note',
+            parents: [s2],
+            files: [{ filename: 'Work/B.md', status: 'removed' }],
+          },
+          {
+            sha: s2,
+            date: '2026-04-14T22:05:00Z',
+            message: 'rename and edit today',
+            parents: [s1],
+            files: [
+              { filename: 'Work/B.md', previous_filename: 'Work/A.md', status: 'renamed' },
+              { filename: 'Work/Today.md', status: 'modified' },
+            ],
+          },
+          {
+            sha: s1,
+            date: '2026-04-14T21:55:00Z',
+            message: 'edit yesterday',
+            parents: [s4],
+            files: [{ filename: 'Work/A.md', status: 'modified' }],
+          },
+        ],
+      }),
+      'not_found',
+    );
+
+    // 4. Nonlinear merge commit or ancestry gap -> fails closed (upstream_unavailable)
+    await expectShowDataError(
+      runHistory({
+        indexedPaths: ['Work/A.md'],
+        commits: [
+          {
+            sha: s2,
+            date: '2026-04-14T15:00:00Z',
+            message: 'merge branch',
+            parents: [s1, s3],
+            files: [],
+          },
+          {
+            sha: s1,
+            date: '2026-04-14T14:00:00Z',
+            message: 'edit',
+            parents: [s4],
+            files: [{ filename: 'Work/A.md', status: 'modified' }],
+          },
+        ],
+      }),
+      'upstream_unavailable',
+    );
+    await expectShowDataError(
+      runHistory({
+        indexedPaths: ['Work/A.md'],
+        commits: [
+          {
+            sha: s3,
+            date: '2026-04-15T08:00:00Z',
+            message: 'tip with missing parent s2',
+            parents: [s2],
+            files: [],
+          },
+          {
+            sha: s1,
+            date: '2026-04-14T14:00:00Z',
+            message: 'detached edit',
+            parents: [s4],
+            files: [{ filename: 'Work/A.md', status: 'modified' }],
+          },
+        ],
+      }),
+      'upstream_unavailable',
+    );
+
+    // 5. Atomic single-commit A->B & B->C: tracked A resolves to B (not C)
+    const chainMove = await runHistory({
+      indexedPaths: ['Work/B.md', 'Work/C.md'],
+      commits: [
+        {
+          sha: s2,
+          date: '2026-04-15T08:00:00Z',
+          message: 'chain rename',
+          parents: [s1],
+          files: [
+            { filename: 'Work/B.md', previous_filename: 'Work/A.md', status: 'renamed' },
+            { filename: 'Work/C.md', previous_filename: 'Work/B.md', status: 'renamed' },
+          ],
+        },
+        {
+          sha: s1,
+          date: '2026-04-14T14:00:00Z',
+          message: 'edit A',
+          parents: [s4],
+          files: [{ filename: 'Work/A.md', status: 'modified' }],
+        },
+      ],
+    });
+    expect(chainMove.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Work/B.md' });
+
+    // 6. Atomic single-commit swap A<->B: tracked A resolves to B (not A)
+    const swapMove = await runHistory({
+      indexedPaths: ['Work/A.md', 'Work/B.md'],
+      commits: [
+        {
+          sha: s2,
+          date: '2026-04-15T08:00:00Z',
+          message: 'swap notes',
+          parents: [s1],
+          files: [
+            { filename: 'Work/B.md', previous_filename: 'Work/A.md', status: 'renamed' },
+            { filename: 'Work/A.md', previous_filename: 'Work/B.md', status: 'renamed' },
+          ],
+        },
+        {
+          sha: s1,
+          date: '2026-04-14T14:00:00Z',
+          message: 'edit A',
+          parents: [s4],
+          files: [{ filename: 'Work/A.md', status: 'modified' }],
+        },
+      ],
+    });
+    expect(swapMove.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Work/B.md' });
+
+    // 7. Overwrite X->B drops previously edited B; remove then recreate A drops previously edited A
+    await expectShowDataError(
+      runHistory({
+        indexedPaths: ['Work/B.md'],
+        commits: [
+          {
+            sha: s2,
+            date: '2026-04-15T08:00:00Z',
+            message: 'overwrite B with X',
+            parents: [s1],
+            files: [{ filename: 'Work/B.md', previous_filename: 'Work/X.md', status: 'renamed' }],
+          },
+          {
+            sha: s1,
+            date: '2026-04-14T14:00:00Z',
+            message: 'edit B',
+            parents: [s4],
+            files: [{ filename: 'Work/B.md', status: 'modified' }],
+          },
+        ],
+      }),
+      'not_found',
+    );
+    await expectShowDataError(
+      runHistory({
+        indexedPaths: ['Work/A.md'],
+        commits: [
+          {
+            sha: s3,
+            date: '2026-04-15T09:00:00Z',
+            message: 'recreate A',
+            parents: [s2],
+            files: [{ filename: 'Work/A.md', status: 'added' }],
+          },
+          {
+            sha: s2,
+            date: '2026-04-15T08:00:00Z',
+            message: 'remove A',
+            parents: [s1],
+            files: [{ filename: 'Work/A.md', status: 'removed' }],
+          },
+          {
+            sha: s1,
+            date: '2026-04-14T14:00:00Z',
+            message: 'edit A',
+            parents: [s4],
+            files: [{ filename: 'Work/A.md', status: 'modified' }],
+          },
+        ],
+      }),
+      'not_found',
+    );
+
+    // 8. Long (>500 char) jarvis: rename note JSON with low-similarity removed+added (and without double-applying)
+    const longFolder = `Work/${'nested/'.repeat(18)}`;
+    const longOld = `${longFolder}Old.md`;
+    const longNew = `${longFolder}New.md`;
+    const longRenameMsg = `jarvis: rename note\n\n${JSON.stringify({ from: longOld, to: longNew, note: 'a'.repeat(300) })}`;
+    expect(longRenameMsg.length).toBeGreaterThan(500);
+    const longRename = await runHistory({
+      indexedPaths: [longNew, 'Work/Backlink.md'],
+      commits: [
+        {
+          sha: s2,
+          date: '2026-04-15T08:00:00Z',
+          message: longRenameMsg,
+          parents: [s1],
+          files: [
+            { filename: longOld, status: 'removed' },
+            { filename: longNew, status: 'added' },
+            { filename: 'Work/Backlink.md', status: 'modified' },
+          ],
+        },
+        {
+          sha: s1,
+          date: '2026-04-14T14:00:00Z',
+          message: 'edit long path note',
+          parents: [s4],
+          files: [{ filename: longOld, status: 'modified' }],
+        },
+      ],
+    });
+    expect(longRename.command).toEqual({ operation: 'show-data', topic: 'note', notePath: longNew });
+
+    // jarvis: rename note metadata + Git status:'renamed' in the same commit is idempotent (not double-applied)
+    const idempotentRename = await runHistory({
+      indexedPaths: ['Work/Final.md'],
+      commits: [
+        {
+          sha: s2,
+          date: '2026-04-15T08:00:00Z',
+          message: `jarvis: rename note\n\n${JSON.stringify({ from: 'Work/Start.md', to: 'Work/Final.md' })}`,
+          parents: [s1],
+          files: [{ filename: 'Work/Final.md', previous_filename: 'Work/Start.md', status: 'renamed' }],
+        },
+        {
+          sha: s1,
+          date: '2026-04-14T14:00:00Z',
+          message: 'edit start',
+          parents: [s4],
+          files: [{ filename: 'Work/Start.md', status: 'modified' }],
+        },
+      ],
+    });
+    expect(idempotentRename.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Work/Final.md' });
+
+    // In-window jarvis: move note is structural and does not count as a genuine content edit
+    await expectShowDataError(
+      runHistory({
+        indexedPaths: ['Personal/MovedOnly.md'],
+        commits: [
+          {
+            sha: s1,
+            date: '2026-04-14T14:00:00Z',
+            message: 'jarvis: move note',
+            parents: [s4],
+            files: [
+              { filename: 'Work/MovedOnly.md', status: 'removed' },
+              { filename: 'Personal/MovedOnly.md', status: 'added' },
+              { filename: 'Personal/Backlink.md', status: 'modified' },
+            ],
+          },
+        ],
+      }),
+      'not_found',
+    );
+
+    // Malformed rename metadata fails closed instead of silently reporting absence
+    await expectShowDataError(
+      runHistory({
+        indexedPaths: ['Work/New.md'],
+        commits: [
+          {
+            sha: s2,
+            date: '2026-04-15T08:00:00Z',
+            message: 'jarvis: rename note\n\n{"from":"Work/Old.md"',
+            parents: [s1],
+            files: [
+              { filename: 'Work/Old.md', status: 'removed' },
+              { filename: 'Work/New.md', status: 'added' },
+            ],
+          },
+          {
+            sha: s1,
+            date: '2026-04-14T14:00:00Z',
+            message: 'edit',
+            parents: [s4],
+            files: [{ filename: 'Work/Old.md', status: 'modified' }],
+          },
+        ],
+      }),
+      'upstream_unavailable',
+    );
+
+    // 9. jarvis: move note and jarvis: rename folder with low-similarity removed+added files
+    const moveNoteRes = await runHistory({
+      indexedPaths: ['Personal/Plan.md'],
+      commits: [
+        {
+          sha: s2,
+          date: '2026-04-15T08:00:00Z',
+          message: 'jarvis: move note',
+          parents: [s1],
+          files: [
+            { filename: 'Work/Plan.md', status: 'removed' },
+            { filename: 'Personal/Plan.md', status: 'added' },
+          ],
+        },
+        {
+          sha: s1,
+          date: '2026-04-14T14:00:00Z',
+          message: 'edit plan',
+          parents: [s4],
+          files: [{ filename: 'Work/Plan.md', status: 'modified' }],
+        },
+      ],
+    });
+    expect(moveNoteRes.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Personal/Plan.md' });
+
+    const folderMoveRes = await runHistory({
+      indexedPaths: ['Work/Q2/Plan.md', 'Work/Q2/Notes.md'],
+      commits: [
+        {
+          sha: s2,
+          date: '2026-04-15T08:00:00Z',
+          message: 'jarvis: rename folder',
+          parents: [s1],
+          files: [
+            { filename: 'Work/Q1/Plan.md', status: 'removed' },
+            { filename: 'Work/Q1/Notes.md', status: 'removed' },
+            { filename: 'Work/Q2/Plan.md', status: 'added' },
+            { filename: 'Work/Q2/Notes.md', status: 'added' },
+          ],
+        },
+        {
+          sha: s1,
+          date: '2026-04-14T14:00:00Z',
+          message: 'edit plan',
+          parents: [s4],
+          files: [{ filename: 'Work/Q1/Plan.md', status: 'modified' }],
+        },
+      ],
+    });
+    expect(folderMoveRes.command).toEqual({ operation: 'show-data', topic: 'note', notePath: 'Work/Q2/Plan.md' });
+
+    // 10. Unresolved low-similarity move (tracked removed + unrelated added .md) fails closed; never guesses or reports absence
+    await expectShowDataError(
+      runHistory({
+        indexedPaths: ['Personal/Unrelated.md'],
+        commits: [
+          {
+            sha: s2,
+            date: '2026-04-15T08:00:00Z',
+            message: 'reorganize manually',
+            parents: [s1],
+            files: [
+              { filename: 'Work/Plan.md', status: 'removed' },
+              { filename: 'Personal/Unrelated.md', status: 'added' },
+            ],
+          },
+          {
+            sha: s1,
+            date: '2026-04-14T14:00:00Z',
+            message: 'edit plan',
+            parents: [s4],
+            files: [{ filename: 'Work/Plan.md', status: 'modified' }],
+          },
+        ],
+      }),
+      'upstream_unavailable',
+    );
   });
 });
