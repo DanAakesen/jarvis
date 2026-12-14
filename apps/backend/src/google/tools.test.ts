@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyRequest } from 'fastify';
 import pino from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { localDateTimeUtc } from '../calendar-time.js';
 import { vaultCredentials, type Account, type ICloudCredentials } from '../icloud/credentials.js';
 import { ICloudCalendar } from '../icloud/calendar.js';
 import { calendarDiscovery } from '../proactive/sources/calendar-reader.js';
@@ -2842,7 +2843,7 @@ describe('iCloud in the owner Calendar API', () => {
   const base = '/calendar/events';
   const connect = '/calendar/icloud';
   const hold = (id: string, lines: string) => `BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:${id}\nSUMMARY:${id}\n${lines}\nEND:VEVENT\nEND:VCALENDAR`;
-  function fixture(store?: ICloudCredentials) {
+  function fixture(store?: ICloudCredentials, options?: { filterReportUtc?: boolean }) {
     const google = scriptedGoogle({ calendarPage: () => ({ items: [{ id: 'g', summary: 'Google', start: { date: '2026-03-28' }, end: { date: '2026-03-29' } }] }) });
     const files = new Map([
       ['daily', hold('daily', 'DTSTART;TZID=Europe/Copenhagen:20260328T090000\nDTEND;TZID=Europe/Copenhagen:20260328T100000\nRRULE:FREQ=DAILY;COUNT=3')],
@@ -2851,7 +2852,21 @@ describe('iCloud in the owner Calendar API', () => {
     const state = { stored: undefined as Account | undefined, password: pair.appPassword, missingStatus: 404,
       down: false, slow: false, race: false, discoveryDelay: 0, discoveries: 0, elapsed: 0 };
     const writes: string[] = [];
+    const reports: Array<{ start: string; end: string }> = [];
     let version = 1;
+    const parseStamp = (value: string) => Date.parse(
+      `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}T${value.slice(9, 11)}:${value.slice(11, 13)}:${value.slice(13, 15)}Z`,
+    );
+    const matchesUtcDateRange = (text: string, rangeStart: number, rangeEnd: number) => {
+      const startDate = /DTSTART;VALUE=DATE:(\d{4})(\d{2})(\d{2})/u.exec(text);
+      if (!startDate) return true;
+      const startMs = Date.UTC(Number(startDate[1]), Number(startDate[2]) - 1, Number(startDate[3]));
+      const endDate = /DTEND;VALUE=DATE:(\d{4})(\d{2})(\d{2})/u.exec(text);
+      const endMs = endDate
+        ? Date.UTC(Number(endDate[1]), Number(endDate[2]) - 1, Number(endDate[3]))
+        : startMs + 86_400_000;
+      return startMs < rangeEnd && endMs > rangeStart;
+    };
     const multi = (rows: string) => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${rows}</d:multistatus>`, { status: 207 });
     const row = (href: string, props: string) => `<d:response><d:href>${href}</d:href><d:propstat><d:prop>${props}</d:prop>
       <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
@@ -2879,7 +2894,13 @@ describe('iCloud in the owner Calendar API', () => {
       const etag = `"v${version}"`;
       if (request.method === 'REPORT') {
         if (!url.pathname.endsWith('/family/')) return multi('');
-        return multi([...files].map(([name, text]) => row(url.pathname + name + '.ics',
+        const body = await request.text();
+        const range = /<c:time-range start="([^"]+)" end="([^"]+)"\/>/u.exec(body);
+        if (range) reports.push({ start: range[1]!, end: range[2]! });
+        const entries = options?.filterReportUtc && range
+          ? [...files].filter(([, text]) => matchesUtcDateRange(text, parseStamp(range[1]!), parseStamp(range[2]!)))
+          : [...files];
+        return multi(entries.map(([name, text]) => row(url.pathname + name + '.ics',
           `<d:getetag>${etag}</d:getetag><c:calendar-data content-type="text/calendar" version="2.0"><![CDATA[${text}]]></c:calendar-data>`)).join(''));
       }
       const name = url.pathname.split('/').at(-1)!.slice(0, -4);
@@ -2907,7 +2928,7 @@ describe('iCloud in the owner Calendar API', () => {
       expect(result.iCloud).toBe('connected');
       return result.calendars;
     };
-    return { app, google, module, files, state, writes, get, calendars, iCloud };
+    return { app, google, module, files, state, writes, reports, get, calendars, iCloud };
   }
 
   it('starts without a vault secret and refuses connection changes before parsing the body', async ({ onTestFinished }) => {
@@ -3209,5 +3230,251 @@ describe('iCloud in the owner Calendar API', () => {
     expect(files.has(id)).toBe(false);
     expect(writes).toEqual(['PUT', 'PUT', 'PUT', 'DELETE']);
     expect(google.calls).toEqual([]);
+  });
+
+  it('rejects equal all-day bounds in Google and iCloud free-slot checks while keeping valid implicit, cancelled, timed-marker and unrelated-day events', async ({ onTestFinished }) => {
+    const { app, files, state, iCloud } = fixture();
+    onTestFinished(() => app.close());
+    state.stored = pair;
+    files.clear();
+    const incomplete = { outcome: 'error', result: { error: 'Personal calendar coverage is incomplete. Check Google Calendar and connected calendars again later.' } };
+
+    // Google equal all-day bounds fail closed for both local sub-day and whole-day queries.
+    const badGoogle = tools({
+      events: [{ id: 'bad', summary: 'Broken', start: { date: '2026-11-23' }, end: { date: '2026-11-23' } }],
+    });
+    for (const range of [
+      { startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60 },
+      { startDateTime: '2026-11-23T00:00:00+01:00', endDateTime: '2026-11-24T00:00:00+01:00', durationMinutes: 60 },
+    ]) {
+      const outcome = await badGoogle.call('calendar_find_free_slots', range);
+      expect(outcome).toMatchObject(incomplete);
+      expect((outcome.result as Json).slots).toBeUndefined();
+    }
+    const okGoogle = tools({
+      events: [
+        { id: 'c', status: 'cancelled', start: { date: '2026-11-23' }, end: { date: '2026-11-23' } },
+        { id: 'z', summary: 'Marker', start: { dateTime: '2026-11-23T10:00:00+01:00' }, end: { dateTime: '2026-11-23T10:00:00+01:00' } },
+      ],
+    });
+    expect(await okGoogle.call('calendar_find_free_slots', {
+      startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [{ start: '2026-11-23T08:00:00.000Z', end: '2026-11-23T16:00:00.000Z' }] } });
+
+    // Real synthetic ICS through ICloudCalendar adapter + calendar_find_free_slots.
+    const { call } = tools({ events: [], calendarProviders: [iCloud] });
+    files.set('malformed', hold('malformed', 'DTSTART;VALUE=DATE:20261123\nDTEND;VALUE=DATE:20261123'));
+    for (const range of [
+      { startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60 },
+      { startDateTime: '2026-11-23T00:00:00+01:00', endDateTime: '2026-11-24T00:00:00+01:00', durationMinutes: 60 },
+    ]) {
+      const outcome = await call('calendar_find_free_slots', range);
+      expect(outcome).toMatchObject(incomplete);
+      expect((outcome.result as Json).slots).toBeUndefined();
+    }
+    // Unrelated day is not poisoned by malformed event on 2026-11-23.
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-24T09:00:00+01:00', endDateTime: '2026-11-24T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [{ start: '2026-11-24T08:00:00.000Z', end: '2026-11-24T16:00:00.000Z' }] } });
+
+    // Recurring malformed all-day fails on covered day without poisoning later unrelated day;
+    // a malformed detached exception on an unrelated day does not poison a valid recurring occurrence.
+    files.clear();
+    files.set('rec-bad', hold('rec-bad', 'DTSTART;VALUE=DATE:20261123\nDTEND;VALUE=DATE:20261123\nRRULE:FREQ=DAILY;COUNT=2'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject(incomplete);
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-25T09:00:00+01:00', endDateTime: '2026-11-25T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [{ start: '2026-11-25T08:00:00.000Z', end: '2026-11-25T16:00:00.000Z' }] } });
+
+    files.clear();
+    files.set('rec-exc', [
+      'BEGIN:VCALENDAR', 'VERSION:2.0',
+      'BEGIN:VEVENT', 'UID:rec-exc', 'SUMMARY:Standup',
+      'DTSTART;TZID=Europe/Copenhagen:20261122T100000', 'DTEND;TZID=Europe/Copenhagen:20261122T110000',
+      'RRULE:FREQ=DAILY;COUNT=3', 'END:VEVENT',
+      'BEGIN:VEVENT', 'UID:rec-exc', 'SUMMARY:Broken past day',
+      'RECURRENCE-ID;TZID=Europe/Copenhagen:20261122T100000',
+      'DTSTART;VALUE=DATE:20261122', 'DTEND;VALUE=DATE:20261122', 'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-24T09:00:00+01:00', endDateTime: '2026-11-24T12:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({
+      outcome: 'ok',
+      result: { truncated: false, slots: [
+        { start: '2026-11-24T08:00:00.000Z', end: '2026-11-24T09:00:00.000Z' },
+        { start: '2026-11-24T10:00:00.000Z', end: '2026-11-24T11:00:00.000Z' },
+      ] },
+    });
+
+    // Valid implicit one-day DTEND omission blocks the whole day without failing.
+    files.clear();
+    files.set('implicit', hold('implicit', 'DTSTART;VALUE=DATE:20261123'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [] } });
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-24T09:00:00+01:00', endDateTime: '2026-11-24T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [{ start: '2026-11-24T08:00:00.000Z', end: '2026-11-24T16:00:00.000Z' }] } });
+
+    // Cancelled equal all-day and valid zero-length timed marker in ICS stay verified free.
+    files.clear();
+    files.set('cancelled', hold('cancelled', 'STATUS:CANCELLED\nDTSTART;VALUE=DATE:20261123\nDTEND;VALUE=DATE:20261123'));
+    files.set('timed-zero', hold('timed-zero', 'DTSTART:20261123T090000Z\nDTEND:20261123T090000Z'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [{ start: '2026-11-23T08:00:00.000Z', end: '2026-11-23T16:00:00.000Z' }] } });
+  });
+
+  it('overfetches bounded CalDAV REPORT windows so UTC-evaluated floating DATE events are never missed on short local subranges, adjacent days or DST', async ({ onTestFinished }) => {
+    const { app, files, state, reports, iCloud } = fixture(undefined, { filterReportUtc: true });
+    onTestFinished(() => app.close());
+    state.stored = pair;
+    const { call } = tools({ events: [], calendarProviders: [iCloud] });
+
+    // Summer UTC+2: 2026-07-10 00:00-01:30 local is 2026-07-09T22:00Z-23:30Z (previous UTC day).
+    files.clear();
+    files.set('prev', hold('prev', 'DTSTART;VALUE=DATE:20260709\nDTEND;VALUE=DATE:20260710'));
+    files.set('target', hold('target', 'DTSTART;VALUE=DATE:20260710\nDTEND;VALUE=DATE:20260711'));
+    files.set('next', hold('next', 'DTSTART;VALUE=DATE:20260711\nDTEND;VALUE=DATE:20260712'));
+    reports.length = 0;
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-07-10T00:00:00+02:00', endDateTime: '2026-07-10T01:30:00+02:00', durationMinutes: 30,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [] } });
+    // Bounded overfetch: 26h before 2026-07-09T22:00Z and 26h after 2026-07-09T23:30Z.
+    expect(reports.at(-1)).toEqual({ start: '20260708T200000Z', end: '20260711T013000Z' });
+
+    // Removing 2026-07-10 leaves adjacent-day events that overfetch returns, but exact owner-local overlap excludes them.
+    files.delete('target');
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-07-10T00:00:00+02:00', endDateTime: '2026-07-10T01:30:00+02:00', durationMinutes: 30,
+    })).toMatchObject({
+      outcome: 'ok',
+      result: { truncated: false, slots: [{ start: '2026-07-09T22:00:00.000Z', end: '2026-07-09T23:30:00.000Z' }] },
+    });
+
+    // Spring-forward (2026-03-29) and fall-back (2026-10-25) early-morning local subranges.
+    for (const [prev, day, next, startDateTime, endDateTime, utcStart, utcEnd] of [
+      ['20260328', '20260329', '20260330', '2026-03-29T00:00:00+01:00', '2026-03-29T00:45:00+01:00', '2026-03-28T23:00:00.000Z', '2026-03-28T23:45:00.000Z'],
+      ['20261024', '20261025', '20261026', '2026-10-25T00:00:00+02:00', '2026-10-25T01:30:00+02:00', '2026-10-24T22:00:00.000Z', '2026-10-24T23:30:00.000Z'],
+    ] as const) {
+      files.clear();
+      files.set('p', hold('p', `DTSTART;VALUE=DATE:${prev}\nDTEND;VALUE=DATE:${day}`));
+      files.set('d', hold('d', `DTSTART;VALUE=DATE:${day}\nDTEND;VALUE=DATE:${next}`));
+      files.set('n', hold('n', `DTSTART;VALUE=DATE:${next}`));
+      expect(await call('calendar_find_free_slots', { startDateTime, endDateTime, durationMinutes: 30 })).toMatchObject({
+        outcome: 'ok', result: { truncated: false, slots: [] },
+      });
+      files.delete('d');
+      expect(await call('calendar_find_free_slots', { startDateTime, endDateTime, durationMinutes: 30 })).toMatchObject({
+        outcome: 'ok', result: { truncated: false, slots: [{ start: utcStart, end: utcEnd }] },
+      });
+    }
+
+    // Cancellation propagates cleanly and exceeding the 2000-event cap fails closed.
+    const controller = new AbortController();
+    controller.abort(new DOMException('Aborted', 'AbortError'));
+    await expect(call(
+      'calendar_find_free_slots',
+      { startDateTime: '2026-07-10T00:00:00+02:00', endDateTime: '2026-07-10T01:30:00+02:00', durationMinutes: 30 },
+      danMessage,
+      undefined,
+      controller.signal,
+    )).rejects.toMatchObject({ name: 'AbortError' });
+
+    files.clear();
+    files.set('a', hold('a', 'DTSTART:20260710T000000Z\nDTEND:20260710T000100Z\nRRULE:FREQ=MINUTELY;COUNT=1500'));
+    files.set('b', hold('b', 'DTSTART:20260710T000000Z\nDTEND:20260710T000100Z\nRRULE:FREQ=MINUTELY;COUNT=600'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-07-10T00:00:00+02:00', endDateTime: '2026-07-11T04:00:00+02:00', durationMinutes: 30,
+    })).toMatchObject({
+      outcome: 'error',
+      result: { error: 'Personal calendar coverage is incomplete. Check Google Calendar and connected calendars again later.' },
+    });
+  });
+
+  it('resolves ambiguous DST fall-back TZID starts to first occurrence across hour and non-hour zones while preserving explicit UTC and write safety', async ({ onTestFinished }) => {
+    // Default localDateTimeUtc behavior stays intact; opt-in disambiguation handles 1h, 30m and 45m zones.
+    expect(localDateTimeUtc('2026-10-25T02:00:00', 'Europe/Copenhagen')?.toISOString()).toBe('2026-10-25T01:00:00.000Z');
+    expect(localDateTimeUtc('2026-10-25T02:00:00', 'Europe/Copenhagen', { disambiguation: 'earlier' })?.toISOString()).toBe('2026-10-25T00:00:00.000Z');
+    expect(localDateTimeUtc('2026-10-25T03:00:00', 'Europe/Copenhagen', { disambiguation: 'earlier' })?.toISOString()).toBe('2026-10-25T02:00:00.000Z');
+    expect(localDateTimeUtc('2026-04-05T01:30:00', 'Australia/Lord_Howe')?.toISOString()).toBe('2026-04-04T15:00:00.000Z');
+    expect(localDateTimeUtc('2026-04-05T01:30:00', 'Australia/Lord_Howe', { disambiguation: 'earlier' })?.toISOString()).toBe('2026-04-04T14:30:00.000Z');
+    expect(localDateTimeUtc('2026-04-05T02:00:00', 'Australia/Lord_Howe', { disambiguation: 'earlier' })?.toISOString()).toBe('2026-04-04T15:30:00.000Z');
+    expect(localDateTimeUtc('2026-04-05T02:45:00', 'Pacific/Chatham', { disambiguation: 'earlier' })?.toISOString()).toBe('2026-04-04T13:00:00.000Z');
+
+    const { app, files, state, calendars, get, iCloud } = fixture();
+    onTestFinished(() => app.close());
+    const [, family] = await calendars();
+    const { call } = tools({ events: [], calendarProviders: [iCloud] });
+
+    // Copenhagen 2026-10-25 02:00-03:00 TZID event is busy across BOTH 02:00-03:00 hours (00:00Z-02:00Z).
+    files.clear();
+    files.set('fallback', hold('fallback', 'DTSTART;TZID=Europe/Copenhagen:20261025T020000\nDTEND;TZID=Europe/Copenhagen:20261025T030000'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-10-25T01:00:00+02:00', endDateTime: '2026-10-25T04:00:00+01:00', durationMinutes: 30,
+    })).toMatchObject({
+      outcome: 'ok',
+      result: { truncated: false, slots: [
+        { start: '2026-10-24T23:00:00.000Z', end: '2026-10-25T00:00:00.000Z' },
+        { start: '2026-10-25T02:00:00.000Z', end: '2026-10-25T03:00:00.000Z' },
+      ] },
+    });
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-10-25T00:00:00Z', endDateTime: '2026-10-25T01:00:00Z', durationMinutes: 30,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [] } });
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-10-25T01:00:00Z', endDateTime: '2026-10-25T02:00:00Z', durationMinutes: 30,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [] } });
+
+    // Write safety at events.ts:154 rejects writing either ambiguous instant, while non-time edits preserve DTSTART.
+    const page = await get(base + '?from=2026-10-24T22:00:00Z&to=2026-10-25T04:00:00Z&calendarIds=' + family.id);
+    const row = page.events.find((item: Json) => item.subject === 'fallback');
+    expect(row).toMatchObject({ start: '2026-10-25T00:00:00.000Z', end: '2026-10-25T02:00:00.000Z' });
+    const eventUrl = base + '/' + row.id;
+    const keepEdit = await app.inject({
+      method: 'PATCH', url: eventUrl, headers: { ...owner, 'if-match': row.etag },
+      payload: { calendarId: family.id, subject: 'fallback', start: row.start, end: row.end, allDay: false, description: 'Notes' },
+    });
+    expect(keepEdit.statusCode).toBe(204);
+    expect(files.get('fallback')).toContain('DTSTART;TZID=Europe/Copenhagen:20261025T020000');
+
+    files.set('unambig', hold('unambig', 'DTSTART;TZID=Europe/Copenhagen:20261025T030000\nDTEND;TZID=Europe/Copenhagen:20261025T040000'));
+    const uPage = await get(base + '?from=2026-10-24T22:00:00Z&to=2026-10-25T04:00:00Z&calendarIds=' + family.id);
+    const uRow = uPage.events.find((item: Json) => item.subject === 'unambig');
+    for (const ambiguousStart of ['2026-10-25T00:00:00Z', '2026-10-25T01:00:00Z']) {
+      const res = await app.inject({
+        method: 'PATCH', url: base + '/' + uRow.id, headers: { ...owner, 'if-match': uRow.etag },
+        payload: { calendarId: family.id, subject: 'unambig', start: ambiguousStart, end: '2026-10-25T02:00:00Z', allDay: false },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: 'Choose an unambiguous local time.' });
+    }
+
+    // Explicit UTC event is preserved verbatim (first hour 00:00Z-01:00Z stays free).
+    files.clear();
+    files.set('utc-only', hold('utc-only', 'DTSTART:20261025T010000Z\nDTEND:20261025T020000Z'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-10-25T00:00:00Z', endDateTime: '2026-10-25T02:00:00Z', durationMinutes: 30,
+    })).toMatchObject({
+      outcome: 'ok',
+      result: { truncated: false, slots: [{ start: '2026-10-25T00:00:00.000Z', end: '2026-10-25T01:00:00.000Z' }] },
+    });
+
+    // Non-hour 30-minute DST fall-back (Australia/Lord_Howe 2026-04-05 01:30-02:00 -> busy 14:30Z-15:30Z).
+    files.clear();
+    files.set('lord-howe', hold('lord-howe', 'DTSTART;TZID=Australia/Lord_Howe:20260405T013000\nDTEND;TZID=Australia/Lord_Howe:20260405T020000'));
+    state.stored = pair;
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-04-04T14:00:00Z', endDateTime: '2026-04-04T16:00:00Z', durationMinutes: 30,
+    })).toMatchObject({
+      outcome: 'ok',
+      result: { truncated: false, slots: [
+        { start: '2026-04-04T14:00:00.000Z', end: '2026-04-04T14:30:00.000Z' },
+        { start: '2026-04-04T15:30:00.000Z', end: '2026-04-04T16:00:00.000Z' },
+      ] },
+    });
   });
 });
