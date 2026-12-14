@@ -35,27 +35,32 @@ retain the `daily` namespace.
     `consumedUnit` including `serving` or explicit `package`, optional `itemCount`, and optional
     verbatim `portionQuote` naming the owner-turn consumed-portion span distinct from the label
     denominator) or verbatim owner-stated totals, binding energy, macros and denominator to one
-    consistent source column and dimension. Generic articles, product mentions, vague household
-    containers (`a bowl`, `a spoonful`, `2 of these`), rate-noun repetition (`Log biscuits, 120 kcal
-    per 2 biscuits`) and English `to` without positive Danish context never substantiate a consumed
-    quantity; unscaled rates and cross-column merges are rejected.
+    consistent source column and dimension. Generic articles, product/package size descriptions
+    (`It's a 500ml bottle`, `this 1kg tub`), container-of-item phrases (`a bowl/pack of biscuits`,
+    `a box of bars`), vague household measures (`a spoonful`, `2 of these`), rate-noun repetition
+    (`Log biscuits, 120 kcal per 2 biscuits`) and English `to` (even alongside Danish food names;
+    `to` counts as `2` only when directly counting a Danish plural item such as `to yoghurter`)
+    never substantiate a consumed quantity; unscaled rates and cross-column merges are rejected.
   - Current and recent fresh owner product-label photos (preceding photo eligibility window: 10
-    minutes, non-future, explicitly referenced, bound by `attachmentId`, or continuing an unexpired
-    session-scoped `needs_portion` prompt for the same product, and matching the product when named)
-    are verified by reading the attachment bytes once through the structured
+    minutes, non-future, explicitly referenced, bound by `attachmentId` for image selection only,
+    or continuing an unexpired session-scoped `needs_portion` prompt whose originating photo and
+    request remain visible in bounded history with no newer photo, history error or unrelated
+    turn) are verified by reading the attachment bytes once through the structured
     [label photo reader](photo-label.ts) (reusing `ImageJsonModel`, `chooseMealPhotoModel` and
     `vision` usage accounting; caching only bounded structured facts for 15 minutes separately from
     preceding-photo eligibility, and zeroing raw bytes in `finally`). Portion evidence scans the
-    selected owner photo turn and all intervening owner turns through the current turn (never Jarvis
-    replies), so the latest relevant consumed amount or uncertainty carries into follow-ups such as
-    "Log it" and natural replies after `needs_portion` (`I had 250g`, `Jeg fik 250g`, `Jeg spiste
-    250g`) commit without requiring an ID. Missing `servingsPerPackage` and bare package mentions
-    (`a tub of skyr`) remain unknown and return `needs_portion`; text-grounded exact values,
-    uncertain portions, ambiguous multi-photo turns and unrelated screenshots make zero vision
-    calls. Generic screen-summary prose, Jarvis replies, plate/receipt photos, unreadable/stale/ambiguous
-    photos and storage read failures never bypass exact validation; aborts propagate and transient
-    errors are not cached. Verified label photos keep `photo` (Chat) or `mixed` (Voice + photo)
-    capture method and `photo-label` provenance, while owner-stated exact numbers keep `user-exact`.
+    selected owner photo turn and only same-meal intervening owner turns through the current turn
+    (never Jarvis replies or unrelated meal/drink turns), so the latest relevant consumed amount
+    or uncertainty carries into follow-ups such as "Log it" and natural direct replies after
+    `needs_portion` (`I had 250g`, `Jeg fik 250g`, `Jeg spiste 250g`) commit without requiring an
+    ID. Missing `servingsPerPackage`, package-size descriptions and bare package mentions (`a tub
+    of skyr`, `this 1kg tub`) remain unknown and return `needs_portion`; text-grounded exact
+    values, uncertain portions, ambiguous multi-photo turns and unrelated screenshots make zero
+    vision calls. Generic screen-summary prose, Jarvis replies, plate/receipt photos,
+    unreadable/stale/ambiguous photos and storage or history read failures never bypass exact
+    validation; aborts propagate and transient errors are not cached. Verified label photos keep
+    `photo` (Chat) or `mixed` (Voice + photo) capture method and `photo-label` provenance, while
+    owner-stated exact numbers keep `user-exact`.
   - Unclear `log_exact` calls without `label` return structured `needs_label_or_estimate`, and
     saving an estimate (`confirm_estimate`) still requires owner confirmation against the actual
     proposal. Relative dates use the original request, and `log_estimate` returns

@@ -47,7 +47,7 @@ interface MassVolEvidence {
 }
 
 type PhotoPortionEvidence =
-  | { readonly kind: 'mass_vol'; readonly dimension: MassDimension; readonly total: number; readonly perItemValue?: number; readonly itemCount?: number; readonly describedPackage?: boolean }
+  | { readonly kind: 'mass_vol'; readonly dimension: MassDimension; readonly total: number; readonly perItemValue?: number; readonly itemCount?: number }
   | { readonly kind: 'serving'; readonly count: number }
   | { readonly kind: 'package'; readonly count: number }
   | { readonly kind: 'none' }
@@ -65,8 +65,8 @@ export const energyTextPattern = new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${energ
 
 const vaguePortionPattern = /\b(?:a\s+(?:bit|little|splash|dash|handful|pinch|few|couple)|some\s+of|lidt|en\s+smule|et\s+par|noget\s+af)\b/iu;
 
-// Positive Danish context only: never default-infer Danish "to" (= 2) in English text.
-const danishContextPattern = /[æøåÆØÅ]|\b(?:jeg|fik|spiste|drak|hver|stk\.?|pr\.|på|til|og|en|et|halv|halvt|halve|halvanden|kvart|hele|kalorier|portioner|bøtte(?:n|r)?|pakke(?:n|r)?|flaske(?:n|r)?|dåse(?:n|r)?|pose(?:n|r)?|bæger|bægre|kasse(?:n|r)?|stykker|yoghurter|barer|morgenmad|frokost|aftensmad|mellemmåltid|idag|igår|faktisk|tilføj)\b/iu;
+const danishPluralCountedUnit = /^(?:portioner|stykker|stk|æg|glas|skiver|barer|yoghurter|bøtter|flasker|pakker|kasser|dåser|poser|bægre|kartoner|kiks|styk)$/u;
+const articlePhraseBreak = new Set(['of', 'af', 'with', 'med', 'from', 'fra']);
 
 const servingRateWord = String.raw`(?:servings?|portioner|portions?|bars?|barer|cans?|dåser?|bottles?|flasker?|tubs?|bøtter?|packs?|packages?|pakker?|boxes?|kasser?|bags?|poser?|pieces?|stykker?|scoops?|biscuits?|cookies?|gummies?|gummy|yoghurter|yoghurts?|yogurts?|eggs?|æg|slices?|skiver?|cups?|bægre|bæger|units?|stk\.?)`;
 
@@ -118,9 +118,10 @@ const otherNutrientMassPattern = new RegExp(
 
 const packageNoun = String.raw`(?:tubs?|bøtter?|bøtten|bottles?|flasker?|flasken|packs?|packages?|pakker?|pakken|boxes?|kasser?|kassen|cans?|dåser?|dåsen|bags?|poser?|posen|cartons?|kartoner?|kartonen|jars?|glas|containers?|beholdere?|bægre|bæger(?:et)?)`;
 const servingNoun = String.raw`(?:servings?|portioner|portions?)`;
+const optionalPackQualifier = String.raw`(?:${num}\s*${massUnit}\s+)?(?:[\p{L}-]+\s+){0,2}`;
 
 const wholePackPattern = new RegExp(
-  `(?:\\b(?:the\\s+)?(?:whole|entire|full|hele)\\s+(?:${packageNoun}|thing|one|it|this|that|det|den)\\b|\\b(?:en\\s+hel|et\\s+helt)\\s+${packageNoun}\\b|\\ball\\s+of\\s+(?:it|this|that|the\\s+${packageNoun})\\b|\\balt\\s+i\\s+${packageNoun}\\b|\\b(?:finished|tømte)\\s+(?:it|this|that|the\\s+${packageNoun}|${packageNoun})\\b)`,
+  `(?:\\b(?:the\\s+)?(?:whole|entire|full|hele)\\s+(?:${optionalPackQualifier}${packageNoun}|thing|one|it|this|that|det|den)\\b|\\b(?:en\\s+hel|et\\s+helt)\\s+${optionalPackQualifier}${packageNoun}\\b|\\ball\\s+of\\s+(?:it|this|that|(?:the|this|that)\\s+${optionalPackQualifier}${packageNoun})\\b|\\balt\\s+i\\s+(?:(?:den|det|denne|dette)\\s+)?${optionalPackQualifier}${packageNoun}\\b|\\b(?:finished|tømte)\\s+(?:it|this|that|(?:the|this|that|den|det|denne|dette)\\s+${optionalPackQualifier}${packageNoun}|${optionalPackQualifier}${packageNoun})\\b)`,
   'iu',
 );
 
@@ -156,14 +157,25 @@ function isVagueCountAfter(after: string, rateStems: ReadonlySet<string>): boole
 }
 const nonCountPrefixPattern = /\b(?:at|kl\.?|klokken|meal|måltid|day|dag|item|nr\.?|no\.?|type|vitamin|vit\.?|b|d|k)\s*$/iu;
 const nonCountSuffixPattern = /^\s*(?::\d{2}\b|(?:am|pm|o'clock)\b|(?:kcal|calories|cal|kj|kilojoules?|mg|µg|ug|mcg|g|grams?|gram|kg|ml|cl|dl|l|liters?|litres?|%|kr\.?|dkk|eur|usd)\b)/iu;
-const packageSizeAfterPattern = new RegExp(`^\\s+${packageNoun}\\b`, 'iu');
+const packageSizeAfterPattern = new RegExp(`^\\s+(?:[\\p{L}-]+\\s+){0,2}${packageNoun}\\b`, 'iu');
 
 function normalizeWhitespace(text: string): string {
   return text.trim().replace(/\s+/gu, ' ');
 }
 
-function hasDanishContext(text: string): boolean {
-  return danishContextPattern.test(text);
+function isPluralWord(raw: string): boolean {
+  const w = raw.toLowerCase().replace(/\.$/u, '');
+  if (w === 'glas' || w === 'kiks' || w === 'æg' || w === 'stk') return false;
+  return (w.endsWith('ies') && w.length > 4)
+    || (w.endsWith('er') && w.length > 4 && !w.endsWith('liter') && !w.endsWith('bæger') && !w.endsWith('beholder') && !w.endsWith('bær'))
+    || (w.endsWith('s') && w.length > 3 && !w.endsWith('ss'));
+}
+
+function isCountedDanishItemAfterTo(after: string, rateStems: ReadonlySet<string>): boolean {
+  const next = /^\s+([\p{L}]+)\b/u.exec(after)?.[1]?.toLowerCase();
+  if (!next) return false;
+  if (danishPluralCountedUnit.test(next)) return true;
+  return rateStems.has(stemNoun(next)) && next.endsWith('er') && next.length > 4;
 }
 
 export function hasUncertainPortion(text: string): boolean {
@@ -197,7 +209,7 @@ function parseLocaleNumber(raw: string, allowGrouping: boolean): number | null {
   return null;
 }
 
-function parseExplicitCountToken(raw: string, allowDanishTo: boolean): number | null {
+function parseExplicitCountToken(raw: string): number | null {
   const normalized = normalizeWhitespace(raw).toLowerCase();
   if (!normalized) return null;
   for (const [pattern, value] of spokenCompounds) {
@@ -215,7 +227,7 @@ function parseExplicitCountToken(raw: string, allowDanishTo: boolean): number | 
     const denom = Number(frac[2]);
     return denom > 0 ? Number(frac[1]) / denom : null;
   }
-  if (normalized === 'to') return allowDanishTo ? 2 : null;
+  if (normalized === 'to') return null;
   if (Object.hasOwn(cardinalWords, normalized)) return cardinalWords[normalized]!;
   return parseLocaleNumber(normalized, false);
 }
@@ -375,9 +387,9 @@ function extractPositiveMassVol(nonRateText: string): MassVolEvidence[] {
     const start = match.index!;
     const end = start + match[0].length;
     if (overlaps(start, end)) continue;
-    const before = nonRateText.slice(Math.max(0, start - 8), start);
-    const after = nonRateText.slice(end, Math.min(nonRateText.length, end + 20));
-    const describedPackage = /\b(?:a|an|en|et)\s+$/iu.test(before) && packageSizeAfterPattern.test(after);
+    const before = nonRateText.slice(Math.max(0, start - 16), start);
+    const after = nonRateText.slice(end, Math.min(nonRateText.length, end + 36));
+    const describedPackage = /\b(?:a|an|the|this|that|en|et|den|det|denne|dette)\s+$/iu.test(before) && packageSizeAfterPattern.test(after);
     const qty = parseLocaleNumber(match[1]!, false);
     const canon = qty === null ? null : canonicalQuantity(qty, match[2]!);
     if (canon) {
@@ -390,7 +402,6 @@ function extractPositiveMassVol(nonRateText: string): MassVolEvidence[] {
 
 function extractPositiveItemCounts(
   nonRateText: string,
-  allowDanishTo: boolean,
   rateNouns: readonly string[] = [],
   singleUnitRateNoun = false,
 ): number[] {
@@ -425,7 +436,7 @@ function extractPositiveItemCounts(
     if (/#\s*$/u.test(before) || nonCountPrefixPattern.test(before) || nonCountSuffixPattern.test(after)) continue;
     if (isVagueCountAfter(after, stems)) continue;
     if (/^\s*-\d{2}-\d{2}\b/u.test(after) || /\b\d{4}-\d{2}-$/u.test(before)) continue;
-    const value = parseExplicitCountToken(match[1]!, allowDanishTo);
+    const value = parseExplicitCountToken(match[1]!);
     if (value !== null) push(value, start, end);
   }
 
@@ -436,7 +447,10 @@ function extractPositiveItemCounts(
     if (overlaps(start, end)) continue;
     const after = nonRateText.slice(end, Math.min(nonRateText.length, end + 24));
     if (isVagueCountAfter(after, stems)) continue;
-    const value = parseExplicitCountToken(match[1]!, allowDanishTo);
+    const raw = match[1]!.toLowerCase();
+    const value = raw === 'to'
+      ? (isCountedDanishItemAfterTo(after, stems) ? 2 : null)
+      : parseExplicitCountToken(raw);
     if (value !== null) push(value, start, end);
   }
 
@@ -445,48 +459,60 @@ function extractPositiveItemCounts(
     for (const match of nonRateText.matchAll(articleWindow)) {
       const before = nonRateText.slice(Math.max(0, match.index! - 12), match.index!);
       if (/\b(?:for|as|til|som)\s*$/iu.test(before)) continue;
-      if (match[1]!.split(/\s+/u).some(word => stems.has(stemNoun(word)))) {
+      const headWords: string[] = [];
+      for (const word of match[1]!.split(/\s+/u)) {
+        if (articlePhraseBreak.has(word.toLowerCase())) break;
+        headWords.push(word);
+      }
+      if (headWords.some(word => !isPluralWord(word) && stems.has(stemNoun(word)))) {
         push(1, match.index!, match.index! + match[0].length);
       }
     }
     if (counts.length === 0 && singleUnitRateNoun) {
       const sizedSingle = new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${massUnit}\\s+([\\p{L}]+)\\b`, 'giu');
       for (const match of nonRateText.matchAll(sizedSingle)) {
-        if (stems.has(stemNoun(match[1]!))) push(1, match.index!, match.index! + match[0].length);
+        if (!isPluralWord(match[1]!) && stems.has(stemNoun(match[1]!))) push(1, match.index!, match.index! + match[0].length);
       }
     }
   }
   return counts;
 }
 
-function extractExplicitServingPhrase(text: string, allowDanishTo: boolean): number[] {
+function extractExplicitServingPhrase(text: string): number[] {
   const out: number[] = [];
   const pattern = new RegExp(
-    `(?<![\\p{L}\\d])(${spokenFractionPrefix}|${numericFractionToken}|${cardinalToken}|a|an|en|et)\\s+${servingNoun}\\b`,
+    `(?<![\\p{L}\\d])(${spokenFractionPrefix}|${numericFractionToken}|${cardinalToken}|a|an|en|et)\\s+(${servingNoun})\\b`,
     'giu',
   );
   for (const match of text.matchAll(pattern)) {
     const token = normalizeWhitespace(match[1]!).toLowerCase();
+    const noun = match[2]!.toLowerCase();
     if (token === 'a' || token === 'an' || token === 'en' || token === 'et') {
-      out.push(1);
+      if (!isPluralWord(noun)) out.push(1);
+    } else if (token === 'to') {
+      if (danishPluralCountedUnit.test(noun)) out.push(2);
     } else {
-      const parsed = parseExplicitCountToken(token, allowDanishTo);
+      const parsed = parseExplicitCountToken(token);
       if (parsed !== null && parsed > 0) out.push(parsed);
     }
   }
   return out;
 }
 
-function extractExplicitPackagePhrase(text: string, allowDanishTo: boolean): number[] {
+function extractExplicitPackagePhrase(text: string): number[] {
   const out: number[] = [];
   if (wholePackPattern.test(text)) out.push(1);
   // Bare indefinite articles ("a tub", "a bottle", "en bøtte") never prove whole-pack consumption.
   const counted = new RegExp(
-    `(?<![\\p{L}\\d])(${spokenFractionPrefix}|${numericFractionToken}|${cardinalToken})\\s+(?:(?:of\\s+)?(?:the|this|that|a|an|en|et)\\s+)?${packageNoun}\\b`,
+    `(?<![\\p{L}\\d])(${spokenFractionPrefix}|${numericFractionToken}|${cardinalToken})\\s+(?:(?:of\\s+)?(?:the|this|that|a|an|en|et)\\s+)?(${packageNoun})\\b`,
     'giu',
   );
   for (const match of text.matchAll(counted)) {
-    const parsed = parseExplicitCountToken(match[1]!, allowDanishTo);
+    const token = normalizeWhitespace(match[1]!).toLowerCase();
+    const noun = match[2]!.toLowerCase();
+    const parsed = token === 'to'
+      ? (danishPluralCountedUnit.test(noun) ? 2 : null)
+      : parseExplicitCountToken(token);
     if (parsed !== null && parsed > 0 && !out.some(existing => approx(existing, parsed))) out.push(parsed);
   }
   const fractionOfItem = new RegExp(
@@ -494,16 +520,22 @@ function extractExplicitPackagePhrase(text: string, allowDanishTo: boolean): num
     'giu',
   );
   for (const match of text.matchAll(fractionOfItem)) {
-    const parsed = match[1] ? parseExplicitCountToken(match[1], allowDanishTo) : 0.5;
+    const parsed = match[1] ? parseExplicitCountToken(match[1]) : 0.5;
     if (parsed !== null && parsed > 0 && parsed < 1 && !out.some(existing => approx(existing, parsed))) out.push(parsed);
   }
   return out;
 }
 
-function extractPhotoPortionEvidence(text: string): PhotoPortionEvidence {
-  const allowDanishTo = hasDanishContext(text);
+function extractPhotoPortionEvidence(text: string, allowDescribedPackage = false): PhotoPortionEvidence {
   const nonRate = stripRateDenominatorsAndMacros(text);
-  const masses = extractPositiveMassVol(nonRate);
+  const allMasses = extractPositiveMassVol(nonRate);
+  const explicitMasses = allMasses.filter(item => !item.describedPackage);
+  const masses = explicitMasses.length > 0
+    ? explicitMasses
+    : (allowDescribedPackage && !text.includes('?') &&
+       !/\b(?:bought|buy|købte|købe|what|hvad|it'?s|this\s+is|that'?s|det\s+er)\b/iu.test(nonRate)
+       ? allMasses
+       : []);
   if (masses.length > 0) {
     const distinct = masses.filter((item, index) =>
       masses.findIndex(other => other.dimension === item.dimension && approx(other.value, item.value, 0.01) && other.perItem === item.perItem) === index,
@@ -513,17 +545,17 @@ function extractPhotoPortionEvidence(text: string): PhotoPortionEvidence {
     if (entry.perItem) {
       const counts = entry.explicitCount !== undefined
         ? [entry.explicitCount]
-        : extractPositiveItemCounts(nonRate.replace(new RegExp(`(?<![\\p{L}\\d])${num}\\s*${massUnit}`, 'giu'), ' '), allowDanishTo);
+        : extractPositiveItemCounts(nonRate.replace(new RegExp(`(?<![\\p{L}\\d])${num}\\s*${massUnit}`, 'giu'), ' '));
       if (counts.length !== 1) return { kind: 'conflict' };
       return { kind: 'mass_vol', dimension: entry.dimension, total: entry.value * counts[0]!, perItemValue: entry.value, itemCount: counts[0]! };
     }
-    return { kind: 'mass_vol', dimension: entry.dimension, total: entry.value, ...(entry.describedPackage ? { describedPackage: true } : {}) };
+    return { kind: 'mass_vol', dimension: entry.dimension, total: entry.value };
   }
-  const servings = extractExplicitServingPhrase(nonRate, allowDanishTo);
+  const servings = extractExplicitServingPhrase(nonRate);
   if (servings.length > 1) return { kind: 'conflict' };
   if (servings.length === 1) return { kind: 'serving', count: servings[0]! };
 
-  const packages = extractExplicitPackagePhrase(nonRate, allowDanishTo);
+  const packages = extractExplicitPackagePhrase(nonRate);
   if (packages.length > 1) return { kind: 'conflict' };
   if (packages.length === 1) return { kind: 'package', count: packages[0]! };
 
@@ -610,7 +642,6 @@ export function groundedLabelNutrients(
   basis?: LabelBasis,
 ): boolean {
   if (!sourceText.trim() || hasUncertainPortion(sourceText)) return false;
-  const allowDanishTo = hasDanishContext(sourceText);
   const columns = extractColumnKeys(sourceText);
   const nonRate = stripRateDenominatorsAndMacros(sourceText);
 
@@ -668,10 +699,10 @@ export function groundedLabelNutrients(
   };
 
   if (targetKey.kind === 'mass_vol') {
-    const portionEvidence = extractPhotoPortionEvidence(sourceText);
+    const portionEvidence = extractPhotoPortionEvidence(sourceText, true);
     if (portionEvidence.kind !== 'mass_vol' || portionEvidence.dimension !== targetKey.dimension) return false;
     if (basis?.portionQuote !== undefined) {
-      const quoted = extractPhotoPortionEvidence(basis.portionQuote);
+      const quoted = extractPhotoPortionEvidence(basis.portionQuote, true);
       if (quoted.kind !== 'mass_vol' || quoted.dimension !== targetKey.dimension || !approx(quoted.total, portionEvidence.total, 0.05)) return false;
     }
     if (basis?.consumedQuantity !== undefined) {
@@ -687,11 +718,11 @@ export function groundedLabelNutrients(
     .map(entry => (entry.key.kind === 'serving' ? entry.key.noun : undefined))
     .filter((noun): noun is string => Boolean(noun));
   const singleUnitRateNoun = approx(targetKey.amount, 1) && rateNouns.length > 0;
-  const counts = extractPositiveItemCounts(nonRate, allowDanishTo, rateNouns, singleUnitRateNoun);
+  const counts = extractPositiveItemCounts(nonRate, rateNouns, singleUnitRateNoun);
   if (counts.length !== 1) return false;
   const consumedCount = counts[0]!;
   if (basis?.portionQuote !== undefined) {
-    const quotedCounts = extractPositiveItemCounts(basis.portionQuote, allowDanishTo, rateNouns, singleUnitRateNoun);
+    const quotedCounts = extractPositiveItemCounts(basis.portionQuote, rateNouns, singleUnitRateNoun);
     if (quotedCounts.length !== 1 || !approx(quotedCounts[0]!, consumedCount)) return false;
   }
   if (basis?.consumedQuantity !== undefined) {
@@ -862,20 +893,9 @@ export function evaluatePhotoLabelNutrients(
   if (effectivePortionText.trim() && hasUncertainPortion(effectivePortionText)) return 'mismatch';
   if (!productMatchesMealName(facts.productName, mealName)) return 'mismatch';
 
-  const rawEvidence = effectivePortionText.trim()
+  const evidence = effectivePortionText.trim()
     ? extractPhotoPortionEvidence(effectivePortionText)
     : { kind: 'none' as const };
-  const pkg = photoCanonicalQuantity(facts.packageQuantity, facts.packageUnit);
-  // Indefinite package-size mention ("a 1kg tub") on a multi-serving/unknown-serving photo describes the package, not whole-pack consumption.
-  const evidence: PhotoPortionEvidence = rawEvidence.kind === 'mass_vol'
-    && rawEvidence.describedPackage
-    && !isEvidencedSingleUnit(facts)
-    && !wholePackPattern.test(effectivePortionText)
-    && pkg !== null
-    && pkg.dimension === rawEvidence.dimension
-    && approx(pkg.value, rawEvidence.total, Math.max(1, pkg.value * 0.02))
-    ? { kind: 'none' }
-    : rawEvidence;
   if (evidence.kind === 'conflict') return 'mismatch';
   if (evidence.kind === 'none' && !isEvidencedSingleUnit(facts)) return 'missing_portion';
 

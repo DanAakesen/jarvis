@@ -186,6 +186,8 @@ function piTurn(
     attachmentReadError?: Error;
     attachmentBytes?: Readonly<Record<string, Buffer | null>> | ((attachmentId: string, signal?: AbortSignal) => Promise<Buffer | null>);
     nutritionLabelPhoto?: ReadNutritionLabelPhoto;
+    historyLimit?: number;
+    historyError?: (args: { sessionId?: string; before: string; limit?: number }) => Error | null;
   } = {},
 ) {
   let submitted = new Date('2026-12-01T22:58:00Z');
@@ -217,7 +219,13 @@ function piTurn(
       ownerObjectId: owner,
       approvalInterpreter: createApprovalInterpreter({ model: approvalModel }),
       conversationStore: {
-        getHistory: async ({ before }: { before: string }) => ({ messages: messages.filter(m => +m.id < +before) }),
+        getHistory: async ({ sessionId, before, limit }: { sessionId?: string; before: string; limit?: number }) => {
+          const err = options.historyError?.({ sessionId, before, limit });
+          if (err) throw err;
+          const eligible = messages.filter(m => +m.id < +before);
+          const cap = sessionId ? (options.historyLimit ?? limit) : limit;
+          return { messages: cap !== undefined ? eligible.slice(-cap) : eligible };
+        },
         getSession: async () => ({ id: '4', channel, endedAt: options.endedAt ?? null }),
         getDanMessagesAfter: async () => [],
       },
@@ -1613,6 +1621,368 @@ describe('interactive owner PI ordinary food actions without second-model re-int
       operation: 'log_exact', label: { mealName: 'Arla Skyr', energyKcal: 163 },
     }, twoPreceding.next('Log 250g of it', 'dan', 4), signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
     expect(twoPrecedingReader).not.toHaveBeenCalled();
+  });
+
+  it('blocker 1: package-size descriptions never override uncertainty or imply whole-pack consumption on Chat and Voice', async () => {
+    const bottlePhoto = [{ id: '77777777-7777-4777-8777-777777777701', name: 'bottle.jpg', contentType: 'image/jpeg', size: 1200 }];
+    const skyrPhoto = [{ id: '77777777-7777-4777-8777-777777777702', name: 'skyr.jpg', contentType: 'image/jpeg', size: 1500 }];
+    const bottleLabel = {
+      productName: 'Arla Protein Shake',
+      packageQuantity: 500, packageUnit: 'ml' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: 1,
+      columns: [
+        { basisKind: 'per_100ml' as const, basisQuantity: 100, basisUnit: 'ml' as const, energyValue: 81, energyUnit: 'kcal' as const, proteinGrams: 9.6, carbohydratesGrams: 5.5, fatGrams: 1.8, fiberGrams: null },
+      ],
+    };
+    const skyrTubLabel = {
+      productName: 'Arla Skyr',
+      packageQuantity: 1000, packageUnit: 'g' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: null,
+      columns: [
+        { basisKind: 'per_100g' as const, basisQuantity: 100, basisUnit: 'g' as const, energyValue: 65, energyUnit: 'kcal' as const, proteinGrams: 11, carbohydratesGrams: 4, fatGrams: 0.2, fiberGrams: null },
+      ],
+    };
+    const readResult = (label: typeof bottleLabel | typeof skyrTubLabel) => ({
+      label, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+    });
+
+    for (const channel of ['chat', 'voice'] as const) {
+      const expectedCapture = channel === 'voice' ? 'mixed' : 'photo';
+      // Single-unit 500ml shake: "I drank about half of this" -> "It's a 500ml bottle, log it" MUST preserve uncertainty with ZERO vision/write calls.
+      const shakeBytes = vi.fn(async () => Buffer.from([1, 2]));
+      const shakeReader = vi.fn<ReadNutritionLabelPhoto>(async () => readResult(bottleLabel));
+      const shakeTurn = piTurn(channel, 'I drank about half of this', {
+        attachments: bottlePhoto,
+        attachmentBytes: shakeBytes,
+        nutritionLabelPhoto: shakeReader,
+      });
+      shakeTurn.next('Arla Protein Shake is 81 kcal per 100 ml.', 'jarvis', 1);
+      expect(await shakeTurn.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48 },
+      }, shakeTurn.next("It's a 500ml bottle, log it", 'dan', 2), signal), `${channel}: 500ml description`).toMatchObject({
+        status: 'needs_estimate', intakeLogged: false,
+      });
+      expect(shakeTurn.publish).not.toHaveBeenCalled();
+      expect(shakeBytes).not.toHaveBeenCalled();
+      expect(shakeReader).not.toHaveBeenCalled();
+
+      // 1kg multi-serving skyr: package-size questions/descriptions + "Log it" MUST return needs_portion (never 650 kcal / 1000g).
+      for (const prompt of [
+        "What's in this 1kg tub?",
+        "What's in the 1kg tub?",
+        'Hvad er der i denne 1kg bøtte?',
+        'I bought a 1kg skyr tub',
+      ]) {
+        const reader = vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel));
+        const turn = piTurn(channel, prompt, {
+          attachments: skyrPhoto,
+          attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+          nutritionLabelPhoto: reader,
+        });
+        turn.next('Arla Skyr, 65 kcal and 11 g protein per 100 g.', 'jarvis', 1);
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: { mealName: 'Arla Skyr', energyKcal: 650, proteinGrams: 110 },
+        }, turn.next('Log it', 'dan', 2), signal), `${channel}: ${prompt}`).toMatchObject({
+          status: 'needs_portion', intakeLogged: false,
+        });
+        expect(turn.publish).not.toHaveBeenCalled();
+      }
+
+      // Positive contrasts: actual measured amount from a described 1kg tub, and explicit whole-package consumption.
+      const measured = piTurn(channel, 'I ate 250g of this 1kg tub', {
+        attachments: skyrPhoto,
+        attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel)),
+      });
+      expect(await measured.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Skyr', energyKcal: 163, proteinGrams: 27.5,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 250, consumedUnit: 'g', portionQuote: '250g' },
+        },
+      }, measured.request, signal)).toMatchObject({ status: 'committed', record: { energy_kcal: 163, capture_method: expectedCapture } });
+
+      const wholePack = piTurn(channel, 'I ate the whole 1kg tub', {
+        attachments: skyrPhoto,
+        attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel)),
+      });
+      expect(await wholePack.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Skyr', energyKcal: 650, proteinGrams: 110,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 1, consumedUnit: 'package' },
+        },
+      }, wholePack.request, signal)).toMatchObject({ status: 'committed', record: { energy_kcal: 650, capture_method: expectedCapture } });
+    }
+  });
+
+  it('blocker 2: isolates meal-bound portions, invalidates pending continuation on unrelated turns/truncation/errors, and keeps attachmentId image-only on Chat and Voice', async () => {
+    const bottlePhoto = [{ id: '77777777-7777-4777-8777-777777777711', name: 'bottle.jpg', contentType: 'image/jpeg', size: 1200 }];
+    const skyrPhoto = [{ id: '77777777-7777-4777-8777-777777777712', name: 'skyr.jpg', contentType: 'image/jpeg', size: 1500 }];
+    const bottleLabel = {
+      productName: 'Arla Protein Shake',
+      packageQuantity: 500, packageUnit: 'ml' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: 1,
+      columns: [
+        { basisKind: 'per_100ml' as const, basisQuantity: 100, basisUnit: 'ml' as const, energyValue: 81, energyUnit: 'kcal' as const, proteinGrams: 9.6, carbohydratesGrams: 5.5, fatGrams: 1.8, fiberGrams: null },
+      ],
+    };
+    const skyrTubLabel = {
+      productName: 'Arla Skyr',
+      packageQuantity: 1000, packageUnit: 'g' as const,
+      servingQuantity: null, servingUnit: null, servingsPerPackage: null,
+      columns: [
+        { basisKind: 'per_100g' as const, basisQuantity: 100, basisUnit: 'g' as const, energyValue: 65, energyUnit: 'kcal' as const, proteinGrams: 11, carbohydratesGrams: 4, fatGrams: 0.2, fiberGrams: null },
+      ],
+    };
+    const readResult = (label: typeof bottleLabel | typeof skyrTubLabel) => ({
+      label, model: 'gpt-4.1-mini', inputTokens: 80, outputTokens: 40,
+    });
+
+    for (const channel of ['chat', 'voice'] as const) {
+      // Pending skyr needs_portion -> unrelated "Actually I had 200g chicken for lunch" -> "Actually log the skyr" must NEVER log 200g skyr.
+      const skyrReader = vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel));
+      const pendingTurn = piTurn(channel, 'What is in this skyr?', {
+        attachments: skyrPhoto,
+        attachmentBytes: { [skyrPhoto[0]!.id]: Buffer.from([1, 2]) },
+        nutritionLabelPhoto: skyrReader,
+      });
+      pendingTurn.next('Arla Skyr, 65 kcal and 11 g protein per 100 g.', 'jarvis', 1);
+      expect(await pendingTurn.direct.execute({
+        operation: 'log_exact', label: { mealName: 'Arla Skyr', energyKcal: 650 },
+      }, pendingTurn.next('Log it', 'dan', 2), signal)).toMatchObject({ status: 'needs_portion', intakeLogged: false });
+      pendingTurn.next('How much of Arla Skyr did you have?', 'jarvis', 1);
+      pendingTurn.next('Actually I had 200g chicken for lunch', 'dan', 1);
+      pendingTurn.next('Got it, noted.', 'jarvis', 1);
+      const afterChicken = await pendingTurn.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Skyr', energyKcal: 130, proteinGrams: 22,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 200, consumedUnit: 'g' },
+        },
+      }, pendingTurn.next('Actually log the skyr', 'dan', 1), signal);
+      expect(afterChicken, `${channel}: skyr after chicken`).toMatchObject({ intakeLogged: false });
+      expect(afterChicken.status).not.toBe('committed');
+      expect(pendingTurn.publish).not.toHaveBeenCalled();
+
+      // Even if PI explicitly supplies attachmentId on "Actually log the skyr", the unrelated 200g chicken turn is excluded so it asks for portion (never 200g skyr).
+      expect(await pendingTurn.direct.execute({
+        operation: 'log_exact',
+        label: {
+          mealName: 'Arla Skyr', energyKcal: 130, proteinGrams: 22,
+          attachmentId: skyrPhoto[0]!.id,
+          basis: { kind: 'per_100g', energy: 65, energyUnit: 'kcal', proteinGrams: 11, consumedQuantity: 200, consumedUnit: 'g' },
+        },
+      }, pendingTurn.next('Actually log the skyr', 'dan', 1), signal), `${channel}: skyr after chicken with attachmentId`).toMatchObject({
+        status: 'needs_portion', intakeLogged: false,
+      });
+      expect(pendingTurn.publish).not.toHaveBeenCalled();
+
+      // Explicit attachmentId A for shake ("about half") -> unrelated "I drank 500ml water" -> "Log the protein shake" MUST stay uncertain with ZERO vision calls.
+      const shakeBytes = vi.fn(async () => Buffer.from([1, 2]));
+      const shakeReader = vi.fn<ReadNutritionLabelPhoto>(async () => readResult(bottleLabel));
+      const shakeTurn = piTurn(channel, 'I drank about half', {
+        attachments: bottlePhoto,
+        attachmentBytes: shakeBytes,
+        nutritionLabelPhoto: shakeReader,
+      });
+      shakeTurn.next('Arla Protein Shake is 405 kcal for the bottle.', 'jarvis', 1);
+      shakeTurn.next('I drank 500ml water', 'dan', 1);
+      shakeTurn.next('Good to stay hydrated.', 'jarvis', 1);
+      expect(await shakeTurn.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48, attachmentId: bottlePhoto[0]!.id },
+      }, shakeTurn.next('Log the protein shake', 'dan', 1), signal), `${channel}: shake after water`).toMatchObject({
+        status: 'needs_estimate', intakeLogged: false,
+      });
+      expect(shakeTurn.publish).not.toHaveBeenCalled();
+      expect(shakeBytes).not.toHaveBeenCalled();
+      expect(shakeReader).not.toHaveBeenCalled();
+
+      // Intervening uncertainty on a separate turn also survives an unrelated "I drank 500ml water" turn under explicit attachmentId.
+      const midUncertainBytes = vi.fn(async () => Buffer.from([1, 2]));
+      const midUncertainReader = vi.fn<ReadNutritionLabelPhoto>(async () => readResult(bottleLabel));
+      const midUncertainTurn = piTurn(channel, 'What is in this bottle?', {
+        attachments: bottlePhoto,
+        attachmentBytes: midUncertainBytes,
+        nutritionLabelPhoto: midUncertainReader,
+      });
+      midUncertainTurn.next('Arla Protein Shake is 405 kcal.', 'jarvis', 1);
+      midUncertainTurn.next('I drank about half', 'dan', 1);
+      midUncertainTurn.next('Got it.', 'jarvis', 1);
+      midUncertainTurn.next('I drank 500ml water', 'dan', 1);
+      midUncertainTurn.next('Noted.', 'jarvis', 1);
+      expect(await midUncertainTurn.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Arla Protein Shake', energyKcal: 405, proteinGrams: 48, attachmentId: bottlePhoto[0]!.id },
+      }, midUncertainTurn.next('Log the protein shake', 'dan', 1), signal), `${channel}: intervening uncertainty after water`).toMatchObject({
+        status: 'needs_estimate', intakeLogged: false,
+      });
+      expect(midUncertainTurn.publish).not.toHaveBeenCalled();
+      expect(midUncertainBytes).not.toHaveBeenCalled();
+      expect(midUncertainReader).not.toHaveBeenCalled();
+    }
+
+    // Truncated history invalidates pending continuation (no gap bypass, zero vision/writes).
+    const truncBytes = vi.fn(async () => Buffer.from([1, 2]));
+    const truncReader = vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel));
+    const truncTurn = piTurn('chat', 'What is in this skyr?', {
+      attachments: skyrPhoto,
+      attachmentBytes: truncBytes,
+      nutritionLabelPhoto: truncReader,
+      historyLimit: 20,
+    });
+    truncTurn.next('Arla Skyr, 65 kcal per 100 g.', 'jarvis', 1);
+    expect(await truncTurn.direct.execute({
+      operation: 'log_exact', label: { mealName: 'Arla Skyr', energyKcal: 650 },
+    }, truncTurn.next('Log it', 'dan', 1), signal)).toMatchObject({ status: 'needs_portion' });
+    for (let i = 0; i < 22; i += 1) truncTurn.next(`chatter ${i}`, 'jarvis', 0);
+    truncBytes.mockClear();
+    truncReader.mockClear();
+    expect(await truncTurn.direct.execute({
+      operation: 'log_exact', label: { mealName: 'Arla Skyr', energyKcal: 163 },
+    }, truncTurn.next('I had 250g', 'dan', 1), signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(truncTurn.publish).not.toHaveBeenCalled();
+    expect(truncBytes).not.toHaveBeenCalled();
+    expect(truncReader).not.toHaveBeenCalled();
+
+    // Unreadable history fails closed and invalidates pending continuation (zero vision/writes).
+    let failHistory = false;
+    const errBytes = vi.fn(async () => Buffer.from([1, 2]));
+    const errReader = vi.fn<ReadNutritionLabelPhoto>(async () => readResult(skyrTubLabel));
+    const errTurn = piTurn('chat', 'What is in this skyr?', {
+      attachments: skyrPhoto,
+      attachmentBytes: errBytes,
+      nutritionLabelPhoto: errReader,
+      historyError: ({ sessionId }) => (failHistory && sessionId ? new Error('history store unavailable') : null),
+    });
+    errTurn.next('Arla Skyr, 65 kcal per 100 g.', 'jarvis', 1);
+    expect(await errTurn.direct.execute({
+      operation: 'log_exact', label: { mealName: 'Arla Skyr', energyKcal: 650 },
+    }, errTurn.next('Log it', 'dan', 1), signal)).toMatchObject({ status: 'needs_portion' });
+    failHistory = true;
+    errBytes.mockClear();
+    errReader.mockClear();
+    expect(await errTurn.direct.execute({
+      operation: 'log_exact', label: { mealName: 'Arla Skyr', energyKcal: 163 },
+    }, errTurn.next('I had 250g', 'dan', 1), signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(errTurn.publish).not.toHaveBeenCalled();
+    expect(errBytes).not.toHaveBeenCalled();
+    expect(errReader).not.toHaveBeenCalled();
+    failHistory = false;
+    // Pending continuation was invalidated by the history error and must not resurface.
+    expect(await errTurn.direct.execute({
+      operation: 'log_exact', label: { mealName: 'Arla Skyr', energyKcal: 163 },
+    }, errTurn.next('I had 250g', 'dan', 1), signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(errTurn.publish).not.toHaveBeenCalled();
+    expect(errReader).not.toHaveBeenCalled();
+
+    // Missing/truncated explicit attachmentId and attachment bytes read failure fail closed with zero vision/writes.
+    const missingIdBytes = vi.fn(async () => Buffer.from([1, 2]));
+    const missingIdReader = vi.fn<ReadNutritionLabelPhoto>(async () => readResult(bottleLabel));
+    const missingIdTurn = piTurn('chat', 'Log this bottle', {
+      attachments: bottlePhoto,
+      attachmentBytes: missingIdBytes,
+      nutritionLabelPhoto: missingIdReader,
+    });
+    expect(await missingIdTurn.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Arla Protein Shake', energyKcal: 405, attachmentId: '99999999-9999-4999-8999-999999999999' },
+    }, missingIdTurn.request, signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(missingIdTurn.publish).not.toHaveBeenCalled();
+    expect(missingIdBytes).not.toHaveBeenCalled();
+    expect(missingIdReader).not.toHaveBeenCalled();
+
+    const failedReadReader = vi.fn<ReadNutritionLabelPhoto>(async () => readResult(bottleLabel));
+    const failedReadTurn = piTurn('chat', 'Log this bottle', {
+      attachments: bottlePhoto,
+      attachmentReadError: new Error('blob read failed'),
+      nutritionLabelPhoto: failedReadReader,
+    });
+    expect(await failedReadTurn.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Arla Protein Shake', energyKcal: 405, attachmentId: bottlePhoto[0]!.id },
+    }, failedReadTurn.request, signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(failedReadTurn.publish).not.toHaveBeenCalled();
+    expect(failedReadReader).not.toHaveBeenCalled();
+  });
+
+  it('blocker 3: Danish glyphs in food names never turn English "to" into 2 on Chat and Voice', async () => {
+    for (const channel of ['chat', 'voice'] as const) {
+      // "Add rugbrød to lunch, 100 kcal per slice" must NEVER authorize 2 slices (200 kcal).
+      const rugbrodNoCount = piTurn(channel, 'Add rugbrød to lunch, 100 kcal per slice');
+      expect(await rugbrodNoCount.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Rugbrød', energyKcal: 200, basis: { kind: 'per_serving', energy: 100, energyUnit: 'kcal', consumedQuantity: 2, consumedUnit: 'serving' } },
+      }, rugbrodNoCount.request, signal), `${channel}: rugbrød 2`).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+      expect(rugbrodNoCount.publish).not.toHaveBeenCalled();
+
+      // "Log a blåbær bar to lunch, 200 kcal per bar" yields 1 (200 kcal), NEVER 2 (400 kcal).
+      const blabaerWrong = piTurn(channel, 'Log a blåbær bar to lunch, 200 kcal per bar');
+      expect(await blabaerWrong.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Blåbær bar', energyKcal: 400, basis: { kind: 'per_serving', energy: 200, energyUnit: 'kcal', consumedQuantity: 2, consumedUnit: 'serving' } },
+      }, blabaerWrong.request, signal), `${channel}: blåbær 2`).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+      expect(blabaerWrong.publish).not.toHaveBeenCalled();
+
+      const blabaerRight = piTurn(channel, 'Log a blåbær bar to lunch, 200 kcal per bar');
+      expect(await blabaerRight.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Blåbær bar', energyKcal: 200, basis: { kind: 'per_serving', energy: 200, energyUnit: 'kcal', consumedQuantity: 1, consumedUnit: 'serving', portionQuote: 'a blåbær bar' } },
+      }, blabaerRight.request, signal), `${channel}: blåbær 1`).toMatchObject({ status: 'committed', record: { energy_kcal: 200 } });
+
+      // "Log 1 rugbrød to lunch, 100 kcal per slice" is 1 slice (not a contradictory count).
+      const oneRugbrod = piTurn(channel, 'Log 1 rugbrød to lunch, 100 kcal per slice');
+      expect(await oneRugbrod.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Rugbrød', energyKcal: 100, basis: { kind: 'per_serving', energy: 100, energyUnit: 'kcal', consumedQuantity: 1, consumedUnit: 'serving', portionQuote: '1 rugbrød' } },
+      }, oneRugbrod.request, signal), `${channel}: 1 rugbrød`).toMatchObject({ status: 'committed', record: { energy_kcal: 100 } });
+
+      // Keep Danish "to yoghurter".
+      const toYoghurter = piTurn(channel, 'Jeg fik to yoghurter, 150 kcal pr. yoghurt');
+      expect(await toYoghurter.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Yoghurter', energyKcal: 300, basis: { kind: 'per_serving', energy: 150, energyUnit: 'kcal', consumedQuantity: 2, consumedUnit: 'serving', portionQuote: 'to yoghurter' } },
+      }, toYoghurter.request, signal), `${channel}: to yoghurter`).toMatchObject({ status: 'committed', record: { energy_kcal: 300 } });
+    }
+  });
+
+  it('blocker 4: container articles ("a bowl/pack/box of ...") never count contents on Chat and Voice', async () => {
+    for (const channel of ['chat', 'voice'] as const) {
+      for (const bad of [
+        { text: 'I had a bowl of biscuits, 120 kcal per 2 biscuits', mealName: 'Biscuits', energyKcal: 60, basisQty: 2 },
+        { text: 'I had a pack of biscuits, 120 kcal per 2 biscuits', mealName: 'Biscuits', energyKcal: 60, basisQty: 2 },
+        { text: 'I had a bowl of cookies, 120 kcal per 2 cookies', mealName: 'Cookies', energyKcal: 60, basisQty: 2 },
+        { text: 'I had a box of bars, 200 kcal per bar', mealName: 'Bars', energyKcal: 200, basisQty: 1 },
+      ]) {
+        const turn = piTurn(channel, bad.text);
+        expect(await turn.direct.execute({
+          operation: 'log_exact',
+          label: {
+            mealName: bad.mealName,
+            energyKcal: bad.energyKcal,
+            basis: { kind: 'per_serving', basisQuantity: bad.basisQty, basisUnit: 'serving', energy: bad.basisQty * bad.energyKcal, energyUnit: 'kcal', consumedQuantity: 1, consumedUnit: 'serving' },
+          },
+        }, turn.request, signal), `${channel}: ${bad.text}`).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+        expect(turn.publish).not.toHaveBeenCalled();
+      }
+
+      // Preserve clear singular item and explicit quantities.
+      const oneBar = piTurn(channel, 'I had a bar, 200 kcal per bar');
+      expect(await oneBar.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Bar', energyKcal: 200, basis: { kind: 'per_serving', energy: 200, energyUnit: 'kcal', consumedQuantity: 1, consumedUnit: 'serving', portionQuote: 'a bar' } },
+      }, oneBar.request, signal)).toMatchObject({ status: 'committed', record: { energy_kcal: 200 } });
+
+      const oneBiscuit = piTurn(channel, 'I had a biscuit, 120 kcal per 2 biscuits');
+      expect(await oneBiscuit.direct.execute({
+        operation: 'log_exact',
+        label: { mealName: 'Biscuit', energyKcal: 60, basis: { kind: 'per_serving', basisQuantity: 2, basisUnit: 'serving', energy: 120, energyUnit: 'kcal', consumedQuantity: 1, consumedUnit: 'serving', portionQuote: 'a biscuit' } },
+      }, oneBiscuit.request, signal)).toMatchObject({ status: 'committed', record: { energy_kcal: 60 } });
+    }
   });
 
   it('prepares non-committing estimates without a second model, keeps midnight date via explicit mealDate/occurredAt across renames without misdating repeated meals, and still requires owner confirmation to save', async () => {
