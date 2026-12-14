@@ -27,8 +27,11 @@ final class JarvisChatRegressionUITests: XCTestCase {
         let dock = app.descendants(matching: .any)["chat.dock"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear after cold reply notification")
 
-        let latestPush = textContaining("Synthetic push reply 120 from the rollover session.")
-        XCTAssertTrue(latestPush.waitForExistence(timeout: 10), "Cold reply notification did not display message 120")
+        let latestPush = reply(id: "120")
+        XCTAssertTrue(
+            waitForReply(latestPush, containing: "Synthetic push reply 120 from the rollover session.", timeout: 10),
+            "Cold reply notification did not display message 120"
+        )
         assertClearsDock(latestPush, dock: dock, context: "cold reply notification on latest message")
         XCTAssertTrue(
             waitUntil(timeout: 3) { !self.jumpToLatestButton.exists },
@@ -50,12 +53,11 @@ final class JarvisChatRegressionUITests: XCTestCase {
             },
             "Prepending earlier messages did not anchor above the newly loaded unified page"
         )
-        let olderRow = scrollUpToFind(
-            textContaining("Synthetic paged history 70."),
-            in: transcript,
-            maxSwipes: 8
+        let olderRow = scrollUpToFind(reply(id: "70"), in: transcript, maxSwipes: 8)
+        XCTAssertTrue(
+            waitForReply(olderRow, containing: "Synthetic paged history 70.", timeout: 4),
+            "Prepending earlier messages did not load unified earlier history row 70"
         )
-        XCTAssertTrue(olderRow.exists, "Prepending earlier messages did not load unified earlier history")
         XCTAssertTrue(
             waitUntil(timeout: 3) { self.jumpToLatestButton.exists },
             "Prepending earlier messages unexpectedly dragged Chat back to the bottom"
@@ -63,8 +65,17 @@ final class JarvisChatRegressionUITests: XCTestCase {
 
         // Warm active Chat reply notification targeting an older message (30) across unified pages.
         postDarwinNotification("com.jarvis.uitests.open-reply-older")
-        let olderTarget = textContaining("Synthetic older target 30 in earlier unified history.")
-        XCTAssertTrue(olderTarget.waitForExistence(timeout: 10), "Warm reply notification did not jump to older target 30")
+        let olderTarget = reply(id: "30")
+        XCTAssertTrue(
+            waitForReply(olderTarget, containing: "Synthetic older target 30 in earlier unified history.", timeout: 10),
+            "Warm reply notification did not jump to older target 30"
+        )
+        assertVisibleInTranscript(
+            olderTarget,
+            transcript: transcript,
+            dock: dock,
+            context: "warm reply notification targeting older message 30"
+        )
         XCTAssertTrue(
             waitUntil(timeout: 4) { self.jumpToLatestButton.exists },
             "Jump to latest button did not appear after jumping to older message 30"
@@ -72,7 +83,10 @@ final class JarvisChatRegressionUITests: XCTestCase {
 
         // Tapping Jump to latest returns cleanly to true bottom and clears the arrow.
         jumpToLatestButton.tap()
-        XCTAssertTrue(latestPush.waitForExistence(timeout: 8), "Jump to latest did not return to message 120")
+        XCTAssertTrue(
+            waitForReply(latestPush, containing: "Synthetic push reply 120 from the rollover session.", timeout: 8),
+            "Jump to latest did not return to message 120"
+        )
         assertClearsDock(latestPush, dock: dock, context: "after Jump to latest from older notification target")
         XCTAssertTrue(
             waitUntil(timeout: 4) { !self.jumpToLatestButton.exists },
@@ -81,8 +95,11 @@ final class JarvisChatRegressionUITests: XCTestCase {
 
         // Warm active Chat proactive notification refreshes unified Chat in place without losing reachability.
         postDarwinNotification("com.jarvis.uitests.open-proactive")
-        let proactiveFollowUp = textContaining("Synthetic proactive follow-up")
-        XCTAssertTrue(proactiveFollowUp.waitForExistence(timeout: 10), "Warm proactive notification did not refresh active Chat")
+        let proactiveFollowUp = replyContaining("Synthetic proactive follow-up")
+        XCTAssertTrue(
+            waitForReply(proactiveFollowUp, containing: "Synthetic proactive follow-up", timeout: 10),
+            "Warm proactive notification did not refresh active Chat"
+        )
         assertClearsDock(proactiveFollowUp, dock: dock, context: "warm proactive notification")
         XCTAssertTrue(
             waitUntil(timeout: 4) { !self.jumpToLatestButton.exists },
@@ -91,9 +108,14 @@ final class JarvisChatRegressionUITests: XCTestCase {
 
         // Warm active Chat missing reply target shows recovery notice while preserving transcript.
         postDarwinNotification("com.jarvis.uitests.open-reply-missing")
-        let missingNotice = textContaining("Chat is open, but the exact reply is no longer available in this conversation.")
+        let missingNotice = staticTextContaining(
+            "Chat is open, but the exact reply is no longer available in this conversation."
+        )
         XCTAssertTrue(missingNotice.waitForExistence(timeout: 8), "Missing reply target did not surface notice")
-        XCTAssertTrue(proactiveFollowUp.exists, "Missing reply target cleared existing unified transcript")
+        XCTAssertTrue(
+            proactiveFollowUp.exists && !proactiveFollowUp.frame.isEmpty,
+            "Missing reply target cleared existing unified transcript"
+        )
     }
 
     func testLiveVisualAndToolReplyClearsDockAndOverlayChanges() {
@@ -127,10 +149,17 @@ final class JarvisChatRegressionUITests: XCTestCase {
         XCTAssertTrue(liveTools.waitForExistence(timeout: 8), "Live tools list did not appear")
 
         postDarwinNotification("com.jarvis.uitests.finish-chat-visual-reply")
-        let finalReply = textContaining("Final visual reply bottom marker.")
-        let chartTitle = textContaining("Synthetic hourly telemetry")
+        let finalReply = reply(id: "45")
+        let chartTitle = staticTextContaining("Synthetic hourly telemetry")
         let finalTimestamp = app.descendants(matching: .any)["chat.timestamp.45"]
-        XCTAssertTrue(finalReply.waitForExistence(timeout: 10), "Final visual reply text did not appear")
+        XCTAssertTrue(
+            waitForReply(finalReply, containing: "Final visual reply bottom marker.", timeout: 10),
+            "Final visual reply text did not appear"
+        )
+        XCTAssertTrue(
+            replyText(finalReply).contains("Final visual reply line 1."),
+            "Final visual reply was missing its opening line"
+        )
         XCTAssertTrue(chartTitle.waitForExistence(timeout: 6), "Final visual chart block did not appear")
         XCTAssertTrue(finalTimestamp.waitForExistence(timeout: 6), "Final reply timestamp did not appear")
 
@@ -185,9 +214,12 @@ final class JarvisChatRegressionUITests: XCTestCase {
         ])
 
         let dock = app.descendants(matching: .any)["chat.dock"]
-        let bottomMarker = textContaining("Short list settled bottom marker.")
+        let bottomMarker = reply(id: "3")
         XCTAssertTrue(dock.waitForExistence(timeout: 10))
-        XCTAssertTrue(bottomMarker.waitForExistence(timeout: 10))
+        XCTAssertTrue(
+            waitForReply(bottomMarker, containing: "Short list settled bottom marker.", timeout: 10),
+            "Short list bottom marker reply did not appear"
+        )
         assertClearsDock(bottomMarker, dock: dock, context: "short list bottom marker")
         XCTAssertTrue(
             waitUntil(timeout: 3) { !self.jumpToLatestButton.exists },
@@ -204,15 +236,53 @@ final class JarvisChatRegressionUITests: XCTestCase {
         app.launch()
     }
 
-    private func textContaining(_ substring: String) -> XCUIElement {
-        app.descendants(matching: .any)
+    private func staticTextContaining(_ substring: String) -> XCUIElement {
+        app.staticTexts
+            .matching(NSPredicate(format: "label CONTAINS %@", substring))
+            .firstMatch
+    }
+
+    private func reply(id: String) -> XCUIElement {
+        app.textViews["chat.reply.\(id)"]
+    }
+
+    private func replyContaining(_ substring: String) -> XCUIElement {
+        // Selectable chat replies expose their text in UITextView.value with no label; scope to chat.reply.*
+        // identifiers so chat.input and unrelated text views can never match.
+        app.textViews
             .matching(NSPredicate(
-                format: "(elementType == %lu OR elementType == %lu) AND label CONTAINS %@",
-                XCUIElement.ElementType.staticText.rawValue,
-                XCUIElement.ElementType.textView.rawValue,
+                format: "identifier BEGINSWITH 'chat.reply.' AND value CONTAINS %@",
                 substring
             ))
             .firstMatch
+    }
+
+    private func replyText(_ element: XCUIElement) -> String {
+        (element.value as? String) ?? ""
+    }
+
+    private func waitForReply(_ element: XCUIElement, containing expected: String, timeout: TimeInterval) -> Bool {
+        waitUntil(timeout: timeout) {
+            element.exists && !element.frame.isEmpty && self.replyText(element).contains(expected)
+        }
+    }
+
+    private func assertVisibleInTranscript(
+        _ element: XCUIElement,
+        transcript: XCUIElement,
+        dock: XCUIElement,
+        context: String
+    ) {
+        let visible = waitUntil(timeout: 4) {
+            element.exists && transcript.exists && dock.exists
+                && !element.frame.isEmpty && !dock.frame.isEmpty
+                && element.frame.maxY > transcript.frame.minY
+                && element.frame.minY < dock.frame.minY
+        }
+        XCTAssertTrue(
+            visible,
+            "[\(context)] element frame \(element.frame) was not visible inside transcript \(transcript.frame) above dock \(dock.frame)"
+        )
     }
 
     private func assertClearsDock(_ element: XCUIElement, dock: XCUIElement, context: String) {
@@ -233,7 +303,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         fast: Bool = false
     ) -> XCUIElement {
         for _ in 0..<maxSwipes {
-            if target.exists && target.isHittable { return target }
+            if target.exists && !target.frame.isEmpty && target.isHittable { return target }
             if fast {
                 scrollView.swipeDown(velocity: .fast)
             } else {
