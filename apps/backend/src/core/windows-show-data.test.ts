@@ -6,12 +6,30 @@ import { ToolFailure, type JarvisTool, type RegisteredTool, type ToolRegistry } 
 import type { UsageBilling } from './usage-billing.js';
 import {
   WindowsShowDataError,
+  assertSnapshotSupportsShowData,
+  isValidCalendarAvailability,
   isValidNotePath,
+  isValidWindowsShowDataCommand,
   resolveWindowsShowData,
   validateWindowsDataRequest,
+  type WindowsCalendarAvailability,
+  type WindowsCapabilitySnapshotV2,
   type WindowsDataRequest,
 } from './windows-show-data.js';
 import { localDayStart, previousCalendarMonth } from './windows-show-data-time.js';
+
+const FULL_V2_SNAPSHOT: WindowsCapabilitySnapshotV2 = {
+  version: 2,
+  showData: [
+    { topic: 'steps', periods: ['today', 'week', 'month'] },
+    { topic: 'sleep', periods: ['week', 'month', 'last_month'] },
+    { topic: 'training', periods: ['week', 'month', 'last_month'], muscles: true },
+    { topic: 'tasks', periods: ['today', 'tomorrow'], filters: ['overdue'], scopes: ['work', 'personal', 'all'] },
+    { topic: 'calendar', periods: ['today', 'tomorrow', 'week', 'month', 'last_month'], filters: ['free'] },
+    { topic: 'usage', periods: ['week', 'month', 'last_month'] },
+    { topic: 'note', notePath: true },
+  ],
+};
 
 const OWNER_ID = '12bcfab7-49ba-4cf7-8be7-780a13911f93';
 
@@ -139,7 +157,14 @@ describe('windows-show-data contract validation', () => {
     expect(isValidNotePath('Work/a.txt')).toBe(false);
   });
 
-  it('rejects raw model-supplied notePath and invalid topic option combinations', () => {
+  it('rejects raw notePath, caller-supplied availability, and invalid v2 topic/period/modifier combinations', () => {
+    const sampleAvailability: WindowsCalendarAvailability = {
+      timeZone: 'Europe/Copenhagen',
+      start: '2026-04-15T22:00:00.000Z',
+      end: '2026-04-16T22:00:00.000Z',
+      minimumMinutes: 15,
+      slots: [],
+    };
     const invalidInputs: unknown[] = [
       null,
       'steps',
@@ -151,24 +176,302 @@ describe('windows-show-data contract validation', () => {
       { topic: 'note', period: 'yesterday', noteTitle: 'Plan' },
       { topic: 'note', noteTitle: '   ' },
       { topic: 'steps', period: 'tomorrow' },
+      { topic: 'steps', period: 'last_month' },
+      { topic: 'sleep', period: 'today' },
       { topic: 'sleep', filter: 'free' },
+      { topic: 'training', period: 'today' },
       { topic: 'training', muscle: 'Wings' },
       { topic: 'training', scope: 'work' },
       { topic: 'tasks', filter: 'free' },
-      { topic: 'tasks', period: 'today' },
+      { topic: 'tasks', period: 'week' },
+      { topic: 'tasks', period: 'today', filter: 'overdue' },
       { topic: 'calendar', filter: 'overdue' },
-      { topic: 'calendar', period: 'last_month' },
+      { topic: 'calendar', filter: 'free' },
+      { topic: 'calendar', period: 'week', filter: 'free' },
+      { topic: 'calendar', period: 'month', filter: 'free' },
+      { topic: 'calendar', period: 'last_month', filter: 'free' },
+      { topic: 'calendar', period: 'today', durationMinutes: 30 },
+      { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 14 },
+      { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 481 },
+      { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 30.5 },
+      { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: Number.NaN },
+      { topic: 'calendar', period: 'tomorrow', filter: 'free', availability: sampleAvailability },
+      { topic: 'calendar', period: 'today', availability: sampleAvailability },
+      { topic: 'steps', period: 'today', availability: sampleAvailability },
+      { topic: 'usage', period: 'today' },
       { topic: 'usage', period: 'tomorrow' },
       { topic: 'steps', intent: 'guess' },
     ];
     for (const candidate of invalidInputs) {
       expect(() => validateWindowsDataRequest(candidate)).toThrow(WindowsShowDataError);
     }
+
+    // Valid v2 forms including tasks period, calendar last_month, and calendar free with boundary durationMinutes
+    expect(validateWindowsDataRequest({ topic: 'tasks', period: 'tomorrow', scope: 'work' })).toEqual({
+      topic: 'tasks',
+      period: 'tomorrow',
+      scope: 'work',
+      intent: 'data',
+    });
+    expect(validateWindowsDataRequest({ topic: 'calendar', period: 'last_month' })).toEqual({
+      topic: 'calendar',
+      period: 'last_month',
+      intent: 'data',
+    });
+    expect(validateWindowsDataRequest({ topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 15 })).toEqual({
+      topic: 'calendar',
+      period: 'today',
+      filter: 'free',
+      durationMinutes: 15,
+      intent: 'data',
+    });
+    expect(validateWindowsDataRequest({ topic: 'calendar', period: 'tomorrow', filter: 'free', durationMinutes: 480 })).toEqual({
+      topic: 'calendar',
+      period: 'tomorrow',
+      filter: 'free',
+      durationMinutes: 480,
+      intent: 'data',
+    });
+  });
+
+  it('validates availability invariants and rejects availability on every non-free command', () => {
+    const validAvailability: WindowsCalendarAvailability = {
+      timeZone: 'Europe/Copenhagen',
+      start: '2026-04-15T22:00:00.000Z',
+      end: '2026-04-16T22:00:00.000Z',
+      minimumMinutes: 30,
+      slots: [
+        { start: '2026-04-16T07:00:00.000Z', end: '2026-04-16T08:00:00.000Z' },
+        { start: '2026-04-16T08:00:00.000Z', end: '2026-04-16T08:30:00.000Z' },
+      ],
+    };
+    expect(isValidCalendarAvailability(validAvailability)).toBe(true);
+    expect(isValidCalendarAvailability({ ...validAvailability, slots: [] })).toBe(true);
+
+    // DST 23h spring-forward and 25h fall-back days
+    expect(isValidCalendarAvailability({
+      timeZone: 'Europe/Copenhagen',
+      start: '2026-03-28T23:00:00.000Z',
+      end: '2026-03-29T22:00:00.000Z',
+      minimumMinutes: 15,
+      slots: [{ start: '2026-03-28T23:00:00.000Z', end: '2026-03-29T22:00:00.000Z' }],
+    })).toBe(true);
+    expect(isValidCalendarAvailability({
+      timeZone: 'Europe/Copenhagen',
+      start: '2026-10-24T22:00:00.000Z',
+      end: '2026-10-25T23:00:00.000Z',
+      minimumMinutes: 480,
+      slots: [{ start: '2026-10-25T00:00:00.000Z', end: '2026-10-25T08:00:00.000Z' }],
+    })).toBe(true);
+
+    // Exactly 100 slots valid; 101 slots rejected
+    const baseMs = Date.parse('2026-04-15T22:00:00.000Z');
+    const makeSlots = (count: number) => Array.from({ length: count }, (_, idx) => ({
+      start: new Date(baseMs + idx * 14 * 60_000).toISOString(),
+      end: new Date(baseMs + idx * 14 * 60_000 + 15 * 60_000).toISOString(),
+    }));
+    // Overlapping 14m stride must fail; 15m disjoint stride up to 96 slots in 24h is valid, 100 slots fits in 25h fall-back day
+    const fallBackBaseMs = Date.parse('2026-10-24T22:00:00.000Z');
+    const hundredDisjoint = Array.from({ length: 100 }, (_, idx) => ({
+      start: new Date(fallBackBaseMs + idx * 15 * 60_000).toISOString(),
+      end: new Date(fallBackBaseMs + (idx + 1) * 15 * 60_000).toISOString(),
+    }));
+    expect(isValidCalendarAvailability({
+      timeZone: 'Europe/Copenhagen',
+      start: '2026-10-24T22:00:00.000Z',
+      end: '2026-10-25T23:00:00.000Z',
+      minimumMinutes: 15,
+      slots: hundredDisjoint,
+    })).toBe(true);
+    expect(isValidCalendarAvailability({ ...validAvailability, slots: makeSlots(2) })).toBe(false);
+
+    // Invalid availability variants
+    const badAvailabilities: unknown[] = [
+      { ...validAvailability, timeZone: '+02:00' },
+      { ...validAvailability, timeZone: 'Mars/Olympus' },
+      { ...validAvailability, start: '2026-04-15T22:00:00Z' }, // missing .000 ms
+      { ...validAvailability, end: '2026-04-16T22:00:00.000+00:00' },
+      { ...validAvailability, start: '2026-04-16T00:00:00.000Z' }, // partial day
+      { ...validAvailability, end: '2026-04-17T22:00:00.000Z' }, // 2-day range
+      { ...validAvailability, minimumMinutes: 14 },
+      { ...validAvailability, minimumMinutes: 481 },
+      { ...validAvailability, minimumMinutes: 30.5 },
+      { ...validAvailability, slots: [{ start: '2026-04-16T07:00:00.000Z', end: '2026-04-16T07:29:00.000Z' }] }, // < 30m
+      { ...validAvailability, slots: [{ start: '2026-04-15T21:59:00.000Z', end: '2026-04-16T01:00:00.000Z' }] }, // before start
+      { ...validAvailability, slots: [{ start: '2026-04-16T21:00:00.000Z', end: '2026-04-16T22:01:00.000Z' }] }, // past end
+      {
+        ...validAvailability,
+        slots: [
+          { start: '2026-04-16T10:00:00.000Z', end: '2026-04-16T11:00:00.000Z' },
+          { start: '2026-04-16T08:00:00.000Z', end: '2026-04-16T09:00:00.000Z' },
+        ],
+      }, // unsorted
+      {
+        ...validAvailability,
+        slots: [
+          { start: '2026-04-16T07:00:00.000Z', end: '2026-04-16T08:00:00.000Z', startLocal: '09:00' },
+        ],
+      }, // extra key
+    ];
+    for (const candidate of badAvailabilities) {
+      expect(isValidCalendarAvailability(candidate)).toBe(false);
+    }
+
+    // Command validation: availability required on calendar free, rejected everywhere else
+    expect(isValidWindowsShowDataCommand({
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'tomorrow',
+      filter: 'free',
+      availability: validAvailability,
+    })).toBe(true);
+    expect(isValidWindowsShowDataCommand({
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'tomorrow',
+      filter: 'free',
+    })).toBe(false);
+    expect(isValidWindowsShowDataCommand({
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'week',
+      filter: 'free',
+      availability: validAvailability,
+    })).toBe(false);
+    expect(isValidWindowsShowDataCommand({
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'today',
+      availability: validAvailability,
+    })).toBe(false);
+    expect(isValidWindowsShowDataCommand({
+      operation: 'show-data',
+      topic: 'steps',
+      period: 'today',
+      availability: validAvailability,
+    })).toBe(false);
+    expect(isValidWindowsShowDataCommand({
+      operation: 'show-data',
+      topic: 'tasks',
+      period: 'today',
+      availability: validAvailability,
+    })).toBe(false);
+    expect(isValidWindowsShowDataCommand({
+      operation: 'show-data',
+      topic: 'note',
+      notePath: 'Work/Plan.md',
+      availability: validAvailability,
+    })).toBe(false);
+    expect(isValidWindowsShowDataCommand({
+      operation: 'show-data',
+      commandId: 'cmd-1',
+      topic: 'steps',
+      period: 'today',
+    })).toBe(false);
   });
 
   it('normalizes canonical muscle group case-insensitively without phrase matching', () => {
     const parsed = validateWindowsDataRequest({ topic: 'training', period: 'last_month', muscle: '  chest ' });
     expect(parsed).toEqual({ topic: 'training', period: 'last_month', muscle: 'Chest', intent: 'data' });
+  });
+});
+
+describe('windows-show-data v2 capability snapshot gating', () => {
+  const fixedNow = () => new Date('2026-04-15T10:00:00Z');
+
+  it('enforces version 2 snapshots, hidden steps tile, and exact modifiers without silent drops', async () => {
+    const toolSpy = vi.fn(async () => ({ items: [], next: null, events: [], slots: [], timeZone: 'Europe/Copenhagen', truncated: false }));
+    const { request } = makeRequest({
+      tools: [
+        makeTool('health_query', toolSpy),
+        makeTool('gym_sessions', toolSpy),
+        makeTool('calendar_find_free_slots', toolSpy),
+        makeTool('calendar_list_events', toolSpy),
+      ],
+    });
+
+    // Version 1 snapshot rejected
+    await expectShowDataError(
+      resolveWindowsShowData(request, { topic: 'sleep', period: 'week' }, new AbortController().signal, {
+        now: fixedNow,
+        snapshot: { version: 1, showData: [{ topic: 'sleep', periods: ['week'] }] } as unknown as WindowsCapabilitySnapshotV2,
+      }),
+      'capability_unavailable',
+    );
+
+    // Steps tile hidden (absent from showData) rejected
+    const hiddenStepsSnapshot: WindowsCapabilitySnapshotV2 = {
+      version: 2,
+      showData: FULL_V2_SNAPSHOT.showData.filter((entry) => entry.topic !== 'steps'),
+    };
+    await expectShowDataError(
+      resolveWindowsShowData(request, { topic: 'steps', period: 'today' }, new AbortController().signal, {
+        now: fixedNow,
+        snapshot: hiddenStepsSnapshot,
+      }),
+      'capability_unavailable',
+    );
+
+    // Calendar snapshot without filters:["free"] MUST reject free query and NEVER degrade to ordinary day grid
+    const noFreeCalendarSnapshot: WindowsCapabilitySnapshotV2 = {
+      version: 2,
+      showData: [{ topic: 'calendar', periods: ['today', 'tomorrow', 'week', 'month', 'last_month'] }],
+    };
+    await expectShowDataError(
+      resolveWindowsShowData(request, { topic: 'calendar', period: 'tomorrow', filter: 'free' }, new AbortController().signal, {
+        now: fixedNow,
+        snapshot: noFreeCalendarSnapshot,
+      }),
+      'capability_unavailable',
+    );
+
+    // Training muscle not advertised must not be silently dropped
+    const noMuscleSnapshot: WindowsCapabilitySnapshotV2 = {
+      version: 2,
+      showData: [{ topic: 'training', periods: ['week', 'month', 'last_month'] }],
+    };
+    await expectShowDataError(
+      resolveWindowsShowData(request, { topic: 'training', period: 'last_month', muscle: 'Chest' }, new AbortController().signal, {
+        now: fixedNow,
+        snapshot: noMuscleSnapshot,
+      }),
+      'capability_unavailable',
+    );
+
+    // Snapshot supplying availability must be rejected
+    await expectShowDataError(
+      resolveWindowsShowData(request, { topic: 'calendar', period: 'today' }, new AbortController().signal, {
+        now: fixedNow,
+        snapshot: {
+          version: 2,
+          showData: [{ topic: 'calendar', periods: ['today'], availability: { slots: [] } }],
+        } as unknown as WindowsCapabilitySnapshotV2,
+      }),
+      'capability_unavailable',
+    );
+
+    // Zero upstream tool calls happened because snapshot gate ran first
+    expect(toolSpy).not.toHaveBeenCalled();
+
+    // Direct helper check for broker-side gating
+    expect(() => assertSnapshotSupportsShowData(FULL_V2_SNAPSHOT, {
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'last_month',
+    })).not.toThrow();
+    expect(() => assertSnapshotSupportsShowData(noFreeCalendarSnapshot, {
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'tomorrow',
+      filter: 'free',
+      availability: {
+        timeZone: 'Europe/Copenhagen',
+        start: '2026-04-15T22:00:00.000Z',
+        end: '2026-04-16T22:00:00.000Z',
+        minimumMinutes: 15,
+        slots: [],
+      },
+    })).toThrow(WindowsShowDataError);
   });
 });
 
@@ -410,9 +713,41 @@ describe('windows-show-data topic resolvers', () => {
     );
     expect(agentResult.answer).toContain('2 overdue Work tasks');
     expect(agentResult.answer).toContain('task list truncated');
+
+    // Tasks due tomorrow scoped to Work (uses owner timezone for dueAt)
+    const tomorrowPayload = {
+      items: [
+        { text: 'Tomorrow morning sync', scope: 'work', done: false, dueDate: null, dueAt: '2026-04-16T08:00:00+02:00' },
+        { text: 'Late tonight UTC is tomorrow CEST', scope: 'work', done: false, dueDate: null, dueAt: '2026-04-15T22:30:00Z' },
+        { text: 'Due today only', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: null },
+        { text: 'Personal tomorrow', scope: 'personal', done: false, dueDate: '2026-04-16', dueAt: null },
+      ],
+      truncated: false,
+    };
+    const { request: tomorrowReq } = makeRequest({
+      routes: ['GET /vault/tasks'],
+      inject: () => ({ statusCode: 200, body: tomorrowPayload }),
+    });
+    const tomorrowResult = await resolveWindowsShowData(
+      tomorrowReq,
+      { topic: 'tasks', period: 'tomorrow', scope: 'work' },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(tomorrowResult.command).toEqual({
+      operation: 'show-data',
+      topic: 'tasks',
+      period: 'tomorrow',
+      scope: 'work',
+    });
+    expect(tomorrowResult.answer).toContain('2 open Work tasks due tomorrow (2026-04-16)');
+    expect(tomorrowResult.answer).toContain('Tomorrow morning sync');
+    expect(tomorrowResult.answer).toContain('Late tonight UTC is tomorrow CEST');
+    expect(tomorrowResult.answer).not.toContain('Due today only');
+    expect(tomorrowResult.answer).not.toContain('Personal tomorrow');
   });
 
-  it('resolves calendar free periods tomorrow with exact DST-safe owner timezone boundaries', async () => {
+  it('resolves calendar free periods tomorrow with server availability, spring-forward 23h DST, and personal-only scope', async () => {
     // 2026-03-28 in Europe/Copenhagen: tomorrow 2026-03-29 is EU spring-forward DST day (23 hours: 2026-03-28T23:00Z .. 2026-03-29T22:00Z).
     const beforeDst = () => new Date('2026-03-28T12:00:00Z');
     const expectedStart = localDayStart('2026-03-29', 'Europe/Copenhagen').toISOString();
@@ -428,24 +763,193 @@ describe('windows-show-data topic resolvers', () => {
       });
       return {
         timeZone: 'Europe/Copenhagen',
+        durationMinutes: 15,
         slots: [
-          { start: '2026-03-29T07:00:00.000Z', end: '2026-03-29T10:00:00.000Z' }, // 09:00–12:00 CEST
-          { start: '2026-03-29T13:00:00.000Z', end: '2026-03-29T22:00:00.000Z' }, // 15:00–24:00 CEST
+          {
+            start: '2026-03-29T07:00:00.000Z',
+            end: '2026-03-29T10:00:00.000Z',
+            startLocal: 'Sun 29 Mar 09:00',
+            endLocal: 'Sun 29 Mar 12:00',
+          },
+          {
+            start: '2026-03-29T13:00:00.000Z',
+            end: '2026-03-29T22:00:00.000Z',
+            startLocal: 'Sun 29 Mar 15:00',
+            endLocal: 'Mon 30 Mar 00:00',
+          },
         ],
         truncated: false,
       };
     });
-    const { request } = makeRequest({ tools: [makeTool('calendar_find_free_slots', freeSlots)] });
+    const { request, logCalls } = makeRequest({ tools: [makeTool('calendar_find_free_slots', freeSlots)] });
     const result = await resolveWindowsShowData(
       request,
       { topic: 'calendar', period: 'tomorrow', filter: 'free' },
       new AbortController().signal,
-      { now: beforeDst },
+      { now: beforeDst, snapshot: FULL_V2_SNAPSHOT },
     );
-    expect(result.command).toEqual({ operation: 'show-data', topic: 'calendar', period: 'tomorrow', filter: 'free' });
+    expect(result.command).toEqual({
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'tomorrow',
+      filter: 'free',
+      availability: {
+        timeZone: 'Europe/Copenhagen',
+        start: '2026-03-28T23:00:00.000Z',
+        end: '2026-03-29T22:00:00.000Z',
+        minimumMinutes: 15,
+        slots: [
+          { start: '2026-03-29T07:00:00.000Z', end: '2026-03-29T10:00:00.000Z' },
+          { start: '2026-03-29T13:00:00.000Z', end: '2026-03-29T22:00:00.000Z' },
+        ],
+      },
+    });
+    expect(isValidWindowsShowDataCommand(result.command)).toBe(true);
+    expect(result.answer).toContain('Personal calendar free periods of at least 15 minutes');
     expect(result.answer).toContain('tomorrow (2026-03-29)');
     expect(result.answer).toContain('09:00–12:00');
     expect(result.answer).toContain('15:00–24:00');
+    expect(result.answer).toContain('Work calendar is not included');
+    expect(logCalls).toHaveLength(0);
+  });
+
+  it('resolves fall-back 25h DST, full-day today, explicit durationMinutes, zero matches, and view-intent free availability', async () => {
+    // 2026-10-25 in Europe/Copenhagen is EU fall-back DST day (25 hours: 2026-10-24T22:00Z .. 2026-10-25T23:00Z)
+    const duringFallBack = () => new Date('2026-10-25T14:30:00Z');
+    const freeSlots = vi.fn(async (input: unknown) => {
+      // Even mid-day on "today", availability range MUST be the full owner-local day (25h on fall-back DST).
+      expect(input).toEqual({
+        startDateTime: '2026-10-24T22:00:00.000Z',
+        endDateTime: '2026-10-25T23:00:00.000Z',
+        durationMinutes: 45,
+      });
+      return {
+        timeZone: 'Europe/Copenhagen',
+        durationMinutes: 45,
+        slots: [],
+        truncated: false,
+      };
+    });
+    const { request, logCalls } = makeRequest({ tools: [makeTool('calendar_find_free_slots', freeSlots)] });
+
+    // Verified empty [] with explicit durationMinutes: 45
+    const emptyRes = await resolveWindowsShowData(
+      request,
+      { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 45 },
+      new AbortController().signal,
+      { now: duringFallBack, snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(emptyRes.command).toEqual({
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'today',
+      filter: 'free',
+      availability: {
+        timeZone: 'Europe/Copenhagen',
+        start: '2026-10-24T22:00:00.000Z',
+        end: '2026-10-25T23:00:00.000Z',
+        minimumMinutes: 45,
+        slots: [],
+      },
+    });
+    expect(emptyRes.answer).toContain('No free periods of at least 45 minutes in your personal calendar today (2026-10-25)');
+    expect(emptyRes.answer).toContain('Work calendar is not included');
+
+    // intent: 'view' on calendar free MUST still populate availability from server tool (never degrade)
+    const viewRes = await resolveWindowsShowData(
+      request,
+      { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 45, intent: 'view' },
+      new AbortController().signal,
+      { now: duringFallBack, snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(freeSlots).toHaveBeenCalledTimes(2);
+    expect(viewRes.command).toEqual(emptyRes.command);
+    expect(logCalls).toHaveLength(0);
+  });
+
+  it('fails explicitly on truncated, partial, oversized, mismatched, or invalid calendar free-slot payloads', async () => {
+    const start = '2026-04-15T22:00:00.000Z';
+    const baseMs = Date.parse(start);
+    const badPayloads: unknown[] = [
+      { timeZone: 'Europe/Copenhagen', durationMinutes: 30, slots: [], truncated: true },
+      { timeZone: 'Europe/Copenhagen', durationMinutes: 30, slots: [], truncated: false, partial: true },
+      { timeZone: 'Europe/Copenhagen', durationMinutes: 15, slots: [], truncated: false }, // duration mismatch
+      { timeZone: 'America/New_York', durationMinutes: 30, slots: [], truncated: false }, // TZ mismatch with day bounds
+      { timeZone: '+02:00', durationMinutes: 30, slots: [], truncated: false }, // non-IANA offset
+      {
+        timeZone: 'Europe/Copenhagen',
+        durationMinutes: 30,
+        slots: [{ start: '2026-04-16T07:00:00Z', end: '2026-04-16T08:00:00Z' }], // missing ms
+        truncated: false,
+      },
+      {
+        timeZone: 'Europe/Copenhagen',
+        durationMinutes: 30,
+        slots: [{ start: '2026-04-16T07:00:00.000Z', end: '2026-04-16T07:20:00.000Z' }], // shorter than 30m
+        truncated: false,
+      },
+      {
+        timeZone: 'Europe/Copenhagen',
+        durationMinutes: 30,
+        slots: [{ start: '2026-04-15T21:00:00.000Z', end: '2026-04-16T00:00:00.000Z' }], // outside range
+        truncated: false,
+      },
+      {
+        timeZone: 'Europe/Copenhagen',
+        durationMinutes: 30,
+        slots: [
+          { start: '2026-04-16T07:00:00.000Z', end: '2026-04-16T09:00:00.000Z' },
+          { start: '2026-04-16T08:30:00.000Z', end: '2026-04-16T10:00:00.000Z' },
+        ], // overlapping
+        truncated: false,
+      },
+      {
+        timeZone: 'Europe/Copenhagen',
+        durationMinutes: 30,
+        slots: Array.from({ length: 101 }, (_, idx) => ({
+          start: new Date(baseMs + idx * 60_000).toISOString(),
+          end: new Date(baseMs + (idx + 30) * 60_000).toISOString(),
+        })), // > 100 slots
+        truncated: false,
+      },
+    ];
+
+    for (const payload of badPayloads) {
+      const { request, logCalls } = makeRequest({
+        tools: [makeTool('calendar_find_free_slots', async () => payload)],
+      });
+      await expectShowDataError(
+        resolveWindowsShowData(
+          request,
+          { topic: 'calendar', period: 'tomorrow', filter: 'free', durationMinutes: 30 },
+          new AbortController().signal,
+          { now: fixedNow, snapshot: FULL_V2_SNAPSHOT },
+        ),
+        'upstream_unavailable',
+      );
+      expect(logCalls).toHaveLength(0);
+    }
+  });
+
+  it('resolves ordinary calendar last_month view without availability', async () => {
+    const listEvents = vi.fn(async (input: unknown) => {
+      expect(input).toEqual({ start: '2026-03-01', end: '2026-03-31', maxResults: 100 });
+      return {
+        events: [{ summary: 'Dentist', startLocal: '2026-03-12 10:00' }],
+        truncated: false,
+      };
+    });
+    const { request } = makeRequest({ tools: [makeTool('calendar_list_events', listEvents)] });
+    const result = await resolveWindowsShowData(
+      request,
+      { topic: 'calendar', period: 'last_month' },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(result.command).toEqual({ operation: 'show-data', topic: 'calendar', period: 'last_month' });
+    expect('availability' in result.command).toBe(false);
+    expect(isValidWindowsShowDataCommand(result.command)).toBe(true);
+    expect(result.answer).toContain('1 personal calendar event for 2026-03-01 to 2026-03-31');
   });
 
   it('resolves usage costs from get_usage and usageBilling without fabricating unavailable values', async () => {

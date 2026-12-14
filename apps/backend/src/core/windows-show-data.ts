@@ -12,6 +12,7 @@ import {
   DEFAULT_OWNER_TIME_ZONE,
   assertValidTimeZone,
   formatLocalTime,
+  isCanonicalUtcIsoMillis,
   isValidDateKey,
   localDateKey,
   localDayStart,
@@ -37,49 +38,98 @@ export type WindowsShowDataPeriod =
   | 'week'
   | 'month';
 
-export type WindowsShowDataHistoricalPeriod = 'today' | 'week' | 'month' | 'last_month';
-export type WindowsShowDataCalendarPeriod = 'today' | 'tomorrow' | 'week' | 'month';
+export type WindowsShowDataStepsPeriod = 'today' | 'week' | 'month';
+export type WindowsShowDataTrendPeriod = 'week' | 'month' | 'last_month';
+export type WindowsShowDataTaskPeriod = 'today' | 'tomorrow';
+export type WindowsShowDataCalendarPeriod = 'today' | 'tomorrow' | 'week' | 'month' | 'last_month';
+export type WindowsShowDataCalendarFreePeriod = 'today' | 'tomorrow';
 export type WindowsShowDataTaskScope = 'work' | 'personal' | 'all';
 export type WindowsShowDataTaskFilter = 'overdue';
 export type WindowsShowDataCalendarFilter = 'free';
 export type WindowsShowDataIntent = 'data' | 'view';
 
+export interface WindowsCalendarAvailabilitySlot {
+  readonly start: string;
+  readonly end: string;
+}
+
+export interface WindowsCalendarAvailability {
+  readonly timeZone: string;
+  readonly start: string;
+  readonly end: string;
+  readonly minimumMinutes: number;
+  readonly slots: readonly WindowsCalendarAvailabilitySlot[];
+}
+
+export interface WindowsShowDataTopicCapability {
+  readonly topic: WindowsShowDataTopic;
+  readonly periods?: readonly string[];
+  readonly filters?: readonly string[];
+  readonly scopes?: readonly string[];
+  readonly muscles?: readonly string[] | boolean;
+  readonly notePath?: boolean;
+}
+
+/** Version 2 Windows capability snapshot advertising actionable `show-data` topics and modifiers. */
+export interface WindowsCapabilitySnapshotV2 {
+  readonly version: 2;
+  readonly showData: readonly WindowsShowDataTopicCapability[];
+}
+
 /**
- * Structural input for `resolveWindowsShowData` per #2563.
- * Note targets accept only server-side `period: 'yesterday'` or `noteTitle`, never raw `notePath`.
+ * Structural input for `resolveWindowsShowData` per #2563 v2 contract.
+ * - Note targets accept only server-side `period: 'yesterday'` or `noteTitle`, never raw `notePath`.
+ * - Calendar `filter: 'free'` accepts only `period: 'today' | 'tomorrow'` and optional server-only
+ *   `durationMinutes` (integer 15..480); never accepts `availability` from caller/model/snapshot.
  */
 export type WindowsDataRequest =
   | {
     readonly topic: 'steps';
-    readonly period?: WindowsShowDataHistoricalPeriod;
+    readonly period?: WindowsShowDataStepsPeriod;
     readonly intent?: WindowsShowDataIntent;
   }
   | {
     readonly topic: 'sleep';
-    readonly period?: WindowsShowDataHistoricalPeriod;
+    readonly period?: WindowsShowDataTrendPeriod;
     readonly intent?: WindowsShowDataIntent;
   }
   | {
     readonly topic: 'training';
-    readonly period?: WindowsShowDataHistoricalPeriod;
+    readonly period?: WindowsShowDataTrendPeriod;
     readonly muscle?: string;
     readonly intent?: WindowsShowDataIntent;
   }
   | {
     readonly topic: 'tasks';
+    readonly period?: WindowsShowDataTaskPeriod;
+    readonly filter?: undefined;
     readonly scope?: WindowsShowDataTaskScope;
-    readonly filter?: WindowsShowDataTaskFilter;
+    readonly intent?: WindowsShowDataIntent;
+  }
+  | {
+    readonly topic: 'tasks';
+    readonly period?: undefined;
+    readonly filter: WindowsShowDataTaskFilter;
+    readonly scope?: WindowsShowDataTaskScope;
     readonly intent?: WindowsShowDataIntent;
   }
   | {
     readonly topic: 'calendar';
     readonly period?: WindowsShowDataCalendarPeriod;
-    readonly filter?: WindowsShowDataCalendarFilter;
+    readonly filter?: undefined;
+    readonly durationMinutes?: undefined;
+    readonly intent?: WindowsShowDataIntent;
+  }
+  | {
+    readonly topic: 'calendar';
+    readonly period: WindowsShowDataCalendarFreePeriod;
+    readonly filter: 'free';
+    readonly durationMinutes?: number;
     readonly intent?: WindowsShowDataIntent;
   }
   | {
     readonly topic: 'usage';
-    readonly period?: WindowsShowDataHistoricalPeriod;
+    readonly period?: WindowsShowDataTrendPeriod;
     readonly intent?: WindowsShowDataIntent;
   }
   | {
@@ -95,40 +145,55 @@ export type WindowsDataRequest =
     readonly intent?: WindowsShowDataIntent;
   };
 
-/** Plain outgoing #2563 `show-data` command without `commandId` (broker attaches `commandId`). */
+/** Plain outgoing #2563 v2 `show-data` command without `commandId` (broker attaches `commandId`). */
 export type WindowsShowDataCommand =
   | {
     readonly operation: 'show-data';
     readonly topic: 'steps';
-    readonly period?: WindowsShowDataHistoricalPeriod;
+    readonly period: WindowsShowDataStepsPeriod;
   }
   | {
     readonly operation: 'show-data';
     readonly topic: 'sleep';
-    readonly period?: WindowsShowDataHistoricalPeriod;
+    readonly period: WindowsShowDataTrendPeriod;
   }
   | {
     readonly operation: 'show-data';
     readonly topic: 'training';
-    readonly period?: WindowsShowDataHistoricalPeriod;
+    readonly period: WindowsShowDataTrendPeriod;
     readonly muscle?: WorkoutMuscleGroup;
   }
   | {
     readonly operation: 'show-data';
     readonly topic: 'tasks';
+    readonly period?: WindowsShowDataTaskPeriod;
     readonly scope?: WindowsShowDataTaskScope;
-    readonly filter?: WindowsShowDataTaskFilter;
+    readonly filter?: undefined;
+  }
+  | {
+    readonly operation: 'show-data';
+    readonly topic: 'tasks';
+    readonly period?: undefined;
+    readonly scope?: WindowsShowDataTaskScope;
+    readonly filter: WindowsShowDataTaskFilter;
   }
   | {
     readonly operation: 'show-data';
     readonly topic: 'calendar';
-    readonly period?: WindowsShowDataCalendarPeriod;
-    readonly filter?: WindowsShowDataCalendarFilter;
+    readonly period: WindowsShowDataCalendarPeriod;
+    readonly filter?: undefined;
+  }
+  | {
+    readonly operation: 'show-data';
+    readonly topic: 'calendar';
+    readonly period: WindowsShowDataCalendarFreePeriod;
+    readonly filter: 'free';
+    readonly availability: WindowsCalendarAvailability;
   }
   | {
     readonly operation: 'show-data';
     readonly topic: 'usage';
-    readonly period?: WindowsShowDataHistoricalPeriod;
+    readonly period: WindowsShowDataTrendPeriod;
   }
   | {
     readonly operation: 'show-data';
@@ -144,6 +209,8 @@ export interface WindowsShowDataResolution {
 export interface WindowsShowDataOptions {
   readonly now?: () => Date;
   readonly timeZone?: string;
+  /** Optional Windows v2 capability snapshot; when provided, only advertised capabilities and modifiers are actionable. */
+  readonly snapshot?: WindowsCapabilitySnapshotV2;
 }
 
 export type WindowsShowDataErrorCode =
@@ -181,11 +248,17 @@ const MAX_NOTE_PAGES = 10;
 const MAX_NOTE_TITLE_PAGES = 5;
 const NOTES_PAGE_LIMIT = 100;
 const LOOKUP_TIMEOUT_MS = 15_000;
-const FREE_SLOT_DURATION_MINUTES = 15;
+const DEFAULT_FREE_SLOT_MINUTES = 15;
+const MIN_FREE_SLOT_MINUTES = 15;
+const MAX_FREE_SLOT_MINUTES = 480;
+const MAX_AVAILABILITY_SLOTS = 100;
 const VOICE_AUTH_PREFIX = 'jarvis.auth.';
 
-const HISTORICAL_PERIODS = new Set<string>(['today', 'week', 'month', 'last_month']);
-const CALENDAR_PERIODS = new Set<string>(['today', 'tomorrow', 'week', 'month']);
+const STEPS_PERIODS = new Set<string>(['today', 'week', 'month']);
+const TREND_PERIODS = new Set<string>(['week', 'month', 'last_month']);
+const TASK_PERIODS = new Set<string>(['today', 'tomorrow']);
+const CALENDAR_PERIODS = new Set<string>(['today', 'tomorrow', 'week', 'month', 'last_month']);
+const CALENDAR_FREE_PERIODS = new Set<string>(['today', 'tomorrow']);
 const TASK_SCOPES = new Set<string>(['work', 'personal', 'all']);
 const INTENTS = new Set<string>(['data', 'view']);
 
@@ -230,6 +303,271 @@ export function isValidNotePath(value: unknown): value is string {
   return true;
 }
 
+/**
+ * Validates a server-populated calendar free-slot availability payload per #2563 v2:
+ * valid IANA `timeZone`, canonical UTC millisecond ISO `Z` timestamps, range equal to one
+ * owner-local day (DST-aware), integer `minimumMinutes` in 15..480, and 0..100 sorted,
+ * disjoint, bounded slots each at least `minimumMinutes` long.
+ */
+export function isValidCalendarAvailability(value: unknown): value is WindowsCalendarAvailability {
+  if (!isPlainRecord(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 5) return false;
+  if (
+    !Object.hasOwn(value, 'timeZone') ||
+    !Object.hasOwn(value, 'start') ||
+    !Object.hasOwn(value, 'end') ||
+    !Object.hasOwn(value, 'minimumMinutes') ||
+    !Object.hasOwn(value, 'slots')
+  ) {
+    return false;
+  }
+  if (typeof value.timeZone !== 'string') return false;
+  let timeZone: string;
+  try {
+    timeZone = assertValidTimeZone(value.timeZone);
+  } catch {
+    return false;
+  }
+  if (!isCanonicalUtcIsoMillis(value.start) || !isCanonicalUtcIsoMillis(value.end)) return false;
+  const rangeStartMs = Date.parse(value.start);
+  const rangeEndMs = Date.parse(value.end);
+  if (rangeEndMs <= rangeStartMs) return false;
+
+  const startDay = localDateKey(new Date(rangeStartMs), timeZone);
+  const expectedStart = localDayStart(startDay, timeZone).toISOString();
+  const expectedEnd = localDayStart(shiftDateKey(startDay, 1), timeZone).toISOString();
+  if (value.start !== expectedStart || value.end !== expectedEnd) return false;
+
+  const minimumMinutes = value.minimumMinutes;
+  if (
+    typeof minimumMinutes !== 'number' ||
+    !Number.isInteger(minimumMinutes) ||
+    minimumMinutes < MIN_FREE_SLOT_MINUTES ||
+    minimumMinutes > MAX_FREE_SLOT_MINUTES
+  ) {
+    return false;
+  }
+  const minDurationMs = minimumMinutes * 60_000;
+
+  if (!Array.isArray(value.slots) || value.slots.length > MAX_AVAILABILITY_SLOTS) return false;
+  let previousEndMs = rangeStartMs;
+  for (const slot of value.slots) {
+    if (!isPlainRecord(slot)) return false;
+    const slotKeys = Object.keys(slot);
+    if (slotKeys.length !== 2 || !Object.hasOwn(slot, 'start') || !Object.hasOwn(slot, 'end')) return false;
+    if (!isCanonicalUtcIsoMillis(slot.start) || !isCanonicalUtcIsoMillis(slot.end)) return false;
+    const slotStartMs = Date.parse(slot.start);
+    const slotEndMs = Date.parse(slot.end);
+    if (slotStartMs < rangeStartMs || slotEndMs > rangeEndMs) return false;
+    if (slotStartMs < previousEndMs) return false;
+    if (slotEndMs - slotStartMs < minDurationMs) return false;
+    previousEndMs = slotEndMs;
+  }
+  return true;
+}
+
+/**
+ * Validates an outgoing #2563 v2 `show-data` command (without `commandId`).
+ * Enforces that `availability` is required on `calendar` with `filter: 'free'` (`today` or `tomorrow`)
+ * and rejected on every other command.
+ */
+export function isValidWindowsShowDataCommand(value: unknown): value is WindowsShowDataCommand {
+  if (!isPlainRecord(value)) return false;
+  if (value.operation !== 'show-data') return false;
+  if (Object.hasOwn(value, 'commandId')) return false;
+  const topic = value.topic;
+  if (typeof topic !== 'string') return false;
+
+  const hasOnlyKeys = (allowed: readonly string[]): boolean =>
+    Object.keys(value).every((key) => allowed.includes(key));
+
+  switch (topic) {
+    case 'steps':
+      return hasOnlyKeys(['operation', 'topic', 'period']) &&
+        typeof value.period === 'string' &&
+        STEPS_PERIODS.has(value.period);
+    case 'sleep':
+    case 'usage':
+      return hasOnlyKeys(['operation', 'topic', 'period']) &&
+        typeof value.period === 'string' &&
+        TREND_PERIODS.has(value.period);
+    case 'training':
+      return hasOnlyKeys(['operation', 'topic', 'period', 'muscle']) &&
+        typeof value.period === 'string' &&
+        TREND_PERIODS.has(value.period) &&
+        (value.muscle === undefined ||
+          (typeof value.muscle === 'string' && workoutMuscleGroups.includes(value.muscle as WorkoutMuscleGroup)));
+    case 'tasks': {
+      if (!hasOnlyKeys(['operation', 'topic', 'period', 'filter', 'scope'])) return false;
+      const hasPeriod = value.period !== undefined;
+      const hasFilter = value.filter !== undefined;
+      if (hasPeriod && hasFilter) return false;
+      if (hasPeriod && (typeof value.period !== 'string' || !TASK_PERIODS.has(value.period))) return false;
+      if (hasFilter && value.filter !== 'overdue') return false;
+      if (value.scope !== undefined && (typeof value.scope !== 'string' || !TASK_SCOPES.has(value.scope))) return false;
+      return true;
+    }
+    case 'calendar': {
+      if (value.filter === 'free') {
+        return hasOnlyKeys(['operation', 'topic', 'period', 'filter', 'availability']) &&
+          typeof value.period === 'string' &&
+          CALENDAR_FREE_PERIODS.has(value.period) &&
+          isValidCalendarAvailability(value.availability);
+      }
+      if (Object.hasOwn(value, 'availability') || Object.hasOwn(value, 'filter')) return false;
+      return hasOnlyKeys(['operation', 'topic', 'period']) &&
+        typeof value.period === 'string' &&
+        CALENDAR_PERIODS.has(value.period);
+    }
+    case 'note':
+      return hasOnlyKeys(['operation', 'topic', 'notePath']) && isValidNotePath(value.notePath);
+    default:
+      return false;
+  }
+}
+
+function assertSnapshotSupports(
+  snapshot: unknown,
+  target: {
+    readonly topic: WindowsShowDataTopic;
+    readonly period?: string;
+    readonly filter?: string;
+    readonly scope?: string;
+    readonly muscle?: WorkoutMuscleGroup;
+    readonly requiresNotePath?: boolean;
+  },
+): void {
+  if (!isPlainRecord(snapshot) || snapshot.version !== 2 || !Array.isArray(snapshot.showData)) {
+    throw new WindowsShowDataError(
+      'capability_unavailable',
+      'Windows client must advertise a valid version 2 capability snapshot.',
+      { topic: target.topic },
+    );
+  }
+  if (Object.hasOwn(snapshot, 'availability')) {
+    throw new WindowsShowDataError(
+      'capability_unavailable',
+      'Capability snapshot must not supply calendar availability.',
+      { topic: target.topic },
+    );
+  }
+  let matchedEntry: Record<string, unknown> | undefined;
+  for (const rawEntry of snapshot.showData) {
+    if (!isPlainRecord(rawEntry)) {
+      throw new WindowsShowDataError(
+        'capability_unavailable',
+        'Windows capability snapshot contains an invalid show-data entry.',
+        { topic: target.topic },
+      );
+    }
+    if (Object.hasOwn(rawEntry, 'availability')) {
+      throw new WindowsShowDataError(
+        'capability_unavailable',
+        'Capability snapshot must not supply calendar availability.',
+        { topic: target.topic },
+      );
+    }
+    if (rawEntry.topic === target.topic) {
+      matchedEntry = rawEntry;
+    }
+  }
+  if (!matchedEntry) {
+    throw new WindowsShowDataError(
+      'capability_unavailable',
+      `Windows client does not currently advertise the "${target.topic}" view.`,
+      { topic: target.topic },
+    );
+  }
+  if (target.period !== undefined) {
+    if (!Array.isArray(matchedEntry.periods) || !matchedEntry.periods.includes(target.period)) {
+      throw new WindowsShowDataError(
+        'capability_unavailable',
+        `Windows client does not support period "${target.period}" for "${target.topic}".`,
+        { topic: target.topic },
+      );
+    }
+  }
+  if (target.filter !== undefined) {
+    if (!Array.isArray(matchedEntry.filters) || !matchedEntry.filters.includes(target.filter)) {
+      throw new WindowsShowDataError(
+        'capability_unavailable',
+        `Windows client does not support filter "${target.filter}" for "${target.topic}".`,
+        { topic: target.topic },
+      );
+    }
+  }
+  if (target.scope !== undefined) {
+    if (!Array.isArray(matchedEntry.scopes) || !matchedEntry.scopes.includes(target.scope)) {
+      throw new WindowsShowDataError(
+        'capability_unavailable',
+        `Windows client does not support scope "${target.scope}" for "${target.topic}".`,
+        { topic: target.topic },
+      );
+    }
+  }
+  if (target.muscle !== undefined) {
+    const supported = matchedEntry.muscles === true ||
+      (Array.isArray(matchedEntry.muscles) && matchedEntry.muscles.includes(target.muscle));
+    if (!supported) {
+      throw new WindowsShowDataError(
+        'capability_unavailable',
+        'Windows client does not support the requested muscle filter for training.',
+        { topic: target.topic },
+      );
+    }
+  }
+  if (target.requiresNotePath && matchedEntry.notePath !== true) {
+    throw new WindowsShowDataError(
+      'capability_unavailable',
+      'Windows client does not advertise note path display capability.',
+      { topic: target.topic },
+    );
+  }
+}
+
+/**
+ * Verifies that a Windows v2 capability snapshot advertises the exact command topic and every modifier
+ * without silently dropping unsupported modifiers.
+ */
+export function assertSnapshotSupportsShowData(snapshot: unknown, command: WindowsShowDataCommand): void {
+  if (!isValidWindowsShowDataCommand(command)) {
+    throw new WindowsShowDataError('invalid_request', 'Windows show-data command failed v2 contract validation.');
+  }
+  switch (command.topic) {
+    case 'steps':
+    case 'sleep':
+    case 'usage':
+      assertSnapshotSupports(snapshot, { topic: command.topic, period: command.period });
+      return;
+    case 'training':
+      assertSnapshotSupports(snapshot, {
+        topic: 'training',
+        period: command.period,
+        ...(command.muscle ? { muscle: command.muscle } : {}),
+      });
+      return;
+    case 'tasks':
+      assertSnapshotSupports(snapshot, {
+        topic: 'tasks',
+        ...(command.period ? { period: command.period } : {}),
+        ...(command.filter ? { filter: command.filter } : {}),
+        ...(command.scope ? { scope: command.scope } : {}),
+      });
+      return;
+    case 'calendar':
+      assertSnapshotSupports(snapshot, {
+        topic: 'calendar',
+        period: command.period,
+        ...(command.filter ? { filter: command.filter } : {}),
+      });
+      return;
+    case 'note':
+      assertSnapshotSupports(snapshot, { topic: 'note', requiresNotePath: true });
+      return;
+  }
+}
+
 function assertAllowedKeys(
   raw: Record<string, unknown>,
   allowed: readonly string[],
@@ -239,6 +577,13 @@ function assertAllowedKeys(
     throw new WindowsShowDataError(
       'invalid_request',
       'Raw note paths are not accepted; specify period "yesterday" or noteTitle.',
+      topic ? { topic } : undefined,
+    );
+  }
+  if (Object.hasOwn(raw, 'availability')) {
+    throw new WindowsShowDataError(
+      'invalid_request',
+      'Calendar availability is populated only by the server and is not accepted as input.',
       topic ? { topic } : undefined,
     );
   }
@@ -280,39 +625,74 @@ function parseCanonicalMuscle(value: unknown): WorkoutMuscleGroup {
   return canonical;
 }
 
+function parseDurationMinutes(value: unknown): number {
+  if (value === undefined) return DEFAULT_FREE_SLOT_MINUTES;
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < MIN_FREE_SLOT_MINUTES ||
+    value > MAX_FREE_SLOT_MINUTES
+  ) {
+    throw new WindowsShowDataError(
+      'invalid_request',
+      'durationMinutes must be a whole integer from 15 to 480.',
+      { topic: 'calendar' },
+    );
+  }
+  return value;
+}
+
 type ValidatedRequest =
-  | { readonly topic: 'steps'; readonly period: WindowsShowDataHistoricalPeriod; readonly intent: WindowsShowDataIntent }
-  | { readonly topic: 'sleep'; readonly period: WindowsShowDataHistoricalPeriod; readonly intent: WindowsShowDataIntent }
+  | { readonly topic: 'steps'; readonly period: WindowsShowDataStepsPeriod; readonly intent: WindowsShowDataIntent }
+  | { readonly topic: 'sleep'; readonly period: WindowsShowDataTrendPeriod; readonly intent: WindowsShowDataIntent }
   | {
     readonly topic: 'training';
-    readonly period: WindowsShowDataHistoricalPeriod;
+    readonly period: WindowsShowDataTrendPeriod;
     readonly muscle?: WorkoutMuscleGroup;
     readonly intent: WindowsShowDataIntent;
   }
   | {
     readonly topic: 'tasks';
+    readonly period?: WindowsShowDataTaskPeriod;
     readonly scope?: WindowsShowDataTaskScope;
-    readonly filter?: WindowsShowDataTaskFilter;
+    readonly filter?: undefined;
+    readonly intent: WindowsShowDataIntent;
+  }
+  | {
+    readonly topic: 'tasks';
+    readonly period?: undefined;
+    readonly scope?: WindowsShowDataTaskScope;
+    readonly filter: WindowsShowDataTaskFilter;
     readonly intent: WindowsShowDataIntent;
   }
   | {
     readonly topic: 'calendar';
     readonly period: WindowsShowDataCalendarPeriod;
-    readonly filter?: WindowsShowDataCalendarFilter;
+    readonly filter?: undefined;
     readonly intent: WindowsShowDataIntent;
   }
-  | { readonly topic: 'usage'; readonly period: WindowsShowDataHistoricalPeriod; readonly intent: WindowsShowDataIntent }
+  | {
+    readonly topic: 'calendar';
+    readonly period: WindowsShowDataCalendarFreePeriod;
+    readonly filter: 'free';
+    readonly durationMinutes: number;
+    readonly explicitDuration: boolean;
+    readonly intent: WindowsShowDataIntent;
+  }
+  | { readonly topic: 'usage'; readonly period: WindowsShowDataTrendPeriod; readonly intent: WindowsShowDataIntent }
   | { readonly topic: 'note'; readonly period: 'yesterday'; readonly intent: WindowsShowDataIntent }
   | { readonly topic: 'note'; readonly noteTitle: string; readonly intent: WindowsShowDataIntent };
 
-/** Validates and normalizes an untrusted `WindowsDataRequest` against #2563 rules. */
+/** Validates and normalizes an untrusted `WindowsDataRequest` against #2563 v2 rules. */
 export function validateWindowsDataRequest(input: unknown): WindowsDataRequest {
   const parsed = parseRequest(input);
   switch (parsed.topic) {
     case 'steps':
+      return { topic: 'steps', period: parsed.period, intent: parsed.intent };
     case 'sleep':
+      return { topic: 'sleep', period: parsed.period, intent: parsed.intent };
     case 'usage':
-      return { topic: parsed.topic, period: parsed.period, intent: parsed.intent };
+      return { topic: 'usage', period: parsed.period, intent: parsed.intent };
     case 'training':
       return {
         topic: 'training',
@@ -321,17 +701,33 @@ export function validateWindowsDataRequest(input: unknown): WindowsDataRequest {
         intent: parsed.intent,
       };
     case 'tasks':
+      if (parsed.filter === 'overdue') {
+        return {
+          topic: 'tasks',
+          filter: 'overdue',
+          ...(parsed.scope ? { scope: parsed.scope } : {}),
+          intent: parsed.intent,
+        };
+      }
       return {
         topic: 'tasks',
+        ...(parsed.period ? { period: parsed.period } : {}),
         ...(parsed.scope ? { scope: parsed.scope } : {}),
-        ...(parsed.filter ? { filter: parsed.filter } : {}),
         intent: parsed.intent,
       };
     case 'calendar':
+      if (parsed.filter === 'free') {
+        return {
+          topic: 'calendar',
+          period: parsed.period,
+          filter: 'free',
+          ...(parsed.explicitDuration ? { durationMinutes: parsed.durationMinutes } : {}),
+          intent: parsed.intent,
+        };
+      }
       return {
         topic: 'calendar',
         period: parsed.period,
-        ...(parsed.filter ? { filter: parsed.filter } : {}),
         intent: parsed.intent,
       };
     case 'note':
@@ -350,47 +746,55 @@ function parseRequest(input: unknown): ValidatedRequest {
     throw new WindowsShowDataError('invalid_request', 'Windows data request requires a valid topic.');
   }
   switch (topic) {
-    case 'steps':
+    case 'steps': {
+      assertAllowedKeys(input, ['topic', 'period', 'intent'], 'steps');
+      const intent = parseIntent(input.intent, 'steps');
+      const period = input.period === undefined ? 'today' : input.period;
+      if (typeof period !== 'string' || !STEPS_PERIODS.has(period)) {
+        throw new WindowsShowDataError(
+          'invalid_request',
+          'Period for "steps" must be today, week, or month.',
+          { topic: 'steps' },
+        );
+      }
+      return { topic: 'steps', period: period as WindowsShowDataStepsPeriod, intent };
+    }
     case 'sleep':
     case 'usage': {
       assertAllowedKeys(input, ['topic', 'period', 'intent'], topic);
       const intent = parseIntent(input.intent, topic);
-      const defaultPeriod: WindowsShowDataHistoricalPeriod = topic === 'steps'
-        ? 'today'
-        : topic === 'sleep'
-          ? 'week'
-          : 'month';
+      const defaultPeriod: WindowsShowDataTrendPeriod = topic === 'sleep' ? 'week' : 'month';
       const period = input.period === undefined ? defaultPeriod : input.period;
-      if (typeof period !== 'string' || !HISTORICAL_PERIODS.has(period)) {
+      if (typeof period !== 'string' || !TREND_PERIODS.has(period)) {
         throw new WindowsShowDataError(
           'invalid_request',
-          `Period for "${topic}" must be today, week, month, or last_month.`,
+          `Period for "${topic}" must be week, month, or last_month.`,
           { topic },
         );
       }
-      return { topic, period: period as WindowsShowDataHistoricalPeriod, intent };
+      return { topic, period: period as WindowsShowDataTrendPeriod, intent };
     }
     case 'training': {
       assertAllowedKeys(input, ['topic', 'period', 'muscle', 'intent'], 'training');
       const intent = parseIntent(input.intent, 'training');
       const period = input.period === undefined ? 'month' : input.period;
-      if (typeof period !== 'string' || !HISTORICAL_PERIODS.has(period)) {
+      if (typeof period !== 'string' || !TREND_PERIODS.has(period)) {
         throw new WindowsShowDataError(
           'invalid_request',
-          'Period for "training" must be today, week, month, or last_month.',
+          'Period for "training" must be week, month, or last_month.',
           { topic: 'training' },
         );
       }
       const muscle = input.muscle === undefined ? undefined : parseCanonicalMuscle(input.muscle);
       return {
         topic: 'training',
-        period: period as WindowsShowDataHistoricalPeriod,
+        period: period as WindowsShowDataTrendPeriod,
         ...(muscle ? { muscle } : {}),
         intent,
       };
     }
     case 'tasks': {
-      assertAllowedKeys(input, ['topic', 'scope', 'filter', 'intent'], 'tasks');
+      assertAllowedKeys(input, ['topic', 'period', 'scope', 'filter', 'intent'], 'tasks');
       const intent = parseIntent(input.intent, 'tasks');
       if (input.scope !== undefined && (typeof input.scope !== 'string' || !TASK_SCOPES.has(input.scope))) {
         throw new WindowsShowDataError(
@@ -399,42 +803,89 @@ function parseRequest(input: unknown): ValidatedRequest {
           { topic: 'tasks' },
         );
       }
-      if (input.filter !== undefined && input.filter !== 'overdue') {
+      if (input.period !== undefined && input.filter !== undefined) {
         throw new WindowsShowDataError(
           'invalid_request',
-          'Task filter may only be "overdue".',
+          'Task requests accept either period ("today"/"tomorrow") or filter "overdue", not both.',
+          { topic: 'tasks' },
+        );
+      }
+      if (input.filter !== undefined) {
+        if (input.filter !== 'overdue') {
+          throw new WindowsShowDataError(
+            'invalid_request',
+            'Task filter may only be "overdue".',
+            { topic: 'tasks' },
+          );
+        }
+        return {
+          topic: 'tasks',
+          filter: 'overdue',
+          ...(input.scope !== undefined ? { scope: input.scope as WindowsShowDataTaskScope } : {}),
+          intent,
+        };
+      }
+      if (input.period !== undefined && (typeof input.period !== 'string' || !TASK_PERIODS.has(input.period))) {
+        throw new WindowsShowDataError(
+          'invalid_request',
+          'Period for "tasks" must be today or tomorrow.',
           { topic: 'tasks' },
         );
       }
       return {
         topic: 'tasks',
+        ...(input.period !== undefined ? { period: input.period as WindowsShowDataTaskPeriod } : {}),
         ...(input.scope !== undefined ? { scope: input.scope as WindowsShowDataTaskScope } : {}),
-        ...(input.filter !== undefined ? { filter: 'overdue' as const } : {}),
         intent,
       };
     }
     case 'calendar': {
-      assertAllowedKeys(input, ['topic', 'period', 'filter', 'intent'], 'calendar');
+      assertAllowedKeys(input, ['topic', 'period', 'filter', 'durationMinutes', 'intent'], 'calendar');
       const intent = parseIntent(input.intent, 'calendar');
+      if (input.filter !== undefined) {
+        if (input.filter !== 'free') {
+          throw new WindowsShowDataError(
+            'invalid_request',
+            'Calendar filter may only be "free".',
+            { topic: 'calendar' },
+          );
+        }
+        if (typeof input.period !== 'string' || !CALENDAR_FREE_PERIODS.has(input.period)) {
+          throw new WindowsShowDataError(
+            'invalid_request',
+            'Calendar filter "free" requires period "today" or "tomorrow".',
+            { topic: 'calendar' },
+          );
+        }
+        const explicitDuration = input.durationMinutes !== undefined;
+        const durationMinutes = parseDurationMinutes(input.durationMinutes);
+        return {
+          topic: 'calendar',
+          period: input.period as WindowsShowDataCalendarFreePeriod,
+          filter: 'free',
+          durationMinutes,
+          explicitDuration,
+          intent,
+        };
+      }
+      if (input.durationMinutes !== undefined) {
+        throw new WindowsShowDataError(
+          'invalid_request',
+          'durationMinutes is only valid for calendar requests with filter "free".',
+          { topic: 'calendar' },
+        );
+      }
       const period = input.period === undefined ? 'today' : input.period;
       if (typeof period !== 'string' || !CALENDAR_PERIODS.has(period)) {
         throw new WindowsShowDataError(
           'invalid_request',
-          'Period for "calendar" must be today, tomorrow, week, or month.',
-          { topic: 'calendar' },
-        );
-      }
-      if (input.filter !== undefined && input.filter !== 'free') {
-        throw new WindowsShowDataError(
-          'invalid_request',
-          'Calendar filter may only be "free".',
+          'Period for "calendar" must be today, tomorrow, week, month, or last_month.',
           { topic: 'calendar' },
         );
       }
       return {
         topic: 'calendar',
         period: period as WindowsShowDataCalendarPeriod,
-        ...(input.filter !== undefined ? { filter: 'free' as const } : {}),
         intent,
       };
     }
@@ -739,11 +1190,14 @@ function viewOnlyAnswer(parsed: Exclude<ValidatedRequest, { topic: 'note' }>): s
       if (parsed.filter === 'overdue') parts.push('overdue');
       if (parsed.scope === 'work') parts.push('Work');
       else if (parsed.scope === 'personal') parts.push('Personal');
-      return parts.length > 0 ? `Opening ${parts.join(' ')} tasks.` : 'Opening tasks view.';
+      const periodSuffix = parsed.period ? ` for ${periodPhrase(parsed.period)}` : '';
+      return parts.length > 0
+        ? `Opening ${parts.join(' ')} tasks${periodSuffix}.`
+        : `Opening tasks view${periodSuffix}.`;
     }
     case 'calendar':
       return parsed.filter === 'free'
-        ? `Opening free calendar periods for ${periodPhrase(parsed.period)}.`
+        ? `Opening personal calendar free periods for ${periodPhrase(parsed.period)}.`
         : `Opening calendar view for ${periodPhrase(parsed.period)}.`;
     case 'usage':
       return `Opening usage costs view for ${periodPhrase(parsed.period)}.`;
@@ -1018,11 +1472,24 @@ function isTaskOverdue(task: NormalizedTask, todayKey: string, nowMs: number): b
   return false;
 }
 
+function isTaskDueOnDate(task: NormalizedTask, targetDateKey: string, timeZone: string): boolean {
+  if (task.done) return false;
+  if (task.dueAt !== null) {
+    const dueMs = Date.parse(task.dueAt);
+    if (Number.isFinite(dueMs)) return localDateKey(new Date(dueMs), timeZone) === targetDateKey;
+  }
+  if (task.dueDate !== null && isValidDateKey(task.dueDate)) {
+    return task.dueDate === targetDateKey;
+  }
+  return false;
+}
+
 async function resolveTasks(
   request: FastifyRequest,
   parsed: Extract<ValidatedRequest, { topic: 'tasks' }>,
   todayKey: string,
   nowMs: number,
+  timeZone: string,
   signal: AbortSignal,
 ): Promise<WindowsShowDataResolution> {
   const hasOwnerRoute = Boolean(
@@ -1036,12 +1503,19 @@ async function resolveTasks(
   if (!hasOwnerRoute && !vaultSearchTool) {
     throw new WindowsShowDataError('capability_unavailable', 'Vault tasks service is unavailable.', { topic: 'tasks' });
   }
-  const command: WindowsShowDataCommand = {
-    operation: 'show-data',
-    topic: 'tasks',
-    ...(parsed.scope ? { scope: parsed.scope } : {}),
-    ...(parsed.filter ? { filter: parsed.filter } : {}),
-  };
+  const command: WindowsShowDataCommand = parsed.filter === 'overdue'
+    ? {
+      operation: 'show-data',
+      topic: 'tasks',
+      filter: 'overdue',
+      ...(parsed.scope ? { scope: parsed.scope } : {}),
+    }
+    : {
+      operation: 'show-data',
+      topic: 'tasks',
+      ...(parsed.period ? { period: parsed.period } : {}),
+      ...(parsed.scope ? { scope: parsed.scope } : {}),
+    };
   if (parsed.intent === 'view') {
     return { command, answer: viewOnlyAnswer(parsed) };
   }
@@ -1080,9 +1554,16 @@ async function resolveTasks(
   const scoped = parsed.scope === 'work' || parsed.scope === 'personal'
     ? tasks.filter((task) => task.scope === parsed.scope)
     : tasks;
+  const targetDueKey = parsed.period === 'today'
+    ? todayKey
+    : parsed.period === 'tomorrow'
+      ? shiftDateKey(todayKey, 1)
+      : null;
   const matched = parsed.filter === 'overdue'
     ? scoped.filter((task) => isTaskOverdue(task, todayKey, nowMs))
-    : scoped;
+    : targetDueKey !== null
+      ? scoped.filter((task) => isTaskDueOnDate(task, targetDueKey, timeZone))
+      : scoped;
 
   const descriptorParts: string[] = [];
   if (parsed.filter === 'overdue') descriptorParts.push('overdue');
@@ -1090,10 +1571,11 @@ async function resolveTasks(
   if (parsed.scope === 'work') descriptorParts.push('Work');
   else if (parsed.scope === 'personal') descriptorParts.push('Personal');
   const descriptor = descriptorParts.join(' ');
+  const periodSuffix = parsed.period && targetDueKey ? ` due ${periodPhrase(parsed.period)} (${targetDueKey})` : '';
   const truncationNote = truncated ? ' (task list truncated)' : '';
 
   if (matched.length === 0) {
-    return { command, answer: `No ${descriptor} tasks found${truncationNote}.` };
+    return { command, answer: `No ${descriptor} tasks${periodSuffix} found${truncationNote}.` };
   }
   const preview = matched.slice(0, 5).map((task) =>
     task.dueDate ? `${task.text} (due ${task.dueDate})` : task.text,
@@ -1101,7 +1583,7 @@ async function resolveTasks(
   const moreNote = matched.length > 5 ? ` and ${matched.length - 5} more` : '';
   return {
     command,
-    answer: `${matched.length} ${descriptor} task${matched.length === 1 ? '' : 's'}: ${preview.join('; ')}${moreNote}${truncationNote}.`,
+    answer: `${matched.length} ${descriptor} task${matched.length === 1 ? '' : 's'}${periodSuffix}: ${preview.join('; ')}${moreNote}${truncationNote}.`,
   };
 }
 
@@ -1109,34 +1591,24 @@ async function resolveCalendar(
   request: FastifyRequest,
   parsed: Extract<ValidatedRequest, { topic: 'calendar' }>,
   todayKey: string,
-  now: Date,
   timeZone: string,
   signal: AbortSignal,
 ): Promise<WindowsShowDataResolution> {
-  const command: WindowsShowDataCommand = {
-    operation: 'show-data',
-    topic: 'calendar',
-    period: parsed.period,
-    ...(parsed.filter ? { filter: parsed.filter } : {}),
-  };
-
   if (parsed.filter === 'free') {
     const tool = getRequiredTool(request, 'calendar_find_free_slots', 'calendar', 'Calendar free-slot service');
-    if (parsed.intent === 'view') {
-      return { command, answer: viewOnlyAnswer(parsed) };
-    }
-    const { startDate, endDate } = resolveCalendarDateRange(todayKey, parsed.period);
-    const windowEnd = localDayStart(shiftDateKey(endDate, 1), timeZone);
-    const windowStart = parsed.period === 'today'
-      ? (now.getTime() < windowEnd.getTime() ? now : localDayStart(startDate, timeZone))
-      : localDayStart(startDate, timeZone);
+    const { startDate } = resolveCalendarDateRange(todayKey, parsed.period);
+    const windowStart = localDayStart(startDate, timeZone);
+    const windowEnd = localDayStart(shiftDateKey(startDate, 1), timeZone);
+    const windowStartIso = windowStart.toISOString();
+    const windowEndIso = windowEnd.toISOString();
+    const minimumMinutes = parsed.durationMinutes;
 
     const raw = await invokeTool(
       tool,
       {
-        startDateTime: windowStart.toISOString(),
-        endDateTime: windowEnd.toISOString(),
-        durationMinutes: FREE_SLOT_DURATION_MINUTES,
+        startDateTime: windowStartIso,
+        endDateTime: windowEndIso,
+        durationMinutes: minimumMinutes,
       },
       request,
       signal,
@@ -1146,51 +1618,82 @@ async function resolveCalendar(
     if (!isPlainRecord(raw) || !Array.isArray(raw.slots)) {
       throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned an invalid payload.', { topic: 'calendar' });
     }
+    if (raw.truncated === true || raw.partial === true) {
+      throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot data was incomplete.', { topic: 'calendar' });
+    }
+    if (raw.durationMinutes !== undefined && raw.durationMinutes !== minimumMinutes) {
+      throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned an unexpected minimum duration.', { topic: 'calendar' });
+    }
+    if (raw.slots.length > MAX_AVAILABILITY_SLOTS) {
+      throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service exceeded maximum slot limit.', { topic: 'calendar' });
+    }
     let slotTz = timeZone;
-    if (typeof raw.timeZone === 'string' && raw.timeZone.trim()) {
+    if (raw.timeZone !== undefined) {
+      if (typeof raw.timeZone !== 'string' || !raw.timeZone.trim()) {
+        throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned an invalid time zone.', { topic: 'calendar' });
+      }
       try {
         slotTz = assertValidTimeZone(raw.timeZone.trim());
       } catch {
         throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned an invalid time zone.', { topic: 'calendar' });
       }
     }
-    const slots = raw.slots
-      .filter(isPlainRecord)
-      .map((slot) => {
-        const startMs = typeof slot.start === 'string' ? Date.parse(slot.start) : Number.NaN;
-        const endMs = typeof slot.end === 'string' ? Date.parse(slot.end) : Number.NaN;
-        if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
-        return {
-          start: new Date(startMs),
-          end: new Date(endMs),
-        };
-      })
-      .filter((slot): slot is { start: Date; end: Date } => slot !== null);
 
-    const periodLabel = startDate === endDate
-      ? `${periodPhrase(parsed.period)} (${startDate})`
-      : `${startDate} to ${endDate}`;
-    if (slots.length === 0) {
-      return { command, answer: `No free periods of at least ${FREE_SLOT_DURATION_MINUTES} minutes for ${periodLabel}.` };
+    const slots: WindowsCalendarAvailabilitySlot[] = [];
+    for (const rawSlot of raw.slots) {
+      if (!isPlainRecord(rawSlot) || !isCanonicalUtcIsoMillis(rawSlot.start) || !isCanonicalUtcIsoMillis(rawSlot.end)) {
+        throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned an invalid interval.', { topic: 'calendar' });
+      }
+      slots.push({ start: rawSlot.start, end: rawSlot.end });
     }
-    const multiDay = startDate !== endDate;
-    const formatted = slots.slice(0, 8).map(({ start, end }) => {
-      const startDay = localDateKey(start, slotTz);
-      const endDay = localDateKey(end, slotTz);
-      const startClock = formatLocalTime(start, slotTz);
-      const endClock = endDay !== startDay && formatLocalTime(end, slotTz) === '00:00'
+
+    const availability: WindowsCalendarAvailability = {
+      timeZone: slotTz,
+      start: windowStartIso,
+      end: windowEndIso,
+      minimumMinutes,
+      slots,
+    };
+    if (!isValidCalendarAvailability(availability)) {
+      throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned out-of-bounds or overlapping intervals.', { topic: 'calendar' });
+    }
+
+    const command: WindowsShowDataCommand = {
+      operation: 'show-data',
+      topic: 'calendar',
+      period: parsed.period,
+      filter: 'free',
+      availability,
+    };
+    const periodLabel = `${periodPhrase(parsed.period)} (${startDate})`;
+    if (slots.length === 0) {
+      return {
+        command,
+        answer: `No free periods of at least ${minimumMinutes} minutes in your personal calendar ${periodLabel} (${slotTz}). Work calendar is not included.`,
+      };
+    }
+    const formatted = slots.map(({ start, end }) => {
+      const startDateObj = new Date(start);
+      const endDateObj = new Date(end);
+      const startDay = localDateKey(startDateObj, slotTz);
+      const endDay = localDateKey(endDateObj, slotTz);
+      const startClock = formatLocalTime(startDateObj, slotTz);
+      const endClock = endDay !== startDay && formatLocalTime(endDateObj, slotTz) === '00:00'
         ? '24:00'
-        : formatLocalTime(end, slotTz);
-      return multiDay ? `${startDay} ${startClock}–${endClock}` : `${startClock}–${endClock}`;
+        : formatLocalTime(endDateObj, slotTz);
+      return `${startClock}–${endClock}`;
     });
-    const more = slots.length > 8 ? ` (+${slots.length - 8} more)` : '';
-    const truncated = raw.truncated === true ? ' (truncated)' : '';
     return {
       command,
-      answer: `Free periods ${periodLabel} (${slotTz}): ${formatted.join(', ')}${more}${truncated}.`,
+      answer: `Personal calendar free periods of at least ${minimumMinutes} minutes ${periodLabel} (${slotTz}): ${formatted.join(', ')}. Work calendar is not included.`,
     };
   }
 
+  const command: WindowsShowDataCommand = {
+    operation: 'show-data',
+    topic: 'calendar',
+    period: parsed.period,
+  };
   const tool = getRequiredTool(request, 'calendar_list_events', 'calendar', 'Calendar events service');
   if (parsed.intent === 'view') {
     return { command, answer: viewOnlyAnswer(parsed) };
@@ -1227,16 +1730,15 @@ async function resolveCalendar(
   const more = events.length > 5 ? ` and ${events.length - 5} more` : '';
   return {
     command,
-    answer: `${events.length} calendar event${events.length === 1 ? '' : 's'} for ${periodLabel}: ${summary.join('; ')}${more}${truncated}.`,
+    answer: `${events.length} personal calendar event${events.length === 1 ? '' : 's'} for ${periodLabel}: ${summary.join('; ')}${more}${truncated}.`,
   };
 }
 
-function mapUsagePeriod(period: WindowsShowDataHistoricalPeriod): {
-  readonly modelPeriod: 'today' | '7d' | 'current_month' | 'last_month';
-  readonly azurePeriod?: AzureUsagePeriod;
+function mapUsagePeriod(period: WindowsShowDataTrendPeriod): {
+  readonly modelPeriod: '7d' | 'current_month' | 'last_month';
+  readonly azurePeriod: AzureUsagePeriod;
 } {
   switch (period) {
-    case 'today': return { modelPeriod: 'today' };
     case 'week': return { modelPeriod: '7d', azurePeriod: '7d' };
     case 'month': return { modelPeriod: 'current_month', azurePeriod: 'current_month' };
     case 'last_month': return { modelPeriod: 'last_month', azurePeriod: 'last_month' };
@@ -1508,6 +2010,40 @@ export async function resolveWindowsShowData(
   const parsed = parseRequest(input);
   assertOwnerAuthorized(request, parsed.topic);
   assertNotAborted(signal, parsed.topic);
+  if (options?.snapshot !== undefined) {
+    switch (parsed.topic) {
+      case 'steps':
+      case 'sleep':
+      case 'usage':
+        assertSnapshotSupports(options.snapshot, { topic: parsed.topic, period: parsed.period });
+        break;
+      case 'training':
+        assertSnapshotSupports(options.snapshot, {
+          topic: 'training',
+          period: parsed.period,
+          ...(parsed.muscle ? { muscle: parsed.muscle } : {}),
+        });
+        break;
+      case 'tasks':
+        assertSnapshotSupports(options.snapshot, {
+          topic: 'tasks',
+          ...(parsed.period ? { period: parsed.period } : {}),
+          ...(parsed.filter ? { filter: parsed.filter } : {}),
+          ...(parsed.scope ? { scope: parsed.scope } : {}),
+        });
+        break;
+      case 'calendar':
+        assertSnapshotSupports(options.snapshot, {
+          topic: 'calendar',
+          period: parsed.period,
+          ...(parsed.filter ? { filter: parsed.filter } : {}),
+        });
+        break;
+      case 'note':
+        assertSnapshotSupports(options.snapshot, { topic: 'note', requiresNotePath: true });
+        break;
+    }
+  }
 
   const now = options?.now ? options.now() : new Date();
   if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
@@ -1523,9 +2059,9 @@ export async function resolveWindowsShowData(
     case 'training':
       return resolveTraining(request, parsed, todayKey, timeZone, signal);
     case 'tasks':
-      return resolveTasks(request, parsed, todayKey, now.getTime(), signal);
+      return resolveTasks(request, parsed, todayKey, now.getTime(), timeZone, signal);
     case 'calendar':
-      return resolveCalendar(request, parsed, todayKey, now, timeZone, signal);
+      return resolveCalendar(request, parsed, todayKey, timeZone, signal);
     case 'usage':
       return resolveUsage(request, parsed, signal);
     case 'note':
