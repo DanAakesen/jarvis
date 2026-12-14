@@ -3,7 +3,8 @@ import type { FastifyRequest } from 'fastify';
 import { workspaceSettingsSections, type JarvisToolCallStatus, type WorkspaceSnapshot } from '@jarvis/contracts';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
-import { isWorkspaceFastPathOperation } from './workspace-commands.js';
+import { isWorkspaceFastPathOperation, maxWindowsScreenControls } from './workspace-commands.js';
+import { quotedTitle } from './workspace-context.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
 import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
@@ -286,7 +287,10 @@ export function createJevReflexClassifier(
         },
         target: {
           type: 'choice',
-          instructions: 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. For an ordinal such as "the second one", count only the listed items with the requested action, as their descriptions number them; if the reference is ambiguous, use main_agent.',
+          instructions: 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. ' +
+            'If Dan only asks to list, read, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), use main_agent. ' +
+            'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
+            'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches, nothing is below the selected item, or the reference is ambiguous, use main_agent.',
           criteria: choices,
         },
         ...(turnScopes.length > 0 ? {
@@ -850,18 +854,18 @@ export function createWorkspaceReflexTargets(
   if (context) {
     // Ordinals count only the entries offering the same action, in the order given: on Tasks the scope choices (select)
     // come before the rows (open), so "the second one" is the second row that can be opened. Decision does the
-    // understanding; these descriptions only state the order.
+    // understanding; these descriptions only state the order. Labels are quoted as untrusted screen text.
     const describe = (list: 'visible' | 'recent', entries: typeof context.targets) => {
       for (const action of ['open', 'select', 'resume'] as const) {
         const offering = entries.filter(({ actions }) => actions.includes(action));
         offering.forEach(({ ref, label }, index) => {
-          add(`${action} ${JSON.stringify(label)} on the ${context.surface} screen: ${list} item ${index + 1} of the ${offering.length} ${list} items that can be ${action === 'open' ? 'opened' : action === 'select' ? 'selected' : 'resumed'}${list === 'recent' ? ', most recent first' : ', in display order'}`,
+          add(`${action} ${quotedTitle(label, 120)} on the ${context.surface} screen: ${list} item ${index + 1} of the ${offering.length} ${list} items that can be ${action === 'open' ? 'opened' : action === 'select' ? 'selected' : 'resumed'}${list === 'recent' ? ', most recent first' : ', in display order'}`,
             { operation: 'control', revision: context.revision, ref, action });
         });
       }
     };
-    describe('visible', context.targets);
-    describe('recent', context.recent);
+    describe('visible', context.targets.slice(0, maxWindowsScreenControls));
+    describe('recent', context.recent.slice(0, 10));
   }
   return targets;
 }

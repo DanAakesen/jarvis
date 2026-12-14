@@ -24,7 +24,7 @@ export interface PiVoiceTurn {
   readonly proactiveContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
-  /** The originating Windows screen and its select controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
+  /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
   /**
    * The settled Windows Decision fast path for this message: a finished reply is spoken as the whole answer and PI never

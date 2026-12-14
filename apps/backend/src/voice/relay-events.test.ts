@@ -61,6 +61,7 @@ async function until(check: () => boolean, label: string, attempts = 800) {
 
 async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?: string[], extra: {
   reflexClassifier?: ReflexClassifier; toolCallStore?: ToolCallStore; modules?: BackendModule[];
+  piAuth?: Parameters<typeof buildApp>[2] extends { piAuth?: infer T } ? T : never;
 } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   const upstreamSockets: WebSocket[] = [];
@@ -95,6 +96,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       piAgent,
       ...(extra.reflexClassifier ? { reflexClassifier: extra.reflexClassifier } : {}),
       ...(extra.toolCallStore ? { toolCallStore: extra.toolCallStore } : {}),
+      ...(extra.piAuth ? { piAuth: extra.piAuth } : {}),
       modules: [...(extra.modules ?? []), createVoiceRelayModule({
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
@@ -126,7 +128,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       upstreamSockets.length === 1,
     'GPT-Live relay readiness',
   );
-  return { browser, received, upstreamEvents, upstreamSockets, broker: app.workspaceCommands, owner: config.auth.ownerObjectId };
+  return { app, browser, received, upstreamEvents, upstreamSockets, broker: app.workspaceCommands, owner: config.auth.ownerObjectId };
 }
 
 describe('GPT-Live authoritative client events', () => {
@@ -1202,6 +1204,138 @@ describe('GPT-Live authoritative client events', () => {
         windowsTabGrant: grantA,
       }));
       expect(await closed).toBe(1008);
+    }, 30_000);
+
+    it('exposes bounded >12 mixed Windows controls (late rail, picker, open rows) to Voice Decision and PI fallback with validation and replay dedupe (#2553)', async () => {
+      const [{ createPiAuth }, { coreModule }] = await Promise.all([
+        import('../auth/pi-credential.js'), import('../core/index.js'),
+      ]);
+      const piAuth = createPiAuth(config.auth.tenantId, 'A'.repeat(43));
+      const lease = crypto.randomUUID();
+      const commands: Array<Record<string, unknown>> = [];
+      const toolResults: Array<Record<string, unknown>> = [];
+      const inputs: ConversationAgentInput[] = [];
+      let decisionPick: ((targets: readonly { choice: string; arguments: Readonly<Record<string, unknown>> }[]) => string | undefined) | undefined;
+      let plan: Array<Record<string, unknown>> = [];
+      const relay = await startRelay(storeFor('725'), {
+        async *stream(input) {
+          inputs.push(input);
+          for (const command of plan) {
+            const response = await relay.app.inject({
+              method: 'POST', url: '/tools/workspace_command',
+              headers: {
+                authorization: `Bearer ${piAuth.dispatch.token}`, 'content-type': 'application/json',
+                'x-jarvis-message-id': input.messageId, 'x-jarvis-pi': 'turn',
+              },
+              payload: { commandId: crypto.randomUUID(), ...command },
+            });
+            toolResults.push(response.json() as Record<string, unknown>);
+          }
+          yield 'Done.';
+        },
+      }, [], {
+        modules: [coreModule],
+        piAuth,
+        toolCallStore: { record: async () => {} } as never,
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            const picked = decisionPick?.(targets);
+            const match = picked ? targets.find(({ choice }) => choice === picked) ?? null : null;
+            return match
+              ? { addressed: true, intent: 'action' as const, confidence: 0.96, needsConfirmation: false, wholeRequest: true, target: match }
+              : { addressed: true, intent: 'action' as const, confidence: 0.4, needsConfirmation: false, wholeRequest: true, target: null };
+          },
+        },
+      });
+      const connection: { sessionId: string } = relay.broker.connect(relay.owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          const command = data.command as unknown as Record<string, unknown>;
+          commands.push(command);
+          setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, String(command.commandId), true));
+        }
+        return true;
+      }, false, lease);
+      const foreign = relay.broker.connect(relay.owner, () => true, false, crypto.randomUUID());
+      relay.broker.updateSnapshot(relay.owner, foreign.sessionId, {
+        device: { kind: 'desktop' }, windows: [], contextPanelOpen: false,
+        controlContext: { revision: 'r-other', surface: 'home', targets: [{ ref: 'evil', label: 'Foreign', actions: ['select'] }], recent: [] },
+      });
+      const mixedTargets = [
+        { ref: 'side-chat', label: 'Open Chat beside this page', actions: ['select'] as const },
+        { ref: 'edit-home', label: 'Edit Home', actions: ['select'] as const },
+        { ref: 'steps-picker', label: 'Steps', actions: ['select'] as const },
+        { ref: 'draft-1', label: 'Draft: Morning brief', actions: ['select'] as const },
+        ...Array.from({ length: 11 }, (_, index) => ({
+          ref: `rail-${index + 5}`, label: `Rail option ${index + 5}`, actions: ['select'] as const,
+        })),
+        { ref: 'rail-chat', label: 'Go to full Chat page in Jarvis', actions: ['select'] as const },
+        { ref: 'rail-search', label: 'Go to Search page in Jarvis', actions: ['select'] as const },
+        { ref: 'note-1', label: 'Note (selected) · Weekly plan', actions: ['open'] as const },
+        { ref: 'note-2', label: 'Note · Shopping list', actions: ['open'] as const },
+      ];
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [], contextPanelOpen: false,
+        controlContext: {
+          revision: 'r-voice-1', surface: 'notes', targets: mixedTargets,
+          recent: [{ ref: 'rec-open', label: 'Recent note: Hidden', actions: ['open'] }],
+        },
+      }, lease);
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      const voiceTurn = async (id: string, transcript: string, from: number) => {
+        const before = inputs.length;
+        say(relay, `${id}-in`, transcript, from, from + 100);
+        delegate(relay, id, from + 100);
+        await until(() => inputs.length > before, `voice PI turn ${id}`);
+        return inputs.at(-1)!;
+      };
+
+      // Turn 1 (PI fallback): late rail Search select + relative note open work; recent/resume/wrong-action/stale are refused.
+      plan = [
+        { operation: 'control', revision: 'r-voice-1', ref: 'rail-search', action: 'select' },
+        { operation: 'control', revision: 'r-voice-1', ref: 'note-2', action: 'open' },
+        { operation: 'control', revision: 'r-voice-1', ref: 'rec-open', action: 'open' },
+        { operation: 'control', revision: 'r-voice-1', ref: 'rail-search', action: 'open' },
+        { operation: 'control', revision: 'r-stale', ref: 'note-2', action: 'open' },
+      ];
+      const fallbackTurn = await voiceTurn('v1', 'Open the note below that', 0);
+      expect(fallbackTurn.windowsScreen).toContain('16. "Go to full Chat page in Jarvis" ref=rail-chat actions=select');
+      expect(fallbackTurn.windowsScreen).toContain('17. "Go to Search page in Jarvis" ref=rail-search actions=select');
+      expect(fallbackTurn.windowsScreen).toContain('18. "Note (selected) · Weekly plan" ref=note-1 actions=open (open 1/2)');
+      expect(fallbackTurn.windowsScreen).toContain('19. "Note · Shopping list" ref=note-2 actions=open (open 2/2)');
+      expect(fallbackTurn.windowsScreen).not.toContain('Foreign');
+      expect(fallbackTurn.windowsScreen).not.toContain('Hidden');
+      expect(toolResults.slice(0, 2)).toEqual([
+        expect.objectContaining({ outcome: 'ok', result: expect.objectContaining({ applied: true, ref: 'rail-search', action: 'select' }) }),
+        expect.objectContaining({ outcome: 'ok', result: expect.objectContaining({ applied: true, ref: 'note-2', action: 'open' }) }),
+      ]);
+      for (const refused of toolResults.slice(2, 5)) expect(refused.outcome).toBe('refused');
+
+      // Turn 2 (describe-only picker question): zero workspace commands sent while Edit Home/Steps picker & draft choices are listed.
+      const beforeDescribe = commands.length;
+      plan = [];
+      const describeTurn = await voiceTurn('v2', 'What options are in the Steps picker?', 400);
+      expect(describeTurn.windowsScreen).toContain('"Edit Home" ref=edit-home actions=select');
+      expect(describeTurn.windowsScreen).toContain('"Steps" ref=steps-picker actions=select');
+      expect(describeTurn.windowsScreen).toContain('"Draft: Morning brief" ref=draft-1 actions=select');
+      expect(commands.length).toBe(beforeDescribe);
+
+      // Turn 3 (Decision fast path on Voice): runs full Chat rail select once and deduplicates a PI replay with a new commandId.
+      const beforeFastPath = commands.length;
+      decisionPick = (targets) => targets.find(({ arguments: args }) =>
+        args.operation === 'control' && args.ref === 'rail-chat' && args.action === 'select')?.choice;
+      plan = [{ operation: 'control', revision: 'r-voice-1', ref: 'rail-chat', action: 'select' }];
+      const fastPathTurn = await voiceTurn('v3', 'Go to the Chat page', 800);
+      decisionPick = undefined;
+      expect(fastPathTurn.fastPathNote).toContain('Already acted on');
+      expect(commands.slice(beforeFastPath)).toEqual([
+        expect.objectContaining({ operation: 'control', revision: 'r-voice-1', ref: 'rail-chat', action: 'select' }),
+      ]);
+      expect(toolResults.at(-1)).toMatchObject({ outcome: 'ok', result: { applied: true, ref: 'rail-chat', action: 'select' } });
     }, 30_000);
 
     it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {
