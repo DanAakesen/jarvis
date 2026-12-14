@@ -159,3 +159,249 @@ describe('food diary request meaning', () => {
     expect(publish).not.toHaveBeenCalled();
   });
 });
+
+interface PiMessage {
+  id: string;
+  sessionId: string;
+  role: 'dan' | 'jarvis';
+  text: string;
+  at: Date;
+  attachments?: { id: string; name: string; contentType: string; size: number }[];
+}
+
+function piTurn(
+  channel: 'chat' | 'voice' | 'phone',
+  text: string,
+  options: {
+    jarvisPi?: 'turn' | 'wake';
+    attachments?: PiMessage['attachments'];
+    endedAt?: string | null;
+    healthConnector?: boolean;
+    principalObjectId?: string;
+    useAgentPrincipal?: boolean;
+    approvalModel?: ApprovalModelPort;
+    offerModel?: ApprovalModelPort;
+  } = {},
+) {
+  let submitted = new Date('2026-12-01T22:58:00Z');
+  const messages: PiMessage[] = [{
+    id: '1', sessionId: '4', role: 'dan', text, at: submitted,
+    ...(options.attachments ? { attachments: options.attachments } : {}),
+  }];
+  const publish = vi.fn();
+  const nutrition = new FakeNutrition({ owner } as never, { publish } as never, () => submitted.toISOString());
+  nutrition.seedFavorite({
+    id: 'fav-oatmeal',
+    name: 'Oatmeal with berries',
+    aliases: ['oatmeal', 'havregrød'],
+    meal: 'Oatmeal with berries',
+    type: 'breakfast',
+    energyKcal: 420,
+    proteinGrams: 16,
+  });
+  const throwingModel = vi.fn(async () => { throw new Error('second model must not be called'); });
+  const approvalModel = options.approvalModel ?? throwingModel;
+  const offerModel = options.offerModel ?? throwingModel;
+  const requestFor = (id: string, override: { jarvisPi?: 'turn' | 'wake' } = {}) => ({
+    ...(options.useAgentPrincipal === false ? {} : { agentPrincipal: { kind: 'jarvis-agent' } }),
+    ...(options.principalObjectId ? { principal: { objectId: options.principalObjectId } } : {}),
+    ...(options.healthConnector ? { healthConnectorPrincipal: { ownerObjectId: owner, clientId: 'ext' } } : {}),
+    jarvisPi: override.jarvisPi ?? options.jarvisPi ?? 'turn',
+    headers: { 'x-jarvis-message-id': id },
+    server: {
+      ownerObjectId: owner,
+      approvalInterpreter: createApprovalInterpreter({ model: approvalModel }),
+      conversationStore: {
+        getHistory: async ({ before }: { before: string }) => ({ messages: messages.filter(m => +m.id < +before) }),
+        getSession: async () => ({ id: '4', channel, endedAt: options.endedAt ?? null }),
+        getDanMessagesAfter: async () => [],
+      },
+    },
+  } as unknown as FastifyRequest);
+  const next = (words: string, role: 'dan' | 'jarvis' = 'dan', stepMinutes = 4, attachments?: PiMessage['attachments']) => {
+    submitted = new Date(submitted.getTime() + stepMinutes * 60_000);
+    const id = String(messages.length + 1);
+    messages.push({ id, sessionId: '4', role, text: words, at: submitted, ...(attachments ? { attachments } : {}) });
+    return requestFor(id);
+  };
+  return {
+    request: requestFor('1'),
+    requestFor,
+    next,
+    approvalModel,
+    offerModel,
+    publish,
+    nutrition,
+    direct: healthFoodTool(() => nutrition, () => submitted.getTime()),
+    review: healthFoodReviewTool(() => nutrition, () => submitted.getTime(), undefined, offerModel),
+  };
+}
+
+describe('interactive owner PI ordinary food actions without second-model re-interpretation', () => {
+  it.each([
+    { channel: 'chat' as const, text: 'I had my usual morning oatmeal today', favoriteName: 'oatmeal' },
+    { channel: 'voice' as const, text: 'Jeg fik min sædvanlige havregrød i morges', favoriteName: 'havregrød' },
+  ])('logs a verified favourite in %s without calling a second model and replays duplicates once', async ({ channel, text, favoriteName }) => {
+    const { request, approvalModel, offerModel, publish, direct } = piTurn(channel, text);
+    const first = await direct.execute({ operation: 'log_favorite', favoriteName, mealDate: '2026-12-01' }, request, signal);
+    const replay = await direct.execute({ operation: 'log_favorite', favoriteName, mealDate: '2026-12-01' }, request, signal);
+    expect(first).toMatchObject({ status: 'committed', record: { meal_name: 'Oatmeal with berries', energy_kcal: 420, meal_date: '2026-12-01' } });
+    expect(replay).toMatchObject({ status: 'committed', record: { id: (first as { record: { id: string } }).record.id } });
+    expect(approvalModel).not.toHaveBeenCalled();
+    expect(offerModel).not.toHaveBeenCalled();
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
+  it('refuses unknown favourites and keeps non-accurate favourites behind estimate confirmation', async () => {
+    const { request, next, approvalModel, publish, direct, nutrition } = piTurn('chat', 'Put my mystery shake in the diary');
+    expect(await direct.execute({ operation: 'log_favorite', favoriteName: 'mystery shake' }, request, signal))
+      .toMatchObject({ status: 'needs_label_or_estimate', intakeLogged: false });
+
+    await nutrition.favorite({
+      id: '33333333-3333-4333-8333-333333333331',
+      name: 'Cafe sandwich',
+      aliases: [],
+      expectedRevision: 0n,
+      definition: {
+        mealName: 'Cafe sandwich', mealType: 'lunch', components: [],
+        energyKcal: 540, proteinGrams: 24, carbohydratesGrams: null, fatGrams: null, fiberGrams: null,
+        confidence: 'estimate', provenance: { energyKcal: { source: 'model-estimate', unit: 'kcal' } },
+      },
+    }, { intent: 'save-favorite', explicit: true, estimateAccepted: true }, signal);
+    publish.mockClear();
+
+    const estTurn = next('Had my cafe sandwich for lunch');
+    expect(await direct.execute({ operation: 'log_favorite', favoriteName: 'Cafe sandwich' }, estTurn, signal))
+      .toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false, mealName: 'Cafe sandwich' });
+    expect(approvalModel).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('logs genuine exact labels from a current photo, a fresh preceding photo follow-up, and verbatim Danish/English text without a second model', async () => {
+    const photo = [{ id: '33333333-3333-4333-8333-333333333332', name: 'skyr.jpg', contentType: 'image/jpeg', size: 1200 }];
+    const photoSession = piTurn('chat', 'Put this skyr in for breakfast', { attachments: photo });
+    expect(await photoSession.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Skyr', energyKcal: 130, proteinGrams: 18 },
+    }, photoSession.request, signal)).toMatchObject({
+      status: 'committed',
+      record: { meal_name: 'Skyr', energy_kcal: 130, protein_grams: 18, capture_method: 'photo' },
+    });
+    expect(photoSession.approvalModel).not.toHaveBeenCalled();
+
+    const followUp = piTurn('chat', 'What is in this?', { attachments: photo });
+    followUp.next('That skyr has 130 kcal and 18 g protein.', 'jarvis', 1);
+    const daFollowUp = followUp.next('Fint, skriv den ind til morgenmad', 'dan', 2);
+    expect(await followUp.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Skyr', energyKcal: 130, proteinGrams: 18 },
+    }, daFollowUp, signal)).toMatchObject({
+      status: 'committed',
+      record: { meal_name: 'Skyr', energy_kcal: 130, protein_grams: 18, capture_method: 'photo' },
+    });
+    expect(followUp.approvalModel).not.toHaveBeenCalled();
+
+    const voiceText = piTurn('voice', 'Jeg fik en skyr til morgenmad, 130 kcal, 18 g protein og 0,5 g fedt');
+    expect(await voiceText.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Skyr', energyKcal: 130, proteinGrams: 18, fatGrams: 0.5 },
+    }, voiceText.request, signal)).toMatchObject({
+      status: 'committed',
+      record: { meal_name: 'Skyr', energy_kcal: 130, protein_grams: 18, fat_grams: 0.5, capture_method: 'voice' },
+    });
+    expect(voiceText.approvalModel).not.toHaveBeenCalled();
+  });
+
+  it('blocks guessed figures, unmentioned macros, and uncertain portions from exact logging without a second model, while keeping arithmetic verification', async () => {
+    const guessed = piTurn('chat', 'I had a big burger for lunch');
+    expect(await guessed.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Burger', energyKcal: 850 },
+    }, guessed.request, signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(guessed.approvalModel).not.toHaveBeenCalled();
+    expect(guessed.publish).not.toHaveBeenCalled();
+
+    const guessedMacro = piTurn('chat', 'I had a 200 kcal yoghurt');
+    expect(await guessedMacro.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Yoghurt', energyKcal: 200, proteinGrams: 15 },
+    }, guessedMacro.request, signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(guessedMacro.approvalModel).not.toHaveBeenCalled();
+
+    const uncertainPhoto = piTurn('chat', 'I drank roughly half of this bottle', {
+      attachments: [{ id: '33333333-3333-4333-8333-333333333333', name: 'shake.jpg', contentType: 'image/jpeg', size: 900 }],
+    });
+    expect(await uncertainPhoto.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Shake', energyKcal: 210 },
+    }, uncertainPhoto.request, signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
+    expect(uncertainPhoto.approvalModel).not.toHaveBeenCalled();
+
+    // Derived per-portion arithmetic stays behind the exact-label verifier rather than accepting unverified sums.
+    const verifier = vi.fn(async () => JSON.stringify({ verdict: 'approve', confidence: 1 }));
+    const arithmetic = piTurn('voice', 'Jeg fik to yoghurter på 150 kcal og 10 g protein hver.', { approvalModel: verifier });
+    expect(await arithmetic.direct.execute({
+      operation: 'log_exact',
+      label: { mealName: 'Yoghurts', energyKcal: 300, proteinGrams: 20 },
+    }, arithmetic.request, signal)).toMatchObject({ status: 'committed', record: { energy_kcal: 300, protein_grams: 20 } });
+    expect(verifier).toHaveBeenCalledOnce();
+  });
+
+  it('prepares non-committing estimates without a second model and still requires owner confirmation to save them', async () => {
+    const confirmOffer = vi.fn(async () => JSON.stringify({
+      status: 'approved', offerMessageId: '3', food: null, mealType: 'dinner', mealDate: null, localTime: null,
+    }));
+    const { request, next, approvalModel, publish, nutrition, review } = piTurn(
+      'voice',
+      'Jeg fik en skål suppe i går aftes',
+      { offerModel: confirmOffer },
+    );
+
+    const staged = await review.execute({
+      change: { operation: 'log_estimate', food: { mealName: 'Suppe', energyKcal: 320, occurredAt: '2026-12-01T19:30:00+01:00' } },
+    }, request, signal);
+    expect(staged).toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false, mealName: 'Suppe' });
+    expect(approvalModel).not.toHaveBeenCalled();
+    expect(confirmOffer).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+
+    // Even after a Jarvis reply exists, staging a revised estimate does not invoke offerModel or commit.
+    next('Jeg estimerer 320 kcal for suppen. Skal jeg logge den?', 'jarvis', 1);
+    const revisedTurn = next('Lad os sige halv portion i stedet', 'dan', 5);
+    const revised = await review.execute({
+      change: { operation: 'log_estimate', food: { mealName: 'Suppe', energyKcal: 160 } },
+    }, revisedTurn, signal);
+    expect(revised).toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false, mealName: 'Suppe' });
+    expect((await nutrition.pendingEstimate('4', '3', signal))?.meal)
+      .toMatchObject({ energyKcal: 160, mealDate: '2026-12-01', occurredAt: '2026-12-01T18:30:00.000Z' });
+    expect(approvalModel).not.toHaveBeenCalled();
+    expect(confirmOffer).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+
+    // Saving the estimate still requires explicit confirmation verified against the actual proposal.
+    next('Halv portion er cirka 160 kcal. Skal jeg gemme den?', 'jarvis', 1);
+    const confirmTurn = next('Ja, gem den til aftensmad', 'dan', 2);
+    const saved = await review.execute({ change: { operation: 'confirm_estimate' } }, confirmTurn, signal);
+    expect(saved).toMatchObject({ status: 'committed', record: { meal_name: 'Suppe', energy_kcal: 160, meal_type: 'dinner' } });
+    expect(confirmOffer).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
+  it('refuses background wakes, external connectors, phone sessions, ended sessions, and unauthorized callers', async () => {
+    const wake = piTurn('chat', 'Log my oatmeal', { jarvisPi: 'wake' });
+    await expect(wake.direct.execute({ operation: 'log_favorite', favoriteName: 'oatmeal' }, wake.request, signal)).rejects.toThrow(/background wake/u);
+    await expect(wake.review.execute({ change: { operation: 'log_estimate', food: { mealName: 'Oatmeal', energyKcal: 400 } } }, wake.request, signal)).rejects.toThrow(/background wake/u);
+
+    const connector = piTurn('chat', 'Log my oatmeal', { healthConnector: true });
+    await expect(connector.direct.execute({ operation: 'log_favorite', favoriteName: 'oatmeal' }, connector.request, signal)).rejects.toThrow(/connector|Authentication denied/u);
+
+    const phone = piTurn('phone', 'Log my oatmeal');
+    await expect(phone.direct.execute({ operation: 'log_favorite', favoriteName: 'oatmeal' }, phone.request, signal)).rejects.toThrow(/chat or voice/u);
+
+    const ended = piTurn('chat', 'Log my oatmeal', { endedAt: '2026-12-01T22:59:00Z' });
+    await expect(ended.direct.execute({ operation: 'log_favorite', favoriteName: 'oatmeal' }, ended.request, signal)).rejects.toThrow(/active/u);
+
+    const otherUser = piTurn('chat', 'Log my oatmeal', { useAgentPrincipal: false, principalObjectId: '22222222-2222-4222-8222-222222222222' });
+    await expect(otherUser.direct.execute({ operation: 'log_favorite', favoriteName: 'oatmeal' }, otherUser.request, signal)).rejects.toThrow(/Authentication denied|owner/u);
+  });
+});

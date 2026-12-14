@@ -1,4 +1,5 @@
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
+import { isPiWake } from '../../core/pi-authority.js';
 import { dayKey } from '../../proactive/time.js';
 import { approvalDeciderFor, type ApprovalModelPort } from '../../core/approval-interpreter.js';
 import { resolveFoodOffer } from './food-offer.js';
@@ -10,7 +11,7 @@ import type { FridaLookup } from '../nutrition/frida.js';
 import { healthResultByteLimit, type HealthFoodLookup } from '../query.js';
 import { resolveHealthOwner } from '../owner.js';
 import { projectNutritionRecord } from '../records.js';
-import { activeFoodSession, foodRequestRefusal, ownerRequestedFood, foodMessageIdentity, foodReceipt, foodSourceMessage, proposeFoodEstimate, type InternalNutrition } from './food.js';
+import { activeFoodSession, foodRequestRefusal, isInteractivePiTurn, ownerRequestedFood, foodMessageIdentity, foodReceipt, foodSourceMessage, proposeFoodEstimate, type InternalNutrition } from './food.js';
 
 function lookupReply(result: FridaLookup, status?: 'needs_details') {
   const presentation = `Estimated nutrition (Frida; not measured):\n${nutritionSummary(result.totals)}`;
@@ -47,10 +48,12 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       signal = AbortSignal.any([signal, AbortSignal.timeout(3 * 60_000)]);
       const owner = resolveHealthOwner(request);
       if (request.healthConnectorPrincipal) throw new ToolRefusal('Use the separate nutrition connector boundary for external clients.');
+      if (isPiWake(request)) throw new ToolRefusal('Food review requires a current owner chat or voice turn, not a background wake.');
       signal.throwIfAborted();
       const parsed = foodReviewSchema.safeParse(raw);
       if (!parsed.success) throw new ToolRefusal('Send change with operation log_estimate (food: mealName plus energyKcal or referenceComponents), lookup_components (components), confirm_estimate (no fields), correct (idempotencyKey, expectedRevision, changes) or delete (idempotencyKey, expectedRevision), and no other field.');
       const change = structuredClone(parsed.data.change);
+      const interactivePi = isInteractivePiTurn(request);
       const source = structuredClone(await foodSourceMessage(request, signal));
       const identity = foodMessageIdentity(owner, source);
       if (change.operation === 'lookup_components') {
@@ -63,7 +66,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       }
       let revisedOccurrence: string | undefined;
       let foodRequest: 'new' | 'revised' | undefined;
-      if (offerModel && (change.operation === 'confirm_estimate' || change.operation === 'log_estimate')) {
+      if (offerModel && (change.operation === 'confirm_estimate' || (!interactivePi && change.operation === 'log_estimate'))) {
         const session = await activeFoodSession(request, source, signal, now());
         const store = nutrition(request);
         const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
@@ -223,6 +226,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         : session.channel === 'voice' ? 'voice' : 'text';
       let previousOccurrence = revisedOccurrence;
       if (change.operation === 'log_estimate') {
+        if (interactivePi && !source.text.trim() && !identity.hasPhoto) throw foodRequestRefusal();
         const command = explicitFoodCommand(source.text);
         const prior = await store.pendingEstimate(source.sessionId, source.id, signal, true);
         const candidate = (previous?: string) => {
@@ -230,14 +234,21 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           return { operation: 'log_estimate', mealName: change.food.mealName, mealDate: dayKey(new Date(occurredAt)),
             occurredAt, ownerPhoto: identity.hasPhoto };
         };
-        if (foodRequest !== 'new' && !previousOccurrence && prior && prior.decision !== 'approve' && BigInt(prior.messageId) < BigInt(source.id)) {
-          const revision = await ownerRequestedFood(request, source, { ...candidate(prior.meal.occurredAt),
-            verify: 'Only approve a request to revise this pending estimate. A new meal is a separate request.',
-            pendingEstimate: { mealName: prior.meal.mealName, mealDate: prior.meal.mealDate, occurredAt: prior.meal.occurredAt },
-          }, signal);
-          if (revision) previousOccurrence = prior.meal.occurredAt;
+        if (interactivePi) {
+          if (!previousOccurrence && prior && prior.decision !== 'approve' && BigInt(prior.messageId) < BigInt(source.id) &&
+              prior.meal.mealName.trim().toLowerCase() === change.food.mealName.trim().toLowerCase()) {
+            previousOccurrence = prior.meal.occurredAt;
+          }
+        } else {
+          if (foodRequest !== 'new' && !previousOccurrence && prior && prior.decision !== 'approve' && BigInt(prior.messageId) < BigInt(source.id)) {
+            const revision = await ownerRequestedFood(request, source, { ...candidate(prior.meal.occurredAt),
+              verify: 'Only approve a request to revise this pending estimate. A new meal is a separate request.',
+              pendingEstimate: { mealName: prior.meal.mealName, mealDate: prior.meal.mealDate, occurredAt: prior.meal.occurredAt },
+            }, signal);
+            if (revision) previousOccurrence = prior.meal.occurredAt;
+          }
+          if (!foodRequest && !command && !previousOccurrence && !await ownerRequestedFood(request, source, candidate(), signal)) throw foodRequestRefusal();
         }
-        if (!foodRequest && !command && !previousOccurrence && !await ownerRequestedFood(request, source, candidate(), signal)) throw foodRequestRefusal();
         if (optionalIntent(exactLabelIntent, source.text)) throw new ToolRefusal('Use health_food log_exact for this explicit exact label; no extra approval is needed.');
         const name = optionalIntent(favoriteIntent, source.text);
         if (name && (await store.lookupSaved(name, signal))?.source === 'favorite') {

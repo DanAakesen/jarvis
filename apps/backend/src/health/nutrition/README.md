@@ -25,7 +25,14 @@ retain the `daily` namespace.
   is recorded under the vision role in Usage, outside the Proactive budget, and the
   `health.meal_estimate` log line holds only the outcome, model and token counts.
 - Chat and Voice save clear labels from photos, text and saved favourites directly
-  on the requested Copenhagen calendar day. Relative dates use the original request.
+  on the requested Copenhagen calendar day. On direct interactive owner PI Chat and
+  Voice turns, PI handles the conversational request once without a second language-interpretation
+  model for saved favourites, exact labels backed by a current or fresh preceding owner photo
+  or verbatim owner nutrient numbers with units, and staging a non-committing estimate;
+  derived arithmetic text-label totals still run the exact-label verifier, guessed or
+  estimated figures are routed to estimates, and saving an estimate (`confirm_estimate`)
+  still requires owner confirmation against the actual proposal. Relative dates use the
+  original request.
   A day or clock time stated at the end of a simple log command takes precedence over the tool’s proposed occurrence.
   Estimates show the assumed portion, nutrients and date. Dan can approve in his own
   words, revise the portion or decline. Chat and Voice can recover an estimate shown

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import type { ConversationAttachmentReference, ConversationMessage } from '../../core/conversation-store.js';
 import { approvalDeciderFor } from '../../core/approval-interpreter.js';
+import { isPiCall, isPiWake } from '../../core/pi-authority.js';
 import { dayKey } from '../../proactive/time.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { describesEstimate, exactLabelIntent, explicitFoodCommand, favoriteIntent, mealOccurrence, optionalIntent } from '../nutrition/intent.js';
@@ -126,6 +127,56 @@ const directFood = z.object({
   favoriteName: z.string().trim().min(1).max(256).optional(),
 }).strict();
 
+const energyTextPattern = /\d\s*(?:kcal|calories|kalorier|kJ)\b/iu;
+const rateQualifierPattern = /\b(?:per|pr\.?|each|hver|stk\.?)\b/iu;
+const macroKeywords = {
+  proteinGrams: 'protein',
+  carbohydratesGrams: 'carbs|carbohydrates|kulhydrat|kulhydrater',
+  fatGrams: 'fat|fedt',
+  fiberGrams: 'fiber|fibre|kostfibre',
+} as const;
+
+export function isInteractivePiTurn(request: FastifyRequest): boolean {
+  return isPiCall(request) && request.jarvisPi === 'turn';
+}
+
+/** Verify that every supplied text-label quantity appears verbatim with its unit in the owner's own message. */
+function verbatimTextLabelMatches(
+  message: string,
+  nutrients: Omit<z.infer<typeof labelSchema>, 'mealName'>,
+): boolean {
+  if (describesEstimate(message) || rateQualifierPattern.test(message)) return false;
+  const normalized = message.replace(/(\d),(?=\d{1,2}(?!\d))/gu, '$1.');
+  const energies = Array.from(normalized.matchAll(/(?<![\d.])(\d{1,5}(?:\.\d{1,2})?)\s*(?:kcal|calories|kalorier)\b/giu))
+    .map(match => Number(match[1]));
+  if (energies.length !== 1 || energies[0] !== nutrients.energyKcal) return false;
+  for (const [field, names] of Object.entries(macroKeywords) as [keyof typeof macroKeywords, string][]) {
+    const value = nutrients[field];
+    if (value == null) continue;
+    const named = Array.from(normalized.matchAll(
+      new RegExp(`(?:^|[^\\p{L}])(?:${names})\\s*[:=]?\\s*(\\d{1,5}(?:\\.\\d{1,2})?)\\s*(?:g|grams?)(?=$|[^\\p{L}])`, 'giu'),
+    )).map(match => Number(match[1]));
+    const measured = Array.from(normalized.matchAll(
+      new RegExp(`(?<![\\d.])(\\d{1,5}(?:\\.\\d{1,2})?)\\s*(?:g|grams?)\\s+(?:of\\s+)?(?:${names})(?=$|[^\\p{L}])`, 'giu'),
+    )).map(match => Number(match[1]));
+    const matches = [...named, ...measured];
+    if (matches.length !== 1 || matches[0] !== value) return false;
+  }
+  return true;
+}
+
+function mentionsSuppliedMacros(
+  message: string,
+  nutrients: Omit<z.infer<typeof labelSchema>, 'mealName'>,
+): boolean {
+  for (const [field, names] of Object.entries(macroKeywords) as [keyof typeof macroKeywords, string][]) {
+    if (nutrients[field] != null && !new RegExp(`(?:^|[^\\p{L}])(?:${names})(?=$|[^\\p{L}])`, 'iu').test(message)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function healthFoodTool(nutrition: DirectNutrition, now: () => number = Date.now): JarvisTool {
   return {
     name: 'health_food',
@@ -140,16 +191,19 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
     execute: async (raw, request, signal) => {
       const owner = resolveHealthOwner(request);
       if (request.healthConnectorPrincipal) throw new ToolRefusal('Use the separate nutrition connector boundary for external clients.');
+      if (isPiWake(request)) throw new ToolRefusal('Food logging requires a current owner chat or voice turn, not a background wake.');
       signal.throwIfAborted();
       const parsed = directFood.safeParse(raw);
       if (!parsed.success) throw new ToolRefusal('Use log_exact with a product label or log_favorite with the saved name in the request.');
       const input = parsed.data;
+      const interactivePi = isInteractivePiTurn(request);
       const source = await foodSourceMessage(request, signal);
       const { id: digest, key, sourceFingerprint, hasPhoto } = foodMessageIdentity(owner, source);
       const store = nutrition(request);
       const existing = await store.intake(key, signal);
       if (existing) return foodReceipt(existing, key, sourceFingerprint, input.operation);
       const session = await activeFoodSession(request, source, signal, now());
+      if (interactivePi && !source.text.trim() && !hasPhoto) throw foodRequestRefusal();
       const commandFood = explicitFoodCommand(source.text);
       const occurredAt = mealOccurrence(source.text, source.at, input.mealDate, input.occurredAt);
       const candidate = { operation: input.operation, mealDate: dayKey(new Date(occurredAt)), occurredAt };
@@ -158,7 +212,7 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
         const named = optionalIntent(favoriteIntent, source.text);
         name = input.favoriteName ?? named;
         if (!name) {
-          if (!await ownerRequestedFood(request, source, candidate, signal)) throw foodRequestRefusal();
+          if (!interactivePi && !await ownerRequestedFood(request, source, candidate, signal)) throw foodRequestRefusal();
           return {
             status: 'needs_favorite_name',
             intakeLogged: false,
@@ -166,7 +220,7 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
             next: 'Use log_favorite with the saved name from the owner’s request.',
           };
         }
-        if (named?.toLowerCase() !== name.toLowerCase() &&
+        if (!interactivePi && named?.toLowerCase() !== name.toLowerCase() &&
             !await ownerRequestedFood(request, source, { ...candidate, favoriteName: name }, signal)) throw foodRequestRefusal();
       }
       let exact: FoodDefinition | undefined;
@@ -174,7 +228,7 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
       if (input.label) {
         if (input.operation !== 'log_exact') throw new ToolRefusal('Use log_exact for a product label.');
         let previousPhoto: FoodSourceMessage | undefined;
-        if (!photoSource && !/\d\s*(?:kcal|calories|kalorier|kJ)\b/iu.test(source.text)) {
+        if (!photoSource && !energyTextPattern.test(source.text)) {
           const history = await request.server.conversationStore?.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20 });
           const previous = history?.messages.filter(m => m.role === 'dan' && m.sessionId === source.sessionId && BigInt(m.id) < BigInt(source.id))
             .sort((a, b) => BigInt(a.id) > BigInt(b.id) ? -1 : 1)[0];
@@ -190,16 +244,31 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
         let previousLabelVerified = false;
         if (previousPhoto) {
           const pointsToPhoto = commandFood && /^(?:this|that|it|det|den)(?:\s+(?:please|tak))?$/iu.test(commandFood);
-          previousLabelVerified = !pointsToPhoto && await ownerRequestedFood(request, source, {
+          const freshFollowUpPhoto = interactivePi && source.at.getTime() - previousPhoto.at.getTime() <= 600_000;
+          previousLabelVerified = !pointsToPhoto && !freshFollowUpPhoto && await ownerRequestedFood(request, source, {
             ...candidate, label: input.label, previousOwnerPhoto: { caption: previousPhoto.text.slice(0, 2000), messageId: previousPhoto.id },
             verify: 'The owner asks to log the known portion of the product in this preceding photo.',
           }, signal);
-          if (pointsToPhoto || previousLabelVerified) photoSource = previousPhoto;
+          if (pointsToPhoto || freshFollowUpPhoto || previousLabelVerified) photoSource = previousPhoto;
         }
         const stated = !photoSource && commandFood ? optionalIntent(exactLabelIntent, source.text) : null;
         const verifiedLabel = stated !== null && stated.mealName.toLowerCase() === mealName.toLowerCase() &&
           Object.entries(nutrients).every(([key, value]) => value == null || stated[key as keyof typeof nutrients] === value);
-        if (!previousLabelVerified && (!commandFood || describesEstimate(source.text) || !photoSource && !verifiedLabel)) {
+        const verbatimTextLabel = !photoSource && interactivePi && verbatimTextLabelMatches(source.text, nutrients);
+        if (interactivePi) {
+          const photoCaptionUncertain = photoSource !== undefined && photoSource !== source && describesEstimate(photoSource.text);
+          if (describesEstimate(source.text) || photoCaptionUncertain) return needsEstimate;
+          if (!photoSource && !verifiedLabel && !verbatimTextLabel) {
+            if (!energyTextPattern.test(source.text) || !mentionsSuppliedMacros(source.text, nutrients)) return needsEstimate;
+            // Derived/arithmetic text-label totals (e.g. per-portion multiplication or kJ conversion) still need
+            // verification so guessed figures mixed with a partial number cannot enter exact logging.
+            const allowed = await ownerRequestedFood(request, source, {
+              ...candidate, label: input.label, evidence: 'owner text',
+              verify: 'Verify exact text-label totals for the portion eaten, including any arithmetic.',
+            }, signal);
+            if (!allowed) return needsEstimate;
+          }
+        } else if (!previousLabelVerified && (!commandFood || describesEstimate(source.text) || !photoSource && !verifiedLabel)) {
           const allowed = await ownerRequestedFood(request, source, {
             ...candidate, label: input.label, evidence: photoSource ? 'owner product photo' : 'owner text',
             verify: photoSource ? 'The owner asks to log the known consumed portion. A guessed serving needs an estimate.' :
@@ -219,7 +288,7 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
           exact = { mealName, mealType: null, components: [], ...values, confidence, provenance };
         }
       } else if (input.operation === 'log_exact') {
-        if (!commandFood && !await ownerRequestedFood(request, source, candidate, signal)) throw foodRequestRefusal();
+        if (!commandFood && (interactivePi || !await ownerRequestedFood(request, source, candidate, signal))) throw foodRequestRefusal();
         try { exact = exactLabelIntent(source.text); }
         catch (error) {
           if (!(error instanceof ToolRefusal)) throw error;

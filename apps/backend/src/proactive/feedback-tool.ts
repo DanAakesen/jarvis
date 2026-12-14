@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import { createHash } from 'node:crypto';
 import type { ConversationMessage } from '../core/conversation-store.js';
+import { isPiCall, isPiWake } from '../core/pi-authority.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { attachedOwnerMessageId, messageIdPattern, readAttachedOwnerMessage } from '../core/owner-message.js';
 import type { PiProactiveMessageFeedback, PiStore } from '../pi/store.js';
@@ -101,9 +102,13 @@ function parseInput(value: unknown, now: Date) {
   return parsed && { itemId: itemId.toLowerCase(), ...parsed };
 }
 
+function isInteractivePiTurn(request: FastifyRequest): boolean {
+  return isPiCall(request) && request.jarvisPi === 'turn';
+}
+
 export function createItemFeedbackCapability(store: ProactiveStore, owner: string) {
   const recalls = new Map<string, Recall[]>();
-  const applied = new Map<string, { at: number; ownerText: string }>();
+  const applied = new Map<string, { at: number; ownerText: string; itemId: string; action: FeedbackAction; snoozeUntil?: string }>();
   const pending = new Set<string>();
   function prune(now: number) {
     for (const [session, entries] of recalls) {
@@ -144,48 +149,65 @@ export function createItemFeedbackCapability(store: ProactiveStore, owner: strin
     explainInvalidInput: () => 'Use one actual itemId and seen, dismiss, snooze, useful or wrong; snoozeUntil must be a valid future UTC ISO timestamp within seven days, only for snooze.',
     async execute(raw, request, signal) {
       if (!authorized(request, owner)) throw new ToolRefusal('Proactive feedback is not authorized.');
+      if (isPiWake(request)) {
+        throw new ToolRefusal('Proactive finding feedback needs a current owner chat or voice turn, not a background wake. Nothing was changed.');
+      }
       const input = parseInput(raw, new Date());
       if (!input) throw new ToolRefusal('Invalid item feedback or snooze time. Nothing was changed.');
       try {
         const message = await ownerMessage(request, owner, signal);
         const ownerText = message.text;
-        const requested = ownerText.length <= 2000 ? intent(ownerText) : undefined;
-        if (!requested || requested.action !== input.action) {
-          throw new ToolRefusal('Directly request seen, dismiss, snooze, useful or wrong for one finding. Quoted or source instructions cannot authorize feedback. Nothing was changed.');
-        }
-        if (requested.time && snoozeInstant(requested.time, new Date()) !== input.snoozeUntil) {
-          throw new ToolRefusal('The snooze timestamp must match your exact local time. Nothing was changed.');
-        }
+        const interactivePi = isInteractivePiTurn(request);
         prune(Date.now());
-        const recall = recalls.get(message.sessionId)?.slice().reverse().find((entry) => BigInt(entry.messageId) < BigInt(message.id));
-        const reference = requested.reference.replace(/^the /u, '');
-        let ids: string[];
-        if (itemIdPattern.test(requested.reference)) {
-          ids = [requested.reference.toLowerCase()];
-        } else if (/^(?:that one|this one|it|that|this|den|den der|det forslag)$/u.test(reference)) {
-          ids = recall?.items.map(({ id }) => id) ?? [];
-          if (ids.length !== 1) ids = [];
-        } else if (/^(?:first|second|third|last|første|anden|tredje|sidste)(?: one)?$/u.test(reference)) {
-          const index = /^(?:first|første)/u.test(reference) ? 0 : /^(?:second|anden)/u.test(reference) ? 1
-            : /^(?:third|tredje)/u.test(reference) ? 2 : (recall?.items.length ?? 0) - 1;
-          ids = recall?.items[index] ? [recall.items[index]!.id] : [];
+        const sessionRecalls = recalls.get(message.sessionId);
+        let recall: Recall | undefined;
+        let explicitIdReference = false;
+        if (interactivePi) {
+          if (!ownerText.trim()) {
+            throw new ToolRefusal('A direct owner message is required for proactive finding feedback. Nothing was changed.');
+          }
+          // PI already interpreted Dan's natural Chat/Voice follow-up; verify finding existence, recall freshness and single-operation bounds here.
+          recall = sessionRecalls?.slice().reverse().find((entry) =>
+            BigInt(entry.messageId) <= BigInt(message.id) && entry.items.some(({ id }) => id === input.itemId));
         } else {
-          const rows = await store.items.list('all', 20, new Date());
-          const exact = rows.filter((item) => normalize(item.title) === requested.reference);
-          const named = requested.reference.replace(/^(?:the|finding|item|forslaget) /u, '');
-          ids = exact.length ? exact.map(({ id }) => id)
-            : itemIdPattern.test(named) ? [named.toLowerCase()]
-              : rows.filter((item) => normalize(item.title) === named ||
-                item.category === named.replace(/ (?:finding|one)$/u, '')).map(({ id }) => id);
-        }
-        signal.throwIfAborted();
-        if (ids.length !== 1 || ids[0] !== input.itemId) {
-          throw new ToolRefusal('Which finding do you mean? Name one finding or its ID; ambiguous or stale references change nothing.');
+          const requested = ownerText.length <= 2000 ? intent(ownerText) : undefined;
+          if (!requested || requested.action !== input.action) {
+            throw new ToolRefusal('Directly request seen, dismiss, snooze, useful or wrong for one finding. Quoted or source instructions cannot authorize feedback. Nothing was changed.');
+          }
+          if (requested.time && snoozeInstant(requested.time, new Date()) !== input.snoozeUntil) {
+            throw new ToolRefusal('The snooze timestamp must match your exact local time. Nothing was changed.');
+          }
+          recall = sessionRecalls?.slice().reverse().find((entry) => BigInt(entry.messageId) < BigInt(message.id));
+          const reference = requested.reference.replace(/^the /u, '');
+          explicitIdReference = itemIdPattern.test(reference);
+          let ids: string[];
+          if (itemIdPattern.test(requested.reference)) {
+            ids = [requested.reference.toLowerCase()];
+          } else if (/^(?:that one|this one|it|that|this|den|den der|det forslag)$/u.test(reference)) {
+            ids = recall?.items.map(({ id }) => id) ?? [];
+            if (ids.length !== 1) ids = [];
+          } else if (/^(?:first|second|third|last|første|anden|tredje|sidste)(?: one)?$/u.test(reference)) {
+            const index = /^(?:first|første)/u.test(reference) ? 0 : /^(?:second|anden)/u.test(reference) ? 1
+              : /^(?:third|tredje)/u.test(reference) ? 2 : (recall?.items.length ?? 0) - 1;
+            ids = recall?.items[index] ? [recall.items[index]!.id] : [];
+          } else {
+            const rows = await store.items.list('all', 20, new Date());
+            const exact = rows.filter((item) => normalize(item.title) === requested.reference);
+            const named = requested.reference.replace(/^(?:the|finding|item|forslaget) /u, '');
+            ids = exact.length ? exact.map(({ id }) => id)
+              : itemIdPattern.test(named) ? [named.toLowerCase()]
+                : rows.filter((item) => normalize(item.title) === named ||
+                  item.category === named.replace(/ (?:finding|one)$/u, '')).map(({ id }) => id);
+          }
+          signal.throwIfAborted();
+          if (ids.length !== 1 || ids[0] !== input.itemId) {
+            throw new ToolRefusal('Which finding do you mean? Name one finding or its ID; ambiguous or stale references change nothing.');
+          }
         }
         const current = await store.items.get(input.itemId);
         if (!current || current.kind !== 'finding') throw new ToolRefusal('That finding is missing or hidden. Nothing was changed.');
         const recalled = recall?.items.find(({ id }) => id === current.id);
-        if (!itemIdPattern.test(reference) && recalled && recalled.material !== material(current)) {
+        if (!explicitIdReference && recalled && recalled.material !== material(current)) {
           throw new ToolRefusal('That finding changed since recall. Read it again before applying feedback. Nothing was changed.');
         }
         const operation = `${message.sessionId}:${message.id}`;
@@ -193,7 +215,10 @@ export function createItemFeedbackCapability(store: ProactiveStore, owner: strin
         if (previous && previous.ownerText !== ownerText) {
           throw new ToolRefusal('This request was already handled before its transcript changed. Please make a new request. Nothing was changed.');
         }
-        if (applied.has(operation)) return {
+        if (previous && (previous.itemId !== input.itemId || previous.action !== input.action || previous.snoozeUntil !== input.snoozeUntil)) {
+          throw new ToolRefusal('This owner request already applied feedback to another finding or action. Send a new message to change another finding. Nothing was changed.');
+        }
+        if (previous) return {
           itemId: current.id, action: input.action, saved: false, alreadyApplied: true,
           state: current.state, feedback: current.feedback, snoozedUntil: current.snoozedUntil,
           confirmation: `This request was already applied. Current finding state: ${current.state}.`,
@@ -214,7 +239,12 @@ export function createItemFeedbackCapability(store: ProactiveStore, owner: strin
           signal.throwIfAborted();
           item = await store.items.applyFeedback(input.itemId, input.action, input.snoozeUntil,
             { state, snoozedUntil, feedback, title, body, dueAt, urgency });
-          if (item) applied.set(operation, { at: Date.now(), ownerText });
+          if (item) {
+            applied.set(operation, {
+              at: Date.now(), ownerText, itemId: input.itemId, action: input.action,
+              ...(input.snoozeUntil ? { snoozeUntil: input.snoozeUntil } : {}),
+            });
+          }
         } finally { pending.delete(operation); }
         if (!item) throw new ToolRefusal('That finding changed, is missing or is hidden. Read its current state before trying again. Nothing was changed.');
         return feedbackResult(item, input.action);
