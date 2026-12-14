@@ -266,7 +266,7 @@ export const windowsDefaultPeriodByTopic: Readonly<
   Partial<Record<WindowsNonNoteShowDataTopic, WindowsShowDataPeriod>>
 > = Object.freeze({
   steps: 'today',
-  sleep: 'week',
+  sleep: 'month',
   training: 'month',
   calendar: 'today',
   usage: 'month',

@@ -1147,18 +1147,24 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
   });
 
   it('validates effective default period against advertised snapshot periods', () => {
-    // Steps advertised ONLY with ['week'], so omitted period (resolver default 'today') MUST fail!
-    const weekOnlyStepsSnapshot = makeSnapshot(
+    // Steps advertised ONLY with ['week'], so omitted period (resolver default 'today') MUST fail.
+    // Sleep advertised ONLY with ['month'] matches effective default 'month' (rolling 30 days) while preserving omitted period on the wire.
+    const monthOnlySleepSnapshot = makeSnapshot(
       makeRichV2Context({
         showData: [
           { topic: 'steps', periods: ['week'] },
-          { topic: 'sleep', periods: ['month'] }, // default is 'week' -> missing!
+          { topic: 'sleep', periods: ['month'] },
         ],
+      }),
+    );
+    const weekOnlySleepSnapshot = makeSnapshot(
+      makeRichV2Context({
+        showData: [{ topic: 'sleep', periods: ['week'] }],
       }),
     );
 
     const stepsDefaultMissing = decodeWindowsAppDecision(
-      buildWindowsAppDecisionAugmentation({ text: 'Show my steps', snapshot: weekOnlyStepsSnapshot }),
+      buildWindowsAppDecisionAugmentation({ text: 'Show my steps', snapshot: monthOnlySleepSnapshot }),
       baseAnswers({
         win_app_route: choice('show_data'),
         win_app_data_topic: choice('steps'),
@@ -1168,8 +1174,9 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
     );
     expect(stepsDefaultMissing).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'period_not_advertised' });
 
-    const sleepDefaultMissing = decodeWindowsAppDecision(
-      buildWindowsAppDecisionAugmentation({ text: 'Show my sleep', snapshot: weekOnlyStepsSnapshot }),
+    // Omitted Sleep period with month-only capability: succeeds, preserves omitted period on wire (no substitution to 'month').
+    const sleepDefaultMonthOnlyOk = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Show my sleep', snapshot: monthOnlySleepSnapshot }),
       baseAnswers({
         win_app_route: choice('show_data'),
         win_app_data_topic: choice('sleep'),
@@ -1177,11 +1184,61 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
         win_app_data_period: choice('none'),
       }),
     );
-    expect(sleepDefaultMissing).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'period_not_advertised' });
+    expect(sleepDefaultMonthOnlyOk).toMatchObject({
+      kind: 'show-data',
+      request: { topic: 'sleep', intent: 'view' },
+    });
+    if (sleepDefaultMonthOnlyOk.kind === 'show-data') {
+      expect('period' in sleepDefaultMonthOnlyOk.request).toBe(false);
+      expect(validateWindowsAppPlanAgainstSnapshot(sleepDefaultMonthOnlyOk, monthOnlySleepSnapshot)).toBeNull();
+      expect(validateWindowsAppPlanAgainstSnapshot(sleepDefaultMonthOnlyOk, weekOnlySleepSnapshot)).toMatchObject({
+        kind: 'error',
+        code: 'stale',
+        reason: 'show_data_missing_in_current_snapshot',
+      });
+    }
+
+    // Omitted Sleep period with week-only capability: fails (effective default is 'month', no substitution to 'week').
+    const sleepDefaultWeekOnlyMissing = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Show my sleep', snapshot: weekOnlySleepSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('sleep'),
+        win_app_data_mode: choice('view'),
+        win_app_data_period: choice('none'),
+      }),
+    );
+    expect(sleepDefaultWeekOnlyMissing).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'period_not_advertised' });
+
+    // Explicit Sleep period 'week' is preserved on week-only capability and rejected on month-only capability (no substitution).
+    const sleepExplicitWeekOk = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Show my sleep this week', snapshot: weekOnlySleepSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('sleep'),
+        win_app_data_mode: choice('view'),
+        win_app_data_period: choice('week'),
+      }),
+    );
+    expect(sleepExplicitWeekOk).toMatchObject({
+      kind: 'show-data',
+      request: { topic: 'sleep', period: 'week', intent: 'view' },
+    });
+
+    const sleepExplicitWeekOnMonthOnly = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Show my sleep this week', snapshot: monthOnlySleepSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('sleep'),
+        win_app_data_mode: choice('view'),
+        win_app_data_period: choice('week'),
+      }),
+    );
+    expect(sleepExplicitWeekOnMonthOnly).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'period_not_advertised' });
 
     // Explicit advertised period ('week' on steps) succeeds!
     const stepsWeekOk = decodeWindowsAppDecision(
-      buildWindowsAppDecisionAugmentation({ text: 'Show my steps this week', snapshot: weekOnlyStepsSnapshot }),
+      buildWindowsAppDecisionAugmentation({ text: 'Show my steps this week', snapshot: monthOnlySleepSnapshot }),
       baseAnswers({
         win_app_route: choice('show_data'),
         win_app_data_topic: choice('steps'),
