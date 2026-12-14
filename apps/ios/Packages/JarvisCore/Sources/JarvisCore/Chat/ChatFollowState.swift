@@ -179,7 +179,7 @@ public struct ChatFollowState: Equatable, Sendable {
             gesture = .none
             gestureDirection = .none
             isProgrammaticScroll = false
-            if hadScroll, let viewport = lastViewport, viewport.isAtBottom {
+            if maySettleDownward, let viewport = lastViewport, viewport.isAtBottom {
                 isFollowing = true
                 hasNewMessages = false
                 awaitingPostIdleBottomSettle = false
@@ -200,15 +200,19 @@ public struct ChatFollowState: Equatable, Sendable {
         lastViewport = new
         let movedUp = new.visibleOffset < old.visibleOffset
         let movedDown = new.visibleOffset > old.visibleOffset
-        if gesture == .dragging || gesture == .coasting {
+        let isBottomShrinkClamp = new.bottom < old.bottom && old.isAtBottom && new.isAtBottom
+        if gesture == .touch || gesture == .dragging || gesture == .coasting {
             awaitingPostIdleBottomSettle = false
             if movedDown {
+                if gesture == .touch {
+                    gesture = .dragging
+                }
                 gestureDirection = .down
                 if new.isAtBottom {
                     isFollowing = true
                     hasNewMessages = false
                 }
-            } else if movedUp {
+            } else if movedUp && !isBottomShrinkClamp {
                 // Only treat an upward offset delta as rubber-band bounce when bottom actually grew during late
                 // LazyVStack/UITextView reflow and offset stayed near the prior bottom; constant-bottom reversals
                 // (even within bottomTolerance or starting in .coasting) must switch direction to .up.
@@ -216,12 +220,15 @@ public struct ChatFollowState: Equatable, Sendable {
                     && new.offset >= old.bottom - Self.followAlignmentTolerance
                     && (old.offset > old.bottom || (gesture == .coasting && gestureDirection == .down))
                 if !isBottomBounceDuringGrowth {
+                    if gesture == .touch {
+                        gesture = .dragging
+                    }
                     gestureDirection = .up
                     if !new.isAtBottom {
                         isFollowing = false
                     }
                 }
-            } else if new.isAtBottom && new.bottom >= old.bottom && gestureDirection == .down {
+            } else if gesture != .touch && new.isAtBottom && new.bottom >= old.bottom && gestureDirection == .down {
                 isFollowing = true
                 hasNewMessages = false
             }

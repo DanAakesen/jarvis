@@ -676,4 +676,44 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertTrue(state.isFollowing)
         XCTAssertFalse(state.shouldShowJumpToLatest)
     }
+
+    func testInteractiveKeyboardDismissalUpwardMoveDuringTrackingPausesFollowWithoutSnapBack() {
+        // Simulates .scrollDismissesKeyboard(.interactively) where SwiftUI reports .tracking while the
+        // transcript scrolls up into history and the keyboard shrinks bottomInset.
+        let withKeyboard = ChatFollowState.Viewport(offset: 2_746, top: 0, bottom: 2_746)
+        let scrolledUpDuringDismiss = ChatFollowState.Viewport(offset: 2_250, top: 0, bottom: 2_482)
+        var state = ChatFollowState()
+        XCTAssertFalse(state.viewportChanged(from: withKeyboard, to: withKeyboard))
+
+        state.scrollPhaseChanged(.tracking)
+        XCTAssertFalse(state.viewportChanged(from: withKeyboard, to: scrolledUpDuringDismiss))
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+        // Releasing the finger must NOT snap the transcript back to bottom.
+        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+        XCTAssertFalse(state.messageArrived())
+
+        // Even if the shrinking keyboard brings the upward-dragged viewport within bottomTolerance before
+        // .idle, upward direction must not falsely resume auto-follow on layout collapse.
+        var upwardIntoShrink = ChatFollowState()
+        XCTAssertFalse(upwardIntoShrink.viewportChanged(from: withKeyboard, to: withKeyboard))
+        upwardIntoShrink.scrollPhaseChanged(.tracking)
+        XCTAssertFalse(upwardIntoShrink.viewportChanged(from: withKeyboard, to: scrolledUpDuringDismiss))
+        let shrunkNearBottom = ChatFollowState.Viewport(offset: 2_250, top: 0, bottom: 2_265)
+        XCTAssertFalse(upwardIntoShrink.viewportChanged(from: scrolledUpDuringDismiss, to: shrunkNearBottom))
+        XCTAssertFalse(upwardIntoShrink.scrollPhaseChanged(.idle))
+        XCTAssertFalse(upwardIntoShrink.isFollowing)
+
+        // Pure finger rest at bottom while bottom shrinks (no manual upward drag) stays pinned.
+        var restedAtBottom = ChatFollowState()
+        XCTAssertFalse(restedAtBottom.viewportChanged(from: withKeyboard, to: withKeyboard))
+        restedAtBottom.scrollPhaseChanged(.tracking)
+        let clampedAtBottom = ChatFollowState.Viewport(offset: 2_482, top: 0, bottom: 2_482)
+        XCTAssertFalse(restedAtBottom.viewportChanged(from: withKeyboard, to: clampedAtBottom))
+        XCTAssertTrue(restedAtBottom.isFollowing)
+        XCTAssertTrue(restedAtBottom.scrollPhaseChanged(.idle))
+        XCTAssertTrue(restedAtBottom.isFollowing)
+    }
 }

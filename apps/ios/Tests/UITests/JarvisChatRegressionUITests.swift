@@ -406,11 +406,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
 
         // Dismiss the composer keyboard so the bottom navigation bar is unobscured on Simulator.
         if hasKeyboardFocus(input) {
-            let dismissStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
-            let dismissEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
-            for _ in 0..<3 where hasKeyboardFocus(input) {
-                dismissStart.press(forDuration: 0.05, thenDragTo: dismissEnd)
-            }
+            dismissKeyboardByInteractiveScroll(input: input, transcript: transcript, requireJumpArrow: false)
             _ = waitUntil(timeout: 4) { !self.hasKeyboardFocus(input) }
         }
 
@@ -522,19 +518,11 @@ final class JarvisChatRegressionUITests: XCTestCase {
 
         let input = app.textViews["chat.input"]
         focusChatInput(input)
-        let dismissStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
-        let dismissEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
-        for _ in 0..<4 {
-            if hasKeyboardFocus(input) {
-                dismissStart.press(forDuration: 0.05, thenDragTo: dismissEnd)
-            } else {
-                transcript.swipeDown()
-            }
-            if !hasKeyboardFocus(input) && jumpToLatestButton.exists { break }
-        }
+        dismissKeyboardByInteractiveScroll(input: input, transcript: transcript, requireJumpArrow: true)
         XCTAssertTrue(
             waitUntil(timeout: 5) { !self.hasKeyboardFocus(input) },
-            "Interactive scroll did not dismiss composer keyboard focus before Step 3 manual return"
+            "Interactive scroll did not dismiss composer keyboard focus before Step 3 manual return "
+                + "(keyboards=\(app.keyboards.count), inputFrame=\(input.frame), jumpExists=\(jumpToLatestButton.exists))"
         )
         XCTAssertTrue(
             jumpToLatestButton.waitForExistence(timeout: 5),
@@ -604,6 +592,32 @@ final class JarvisChatRegressionUITests: XCTestCase {
         let expanded = plus.exists && !plus.frame.isEmpty && !element.frame.isEmpty
             && plus.frame.minY >= element.frame.maxY - 2
         return app.keyboards.firstMatch.exists || expanded
+    }
+
+    private func dismissKeyboardByInteractiveScroll(
+        input: XCUIElement,
+        transcript: XCUIElement,
+        requireJumpArrow: Bool
+    ) {
+        let dismissStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+        let dismissEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95))
+        for _ in 0..<4 {
+            if hasKeyboardFocus(input) {
+                dismissStart.press(
+                    forDuration: 0.05,
+                    thenDragTo: dismissEnd,
+                    withVelocity: .fast,
+                    thenHoldForDuration: 0
+                )
+                _ = waitUntil(timeout: 2) { !self.hasKeyboardFocus(input) }
+            } else if requireJumpArrow && !jumpToLatestButton.exists {
+                transcript.swipeDown()
+                _ = waitUntil(timeout: 1.5) { self.jumpToLatestButton.exists }
+            }
+            if !hasKeyboardFocus(input) && (!requireJumpArrow || jumpToLatestButton.exists) {
+                break
+            }
+        }
     }
 
     private func focusChatInput(_ input: XCUIElement) {
