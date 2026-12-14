@@ -14,6 +14,7 @@ import {
   extractRealSnapshotSelection,
   isLayoutWidgetEntry,
   isValidWindowsDraftText,
+  isValidWindowsFreeDurationMinutes,
   isValidWindowsMuscle,
   isValidWindowsNoteTitle,
   validateWindowsControlContextV2,
@@ -23,6 +24,8 @@ import {
   type OwnerTextSpanCandidate,
   type OwnerTextSpans,
   type WindowsAppDecisionSnapshot,
+  type WindowsCalendarFreeDataLookup,
+  type WindowsCalendarFreePeriod,
   type WindowsControlActionV2,
   type WindowsControlCommandPlan,
   type WindowsControlContextV2,
@@ -31,10 +34,10 @@ import {
   type WindowsNoteDataLookup,
   type WindowsShowDataCapability,
   type WindowsShowDataCommandPlan,
-  type WindowsShowDataFilter,
   type WindowsShowDataPeriod,
   type WindowsShowDataPlanRequest,
   type WindowsShowDataTopic,
+  type WindowsTaskFilter,
   type WindowsTaskScope,
 } from './windows-app-decision-contract.js';
 
@@ -188,6 +191,17 @@ export type WindowsAppDecisionErrorReason =
   | 'period_not_advertised'
   | 'scope_not_advertised'
   | 'filter_not_advertised'
+  | 'free_filter_not_advertised'
+  | 'free_period_required'
+  | 'free_period_not_supported'
+  | 'free_duration_out_of_range'
+  | 'free_duration_unclear'
+  | 'duration_not_supported'
+  | 'tasks_period_and_overdue_conflict'
+  | 'owner_supplied_timezone_rejected'
+  | 'owner_supplied_availability_rejected'
+  | 'owner_supplied_path_rejected'
+  | 'unsupported_data_modifier'
   | 'muscle_not_advertised'
   | 'muscle_not_supported'
   | 'note_options_not_supported'
@@ -312,6 +326,10 @@ const Q_DATA_MODE = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}data_mode` as const;
 const Q_DATA_PERIOD = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}data_period` as const;
 const Q_DATA_SCOPE = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}data_scope` as const;
 const Q_DATA_FILTER = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}data_filter` as const;
+const Q_DATA_UNSUPPORTED_INPUT = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}data_unsupported_input` as const;
+const Q_FREE_DURATION_STATE = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}free_duration_state` as const;
+const Q_FREE_DURATION_HOURS = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}free_duration_hours` as const;
+const Q_FREE_DURATION_MINUTES = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}free_duration_minutes` as const;
 const Q_TRAINING_MUSCLE = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}training_muscle` as const;
 const Q_CONTROL_TARGET = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}control_target` as const;
 const Q_CONTROL_ACTION = `${WINDOWS_APP_DECISION_QUESTION_PREFIX}control_action` as const;
@@ -682,6 +700,19 @@ export function buildWindowsAppDecisionAugmentation(
     muscleCriteria[muscle] = `Filter training specifically to ${muscle}.`;
   }
 
+  const freeDurationHoursCriteria: Record<string, string> = {
+    none: 'No exact minimum free-slot duration specified.',
+  };
+  for (let h = 0; h <= 8; h += 1) {
+    freeDurationHoursCriteria[`h_${h}`] = `${h} whole hour${h === 1 ? '' : 's'} part of the requested minimum free-slot duration (for example 45m -> h_0, 90m -> h_1, 2h -> h_2, 8h -> h_8).`;
+  }
+  const freeDurationMinutesCriteria: Record<string, string> = {
+    none: 'No exact minimum free-slot duration specified.',
+  };
+  for (let m = 0; m <= 59; m += 1) {
+    freeDurationMinutesCriteria[`m_${m}`] = `${m} remaining minute${m === 1 ? '' : 's'} part of the requested minimum free-slot duration (for example 45m -> m_45, 90m -> m_30, 2h -> m_0).`;
+  }
+
   const questions: Record<string, WindowsAppDecisionQuestion> = {
     [Q_ROUTE]: {
       type: 'choice',
@@ -757,13 +788,49 @@ export function buildWindowsAppDecisionAugmentation(
     [Q_DATA_FILTER]: {
       type: 'choice',
       instructions:
-        'If Dan specifies a filter for an app data request, choose `overdue` (overdue tasks), `free` (free calendar periods), `other_filter` if he asked for another filter, or `none` if no filter was specified.',
+        'If Dan specifies a filter or availability intent for an app data request, choose `overdue` (overdue tasks), `free` (explicit free time / open slots / when Dan is free — ALWAYS choose `free` even if `windows_app.advertised_show_data` does not list `free`), `busy` (when Dan asks about busy time, booked blocks, or scheduled conflicts — NEVER choose `free` for busy-time questions), `other_filter` if he asked for another filter, or `none` for an ordinary view without a filter.',
       criteria: {
-        none: 'No filter specified.',
+        none: 'Ordinary view without a special filter.',
         overdue: 'Overdue tasks filter.',
-        free: 'Free time slots / free periods on the calendar.',
-        other_filter: 'A specific filter other than overdue or free.',
+        free: 'Explicit free-time / open-slot / availability request on the calendar (never busy time; always preserve even when not advertised).',
+        busy: 'Explicit busy-time / booked-block / conflict query on the calendar (never free slots).',
+        other_filter: 'A specific filter other than overdue, free, or busy.',
       },
+    },
+    [Q_DATA_UNSUPPORTED_INPUT]: {
+      type: 'choice',
+      instructions:
+        'If Dan\'s app data request supplies a custom timezone, raw availability intervals, a raw vault/file path, or another unsupported modifier that cannot be faithfully represented by the v2 show-data schema (do NOT silently drop modifiers), classify it here; otherwise choose `none`.',
+      criteria: {
+        none: 'No owner-supplied timezone, raw availability payload, raw file/vault path, or unsupported modifier.',
+        owner_timezone: 'Dan explicitly asked for a specific timezone (for example UTC, New York time, PST, CET) instead of using his server-resolved timezone.',
+        owner_availability: 'Dan directly supplied availability intervals/slots instead of asking the server to compute free slots.',
+        owner_note_path: 'Dan supplied a raw vault or file path (for example Personal/Daily/2026-12-13.md or ../secret.md) instead of a note title or yesterday.',
+        unsupported_modifier: 'Dan included an unsupported modifier (such as a custom date range, specific calendar date, work calendar, sort/group/limit, or extra constraint) that cannot be represented in v2 show-data.',
+      },
+    },
+    [Q_FREE_DURATION_STATE]: {
+      type: 'choice',
+      instructions:
+        'If Dan specified a minimum duration/length for a free-time slot (or any duration modifier on a data request), classify whether it is an exact whole number of minutes in 15..480 (e.g. "15 minutes", "half an hour", "45m", "an hour", "90 minutes", "2 hours", "en halv time"), out of range / non-whole (e.g. "<15 min", ">8 hours", "12.5 minutes", seconds), or unclear/vague (e.g. "a quick slot", "a long break", "around an hour", "30-60 minutes"). Choose `unspecified` if no duration was mentioned.',
+      criteria: {
+        unspecified: 'No slot duration was mentioned.',
+        exact: 'An exact whole-minute duration between 15 and 480 minutes inclusive (0h15m to 8h00m).',
+        out_of_range: 'A concrete duration shorter than 15 minutes, longer than 480 minutes (8 hours), zero/negative, or fractional/sub-minute.',
+        unclear: 'A vague, approximate, or range duration without one exact whole-minute length.',
+      },
+    },
+    [Q_FREE_DURATION_HOURS]: {
+      type: 'choice',
+      instructions:
+        'If `win_app_free_duration_state` is `exact`, choose the whole-hours component (`h_0`..`h_8`) of Dan\'s requested minimum duration (for example "30 minutes" -> `h_0`, "90 minutes" -> `h_1`, "2 hours" -> `h_2`, "8 hours" -> `h_8`). Otherwise choose `none`.',
+      criteria: freeDurationHoursCriteria,
+    },
+    [Q_FREE_DURATION_MINUTES]: {
+      type: 'choice',
+      instructions:
+        'If `win_app_free_duration_state` is `exact`, choose the remaining-minutes component (`m_0`..`m_59`) of Dan\'s requested minimum duration (for example "30 minutes" -> `m_30`, "90 minutes" -> `m_30`, "2 hours" -> `m_0`). Otherwise choose `none`.',
+      criteria: freeDurationMinutesCriteria,
     },
     [Q_TRAINING_MUSCLE]: {
       type: 'choice',
@@ -1092,6 +1159,16 @@ export function computeWindowsAppCommandFingerprint(
         'period' in req ? ['period', req.period] : ['title', req.noteTitle],
       ]),
     );
+  } else if (plan.request.topic === 'calendar' && plan.request.filter === 'free') {
+    const req = plan.request;
+    hash.update(
+      JSON.stringify([
+        'show-data-calendar-free',
+        plan.revision,
+        req.period,
+        req.durationMinutes ?? null,
+      ]),
+    );
   } else {
     const req = plan.request;
     hash.update(
@@ -1213,7 +1290,23 @@ export function validateWindowsAppPlanAgainstSnapshot(
       'That data view is no longer advertised on the current Windows screen.',
     );
   }
-  if (plan.request.topic !== 'note') {
+  if (plan.request.topic === 'calendar' && plan.request.filter === 'free') {
+    if (!advertised.filters?.includes('free')) {
+      return terminalError('stale', 'show_data_missing_in_current_snapshot', 'Free-slot calendar lookup is no longer advertised.');
+    }
+    if (
+      (plan.request.period !== 'today' && plan.request.period !== 'tomorrow') ||
+      !advertised.periods?.includes(plan.request.period)
+    ) {
+      return terminalError('stale', 'show_data_missing_in_current_snapshot', 'That calendar free-slot period is no longer advertised.');
+    }
+    if (
+      plan.request.durationMinutes !== undefined &&
+      !isValidWindowsFreeDurationMinutes(plan.request.durationMinutes)
+    ) {
+      return terminalError('unsupported', 'free_duration_out_of_range', 'Requested free-slot duration must be between 15 and 480 whole minutes.');
+    }
+  } else if (plan.request.topic !== 'note') {
     if (plan.request.period && !advertised.periods?.includes(plan.request.period)) {
       return terminalError('stale', 'show_data_missing_in_current_snapshot', 'That period is no longer advertised.');
     }
@@ -1222,6 +1315,9 @@ export function validateWindowsAppPlanAgainstSnapshot(
     }
     if (plan.request.filter && !advertised.filters?.includes(plan.request.filter)) {
       return terminalError('stale', 'show_data_missing_in_current_snapshot', 'That filter is no longer advertised.');
+    }
+    if (plan.request.topic === 'tasks' && plan.request.period && plan.request.filter === 'overdue') {
+      return terminalError('unsupported', 'tasks_period_and_overdue_conflict', 'Overdue tasks cannot be combined with a day period.');
     }
     if (plan.request.muscle && advertised.muscle !== true) {
       return terminalError('stale', 'show_data_missing_in_current_snapshot', 'Muscle filtering is no longer advertised.');
@@ -1365,8 +1461,42 @@ function decodeShowDataPlan(
   if (!scopeRes.ok) return scopeRes.error;
   const filterRes = readRequiredChoice(answers, augmentation.questions, Q_DATA_FILTER, thresholds);
   if (!filterRes.ok) return filterRes.error;
+  const unsupportedInputRes = readRequiredChoice(answers, augmentation.questions, Q_DATA_UNSUPPORTED_INPUT, thresholds);
+  if (!unsupportedInputRes.ok) return unsupportedInputRes.error;
+  const freeDurationStateRes = readRequiredChoice(answers, augmentation.questions, Q_FREE_DURATION_STATE, thresholds);
+  if (!freeDurationStateRes.ok) return freeDurationStateRes.error;
   const muscleRes = readRequiredChoice(answers, augmentation.questions, Q_TRAINING_MUSCLE, thresholds);
   if (!muscleRes.ok) return muscleRes.error;
+
+  const unsupportedInput = unsupportedInputRes.answer.choice;
+  if (unsupportedInput === 'owner_timezone') {
+    return terminalError(
+      'refused',
+      'owner_supplied_timezone_rejected',
+      'Custom timezones are not accepted; calendar availability always uses your server timezone.',
+    );
+  }
+  if (unsupportedInput === 'owner_availability') {
+    return terminalError(
+      'refused',
+      'owner_supplied_availability_rejected',
+      'Availability slots are computed only by the server and cannot be supplied directly.',
+    );
+  }
+  if (unsupportedInput === 'owner_note_path') {
+    return terminalError(
+      'refused',
+      'owner_supplied_path_rejected',
+      'Note requests accept a title or yesterday, never a raw file path.',
+    );
+  }
+  if (unsupportedInput === 'unsupported_modifier') {
+    return terminalError(
+      'unsupported',
+      'unsupported_data_modifier',
+      'That request includes a modifier not supported by this Windows data view.',
+    );
+  }
 
   const advertised = findAdvertisedShowData(augmentation.controlContext, topic);
   if (!advertised) {
@@ -1377,13 +1507,16 @@ function decodeShowDataPlan(
     );
   }
 
+  const durationState = freeDurationStateRes.answer.choice;
+  const rawFilter = filterRes.answer.choice;
   let request: WindowsShowDataPlanRequest;
 
   if (topic === 'note') {
     if (
       scopeRes.answer.choice !== 'none' ||
-      filterRes.answer.choice !== 'none' ||
+      rawFilter !== 'none' ||
       muscleRes.answer.choice !== 'none' ||
+      durationState !== 'unspecified' ||
       (periodRes.answer.choice !== 'none' && periodRes.answer.choice !== 'yesterday')
     ) {
       return terminalError(
@@ -1448,7 +1581,117 @@ function decodeShowDataPlan(
       }
       request = Object.freeze({ topic: 'note', noteTitle: span.text });
     }
+  } else if (rawFilter === 'free') {
+    // Explicit free-time intent must NEVER degrade to an ordinary calendar day grid.
+    if (topic !== 'calendar') {
+      return terminalError(
+        'unsupported',
+        'filter_not_advertised',
+        'Free-slot filtering is only supported for calendar views.',
+      );
+    }
+    if (!advertised.filters?.includes('free')) {
+      return terminalError(
+        'unsupported',
+        'free_filter_not_advertised',
+        'Free-slot calendar availability is not supported on the current Windows screen.',
+      );
+    }
+    if (scopeRes.answer.choice !== 'none') {
+      return terminalError(
+        'unsupported',
+        'scope_not_advertised',
+        'Calendar free-slot lookup uses your personal calendar only and does not accept a scope modifier.',
+      );
+    }
+    if (muscleRes.answer.choice !== 'none') {
+      return terminalError(
+        'unsupported',
+        'muscle_not_advertised',
+        'Muscle filtering is only supported for training data.',
+      );
+    }
+    if (periodRes.answer.choice === 'none') {
+      return terminalError(
+        'ambiguous',
+        'free_period_required',
+        'Please specify whether you want free slots for today or tomorrow.',
+      );
+    }
+    if (periodRes.answer.choice !== 'today' && periodRes.answer.choice !== 'tomorrow') {
+      return terminalError(
+        'unsupported',
+        'free_period_not_supported',
+        'Free-slot calendar lookup is only supported for today or tomorrow.',
+      );
+    }
+    const freePeriod: WindowsCalendarFreePeriod = periodRes.answer.choice;
+    if (!advertised.periods?.includes(freePeriod)) {
+      return terminalError(
+        'unsupported',
+        'period_not_advertised',
+        'That day is not available for free-slot calendar lookup on the current screen.',
+      );
+    }
+
+    let durationMinutes: number | undefined;
+    if (durationState === 'out_of_range') {
+      return terminalError(
+        'unsupported',
+        'free_duration_out_of_range',
+        'Free-slot duration must be a whole number of minutes between 15 and 480.',
+      );
+    }
+    if (durationState === 'unclear') {
+      return terminalError(
+        'ambiguous',
+        'free_duration_unclear',
+        'Please specify an exact minimum free-slot duration in whole minutes (15 to 480).',
+      );
+    }
+    if (durationState === 'exact') {
+      const hoursRes = readRequiredChoice(answers, augmentation.questions, Q_FREE_DURATION_HOURS, thresholds);
+      if (!hoursRes.ok) return hoursRes.error;
+      const minutesRes = readRequiredChoice(answers, augmentation.questions, Q_FREE_DURATION_MINUTES, thresholds);
+      if (!minutesRes.ok) return minutesRes.error;
+      if (hoursRes.answer.choice === 'none' || minutesRes.answer.choice === 'none') {
+        return terminalError(
+          'ambiguous',
+          'free_duration_unclear',
+          'Could not determine an exact minimum free-slot duration. Please specify whole minutes (15 to 480).',
+        );
+      }
+      const hours = Number(hoursRes.answer.choice.slice(2));
+      const minutes = Number(minutesRes.answer.choice.slice(2));
+      const totalMinutes = hours * 60 + minutes;
+      if (!isValidWindowsFreeDurationMinutes(totalMinutes)) {
+        return terminalError(
+          'unsupported',
+          'free_duration_out_of_range',
+          'Free-slot duration must be a whole number of minutes between 15 and 480.',
+        );
+      }
+      durationMinutes = totalMinutes;
+    }
+
+    const freeLookup: WindowsCalendarFreeDataLookup = Object.freeze({
+      operation: 'show-data',
+      ...(augmentation.commandTarget === 'desktop' ? { target: 'desktop' as const } : {}),
+      topic: 'calendar',
+      period: freePeriod,
+      filter: 'free',
+      ...(durationMinutes !== undefined ? { durationMinutes } : {}),
+    });
+    request = freeLookup;
   } else {
+    if (durationState !== 'unspecified') {
+      return terminalError(
+        'unsupported',
+        'duration_not_supported',
+        'Minimum slot duration is only supported for calendar free-slot requests.',
+      );
+    }
+
     let period: WindowsShowDataPeriod | undefined;
     if (periodRes.answer.choice !== 'none') {
       if (periodRes.answer.choice === 'yesterday' || periodRes.answer.choice === 'other_period') {
@@ -1489,27 +1732,39 @@ function decodeShowDataPlan(
       scope = candidateScope;
     }
 
-    let filter: WindowsShowDataFilter | undefined;
-    if (filterRes.answer.choice !== 'none') {
-      if (filterRes.answer.choice === 'other_filter') {
+    let filter: WindowsTaskFilter | undefined;
+    if (rawFilter === 'busy') {
+      // Busy-time queries stay on ordinary calendar schedule views and NEVER become `filter: 'free'`.
+      if (topic !== 'calendar') {
+        return terminalError(
+          'unsupported',
+          'filter_not_advertised',
+          'Busy-time schedule queries apply only to calendar views.',
+        );
+      }
+    } else if (rawFilter !== 'none') {
+      if (rawFilter === 'other_filter' || rawFilter !== 'overdue' || topic !== 'tasks') {
         return terminalError(
           'unsupported',
           'filter_not_advertised',
           'That filter is not supported for this data view.',
         );
       }
-      const candidateFilter = filterRes.answer.choice as WindowsShowDataFilter;
-      const validTopicForFilter =
-        (candidateFilter === 'overdue' && topic === 'tasks') ||
-        (candidateFilter === 'free' && topic === 'calendar');
-      if (!validTopicForFilter || !advertised.filters?.includes(candidateFilter)) {
+      if (!advertised.filters?.includes('overdue')) {
         return terminalError(
           'unsupported',
           'filter_not_advertised',
           'That filter is not available for this data view on the current screen.',
         );
       }
-      filter = candidateFilter;
+      if (period !== undefined) {
+        return terminalError(
+          'unsupported',
+          'tasks_period_and_overdue_conflict',
+          'Overdue tasks cannot be combined with a day period.',
+        );
+      }
+      filter = 'overdue';
     }
 
     let muscle: string | undefined;

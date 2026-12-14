@@ -69,6 +69,14 @@ export const windowsCalendarFilters = Object.freeze(['free'] as const);
 export const windowsShowDataFilters = Object.freeze(['overdue', 'free'] as const);
 export const windowsTrainingMuscles = workoutMuscleGroups;
 
+export const windowsStepsPeriods = Object.freeze(['today', 'week', 'month'] as const);
+export const windowsSleepPeriods = Object.freeze(['week', 'month', 'last_month'] as const);
+export const windowsTrainingPeriods = Object.freeze(['week', 'month', 'last_month'] as const);
+export const windowsTasksPeriods = Object.freeze(['today', 'tomorrow'] as const);
+export const windowsCalendarPeriods = Object.freeze(['today', 'tomorrow', 'week', 'month', 'last_month'] as const);
+export const windowsCalendarFreePeriods = Object.freeze(['today', 'tomorrow'] as const);
+export const windowsUsagePeriods = Object.freeze(['week', 'month', 'last_month'] as const);
+
 export const WINDOWS_CONTROL_MAX_TARGETS = 40;
 export const WINDOWS_CONTROL_MAX_RECENT = 10;
 export const WINDOWS_CONTROL_MAX_ACTIONS_V2 = 8;
@@ -78,6 +86,10 @@ export const WINDOWS_DRAFT_TEXT_MAX_LENGTH = 4_000;
 export const WINDOWS_NOTE_PATH_MAX_LENGTH = 180;
 export const WINDOWS_NOTE_TITLE_MAX_LENGTH = 180;
 export const WINDOWS_MUSCLE_MAX_LENGTH = 64;
+export const WINDOWS_CALENDAR_FREE_MIN_MINUTES = 15;
+export const WINDOWS_CALENDAR_FREE_MAX_MINUTES = 480;
+export const WINDOWS_CALENDAR_FREE_MAX_SLOTS = 100;
+export const WINDOWS_IANA_TIMEZONE_MAX_LENGTH = 64;
 
 /** Decision provider hard limit on options per `choice` question. */
 export const DECISION_CHOICE_MAX_OPTIONS = 255;
@@ -92,11 +104,25 @@ export type WindowsControlActionV2 = (typeof windowsControlActionsV2)[number];
 export type WindowsShowDataTopic = (typeof windowsShowDataTopics)[number];
 export type WindowsNonNoteShowDataTopic = Exclude<WindowsShowDataTopic, 'note'>;
 export type WindowsShowDataPeriod = (typeof windowsShowDataPeriods)[number];
+export type WindowsCalendarFreePeriod = (typeof windowsCalendarFreePeriods)[number];
 export type WindowsTaskScope = (typeof windowsTaskScopes)[number];
 export type WindowsTaskFilter = (typeof windowsTaskFilters)[number];
 export type WindowsCalendarFilter = (typeof windowsCalendarFilters)[number];
 export type WindowsShowDataFilter = (typeof windowsShowDataFilters)[number];
 export type WindowsTrainingMuscle = (typeof windowsTrainingMuscles)[number];
+
+export interface WindowsCalendarAvailabilitySlot {
+  readonly start: string;
+  readonly end: string;
+}
+
+export interface WindowsCalendarAvailability {
+  readonly timeZone: string;
+  readonly start: string;
+  readonly end: string;
+  readonly minimumMinutes: number;
+  readonly slots: readonly WindowsCalendarAvailabilitySlot[];
+}
 
 export interface WindowsControlEntryV2 {
   readonly ref: string;
@@ -144,7 +170,8 @@ export interface WindowsControlCommandPlan {
 }
 
 /**
- * Executable wire `show-data` command plan (without `commandId`) for non-note topics.
+ * Executable wire `show-data` command plan (without `commandId`) for ordinary non-note topics.
+ * Never carries `filter: 'free'`, `availability`, or `durationMinutes`.
  */
 export interface WindowsShowDataCommandPlan {
   readonly operation: 'show-data';
@@ -153,7 +180,34 @@ export interface WindowsShowDataCommandPlan {
   readonly period?: WindowsShowDataPeriod;
   readonly muscle?: string;
   readonly scope?: WindowsTaskScope;
-  readonly filter?: WindowsShowDataFilter;
+  readonly filter?: WindowsTaskFilter;
+}
+
+/**
+ * Executable wire `show-data` command plan (without `commandId`) for calendar free slots.
+ * `availability` MUST be populated strictly by the server from `calendar_find_free_slots`.
+ */
+export interface WindowsCalendarFreeShowDataCommandPlan {
+  readonly operation: 'show-data';
+  readonly target?: 'desktop';
+  readonly topic: 'calendar';
+  readonly period: WindowsCalendarFreePeriod;
+  readonly filter: 'free';
+  readonly availability: WindowsCalendarAvailability;
+}
+
+/**
+ * Structural calendar free-time lookup handed to the separate authoritative server resolver.
+ * Never carries model- or owner-supplied `availability` or `timeZone`.
+ * `durationMinutes` is server-only (15..480 whole minutes) and never sent directly on the wire.
+ */
+export interface WindowsCalendarFreeDataLookup {
+  readonly operation: 'show-data';
+  readonly target?: 'desktop';
+  readonly topic: 'calendar';
+  readonly period: WindowsCalendarFreePeriod;
+  readonly filter: 'free';
+  readonly durationMinutes?: number;
 }
 
 /**
@@ -175,7 +229,15 @@ export type WindowsNoteDataLookup =
   | { readonly topic: 'note'; readonly period: 'yesterday' }
   | { readonly topic: 'note'; readonly noteTitle: string };
 
-export type WindowsShowDataPlanRequest = WindowsShowDataCommandPlan | WindowsNoteDataLookup;
+export type WindowsShowDataPlanRequest =
+  | WindowsShowDataCommandPlan
+  | WindowsCalendarFreeDataLookup
+  | WindowsNoteDataLookup;
+
+export type WindowsShowDataWireCommand =
+  | WindowsShowDataCommandPlan
+  | WindowsCalendarFreeShowDataCommandPlan
+  | WindowsNoteShowDataCommandPlan;
 
 export type WindowsControlContextValidation =
   | { readonly status: 'v2'; readonly context: WindowsControlContextV2 }
@@ -209,6 +271,8 @@ const surfacePattern = /^[a-z][a-z0-9-]{0,39}$/;
 const notePathDrivePattern = /^[A-Za-z]:/u;
 const notePathForbiddenQueryCharsPattern = /[?#%]/u;
 const notePathMdSuffixPattern = /\.md$/iu;
+const canonicalUtcIsoMillisPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const ianaTimeZoneSyntaxPattern = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/;
 
 function hasStrictControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -237,15 +301,47 @@ function hasNotePathForbiddenControlChars(value: string): boolean {
 
 const actionV2Set = new Set<string>(windowsControlActionsV2);
 const showDataTopicSet = new Set<string>(windowsShowDataTopics);
-const showDataPeriodSet = new Set<string>(windowsShowDataPeriods);
 const taskScopeSet = new Set<string>(windowsTaskScopes);
 const taskFilterSet = new Set<string>(windowsTaskFilters);
 const calendarFilterSet = new Set<string>(windowsCalendarFilters);
+const calendarFreePeriodSet = new Set<string>(windowsCalendarFreePeriods);
 const layoutActionSet = new Set<string>(windowsLayoutActions);
+
+const allowedPeriodsByTopic: Readonly<Record<WindowsNonNoteShowDataTopic, ReadonlySet<string>>> = Object.freeze({
+  steps: new Set<string>(windowsStepsPeriods),
+  sleep: new Set<string>(windowsSleepPeriods),
+  training: new Set<string>(windowsTrainingPeriods),
+  tasks: new Set<string>(windowsTasksPeriods),
+  calendar: new Set<string>(windowsCalendarPeriods),
+  usage: new Set<string>(windowsUsagePeriods),
+});
 
 const controlContextV2Keys = new Set(['version', 'revision', 'surface', 'targets', 'recent', 'showData']);
 const controlEntryV2Keys = new Set(['ref', 'label', 'actions', 'checked']);
 const showDataCapabilityKeys = new Set(['topic', 'periods', 'scopes', 'filters', 'muscle']);
+const availabilityKeys = new Set(['timeZone', 'start', 'end', 'minimumMinutes', 'slots']);
+const availabilitySlotKeys = new Set(['start', 'end']);
+const showDataWireKeys = new Set([
+  'operation',
+  'target',
+  'topic',
+  'period',
+  'muscle',
+  'scope',
+  'filter',
+  'notePath',
+  'availability',
+]);
+const controlWireKeys = new Set([
+  'operation',
+  'target',
+  'revision',
+  'ref',
+  'action',
+  'text',
+  'match',
+  'relativeRef',
+]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -314,7 +410,8 @@ export function isValidWindowsNoteTitle(value: unknown): value is string {
     value.includes('\\') ||
     value.includes('..') ||
     notePathDrivePattern.test(value) ||
-    notePathForbiddenQueryCharsPattern.test(value)
+    notePathForbiddenQueryCharsPattern.test(value) ||
+    notePathMdSuffixPattern.test(value.trim())
   ) {
     return false;
   }
@@ -373,11 +470,401 @@ export function buildNoteShowDataCommand(
 ): WindowsNoteShowDataCommandPlan | null {
   if (!isValidWindowsNotePath(notePath)) return null;
   if (options?.target !== undefined && options.target !== 'desktop') return null;
-  return {
+  return Object.freeze({
     operation: 'show-data',
     ...(options?.target === 'desktop' ? { target: 'desktop' as const } : {}),
     topic: 'note',
     notePath,
+  });
+}
+
+export function isValidWindowsFreeDurationMinutes(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= WINDOWS_CALENDAR_FREE_MIN_MINUTES &&
+    value <= WINDOWS_CALENDAR_FREE_MAX_MINUTES
+  );
+}
+
+export function isCanonicalUtcIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== 'string' || !canonicalUtcIsoMillisPattern.test(value)) {
+    return false;
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return false;
+  return new Date(parsed).toISOString() === value;
+}
+
+export function isValidIanaTimeZone(value: unknown): value is string {
+  if (
+    typeof value !== 'string' ||
+    value.length < 1 ||
+    value.length > WINDOWS_IANA_TIMEZONE_MAX_LENGTH ||
+    value.trim() !== value ||
+    hasStrictControlChars(value) ||
+    !ianaTimeZoneSyntaxPattern.test(value)
+  ) {
+    return false;
+  }
+  try {
+    const resolved = new Intl.DateTimeFormat('en-US', { timeZone: value }).resolvedOptions().timeZone;
+    if (typeof resolved !== 'string' || resolved.length === 0) return false;
+    if (resolved.startsWith('+') || resolved.startsWith('-')) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface LocalCalendarDate {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+}
+
+function getLocalCalendarDate(ms: number, timeZone: string): LocalCalendarDate | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(ms));
+    let year: number | undefined;
+    let month: number | undefined;
+    let day: number | undefined;
+    for (const part of parts) {
+      if (part.type === 'year') year = Number(part.value);
+      else if (part.type === 'month') month = Number(part.value);
+      else if (part.type === 'day') day = Number(part.value);
+    }
+    if (
+      year === undefined ||
+      month === undefined ||
+      day === undefined ||
+      !Number.isInteger(year) ||
+      !Number.isInteger(month) ||
+      !Number.isInteger(day)
+    ) {
+      return null;
+    }
+    return { year, month, day };
+  } catch {
+    return null;
+  }
+}
+
+function sameLocalCalendarDate(a: LocalCalendarDate, b: LocalCalendarDate): boolean {
+  return a.year === b.year && a.month === b.month && a.day === b.day;
+}
+
+function isNextLocalCalendarDate(day: LocalCalendarDate, nextDay: LocalCalendarDate): boolean {
+  return Date.UTC(day.year, day.month - 1, day.day + 1) === Date.UTC(nextDay.year, nextDay.month - 1, nextDay.day);
+}
+
+/**
+ * Verifies that `[startIso, endIso)` spans exactly one owner-local calendar day in `timeZone`,
+ * accurately handling 23h spring-forward, 24h normal, and 25h fall-back DST transitions.
+ */
+export function isOneOwnerLocalDayRange(startIso: string, endIso: string, timeZone: string): boolean {
+  if (!isCanonicalUtcIsoTimestamp(startIso) || !isCanonicalUtcIsoTimestamp(endIso) || !isValidIanaTimeZone(timeZone)) {
+    return false;
+  }
+  const startMs = Date.parse(startIso);
+  const endMs = Date.parse(endIso);
+  if (endMs <= startMs) return false;
+  // Sanity bound: even extreme DST shifts stay within 20h..28h for one local day.
+  const spanMs = endMs - startMs;
+  if (spanMs < 20 * 3_600_000 || spanMs > 28 * 3_600_000) return false;
+
+  const startDate = getLocalCalendarDate(startMs, timeZone);
+  const beforeStartDate = getLocalCalendarDate(startMs - 1, timeZone);
+  const beforeEndDate = getLocalCalendarDate(endMs - 1, timeZone);
+  const endDate = getLocalCalendarDate(endMs, timeZone);
+  if (!startDate || !beforeStartDate || !beforeEndDate || !endDate) return false;
+
+  return (
+    isNextLocalCalendarDate(beforeStartDate, startDate) &&
+    sameLocalCalendarDate(beforeEndDate, startDate) &&
+    isNextLocalCalendarDate(startDate, endDate)
+  );
+}
+
+export type WindowsCalendarAvailabilityValidation =
+  | { readonly ok: true; readonly value: WindowsCalendarAvailability }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Strictly validates server-populated `availability` for `show-data` (`topic: 'calendar', filter: 'free'`).
+ * Never includes timestamps, titles, IDs, or event details in returned error reasons.
+ */
+export function validateWindowsCalendarAvailability(value: unknown): WindowsCalendarAvailabilityValidation {
+  if (!isPlainRecord(value)) {
+    return { ok: false, reason: 'availability_not_object' };
+  }
+  if (!Object.keys(value).every((key) => availabilityKeys.has(key))) {
+    return { ok: false, reason: 'unexpected_availability_key' };
+  }
+  if (!isValidIanaTimeZone(value.timeZone)) {
+    return { ok: false, reason: 'invalid_availability_timezone' };
+  }
+  if (!isCanonicalUtcIsoTimestamp(value.start) || !isCanonicalUtcIsoTimestamp(value.end)) {
+    return { ok: false, reason: 'invalid_availability_timestamp' };
+  }
+  if (!isOneOwnerLocalDayRange(value.start, value.end, value.timeZone)) {
+    return { ok: false, reason: 'invalid_availability_day_range' };
+  }
+  if (!isValidWindowsFreeDurationMinutes(value.minimumMinutes)) {
+    return { ok: false, reason: 'invalid_availability_minimum_minutes' };
+  }
+  if (!Array.isArray(value.slots) || value.slots.length > WINDOWS_CALENDAR_FREE_MAX_SLOTS) {
+    return { ok: false, reason: 'invalid_availability_slots_array' };
+  }
+
+  const rangeStartMs = Date.parse(value.start);
+  const rangeEndMs = Date.parse(value.end);
+  const minDurationMs = value.minimumMinutes * 60_000;
+  let prevEndMs: number | null = null;
+  const validatedSlots: WindowsCalendarAvailabilitySlot[] = [];
+
+  for (const rawSlot of value.slots) {
+    if (!isPlainRecord(rawSlot) || !Object.keys(rawSlot).every((key) => availabilitySlotKeys.has(key))) {
+      return { ok: false, reason: 'invalid_availability_slot_object' };
+    }
+    if (!isCanonicalUtcIsoTimestamp(rawSlot.start) || !isCanonicalUtcIsoTimestamp(rawSlot.end)) {
+      return { ok: false, reason: 'invalid_availability_slot_timestamp' };
+    }
+    const slotStartMs = Date.parse(rawSlot.start);
+    const slotEndMs = Date.parse(rawSlot.end);
+    if (slotStartMs < rangeStartMs || slotEndMs > rangeEndMs) {
+      return { ok: false, reason: 'availability_slot_out_of_range' };
+    }
+    if (slotEndMs <= slotStartMs || slotEndMs - slotStartMs < minDurationMs) {
+      return { ok: false, reason: 'availability_slot_below_minimum_minutes' };
+    }
+    if (prevEndMs !== null && slotStartMs < prevEndMs) {
+      return { ok: false, reason: 'availability_slots_unsorted_or_overlapping' };
+    }
+    prevEndMs = slotEndMs;
+    validatedSlots.push(Object.freeze({ start: rawSlot.start, end: rawSlot.end }));
+  }
+
+  return {
+    ok: true,
+    value: Object.freeze({
+      timeZone: value.timeZone,
+      start: value.start,
+      end: value.end,
+      minimumMinutes: value.minimumMinutes,
+      slots: Object.freeze(validatedSlots),
+    }),
+  };
+}
+
+export function isValidWindowsCalendarAvailability(value: unknown): value is WindowsCalendarAvailability {
+  return validateWindowsCalendarAvailability(value).ok;
+}
+
+/**
+ * Builds the wire `show-data` command (without `commandId`) for calendar free slots
+ * ONLY after the server populates `availability` from `calendar_find_free_slots`.
+ */
+export function buildCalendarFreeShowDataCommand(
+  period: WindowsCalendarFreePeriod,
+  availability: WindowsCalendarAvailability,
+  options?: { readonly target?: 'desktop' },
+): WindowsCalendarFreeShowDataCommandPlan | null {
+  if (!calendarFreePeriodSet.has(period)) return null;
+  if (options?.target !== undefined && options.target !== 'desktop') return null;
+  const checked = validateWindowsCalendarAvailability(availability);
+  if (!checked.ok) return null;
+  return Object.freeze({
+    operation: 'show-data',
+    ...(options?.target === 'desktop' ? { target: 'desktop' as const } : {}),
+    topic: 'calendar',
+    period,
+    filter: 'free',
+    availability: checked.value,
+  });
+}
+
+export type WindowsShowDataWireCommandValidation =
+  | { readonly ok: true; readonly value: WindowsShowDataWireCommand }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Validates any wire `show-data` command (without `commandId`).
+ * Requires `availability` ONLY for `topic: 'calendar', filter: 'free', period: 'today' | 'tomorrow'`
+ * and strictly rejects `availability` on every other command.
+ */
+export function validateWindowsShowDataWireCommand(value: unknown): WindowsShowDataWireCommandValidation {
+  if (!isPlainRecord(value)) return { ok: false, reason: 'show_data_command_not_object' };
+  if (!Object.keys(value).every((key) => showDataWireKeys.has(key))) {
+    return { ok: false, reason: 'unexpected_show_data_command_key' };
+  }
+  if (value.operation !== 'show-data') return { ok: false, reason: 'invalid_show_data_operation' };
+  if (value.target !== undefined && value.target !== 'desktop') {
+    return { ok: false, reason: 'invalid_show_data_target' };
+  }
+  const target = value.target === 'desktop' ? ('desktop' as const) : undefined;
+
+  if (typeof value.topic !== 'string' || !showDataTopicSet.has(value.topic)) {
+    return { ok: false, reason: 'invalid_show_data_topic' };
+  }
+  const topic = value.topic as WindowsShowDataTopic;
+
+  if (topic === 'note') {
+    if (
+      value.availability !== undefined ||
+      value.period !== undefined ||
+      value.muscle !== undefined ||
+      value.scope !== undefined ||
+      value.filter !== undefined
+    ) {
+      return { ok: false, reason: 'unexpected_note_command_field' };
+    }
+    if (!isValidWindowsNotePath(value.notePath)) {
+      return { ok: false, reason: 'invalid_note_path' };
+    }
+    return {
+      ok: true,
+      value: Object.freeze({
+        operation: 'show-data',
+        ...(target ? { target } : {}),
+        topic: 'note',
+        notePath: value.notePath,
+      }),
+    };
+  }
+
+  if (value.notePath !== undefined) {
+    return { ok: false, reason: 'unexpected_note_path' };
+  }
+
+  const isCalendarFree = topic === 'calendar' && value.filter === 'free';
+  if (isCalendarFree) {
+    if (value.muscle !== undefined || value.scope !== undefined) {
+      return { ok: false, reason: 'unexpected_calendar_free_field' };
+    }
+    if (typeof value.period !== 'string' || !calendarFreePeriodSet.has(value.period)) {
+      return { ok: false, reason: 'invalid_calendar_free_period' };
+    }
+    const checkedAvailability = validateWindowsCalendarAvailability(value.availability);
+    if (!checkedAvailability.ok) {
+      return { ok: false, reason: checkedAvailability.reason };
+    }
+    return {
+      ok: true,
+      value: Object.freeze({
+        operation: 'show-data',
+        ...(target ? { target } : {}),
+        topic: 'calendar',
+        period: value.period as WindowsCalendarFreePeriod,
+        filter: 'free',
+        availability: checkedAvailability.value,
+      }),
+    };
+  }
+
+  // Strictly reject availability on every non-calendar-free command!
+  if (value.availability !== undefined) {
+    return { ok: false, reason: 'availability_not_allowed_on_command' };
+  }
+
+  const allowedPeriods = allowedPeriodsByTopic[topic];
+  let period: WindowsShowDataPeriod | undefined;
+  if (value.period !== undefined) {
+    if (typeof value.period !== 'string' || !allowedPeriods.has(value.period)) {
+      return { ok: false, reason: 'invalid_show_data_period' };
+    }
+    period = value.period as WindowsShowDataPeriod;
+  }
+
+  let scope: WindowsTaskScope | undefined;
+  if (value.scope !== undefined) {
+    if (topic !== 'tasks' || typeof value.scope !== 'string' || !taskScopeSet.has(value.scope)) {
+      return { ok: false, reason: 'invalid_show_data_scope' };
+    }
+    scope = value.scope as WindowsTaskScope;
+  }
+
+  let filter: WindowsTaskFilter | undefined;
+  if (value.filter !== undefined) {
+    if (topic !== 'tasks' || typeof value.filter !== 'string' || !taskFilterSet.has(value.filter)) {
+      return { ok: false, reason: 'invalid_show_data_filter' };
+    }
+    if (period !== undefined) {
+      return { ok: false, reason: 'tasks_period_and_overdue_conflict' };
+    }
+    filter = value.filter as WindowsTaskFilter;
+  }
+
+  let muscle: string | undefined;
+  if (value.muscle !== undefined) {
+    if (topic !== 'training' || !isValidWindowsMuscle(value.muscle)) {
+      return { ok: false, reason: 'invalid_show_data_muscle' };
+    }
+    muscle = value.muscle;
+  }
+
+  return {
+    ok: true,
+    value: Object.freeze({
+      operation: 'show-data',
+      ...(target ? { target } : {}),
+      topic,
+      ...(period ? { period } : {}),
+      ...(muscle ? { muscle } : {}),
+      ...(scope ? { scope } : {}),
+      ...(filter ? { filter } : {}),
+    }),
+  };
+}
+
+/**
+ * Validates that a `control` command plan (without `commandId`) carries only allowed control keys
+ * and never carries `availability` or `show-data` fields.
+ */
+export function validateWindowsControlCommandPlan(
+  value: unknown,
+): { readonly ok: true; readonly value: WindowsControlCommandPlan } | { readonly ok: false; readonly reason: string } {
+  if (!isPlainRecord(value)) return { ok: false, reason: 'control_command_not_object' };
+  if ('availability' in value) return { ok: false, reason: 'availability_not_allowed_on_command' };
+  if (!Object.keys(value).every((key) => controlWireKeys.has(key))) {
+    return { ok: false, reason: 'unexpected_control_command_key' };
+  }
+  if (value.operation !== 'control') return { ok: false, reason: 'invalid_control_operation' };
+  if (value.target !== undefined && value.target !== 'desktop') {
+    return { ok: false, reason: 'invalid_control_target' };
+  }
+  if (!isValidWindowsControlToken(value.revision) || !isValidWindowsControlToken(value.ref)) {
+    return { ok: false, reason: 'invalid_control_tokens' };
+  }
+  if (typeof value.action !== 'string' || !actionV2Set.has(value.action)) {
+    return { ok: false, reason: 'invalid_control_action' };
+  }
+  if (value.text !== undefined && !isValidWindowsDraftText(value.text)) {
+    return { ok: false, reason: 'invalid_control_text' };
+  }
+  if (value.match !== undefined && !isValidWindowsDraftText(value.match)) {
+    return { ok: false, reason: 'invalid_control_match' };
+  }
+  if (value.relativeRef !== undefined && !isValidWindowsControlToken(value.relativeRef)) {
+    return { ok: false, reason: 'invalid_control_relative_ref' };
+  }
+  return {
+    ok: true,
+    value: Object.freeze({
+      operation: 'control',
+      ...(value.target === 'desktop' ? { target: 'desktop' as const } : {}),
+      revision: value.revision,
+      ref: value.ref,
+      action: value.action as WindowsControlActionV2,
+      ...(typeof value.text === 'string' ? { text: value.text } : {}),
+      ...(typeof value.match === 'string' ? { match: value.match } : {}),
+      ...(typeof value.relativeRef === 'string' ? { relativeRef: value.relativeRef } : {}),
+    }),
   };
 }
 
@@ -498,7 +985,8 @@ function validateShowDataV2(
 
     let periods: readonly WindowsShowDataPeriod[] | undefined;
     if (rawItem.periods !== undefined) {
-      const checked = validateUniqueStringList<WindowsShowDataPeriod>(rawItem.periods, showDataPeriodSet);
+      const topicAllowedPeriods = allowedPeriodsByTopic[topic];
+      const checked = validateUniqueStringList<WindowsShowDataPeriod>(rawItem.periods, topicAllowedPeriods);
       if (!checked) return { ok: false, reason: 'invalid_show_data_periods' };
       periods = checked;
     }
