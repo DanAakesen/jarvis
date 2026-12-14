@@ -494,17 +494,29 @@ struct JarvisPanelBackground<S: Shape>: View {
         shape.fill(palette.surface)
             .overlay {
                 if showsGlow && design.gradient > 0 && design.glowStrength > 0 {
-                    GeometryReader { proxy in
-                        ZStack(alignment: .topLeading) {
-                            EllipticalGradient(colors: [design.glowColor.opacity(design.gradient * 0.16 * design.glowStrength), .clear],
-                                               center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
-                                .frame(width: 360, height: 144)
-                                .position(x: 0, y: 0)
-                            LinearGradient(colors: [design.glowColor, .clear], startPoint: .leading, endPoint: .trailing)
-                                .frame(width: min(120, proxy.size.width), height: 1)
-                                .opacity((0.25 + design.gradient * 0.6) * design.glowStrength)
-                                .offset(x: theme.radius.card)
-                        }
+                    Canvas { context, size in
+                        var glowContext = context
+                        glowContext.scaleBy(x: 1, y: 144.0 / 360.0)
+                        let glow = Gradient(colors: [
+                            design.glowColor.opacity(design.gradient * 0.16 * design.glowStrength),
+                            .clear
+                        ])
+                        glowContext.fill(
+                            Path(ellipseIn: CGRect(x: -180, y: -180, width: 360, height: 360)),
+                            with: .radialGradient(glow, center: .zero, startRadius: 0, endRadius: 180)
+                        )
+                        let lineWidth = min(120, size.width)
+                        let lineStart = theme.radius.card
+                        let line = Gradient(colors: [design.glowColor, .clear])
+                        context.opacity = (0.25 + design.gradient * 0.6) * design.glowStrength
+                        context.fill(
+                            Path(CGRect(x: lineStart, y: 0, width: lineWidth, height: 1)),
+                            with: .linearGradient(
+                                line,
+                                startPoint: CGPoint(x: lineStart, y: 0),
+                                endPoint: CGPoint(x: lineStart + lineWidth, y: 0)
+                            )
+                        )
                     }
                     .clipShape(shape)
                     .allowsHitTesting(false)
