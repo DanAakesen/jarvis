@@ -481,17 +481,15 @@ describe('Windows pane operations', () => {
     for (let i = 0; i < 6; i += 1) await Promise.resolve();
     expect(sent.map((f) => f.kind)).toEqual(['open']);
 
-    // Acknowledge open -> now inspect is sent (selectTab, runClause, done verification) -> completes.
+    // Acknowledge open -> now inspect is sent (selectTab reused by step 1, then done verification) -> completes.
     expect(channel.receipt('owner', sessionId, sent[0]!.id, tabId, true, { tabId })).toBe(true);
     await waitForSent(2);
     expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect']);
     const snap = { tabId, snapshotId: randomUUID(), title: 'Example', url: 'https://example.org/', elements: [] };
     expect(channel.receipt('owner', sessionId, sent[1]!.id, tabId, true, snap)).toBe(true);
     await waitForSent(3);
+    expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect', 'inspect']);
     expect(channel.receipt('owner', sessionId, sent[2]!.id, tabId, true, snap)).toBe(true);
-    await waitForSent(4);
-    expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect', 'inspect', 'inspect']);
-    expect(channel.receipt('owner', sessionId, sent[3]!.id, tabId, true, snap)).toBe(true);
     await expect(runPromise).resolves.toMatchObject({ status: 'completed', tabId });
   });
 
@@ -2711,5 +2709,219 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(chat.messages.filter(({ role }) => role === 'jarvis').map(({ text }) => text))
       .toEqual(['Opened YouTube.', 'PI answered.', 'PI answered.', 'PI answered.']);
     expect(JSON.stringify(chat.logs).toLowerCase()).not.toContain('youtube');
+  });
+
+  it('handles Test 58 natural browser open, spelled new-tab domain, PI new-tab fallback, single named click and single directional scroll', async () => {
+    // 1. Natural speech, hesitation filler, conversational acknowledgement, prefix newTab, and spelled public domain.
+    expect(webOpenRequest('Open the browser and uh go to YouTube')).toEqual({
+      name: 'YouTube', url: 'https://www.youtube.com/',
+    });
+    expect(webOpenRequest('Perfect. Now open a new tab and go to D R dot D K')).toEqual({
+      name: 'DR', url: 'https://www.dr.dk/', newTab: true,
+    });
+    expect(webOpenRequest('Open DR.dk in a new tab')).toEqual({
+      name: 'DR', url: 'https://www.dr.dk/', newTab: true,
+    });
+    expect(webOpenRequest('Åbn en ny fane og gå til D R punktum D K')).toEqual({
+      name: 'DR', url: 'https://www.dr.dk/', newTab: true,
+    });
+    for (const rejected of [
+      'Open the Chrome browser and go to YouTube',
+      'Open a new tab',
+      'Open report dot pdf',
+      'Open server dot local',
+      'Open G mail dot com',
+      'Open Dr. Smith',
+      'Open a new tab and go to D R dot D K in a new tab',
+      'Open 1 2 7 dot 0 dot 0 dot 1',
+    ]) {
+      expect(webOpenRequest(rejected), rejected).toBeUndefined();
+    }
+
+    // 2. Real Chat fast path: "Open the browser and uh go to YouTube" -> 1 open + 1 inspect, no PI fallback.
+    const chat = await windowsChatApp();
+    await chat.turn('Open the browser and uh go to YouTube');
+    expect(chat.order).toEqual(['decision', 'open', 'inspect']);
+    expect(chat.frames).toHaveLength(2);
+    expect(chat.frames[0]).toMatchObject({ kind: 'open', url: 'https://www.youtube.com/', create: false });
+    expect(chat.messages.at(-1)?.text).toBe('Opened YouTube.');
+
+    // 3. Real Chat fast path while sharing a tab: "Perfect. Now open a new tab and go to D R dot D K" opens a fresh unshared tab.
+    const sharedTabId = 'web-' + randomUUID();
+    const sharedGrant = randomUUID();
+    const drPanels: Array<{ grant: string | undefined; op: WindowsBrowserRequest }> = [];
+    const drDecide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
+    const drAgent = createBrowserAgent({ decide: drDecide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
+    const drTool = createBrowserAgentModule(drAgent).tools.find((t) => t.name === 'browser_do')!;
+    const drOrigin = { ownerId: config.auth.ownerObjectId, clientId: randomUUID(), surface: 'browser' as const, tabId: sharedTabId };
+    const drReq = {
+      principal: { objectId: config.auth.ownerObjectId },
+      server: {
+        ownerObjectId: config.auth.ownerObjectId,
+        workspaceCommands: {
+          requestWindowsBrowser: async (o: typeof drOrigin & { grant?: string }, op: WindowsBrowserRequest) => {
+            drPanels.push({ grant: o.grant, op });
+            if (op.kind === 'open') return { tabId: op.tabId };
+            return {
+              tabId: op.tabId, snapshotId: randomUUID(), title: 'DR', url: 'https://www.dr.dk/',
+              elements: [{ index: 0, role: 'link', name: 'Nyheder', value: '' }],
+            };
+          },
+          execute: async () => undefined,
+        },
+        jarvisTools: { get: vi.fn() },
+        settingsStore: undefined,
+      },
+      sharedScreenContext: { screenDescription: 'YouTube', windowsTab: { id: sharedTabId, grant: sharedGrant } },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+    // PI fallback (non-fast-path) on "Open DR.dk in a new tab" completes with 1 open + 1 inspect, never opened_unverified.
+    const drFallback = await windowsTurn.run(drOrigin, () =>
+      drTool.execute({ goal: 'Open DR.dk in a new tab', url: 'https://www.dr.dk/', newTab: true }, drReq, new AbortController().signal));
+    expect(drFallback).toMatchObject({ status: 'completed', acted: false, navigated: true, steps: 1 });
+    expect(drPanels.map(({ op }) => op.kind)).toEqual(['open', 'inspect']);
+    expect(drPanels[0]!.op).toMatchObject({ kind: 'open', url: 'https://www.dr.dk/', create: true });
+    expect(drPanels[0]!.op.tabId).not.toBe(sharedTabId);
+    expect(drPanels[0]!.grant).toBeUndefined();
+    expect(drPanels[1]!.grant).toBeUndefined();
+    expect(drDecide).not.toHaveBeenCalled();
+
+    // 4. Single named button click ("Tillad alle") on a shared tab: verifies dismissal in 1 step, no step-2 failure or duplicate click.
+    const cookieTabId = 'web-' + randomUUID();
+    const cookieGrant = randomUUID();
+    const cookieOrigin = { ownerId: config.auth.ownerObjectId, clientId: randomUUID(), surface: 'browser' as const, tabId: cookieTabId };
+    let bannerDismissed = false;
+    let cookieDismissesOnClick = true;
+    const cookieOps: WindowsBrowserRequest[] = [];
+    const cookieReq = (withGrant = true) => ({
+      principal: { objectId: config.auth.ownerObjectId },
+      server: {
+        ownerObjectId: config.auth.ownerObjectId,
+        workspaceCommands: {
+          requestWindowsBrowser: async (o: typeof cookieOrigin & { grant?: string }, op: WindowsBrowserRequest) => {
+            if (!withGrant && o.grant) throw new Error('unexpected grant');
+            cookieOps.push(op);
+            if (op.kind === 'act') {
+              if (cookieDismissesOnClick) bannerDismissed = true;
+              return { acted: true, action: op.input.action };
+            }
+            return {
+              tabId: cookieTabId,
+              snapshotId: randomUUID(),
+              title: 'DR',
+              url: 'https://www.dr.dk/',
+              elements: bannerDismissed
+                ? [{ index: 0, role: 'link', name: 'Nyheder', value: '' }]
+                : [{ index: 0, role: 'button', name: 'Tillad alle', value: '' }, { index: 1, role: 'link', name: 'Nyheder', value: '' }],
+            };
+          },
+          execute: async () => undefined,
+        },
+        jarvisTools: { get: vi.fn() },
+        settingsStore: undefined,
+      },
+      ...(withGrant ? {
+        requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: cookieTabId, grant: cookieGrant } },
+      } : {}),
+      log: { info: vi.fn(), warn: vi.fn() },
+    }) as unknown as FastifyRequest;
+
+    // 4a. Dismissed cleanly after 1 act + post-action inspect: zero step-2 Jev call even if step-2 would return low confidence.
+    let cookieStep = 0;
+    const clickAgent = createBrowserAgent(
+      { decide: async () => (cookieStep += 1) === 1 ? { operation: 'click', targetIndex: 0, confidence: 0.95 } : null },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+    );
+    const clickOk = await windowsTurn.run(cookieOrigin, () =>
+      clickAgent.runSharedTask({ goal: 'Click Tillad alle', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
+    expect(clickOk).toMatchObject({ status: 'completed', acted: true, steps: 1 });
+    expect(cookieOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(cookieStep).toBe(1);
+
+    // 4b. Unchanged control + step-2 low confidence -> honest unverified, acted: true, 1 click only (no duplicate click or tool error).
+    bannerDismissed = false;
+    cookieDismissesOnClick = false;
+    cookieOps.length = 0;
+    cookieStep = 0;
+    const clickUnchanged = await windowsTurn.run(cookieOrigin, () =>
+      clickAgent.runSharedTask({ goal: 'Tillad alle', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
+    expect(clickUnchanged).toMatchObject({ status: 'unverified', verification: 'unavailable', acted: true });
+    expect(cookieOps.filter((op) => op.kind === 'act')).toHaveLength(1);
+    expect(cookieOps.filter((op) => op.kind === 'inspect')).toHaveLength(2);
+
+    // 4c. Unshared tab still refuses button clicks.
+    const unsharedTool = createBrowserAgentModule(clickAgent).tools.find((t) => t.name === 'browser_do')!;
+    cookieOps.length = 0;
+    cookieStep = 0;
+    await expect(windowsTurn.run(cookieOrigin, () =>
+      unsharedTool.execute({ goal: 'Click Tillad alle' }, cookieReq(false), new AbortController().signal)))
+      .rejects.toThrow(/not shared/iu);
+    expect(cookieOps.filter((op) => op.kind === 'act')).toHaveLength(0);
+
+    // 5. Single directional scroll ("Scroll down on the page" / "Rul ned") on a shared tab.
+    const runScrollCase = async (mode: 'moved' | 'boundary' | 'no_telemetry' | 'revoked') => {
+      const sTab = 'web-' + randomUUID();
+      const sGrant = randomUUID();
+      const sOrigin = { ownerId: config.auth.ownerObjectId, clientId: randomUUID(), surface: 'browser' as const, tabId: sTab };
+      const sOps: WindowsBrowserRequest[] = [];
+      let scrolled = false;
+      const sReq = {
+        principal: { objectId: config.auth.ownerObjectId },
+        server: {
+          ownerObjectId: config.auth.ownerObjectId,
+          workspaceCommands: {
+            requestWindowsBrowser: async (_o: unknown, op: WindowsBrowserRequest) => {
+              sOps.push(op);
+              if (mode === 'revoked') throw new ToolRefusal('The shared tab permission was revoked.');
+              if (op.kind === 'act') {
+                scrolled = true;
+                return mode === 'moved'
+                  ? { acted: true, action: 'scroll', beforeScrollY: 0, afterScrollY: 640, maxScrollY: 2000, scrolled: true }
+                  : mode === 'boundary'
+                    ? { acted: true, action: 'scroll', beforeScrollY: 2000, afterScrollY: 2000, maxScrollY: 2000, scrolled: false }
+                    : { acted: true, action: 'scroll' };
+              }
+              return {
+                tabId: sTab, snapshotId: randomUUID(), title: 'DR', url: 'https://www.dr.dk/',
+                ...(mode === 'moved' ? { scrollY: scrolled ? 640 : 0, maxScrollY: 2000, viewportHeight: 800 } : {}),
+                ...(mode === 'boundary' ? { scrollY: 2000, maxScrollY: 2000, viewportHeight: 800 } : {}),
+                elements: [{ index: 0, role: 'link', name: 'Nyheder', value: '' }],
+              };
+            },
+            execute: async () => undefined,
+          },
+          jarvisTools: { get: vi.fn() },
+          settingsStore: undefined,
+        },
+        requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: sTab, grant: sGrant } },
+        log: { info: vi.fn(), warn: vi.fn() },
+      } as unknown as FastifyRequest;
+      const scrollAgent = createBrowserAgent(
+        { decide: async () => ({ operation: 'scroll_down', confidence: 0.95 }) },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+      );
+      const run = () => windowsTurn.run(sOrigin, () =>
+        scrollAgent.runSharedTask({ goal: mode === 'boundary' ? 'Rul ned på siden' : 'Scroll down on the page', screenDescription: 'DR' }, sReq, new AbortController().signal));
+      return { run, sOps };
+    };
+
+    const moved = await runScrollCase('moved');
+    await expect(moved.run()).resolves.toMatchObject({ status: 'completed', acted: true, steps: 1 });
+    expect(moved.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(moved.sOps[1]).toMatchObject({ kind: 'act', input: { action: 'scroll', direction: 'down' } });
+
+    const boundary = await runScrollCase('boundary');
+    await expect(boundary.run()).resolves.toMatchObject({ status: 'not_completed', acted: true, steps: 1 });
+    expect(boundary.sOps.filter((op) => op.kind === 'act')).toHaveLength(1);
+
+    const noTelemetry = await runScrollCase('no_telemetry');
+    await expect(noTelemetry.run()).resolves.toMatchObject({ status: 'unverified', acted: true, steps: 1 });
+    expect(noTelemetry.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+
+    const revoked = await runScrollCase('revoked');
+    await expect(revoked.run()).rejects.toThrow(/revoked/iu);
+    expect(revoked.sOps.filter((op) => op.kind === 'act')).toHaveLength(0);
   });
 });

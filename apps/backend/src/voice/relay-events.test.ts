@@ -917,6 +917,96 @@ describe('GPT-Live authoritative client events', () => {
       expect(frames.filter(({ kind }) => kind === 'open')).toHaveLength(1);
     }, 20_000);
 
+    it('handles Test 58 spoken browser open, spelled new-tab domain, and shared-tab scroll on the real Voice path (#2553)', async () => {
+      const inputs: ConversationAgentInput[] = [];
+      let scrolled = false;
+      const browserAgent = createBrowserAgent(
+        { decide: async () => ({ operation: 'scroll_down', confidence: 0.95 }) },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' as const }) },
+      );
+      const relay = await startRelay(storeFor('72058'), {
+        async *stream(input) { inputs.push(input); yield 'PI answered.'; },
+      }, undefined, {
+        reflexClassifier: {
+          classify: async (_text, targets) => ({
+            addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+            target: targets.find(({ choice }) => choice === 'open_web_address')
+              ?? targets.find(({ tool }) => tool.name === 'browser_do')
+              ?? null,
+          }),
+        },
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        modules: [createBrowserAgentModule(browserAgent)],
+      });
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      const lease = crypto.randomUUID(), tabId = 'web-' + crypto.randomUUID(), grant = crypto.randomUUID();
+      const connection: { sessionId: string } = relay.broker.connect(relay.owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, data.command.commandId, true));
+        }
+        return true;
+      }, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Start' }], contextPanelOpen: false,
+      }, lease);
+      const frames: WindowsBrowserFrame[] = [];
+      const tabUrls = new Map<string, string>([[tabId, 'https://www.youtube.com/']]);
+      relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        frames.push(frame);
+        if (frame.kind === 'open') tabUrls.set(frame.tabId, frame.url);
+        if (frame.kind === 'act') scrolled = true;
+        setImmediate(() => relay.broker.windowsBrowser.receipt(
+          relay.owner, connection.sessionId, frame.id, frame.tabId, true,
+          frame.kind === 'open'
+            ? { tabId: frame.tabId }
+            : frame.kind === 'act'
+              ? { acted: true, action: 'scroll', beforeScrollY: 0, afterScrollY: 640, scrolled: true }
+              : {
+                tabId: frame.tabId, snapshotId: crypto.randomUUID(), title: 'Page',
+                url: tabUrls.get(frame.tabId) ?? 'https://www.youtube.com/',
+                scrollY: scrolled ? 640 : 0, maxScrollY: 2000, viewportHeight: 800,
+                elements: [{ index: 0, role: 'link', name: 'Home', value: '' }],
+              },
+        ));
+        return true;
+      });
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId },
+        windowsTabGrant: grant,
+      }));
+
+      // 1. "Open the browser and uh go to YouTube" -> fast path opens YouTube in the active tab with 1 open + 1 inspect.
+      say(relay, 't58-yt', 'Open the browser and uh go to YouTube', 0, 120);
+      delegate(relay, 'del-t58-yt', 120);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-yt'), 'YouTube voice open');
+      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-yt')?.content).toContain('Opened YouTube.');
+      expect(frames.map(f => f.kind)).toEqual(['open', 'inspect']);
+      expect(frames[0]).toMatchObject({ kind: 'open', tabId, url: 'https://www.youtube.com/', create: false });
+
+      // 2. "Perfect. Now open a new tab and go to D R dot D K" -> fresh unshared tab (create: true), no duplicate tab.
+      const beforeDr = frames.length;
+      say(relay, 't58-dr', 'Perfect. Now open a new tab and go to D R dot D K', 300, 450);
+      delegate(relay, 'del-t58-dr', 450);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-dr'), 'DR new tab voice open');
+      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-dr')?.content).toContain('Opened DR in a new tab.');
+      const drFrames = frames.slice(beforeDr);
+      expect(drFrames.map(f => f.kind)).toEqual(['open', 'inspect']);
+      expect(drFrames[0]).toMatchObject({ kind: 'open', url: 'https://www.dr.dk/', create: true });
+      expect(drFrames[0]!.tabId).not.toBe(tabId);
+
+      // 3. "Scroll down on the page" on the still-shared tab -> 1 scroll act + 2 inspects, zero redundant re-share.
+      const beforeScroll = frames.length;
+      say(relay, 't58-scroll', 'Scroll down on the page', 600, 720);
+      delegate(relay, 'del-t58-scroll', 720);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-scroll'), 'shared-tab voice scroll');
+      const scrollFrames = frames.slice(beforeScroll);
+      expect(scrollFrames.map(f => f.kind)).toEqual(['inspect', 'act', 'inspect']);
+      expect(scrollFrames[1]).toMatchObject({ kind: 'act', tabId, input: { action: 'scroll', direction: 'down' } });
+      expect(inputs).toHaveLength(1);
+    }, 20_000);
+
     it('takes the Windows context handshake, and later shares, switches and unshares, only from the next utterance (#2553)', async () => {
       let count = 0;
       const store = {

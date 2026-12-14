@@ -216,4 +216,45 @@ describe('navigation-only goal allowlist, URL matching, and interstitial detecti
       elements: [{ index: 0, role: 'heading', name: '404 Page Not Found', value: '' }],
     })).toBe('error');
   });
+
+  it('allows Jev page-level scroll_down with target_scroll "none" at high confidence without lowering the confidence threshold', async () => {
+    const scrollSnapshot = {
+      ...snapshot,
+      elements: [{ index: 0, role: 'link', name: 'Nyheder', value: '' }],
+    };
+    const resolveTarget = async () => ({
+      provider: 'jev' as const,
+      endpoint: 'https://jev.example.test/v1/decide',
+      model: 'jev-test',
+      token: 'fake-token',
+    });
+    const makeFetcher = (confidence: number): typeof fetch => (async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { questions: Record<string, { criteria: Record<string, string> }> };
+      expect(body.questions.target_scroll?.criteria).toHaveProperty('none');
+      return new Response(JSON.stringify({
+        answers: {
+          operation: { type: 'choice', choice: 'scroll_down', confidence },
+          target_scroll: { type: 'choice', choice: 'none', confidence },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch;
+
+    const high = createJevBrowserPlanner(resolveTarget, makeFetcher(0.92));
+    const highDecision = await high.decide({
+      goal: 'Scroll down on the page',
+      snapshot: scrollSnapshot,
+      previousActions: [],
+      step: 1,
+    }, live());
+    expect(highDecision).toEqual({ operation: 'scroll_down', confidence: 0.92 });
+
+    const low = createJevBrowserPlanner(resolveTarget, makeFetcher(0.75));
+    const lowDecision = await low.decide({
+      goal: 'Scroll down on the page',
+      snapshot: scrollSnapshot,
+      previousActions: [],
+      step: 1,
+    }, live());
+    expect(lowDecision).toEqual({ operation: 'scroll_down', confidence: 0.75 });
+  });
 });

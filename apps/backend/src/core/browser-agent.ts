@@ -1,5 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import {
+  explicitNavigationAddress,
+  isNavigationOnlyGoal,
+  webOpenRequest,
+} from './web-destinations.js';
+
+export { explicitNavigationAddress, isNavigationOnlyGoal };
 import { pcNotOpen } from './desktop-pc.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
@@ -76,6 +83,16 @@ export interface BrowserSnapshot {
   readonly title: string;
   readonly url: string;
   readonly elements: readonly BrowserElement[];
+  readonly scrollY?: number;
+  readonly maxScrollY?: number;
+  readonly viewportHeight?: number;
+}
+
+export interface BrowserActReceipt {
+  readonly beforeScrollY?: number;
+  readonly afterScrollY?: number;
+  readonly maxScrollY?: number;
+  readonly scrolled?: boolean;
 }
 
 export type BrowserOperation =
@@ -149,7 +166,7 @@ export interface BrowserExecutor {
   openUrl(url: string, signal: AbortSignal): Promise<void>;
   listTabs(signal: AbortSignal): Promise<readonly BrowserTab[]>;
   snapshot(tabId: string, signal: AbortSignal): Promise<BrowserSnapshot>;
-  act(input: BrowserActionInput, signal: AbortSignal): Promise<void>;
+  act(input: BrowserActionInput, signal: AbortSignal): Promise<BrowserActReceipt | void>;
 }
 
 export type BrowserActionInput =
@@ -176,7 +193,7 @@ export type BrowserActionInput =
   | {
     readonly tabId: string;
     readonly snapshotId: string;
-    readonly elementIndex: number;
+    readonly elementIndex?: number;
     readonly action: 'scroll';
     readonly direction: 'up' | 'down';
   }
@@ -229,7 +246,9 @@ export interface BrowserClauseResult {
   readonly operation: BrowserOperation;
   readonly target?: string;
   readonly completed: boolean;
+  readonly outcome?: 'completed' | 'not_completed' | 'unverified';
   readonly verification?: 'verified' | 'not_complete' | 'unavailable';
+  readonly observed?: BrowserObservedPage;
   readonly detail: string;
 }
 
@@ -256,7 +275,7 @@ export interface BrowserTaskResult {
 
 export function isOpenedUnverifiedBrowserResult(value: unknown): boolean {
   return isRecord(value) && value.status === 'unverified' &&
-    (value.verification === 'unavailable' || value.navigated === true);
+    (value.navigated === true || (value.acted !== true && value.verification === 'unavailable'));
 }
 
 export interface BrowserAgent {
@@ -610,8 +629,8 @@ function createJevQuestions(
         select: internalBrowser && !internalBrowser.shared
           ? 'Unavailable in an unshared internal browser tab.'
           : 'Choose a quoted option in a matching observed control.',
-        scroll_up: 'Scroll upward on a matching observed element.',
-        scroll_down: 'Scroll downward on a matching observed element.',
+        scroll_up: 'Scroll upward on the page or a matching observed element.',
+        scroll_down: 'Scroll downward on the page or a matching observed element.',
         wait: 'Wait briefly for a page change.',
         done: 'The requested goal appears complete.',
         blocked: 'The goal is unsafe, ambiguous, or cannot be performed.',
@@ -620,7 +639,7 @@ function createJevQuestions(
     target_click: { type: 'choice', instructions: 'Choose the observed target for click, or none.', criteria: elementChoices },
     target_type: { type: 'choice', instructions: 'Choose the observed target for type, or none.', criteria: elementChoices },
     target_select: { type: 'choice', instructions: 'Choose the observed target for select, or none.', criteria: elementChoices },
-    target_scroll: { type: 'choice', instructions: 'Choose the observed target for scroll, or none.', criteria: elementChoices },
+    target_scroll: { type: 'choice', instructions: 'Choose a specific observed element to scroll, or none to scroll the page itself.', criteria: elementChoices },
     target_wait: { type: 'choice', instructions: 'Choose an observed target for wait, or none.', criteria: elementChoices },
     selection_value: { type: 'choice', instructions: 'Choose the exact quoted user-provided value to select, or none.', criteria: selectionChoices },
     key_sequence: {
@@ -1033,13 +1052,40 @@ export function createFoundryBrowserTextModel(
   };
 }
 
+function validOptionalScrollMetric(value: unknown): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 10_000_000);
+}
+
 function validateSnapshot(value: unknown, tabId: string): value is BrowserSnapshot {
   return isRecord(value) && value.tabId === tabId &&
     typeof value.snapshotId === 'string' && typeof value.title === 'string' &&
     typeof value.url === 'string' && Array.isArray(value.elements) && value.elements.length <= 100 &&
+    validOptionalScrollMetric(value.scrollY) &&
+    validOptionalScrollMetric(value.maxScrollY) &&
+    validOptionalScrollMetric(value.viewportHeight) &&
     value.elements.every((element, index) => isRecord(element) &&
       element.index === index && typeof element.role === 'string' &&
       typeof element.name === 'string' && typeof element.value === 'string');
+}
+
+function parseScrollReceipt(value: unknown): BrowserActReceipt | undefined {
+  if (!isRecord(value)) return undefined;
+  const beforeScrollY = typeof value.beforeScrollY === 'number' && Number.isFinite(value.beforeScrollY) && value.beforeScrollY >= 0
+    ? value.beforeScrollY : undefined;
+  const afterScrollY = typeof value.afterScrollY === 'number' && Number.isFinite(value.afterScrollY) && value.afterScrollY >= 0
+    ? value.afterScrollY : undefined;
+  const maxScrollY = typeof value.maxScrollY === 'number' && Number.isFinite(value.maxScrollY) && value.maxScrollY >= 0
+    ? value.maxScrollY : undefined;
+  const scrolled = typeof value.scrolled === 'boolean' ? value.scrolled : undefined;
+  if (beforeScrollY === undefined && afterScrollY === undefined && maxScrollY === undefined && scrolled === undefined) {
+    return undefined;
+  }
+  return {
+    ...(beforeScrollY === undefined ? {} : { beforeScrollY }),
+    ...(afterScrollY === undefined ? {} : { afterScrollY }),
+    ...(maxScrollY === undefined ? {} : { maxScrollY }),
+    ...(scrolled === undefined ? {} : { scrolled }),
+  };
 }
 
 function validateTabs(value: unknown): value is { tabs: BrowserTab[]; nextOffset: number | null } {
@@ -1066,6 +1112,8 @@ type BrowserRunPhase = 'starting' | 'opening' | 'listing_tabs' | 'reading' | 'de
 interface BrowserRunProgress {
   navigatedUrl?: string;
   initialSnapshot?: BrowserSnapshot;
+  nextSnapshot?: BrowserSnapshot;
+  singleClickedControl?: string;
   /** How long the internal browser took to acknowledge the open, and then to return the first read, in milliseconds. */
   openMs?: number;
   readMs?: number;
@@ -1073,71 +1121,106 @@ interface BrowserRunProgress {
   inFlight?: 'open' | 'act' | undefined;
 }
 
-const navigationOnlyGoalPattern =
-  /^(?:(?:please|venligst)\s+)?(?:open|go\s+to|navigate\s+to|visit|load|åbn|gå\s+til|naviger\s+til|besøg|indlæs)\s+(\S+)(?:\s+(?:page|site|website|webpage|side|siden|hjemmeside|hjemmesiden))?$/iu;
-const domainHostnamePattern =
-  /^(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:[\p{L}]{2,24}|xn--[a-z0-9]{2,59})$/iu;
-const bareDomainTargetPattern =
-  /^((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:[\p{L}]{2,24}|xn--[a-z0-9]{2,59}))(?::\d{1,5})?(?:\/[^\s"'`“”<>?]*)?$/iu;
+const spokenHesitationPattern = /(?<![\p{L}\p{N}./-])(?:uh+|um+|erm|eh+|øh+|øhm)(?![\p{L}\p{N}./-])/giu;
+const spokenActionLeadPattern = new RegExp([
+  '^(?:(?:perfect|great|awesome|nice|good|thanks|thank\\s+you|alright|all\\s+right|cool|ok|okay|sure|tak|fint|super|perfekt|godt)[.!,]*\\s+)?',
+  '(?:(?:now|then|nu|så)[,]*\\s+)?',
+  '(?:(?:hey|hi|ok|okay)[,.]?\\s+)?(?:jarvis[,.]?\\s+)?(?:please\\s+)?',
+  '(?:(?:could|can|would|will)\\s+you\\s+(?:please\\s+)?|(?:kan|vil|gider|kunne)\\s+du\\s+(?:lige\\s+|venligst\\s+)?|venligst\\s+)?',
+].join(''), 'iu');
+const multiClauseSeparatorPattern = /(?:\s+(?:and|then|after|before|until|og|derefter|så|indtil)\s+|;)/iu;
 
-function isSingleUrlOrDomain(target: string): boolean {
-  if (/^https?:\/\//iu.test(target)) {
-    const valid = safeUrl(target);
-    if (!valid) return false;
-    try {
-      const host = new URL(valid).hostname;
-      return domainHostnamePattern.test(host);
-    } catch {
-      return false;
-    }
+const singleScrollPattern = new RegExp([
+  '^(?:(?:scroll|page)\\s+(?<dir>down|up)(?:\\s+(?:a\\s+(?:bit|little|little\\s+bit|notch)|further|more))?',
+  '(?:\\s+(?:on\\s+|in\\s+)?(?:the\\s+|this\\s+)?(?:page|screen|site|tab|browser|article|feed|list))?',
+  '(?:\\s+(?:for\\s+me|please|now))*|',
+  '(?:rul|scroll)\\s+(?<dirDa>ned|nedad|op|opad)(?:\\s+(?:lidt|mere|videre))?',
+  '(?:\\s+(?:på\\s+|i\\s+)?(?:siden|denne\\s+side|skærmen|fanen|browseren|artiklen|listen))?',
+  '(?:\\s+(?:for\\s+mig|venligst|tak|nu|lige))*)$',
+].join(''), 'iu');
+
+const singleNamedClickPattern = new RegExp([
+  '^(?:click(?:\\s+on)?|press(?:\\s+on)?|tap(?:\\s+on)?|hit|choose|select|accept|allow|agree(?:\\s+to)?|dismiss|close|',
+  'klik(?:\\s+på)?|tryk(?:\\s+på)?|vælg|accepter|tillad|godkend|afvis|luk)\\s+',
+  '(?:(?:the|den|det)\\s+)?',
+  '(?:(?:button|link|option|tab|checkbox|knap|knappen|linket)\\s+)?',
+  '(?:(?:called|labeled|labelled|named|som\\s+hedder|med\\s+teksten)\\s+)?',
+  '(?<target>.+?)',
+  '(?:\\s+(?:button|link|option|tab|checkbox|knap|knappen|linket))?',
+  '(?:\\s+(?:on\\s+(?:the\\s+|this\\s+)?page|in\\s+(?:the\\s+|this\\s+)?tab|på\\s+siden|i\\s+fanen))?',
+  '(?:\\s+(?:for\\s+me|for\\s+mig|please|venligst|now|nu|tak|lige))*$',
+].join(''), 'iu');
+
+function normalizeControlName(value: string): string {
+  return value.normalize('NFKC').toLowerCase()
+    .replace(/^["“”'‘’`]+|["“”'‘’`]+$/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function controlKey(element: Pick<BrowserElement, 'role' | 'name'>): string {
+  return `${element.role.toLowerCase()}\u0000${normalizeControlName(element.name)}`;
+}
+
+function sameControl(a: Pick<BrowserElement, 'role' | 'name'>, b: Pick<BrowserElement, 'role' | 'name'>): boolean {
+  return controlKey(a) === controlKey(b);
+}
+
+function elementsDiffer(before: readonly BrowserElement[], after: readonly BrowserElement[]): boolean {
+  if (before.length !== after.length) return true;
+  for (let i = 0; i < before.length; i += 1) {
+    const a = before[i]!;
+    const b = after[i]!;
+    if (a.role !== b.role || a.name !== b.name || a.value !== b.value) return true;
   }
-  if (target.includes('://') || target.includes('@')) return false;
-  const match = bareDomainTargetPattern.exec(target);
-  if (!match) return false;
-  return safeUrl(`https://${target}`) !== undefined;
+  return false;
 }
 
-/**
- * Strict allowlist for single-intent navigation goals: an English or Danish open/go-to/visit verb
- * followed by a single HTTP(S) URL or domain, optionally followed by one generic noun
- * (page/site/side/siden), and nothing after it. Anything else goes through the planner and verifier.
- */
-export function isNavigationOnlyGoal(goal: string): boolean {
-  return navigationOnlyTarget(goal) !== undefined;
-}
-
-/** The URL or domain a navigation-only goal names, as written. */
-function navigationOnlyTarget(goal: string): string | undefined {
+/** Recognizes a single directional scroll goal ("Scroll down on the page", "Rul op") with no second clause. */
+function singleDirectionalScrollGoal(goal: string): 'up' | 'down' | undefined {
   const trimmed = goal.trim();
-  if (!trimmed || trimmed.length > 160) return undefined;
-  if (trimmed.endsWith('?')) return undefined;
-  if (secretRequest(trimmed)) return undefined;
-  if (/["'`“”\r\n]/u.test(trimmed)) return undefined;
-  const withoutTerminalPunctuation = trimmed.replace(/(?<![.!])[.!]$/u, '');
-  const match = navigationOnlyGoalPattern.exec(withoutTerminalPunctuation);
-  const target = match?.[1]?.trim() ?? '';
-  return target && isSingleUrlOrDomain(target) ? target : undefined;
+  if (!trimmed || trimmed.length > 160 || /[\r\n]/u.test(trimmed)) return undefined;
+  const cleaned = trimmed
+    .replace(spokenHesitationPattern, ' ')
+    .replace(/\s+/gu, ' ')
+    .replace(spokenActionLeadPattern, '')
+    .replace(/(?<![.!?])[.!?]$/u, '')
+    .trim();
+  if (!cleaned || multiClauseSeparatorPattern.test(cleaned)) return undefined;
+  const match = singleScrollPattern.exec(cleaned);
+  if (!match?.groups) return undefined;
+  const dir = match.groups.dir?.toLowerCase();
+  if (dir === 'up' || dir === 'down') return dir;
+  const dirDa = match.groups.dirDa?.toLowerCase();
+  if (dirDa === 'op' || dirDa === 'opad') return 'up';
+  if (dirDa === 'ned' || dirDa === 'nedad') return 'down';
+  return undefined;
 }
 
-/**
- * The web address of a whole message that is only a navigation request (the same strict test as isNavigationOnlyGoal),
- * and only when it is written as a web address: with http:// or https://, or starting with www., and only when the
- * normalized `Open <url>` goal also passes isNavigationOnlyGoal (for example after percent-encoding or a trailing `?`).
- * A bare name such as youtube.com, report.pdf or Node.js is left out, because it cannot be told from a file name
- * without guessing; so is a message with more words, a question, a negation, a request to a named browser or a second
- * address.
- */
-export function explicitNavigationAddress(text: string): string | undefined {
-  const target = navigationOnlyTarget(text);
-  if (!target) return undefined;
-  let url: string | undefined;
-  if (/^https?:\/\//iu.test(target)) {
-    url = safeUrl(target);
-  } else if (/^www\./iu.test(target)) {
-    const candidate = safeUrl(`https://${target}`);
-    if (candidate && new URL(candidate).hostname.split('.').length >= 3) url = candidate;
-  }
-  return url && isNavigationOnlyGoal(`Open ${url}`) ? url : undefined;
+/** True when a single-clause click goal names the exact observed control being clicked (e.g. "Click Tillad alle"). */
+function matchesSingleNamedClickGoal(goal: string, target: Pick<BrowserElement, 'role' | 'name'>): boolean {
+  const trimmed = goal.trim();
+  if (!trimmed || trimmed.length > 200 || /[\r\n]/u.test(trimmed)) return false;
+  const cleaned = trimmed
+    .replace(spokenHesitationPattern, ' ')
+    .replace(/\s+/gu, ' ')
+    .replace(spokenActionLeadPattern, '')
+    .replace(/(?<![.!?])[.!?]$/u, '')
+    .trim();
+  if (!cleaned || multiClauseSeparatorPattern.test(cleaned)) return false;
+  const observed = normalizeControlName(target.name);
+  if (!observed) return false;
+  if (normalizeControlName(cleaned) === observed) return true;
+  const match = singleNamedClickPattern.exec(cleaned);
+  const requested = match?.groups?.target ? normalizeControlName(match.groups.target) : '';
+  return requested.length > 0 && requested === observed;
+}
+
+/** True when a goal is strictly navigation-only for the navigated URL (including trusted named sites and spelled domains). */
+function isNavigationOnlyForUrl(goal: string, navigatedUrl: string): boolean {
+  if (isNavigationOnlyGoal(goal)) return true;
+  const destination = webOpenRequest(goal);
+  return destination !== undefined && navigationMatchesSnapshot(destination.url, navigatedUrl);
 }
 
 function normalizeNavigationHost(hostname: string): string {
@@ -1325,6 +1408,7 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
             { outcomeUnknown: true },
           );
         }
+        return parseScrollReceipt(result);
       },
     };
   }
@@ -1372,6 +1456,7 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
           { outcomeUnknown: true },
         );
       }
+      return parseScrollReceipt(result);
     },
   };
 }
@@ -1694,7 +1779,11 @@ export function createBrowserAgent(
     if (!runtime) await reportClause(request, tab.id, step, 'observe', undefined, 'Reading the current page.', signal);
     try {
       if (runtime?.state) runtime.state.progress.phase = 'reading';
-      const snapshot = await executor.snapshot(tab.id, signal);
+      const reusedInitial = step === 1 ? runtime?.state?.progress.initialSnapshot : undefined;
+      if (reusedInitial && runtime?.state) delete runtime.state.progress.initialSnapshot;
+      const reusedNext = !reusedInitial ? runtime?.state?.progress.nextSnapshot : undefined;
+      if (reusedNext && runtime?.state) delete runtime.state.progress.nextSnapshot;
+      const snapshot = reusedInitial ?? reusedNext ?? await executor.snapshot(tab.id, signal);
       refuseGmailComputerAccess(snapshot.url, snapshot.title);
       if (runtime?.state) {
         runtime.state.lastSnapshot = snapshot;
@@ -1783,6 +1872,7 @@ export function createBrowserAgent(
       }
       const actionLabel = operationLabel(decision);
       let targetLabel: string | undefined;
+      let clickedTarget: BrowserElement | undefined;
       let action: BrowserActionInput;
       if (decision.operation === 'keys') {
         if (internalOrigin) {
@@ -1815,6 +1905,27 @@ export function createBrowserAgent(
           action: 'type_focused',
           text: decision.text,
         };
+      } else if (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') {
+        const direction = decision.operation === 'scroll_up' ? 'up' : 'down';
+        if (decision.targetIndex !== undefined) {
+          const target = snapshot.elements.find(({ index }) => index === decision.targetIndex);
+          if (!target) throw new ToolRefusal('The selected browser element is no longer in the current page snapshot.');
+          targetLabel = `${cleanDisplay(target.role)} "${cleanDisplay(target.name)}"`;
+          if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
+          action = { ...snapshotAction(snapshot, tab.id, target.index, 'scroll'), direction };
+        } else if (internalOrigin) {
+          targetLabel = 'page';
+          if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
+          action = { tabId: tab.id, snapshotId: snapshot.snapshotId, action: 'scroll', direction };
+        } else {
+          const fallback = snapshot.elements[0];
+          if (!fallback) {
+            throw new ToolRefusal('Jev did not select an observed browser element. Please clarify the goal.');
+          }
+          targetLabel = 'page';
+          if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
+          action = { ...snapshotAction(snapshot, tab.id, fallback.index, 'scroll'), direction };
+        }
       } else {
         if (decision.targetIndex === undefined) {
           throw new ToolRefusal('Jev did not select an observed browser element. Please clarify the goal.');
@@ -1848,17 +1959,26 @@ export function createBrowserAgent(
             throw new ToolRefusal('Jev did not select a quoted option. Please clarify the choice.');
           }
           action = { ...snapshotAction(snapshot, tab.id, target.index, 'select'), value: decision.selectionValue };
-        } else if (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') {
-          action = {
-            ...snapshotAction(snapshot, tab.id, target.index, 'scroll'),
-            direction: decision.operation === 'scroll_up' ? 'up' : 'down',
-          };
         } else if (decision.operation === 'wait') {
           action = { ...snapshotAction(snapshot, tab.id, target.index, 'wait'), waitMs: 250 };
         } else {
           if (internalOrigin && !internalOrigin.grant && target.role.toLowerCase() !== 'link') {
             throw new ToolRefusal('An unshared internal browser tab can only click links; buttons, checkboxes, radios and form controls require a shared tab. Ask Dan to share the tab or whether to use the external browser (Chrome).');
           }
+          if (runtime?.state?.progress.singleClickedControl === controlKey(target)) {
+            const detail = `Clicked ${targetLabel} once in ${browserTargetFor().phrase}, but the control remained unchanged on the page. I did not click it again.`;
+            return {
+              tabId: tab.id,
+              step,
+              operation: 'click',
+              target: targetLabel,
+              completed: true,
+              outcome: 'unverified',
+              observed: formatObservedSnapshot(snapshot),
+              detail,
+            };
+          }
+          clickedTarget = target;
           action = snapshotAction(snapshot, tab.id, target.index, 'click');
         }
       }
@@ -1867,12 +1987,88 @@ export function createBrowserAgent(
         runtime.state.progress.phase = 'acting';
         if (!signal.aborted) runtime.state.progress.inFlight = 'act';
       }
-      await executor.act(action, signal);
+      const actReceipt = await executor.act(action, signal);
       if (runtime?.state) {
         runtime.state.progress.inFlight = undefined;
         runtime.state.acted = true;
       }
       if (signal.aborted) throw signal.reason;
+      const surfacePhrase = browserTargetFor().phrase;
+      if (runtime?.state && !runtime.state.progress.navigatedUrl && runtime.previousActions.length === 0) {
+        if (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') {
+          const direction = decision.operation === 'scroll_up' ? 'up' : 'down';
+          if (singleDirectionalScrollGoal(input.goal) === direction) {
+            runtime.state.progress.phase = 'reading';
+            const postSnapshot = await executor.snapshot(tab.id, signal);
+            refuseGmailComputerAccess(postSnapshot.url, postSnapshot.title);
+            runtime.state.lastSnapshot = postSnapshot;
+            const observed = formatObservedSnapshot(postSnapshot);
+            const beforeY = actReceipt?.beforeScrollY ?? snapshot.scrollY;
+            const afterY = actReceipt?.afterScrollY ?? postSnapshot.scrollY;
+            const targetField = targetLabel ? { target: targetLabel } : {};
+            if (beforeY !== undefined && afterY !== undefined) {
+              const moved = direction === 'down' ? afterY > beforeY : afterY < beforeY;
+              return moved
+                ? {
+                  tabId: tab.id, step, operation: decision.operation, ...targetField,
+                  completed: true, outcome: 'completed', verification: 'verified', observed,
+                  detail: `Scrolled ${direction} in ${surfacePhrase} and verified the scroll position changed.`,
+                }
+                : {
+                  tabId: tab.id, step, operation: decision.operation, ...targetField,
+                  completed: true, outcome: 'not_completed', observed,
+                  detail: `Sent one scroll ${direction} command in ${surfacePhrase}, but the page scroll position did not move (it may already be at the ${direction === 'down' ? 'bottom' : 'top'} or inside a separate scrollable area). I did not scroll again.`,
+                };
+            }
+            if (actReceipt?.scrolled === true) {
+              return {
+                tabId: tab.id, step, operation: decision.operation, ...targetField,
+                completed: true, outcome: 'completed', verification: 'verified', observed,
+                detail: `Scrolled ${direction} in ${surfacePhrase} and the browser confirmed movement.`,
+              };
+            }
+            if (actReceipt?.scrolled === false) {
+              return {
+                tabId: tab.id, step, operation: decision.operation, ...targetField,
+                completed: true, outcome: 'not_completed', observed,
+                detail: `Sent one scroll ${direction} command in ${surfacePhrase}, but the page did not move (it may already be at the ${direction === 'down' ? 'bottom' : 'top'}). I did not scroll again.`,
+              };
+            }
+            if (postSnapshot.url !== snapshot.url || elementsDiffer(snapshot.elements, postSnapshot.elements)) {
+              return {
+                tabId: tab.id, step, operation: decision.operation, ...targetField,
+                completed: true, outcome: 'completed', verification: 'verified', observed,
+                detail: `Scrolled ${direction} in ${surfacePhrase} and verified the visible page content updated.`,
+              };
+            }
+            return {
+              tabId: tab.id, step, operation: decision.operation, ...targetField,
+              completed: true, outcome: 'unverified', observed,
+              detail: `Sent one scroll ${direction} command in ${surfacePhrase} and the browser confirmed it, but this client snapshot does not report scroll position so movement could not be independently verified. I did not scroll again.`,
+            };
+          }
+        } else if (decision.operation === 'click' && clickedTarget && matchesSingleNamedClickGoal(input.goal, clickedTarget)) {
+          runtime.state.progress.phase = 'reading';
+          const postSnapshot = await executor.snapshot(tab.id, signal);
+          refuseGmailComputerAccess(postSnapshot.url, postSnapshot.title);
+          runtime.state.lastSnapshot = postSnapshot;
+          const urlChanged = postSnapshot.url !== snapshot.url && detectBrowserInterstitial(postSnapshot) !== 'error';
+          const targetDismissed = postSnapshot.elements.length > 0 &&
+            !postSnapshot.elements.some((element) => sameControl(element, clickedTarget));
+          const targetStateChanged = postSnapshot.elements.some((element) =>
+            sameControl(element, clickedTarget) && element.value !== clickedTarget.value);
+          if (urlChanged || targetDismissed || targetStateChanged) {
+            return {
+              tabId: tab.id, step, operation: 'click', ...(targetLabel ? { target: targetLabel } : {}),
+              completed: true, outcome: 'completed', verification: 'verified',
+              observed: formatObservedSnapshot(postSnapshot),
+              detail: `Clicked ${targetLabel} in ${surfacePhrase} and verified the page updated.`,
+            };
+          }
+          runtime.state.progress.nextSnapshot = postSnapshot;
+          runtime.state.progress.singleClickedControl = controlKey(clickedTarget);
+        }
+      }
       if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action completed.', signal);
       return {
         tabId: tab.id,
@@ -2031,14 +2227,14 @@ export function createBrowserAgent(
           ...(progress.readMs === undefined ? {} : { readMs: Math.round(progress.readMs) }),
         }, 'browser_do.fast_open');
       }
-      if (progress.navigatedUrl && (windowsFastOpen || isNavigationOnlyGoal(input.goal))) {
+      if (progress.navigatedUrl && (windowsFastOpen || isNavigationOnlyForUrl(input.goal, progress.navigatedUrl))) {
         last = { browser: target.label, step: 1, action: 'observe', detail: `Reading the current page in ${target.phrase}.` };
         await publishProgress(request, viewId, last, deadline, created);
         progress.phase = 'reading';
         const snapshot = progress.initialSnapshot ?? await executor.snapshot(tab.id, deadline);
         refuseGmailComputerAccess(snapshot.url, snapshot.title);
         runState.lastSnapshot = snapshot;
-        if (isNavigationOnlyGoal(input.goal)
+        if (isNavigationOnlyForUrl(input.goal, progress.navigatedUrl)
             && snapshot.tabId === tab.id
             && snapshot.elements.length > 0
             && navigationMatchesSnapshot(progress.navigatedUrl, snapshot.url)
@@ -2166,6 +2362,28 @@ export function createBrowserAgent(
         }
         await publishProgress(request, viewId, { ...last, final: result.completed }, deadline, created);
         if (result.completed) {
+          if (result.outcome === 'not_completed' || result.outcome === 'unverified') {
+            return {
+              status: result.outcome,
+              acted: runState.acted,
+              browser: target.label,
+              tabId: tab.id,
+              steps: step,
+              ...(result.observed ? { observed: result.observed } : {}),
+              result: result.detail,
+            };
+          }
+          if (result.outcome === 'completed') {
+            return {
+              status: 'completed',
+              acted: runState.acted,
+              browser: target.label,
+              tabId: tab.id,
+              steps: step,
+              ...(result.observed ? { observed: result.observed } : {}),
+              result: result.detail,
+            };
+          }
           if (!runState.acted && !progress.navigatedUrl && runState.lastSnapshot) {
             const observed = formatObservedSnapshot(runState.lastSnapshot);
             return {
@@ -2243,7 +2461,7 @@ export function createBrowserAgent(
             : interstitial === 'error'
               ? `Reached an error page at ${displayUrl} in ${target.phrase} instead`
               : `Opened ${displayUrl} in ${target.phrase}`;
-        const rest = isNavigationOnlyGoal(input.goal) ? '' : ' The rest of the request was not done.';
+        const rest = isNavigationOnlyForUrl(input.goal, progress.navigatedUrl) ? '' : ' The rest of the request was not done.';
         const message = cleanObservedText(`${lead}, but the next step could not be decided, so completion was not checked; nothing was clicked or changed.${rest} Check the page before repeating.`, 490);
         request.log.warn({
           reason: 'decision_unavailable',
@@ -2262,6 +2480,27 @@ export function createBrowserAgent(
           browser: target.label,
           tabId: tab.id,
           steps: 1,
+          observed: formatObservedSnapshot(seen),
+          result: message,
+        };
+      }
+      if (progress.singleClickedControl && runState.acted && tab && seen &&
+          !signal.aborted && !deadline.aborted && progress.phase === 'deciding' && error instanceof BrowserDecisionUnavailable) {
+        const message = cleanObservedText(
+          `Clicked the requested control once in ${target.phrase}, but the next step could not be decided so completion could not be verified. I did not click it again. Check the page before repeating.`,
+          490,
+        );
+        last = { ...last, detail: message };
+        if (created.value) {
+          await publishProgress(request, viewId, { ...last, final: true }, AbortSignal.timeout(1_000), created).catch(() => {});
+        }
+        return {
+          status: 'unverified',
+          verification: 'unavailable',
+          acted: true,
+          browser: target.label,
+          tabId: tab.id,
+          steps: Math.max(1, previousActions.length),
           observed: formatObservedSnapshot(seen),
           result: message,
         };
