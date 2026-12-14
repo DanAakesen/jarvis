@@ -630,9 +630,10 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertTrue(state.shouldShowJumpToLatest)
 
         // Slow manual drag back to physical bottom (no coasting) clears arrow and resumes following.
+        // Settling at bottom after a manual drag returns true from .idle so the view aligns cleanly to bottom.
         state.scrollPhaseChanged(.dragging)
         XCTAssertFalse(state.viewportChanged(from: stillAway, to: restingBottom))
-        XCTAssertFalse(state.scrollPhaseChanged(.idle))
+        XCTAssertTrue(state.scrollPhaseChanged(.idle))
         XCTAssertTrue(state.isFollowing)
         XCTAssertFalse(state.shouldShowJumpToLatest)
         XCTAssertTrue(state.messageArrived())
