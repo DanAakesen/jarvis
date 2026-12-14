@@ -338,4 +338,184 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertEqual(midTargetPaging.nextCursor, "21")
         XCTAssertTrue(midTargetPaging.hasOlderMessages)
     }
+
+    @MainActor
+    func testWarmReplyTargetAndLoadOlderAreIsolatedInBothCompletionOrders() async throws {
+        // Warm timeline already holds rows 71...120 (nextCursor "71"), so warm openReplyTarget keeps isLoading == false.
+        let wideLatestPage = try makeHistoryPage(ids: (21...120).map(String.init), nextCursor: "21")
+        let oldestPage = try makeHistoryPage(ids: (1...20).map(String.init), nextCursor: nil)
+        let staleOlderPage = try makeHistoryPage(ids: (51...70).map(String.init), nextCursor: "51")
+
+        // Case 1: Warm openReplyTarget starts first; loadOlder tapped mid-flight is rejected, then succeeds immediately after.
+        do {
+            var coordinator = ChatHistoryLoadCoordinator()
+            var paging = ChatHistoryPagingState()
+            paging.replaceHistory(nextCursor: "71")
+            var topID = "71"
+            var prependAnchors: [String] = []
+
+            let generation = coordinator.beginPrimaryLoad()
+            XCTAssertTrue(coordinator.isPrimaryLoadActive)
+            XCTAssertNil(coordinator.beginOlderLoad(cursor: paging.nextCursor))
+            XCTAssertNil(coordinator.beginPassiveRefreshGeneration())
+
+            let outcome = try await ChatHistoryPagingState.loadReplyTarget(
+                targetMessageID: "30",
+                existingServerIDs: (71...120).map(String.init),
+                initialPaging: paging,
+                fetchPage: { _, _ in wideLatestPage },
+                applyPage: { page, _, _, updatedPaging in
+                    guard coordinator.isCurrentGeneration(generation) else { return false }
+                    paging = updatedPaging
+                    topID = page.messages.first?.id ?? topID
+                    return true
+                }
+            )
+            coordinator.endPrimaryLoad(generation)
+            XCTAssertEqual(outcome, .found)
+            XCTAssertFalse(coordinator.isPrimaryLoadActive)
+            XCTAssertEqual(paging.nextCursor, "21")
+            XCTAssertTrue(prependAnchors.isEmpty)
+
+            // Immediately after notification load finishes, user-scrolled loadOlder succeeds and preserves anchor "21".
+            let olderToken = try XCTUnwrap(coordinator.beginOlderLoad(cursor: paging.nextCursor))
+            XCTAssertTrue(coordinator.isLoadingOlder)
+            let anchorID = topID
+            XCTAssertTrue(coordinator.canApplyOlderLoad(olderToken))
+            paging.appendOlderPage(nextCursor: oldestPage.nextCursor)
+            topID = oldestPage.messages.first?.id ?? topID
+            if topID != anchorID { prependAnchors.append(anchorID) }
+            coordinator.endOlderLoad(olderToken)
+
+            XCTAssertFalse(coordinator.isLoadingOlder)
+            XCTAssertNil(paging.nextCursor)
+            XCTAssertEqual(prependAnchors, ["21"])
+        }
+
+        // Case 2A: loadOlder starts first, warm openReplyTarget supersedes it, and stale loadOlder finishes BEFORE openReplyTarget.
+        do {
+            var coordinator = ChatHistoryLoadCoordinator()
+            let initialGen = coordinator.beginPrimaryLoad()
+            coordinator.endPrimaryLoad(initialGen)
+
+            var paging = ChatHistoryPagingState()
+            paging.replaceHistory(nextCursor: "71")
+            var prependAnchors: [String] = []
+            var focusTargetID: String?
+
+            let staleToken = try XCTUnwrap(coordinator.beginOlderLoad(cursor: paging.nextCursor))
+            let replyGeneration = coordinator.beginPrimaryLoad()
+            XCTAssertFalse(coordinator.isLoadingOlder)
+
+            // Delayed/superseded loadOlder returns before openReplyTarget finishes: must not mutate cursor or emit anchor.
+            XCTAssertFalse(coordinator.canApplyOlderLoad(staleToken))
+            if coordinator.canApplyOlderLoad(staleToken) {
+                paging.appendOlderPage(nextCursor: staleOlderPage.nextCursor)
+                prependAnchors.append("71")
+            }
+            coordinator.endOlderLoad(staleToken)
+            XCTAssertTrue(coordinator.isPrimaryLoadActive)
+
+            let outcome = try await ChatHistoryPagingState.loadReplyTarget(
+                targetMessageID: "30",
+                existingServerIDs: (71...120).map(String.init),
+                initialPaging: paging,
+                fetchPage: { _, _ in wideLatestPage },
+                applyPage: { _, _, _, updatedPaging in
+                    guard coordinator.isCurrentGeneration(replyGeneration) else { return false }
+                    paging = updatedPaging
+                    return true
+                }
+            )
+            if outcome == .found, coordinator.isCurrentGeneration(replyGeneration) {
+                focusTargetID = "30"
+            }
+            coordinator.endPrimaryLoad(replyGeneration)
+
+            XCTAssertEqual(outcome, .found)
+            XCTAssertEqual(focusTargetID, "30")
+            XCTAssertEqual(paging.nextCursor, "21")
+            XCTAssertTrue(prependAnchors.isEmpty)
+        }
+
+        // Case 2B: loadOlder starts first, warm openReplyTarget finishes FIRST, a fresh post-notification loadOlder starts,
+        // and the delayed stale loadOlder completes AFTERWARDS: must not rewind nextCursor, emit anchor, or clear new busy state.
+        do {
+            var coordinator = ChatHistoryLoadCoordinator()
+            let initialGen = coordinator.beginPrimaryLoad()
+            coordinator.endPrimaryLoad(initialGen)
+
+            var paging = ChatHistoryPagingState()
+            paging.replaceHistory(nextCursor: "71")
+            var prependAnchors: [String] = []
+            var focusTargetID: String?
+
+            let staleToken = try XCTUnwrap(coordinator.beginOlderLoad(cursor: paging.nextCursor))
+            let replyGeneration = coordinator.beginPrimaryLoad()
+
+            let outcome = try await ChatHistoryPagingState.loadReplyTarget(
+                targetMessageID: "30",
+                existingServerIDs: (71...120).map(String.init),
+                initialPaging: paging,
+                fetchPage: { _, _ in wideLatestPage },
+                applyPage: { _, _, _, updatedPaging in
+                    guard coordinator.isCurrentGeneration(replyGeneration) else { return false }
+                    paging = updatedPaging
+                    return true
+                }
+            )
+            if outcome == .found, coordinator.isCurrentGeneration(replyGeneration) {
+                focusTargetID = "30"
+            }
+            coordinator.endPrimaryLoad(replyGeneration)
+            XCTAssertEqual(focusTargetID, "30")
+            XCTAssertEqual(paging.nextCursor, "21")
+
+            // User taps Load earlier messages immediately after openReplyTarget completes.
+            let freshToken = try XCTUnwrap(coordinator.beginOlderLoad(cursor: paging.nextCursor))
+            XCTAssertTrue(coordinator.isLoadingOlder)
+
+            // Late completion of staleToken must be completely ignored and must not clear freshToken.
+            XCTAssertFalse(coordinator.canApplyOlderLoad(staleToken))
+            if coordinator.canApplyOlderLoad(staleToken) {
+                paging.appendOlderPage(nextCursor: staleOlderPage.nextCursor)
+                prependAnchors.append("71")
+            }
+            coordinator.endOlderLoad(staleToken)
+            XCTAssertTrue(coordinator.isLoadingOlder)
+            XCTAssertEqual(coordinator.activeOlderLoad, freshToken)
+            XCTAssertEqual(paging.nextCursor, "21")
+            XCTAssertTrue(prependAnchors.isEmpty)
+
+            // Fresh post-notification loadOlder finishes cleanly and anchors the user to row "21".
+            XCTAssertTrue(coordinator.canApplyOlderLoad(freshToken))
+            paging.appendOlderPage(nextCursor: oldestPage.nextCursor)
+            prependAnchors.append("21")
+            coordinator.endOlderLoad(freshToken)
+            XCTAssertFalse(coordinator.isLoadingOlder)
+            XCTAssertNil(paging.nextCursor)
+            XCTAssertEqual(prependAnchors, ["21"])
+        }
+
+        // Case 3: Prior generation protection — a superseded primary load cannot release a newer primary load's active lock,
+        // and passive refreshes started before a primary load cannot apply afterwards.
+        do {
+            var coordinator = ChatHistoryLoadCoordinator()
+            let passiveBefore = try XCTUnwrap(coordinator.beginPassiveRefreshGeneration())
+            let firstPrimary = coordinator.beginPrimaryLoad()
+            let secondPrimary = coordinator.beginPrimaryLoad()
+
+            XCTAssertFalse(coordinator.isCurrentGeneration(firstPrimary))
+            XCTAssertFalse(coordinator.canApplyPassiveRefresh(generation: passiveBefore))
+            coordinator.endPrimaryLoad(firstPrimary)
+            XCTAssertTrue(coordinator.isPrimaryLoadActive)
+            XCTAssertEqual(coordinator.activePrimaryGeneration, secondPrimary)
+            XCTAssertNil(coordinator.beginOlderLoad(cursor: "21"))
+
+            coordinator.endPrimaryLoad(secondPrimary)
+            XCTAssertFalse(coordinator.isPrimaryLoadActive)
+            XCTAssertFalse(coordinator.canApplyPassiveRefresh(generation: passiveBefore))
+            XCTAssertNotNil(coordinator.beginOlderLoad(cursor: "21"))
+        }
+    }
 }

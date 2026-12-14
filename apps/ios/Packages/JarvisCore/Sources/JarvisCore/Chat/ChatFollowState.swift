@@ -41,17 +41,41 @@ public struct ChatFollowState: Equatable, Sendable {
         case scrollToOlder(FocusTarget)
     }
 
+    private enum OlderFocusProgress: Equatable, Sendable {
+        case none
+        case deferred(FocusTarget)
+        case scheduled(FocusTarget, appliedFirstPass: Bool)
+    }
+
     private enum Gesture: Equatable, Sendable { case none, touch, scroll }
 
     public private(set) var isFollowing = true
     public private(set) var hasNewMessages = false
     public private(set) var lastViewport: Viewport?
-    public private(set) var pendingOlderFocus: FocusTarget?
+    public private(set) var isSceneActive = true
+    public private(set) var isEnabled = true
+    private var followsCarPlayVoice = false
+    private var olderFocus = OlderFocusProgress.none
     private var gesture = Gesture.none
     private var isProgrammaticScroll = false
     private var selectedMessages: Set<String> = []
 
     public init() {}
+
+    /// Any older notification target that has not yet executed its first scroll pass (deferred while inactive,
+    /// or scheduled and still awaiting pass 0).
+    public var pendingOlderFocus: FocusTarget? {
+        switch olderFocus {
+        case .none:
+            return nil
+        case .deferred(let target):
+            return target
+        case .scheduled(let target, appliedFirstPass: false):
+            return target
+        case .scheduled(_, appliedFirstPass: true):
+            return nil
+        }
+    }
 
     public var shouldFollow: Bool {
         isFollowing && gesture == .none && selectedMessages.isEmpty
@@ -84,11 +108,11 @@ public struct ChatFollowState: Equatable, Sendable {
         case .tracking:
             isProgrammaticScroll = false
             gesture = .touch
-            pendingOlderFocus = nil
+            olderFocus = .none
         case .dragging:
             isProgrammaticScroll = false
             gesture = .scroll
-            pendingOlderFocus = nil
+            olderFocus = .none
         case .coasting:
             isProgrammaticScroll = false
             if gesture != .scroll { gesture = .none }
@@ -144,7 +168,7 @@ public struct ChatFollowState: Equatable, Sendable {
         gesture = .none
         isProgrammaticScroll = false
         hasNewMessages = false
-        pendingOlderFocus = nil
+        olderFocus = .none
         selectedMessages.removeAll()
     }
 
@@ -160,57 +184,143 @@ public struct ChatFollowState: Equatable, Sendable {
         selectedMessages.removeAll()
     }
 
-    /// Resolves a notification focus target against current scene activity and CarPlay ownership.
-    /// Older targets requested while inactive are queued once and superseded by any newer target,
-    /// manual scroll, jump/send/keyboard, prepend, or CarPlay activation.
+    /// Resolves a notification focus target against live scene activity, enabled state, and CarPlay ownership.
+    /// Older targets requested while inactive are deferred once; targets requested while active enter the
+    /// scheduled-unapplied state until pass 0 executes.
     @discardableResult
     public mutating func requestFocus(
         _ target: FocusTarget?,
         latestMessageID: String?,
         isSceneActive: Bool,
+        isEnabled: Bool = true,
         followsCarPlayVoice: Bool
     ) -> FocusAction {
-        guard !followsCarPlayVoice else {
-            pendingOlderFocus = nil
+        self.isSceneActive = isSceneActive
+        self.isEnabled = isEnabled
+        self.followsCarPlayVoice = followsCarPlayVoice
+        guard isEnabled, !followsCarPlayVoice else {
+            olderFocus = .none
             return .none
         }
         guard let target else {
-            pendingOlderFocus = nil
+            olderFocus = .none
             return .none
         }
         if target.messageID == latestMessageID {
-            pendingOlderFocus = nil
+            olderFocus = .none
             jumpedToLatest()
             return isSceneActive ? .followLatest : .none
         }
         notificationMessageOpened()
         if isSceneActive {
-            pendingOlderFocus = nil
+            olderFocus = .scheduled(target, appliedFirstPass: false)
             return .scrollToOlder(target)
         }
-        pendingOlderFocus = target
+        olderFocus = .deferred(target)
         return .none
     }
 
-    /// Consumes any deferred older notification focus exactly once when the scene becomes active,
-    /// never replaying it on subsequent background/foreground transitions.
+    /// Handles live scene transitions. Deactivating before pass 0 re-defers the unapplied older target;
+    /// deactivating after pass 0 ran clears it so future foregrounds never replay. Activating consumes any
+    /// deferred target once.
     @discardableResult
-    public mutating func sceneActivated(followsCarPlayVoice: Bool) -> FocusAction {
+    public mutating func scenePhaseChanged(
+        isActive: Bool,
+        isEnabled: Bool = true,
+        followsCarPlayVoice: Bool
+    ) -> FocusAction {
+        self.isSceneActive = isActive
+        self.isEnabled = isEnabled
+        self.followsCarPlayVoice = followsCarPlayVoice
+        guard isActive else {
+            switch olderFocus {
+            case .scheduled(let target, appliedFirstPass: false), .deferred(let target):
+                olderFocus = (isEnabled && !followsCarPlayVoice && !isFollowing && gesture == .none)
+                    ? .deferred(target)
+                    : .none
+            case .scheduled(_, appliedFirstPass: true), .none:
+                olderFocus = .none
+            }
+            return .none
+        }
+        guard isEnabled else {
+            olderFocus = .none
+            return .none
+        }
         if followsCarPlayVoice {
-            pendingOlderFocus = nil
+            olderFocus = .none
             return .followLatest
         }
-        if let target = pendingOlderFocus {
-            pendingOlderFocus = nil
+        if case .deferred(let target) = olderFocus {
+            olderFocus = .scheduled(target, appliedFirstPass: false)
             return .scrollToOlder(target)
         }
         return shouldFollow ? .followLatest : .none
     }
 
-    /// Re-queues an older focus if the scene turned inactive during a layout yield before the first scroll ran.
-    public mutating func deferOlderFocusIfUnapplied(_ target: FocusTarget, followsCarPlayVoice: Bool) {
-        guard !followsCarPlayVoice, !isFollowing, gesture == .none else { return }
-        pendingOlderFocus = target
+    /// Handles live `isEnabled` changes. Disabling cancels any pending or in-flight older focus; re-enabling
+    /// resets follow state cleanly without replaying an obsolete target.
+    @discardableResult
+    public mutating func enabledChanged(
+        isEnabled: Bool,
+        isSceneActive: Bool,
+        followsCarPlayVoice: Bool
+    ) -> FocusAction {
+        if !isEnabled {
+            self.isEnabled = false
+            self.isSceneActive = isSceneActive
+            self.followsCarPlayVoice = followsCarPlayVoice
+            olderFocus = .none
+            return .none
+        }
+        self = ChatFollowState()
+        self.isEnabled = true
+        self.isSceneActive = isSceneActive
+        self.followsCarPlayVoice = followsCarPlayVoice
+        return isSceneActive ? .followLatest : .none
+    }
+
+    /// Handles live CarPlay voice ownership changes. Entering CarPlay cancels any pending/in-flight older focus
+    /// and resumes following the latest row.
+    @discardableResult
+    public mutating func carPlayVoiceChanged(
+        isActive: Bool,
+        isSceneActive: Bool,
+        isEnabled: Bool
+    ) -> FocusAction {
+        self.followsCarPlayVoice = isActive
+        self.isSceneActive = isSceneActive
+        self.isEnabled = isEnabled
+        guard isActive else { return .none }
+        olderFocus = .none
+        jumpedToLatest()
+        return (isEnabled && isSceneActive) ? .followLatest : .none
+    }
+
+    /// Validates an in-flight older focus scroll pass against live state immediately before scrolling.
+    /// Rejects stale, superseded, disabled, inactive, CarPlay, or user-interrupted tasks and records that
+    /// pass 0 has executed so future foreground transitions cannot replay it.
+    public mutating func beginOlderFocusPass(for target: FocusTarget) -> Bool {
+        guard isSceneActive, isEnabled, !followsCarPlayVoice, !isFollowing, gesture == .none else {
+            return false
+        }
+        guard case .scheduled(let current, _) = olderFocus, current == target else {
+            return false
+        }
+        olderFocus = .scheduled(target, appliedFirstPass: true)
+        return true
+    }
+
+    /// Clears a completed older focus task without disturbing a newer superseding target.
+    public mutating func finishOlderFocus(for target: FocusTarget) {
+        if case .scheduled(let current, _) = olderFocus, current == target {
+            olderFocus = .none
+        }
+    }
+
+    /// Clears any scheduled or deferred older focus when the transcript disappears.
+    public mutating func cancelOlderFocus() {
+        olderFocus = .none
     }
 
     /// Prepending earlier history keeps the reader anchored to their current row instead of pulling back to bottom.
@@ -218,7 +328,7 @@ public struct ChatFollowState: Equatable, Sendable {
         isFollowing = false
         gesture = .none
         isProgrammaticScroll = false
-        pendingOlderFocus = nil
+        olderFocus = .none
     }
 
     /// The keyboard came up under the composer: the owner is writing, so the latest message must stay in view.

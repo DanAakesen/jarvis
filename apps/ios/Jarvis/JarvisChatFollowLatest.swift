@@ -133,14 +133,27 @@ struct JarvisChatFollowLatest: ViewModifier {
                 if active {
                     focusTask?.cancel()
                     alignmentRetries = 0
-                    follow.jumpedToLatest()
+                }
+                if follow.carPlayVoiceChanged(
+                    isActive: active,
+                    isSceneActive: scenePhase == .active,
+                    isEnabled: isEnabled
+                ) == .followLatest {
                     scheduleFollowBottom(materialize: true)
                 }
             }
             .onChange(of: scenePhase) { _, phase in
-                guard phase == .active else { return }
                 alignmentRetries = 0
-                switch follow.sceneActivated(followsCarPlayVoice: followsCarPlayVoice) {
+                if phase != .active {
+                    alignmentTask?.cancel()
+                    prependTask?.cancel()
+                    focusTask?.cancel()
+                }
+                switch follow.scenePhaseChanged(
+                    isActive: phase == .active,
+                    isEnabled: isEnabled,
+                    followsCarPlayVoice: followsCarPlayVoice
+                ) {
                 case .none:
                     break
                 case .followLatest:
@@ -174,10 +187,15 @@ struct JarvisChatFollowLatest: ViewModifier {
                 scheduleFollowBottom(materialize: false)
             }
             .onChange(of: isEnabled) { _, enabled in
-                if enabled {
-                    focusTask?.cancel()
-                    alignmentRetries = 0
-                    follow = ChatFollowState()
+                alignmentTask?.cancel()
+                prependTask?.cancel()
+                focusTask?.cancel()
+                alignmentRetries = 0
+                if follow.enabledChanged(
+                    isEnabled: enabled,
+                    isSceneActive: scenePhase == .active,
+                    followsCarPlayVoice: followsCarPlayVoice
+                ) == .followLatest {
                     scheduleFollowBottom(materialize: true)
                 }
             }
@@ -193,7 +211,7 @@ struct JarvisChatFollowLatest: ViewModifier {
                 scrollToPrependAnchor(anchor.messageID)
                 prependTask = Task { @MainActor in
                     await Task.yield()
-                    guard !Task.isCancelled, !follow.shouldFollow else { return }
+                    guard !Task.isCancelled, follow.isEnabled, follow.isSceneActive, !follow.shouldFollow else { return }
                     scrollToPrependAnchor(anchor.messageID)
                 }
             }
@@ -201,6 +219,7 @@ struct JarvisChatFollowLatest: ViewModifier {
                 alignmentTask?.cancel()
                 prependTask?.cancel()
                 focusTask?.cancel()
+                follow.cancelOlderFocus()
             }
             .overlay(alignment: .bottomTrailing) {
                 if isEnabled && !followsCarPlayVoice && follow.shouldShowJumpToLatest {
@@ -222,7 +241,7 @@ struct JarvisChatFollowLatest: ViewModifier {
 
     private func handleFocusRequest(_ request: JarvisChatFocusRequest?) {
         focusTask?.cancel()
-        if request != nil && !followsCarPlayVoice {
+        if request != nil && isEnabled && !followsCarPlayVoice {
             alignmentTask?.cancel()
             prependTask?.cancel()
         }
@@ -231,6 +250,7 @@ struct JarvisChatFollowLatest: ViewModifier {
             target,
             latestMessageID: latestMessageID,
             isSceneActive: scenePhase == .active,
+            isEnabled: isEnabled,
             followsCarPlayVoice: followsCarPlayVoice
         ) {
         case .none:
@@ -244,29 +264,25 @@ struct JarvisChatFollowLatest: ViewModifier {
     }
 
     private func scheduleOlderFocus(_ target: ChatFollowState.FocusTarget) {
-        guard isEnabled, !followsCarPlayVoice else { return }
         alignmentTask?.cancel()
         prependTask?.cancel()
         focusTask?.cancel()
         // Run two layout passes so LazyVStack finishes measuring target row heights after cold mount
-        // or cross-page loads instead of settling at an estimated offset.
+        // or cross-page loads instead of settling at an estimated offset. Check live @State `follow`
+        // on every pass instead of captured modifier values so deactivation, disabling, supersession,
+        // manual scrolling, or CarPlay always stop a stale task immediately.
         focusTask = Task { @MainActor in
-            var didScroll = false
             for _ in 0..<2 {
                 await Task.yield()
-                guard !Task.isCancelled, isEnabled, !followsCarPlayVoice else { return }
-                guard scenePhase == .active else {
-                    if !didScroll {
-                        follow.deferOlderFocusIfUnapplied(target, followsCarPlayVoice: followsCarPlayVoice)
-                    }
-                    return
-                }
+                guard !Task.isCancelled, follow.beginOlderFocusPass(for: target) else { return }
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
                     proxy.scrollTo(target.messageID, anchor: .center)
                 }
-                didScroll = true
+            }
+            if !Task.isCancelled {
+                follow.finishOlderFocus(for: target)
             }
         }
     }
@@ -298,7 +314,9 @@ struct JarvisChatFollowLatest: ViewModifier {
     }
 
     private var canFollowBottom: Bool {
-        isEnabled && !windowIsExpanded && (followsCarPlayVoice || follow.shouldFollow) && scenePhase == .active
+        isEnabled && follow.isEnabled && !windowIsExpanded
+            && (followsCarPlayVoice || follow.shouldFollow)
+            && scenePhase == .active && follow.isSceneActive
     }
 
     private func applyFollowBottom(materialize: Bool) {

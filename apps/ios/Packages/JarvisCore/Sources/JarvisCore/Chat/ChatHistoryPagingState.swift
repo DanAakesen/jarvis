@@ -8,6 +8,87 @@ public enum ChatReplyTargetResolution: Equatable, Sendable {
     case superseded
 }
 
+/// Coordinates exclusive primary history loads (`load`, `retryHistory`, `openReplyTarget`, `openProactiveContext`)
+/// against incremental older-page loads (`loadOlder`) and passive latest-page refreshes (`refreshHistory`).
+/// Prevents warm reply-target loads (where `isLoading` stays `false` because rows are already visible) from
+/// overlapping with `loadOlder` under a shared generation and letting a late older page rewind `nextCursor`
+/// or emit a stale `prependAnchor`.
+public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
+    public struct OlderLoadToken: Equatable, Sendable {
+        public let generation: Int
+        public let requestID: Int
+
+        public init(generation: Int, requestID: Int) {
+            self.generation = generation
+            self.requestID = requestID
+        }
+    }
+
+    public private(set) var generation = 0
+    public private(set) var activePrimaryGeneration: Int?
+    public private(set) var activeOlderLoad: OlderLoadToken?
+    private var nextOlderRequestID = 0
+
+    public init() {}
+
+    public var isPrimaryLoadActive: Bool {
+        activePrimaryGeneration != nil
+    }
+
+    public var isLoadingOlder: Bool {
+        activeOlderLoad != nil
+    }
+
+    @discardableResult
+    public mutating func beginPrimaryLoad() -> Int {
+        generation += 1
+        activePrimaryGeneration = generation
+        activeOlderLoad = nil
+        return generation
+    }
+
+    public mutating func endPrimaryLoad(_ generation: Int) {
+        if activePrimaryGeneration == generation {
+            activePrimaryGeneration = nil
+        }
+    }
+
+    public func isCurrentGeneration(_ generation: Int) -> Bool {
+        self.generation == generation
+    }
+
+    public mutating func beginOlderLoad(cursor: String?) -> OlderLoadToken? {
+        guard cursor != nil, activePrimaryGeneration == nil, activeOlderLoad == nil else {
+            return nil
+        }
+        nextOlderRequestID += 1
+        let token = OlderLoadToken(generation: generation, requestID: nextOlderRequestID)
+        activeOlderLoad = token
+        return token
+    }
+
+    public func canApplyOlderLoad(_ token: OlderLoadToken) -> Bool {
+        activePrimaryGeneration == nil
+            && generation == token.generation
+            && activeOlderLoad == token
+    }
+
+    public mutating func endOlderLoad(_ token: OlderLoadToken) {
+        if activeOlderLoad == token {
+            activeOlderLoad = nil
+        }
+    }
+
+    public func beginPassiveRefreshGeneration() -> Int? {
+        guard activePrimaryGeneration == nil else { return nil }
+        return generation
+    }
+
+    public func canApplyPassiveRefresh(generation: Int) -> Bool {
+        activePrimaryGeneration == nil && self.generation == generation
+    }
+}
+
 public struct ChatHistoryPagingState: Equatable, Sendable {
     public private(set) var nextCursor: String?
     public var hasOlderMessages: Bool { nextCursor != nil }

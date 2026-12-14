@@ -174,7 +174,8 @@ final class JarvisChatModel: ObservableObject {
     private let watchClient: VisionWatchClient?
     private var liveStreamTask: Task<Void, Never>?
     private var historyPaging = ChatHistoryPagingState()
-    private var historyGeneration = 0
+    private var historyCoordinator = ChatHistoryLoadCoordinator()
+    private var olderLoadTask: Task<ChatHistoryPage, any Error>?
     private var replyFocusRevision = 0
     private var prependAnchorRevision = 0
     private var replyTarget: JarvisReplyNotificationTarget?
@@ -271,22 +272,24 @@ final class JarvisChatModel: ObservableObject {
         }
 
         let generation = beginHistoryLoad()
+        defer { endPrimaryHistoryLoad(generation) }
         if let target = replyTarget {
             replyTarget = nil
             await loadReplyTarget(target, generation: generation)
         } else {
             do {
                 let page = try await client.history()
-                guard !Task.isCancelled, historyGeneration == generation else { return }
+                guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
                 apply(page, replacing: true)
                 historyPaging.replaceHistory(nextCursor: page.nextCursor)
                 historyError = nil
             } catch {
-                guard !Task.isCancelled, historyGeneration == generation else { return }
+                guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
                 historyError = message(for: error)
             }
         }
-        guard historyGeneration == generation else { return }
+        guard historyCoordinator.isCurrentGeneration(generation) else { return }
+        endPrimaryHistoryLoad(generation)
         isLoading = false
         await refreshActivity()
 
@@ -307,32 +310,50 @@ final class JarvisChatModel: ObservableObject {
         let generation = beginHistoryLoad()
         isLoading = true
         historyError = nil
+        defer {
+            endPrimaryHistoryLoad(generation)
+            if historyCoordinator.isCurrentGeneration(generation) { isLoading = false }
+        }
         if let target = retryReplyTarget {
             await loadReplyTarget(target, generation: generation)
-            if historyGeneration == generation { isLoading = false }
             return
         }
         do {
             let page = try await client.history()
-            guard !Task.isCancelled, historyGeneration == generation else { return }
+            guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
             apply(page, replacing: true)
             historyPaging.replaceHistory(nextCursor: page.nextCursor)
         } catch {
-            guard !Task.isCancelled, historyGeneration == generation else { return }
+            guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
             historyError = message(for: error)
         }
-        if historyGeneration == generation { isLoading = false }
     }
 
     func loadOlder() async {
-        guard let client, let cursor = historyPaging.nextCursor, !isLoadingOlder, !isLoading else { return }
-        let generation = historyGeneration
+        guard let client,
+              let cursor = historyPaging.nextCursor,
+              !isLoading,
+              let token = historyCoordinator.beginOlderLoad(cursor: cursor) else { return }
         let anchorID = messages.first?.id
         isLoadingOlder = true
-        defer { isLoadingOlder = false }
+        let task = Task { [client] in
+            try await client.history(before: cursor)
+        }
+        olderLoadTask = task
+        defer {
+            if historyCoordinator.activeOlderLoad == token {
+                olderLoadTask = nil
+            }
+            historyCoordinator.endOlderLoad(token)
+            isLoadingOlder = historyCoordinator.isLoadingOlder
+        }
         do {
-            let page = try await client.history(before: cursor)
-            guard !Task.isCancelled, historyGeneration == generation else { return }
+            let page = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            guard !Task.isCancelled, historyCoordinator.canApplyOlderLoad(token) else { return }
             apply(page, replacing: false, older: true)
             historyPaging.appendOlderPage(nextCursor: page.nextCursor)
             if let anchorID, messages.first?.id != anchorID {
@@ -340,7 +361,7 @@ final class JarvisChatModel: ObservableObject {
                 prependAnchor = JarvisChatPrependAnchor(revision: prependAnchorRevision, messageID: anchorID)
             }
         } catch {
-            guard !Task.isCancelled, historyGeneration == generation else { return }
+            guard !Task.isCancelled, historyCoordinator.canApplyOlderLoad(token) else { return }
             actionError = message(for: error)
         }
     }
@@ -351,9 +372,12 @@ final class JarvisChatModel: ObservableObject {
         replyTarget = nil
         didLoad = true
         isLoading = messages.isEmpty
+        defer {
+            endPrimaryHistoryLoad(generation)
+            if historyCoordinator.isCurrentGeneration(generation) { isLoading = false }
+        }
         await loadReplyTarget(target, generation: generation)
-        if historyGeneration == generation { isLoading = false }
-        return historyGeneration == generation && replyFocusRequest?.messageID == target.messageID
+        return historyCoordinator.isCurrentGeneration(generation) && replyFocusRequest?.messageID == target.messageID
     }
 
     func openProactiveContext() async {
@@ -368,17 +392,26 @@ final class JarvisChatModel: ObservableObject {
         isLoading = messages.isEmpty
         if messages.isEmpty { historyError = nil }
         defer {
-            if historyGeneration == generation { isLoading = false }
+            endPrimaryHistoryLoad(generation)
+            if historyCoordinator.isCurrentGeneration(generation) { isLoading = false }
         }
         await refreshHistory(.normal, supersedingGeneration: generation)
-        guard !Task.isCancelled, historyGeneration == generation else { return }
+        guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
+        endPrimaryHistoryLoad(generation)
         isLoading = false
         await refreshActivity()
     }
 
     private func beginHistoryLoad() -> Int {
-        historyGeneration += 1
-        return historyGeneration
+        olderLoadTask?.cancel()
+        olderLoadTask = nil
+        let generation = historyCoordinator.beginPrimaryLoad()
+        isLoadingOlder = historyCoordinator.isLoadingOlder
+        return generation
+    }
+
+    private func endPrimaryHistoryLoad(_ generation: Int) {
+        historyCoordinator.endPrimaryLoad(generation)
     }
 
     private func loadReplyTarget(_ target: JarvisReplyNotificationTarget, generation: Int) async {
@@ -404,13 +437,13 @@ final class JarvisChatModel: ObservableObject {
                     try await client.history(limit: limit, before: before)
                 },
                 applyPage: { page, replacing, older, updatedPaging in
-                    guard !Task.isCancelled, self.historyGeneration == generation else { return false }
+                    guard !Task.isCancelled, self.historyCoordinator.isCurrentGeneration(generation) else { return false }
                     self.apply(page, replacing: replacing, older: older)
                     self.historyPaging = updatedPaging
                     return true
                 }
             )
-            guard !Task.isCancelled, historyGeneration == generation else { return }
+            guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
             switch resolution {
             case .found:
                 retryReplyTarget = nil
@@ -426,7 +459,7 @@ final class JarvisChatModel: ObservableObject {
                 return
             }
         } catch {
-            guard !Task.isCancelled, historyGeneration == generation else { return }
+            guard !Task.isCancelled, historyCoordinator.isCurrentGeneration(generation) else { return }
             let mappedError: any Error = (error as? ChatHistoryPagingError) == .repeatedCursor
                 ? JarvisChatClientError.invalidResponse
                 : error
@@ -1150,11 +1183,19 @@ final class JarvisChatModel: ObservableObject {
             }
             return
         }
-        if supersedingGeneration == nil, isLoading { return }
-        let generation = supersedingGeneration ?? historyGeneration
+        let generation: Int
+        if let supersedingGeneration {
+            generation = supersedingGeneration
+        } else {
+            guard !isLoading, let passiveGeneration = historyCoordinator.beginPassiveRefreshGeneration() else { return }
+            generation = passiveGeneration
+        }
         do {
             let page = try await client.history()
-            guard !Task.isCancelled, historyGeneration == generation else { return }
+            let canApply = supersedingGeneration != nil
+                ? historyCoordinator.isCurrentGeneration(generation)
+                : historyCoordinator.canApplyPassiveRefresh(generation: generation)
+            guard !Task.isCancelled, canApply else { return }
             // The typed stream owns its optimistic rows until it finishes. Voice can still add new rows.
             let voiceOnly = refresh == .liveUpdate && isSending
             let existingServerIDs = messages.filter { $0.sessionID != "local" }.map(\.id)
@@ -1177,7 +1218,10 @@ final class JarvisChatModel: ObservableObject {
                 historyError = nil
             }
         } catch {
-            guard !Task.isCancelled, historyGeneration == generation,
+            let canApply = supersedingGeneration != nil
+                ? historyCoordinator.isCurrentGeneration(generation)
+                : historyCoordinator.canApplyPassiveRefresh(generation: generation)
+            guard !Task.isCancelled, canApply,
                   let notice = refresh.failureNotice(message(for: error)) else { return }
             if supersedingGeneration != nil, messages.isEmpty {
                 historyError = notice
