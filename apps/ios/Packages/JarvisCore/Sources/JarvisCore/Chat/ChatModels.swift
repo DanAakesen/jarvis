@@ -114,16 +114,19 @@ public enum ActiveChatTurnSelection {
     public static func select(
         turns: [ActiveChatTurn],
         forSessionID sessionID: String?,
-        excluding excludedTurns: Set<ActiveChatTurn> = []
+        excluding excludedTurns: Set<ActiveChatTurn> = [],
+        allowDifferentSessionFallback: Bool = false
     ) -> ActiveChatTurn? {
         let candidates = excludedTurns.isEmpty
             ? turns
             : turns.filter { !excludedTurns.contains($0) }
-        guard let sessionID,
-              let matchingTurn = candidates.first(where: { $0.sessionId == sessionID }) else {
+        guard let sessionID else {
             return candidates.first
         }
-        return matchingTurn
+        if let matchingTurn = candidates.first(where: { $0.sessionId == sessionID }) {
+            return matchingTurn
+        }
+        return allowDifferentSessionFallback ? candidates.first : nil
     }
 }
 
@@ -223,6 +226,12 @@ public enum ChatHistoryOrdering {
 }
 
 public struct ChatHistoryPage: Codable, Equatable, Sendable {
+    public enum DispatchedSubmissionStatus: Equatable, Sendable {
+        case confirmedComplete(userMessageID: String)
+        case acceptedWithoutReply(userMessageID: String)
+        case absent
+    }
+
     public let messages: [ChatHistoryMessage]
     public let nextCursor: String?
 
@@ -230,6 +239,31 @@ public struct ChatHistoryPage: Codable, Equatable, Sendable {
         messages.contains {
             $0.channel == .chat && $0.role == .jarvis && !$0.interrupted && $0.replyToTurnId == messageID
         }
+    }
+
+    /// Reconciles whether an unacknowledged `POST /turns` actually landed on the server in `sessionID`.
+    /// When `sessionID` is known, messages from other sessions are ignored.
+    public func dispatchedSubmissionStatus(
+        sessionID: String?,
+        submittedText: String,
+        priorMessageIDs: Set<String>
+    ) -> DispatchedSubmissionStatus {
+        let normalizedTarget = submittedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ordered = ChatHistoryOrdering.ordered(messages.filter { message in
+            message.channel == .chat &&
+                (sessionID == nil || message.sessionId == sessionID)
+        })
+        let matchedRequest = ordered.last { message in
+            message.role == .dan &&
+                !priorMessageIDs.contains(message.id) &&
+                (normalizedTarget.isEmpty ||
+                    message.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedTarget)
+        }
+        guard let matchedRequest else { return .absent }
+        if confirmsReply(toTurn: matchedRequest.id) {
+            return .confirmedComplete(userMessageID: matchedRequest.id)
+        }
+        return .acceptedWithoutReply(userMessageID: matchedRequest.id)
     }
 
     /// In an isolated test, the next Dan message bounds what could be this request's reply.

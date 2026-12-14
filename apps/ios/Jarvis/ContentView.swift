@@ -331,6 +331,7 @@ struct ContentView: View {
                                 proactiveOpenRevision: proactiveOpenRevision,
                                 onReplyTargetOpened: replyTargetOpened,
                                 turnRecovery: chatTurnRecovery,
+                                sessionEpoch: sessionEpoch,
                                 handoff: $chatHandoff,
                                 onNavigate: { navigate(to: $0) }
                             )
@@ -356,7 +357,7 @@ struct ContentView: View {
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
-                        chatTurnRecovery.reset()
+                        chatTurnRecovery.reset(toEpoch: sessionEpoch)
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
                         await voiceModel.end(returnToChat: false)
@@ -603,6 +604,8 @@ struct ContentView: View {
                 replyOpenRevision: replyOpenRevision,
                 proactiveOpenRevision: proactiveOpenRevision,
                 onReplyTargetOpened: replyTargetOpened,
+                turnRecovery: chatTurnRecovery,
+                sessionEpoch: sessionEpoch,
                 handoff: $chatHandoff,
                 onNavigate: { navigate(to: $0) }
             )

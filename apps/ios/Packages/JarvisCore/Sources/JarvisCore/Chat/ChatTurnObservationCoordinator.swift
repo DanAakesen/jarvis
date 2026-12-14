@@ -350,3 +350,104 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
         return false
     }
 }
+
+/// Pure epoch-scoped recovery ledger backing `JarvisChatTurnRecoveryStore`.
+/// Synchronously isolates remembered turns, pre-ack handoff tracking, and unconfirmed post-dispatch payloads
+/// to the active `sessionEpoch` so model recreation or account switches never adopt stale data or accept late writes.
+public struct ChatTurnRecoveryLedger<PendingPayload> {
+    public private(set) var activeEpoch: Int
+    public private(set) var rememberedTurn: ActiveChatTurn?
+    public private(set) var pendingSubmission: PendingPayload?
+    public private(set) var pendingSubmissionSessionID: String?
+    public private(set) var preAckSubmissionID: UUID?
+
+    public init(initialEpoch: Int = 0) {
+        self.activeEpoch = initialEpoch
+    }
+
+    public var hasPendingSubmissionRecovery: Bool {
+        pendingSubmission != nil || pendingSubmissionSessionID != nil
+    }
+
+    public var hasPreAckSubmission: Bool {
+        preAckSubmissionID != nil
+    }
+
+    /// Synchronously advances to `epoch`. Returns `true` when the epoch changed and prior epoch state was cleared.
+    @discardableResult
+    public mutating func activate(epoch: Int) -> Bool {
+        guard epoch > activeEpoch else { return false }
+        activeEpoch = epoch
+        rememberedTurn = nil
+        pendingSubmission = nil
+        pendingSubmissionSessionID = nil
+        preAckSubmissionID = nil
+        return true
+    }
+
+    public mutating func reset(toEpoch epoch: Int) {
+        activeEpoch = max(activeEpoch, epoch)
+        rememberedTurn = nil
+        pendingSubmission = nil
+        pendingSubmissionSessionID = nil
+        preAckSubmissionID = nil
+    }
+
+    public func isCurrent(epoch: Int) -> Bool {
+        epoch == activeEpoch
+    }
+
+    @discardableResult
+    public mutating func remember(_ turn: ActiveChatTurn, epoch: Int) -> Bool {
+        guard epoch == activeEpoch else { return false }
+        rememberedTurn = turn
+        pendingSubmission = nil
+        pendingSubmissionSessionID = nil
+        return true
+    }
+
+    @discardableResult
+    public mutating func clearRememberedTurn(matching turn: ActiveChatTurn? = nil, epoch: Int) -> Bool {
+        guard epoch == activeEpoch else { return false }
+        guard turn == nil || rememberedTurn == turn else { return false }
+        rememberedTurn = nil
+        return true
+    }
+
+    @discardableResult
+    public mutating func markPendingSubmission(
+        sessionID: String?,
+        payload: PendingPayload?,
+        epoch: Int
+    ) -> Bool {
+        guard epoch == activeEpoch else { return false }
+        pendingSubmissionSessionID = sessionID
+        pendingSubmission = payload
+        return true
+    }
+
+    @discardableResult
+    public mutating func clearPendingSubmission(epoch: Int) -> Bool {
+        guard epoch == activeEpoch else { return false }
+        pendingSubmission = nil
+        pendingSubmissionSessionID = nil
+        return true
+    }
+
+    @discardableResult
+    public mutating func beginPreAckSubmission(id: UUID, epoch: Int) -> Bool {
+        guard epoch == activeEpoch else { return false }
+        preAckSubmissionID = id
+        return true
+    }
+
+    @discardableResult
+    public mutating func finishPreAckSubmission(id: UUID, epoch: Int) -> Bool {
+        guard epoch == activeEpoch, preAckSubmissionID == id else { return false }
+        preAckSubmissionID = nil
+        return true
+    }
+}
+
+extension ChatTurnRecoveryLedger: Equatable where PendingPayload: Equatable {}
+extension ChatTurnRecoveryLedger: Sendable where PendingPayload: Sendable {}

@@ -101,6 +101,7 @@ struct JarvisChatScreen: View {
         proactiveOpenRevision: Int = 0,
         onReplyTargetOpened: ((Int) -> Void)? = nil,
         turnRecovery: JarvisChatTurnRecoveryStore? = nil,
+        sessionEpoch: Int = 0,
         handoff: Binding<JarvisChatHandoff?> = .constant(nil),
         onNavigate: @escaping (JarvisDestination) -> Void
     ) {
@@ -109,7 +110,8 @@ struct JarvisChatScreen: View {
             fixtureMode: fixtureMode,
             startupError: startupError,
             replyTarget: replyTarget,
-            turnRecovery: turnRecovery
+            turnRecovery: turnRecovery,
+            sessionEpoch: sessionEpoch
         )
         _model = StateObject(wrappedValue: chatModel)
         dictationClient = client
@@ -128,6 +130,14 @@ struct JarvisChatScreen: View {
 
     private var appLanguage: JarvisAppLanguage {
         .default
+    }
+
+    private var isActiveAndUnlocked: Bool {
+        scenePhase == .active && !backgroundPaused
+    }
+
+    private var isTurnBusy: Bool {
+        model.isSending || model.isAwaitingSharedSubmission
     }
 
     private var displayedNeedsYouCount: Int {
@@ -159,11 +169,11 @@ struct JarvisChatScreen: View {
         .onChange(of: notificationContextError, initial: true) { _, error in
             if let error { model.actionError = error }
         }
-        .task(id: handoff?.action != nil || model.isReadyForHandoff ? handoff?.id : nil) {
+        .task(id: handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) ? handoff?.id : nil) {
             // Observe the root-owned action directly, even when navigation renders
             // Chat before its parent refreshes. Readiness replaces the old 10s poll.
             guard !Task.isCancelled, let pending = handoff,
-                  pending.action != nil || model.isReadyForHandoff else { return }
+                  pending.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission) else { return }
             if let photo = pending.mealPhoto {
                 model.addAttachment(name: "Meal.jpg", contentType: "image/jpeg", data: photo)
                 composerFocused = true
@@ -180,14 +190,17 @@ struct JarvisChatScreen: View {
             }
             if handoff?.id == pending.id { handoff = nil }
         }
-        .task {
+        .task(id: backgroundPaused) {
+            guard !backgroundPaused else { return }
             let initialReplyRevision = replyOpenRevision
             let hasInitialReplyTarget = replyTarget != nil
             let completedInitialLoad = await model.load()
             if hasInitialReplyTarget && completedInitialLoad {
                 reportReplyTargetOpenedIfNeeded(revision: initialReplyRevision, completed: true)
             }
-            await model.resumeIfSuspended()
+            if completedInitialLoad && isActiveAndUnlocked {
+                await model.resumeIfSuspended()
+            }
             if let initialActivitySheet {
                 presentedSheet = .activity(initialActivitySheet)
             }
@@ -259,15 +272,15 @@ struct JarvisChatScreen: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            guard phase != .active else {
-                model.warmPiIfNeeded()
-                Task { await model.resume() }
-                return
-            }
             if phase == .background { model.suspendObservation() }
         }
-        .onChange(of: backgroundPaused) { wasPaused, isPaused in
-            if wasPaused && !isPaused && scenePhase == .active {
+        .onChange(of: backgroundPaused) { _, isPaused in
+            if isPaused { model.suspendObservation() }
+        }
+        .onChange(of: isActiveAndUnlocked) { wasActive, isActive in
+            guard isActive && !wasActive else { return }
+            model.warmPiIfNeeded()
+            if model.hasLoaded {
                 Task { await model.resume() }
             }
         }
@@ -285,15 +298,15 @@ struct JarvisChatScreen: View {
         .jarvisComposerCovered(presentedSheet != nil || expandedChatBlock != nil || showsCameraScreen
             || fileImporterPresented || photosPickerPresented)
         .onAppear {
+            guard isActiveAndUnlocked else { return }
             model.warmPiIfNeeded()
-            Task { await model.resumeIfSuspended() }
-        }
-        .onDisappear {
-            model.suspendObservation()
+            if model.hasLoaded {
+                Task { await model.resumeIfSuspended() }
+            }
         }
         .onChange(of: liveSource) { _, _ in updateLiveStream() }
-        .task(id: scenePhase) {
-            if scenePhase == .active { await model.sharedDraft?.follow() }
+        .task(id: isActiveAndUnlocked) {
+            if isActiveAndUnlocked { await model.sharedDraft?.follow() }
         }
         .task(id: scenePhase) {
             guard scenePhase != .background else { return }
@@ -429,7 +442,7 @@ struct JarvisChatScreen: View {
                                 )
                                 .id(row.message.id)
                             }
-                            if model.isSending || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
+                            if isTurnBusy || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
                                 JarvisThemeVStack(alignment: .leading, spacing: .small) {
                                     if model.isSending, let startedAt = model.turnStartedAt {
                                         JarvisChatWorkHeader(startedAt: startedAt, isReconnecting: model.isReconnecting,
@@ -446,7 +459,7 @@ struct JarvisChatScreen: View {
                                                       note: model.isSending ? nil : copy(.turnPartial), messageID: "streaming")
                                             .id("streaming-message")
                                     }
-                                    if model.isSending { turnStatus }
+                                    if isTurnBusy { turnStatus }
                                     if model.isSending && liveToolsExpanded && !model.liveTools.isEmpty {
                                         JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(model.liveTools),
                                                                   language: appLanguage, identifierPrefix: "chat.live")
@@ -538,12 +551,13 @@ struct JarvisChatScreen: View {
     }
 
     private var turnStatus: some View {
-        JarvisRowButton(identifier: "chat.turn.status", isCompact: true, action: { liveToolsExpanded.toggle() }) {
+        let reconnecting = model.isReconnecting || model.isAwaitingSharedSubmission
+        return JarvisRowButton(identifier: "chat.turn.status", isCompact: true, action: { liveToolsExpanded.toggle() }) {
             JarvisThemeHStack(spacing: .compact) {
-                JarvisLiveIcon(kind: model.isReconnecting ? .connect : (!model.streamingText.isEmpty ? .wave : .think),
+                JarvisLiveIcon(kind: reconnecting ? .connect : (!model.streamingText.isEmpty ? .wave : .think),
                                size: JarvisChatThreadMetrics.metaSize + 2, isAnimated: !model.fixtureMode)
                     .modifier(JarvisToolIconColumn())
-                Text(model.isReconnecting ? copy(.thinkingReconnecting) :
+                Text(reconnecting ? copy(.thinkingReconnecting) :
                         (model.liveTools.contains(where: { $0.outcome == nil }) ? copy(.turnWorking) :
                             (!model.streamingText.isEmpty ? copy(.turnWriting) : copy(.turnThinking))))
                 JarvisIcon(liveToolsExpanded ? .chevronDown : .chevronRight)
@@ -585,16 +599,16 @@ struct JarvisChatScreen: View {
                         .foregroundStyle(model.actionError == nil ? design.palette.inkMuted : design.palette.critical)
                         .accessibilityAddTraits(.isStaticText)
                     Spacer(minLength: 0)
-                    if model.actionError != nil && model.failedTurn != nil {
+                    if model.failedTurn != nil {
                         JarvisLabelledButton(
                             title: "Retry",
-                            isDisabled: model.isSending,
+                            isDisabled: isTurnBusy,
                             accessibilityTitle: "Retry the message that failed"
                         ) { model.retryFailedTurn() }
                     }
                     JarvisLabelledButton(
                         title: "Dismiss",
-                        isDisabled: model.isSending,
+                        isDisabled: isTurnBusy,
                         accessibilityTitle: "Dismiss chat notice"
                     ) {
                         if model.actionError != nil { model.actionError = nil }
@@ -676,7 +690,7 @@ struct JarvisChatScreen: View {
     }
 
     private var rimState: JarvisRimState {
-        if model.isSending { return .thinking }
+        if isTurnBusy { return .thinking }
         if dictation.isListening { return .listening }
         return model.canSend ? .typing : .idle
     }
@@ -686,7 +700,7 @@ struct JarvisChatScreen: View {
             title: "\(copy(.photoRemove)) \(attachment.name)",
             systemImage: attachment.contentType.hasPrefix("image/") ? "xmark" : "xmark.circle.fill",
             identifier: "chat.attachment.remove",
-            isDisabled: model.isSending,
+            isDisabled: isTurnBusy,
             isCompact: attachment.contentType.hasPrefix("image/")
         ) { model.removeAttachment(attachment) }
     }
@@ -713,21 +727,23 @@ struct JarvisChatScreen: View {
     /// One ring, one slot: Voice while the field is empty, Send once there is text, Stop while Jarvis answers. It is
     /// one button whose slot changes, so the icons swap inside the ring instead of a new button replacing it.
     private var trailingButton: some View {
-        let stops = model.isSending && !model.canSend
+        let stops = isTurnBusy && !model.canSend
         let slot: JarvisComposerTrailingButton.Slot = stops ? .stop : (model.canSend ? .send : .voice)
         let stopDisabledByFixture = model.fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled
+        let stopTitle = model.isCancelling
+            ? "Cancelling turn"
+            : (model.isAwaitingSharedSubmission ? "Reconnecting turn" : "Stop response")
         return JarvisComposerTrailingButton(
             slot: slot,
-            title: stops ? (model.isCancelling ? "Cancelling turn" : "Stop response")
-                : copy(model.canSend ? .sendMessage : .voiceMode),
+            title: stops ? stopTitle : copy(model.canSend ? .sendMessage : .voiceMode),
             identifier: stops ? "chat.stop" : (model.canSend ? "chat.send" : "chat.mode"),
             hint: stops ? (stopDisabledByFixture ? "Cancellation is disabled with fixture data." : "")
                 : (model.canSend ? sendHint : ""),
-            isDisabled: stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel),
-            isBusy: stops && model.isCancelling,
+            isDisabled: stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission),
+            isBusy: stops && (model.isCancelling || model.isAwaitingSharedSubmission),
             action: {
                 // Read the state at the tap, as the two buttons did before.
-                if model.isSending && !model.canSend {
+                if isTurnBusy && !model.canSend {
                     Task { await model.cancel() }
                 } else {
                     dictation.stop()
@@ -743,7 +759,7 @@ struct JarvisChatScreen: View {
             title: copy(.plusMenuLabel),
             hint: copy(.plusMenuHint),
             identifier: "chat.plus",
-            isDisabled: model.isSending,
+            isDisabled: isTurnBusy,
             copy: copy,
             isScreenSharing: isScreenSharing,
             screenShareDisabled: model.fixtureMode || screenShare.state == .starting,
