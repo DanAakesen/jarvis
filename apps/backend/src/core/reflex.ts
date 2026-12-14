@@ -8,7 +8,7 @@ import { quotedTitle } from './workspace-context.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
 import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
-import { namesTrustedWebDestination, webOpenRequest, type WebDestination } from './web-destinations.js';
+import { listWindowsWebDestinations, type WebDestination } from './web-destinations.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -24,17 +24,72 @@ import { sharedVoiceTab, windowsTurn, type WindowsTurnOrigin } from './windows-o
 
 const requestTimeoutMs = 1_200;
 const maxResponseBytes = 256 * 1024;
+
+/**
+ * Typed terminal status for every Windows app or internal browser command resolved on the fast Decision path.
+ * Once identified as a Windows command, every status below ends the turn directly with zero PI fallback,
+ * substitute, silent target change, or retry.
+ */
+export type WindowsCommandTerminalStatus =
+  | 'completed'
+  | 'missing'
+  | 'ambiguous'
+  | 'unsupported'
+  | 'stale'
+  | 'refused'
+  | 'failed'
+  | 'unverified';
+
+/** Model-driven terminal command verdict when Decision identifies a Windows command that cannot execute. */
+export type WindowsCommandNoExecReason = 'missing' | 'ambiguous' | 'unsupported';
+
+export interface WindowsCommandTerminalResolution {
+  readonly status: WindowsCommandTerminalStatus;
+  readonly reply: string;
+}
+
+export interface WindowsCommandExtensionContext {
+  readonly request: FastifyRequest;
+  readonly text: string;
+  readonly origin: WindowsTurnOrigin;
+  readonly workspace: WorkspaceSnapshot | undefined;
+  readonly tools: readonly RegisteredTool[];
+  readonly sharedTab: boolean;
+  readonly turnEnding: boolean;
+}
+
+/**
+ * Extension hook for #2563 (`windows-app-decision.ts` / `windows-show-data.ts`) to plug additional model-driven
+ * Windows app command targets (such as show-data queries or typed edits) into shared Chat & Voice fast-path routing.
+ */
+export type WindowsCommandTargetProvider = (
+  context: WindowsCommandExtensionContext,
+) => Promise<readonly ReflexTarget[]> | readonly ReflexTarget[];
+
+export const windowsTerminalChoices = {
+  missing: 'windows_command_missing',
+  ambiguous: 'windows_command_ambiguous',
+  unsupported: 'windows_command_unsupported',
+} as const;
+
 export interface ReflexTarget {
   readonly choice: string;
   readonly tool: RegisteredTool;
   readonly arguments: Readonly<Record<string, unknown>>;
   readonly description?: string;
   /**
-   * Set on a target that answers the whole message by itself (opening one web destination): after it ran, the fast path
-   * ends the turn with this reply, written from the receipt, instead of starting PI. Undefined for an outcome PI must
-   * explain (a refusal).
+   * True for every Windows app command (navigation, visible/recent controls, workspace windows/panel/layout,
+   * internal browser opens & shared-tab actions, and future #2563 show-data/edit targets). Once identified as
+   * the whole request, every outcome ends the turn cleanly with zero PI fallback, substitute, or retry.
+   */
+  readonly windowsCommand?: true;
+  /**
+   * Builds the terminal reply for Dan from the typed receipt when this action ends the turn without PI.
+   * For `windowsCommand: true` targets, every outcome (`ok`, `refused`, `error`) returns a clear terminal reply.
    */
   readonly turnReply?: (outcome: ToolCallOutcome, result: unknown) => string | undefined;
+  /** Typed terminal status derived from the tool outcome and receipt for `windowsCommand: true` targets. */
+  readonly turnStatus?: (outcome: ToolCallOutcome, result: unknown) => WindowsCommandTerminalStatus;
   /** What a turn-ending target does, in words Decision can judge the whole message against (see `whole_request`). */
   readonly turnScope?: string;
 }
@@ -46,18 +101,25 @@ export interface ReflexClassification {
   readonly needsConfirmation: boolean;
   readonly completeCommand?: boolean;
   readonly contradictedAction?: string | null;
-  /** Decision's view that the chosen target alone does everything the message asks; asked only for turn-ending targets. */
+  /** Decision's view that the chosen target alone does everything the message asks; asked for turn-ending targets. */
   readonly wholeRequest?: boolean;
   readonly target: ReflexTarget | null;
+  /** Set when Decision identifies a Windows app or browser command that cannot execute (zero tool calls, zero PI). */
+  readonly terminalCommand?: WindowsCommandNoExecReason;
   /** Which decision provider answered (for comparing providers in the logs). */
   readonly provider?: DecisionProviderId;
 }
 
 export interface ReflexContext {
-  readonly executed: readonly string[];
+  readonly executed?: readonly string[];
   readonly executedActions?: readonly { readonly id: string; readonly summary: string }[];
   readonly partial?: boolean;
   readonly final?: boolean;
+  /** Present on Windows turns eligible for fast-path terminal command routing. */
+  readonly windows?: {
+    readonly surface: WindowsTurnOrigin['surface'];
+    readonly sharedTab: boolean;
+  };
 }
 
 export interface ReflexClassifier {
@@ -75,8 +137,10 @@ export interface ReflexActionResult {
   readonly result: unknown;
   readonly outcome: ToolCallOutcome;
   readonly note: string;
-  /** The finished reply for Dan when this action ends the turn without PI (see ReflexTarget.turnReply). */
+  /** The finished reply for Dan when this action (or terminal command verdict) ends the turn without PI. */
   readonly reply?: string;
+  /** Typed terminal status when the Windows fast path resolved a command directly without PI. */
+  readonly terminalStatus?: WindowsCommandTerminalStatus;
 }
 
 export interface ReflexActionReplay {
@@ -263,7 +327,18 @@ export function createJevReflexClassifier(
     const model = decision.model;
     const apiKey = decision.token;
 
+      const hasWindowsCommands = context?.windows !== undefined ||
+        targets.some((target) => target.windowsCommand === true);
+      const isStreaming = context?.executed !== undefined;
       const choices: Record<string, string> = { main_agent: 'Use the main Jarvis agent.' };
+      if (hasWindowsCommands) {
+        choices[windowsTerminalChoices.missing] =
+          'Dan gave a Windows app or internal browser command targeting a specific item, ordinal, relative item (such as "below that"), window, or control that is not present among the listed choices.';
+        choices[windowsTerminalChoices.ambiguous] =
+          'Dan gave a Windows app or internal browser command whose target is ambiguous among multiple listed controls, items, tabs, or options.';
+        choices[windowsTerminalChoices.unsupported] =
+          'Dan gave a Windows app or internal browser command that this screen, mode, or capability does not support (such as using the internal browser on the compact widget, acting on an unshared internal browser tab, or requesting a page or action not offered here).';
+      }
       for (const target of targets) {
         // The command ID is minted per choice and means nothing to Decision; leave it out of every choice.
         choices[target.choice] = `${target.description ?? target.tool.name} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`;
@@ -271,6 +346,19 @@ export function createJevReflexClassifier(
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       // A turn-ending target is judged against the message in its own words, so the question stands without the route.
       const turnScopes = targets.flatMap(({ turnReply, turnScope }) => turnReply && turnScope ? [turnScope] : []);
+      const askWholeRequest = hasWindowsCommands || turnScopes.length > 0;
+      const wholeRequestInstructions = turnScopes.length === 1 && !context?.windows
+        ? `Is Dan's whole message only a request for Jarvis to ${turnScopes[0]}? Answer 1 only if doing exactly that leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else, such as a search, playing something, signing in, clicking or typing on a page, another website, Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it.`
+        : 'Is Dan\'s whole message only a single Windows app or internal browser command from the listed choices (navigating Jarvis, controlling a listed window, panel, layout, or screen control, opening one listed website or written web address in the internal browser, or acting on the shared internal browser tab), with nothing else requested? Answer 1 only if doing that one command leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else — such as analysis, summarizing, answering a question, searching, playing media, signing in, another website, Chrome or another external browser, an installed PC app, a reminder, a later time, a condition, or saying not to do it.';
+      const targetInstructions = hasWindowsCommands
+        ? 'Choose one exact route. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or Chrome/external browser), or any request that includes separately requested analysis beyond app data. ' +
+          'For a Windows app or internal browser command, choose the one exact matching listed target. Never substitute a different target. If it is a Windows app or internal browser command that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab) instead of main_agent. ' +
+          'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
+          'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches or nothing is below the selected item, choose windows_command_missing; if ambiguous, choose windows_command_ambiguous.'
+        : 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. ' +
+          'If Dan only asks to list, read, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), use main_agent. ' +
+          'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
+          'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches, nothing is below the selected item, or the reference is ambiguous, use main_agent.';
       const questions: Record<string, unknown> = {
         addressed: {
           type: 'noul',
@@ -287,29 +375,26 @@ export function createJevReflexClassifier(
         },
         target: {
           type: 'choice',
-          instructions: 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. ' +
-            'If Dan only asks to list, read, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), use main_agent. ' +
-            'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
-            'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches, nothing is below the selected item, or the reference is ambiguous, use main_agent.',
+          instructions: targetInstructions,
           criteria: choices,
         },
-        ...(turnScopes.length > 0 ? {
+        ...(askWholeRequest ? {
           whole_request: {
             type: 'noul',
-            instructions: `Is Dan's whole message only a request for Jarvis to ${turnScopes.join(', or to ')}? Answer 1 only if doing exactly that leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else, such as a search, playing something, signing in, clicking or typing on a page, another website, Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it.`,
+            instructions: wholeRequestInstructions,
           },
         } : {}),
         needs_confirmation: {
           type: 'noul',
-          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, opening, selecting or resuming an item its screen lists, and opening a web address Dan wrote or a listed website in a browser without doing anything on the page are reversible and need no confirmation.',
+          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, opening, selecting or resuming an item its screen lists, opening a web address Dan wrote or a listed website in the internal browser, and non-destructive navigation/scroll/read/click/type actions on a shared internal browser tab are reversible and need no confirmation.',
         },
       };
-      if (context) {
+      if (isStreaming) {
         questions.complete_command = {
           type: 'noul',
           instructions: 'Does the latest stable transcript contain a new, complete command not already listed as executed?',
         };
-        if (context.final && context.executed.length > 0) {
+        if (context?.final && context.executed!.length > 0) {
           const contradictedActionChoices: Record<string, string> = {
             none: 'No listed executed action is explicitly contradicted.',
           };
@@ -329,7 +414,8 @@ export function createJevReflexClassifier(
           text: text.trim(),
           // Without this, Jev judged every voice turn as "not addressed" (L105).
           situation: 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, so his requests—including brief acknowledgements or continuations—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.',
-          ...(context ? { already_executed: context.executed.slice(-8) } : {}),
+          ...(isStreaming ? { already_executed: context!.executed!.slice(-8) } : {}),
+          ...(context?.windows ? { windows_surface: context.windows.surface, windows_tab_shared: context.windows.sharedTab } : {}),
         },
         questions,
       });
@@ -395,10 +481,10 @@ export function createJevReflexClassifier(
       const wholeRequest = Object.hasOwn(questions, 'whole_request')
         ? answer(answers, 'whole_request', 'noul')?.noul
         : undefined;
-      const completeCommand = context
+      const completeCommand = isStreaming
         ? answer(answers, 'complete_command', 'noul')?.noul
         : undefined;
-      const contradictionAnswer = context?.final && context.executed.length > 0
+      const contradictionAnswer = isStreaming && context?.final && context.executed!.length > 0
         ? answer(answers, 'contradicted_action', 'choice')
         : undefined;
       const contradictedAction = contradictionAnswer?.choice;
@@ -416,9 +502,9 @@ export function createJevReflexClassifier(
       const choice = routeAnswer?.choice;
       const routeConfidence = routeAnswer?.confidence;
       if (!validProbability(addressed) || !validProbability(confirmation) ||
-          (context && !validProbability(completeCommand)) ||
+          (isStreaming && !validProbability(completeCommand)) ||
           (Object.hasOwn(questions, 'whole_request') && !validProbability(wholeRequest)) ||
-          (context?.final && context.executed.length > 0 &&
+          (isStreaming && context?.final && context.executed!.length > 0 &&
            (selectedContradiction === undefined || validContradictionConfidence === undefined)) ||
           (intent !== 'action' && intent !== 'question' && intent !== 'other') ||
           !validProbability(intentAnswer?.confidence) ||
@@ -427,13 +513,20 @@ export function createJevReflexClassifier(
         return { failure: 'invalid_answer' };
       }
 
-      if (context?.final && context.executed.length > 0 &&
+      if (isStreaming && context?.final && context.executed!.length > 0 &&
           validContradictionConfidence !== undefined &&
           validContradictionConfidence < jevChoiceConfidenceThreshold) {
         selectedContradiction = 'none';
       }
       const completeCommandScore = validProbability(completeCommand) ? completeCommand : undefined;
-      const target = choice === 'main_agent' ? null : targets.find((item) => item.choice === choice) ?? null;
+      const terminalCommand: WindowsCommandNoExecReason | undefined =
+        choice === windowsTerminalChoices.missing ? 'missing'
+          : choice === windowsTerminalChoices.ambiguous ? 'ambiguous'
+            : choice === windowsTerminalChoices.unsupported ? 'unsupported'
+              : undefined;
+      const target = choice === 'main_agent' || terminalCommand !== undefined
+        ? null
+        : targets.find((item) => item.choice === choice) ?? null;
       return {
         addressed: addressed >= reflexAddressedThreshold,
         intent,
@@ -444,6 +537,7 @@ export function createJevReflexClassifier(
         ...(selectedContradiction === undefined ? {} : {
           contradictedAction: selectedContradiction === 'none' ? null : selectedContradiction,
         }),
+        ...(terminalCommand ? { terminalCommand } : {}),
         target,
       };
   };
@@ -464,6 +558,73 @@ export function createJevReflexClassifier(
   };
 }
 
+export function windowsNoExecReply(status: WindowsCommandNoExecReason, surface?: WindowsTurnOrigin['surface']): string {
+  if (status === 'missing') return 'I could not find that target on the current screen, so nothing was changed.';
+  if (status === 'ambiguous') return 'That command is ambiguous on the current screen, so I did not act. Please specify which target you want.';
+  return surface === 'widget'
+    ? 'That command is not supported in the compact widget, so nothing was changed.'
+    : 'That Windows app or browser command is not supported here, so nothing was changed.';
+}
+
+/**
+ * Resolves an identified Windows app command that cannot execute (missing, ambiguous, unsupported,
+ * confirmation-required, or low-confidence command selection) into a clear terminal result with
+ * zero tool dispatches and zero PI fallback.
+ */
+function resolveWindowsNoExecTerminal(
+  classification: ReflexClassification | null,
+  signal: AbortSignal,
+  mode: 'partial' | 'final' | 'undo',
+): ReflexActionResult | null {
+  if (mode !== 'final' || signal.aborted || !classification) return null;
+  if (!classification.addressed || classification.intent !== 'action' || classification.completeCommand === false) return null;
+  const origin = windowsTurn.getStore();
+  if (classification.terminalCommand) {
+    // Mixed request asking for separately requested analysis beyond the app command stays on PI.
+    if (classification.wholeRequest !== true) return null;
+    const status: WindowsCommandNoExecReason = classification.confidence >= jevChoiceConfidenceThreshold
+      ? classification.terminalCommand
+      : 'ambiguous';
+    const reply = windowsNoExecReply(status, origin?.surface);
+    return {
+      tool: 'windows_command',
+      arguments: { status },
+      result: { status },
+      outcome: 'refused',
+      terminalStatus: status,
+      reply,
+      note: `Fast path resolved Windows command as ${status} without running a tool: ${reply}`,
+    };
+  }
+  if (classification.target?.windowsCommand !== true) return null;
+  if (classification.wholeRequest !== true) return null;
+  if (classification.needsConfirmation) {
+    const reply = 'I did not run that command because it requires explicit confirmation. Nothing was changed.';
+    return {
+      tool: 'windows_command',
+      arguments: { status: 'refused', reason: 'confirmation_required' },
+      result: { status: 'refused', reason: 'confirmation_required' },
+      outcome: 'refused',
+      terminalStatus: 'refused',
+      reply,
+      note: `Fast path refused Windows command (confirmation required) without running a tool: ${reply}`,
+    };
+  }
+  if (classification.confidence < jevChoiceConfidenceThreshold) {
+    const reply = windowsNoExecReply('ambiguous', origin?.surface);
+    return {
+      tool: 'windows_command',
+      arguments: { status: 'ambiguous' },
+      result: { status: 'ambiguous' },
+      outcome: 'refused',
+      terminalStatus: 'ambiguous',
+      reply,
+      note: `Fast path resolved Windows command as ambiguous (low confidence) without running a tool: ${reply}`,
+    };
+  }
+  return null;
+}
+
 export async function executeReflexAction(
   classification: ReflexClassification | null,
   request: FastifyRequest,
@@ -471,6 +632,8 @@ export async function executeReflexAction(
   signal: AbortSignal,
   mode: 'partial' | 'final' | 'undo' = 'final',
 ): Promise<ReflexActionResult | null> {
+  const noExecTerminal = resolveWindowsNoExecTerminal(classification, signal, mode);
+  if (noExecTerminal) return noExecTerminal;
   if (reflexSkipReason(classification, request, signal, mode)) return null;
   const target = classification!.target!;
 
@@ -535,12 +698,16 @@ export async function executeReflexAction(
       activityId,
       source: request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
     });
+    const fallbackReply = target.windowsCommand
+      ? 'I ran that command, but could not record its result, so I cannot confirm its status. I did not try again.'
+      : undefined;
     return {
       tool: target.tool.name,
       arguments: target.arguments,
       result,
       outcome: 'error',
       note: `Reflex action ${target.tool.name} may have completed, but its result could not be recorded. Check its status before retrying.`,
+      ...(fallbackReply ? { reply: fallbackReply, terminalStatus: 'unverified' as const } : {}),
     };
   }
   request.server.jarvisActivityHub.publish({
@@ -555,6 +722,7 @@ export async function executeReflexAction(
     input: target.arguments,
   });
   const reply = target.turnReply?.(outcome, result);
+  const terminalStatus = target.turnStatus?.(outcome, result);
   return {
     tool: target.tool.name,
     arguments: target.arguments,
@@ -562,6 +730,7 @@ export async function executeReflexAction(
     outcome,
     note: `Reflex already did ${target.description ?? target.tool.name} (${outcome}): ${confirmation}`,
     ...(reply ? { reply } : {}),
+    ...(terminalStatus ? { terminalStatus } : {}),
   };
 }
 
@@ -627,13 +796,14 @@ export function logReflexDecision(
     ...(provider ? { provider } : {}),
     addressed: classification?.addressed ?? false,
     intent: classification?.intent ?? 'other',
-    tool: classification?.target?.tool.name ?? 'none',
+    tool: action?.tool ?? classification?.target?.tool.name ?? (classification?.terminalCommand ? 'windows_command' : 'none'),
     confidence: confidence < 0.5 ? '<0.5' : confidence <= 0.8 ? '0.5–0.8' : '>0.8',
     completeCommand: classification ? source === 'voice-partial'
       ? classification.completeCommand === true : classification.completeCommand !== false : false,
     executed: action?.outcome === 'ok',
-    reason: reason ?? (action ? action.outcome === 'ok' ? 'executed' : action.outcome :
+    reason: reason ?? (action ? (action.outcome === 'ok' ? 'executed' : (action.terminalStatus ?? action.outcome)) :
       reflexSkipReason(classification, request, signal, source === 'voice-partial' ? 'partial' : 'final') ?? 'execution_failed'),
+    ...(action?.terminalStatus ? { terminalStatus: action.terminalStatus } : {}),
     latencyMs: Math.min(600_000, Math.max(0, performance.now() - startedAt)),
     ...(timings ? { decisionMs: milliseconds(timings.decisionMs) } : {}),
     ...(timings?.actionMs === undefined ? {} : { actionMs: milliseconds(timings.actionMs) }),
@@ -685,9 +855,11 @@ function safeHttpUrl(value: string): boolean {
 export interface ReflexTargetOptions {
   /**
    * False when the turn carries an attachment or a picture or camera frame Dan chose: then no target may answer the turn
-   * by itself (a web destination), so the whole message, with what he attached, reaches PI.
+   * by itself, so the whole message, with what he attached, reaches PI.
    */
   readonly turnEnding?: boolean;
+  /** Optional additive Windows command targets supplied by future #2563 modules (show-data/edits). */
+  readonly extraWindowsTargets?: WindowsCommandTargetProvider;
 }
 
 export async function reflexTargets(request: FastifyRequest, browserGoal?: string, options: ReflexTargetOptions = {}): Promise<ReflexTarget[]> {
@@ -711,29 +883,30 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
   }
   const origin = windowsTurn.getStore();
   const windows = origin !== undefined && origin.ownerId === request.principal?.objectId;
-  // On Windows the internal browser can only act without a url in a tab shared with this turn. A message that is only a
-  // request to open one web destination (an address Dan wrote, or a trusted site by name; see webOpenRequest) may instead
-  // open exactly that destination in the internal browser: in the tab shared with this turn, the unshared originating tab
-  // or a new tab. The compact widget has no internal browser, another shared screen leaves the turn to PI, and a turn with
-  // an attachment or a chosen picture is PI's whole. Opening it is then the only browser choice: no generic browser task
-  // or PC app may handle the same words, so nothing but the verified address can be opened. A message that names a
-  // trusted site but asks for more or something else never gets a PC app choice for it either (unless it asks for an
-  // app), so a mistaken Decision cannot open the site another way; a page task on a shared tab keeps its browser choice.
+  const tools = request.server.jarvisTools.list();
   const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
-  const destination = windows && options.turnEnding !== false && (sharedTab || !request.requireSharedScreenContext) &&
-    origin?.surface !== 'widget' && browserGoal !== undefined ? webOpenRequest(browserGoal) : undefined;
-  const browserTarget = (!windows || sharedTab) && !destination;
-  const appName = requestedAppName(browserGoal);
-  const namesSite = windows && browserGoal !== undefined && namesTrustedWebDestination(browserGoal);
+  const turnEnding = options.turnEnding !== false;
+  // On Windows desktop/browser turns (not the compact widget, and not when another non-browser screen is required),
+  // expose all allowed web destinations (trusted sites + any explicit URLs in the message) as typed choices so Decision
+  // decides semantically with zero language-phrase matching. When a tab is shared, also expose browser_shared_page.
+  const canOpenWeb = windows && turnEnding && (sharedTab || !request.requireSharedScreenContext) &&
+    origin?.surface !== 'widget';
+  const webDestinations = canOpenWeb ? listWindowsWebDestinations(browserGoal) : [];
+  const browserTarget = !windows || sharedTab;
+  const extraTargets = origin !== undefined && windows && turnEnding && options.extraWindowsTargets
+    ? await options.extraWindowsTargets({ request, origin, sharedTab, workspace, tools, text: browserGoal ?? '', turnEnding })
+    : undefined;
   return createReflexTargets(
-    request.server.jarvisTools.list(), taskIds, browserTarget ? browserGoal : undefined, workspace,
-    // An empty name offers no app (undefined would fall back to the default, read from the same words).
-    namesSite && !(appName && explicitAppName(appName)) ? '' : appName,
+    tools, taskIds, browserTarget ? browserGoal : undefined, workspace,
+    // Never run hardcoded English/Danish app-name regex scraping on Windows turns.
+    windows ? '' : requestedAppName(browserGoal),
     windows ? {
       windows: true,
+      turnEnding,
       health: request.server.jarvisTools.get('health_query')?.moduleId === 'health',
       ...(sharedTab ? { sharedTab: true } : {}),
-      ...(destination ? { webDestination: { ...destination, sharedTab } } : {}),
+      ...(webDestinations.length > 0 ? { webDestinations } : {}),
+      ...(extraTargets && extraTargets.length > 0 ? { extraTargets } : {}),
     } : undefined,
   );
 }
@@ -746,64 +919,218 @@ export interface WindowsReflexOptions {
   readonly windows: true;
   /** Health is a page only when its module is enabled. */
   readonly health?: boolean;
-  /** The one web destination the message only asks to open, on a non-widget turn with no shared screen or a shared tab (#2553). */
-  readonly webDestination?: WebDestination & { readonly sharedTab: boolean };
-  /** An internal browser tab is shared with this turn, so a generic browser task acts on its page. */
+  /** True when the turn may end directly on the fast path (false when attachments/chosen pictures must reach PI). */
+  readonly turnEnding?: boolean;
+  /** Allowed web destinations Decision may open (trusted sites plus any explicit URLs in the message). */
+  readonly webDestinations?: readonly WebDestination[];
+  /** An internal browser tab is shared with this turn, so a browser page task acts on its current page. */
   readonly sharedTab?: boolean;
+  /** Additive Windows command targets supplied by future #2563 modules (show-data/edits). */
+  readonly extraTargets?: readonly ReflexTarget[];
 }
 
 /**
- * What Dan hears after the fast path opened a web destination, from the receipt alone. It never claims more than the
- * receipt shows, and a refusal (nothing done, or a limit PI should explain) is left to PI.
+ * Classifies a web-open receipt into a terminal status and plain reply. Always returns a clear terminal result —
+ * never falls back to PI or retries silently.
  */
-export function webOpenReply(name: string, outcome: ToolCallOutcome, result: unknown): string | undefined {
+export function webOpenTerminal(name: string, outcome: ToolCallOutcome, result: unknown): WindowsCommandTerminalResolution {
   const value = record(result);
   if (outcome === 'ok') {
-    if (value?.status === 'completed' && value.navigated === true) return `Opened ${name}.`;
+    if (value?.status === 'completed' && value.navigated === true) {
+      return { status: 'completed', reply: `Opened ${name}.` };
+    }
     if (value?.status === 'unverified' && value.navigated === true) {
       const stop = value.interstitial === 'login' ? 'a sign-in page'
         : value.interstitial === 'consent' ? 'a consent page'
           : value.interstitial === 'error' ? 'an error page' : undefined;
-      return stop
-        ? `Opened ${name}, but it is showing ${stop}. I left it there without clicking anything.`
-        : `Opened ${name}, but I could not confirm that the right page loaded. I did nothing else.`;
+      return {
+        status: 'unverified',
+        reply: stop
+          ? `Opened ${name}, but it is showing ${stop}. I left it there without clicking anything.`
+          : `Opened ${name}, but I could not confirm that the right page loaded. I did nothing else.`,
+      };
     }
-    return `I asked the browser to open ${name}, but could not confirm that it did. I did not try again; check the browser first.`;
+    return {
+      status: 'unverified',
+      reply: `I asked the browser to open ${name}, but could not confirm that it did. I did not try again; check the browser first.`,
+    };
   }
   if (outcome === 'error') {
     if (typeof value?.failure === 'string' && value.failure.startsWith('Opened ')) {
       // The open was confirmed; only the read after it failed or ran out of time.
-      return /time limit/u.test(value.failure)
-        ? `Opened ${name}, but the page did not finish loading in time for me to check it. I did nothing else and did not try again.`
-        : `Opened ${name}, but I could not read the page to confirm it loaded. I did nothing else and did not try again.`;
+      return {
+        status: 'unverified',
+        reply: /time limit/u.test(value.failure)
+          ? `Opened ${name}, but the page did not finish loading in time for me to check it. I did nothing else and did not try again.`
+          : `Opened ${name}, but I could not read the page to confirm it loaded. I did nothing else and did not try again.`,
+      };
     }
     if (value?.outcomeUnknown === true) {
-      return `I asked the browser to open ${name}, but it did not confirm, so I cannot tell whether it opened. I did not try again; check the browser first.`;
+      return {
+        status: 'unverified',
+        reply: `I asked the browser to open ${name}, but it did not confirm, so I cannot tell whether it opened. I did not try again; check the browser first.`,
+      };
     }
-    return `I could not open ${name}: the browser did not accept the request.`;
+    return {
+      status: 'failed',
+      reply: `I could not open ${name}: the browser did not accept the request.`,
+    };
   }
-  return undefined;
+  const refusal = typeof value?.refused === 'string' && value.refused.trim() ? value.refused.trim() : undefined;
+  const status: WindowsCommandTerminalStatus = /stale|changed|snapshot/iu.test(refusal ?? '') ? 'stale'
+    : /widget|compact|no internal browser|not available|not supported|unsupported|has not reported/iu.test(refusal ?? '') ? 'unsupported'
+      : 'refused';
+  return {
+    status,
+    reply: refusal
+      ? `I did not open ${name}: ${refusal}`
+      : `I did not open ${name} because the request was refused. Nothing was changed.`,
+  };
+}
+
+/** What Dan hears after the fast path attempted to open a web destination, from the receipt alone. */
+export function webOpenReply(name: string, outcome: ToolCallOutcome, result: unknown): string {
+  return webOpenTerminal(name, outcome, result).reply;
+}
+
+/** Classifies a shared internal browser page task receipt into a terminal status and plain reply. */
+export function browserSharedTerminal(outcome: ToolCallOutcome, result: unknown): WindowsCommandTerminalResolution {
+  const value = record(result);
+  if (outcome === 'ok') {
+    const summary = typeof value?.summary === 'string' && value.summary.trim() ? value.summary.trim() : undefined;
+    if (value?.status === 'completed') {
+      return { status: 'completed', reply: summary ?? 'Done on the shared browser page.' };
+    }
+    if (value?.status === 'unverified') {
+      return { status: 'unverified', reply: summary ?? 'I acted on the shared browser page, but could not confirm the result. I did not try again.' };
+    }
+    if (value?.status === 'not_completed') {
+      return { status: 'failed', reply: summary ?? 'I could not complete that on the shared browser page. I did not try again.' };
+    }
+    return { status: 'unverified', reply: summary ?? 'I could not confirm the result on the shared browser page. I did not try again.' };
+  }
+  if (outcome === 'refused') {
+    const refusal = typeof value?.refused === 'string' && value.refused.trim() ? value.refused.trim() : undefined;
+    const status: WindowsCommandTerminalStatus = /stale|changed|snapshot/iu.test(refusal ?? '') ? 'stale'
+      : /not shared|no shared|not supported|unsupported|widget/iu.test(refusal ?? '') ? 'unsupported'
+        : 'refused';
+    return {
+      status,
+      reply: refusal ?? 'I could not run that command on the shared browser page because it was refused. Nothing was changed.',
+    };
+  }
+  const failure = typeof value?.failure === 'string' && value.failure.trim() ? value.failure.trim() : undefined;
+  if (value?.outcomeUnknown === true) {
+    return { status: 'unverified', reply: failure ?? 'I could not confirm whether the browser command completed. I did not try again.' };
+  }
+  return { status: 'failed', reply: failure ?? 'The browser command failed. I did not try again.' };
+}
+
+/** Classifies a workspace_command receipt into a terminal status and plain reply. */
+export function workspaceCommandTerminal(
+  targetLabel: string,
+  arguments_: Record<string, unknown>,
+  outcome: ToolCallOutcome,
+  result: unknown,
+): WindowsCommandTerminalResolution {
+  const value = record(result);
+  if (outcome === 'ok') {
+    if (value?.applied === true) {
+      const operation = typeof arguments_.operation === 'string' ? arguments_.operation : '';
+      if (operation === 'navigate') {
+        const section = typeof arguments_.section === 'string' ? arguments_.section : undefined;
+        return {
+          status: 'completed',
+          reply: section ? `Opened ${section} in Settings.` : `Opened ${targetLabel}.`,
+        };
+      }
+      if (operation === 'control') {
+        const action = arguments_.action === 'select' ? 'Selected'
+          : arguments_.action === 'resume' ? 'Resumed' : 'Opened';
+        return { status: 'completed', reply: `${action} ${targetLabel}.` };
+      }
+      if (operation === 'context-panel') {
+        return {
+          status: 'completed',
+          reply: arguments_.action === 'close' ? 'Closed the context panel.' : 'Opened the context panel.',
+        };
+      }
+      if (operation === 'layout') {
+        return {
+          status: 'completed',
+          reply: arguments_.arrangement === 'tiled'
+            ? 'Arranged the workspace windows side by side.'
+            : 'Layered the workspace windows.',
+        };
+      }
+      const verb = operation === 'close' ? 'Closed'
+        : operation === 'focus' ? 'Focused'
+          : operation === 'minimise' ? 'Minimised'
+            : operation === 'restore' ? 'Restored'
+              : operation === 'resize' ? 'Resized'
+                : 'Opened';
+      return { status: 'completed', reply: `${verb} ${targetLabel}.` };
+    }
+    return {
+      status: 'unverified',
+      reply: 'I sent that Windows app command, but could not confirm that it was applied. I did not try again.',
+    };
+  }
+  if (outcome === 'refused') {
+    const refusal = typeof value?.refused === 'string' && value.refused.trim() ? value.refused.trim() : undefined;
+    const status: WindowsCommandTerminalStatus = /^The screen changed\b/u.test(refusal ?? '') ? 'stale'
+      : /^The screen does not offer\b/u.test(refusal ?? '') ? 'missing'
+        : /^Only a visible\b/u.test(refusal ?? '') ? 'unsupported'
+          : 'refused';
+    return {
+      status,
+      reply: refusal ?? 'I could not run that Windows app command because it was refused. Nothing was changed.',
+    };
+  }
+  const failure = typeof value?.failure === 'string' && value.failure.trim() ? value.failure.trim() : undefined;
+  if (value?.outcomeUnknown === true) {
+    return {
+      status: 'unverified',
+      reply: failure ?? 'I sent that Windows app command, but could not confirm whether it was applied. I did not try again.',
+    };
+  }
+  return { status: 'failed', reply: failure ?? 'The Windows app command failed. Nothing was retried.' };
 }
 
 /**
- * Opening the one web destination of the message in the internal browser, through the normal browser_do tool. The call
- * runs inside the fast path, so the tool opens and reads the page and stops before any action on it, and the turn ends
- * with a reply from that receipt.
+ * Opening one of the allowed web destinations in the internal browser, through the normal browser_do tool. Both
+ * current/shared-tab and new-tab variants are exposed as distinct typed choices so Decision decides semantically
+ * without any phrase regexes.
  */
 function createWebDestinationTargets(tool: RegisteredTool, windows: WindowsReflexOptions): ReflexTarget[] {
-  const destination = windows.webDestination;
-  if (!destination) return [];
-  // Asked for a new tab: a fresh tab of the same Windows app, never the tab Dan is on or its share (browser_do newTab).
-  const scope = destination.newTab
-    ? `open ${destination.name} (${destination.url}) in a new tab of the Jarvis internal browser`
-    : `open ${destination.name} (${destination.url}) in the Jarvis internal browser${destination.sharedTab ? ', in the tab Dan shared with this turn' : ''}`;
-  return [{
-    choice: 'open_web_address', tool,
-    arguments: { goal: `Open ${destination.url}`, url: destination.url, ...(destination.newTab ? { newTab: true } : {}) },
-    description: `${scope}, and nothing more`,
-    turnScope: scope,
-    turnReply: (outcome, result) => webOpenReply(destination.newTab ? `${destination.name} in a new tab` : destination.name, outcome, result),
-  }];
+  const destinations = windows.webDestinations;
+  if (!destinations || destinations.length === 0) return [];
+  const targets: ReflexTarget[] = [];
+  for (const destination of destinations) {
+    const currentScope = `open ${destination.name} (${destination.url}) in the Jarvis internal browser${windows.sharedTab ? ', in the tab Dan shared with this turn' : ''}`;
+    targets.push({
+      choice: `open_web_${destination.id}`,
+      tool,
+      windowsCommand: true,
+      arguments: { goal: `Open ${destination.url}`, url: destination.url },
+      description: `${currentScope}, and nothing more`,
+      turnScope: currentScope,
+      turnReply: (outcome, result) => webOpenTerminal(destination.name, outcome, result).reply,
+      turnStatus: (outcome, result) => webOpenTerminal(destination.name, outcome, result).status,
+    });
+    const newTabScope = `open ${destination.name} (${destination.url}) in a new tab of the Jarvis internal browser`;
+    targets.push({
+      choice: `open_web_${destination.id}_new_tab`,
+      tool,
+      windowsCommand: true,
+      arguments: { goal: `Open ${destination.url}`, url: destination.url, newTab: true },
+      description: `${newTabScope}, and nothing more`,
+      turnScope: newTabScope,
+      turnReply: (outcome, result) => webOpenTerminal(`${destination.name} in a new tab`, outcome, result).reply,
+      turnStatus: (outcome, result) => webOpenTerminal(`${destination.name} in a new tab`, outcome, result).status,
+    });
+  }
+  return targets;
 }
 
 /**
@@ -821,34 +1148,45 @@ export function createWorkspaceReflexTargets(
   windows?: WindowsReflexOptions,
 ): ReflexTarget[] {
   const targets: ReflexTarget[] = [];
-  const add = (description: string, arguments_: Record<string, unknown>) => {
+  const terminal = windows !== undefined && windows.turnEnding !== false;
+  const add = (description: string, arguments_: Record<string, unknown>, replyLabel: string) => {
     targets.push({
       choice: `workspace_${targets.length}`, tool, description,
       arguments: { commandId: randomUUID(), ...arguments_ },
+      ...(terminal ? {
+        windowsCommand: true,
+        turnScope: description,
+        turnReply: (outcome: ToolCallOutcome, result: unknown) =>
+          workspaceCommandTerminal(replyLabel, arguments_, outcome, result).reply,
+        turnStatus: (outcome: ToolCallOutcome, result: unknown) =>
+          workspaceCommandTerminal(replyLabel, arguments_, outcome, result).status,
+      } : {}),
     });
   };
   for (const { viewId, title } of snapshot.windows.slice(0, 32)) {
+    const displayTitle = title.trim() || viewId;
     for (const operation of ['show', 'focus', 'minimise', 'restore', 'close']) {
-      add(`${operation} the Jarvis workspace window ${JSON.stringify(title)} (${viewId})`, { operation, viewId });
+      add(`${operation} the Jarvis workspace window ${JSON.stringify(title)} (${viewId})`, { operation, viewId }, displayTitle);
     }
     add(`make the Jarvis workspace window ${JSON.stringify(title)} bigger`, {
       operation: 'resize', viewId, width: 0.9, height: 0.9, x: 0.05, y: 0.05,
-    });
+    }, displayTitle);
   }
   for (const arrangement of ['tiled', 'layered']) {
     add(`arrange Jarvis workspace windows ${arrangement}${arrangement === 'tiled' ? ' / side by side' : ''}`,
-      { operation: 'layout', arrangement });
+      { operation: 'layout', arrangement }, arrangement);
   }
   for (const action of ['open', 'close']) {
-    add(`${action} the Jarvis context panel`, { operation: 'context-panel', action });
+    add(`${action} the Jarvis context panel`, { operation: 'context-panel', action }, 'the context panel');
   }
   if (!windows) return targets;
   // App page navigation and the items the focused Windows surface advertises (#2553). Decision may only pick one of these.
   for (const [name, page] of [...windowsNavigationPages, ...(windows.health ? [['health', 'health'] as const] : [])]) {
-    add(`go to the Jarvis ${name} page`, { operation: 'navigate', page });
+    const pageTitle = name.charAt(0).toUpperCase() + name.slice(1);
+    add(`go to the Jarvis ${name} page`, { operation: 'navigate', page }, pageTitle);
   }
   for (const section of workspaceSettingsSections) {
-    add(`go to the ${section} section of Jarvis settings`, { operation: 'navigate', page: 'settings', section });
+    add(`go to the ${section} section of Jarvis settings`, { operation: 'navigate', page: 'settings', section }, section);
   }
   const context = snapshot.controlContext;
   if (context) {
@@ -860,12 +1198,12 @@ export function createWorkspaceReflexTargets(
         const offering = entries.filter(({ actions }) => actions.includes(action));
         offering.forEach(({ ref, label }, index) => {
           add(`${action} ${quotedTitle(label, 120)} on the ${context.surface} screen: ${list} item ${index + 1} of the ${offering.length} ${list} items that can be ${action === 'open' ? 'opened' : action === 'select' ? 'selected' : 'resumed'}${list === 'recent' ? ', most recent first' : ', in display order'}`,
-            { operation: 'control', revision: context.revision, ref, action });
+            { operation: 'control', revision: context.revision, ref, action }, label.trim() || ref);
         });
       }
     };
-    describe('visible', context.targets.slice(0, maxWindowsScreenControls));
-    describe('recent', context.recent.slice(0, 10));
+    describe('visible', (context.targets ?? []).slice(0, maxWindowsScreenControls));
+    describe('recent', (context.recent ?? []).slice(0, 10));
   }
   return targets;
 }
@@ -879,13 +1217,14 @@ export function createReflexTargets(
   windows?: WindowsReflexOptions,
 ): ReflexTarget[] {
   const targets: ReflexTarget[] = [];
+  const terminalWindows = windows !== undefined && windows.turnEnding !== false;
   for (const tool of tools) {
     if (tool.name === 'workspace_command' && workspace) {
       targets.push(...createWorkspaceReflexTargets(tool, workspace, windows));
       continue;
     }
     if (tool.name === 'pc_open') {
-      if (appName && !isEdgeAppName(appName) && !windows?.webDestination) {
+      if (!windows && appName && !isEdgeAppName(appName)) {
         targets.push({
           choice: `target_${targets.length}`,
           tool,
@@ -905,24 +1244,38 @@ export function createReflexTargets(
       continue;
     }
     if (!tool.reflexSafe) continue;
-    if (tool.name === 'browser_do' && windows?.webDestination) {
-      targets.push(...createWebDestinationTargets(tool, windows));
+    if (tool.name === 'browser_do') {
+      if (windows?.webDestinations && windows.webDestinations.length > 0) {
+        targets.push(...createWebDestinationTargets(tool, windows));
+      }
+      if (typeof browserGoal === 'string' && browserGoal.trim().length > 0 && browserGoal.length <= 4_000) {
+        if (windows) {
+          if (windows.sharedTab) {
+            const scope = 'perform a page action (scroll, click, type, select, or key) on the page already open in the shared internal browser tab';
+            targets.push({
+              choice: 'browser_shared_page',
+              tool,
+              arguments: { goal: browserGoal.trim() },
+              description: `${scope} (cannot open another website, browser, or app)`,
+              ...(terminalWindows ? {
+                windowsCommand: true,
+                turnScope: scope,
+                turnReply: (outcome, result) => browserSharedTerminal(outcome, result).reply,
+                turnStatus: (outcome, result) => browserSharedTerminal(outcome, result).status,
+              } : {}),
+            });
+          }
+        } else {
+          targets.push({
+            choice: `target_${targets.length}`,
+            tool,
+            arguments: { goal: browserGoal.trim() },
+          });
+        }
+      }
       continue;
     }
     const required = Array.isArray(tool.inputSchema.required) ? tool.inputSchema.required : [];
-    if (tool.name === 'browser_do' && typeof browserGoal === 'string' &&
-        browserGoal.trim().length > 0 && browserGoal.length <= 4_000) {
-      targets.push({
-        choice: `target_${targets.length}`,
-        tool,
-        arguments: { goal: browserGoal.trim() },
-        // On Windows this runs on the shared tab's current page only: it has no address to open.
-        ...(windows?.sharedTab ? {
-          description: 'do this on the page already in the internal browser tab Dan shared with this turn (it cannot open another website, browser or app)',
-        } : {}),
-      });
-      continue;
-    }
     if (required.length === 0) {
       targets.push({ choice: `target_${targets.length}`, tool, arguments: {} });
       continue;
@@ -936,6 +1289,9 @@ export function createReflexTargets(
         });
       }
     }
+  }
+  if (windows?.extraTargets && windows.extraTargets.length > 0) {
+    targets.push(...windows.extraTargets);
   }
   return targets;
 }
@@ -954,11 +1310,6 @@ function requestedAppName(text: string | undefined): string | undefined {
         return code < 32 || code === 127;
       })) return undefined;
   return name;
-}
-
-/** An app name that says it is an app ("the Orca app"), not a website. */
-function explicitAppName(value: string): boolean {
-  return /\s(?:app|appen|application|program|programmet)$/iu.test(value.trim());
 }
 
 function isEdgeAppName(value: string): boolean {
@@ -1003,11 +1354,13 @@ export interface ReflexTurnOptions {
   readonly onLatency?: (phase: 'reflex_targets' | 'jev' | 'reflex_action', startedAt: number) => void;
   /** See ReflexTargetOptions.turnEnding. */
   readonly turnEnding?: boolean;
+  /** Optional additive Windows command targets supplied by future #2563 modules (show-data/edits). */
+  readonly extraWindowsTargets?: WindowsCommandTargetProvider;
 }
 
 /**
  * The Decision fast path for one owner message, shared by Chat and Voice: build the safe targets, ask Decision for one,
- * and run it only when every check passes. Best effort: any failure returns null and PI handles the message as usual.
+ * and run it (or return a clear terminal non-execution status for identified Windows commands) without PI fallback.
  */
 export async function runReflexTurn(
   request: FastifyRequest,
@@ -1032,7 +1385,13 @@ export async function runReflexTurn(
     const targetsStartedAt = performance.now();
     let targets: ReflexTarget[];
     try {
-      const resolvedTargets = await raceWithAbort(reflexTargets(request, text, { turnEnding: options.turnEnding !== false }), classificationSignal);
+      const resolvedTargets = await raceWithAbort(
+        reflexTargets(request, text, {
+          turnEnding: options.turnEnding !== false,
+          ...(options.extraWindowsTargets ? { extraWindowsTargets: options.extraWindowsTargets } : {}),
+        }),
+        classificationSignal,
+      );
       if (resolvedTargets === undefined) return null;
       targets = resolvedTargets;
     } finally {
@@ -1040,11 +1399,18 @@ export async function runReflexTurn(
     }
     if (classificationSignal.aborted) return null;
 
+    const origin = windowsTurn.getStore();
+    const windows = origin !== undefined && origin.ownerId === request.principal?.objectId;
+    const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
+    const windowsContext: ReflexContext | undefined = windows && options.turnEnding !== false
+      ? { windows: { surface: origin.surface, sharedTab } }
+      : undefined;
+
     const jevStartedAt = performance.now();
     attempted = true;
     try {
       const result = await raceWithAbort(
-        classifier.classify(text, targets, classificationSignal),
+        classifier.classify(text, targets, classificationSignal, windowsContext),
         classificationSignal,
       );
       if (result === undefined) return null;
@@ -1060,7 +1426,7 @@ export async function runReflexTurn(
     const actionStartedAt = performance.now();
     action = await executeReflexAction(classification, request, messageId, signal);
     // The action is timed apart from the decision: for a browser open it is the native open, its receipt and one read.
-    if (action) {
+    if (action && action.tool !== 'windows_command') {
       actionMs = performance.now() - actionStartedAt;
       options.onLatency?.('reflex_action', actionStartedAt);
     }
@@ -1080,6 +1446,7 @@ export async function runReflexTurn(
 /** What the Windows fast path leaves for a turn: a finished reply (PI never starts), a note for PI, or nothing. */
 export interface WindowsFastPathOutcome {
   readonly reply?: string;
+  readonly terminalStatus?: WindowsCommandTerminalStatus;
   readonly note?: string;
   /** With a reply: what the next PI turn of the session is told about this one (fastPathAnswerNote). */
   readonly answerNote?: string;
@@ -1089,7 +1456,11 @@ export interface WindowsFastPathOutcome {
 export function windowsFastPathOutcome(action: ReflexActionResult | null): WindowsFastPathOutcome {
   if (action?.reply) {
     const answerNote = fastPathAnswerNote(action);
-    return { reply: action.reply, ...(answerNote ? { answerNote } : {}) };
+    return {
+      reply: action.reply,
+      ...(action.terminalStatus ? { terminalStatus: action.terminalStatus } : {}),
+      ...(answerNote ? { answerNote } : {}),
+    };
   }
   const note = reflexTurnNote(action);
   return note ? { note } : {};
@@ -1159,9 +1530,11 @@ export function fastPathAnswerNote(action: ReflexActionResult): string | undefin
   if (!action.reply) return undefined;
   const value = record(action.result);
   const tabId = typeof value?.tabId === 'string' && /^web-[a-f0-9-]{36}$/iu.test(value.tabId) ? value.tabId : undefined;
+  const followUp = browserTools.has(action.tool)
+    ? 'If Dan now refers to "it", "there" or "that page", he means that page: check it before acting, and do not open it again unless he asks.'
+    : 'Do not repeat or undo it unless Dan asks.';
   return `[Dan's previous message in this conversation was answered by the fast decision path without you, so it is not in your conversation. ${action.note}` +
-    `${tabId ? ` The page is in internal browser tab ${tabId}.` : ''} Jarvis told Dan: ${JSON.stringify(action.reply)} ` +
-    'If Dan now refers to "it", "there" or "that page", he means that page: check it before acting, and do not open it again unless he asks.]';
+    `${tabId ? ` The page is in internal browser tab ${tabId}.` : ''} Jarvis told Dan: ${JSON.stringify(action.reply)} ${followUp}]`;
 }
 
 /** Remembers a turn the fast path answered without PI, for the next PI turn of the same session. */

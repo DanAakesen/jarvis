@@ -163,7 +163,7 @@ export function isRegisteredLogEvent(event: string): boolean {
  */
 export function safeHistoricalLogFields(input: Record<string, unknown>): Record<string, unknown> {
   const categories = new Set([
-    'kind', 'method', 'reason', 'phase', 'stage', 'lastStage', 'outcome', 'decision', 'status',
+    'kind', 'method', 'reason', 'phase', 'stage', 'lastStage', 'outcome', 'decision', 'status', 'terminalStatus',
     'language', 'scope', 'source', 'channel', 'closedBy', 'family', 'verdict', 'cachePath',
     'sessionStartType', 'part', 'provider', 'intent', 'confidence', 'command', 'action',
     'errorCode', 'errorType', 'param', 'state', 'rung', 'toolBudgetRung', 'probe', 'folder', 'fallbackReason',
@@ -220,12 +220,16 @@ const chatLatencyPhases = new Set([
   'model_to_first_delta', 'agent_pre_model', 'agent_first_delta', 'agent_auth', 'session_start',
   'model_auth_max', 'model_request_max',
 ]);
+const windowsCommandTerminalStatuses = new Set([
+  'completed', 'missing', 'ambiguous', 'unsupported', 'stale', 'refused', 'failed', 'unverified',
+]);
 const reflexReasons = new Set([
   'executed', 'unavailable', 'cancelled', 'not_addressed', 'not_action', 'incomplete_command',
   'low_confidence', 'confirmation_required', 'no_target', 'unsafe_target', 'unauthorized',
   'audit_unavailable', 'invalid_arguments', 'execution_failed', 'refused', 'error',
   'already_executed', 'shared_context_required', 'billing', 'auth', 'rate_limited', 'timeout',
   'invalid_answer', 'network_error', 'partial_request',
+  ...windowsCommandTerminalStatuses,
 ]);
 const visualPathReasons = new Set([
   'image_attached', 'image_request_accepted', 'image_context_limit',
@@ -999,6 +1003,9 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
         (reflexReasons.has(input.reason) || /^http_[1-5]\d{2}$/u.test(input.reason))) {
       fields.reason = input.reason;
     }
+    if (typeof input.terminalStatus === 'string' && windowsCommandTerminalStatuses.has(input.terminalStatus)) {
+      fields.terminalStatus = input.terminalStatus;
+    }
     if (typeof input.latencyMs === 'number' && Number.isFinite(input.latencyMs) &&
         input.latencyMs >= 0 && input.latencyMs <= 600_000) fields.latencyMs = input.latencyMs;
   }
@@ -1153,6 +1160,10 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       input.msg === 'chat.fast_path_turn') {
     if (input.channel === 'chat' || input.channel === 'voice') fields.channel = input.channel;
     if (['ok', 'failed', 'cancelled', 'timeout', 'superseded'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    if ((input.msg === 'voice.fast_path_turn' || input.msg === 'chat.fast_path_turn') &&
+        typeof input.terminalStatus === 'string' && windowsCommandTerminalStatuses.has(input.terminalStatus)) {
+      fields.terminalStatus = input.terminalStatus;
+    }
     if (typeof input.estimated === 'boolean') fields.estimated = input.estimated;
     for (const key of ['firstTextMs', 'totalMs', 'transcriptToFirstTextMs', 'transcriptToDoneMs', 'transcriptToSpeakMs',
       'inputTokens', 'cachedTokens', 'outputTokens']) {

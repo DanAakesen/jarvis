@@ -10,6 +10,7 @@ import type { ReflexClassifier } from '../core/reflex.js';
 import type { ToolCallStore } from '../core/tool-calls.js';
 import type { WindowsBrowserFrame } from '../core/windows-browser.js';
 import { windowsOriginForMessage, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
 import { failureCopy } from '@jarvis/contracts';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
@@ -835,15 +836,17 @@ describe('GPT-Live authoritative client events', () => {
       const logs: string[] = [];
       const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
       const browserAgent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
+      let decisionCalls = 0;
       const relay = await startRelay(storeFor('720'), {
         async *stream(input) { order.push('pi'); inputs.push(input); yield 'PI answered.'; },
       }, logs, {
         reflexClassifier: {
           classify: async (_text, targets) => {
+            decisionCalls += 1;
             order.push('decision');
             await later(30);
             return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-              target: targets.find(({ choice }) => choice === 'open_web_address') ?? null };
+              target: decisionCalls === 1 ? targets.find(({ choice }) => choice === 'open_web_orca') ?? null : null };
           },
         },
         toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
@@ -917,31 +920,69 @@ describe('GPT-Live authoritative client events', () => {
       expect(frames.filter(({ kind }) => kind === 'open')).toHaveLength(1);
     }, 20_000);
 
-    it('handles model-driven shared-tab scroll area and browser open on the real Voice path (#2553)', async () => {
+    it('proves Voice dispatch counts across browser open, shared-tab scroll, workspace nav, terminal errors, and PI pass-through (#2553)', async () => {
       const inputs: ConversationAgentInput[] = [];
+      const workspaceSent: Array<Record<string, unknown>> = [];
+      const logs: string[] = [];
       let scrolled = false;
+      let decisionStep = 0;
       const browserAgent = createBrowserAgent(
         { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true }) },
         { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' as const }) },
       );
       const relay = await startRelay(storeFor('72058'), {
         async *stream(input) { inputs.push(input); yield 'PI answered.'; },
-      }, undefined, {
+      }, logs, {
         reflexClassifier: {
-          classify: async (_text, targets) => ({
-            addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-            target: targets.find(({ choice }) => choice === 'open_web_address')
-              ?? targets.find(({ tool }) => tool.name === 'browser_do')
-              ?? null,
-          }),
+          classify: async (_text, targets) => {
+            decisionStep += 1;
+            if (decisionStep === 1) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
+            }
+            if (decisionStep === 2) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ choice }) => choice === 'open_web_orca_new_tab') ?? null };
+            }
+            if (decisionStep === 3) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ choice }) => choice === 'browser_shared_page') ?? null };
+            }
+            if (decisionStep === 4) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ arguments: a }) => a.operation === 'navigate' && a.page === 'notes') ?? null };
+            }
+            if (decisionStep === 5) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null, terminalCommand: 'missing' };
+            }
+            if (decisionStep === 6) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null, terminalCommand: 'ambiguous' };
+            }
+            if (decisionStep === 7) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null, terminalCommand: 'unsupported' };
+            }
+            if (decisionStep === 8) {
+              return { addressed: true, intent: 'question', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null };
+            }
+            return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: false,
+              target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
+          },
         },
         toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
-        modules: [createBrowserAgentModule(browserAgent)],
+        modules: [
+          createBrowserAgentModule(browserAgent),
+          { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+        ],
       });
       relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
       const lease = crypto.randomUUID(), tabId = 'web-' + crypto.randomUUID(), grant = crypto.randomUUID();
       const connection: { sessionId: string } = relay.broker.connect(relay.owner, (event, data) => {
         if (event === 'workspace-command' && 'command' in data) {
+          workspaceSent.push(data.command as unknown as Record<string, unknown>);
           setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, data.command.commandId, true));
         }
         return true;
@@ -985,15 +1026,16 @@ describe('GPT-Live authoritative client events', () => {
         windowsTabGrant: grant,
       }));
 
-      // 1. Plain v1 open in the active shared tab -> 1 open + 1 inspect.
+      // 1. Plain v1 open in the active shared tab -> 1 open + 1 inspect, 0 PI dispatches.
       say(relay, 't58-yt', 'Open YouTube', 0, 120);
       delegate(relay, 'del-t58-yt', 120);
       await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-yt'), 'YouTube voice open');
       expect(commentary(relay).find(e => e.delegation_id === 'del-t58-yt')?.content).toContain('Opened YouTube.');
       expect(frames.map(f => f.kind)).toEqual(['open', 'inspect']);
       expect(frames[0]).toMatchObject({ kind: 'open', tabId, url: 'https://www.youtube.com/', create: false });
+      expect(inputs).toHaveLength(0);
 
-      // 2. Plain v1 new-tab open -> fresh unshared tab (create: true), no duplicate tab.
+      // 2. Plain v1 new-tab open -> fresh unshared tab (create: true), 0 PI dispatches.
       const beforeOrca = frames.length;
       say(relay, 't58-orca', 'Open Orca in a new tab', 300, 450);
       delegate(relay, 'del-t58-orca', 450);
@@ -1003,8 +1045,9 @@ describe('GPT-Live authoritative client events', () => {
       expect(orcaFrames.map(f => f.kind)).toEqual(['open', 'inspect']);
       expect(orcaFrames[0]).toMatchObject({ kind: 'open', url: 'https://orca.dev/', create: true });
       expect(orcaFrames[0]!.tabId).not.toBe(tabId);
+      expect(inputs).toHaveLength(0);
 
-      // 3. Model-driven scroll on the still-shared tab -> 1 scroll act on root "Page" scroll area + 2 inspects, zero redundant re-share.
+      // 3. Model-driven scroll on the still-shared tab -> finishes directly on fast path, 0 PI dispatches!
       const beforeScroll = frames.length;
       say(relay, 't58-scroll', 'Move down a bit', 600, 720);
       delegate(relay, 'del-t58-scroll', 720);
@@ -1016,8 +1059,46 @@ describe('GPT-Live authoritative client events', () => {
         tabId,
         input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: scrollSnapshotId },
       });
-      expect(inputs).toHaveLength(1);
-    }, 20_000);
+      expect(inputs).toHaveLength(0);
+
+      // 4. Workspace navigation command -> finishes directly on fast path, 0 PI dispatches!
+      const beforeNav = workspaceSent.length;
+      say(relay, 't58-nav', 'Go to Notes', 900, 1020);
+      delegate(relay, 'del-t58-nav', 1020);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-nav'), 'workspace nav voice');
+      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-nav')?.content).toContain('Opened Notes.');
+      expect(workspaceSent.slice(beforeNav)).toEqual([expect.objectContaining({ operation: 'navigate', page: 'notes' })]);
+      expect(inputs).toHaveLength(0);
+
+      // 5-7. Terminal no-exec statuses (missing, ambiguous, unsupported) -> clear spoken result, 0 tool calls, 0 PI dispatches!
+      const beforeNoExecFrames = frames.length;
+      const beforeNoExecWs = workspaceSent.length;
+      for (const [id, from, label] of [['missing', 1200, 'Click the missing thing'], ['ambiguous', 1500, 'Open the item'], ['unsupported', 1800, 'Do unsupported action']] as const) {
+        say(relay, `t58-${id}`, label, from, from + 100);
+        delegate(relay, `del-t58-${id}`, from + 100);
+        await until(() => commentary(relay).some(e => e.delegation_id === `del-t58-${id}`), `voice terminal ${id}`);
+        expect(commentary(relay).find(e => e.delegation_id === `del-t58-${id}`)?.content).toEqual(expect.any(String));
+      }
+      expect(frames).toHaveLength(beforeNoExecFrames);
+      expect(workspaceSent).toHaveLength(beforeNoExecWs);
+      expect(inputs).toHaveLength(0);
+
+      // 8-9. Normal non-command + separately requested analysis beyond app data -> PI runs once for each, 0 fast-path tool calls!
+      say(relay, 't58-q', 'What is the weather?', 2100, 2200);
+      delegate(relay, 'del-t58-q', 2200);
+      await until(() => inputs.length === 1, 'non-command PI voice turn');
+      say(relay, 't58-analyze', 'Open YouTube and summarize my feed', 2400, 2500);
+      delegate(relay, 'del-t58-analyze', 2500);
+      await until(() => inputs.length === 2, 'analysis PI voice turn');
+      expect(frames).toHaveLength(beforeNoExecFrames);
+      expect(workspaceSent).toHaveLength(beforeNoExecWs);
+      expect(decisionStep).toBe(9);
+      const fastPathLogs = logs.flatMap(c => c.split('\n').filter(Boolean))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(({ msg }) => msg === 'voice.fast_path_turn');
+      expect(fastPathLogs.map(({ terminalStatus }) => terminalStatus))
+        .toEqual(['completed', 'completed', 'completed', 'completed', 'missing', 'ambiguous', 'unsupported']);
+    }, 30_000);
 
     it('takes the Windows context handshake, and later shares, switches and unshares, only from the next utterance (#2553)', async () => {
       let count = 0;
@@ -1154,7 +1235,7 @@ describe('GPT-Live authoritative client events', () => {
         { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
       const relay = await startRelay(store, { async *stream() { yield 'PI answered.'; } }, undefined, {
         reflexClassifier: { classify: async (_text, targets) => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false,
-          wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_address') ?? null }) },
+          wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_orca') ?? null }) },
         toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
         modules: [createBrowserAgentModule(browserAgent)],
       });
@@ -1426,18 +1507,21 @@ describe('GPT-Live authoritative client events', () => {
       expect(describeTurn.windowsScreen).toContain('"Draft: Morning brief" ref=draft-1 actions=select');
       expect(commands.length).toBe(beforeDescribe);
 
-      // Turn 3 (Decision fast path on Voice): runs full Chat rail select once and deduplicates a PI replay with a new commandId.
+      // Turn 3 (Decision fast path on Voice): runs full Chat rail select once and finishes directly with 0 PI dispatches.
       const beforeFastPath = commands.length;
+      const beforePiCount = inputs.length;
       decisionPick = (targets) => targets.find(({ arguments: args }) =>
         args.operation === 'control' && args.ref === 'rail-chat' && args.action === 'select')?.choice;
       plan = [{ operation: 'control', revision: 'r-voice-1', ref: 'rail-chat', action: 'select' }];
-      const fastPathTurn = await voiceTurn('v3', 'Go to the Chat page', 800);
+      say(relay, 'v3-in', 'Go to the Chat page', 800, 900);
+      delegate(relay, 'v3', 900);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'v3'), 'voice fast-path turn v3');
       decisionPick = undefined;
-      expect(fastPathTurn.fastPathNote).toContain('Already acted on');
+      expect(commentary(relay).find(e => e.delegation_id === 'v3')?.content).toBe('Selected Go to full Chat page in Jarvis.');
+      expect(inputs).toHaveLength(beforePiCount);
       expect(commands.slice(beforeFastPath)).toEqual([
         expect.objectContaining({ operation: 'control', revision: 'r-voice-1', ref: 'rail-chat', action: 'select' }),
       ]);
-      expect(toolResults.at(-1)).toMatchObject({ outcome: 'ok', result: { applied: true, ref: 'rail-chat', action: 'select' } });
     }, 30_000);
 
     it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {

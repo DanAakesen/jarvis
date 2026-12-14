@@ -689,18 +689,42 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
       expect(describeTurn.windowsScreen).toContain('"Draft: Evening summary" ref=draft-brief actions=select');
       expect(commands.length).toBe(beforeDescribe);
 
-      // Decision fast path runs note-2 open once; if PI tries to repeat the same control with a fresh commandId, replay deduplicates it.
+      // Decision fast path runs note-2 open directly and ends the turn with 0 PI dispatches.
       const beforeFastPath = commands.length;
+      const beforePi = piInputs.length;
       decisionChoice = (targets) => targets.find(({ arguments: args }) =>
         args.operation === 'control' && args.ref === 'note-2' && args.action === 'open')?.choice;
       plan = [{ operation: 'control', revision: 'r-notes', ref: 'note-2', action: 'open' }];
-      const fastPathTurn = await turn('Open the note below that');
+      const fastPathResponse = await app.inject({
+        method: 'POST', url: '/conversation/sessions/1/turns',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        payload: { text: 'Open the note below that', windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' } },
+      });
       decisionChoice = undefined;
-      expect(fastPathTurn.fastPathNote).toContain('Already acted on');
+      expect(fastPathResponse.statusCode).toBe(200);
+      expect(fastPathResponse.body).toContain('Opened Note · Shopping list.');
+      expect(piInputs).toHaveLength(beforePi);
       expect(commands.slice(beforeFastPath)).toEqual([
         expect.objectContaining({ operation: 'control', revision: 'r-notes', ref: 'note-2', action: 'open' }),
       ]);
-      expect(results.at(-1)).toMatchObject({ outcome: 'ok', result: { applied: true, operation: 'control', ref: 'note-2', action: 'open' } });
+
+      // Terminal fast-path failure/refusal: when the app refuses a visible control, fast path finishes with a clear terminal
+      // reply and 0 PI dispatches (no retry, no substitute).
+      const beforeRefusal = commands.length;
+      decisionChoice = (targets) => targets.find(({ arguments: args }) =>
+        args.operation === 'control' && args.ref === 'rail-proactive' && args.action === 'select')?.choice;
+      const refusedResponse = await app.inject({
+        method: 'POST', url: '/conversation/sessions/1/turns',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        payload: { text: 'Open Proactive', windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' } },
+      });
+      decisionChoice = undefined;
+      expect(refusedResponse.statusCode).toBe(200);
+      expect(refusedResponse.body).toContain('The workspace could not apply the command.');
+      expect(piInputs).toHaveLength(beforePi);
+      expect(commands.slice(beforeRefusal)).toEqual([
+        expect.objectContaining({ operation: 'control', revision: 'r-notes', ref: 'rail-proactive', action: 'select' }),
+      ]);
 
       // Negative validator checks for PI: app refusal, resume action, recent open ref, wrong action on visible ref, stale revision, foreign app.
       broker.updateSnapshot(ownerId, connection.sessionId, snapshotWithRecent('tasks', 'notes', mixedTargets), clientId);
