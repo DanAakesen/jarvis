@@ -153,15 +153,6 @@ struct JarvisChatScreen: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
-        .jarvisPageHeader {
-            JarvisChatHeader(
-                title: JarvisDestination.chat.localizedTitle(language: appLanguage),
-                language: appLanguage,
-                needsYouCount: displayedNeedsYouCount
-            ) {
-                presentedSheet = .activity(.activity)
-            }
-        }
         .onChange(of: notificationContextError, initial: true) { _, error in
             if let error { model.actionError = error }
         }
@@ -346,6 +337,16 @@ struct JarvisChatScreen: View {
         onReplyTargetOpened?(acknowledgedRevision)
     }
 
+    private var chatHeader: some View {
+        JarvisChatHeader(
+            title: JarvisDestination.chat.localizedTitle(language: appLanguage),
+            language: appLanguage,
+            needsYouCount: displayedNeedsYouCount
+        ) {
+            presentedSheet = .activity(.activity)
+        }
+    }
+
     @ViewBuilder
     private var conversation: some View {
         if model.isLoading && model.messages.isEmpty {
@@ -356,6 +357,7 @@ struct JarvisChatScreen: View {
                 fillsAvailableHeight: true,
                 identifier: "chat.history.loading"
             )
+            .jarvisPageHeader { chatHeader }
         } else if let error = model.historyError, model.messages.isEmpty {
             JarvisStateView(
                 title: "Chat unavailable",
@@ -370,6 +372,7 @@ struct JarvisChatScreen: View {
                 ) { Task { await model.retryHistory() } }
                 )
             )
+            .jarvisPageHeader { chatHeader }
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -452,7 +455,6 @@ struct JarvisChatScreen: View {
                 }
                 .accessibilityIdentifier("chat.transcript")
                 .scrollDismissesKeyboard(.interactively)
-                .scrollEdgeEffectHidden(true, for: .bottom)
                 .modifier(JarvisChatFollowLatest(
                     proxy: proxy,
                     contentState: JarvisChatFollowContent(
@@ -482,7 +484,8 @@ struct JarvisChatScreen: View {
                     focusRequest: model.replyFocusRequest,
                     latestMessageID: model.renderedRows.last?.id,
                     prependAnchor: model.prependAnchor,
-                    followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true
+                    followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true,
+                    header: chatHeader.jarvisTypeBoundary()
                 ))
                 .onChange(of: model.isSending) { _, sending in
                     if sending { liveToolsExpanded = true }

@@ -140,4 +140,3 @@ public struct ComposerFocusSync: Equatable, Sendable {
         return .none
     }
 }
-

@@ -144,7 +144,12 @@ private struct JarvisPageHeaderModifier: ViewModifier {
 extension View {
     /// Transparent floating header; content scrolls underneath with resting safe-area clearance.
     func jarvisPageHeader<Header: View>(@ViewBuilder _ header: () -> Header) -> some View {
-        modifier(JarvisPageHeaderModifier(header: header().jarvisTypeBoundary()))
+        jarvisPageHeader(erased: header().jarvisTypeBoundary())
+    }
+
+    /// Attaches an already type-erased floating header without introducing a second `AnyView` boundary (#2454).
+    func jarvisPageHeader(erased header: AnyView) -> some View {
+        modifier(JarvisPageHeaderModifier(header: header))
     }
 
     /// The common top-level page chrome. Apply before footer insets so the screen keeps ownership of footer order.

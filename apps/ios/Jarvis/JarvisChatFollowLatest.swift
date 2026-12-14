@@ -77,6 +77,10 @@ struct JarvisChatFollowLatest: ViewModifier {
     var latestMessageID: String?
     var prependAnchor: JarvisChatPrependAnchor?
     var followsCarPlayVoice = false
+    /// Type-erased page header attached directly to the transcript `ScrollView` so iOS 26's
+    /// `.safeAreaBar(edge: .top)` applies its resting top content inset and does not swallow
+    /// touches on top-of-transcript controls such as "Load earlier messages" (#91).
+    let header: AnyView
     @Environment(\.scenePhase) private var scenePhase
     @State private var follow = ChatFollowState()
     @State private var position = ScrollPosition()
@@ -129,6 +133,7 @@ struct JarvisChatFollowLatest: ViewModifier {
                     scheduleFollowBottom(materialize: false)
                 }
             }
+            .jarvisPageHeader(erased: header)
             .onChange(of: followsCarPlayVoice, initial: true) { _, active in
                 if active {
                     focusTask?.cancel()

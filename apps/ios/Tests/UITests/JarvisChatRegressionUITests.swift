@@ -38,29 +38,98 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "False jump-to-bottom arrow appeared when cold reply notification landed on the latest row"
         )
 
-        // Scroll to the top of the first unified page: Load earlier messages must exist (no session isolation).
+        // Scroll to the top of the first unified page: Load earlier messages must exist (no session isolation)
+        // and sit completely below the visible sticky Chat header so it is clearly readable and tappable.
         let transcript = app.scrollViews["chat.transcript"]
         XCTAssertTrue(transcript.waitForExistence(timeout: 5))
-        let loadOlder = scrollUpToFind(app.buttons["chat.loadOlder"], in: transcript, maxSwipes: 18, fast: true)
+        let coldHeaderBottom = visibleHeaderBottom()
+        let loadOlder = scrollUpToFind(
+            app.buttons["chat.loadOlder"],
+            in: transcript,
+            belowHeaderBottom: coldHeaderBottom,
+            maxSwipes: 18,
+            fast: true
+        )
         XCTAssertTrue(loadOlder.exists, "Load earlier messages was missing after rollover-session reply notification")
+        assertClearsHeaderAndDock(
+            loadOlder,
+            headerBottom: coldHeaderBottom,
+            dock: dock,
+            context: "cold reply notification at top of first unified page"
+        )
+        let page1AnchorRow = userMessageContaining("Synthetic paged history 71.")
+        XCTAssertTrue(
+            page1AnchorRow.waitForExistence(timeout: 4),
+            "Top row 71 of the first unified page should be visible before tapping Load earlier messages"
+        )
+        assertVisibleInTranscript(
+            page1AnchorRow,
+            belowHeaderBottom: coldHeaderBottom,
+            dock: dock,
+            context: "top row 71 before tapping Load earlier messages"
+        )
 
-        // Tapping Load earlier messages prepends page 2 without dragging back to the bottom.
+        // Tapping the actual Load earlier messages button prepends page 2, retains reading position at row 71,
+        // and does not drag back to the bottom.
         loadOlder.tap()
         XCTAssertTrue(
             waitUntil(timeout: 6) {
                 let button = self.app.buttons["chat.loadOlder"]
-                return !button.exists || !button.isHittable || button.frame.maxY < transcript.frame.minY
+                return !button.exists || !button.isHittable || button.frame.maxY <= coldHeaderBottom
             },
-            "Prepending earlier messages did not anchor above the newly loaded unified page"
+            "Tapping Load earlier messages did not load an earlier page and move the button above the visible header"
         )
-        let olderRow = scrollUpToFind(reply(id: "70"), in: transcript, maxSwipes: 8)
-        XCTAssertTrue(
-            waitForReply(olderRow, containing: "Synthetic paged history 70.", timeout: 4),
-            "Prepending earlier messages did not load unified earlier history row 70"
+        assertVisibleInTranscript(
+            page1AnchorRow,
+            belowHeaderBottom: coldHeaderBottom,
+            dock: dock,
+            context: "reading position anchor row 71 after tapping Load earlier messages"
         )
         XCTAssertTrue(
             waitUntil(timeout: 3) { self.jumpToLatestButton.exists },
             "Prepending earlier messages unexpectedly dragged Chat back to the bottom"
+        )
+        let olderRow = scrollUpToFind(
+            reply(id: "70"),
+            in: transcript,
+            belowHeaderBottom: coldHeaderBottom,
+            maxSwipes: 8
+        )
+        XCTAssertTrue(
+            waitForReply(olderRow, containing: "Synthetic paged history 70.", timeout: 4),
+            "Prepending earlier messages did not load unified earlier history row 70"
+        )
+        assertVisibleInTranscript(
+            olderRow,
+            belowHeaderBottom: coldHeaderBottom,
+            dock: dock,
+            context: "newly loaded earlier row 70"
+        )
+
+        // Tapping Jump to latest from the prepended page returns cleanly to newest row 120 and clears the arrow.
+        jumpToLatestButton.tap()
+        XCTAssertTrue(
+            waitForReply(latestPush, containing: "Synthetic push reply 120 from the rollover session.", timeout: 8),
+            "Jump to latest did not return to message 120 after prepending earlier messages"
+        )
+        assertClearsDock(latestPush, dock: dock, context: "after Jump to latest from prepended earlier page")
+        XCTAssertTrue(
+            waitUntil(timeout: 4) { !self.jumpToLatestButton.exists },
+            "Jump to latest button did not clear at true bottom"
+        )
+
+        // Warm active Chat proactive notification refreshes unified Chat in place without losing reachability
+        // or the earlier page cursor (page 3: 1...20 remains unloaded).
+        postDarwinNotification("com.jarvis.uitests.open-proactive")
+        let proactiveFollowUp = replyContaining("Synthetic proactive follow-up")
+        XCTAssertTrue(
+            waitForReply(proactiveFollowUp, containing: "Synthetic proactive follow-up", timeout: 10),
+            "Warm proactive notification did not refresh active Chat"
+        )
+        assertClearsDock(proactiveFollowUp, dock: dock, context: "warm proactive notification")
+        XCTAssertTrue(
+            waitUntil(timeout: 4) { !self.jumpToLatestButton.exists },
+            "False jump-to-bottom arrow appeared after warm proactive notification"
         )
 
         // Warm active Chat reply notification targeting a genuinely unloaded older message (10, in page 3: 1...20).
@@ -74,9 +143,10 @@ final class JarvisChatRegressionUITests: XCTestCase {
             waitForReply(olderTarget, containing: "Synthetic older target 10 in earlier unified history.", timeout: 10),
             "Warm reply notification did not walk earlier unified history and jump to older target 10"
         )
+        let warmHeaderBottom = visibleHeaderBottom()
         assertVisibleInTranscript(
             olderTarget,
-            transcript: transcript,
+            belowHeaderBottom: warmHeaderBottom,
             dock: dock,
             context: "warm reply notification targeting unloaded older message 10"
         )
@@ -85,29 +155,31 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "Jump to latest button did not appear after jumping to older message 10"
         )
 
-        // Tapping Jump to latest returns cleanly to true bottom and clears the arrow.
+        // Verify top-of-transcript header clearance still holds after warm notification opens too.
+        let earliestRow = scrollUpToFind(
+            userMessageContaining("Synthetic paged history 1."),
+            in: transcript,
+            belowHeaderBottom: warmHeaderBottom,
+            maxSwipes: 6
+        )
+        XCTAssertTrue(earliestRow.exists, "Earliest unified history row 1 was unreachable after warm reply open")
+        assertClearsHeaderAndDock(
+            earliestRow,
+            headerBottom: warmHeaderBottom,
+            dock: dock,
+            context: "warm reply notification scrolled to top of unified history"
+        )
+
+        // Tapping Jump to latest returns cleanly to the newest message (proactive follow-up) and clears the arrow.
         jumpToLatestButton.tap()
         XCTAssertTrue(
-            waitForReply(latestPush, containing: "Synthetic push reply 120 from the rollover session.", timeout: 8),
-            "Jump to latest did not return to message 120"
+            waitForReply(proactiveFollowUp, containing: "Synthetic proactive follow-up", timeout: 8),
+            "Jump to latest did not return to the newest proactive follow-up message"
         )
-        assertClearsDock(latestPush, dock: dock, context: "after Jump to latest from older notification target")
+        assertClearsDock(proactiveFollowUp, dock: dock, context: "after Jump to latest from warm older target")
         XCTAssertTrue(
             waitUntil(timeout: 4) { !self.jumpToLatestButton.exists },
             "Jump to latest button did not clear at true bottom"
-        )
-
-        // Warm active Chat proactive notification refreshes unified Chat in place without losing reachability.
-        postDarwinNotification("com.jarvis.uitests.open-proactive")
-        let proactiveFollowUp = replyContaining("Synthetic proactive follow-up")
-        XCTAssertTrue(
-            waitForReply(proactiveFollowUp, containing: "Synthetic proactive follow-up", timeout: 10),
-            "Warm proactive notification did not refresh active Chat"
-        )
-        assertClearsDock(proactiveFollowUp, dock: dock, context: "warm proactive notification")
-        XCTAssertTrue(
-            waitUntil(timeout: 4) { !self.jumpToLatestButton.exists },
-            "False jump-to-bottom arrow appeared after warm proactive notification"
         )
 
         // Warm active Chat missing reply target shows recovery notice while preserving transcript.
@@ -304,21 +376,62 @@ final class JarvisChatRegressionUITests: XCTestCase {
         }
     }
 
+    private func userMessageContaining(_ text: String) -> XCUIElement {
+        app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == 'chat.message.user' AND label CONTAINS %@", text))
+            .firstMatch
+    }
+
+    private func visibleHeaderBottom(file: StaticString = #filePath, line: UInt = #line) -> CGFloat {
+        let title = app.staticTexts["page.title"]
+        let bell = app.buttons["chat.notifications"]
+        XCTAssertTrue(title.waitForExistence(timeout: 5), "Chat header title should be visible", file: file, line: line)
+        XCTAssertTrue(bell.waitForExistence(timeout: 5), "Chat header notifications button should be visible", file: file, line: line)
+        let headerBottom = max(title.frame.maxY, bell.frame.maxY)
+        XCTAssertGreaterThan(headerBottom, 0, "Chat header frame should be non-empty", file: file, line: line)
+        return headerBottom
+    }
+
+    private func assertClearsHeaderAndDock(
+        _ element: XCUIElement,
+        headerBottom: CGFloat,
+        dock: XCUIElement,
+        context: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let settled = waitUntil(timeout: 4) {
+            element.exists && dock.exists && !element.frame.isEmpty && !dock.frame.isEmpty
+                && element.frame.minY > headerBottom
+                && element.frame.maxY <= dock.frame.minY + 1.5
+        }
+        XCTAssertTrue(
+            settled,
+            "[\(context)] element frame \(element.frame) did not sit strictly below visible Chat header bottom (\(headerBottom)) and above chat.dock top (\(dock.frame.minY))",
+            file: file,
+            line: line
+        )
+    }
+
     private func assertVisibleInTranscript(
         _ element: XCUIElement,
-        transcript: XCUIElement,
+        belowHeaderBottom headerBottom: CGFloat,
         dock: XCUIElement,
-        context: String
+        context: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
     ) {
         let visible = waitUntil(timeout: 4) {
-            element.exists && transcript.exists && dock.exists
+            element.exists && dock.exists
                 && !element.frame.isEmpty && !dock.frame.isEmpty
-                && element.frame.maxY > transcript.frame.minY
+                && element.frame.maxY > headerBottom
                 && element.frame.minY < dock.frame.minY
         }
         XCTAssertTrue(
             visible,
-            "[\(context)] element frame \(element.frame) was not visible inside transcript \(transcript.frame) above dock \(dock.frame)"
+            "[\(context)] element frame \(element.frame) was not visible below Chat header bottom (\(headerBottom)) and above dock \(dock.frame)",
+            file: file,
+            line: line
         )
     }
 
@@ -336,11 +449,15 @@ final class JarvisChatRegressionUITests: XCTestCase {
     private func scrollUpToFind(
         _ target: XCUIElement,
         in scrollView: XCUIElement,
+        belowHeaderBottom headerBottom: CGFloat? = nil,
         maxSwipes: Int,
         fast: Bool = false
     ) -> XCUIElement {
         for _ in 0..<maxSwipes {
-            if target.exists && !target.frame.isEmpty && target.isHittable { return target }
+            if target.exists && !target.frame.isEmpty && target.isHittable,
+               headerBottom == nil || target.frame.minY > (headerBottom ?? 0) {
+                return target
+            }
             if fast {
                 scrollView.swipeDown(velocity: .fast)
             } else {
