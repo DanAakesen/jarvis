@@ -96,6 +96,10 @@ export const WINDOWS_MUSCLE_MAX_LENGTH = 64;
 export const WINDOWS_CALENDAR_FREE_MIN_MINUTES = 15;
 export const WINDOWS_CALENDAR_FREE_MAX_MINUTES = 480;
 export const WINDOWS_STATE_PREVIEW_MAX_CHARS = 200;
+/** Max raw owner message chars kept once in `state.text` (matches `core/reflex.ts` base bound). */
+export const WINDOWS_OWNER_TEXT_MAX_CHARS = 20_000;
+/** Max serialized UTF-8 bytes for a single merged Decision request. */
+export const WINDOWS_DECISION_MAX_REQUEST_BYTES = 256 * 1024;
 
 /** Decision provider hard limit on options per `choice` question. */
 export const DECISION_CHOICE_MAX_OPTIONS = 255;
@@ -103,7 +107,7 @@ export const DECISION_CHOICE_MAX_OPTIONS = 255;
 export const OWNER_SPAN_MAX_QUOTES = 8;
 export const OWNER_SPAN_MAX_BLOCKS = 8;
 export const OWNER_SPAN_MAX_TAILS = 8;
-export const OWNER_SPAN_MAX_TOKENS = 24;
+export const OWNER_SPAN_MAX_TOKENS = 48;
 
 export type WindowsControlActionV1 = WorkspaceControlV1Action;
 export type WindowsControlActionV2 = WorkspaceControlAction;
@@ -240,6 +244,8 @@ export interface OwnerTextSpanCandidate {
   readonly stateText: string;
   readonly start: number;
   readonly end: number;
+  readonly lineStart: number;
+  readonly lineEnd: number;
   readonly exceedsDraftLimit: boolean;
 }
 
@@ -266,7 +272,10 @@ export const windowsDefaultPeriodByTopic: Readonly<
   usage: 'month',
 });
 
-const notePathDrivePattern = /^[A-Za-z]:/u;
+/** Matches Unicode C0/C1 control characters and lone UTF-16 surrogates (aligned with resolver `windows-show-data.ts`). */
+const noteTitleControlOrSurrogatePattern = /[\p{Cc}\p{Cs}]/u;
+/** Blocks Windows drive paths (`C:`, `C:\...`, `C:/...`, `C:drive`) without blocking titles like `Q: Standup`. */
+const notePathDriveRootPattern = /^[A-Za-z]:(?:$|\S)/u;
 const notePathMdSuffixPattern = /\.md$/iu;
 const layoutActionSet = new Set<string>(windowsLayoutActions);
 const muscleLookup = new Map<string, WindowsTrainingMuscle>(
@@ -288,14 +297,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
-}
-
-function hasNoteTitleControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
-  }
-  return false;
 }
 
 /**
@@ -351,8 +352,9 @@ export function isValidWindowsMuscle(value: unknown): value is WindowsTrainingMu
 
 /**
  * Normalizes and validates a structural `noteTitle` extracted from the owner's message,
- * matching resolver `windows-show-data.ts` (`1..200` NFC printable chars, allowing titles
- * such as `Q4 Goals?`, `Sprint #2`, `100% Focus`) while rejecting raw vault paths.
+ * aligned with resolver `windows-show-data.ts` (`1..200` NFC printable chars, rejecting
+ * Unicode control characters and lone surrogates, allowing titles such as `Q: Standup`,
+ * `Waiting...`, `Q4 Goals?`, `Sprint #2`, `100% Focus`) while blocking raw vault/file paths.
  */
 export function normalizeWindowsNoteTitle(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -360,15 +362,16 @@ export function normalizeWindowsNoteTitle(value: unknown): string | null {
   if (
     normalized.length < 1 ||
     normalized.length > WINDOWS_NOTE_TITLE_MAX_LENGTH ||
-    hasNoteTitleControlChars(normalized)
+    noteTitleControlOrSurrogatePattern.test(normalized)
   ) {
     return null;
   }
   if (
+    normalized === '.' ||
+    normalized === '..' ||
     normalized.includes('/') ||
     normalized.includes('\\') ||
-    normalized.includes('..') ||
-    notePathDrivePattern.test(normalized) ||
+    notePathDriveRootPattern.test(normalized) ||
     notePathMdSuffixPattern.test(normalized)
   ) {
     return null;
@@ -433,6 +436,41 @@ export function validateWindowsControlCommandPlan(
       ...(typeof value.relativeRef === 'string' ? { relativeRef: value.relativeRef } : {}),
     }),
   };
+}
+
+/**
+ * Post-lookup validator for a resolver-produced `show-data` wire command (without `commandId`).
+ * Delegates structural, `notePath`, and `availability` validation to shared `@jarvis/contracts`
+ * `isWorkspaceCommand` using a trusted synthetic `commandId` after rejecting caller `commandId`,
+ * and checks confirmed per-topic period tables.
+ */
+export function validateWindowsShowDataCommand(
+  value: unknown,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (!isPlainRecord(value)) return { ok: false, reason: 'show_data_command_not_object' };
+  if (Object.hasOwn(value, 'commandId')) return { ok: false, reason: 'caller_command_id_forbidden' };
+  if (value.operation !== 'show-data') return { ok: false, reason: 'invalid_show_data_operation' };
+  if (value.target !== undefined && value.target !== 'desktop') {
+    return { ok: false, reason: 'invalid_show_data_target' };
+  }
+
+  const synthetic = { ...value, commandId: syntheticValidationCommandId };
+  if (!isWorkspaceCommand(synthetic)) {
+    const firstProblem = workspaceCommandProblems(synthetic)[0];
+    return {
+      ok: false,
+      reason: firstProblem ? `invalid_show_data_command:${firstProblem.path}` : 'invalid_show_data_command',
+    };
+  }
+
+  const topic = value.topic as WindowsShowDataTopic;
+  if (topic !== 'note' && typeof value.period === 'string') {
+    const allowed = allowedPeriodsByTopic[topic];
+    if (!allowed.has(value.period)) {
+      return { ok: false, reason: 'invalid_show_data_period' };
+    }
+  }
+  return { ok: true };
 }
 
 export function isLayoutWidgetEntry(entry: WindowsControlEntryV2): boolean {
@@ -504,7 +542,11 @@ export function extractRealSnapshotSelection(
   if (!Array.isArray(windows) || windows.length === 0) return {};
 
   const visibleWindows = windows.filter((window) => window.state !== 'minimised');
-  const frontWindow = visibleWindows.find((window) => window.front === true);
+  const frontWindows = visibleWindows.filter((window) => window.front === true);
+  if (frontWindows.length > 1) {
+    return { selectionInvalidReason: 'ambiguous_windows' };
+  }
+  const frontWindow = frontWindows[0];
 
   let selectedWindow: WorkspaceSnapshotWindow | undefined = frontWindow;
   if (!selectedWindow) {
@@ -543,28 +585,46 @@ export function extractRealSnapshotSelection(
 const outerPunctuationChars = new Set([
   '.', ',', '!', '?', ';', ':', '(', ')', '[', ']', '{', '}',
   '"', "'", '“', '”', '„', '‘', '’', '«', '»', '`',
+  '「', '」', '『', '』', '《', '》', '〈', '〉', '【', '】', '〝', '〞', '＂', '＇',
+  '：', '，', '。', '！', '？', '；', '（', '）',
 ]);
+
+const letterOrDigitPattern = /[\p{L}\p{N}]/u;
+const digitPattern = /\p{N}/u;
 
 function isWordBoundaryChar(ch: string | undefined): boolean {
   return ch === undefined || /\s/u.test(ch) || outerPunctuationChars.has(ch);
 }
 
+function isStraightDoubleQuoteOpenBoundary(prev: string | undefined): boolean {
+  // Never treat a straight `"` immediately following a letter or digit (e.g. inch mark `10"`) as opening a quote.
+  return prev === undefined || !letterOrDigitPattern.test(prev);
+}
+
 interface QuoteSpec {
   readonly open: string;
   readonly closes: readonly string[];
-  readonly requireWordBoundary: boolean;
+  readonly boundaryMode: 'none' | 'word' | 'straight_double';
   readonly allowBackslashEscape: boolean;
 }
 
 const quoteSpecs: readonly QuoteSpec[] = Object.freeze([
-  { open: '"', closes: ['"'], requireWordBoundary: false, allowBackslashEscape: true },
-  { open: '“', closes: ['”'], requireWordBoundary: false, allowBackslashEscape: false },
-  { open: '„', closes: ['”', '“'], requireWordBoundary: false, allowBackslashEscape: false },
-  { open: '»', closes: ['«'], requireWordBoundary: false, allowBackslashEscape: false },
-  { open: '«', closes: ['»'], requireWordBoundary: false, allowBackslashEscape: false },
-  { open: '`', closes: ['`'], requireWordBoundary: false, allowBackslashEscape: false },
-  { open: '‘', closes: ['’'], requireWordBoundary: true, allowBackslashEscape: false },
-  { open: "'", closes: ["'"], requireWordBoundary: true, allowBackslashEscape: true },
+  { open: '"', closes: ['"'], boundaryMode: 'straight_double', allowBackslashEscape: true },
+  { open: '“', closes: ['”'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '„', closes: ['”', '“'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '»', closes: ['«'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '«', closes: ['»'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '「', closes: ['」'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '『', closes: ['』'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '《', closes: ['》'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '〈', closes: ['〉'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '【', closes: ['】'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '〝', closes: ['〞'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '＂', closes: ['＂'], boundaryMode: 'straight_double', allowBackslashEscape: true },
+  { open: '`', closes: ['`'], boundaryMode: 'none', allowBackslashEscape: false },
+  { open: '‘', closes: ['’'], boundaryMode: 'word', allowBackslashEscape: false },
+  { open: "'", closes: ["'"], boundaryMode: 'word', allowBackslashEscape: true },
+  { open: '＇', closes: ['＇'], boundaryMode: 'word', allowBackslashEscape: true },
 ]);
 
 function unescapeStraightQuotedText(raw: string, quoteChar: string): string {
@@ -585,19 +645,71 @@ function unescapeStraightQuotedText(raw: string, quoteChar: string): string {
   return result;
 }
 
+function computeLineStarts(text: string): readonly number[] {
+  const starts: number[] = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\r') {
+      if (text[i + 1] === '\n') i += 1;
+      if (i + 1 < text.length) starts.push(i + 1);
+    } else if (text[i] === '\n') {
+      if (i + 1 < text.length) starts.push(i + 1);
+    }
+  }
+  return starts;
+}
+
+function lineNumberAtOffset(lineStarts: readonly number[], offset: number): number {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const lineStart = lineStarts[mid] ?? 0;
+    if (lineStart <= offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return Math.max(1, hi + 1);
+}
+
 /**
  * Extracts exact verbatim candidate spans from the raw owner message (no trim mutation)
  * using purely structural/lexical boundaries:
- * - Quoted spans (`"..."`, `'...'`, `“...”`, `‘…’`, `„…”`, `„…“`, `»…«`, `«…»`, `` `…` ``)
- *   with backslash-escaped quote support inside straight quotes.
+ * - Quoted spans (`"..."`, `'...'`, `“...”`, `‘…’`, `„…”`, `„…“`, `»…«`, `«…»`, CJK
+ *   `「…」`/`『…』`/`《…》`/`〈…〉`/`【…】`/`〝…〞`/`＂…＂`, `` `…` ``) with inch-mark (`10"`),
+ *   possessive-apostrophe, and backslash-escape handling.
  * - Multiline block spans preserving exact tabs (`\t`) and newlines (`\r\n`/`\n`).
- * - Full bounded tail spans after line-1 structural delimiters (`:`, `—`, `–`) so long
+ * - Full bounded tail spans after line-1 structural delimiters (`:`, `：`, `—`, `–`) so long
  *   unquoted payloads are preserved verbatim without token clipping.
- * - Compact leading token offsets (`<= 24` tokens) for short unquoted spans.
+ * - Compact leading token offsets (`<= 48` tokens) with char offsets and 1-based line numbers
+ *   to disambiguate long nearly-identical spans without duplicating text in state or criteria.
  * Every `stateText` preview is strictly capped to `<= 200` chars while `text` preserves
  * the full original verbatim span server-side. Zero language or keyword routing.
  */
 export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
+  const lineStarts = computeLineStarts(ownerText);
+  const makeSpan = (
+    id: string,
+    kind: OwnerTextSpanCandidate['kind'],
+    text: string,
+    start: number,
+    end: number,
+  ): OwnerTextSpanCandidate => {
+    const lastOffset = end > start ? end - 1 : start;
+    return {
+      id,
+      kind,
+      text,
+      stateText: formatBoundedStatePreview(text),
+      start,
+      end,
+      lineStart: lineNumberAtOffset(lineStarts, start),
+      lineEnd: lineNumberAtOffset(lineStarts, lastOffset),
+      exceedsDraftLimit: text.length > WINDOWS_DRAFT_TEXT_MAX_LENGTH,
+    };
+  };
+
   const quoted: OwnerTextSpanCandidate[] = [];
   let quotedTruncated = false;
 
@@ -610,7 +722,12 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
       cursor += 1;
       continue;
     }
-    if (spec.requireWordBoundary && !isWordBoundaryChar(ownerText[cursor - 1])) {
+    const prevChar = ownerText[cursor - 1];
+    if (spec.boundaryMode === 'word' && !isWordBoundaryChar(prevChar)) {
+      cursor += 1;
+      continue;
+    }
+    if (spec.boundaryMode === 'straight_double' && !isStraightDoubleQuoteOpenBoundary(prevChar)) {
       cursor += 1;
       continue;
     }
@@ -626,7 +743,20 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
         }
       }
       if (current !== undefined && spec.closes.includes(current)) {
-        if (!spec.requireWordBoundary || isWordBoundaryChar(ownerText[search + 1])) {
+        const nextChar = ownerText[search + 1];
+        if (spec.boundaryMode === 'word') {
+          if (isWordBoundaryChar(nextChar)) {
+            endIndex = search;
+            break;
+          }
+        } else if (spec.boundaryMode === 'straight_double') {
+          // Guard against unescaped inch marks inside quotes only when followed by non-boundary word chars,
+          // while still closing cleanly at end-of-phrase/whitespace/punctuation.
+          if (isWordBoundaryChar(nextChar)) {
+            endIndex = search;
+            break;
+          }
+        } else {
           endIndex = search;
           break;
         }
@@ -646,15 +776,7 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
       if (!seenQuoteRanges.has(rangeKey)) {
         seenQuoteRanges.add(rangeKey);
         if (quoted.length < OWNER_SPAN_MAX_QUOTES) {
-          quoted.push({
-            id: `quote_${quoted.length}`,
-            kind: 'quote',
-            text: inner,
-            stateText: formatBoundedStatePreview(inner),
-            start: innerStart,
-            end: innerEnd,
-            exceedsDraftLimit: inner.length > WINDOWS_DRAFT_TEXT_MAX_LENGTH,
-          });
+          quoted.push(makeSpan(`quote_${quoted.length}`, 'quote', inner, innerStart, innerEnd));
         } else {
           quotedTruncated = true;
         }
@@ -669,15 +791,6 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
   const seenStructuralRanges = new Set<string>();
 
   if (ownerText.includes('\n') || ownerText.includes('\r')) {
-    const lineStarts: number[] = [0];
-    for (let i = 0; i < ownerText.length; i += 1) {
-      if (ownerText[i] === '\r') {
-        if (ownerText[i + 1] === '\n') i += 1;
-        if (i + 1 < ownerText.length) lineStarts.push(i + 1);
-      } else if (ownerText[i] === '\n') {
-        if (i + 1 < ownerText.length) lineStarts.push(i + 1);
-      }
-    }
     const addBlock = (start: number, end: number): void => {
       if (end <= start) return;
       const slice = ownerText.slice(start, end);
@@ -686,15 +799,7 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
       if (seenStructuralRanges.has(key)) return;
       seenStructuralRanges.add(key);
       if (blocks.length < OWNER_SPAN_MAX_BLOCKS) {
-        blocks.push({
-          id: `block_${blocks.length}`,
-          kind: 'block',
-          text: slice,
-          stateText: formatBoundedStatePreview(slice),
-          start,
-          end,
-          exceedsDraftLimit: slice.length > WINDOWS_DRAFT_TEXT_MAX_LENGTH,
-        });
+        blocks.push(makeSpan(`block_${blocks.length}`, 'block', slice, start, end));
       } else {
         blocksTruncated = true;
       }
@@ -719,18 +824,19 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
     }
   }
 
-  // Full bounded tail candidates after structural line-1 delimiters (`:`, `—`, `–`)
+  // Full bounded tail candidates after structural line-1 delimiters (`:`, `：`, `—`, `–`)
   const tails: OwnerTextSpanCandidate[] = [];
   let tailsTruncated = false;
   const firstNewlineIdx = ownerText.search(/[\r\n]/u);
   const firstLineEnd = firstNewlineIdx === -1 ? ownerText.length : firstNewlineIdx;
-  const tailDelimiters = new Set([':', '—', '–']);
+  const tailDelimiters = new Set([':', '：', '—', '–']);
   for (let i = 0; i < firstLineEnd; i += 1) {
     const ch = ownerText[i];
     if (ch === undefined || !tailDelimiters.has(ch)) continue;
     let tailStart = i + 1;
-    // Skip at most one literal space separator immediately after the delimiter; preserve tabs/newlines/extra spaces.
-    if (tailStart < ownerText.length && ownerText[tailStart] === ' ') {
+    // Skip at most one literal ASCII space separator immediately after ASCII/dash delimiters;
+    // fullwidth CJK colon (`：`) already carries visual separation, so preserve any leading spaces verbatim.
+    if (ch !== '：' && tailStart < ownerText.length && ownerText[tailStart] === ' ') {
       tailStart += 1;
     }
     if (tailStart >= ownerText.length) continue;
@@ -740,21 +846,13 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
     if (seenStructuralRanges.has(key)) continue;
     seenStructuralRanges.add(key);
     if (tails.length < OWNER_SPAN_MAX_TAILS) {
-      tails.push({
-        id: `tail_${tails.length}`,
-        kind: 'tail',
-        text: slice,
-        stateText: formatBoundedStatePreview(slice),
-        start: tailStart,
-        end: ownerText.length,
-        exceedsDraftLimit: slice.length > WINDOWS_DRAFT_TEXT_MAX_LENGTH,
-      });
+      tails.push(makeSpan(`tail_${tails.length}`, 'tail', slice, tailStart, ownerText.length));
     } else {
       tailsTruncated = true;
     }
   }
 
-  // Compact whitespace- and outer-punctuation-delimited tokens with exact UTF-16 offsets
+  // Compact whitespace- and outer-punctuation-delimited tokens with exact UTF-16 offsets and line numbers
   const tokens: OwnerTextSpanCandidate[] = [];
   let totalTokens = 0;
   let tokensTruncated = false;
@@ -764,15 +862,7 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
     totalTokens += 1;
     if (tokens.length < OWNER_SPAN_MAX_TOKENS) {
       const text = ownerText.slice(start, end);
-      tokens.push({
-        id: `tok_${tokens.length}`,
-        kind: 'token',
-        text,
-        stateText: formatBoundedStatePreview(text),
-        start,
-        end,
-        exceedsDraftLimit: text.length > WINDOWS_DRAFT_TEXT_MAX_LENGTH,
-      });
+      tokens.push(makeSpan(`tok_${tokens.length}`, 'token', text, start, end));
     } else {
       tokensTruncated = true;
     }
@@ -805,6 +895,14 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
     while (trail > lead) {
       const ch = ownerText[trail - 1];
       if (ch === undefined || !outerPunctuationChars.has(ch)) break;
+      // Keep measurement/inch marks (`10"`, `5'`) attached to a preceding digit token.
+      if (
+        (ch === '"' || ch === "'") &&
+        trail - 2 >= lead &&
+        digitPattern.test(ownerText[trail - 2] ?? '')
+      ) {
+        break;
+      }
       trail -= 1;
     }
     if (lead < trail) {

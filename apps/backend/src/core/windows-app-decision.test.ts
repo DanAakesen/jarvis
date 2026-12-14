@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   DECISION_CHOICE_MAX_OPTIONS,
+  OWNER_SPAN_MAX_TOKENS,
   WINDOWS_APP_DECISION_STATE_KEY,
   WINDOWS_APP_OPAQUE_SELECTION_REF,
   WINDOWS_DRAFT_TEXT_MAX_LENGTH,
   WINDOWS_NOTE_TITLE_MAX_LENGTH,
+  WINDOWS_OWNER_TEXT_MAX_CHARS,
   WINDOWS_SNAPSHOT_SELECTION_MAX_UTF8_BYTES,
   WINDOWS_STATE_PREVIEW_MAX_CHARS,
+  WindowsAppDecisionBudgetError,
   augmentDecisionRequest,
   buildWindowsAppDecisionAugmentation,
   decodeWindowsAppDecision,
@@ -17,6 +20,7 @@ import {
   validateWindowsAppPlanAgainstSnapshot,
   validateWindowsControlCommandPlan,
   validateWindowsControlContextV2,
+  validateWindowsShowDataCommand,
   type WindowsAppDecisionSnapshot,
   type WindowsControlContextV2,
 } from './windows-app-decision.js';
@@ -249,33 +253,170 @@ describe('windows-app-decision v2 budget, opaque selection, gating, and base ded
     const merged = augmentDecisionRequest(baseRequest, aug);
     const reqBytes = Buffer.byteLength(JSON.stringify(merged), 'utf8');
 
-    // State text preview strictly capped <= 200 while raw ownerText preserved verbatim server-side
-    expect((merged.state.text as string).length).toBeLessThanOrEqual(WINDOWS_STATE_PREVIEW_MAX_CHARS);
+    // State text is preserved FULL ONCE (never truncated to 200 chars), while span previews & labels remain <= 200
+    expect(merged.state.text).toBe(hugeMultiline);
     expect(aug.ownerText).toBe(hugeMultiline);
 
     // Every span preview in state <= 200 chars, zero raw selection text in serialized payload
     const winState = merged.state[WINDOWS_APP_DECISION_STATE_KEY] as {
-      owner_spans: { spans: Array<{ preview: string }>; tokens: Array<{ text: string }> };
+      owner_spans: {
+        spans: Array<{ id: string; preview: string; start: number; end: number; line_start: number; line_end: number }>;
+        tokens: Array<{ id: string; text: string; start: number; end: number; line: number }>;
+      };
       targets: Array<{ label: string }>;
       recent: Array<{ label: string }>;
     };
-    for (const s of winState.owner_spans.spans) expect(s.preview.length).toBeLessThanOrEqual(WINDOWS_STATE_PREVIEW_MAX_CHARS);
-    for (const t of winState.owner_spans.tokens) expect(t.text.length).toBeLessThanOrEqual(WINDOWS_STATE_PREVIEW_MAX_CHARS);
+    for (const s of winState.owner_spans.spans) {
+      expect(s.preview.length).toBeLessThanOrEqual(WINDOWS_STATE_PREVIEW_MAX_CHARS);
+      expect(s.end).toBeGreaterThanOrEqual(s.start);
+      expect(s.line_end).toBeGreaterThanOrEqual(s.line_start);
+    }
+    for (const t of winState.owner_spans.tokens) {
+      expect(t.text.length).toBeLessThanOrEqual(WINDOWS_STATE_PREVIEW_MAX_CHARS);
+      expect(t.end).toBeGreaterThan(t.start);
+      expect(t.line).toBeGreaterThanOrEqual(1);
+    }
     for (const t of winState.targets) expect(t.label.length).toBeLessThanOrEqual(WINDOWS_STATE_PREVIEW_MAX_CHARS);
     for (const r of winState.recent) expect(r.label.length).toBeLessThanOrEqual(WINDOWS_STATE_PREVIEW_MAX_CHARS);
     expect(JSON.stringify(merged)).not.toContain('S'.repeat(100));
 
-    // Zero duplicate base control targets left
-    const mergedTargetCriteria = (merged.questions.target as { criteria: Record<string, string> }).criteria;
-    expect(Object.keys(mergedTargetCriteria).filter((k) => k.startsWith('workspace_ctrl_'))).toHaveLength(0);
-    expect(Object.keys(mergedTargetCriteria).filter((k) => k.startsWith('workspace_nav_'))).toHaveLength(15);
+    // Zero duplicate base control targets left; base instructions aligned for v2
+    const mergedTarget = merged.questions.target as { instructions: string; criteria: Record<string, string> };
+    expect(Object.keys(mergedTarget.criteria).filter((k) => k.startsWith('workspace_ctrl_'))).toHaveLength(0);
+    expect(Object.keys(mergedTarget.criteria).filter((k) => k.startsWith('workspace_nav_'))).toHaveLength(15);
+    expect(mergedTarget.instructions).toContain('win_app_*');
+    const mergedConfirm = merged.questions.needs_confirmation as { instructions: string };
+    expect(mergedConfirm.instructions).toContain('Reversible Windows v2 controls');
 
-    // Drastic reduction from 146 KiB / 1,282 options baseline (well under 256 KiB cap)
-    expect(reqBytes).toBeLessThan(45_000);
+    // Well under 256 KiB single-request bound even with full 3500-char owner text & 48-token cap
+    expect(reqBytes).toBeLessThan(65_000);
     expect(aug.limits.largestChoiceQuestionOptions).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
-    expect(aug.limits.totalChoiceOptions).toBeLessThan(400);
+    expect(aug.limits.totalChoiceOptions).toBeLessThan(600);
     expect(aug.limits.ownerTokensTruncated).toBe(true);
     expect(aug.limits.totalOwnerTokens).toBeGreaterThanOrEqual(160);
+  });
+
+  it('preserves >200-char middle clauses, disambiguates middle-only span differences via offsets/lines, and fails explicitly on unrepresentable bounds', () => {
+    const snapshot = makeSnapshot();
+
+    // 1. Instruction >200 chars with critical negation/save/destructive intent strictly in the middle
+    const prefix = 'Hey Jarvis, while reviewing the active workout draft from this morning, ';
+    const padA = 'A'.repeat(130);
+    const middleClause = 'DO NOT save the draft and do NOT delete any entries, only append ';
+    const padB = 'B'.repeat(130);
+    const longMidInstruction = `${prefix}${padA} ${middleClause}"final check" ${padB}`;
+    expect(longMidInstruction.length).toBeGreaterThan(380);
+
+    const midAug = buildWindowsAppDecisionAugmentation({ text: longMidInstruction, snapshot });
+    expect(midAug.eligible).toBe(true);
+    if (!midAug.eligible) return;
+
+    const mergedMid = augmentDecisionRequest(
+      {
+        model: 'jev-latest',
+        state: { text: longMidInstruction },
+        questions: {
+          target: {
+            type: 'choice',
+            instructions: 'Pick route.',
+            criteria: {
+              main_agent: 'main',
+              workspace_show: 'Desktop show-data {"operation":"show-data","topic":"steps"}',
+              workspace_nav: 'Desktop navigate {"operation":"navigate","surface":"home"}',
+            },
+          },
+          needs_confirmation: { type: 'noul', instructions: 'Needs confirmation?' },
+        },
+      },
+      midAug,
+    );
+    expect(mergedMid.state.text).toBe(longMidInstruction);
+    expect(String(mergedMid.state.text)).toContain(middleClause);
+    const dedupTarget = (mergedMid.questions.target as { criteria: Record<string, string> }).criteria;
+    expect(dedupTarget.workspace_show).toBeUndefined();
+    expect(dedupTarget.workspace_nav).toBeDefined();
+
+    // 2. Two long (>200-char) quoted spans with identical prefix & suffix differing ONLY in the middle
+    const sameHead = 'H'.repeat(120);
+    const sameTail = 'T'.repeat(120);
+    const spanOne = `${sameHead}__FIRST_MIDDLE__${sameTail}`;
+    const spanTwo = `${sameHead}__SECOND_MIDDLE__${sameTail}`;
+    const diffMsg = `Replace:\n"${spanOne}"\nwith\n"${spanTwo}"`;
+    const diffAug = buildWindowsAppDecisionAugmentation({ text: diffMsg, snapshot });
+    expect(diffAug.eligible).toBe(true);
+    if (!diffAug.eligible) return;
+
+    const textSpanQ = diffAug.questions.win_app_text_span;
+    expect(textSpanQ?.type).toBe('choice');
+    if (textSpanQ?.type === 'choice') {
+      // Criteria carry distinct char offsets & line numbers without duplicating raw span text
+      expect(textSpanQ.criteria.quote_0).toContain('L2');
+      expect(textSpanQ.criteria.quote_1).toContain('L4');
+      expect(textSpanQ.criteria.quote_0).not.toContain('FIRST_MIDDLE');
+      expect(textSpanQ.criteria.quote_1).not.toContain('SECOND_MIDDLE');
+      expect(textSpanQ.criteria.quote_0).not.toBe(textSpanQ.criteria.quote_1);
+    }
+
+    const diffPlan = decodeWindowsAppDecision(
+      diffAug,
+      baseAnswers({
+        win_app_route: choice('control'),
+        win_app_control_target: choice('t_4'),
+        win_app_control_action: choice('replace'),
+        win_app_match_source: choice('quote_0'),
+        win_app_text_span: choice('quote_1'),
+      }),
+    );
+    expect(diffPlan).toMatchObject({
+      kind: 'control',
+      command: { action: 'replace', match: spanOne, text: spanTwo },
+    });
+
+    // 3. Input > WINDOWS_OWNER_TEXT_MAX_CHARS fails explicitly (never truncates or executes a fragment)
+    const tooLong = 'x'.repeat(WINDOWS_OWNER_TEXT_MAX_CHARS + 1);
+    const tooLongAug = buildWindowsAppDecisionAugmentation({ text: tooLong, snapshot });
+    expect(tooLongAug).toMatchObject({
+      eligible: false,
+      ineligibleReason: 'input_too_long',
+      invalidReason: 'owner_text_exceeds_20000_chars',
+    });
+    expect(decodeWindowsAppDecision(tooLongAug, {})).toMatchObject({
+      kind: 'error',
+      code: 'unsupported',
+      reason: 'input_exceeds_decision_bound',
+      terminal: true,
+      fallbackToPi: false,
+    });
+
+    // 4. Base target question with >255 remaining options after dedup throws WindowsAppDecisionBudgetError
+    const overflowingCriteria: Record<string, string> = { main_agent: 'main' };
+    for (let i = 0; i < 260; i += 1) {
+      overflowingCriteria[`workspace_nav_${i}`] = `Navigate {"operation":"navigate","surface":"s_${i}"}`;
+    }
+    expect(() =>
+      augmentDecisionRequest(
+        {
+          model: 'jev-latest',
+          state: { text: 'Go back' },
+          questions: {
+            target: { type: 'choice', instructions: 'Pick target.', criteria: overflowingCriteria },
+          },
+        },
+        midAug,
+      ),
+    ).toThrow(WindowsAppDecisionBudgetError);
+
+    // 5. Total request exceeding 256 KiB throws WindowsAppDecisionBudgetError instead of silently clipping
+    expect(() =>
+      augmentDecisionRequest(
+        {
+          model: 'jev-latest',
+          state: { text: 'Go back', huge_base_blob: 'Z'.repeat(270_000) },
+          questions: {},
+        },
+        midAug,
+      ),
+    ).toThrow(WindowsAppDecisionBudgetError);
   });
 
   it('gates optional questions and omits snapshot selection extraction when no visible target advertises replace', () => {
@@ -402,9 +543,18 @@ describe('windows-app-decision v2 budget, opaque selection, gating, and base ded
 });
 
 describe('windows-app-decision route certainty, confirmation, scoped certainty, and unified yesterday note (Review #2)', () => {
-  it('enforces route certainty and margin BEFORE noncommand / analysis_only exits', () => {
+  it('enforces route certainty and margin BEFORE noncommand exits and unifies non-app labels without PI fallback', () => {
     const snapshot = makeSnapshot();
     const aug = buildWindowsAppDecisionAugmentation({ text: 'Maybe sync it', snapshot });
+    expect(aug.eligible).toBe(true);
+    if (!aug.eligible) return;
+
+    // Unified Q_ROUTE has no competing analysis_only label
+    const routeQ = aug.questions.win_app_route;
+    expect(routeQ?.type).toBe('choice');
+    if (routeQ?.type === 'choice') {
+      expect('analysis_only' in routeQ.criteria).toBe(false);
+    }
 
     // 0.52 noncommand vs 0.48 control MUST NOT fall through to noncommand
     const uncertainNoncommand = decodeWindowsAppDecision(
@@ -421,19 +571,41 @@ describe('windows-app-decision route certainty, confirmation, scoped certainty, 
       fallbackToPi: false,
     });
 
-    // Low-confidence analysis_only MUST NOT fall through to pi_analysis
-    const uncertainAnalysis = decodeWindowsAppDecision(
+    // Low-confidence noncommand WITHOUT probability map also fails terminally (never falls back to PI)
+    const lowConfNoMap = decodeWindowsAppDecision(
       aug,
       baseAnswers({
-        win_app_route: choice('analysis_only', 0.55, { analysis_only: 0.55, show_data: 0.45 }),
+        win_app_route: choice('noncommand', 0.61),
         win_app_pi_analysis: noul(0.92),
       }),
     );
-    expect(uncertainAnalysis).toMatchObject({
+    expect(lowConfNoMap).toMatchObject({
       kind: 'error',
       code: 'ambiguous',
-      reason: 'ambiguous_choice_margin',
+      reason: 'low_route_confidence',
       terminal: true,
+      fallbackToPi: false,
+    });
+
+    // Clear ordinary chat passes as noncommand; clear pure analysis passes as pi_analysis with relatedTopic
+    const clearChat = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({ win_app_route: choice('noncommand', 0.97), win_app_pi_analysis: noul(0.05) }),
+    );
+    expect(clearChat).toEqual({ kind: 'noncommand', reason: 'not_app_command' });
+
+    const clearAnalysis = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('noncommand', 0.96),
+        win_app_pi_analysis: noul(0.95),
+        win_app_data_topic: choice('sleep', 0.94),
+      }),
+    );
+    expect(clearAnalysis).toEqual({
+      kind: 'pi_analysis',
+      reason: 'analysis_beyond_app_data',
+      relatedTopic: 'sleep',
     });
   });
 
@@ -460,11 +632,11 @@ describe('windows-app-decision route certainty, confirmation, scoped certainty, 
     });
   });
 
-  it('scopes strict certainty to relevant questions and actual modifiers (steps passes with muscle none=0.86)', () => {
+  it('requires certainty for applicable none WITHOUT probability map (calendar free & unsupported timezone) while ignoring irrelevant neutral choices', () => {
     const snapshot = makeSnapshot();
     const stepsAug = buildWindowsAppDecisionAugmentation({ text: 'How many steps today?', snapshot });
 
-    // Irrelevant muscle none=0.86 and scope none=0.84 MUST NOT fail a steps query!
+    // Irrelevant muscle none=0.86 (even with no probabilities map) and scope none=0.84 MUST NOT fail a steps query!
     const stepsRes = decodeWindowsAppDecision(
       stepsAug,
       baseAnswers({
@@ -472,16 +644,55 @@ describe('windows-app-decision route certainty, confirmation, scoped certainty, 
         win_app_data_topic: choice('steps'),
         win_app_data_mode: choice('data'),
         win_app_data_period: choice('today'),
-        win_app_training_muscle: choice('none', 0.86, { none: 0.86, Chest: 0.14 }),
-        win_app_data_scope: choice('none', 0.84, { none: 0.84, personal: 0.16 }),
-        win_app_data_filter: choice('none', 0.85, { none: 0.85, overdue: 0.15 }),
-        win_app_free_duration_state: choice('unspecified', 0.82, { unspecified: 0.82, unclear: 0.18 }),
+        win_app_training_muscle: choice('none', 0.86),
+        win_app_data_scope: choice('none', 0.84),
+        win_app_data_filter: choice('none', 0.85),
+        win_app_free_duration_state: choice('unspecified', 0.82),
       }),
     );
     expect(stepsRes.kind).toBe('show-data');
     if (stepsRes.kind === 'show-data') {
       expect(stepsRes.request).toEqual({ topic: 'steps', period: 'today', intent: 'data' });
     }
+
+    // Applicable `none` with low confidence 0.51 and NO probabilities map on calendar free filter MUST FAIL!
+    const calAug = buildWindowsAppDecisionAugmentation({ text: 'Calendar today?', snapshot });
+    const lowConfNoneFilterNoMap = decodeWindowsAppDecision(
+      calAug,
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('data'),
+        win_app_data_period: choice('today'),
+        win_app_data_filter: { type: 'choice', choice: 'none', confidence: 0.51 },
+      }),
+    );
+    expect(lowConfNoneFilterNoMap).toMatchObject({
+      kind: 'error',
+      code: 'ambiguous',
+      reason: 'low_choice_confidence',
+      terminal: true,
+      fallbackToPi: false,
+    });
+
+    // Applicable `none` with low confidence 0.51 and NO probabilities map on unsupported timezone check MUST FAIL!
+    const lowConfNoneTimezoneNoMap = decodeWindowsAppDecision(
+      calAug,
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('data'),
+        win_app_data_period: choice('today'),
+        win_app_data_unsupported_input: { type: 'choice', choice: 'none', confidence: 0.51 },
+      }),
+    );
+    expect(lowConfNoneTimezoneNoMap).toMatchObject({
+      kind: 'error',
+      code: 'ambiguous',
+      reason: 'low_choice_confidence',
+      terminal: true,
+      fallbackToPi: false,
+    });
 
     // Relevant actual modifier with low confidence STILL fails ambiguous!
     const trainingAug = buildWindowsAppDecisionAugmentation({ text: 'Show chest training', snapshot });
@@ -498,7 +709,6 @@ describe('windows-app-decision route certainty, confirmation, scoped certainty, 
     expect(uncertainMuscle).toMatchObject({ kind: 'error', code: 'ambiguous', reason: 'low_choice_confidence' });
 
     // Tight margin race on relevant modifier (`none: 0.52` vs `free: 0.48` on calendar) STILL fails ambiguous!
-    const calAug = buildWindowsAppDecisionAugmentation({ text: 'Calendar today?', snapshot });
     const tightFilter = decodeWindowsAppDecision(
       calAug,
       baseAnswers({
@@ -695,6 +905,140 @@ describe('windows-app-decision raw owner text fidelity & no silent clipping (Rev
     const spans = extractOwnerTextSpans('Add:   spaced text   ');
     expect(spans.tails[0]?.text).toBe('  spaced text   ');
   });
+
+  it('covers 48-token punctuation-rich workout replace, complete boundary spans, inch marks, possessives, CJK quotes/colon, and truncated span caps (>8)', () => {
+    const snapshot = makeSnapshot();
+
+    // 1. Real punctuation-rich workout draft replace fits cleanly inside 48-token cap
+    const workoutMsg =
+      'Hey Jarvis, in the active workout note draft, please change warm-up (10 min, easy pace) to warm-up (15 min, brisk pace)!';
+    const workoutAug = buildWindowsAppDecisionAugmentation({ text: workoutMsg, snapshot });
+    expect(workoutAug.eligible).toBe(true);
+    if (!workoutAug.eligible || !workoutAug.ownerSpans) return;
+    expect(OWNER_SPAN_MAX_TOKENS).toBe(48);
+    expect(workoutAug.limits.ownerTokensTruncated).toBe(false);
+
+    const tokens = workoutAug.ownerSpans.tokens;
+    const findTokenId = (substr: string, fromIdx = 0) => {
+      const idx = tokens.findIndex((t, i) => i >= fromIdx && t.text === substr);
+      expect(idx).toBeGreaterThanOrEqual(0);
+      return { id: tokens[idx]!.id, idx };
+    };
+    const mStart = findTokenId('warm-up');
+    const mEnd = findTokenId(')', mStart.idx);
+    const tStart = findTokenId('warm-up', mEnd.idx + 1);
+    const tEnd = findTokenId(')', tStart.idx);
+
+    const workoutPlan = decodeWindowsAppDecision(
+      workoutAug,
+      baseAnswers({
+        win_app_route: choice('control'),
+        win_app_control_target: choice('t_4'),
+        win_app_control_action: choice('replace'),
+        win_app_match_source: choice('owner_span'),
+        win_app_match_start: choice(mStart.id),
+        win_app_match_end: choice(mEnd.id),
+        win_app_text_span: choice('token_range'),
+        win_app_text_start: choice(tStart.id),
+        win_app_text_end: choice(tEnd.id),
+      }),
+    );
+    expect(workoutPlan).toMatchObject({
+      kind: 'control',
+      command: {
+        action: 'replace',
+        match: 'warm-up (10 min, easy pace)',
+        text: 'warm-up (15 min, brisk pace)',
+      },
+    });
+
+    // 2. Complete span ending on the exact last indexed token followed only by trailing punctuation (`!`) succeeds!
+    const exactBoundaryWords = Array.from({ length: OWNER_SPAN_MAX_TOKENS }, (_, i) => `w${i}`);
+    const boundaryMsg = `${exactBoundaryWords.join(' ')}!`;
+    const boundaryAug = buildWindowsAppDecisionAugmentation({ text: boundaryMsg, snapshot });
+    expect(boundaryAug.eligible).toBe(true);
+    if (boundaryAug.eligible && boundaryAug.ownerSpans) {
+      expect(boundaryAug.ownerSpans.tokens.length).toBe(OWNER_SPAN_MAX_TOKENS);
+      const boundaryPlan = decodeWindowsAppDecision(
+        boundaryAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice(`tok_${OWNER_SPAN_MAX_TOKENS - 2}`),
+          win_app_text_end: choice(`tok_${OWNER_SPAN_MAX_TOKENS - 1}`),
+        }),
+      );
+      expect(boundaryPlan).toMatchObject({
+        kind: 'control',
+        command: { action: 'append', text: `w${OWNER_SPAN_MAX_TOKENS - 2} w${OWNER_SPAN_MAX_TOKENS - 1}` },
+      });
+    }
+
+    // 3. Inch mark `10"` followed by quoted phrase does NOT swallow the text between `10"` and the opening quote
+    const inchSpans = extractOwnerTextSpans('Replace 10" with "12 inch bracket"');
+    expect(inchSpans.quoted.map((q) => q.text)).toEqual(['12 inch bracket']);
+    expect(inchSpans.tokens.some((t) => t.text === '10"')).toBe(true);
+
+    // 4. Possessive apostrophes (plain, single-quoted, curly-quoted, plural possessive)
+    const plainPossessive = extractOwnerTextSpans("Append Dan's workout and Marcus' notes");
+    expect(plainPossessive.quoted).toHaveLength(0);
+    const singleQuotedPossessive = extractOwnerTextSpans("Append 'Dan's plan'");
+    expect(singleQuotedPossessive.quoted.map((q) => q.text)).toEqual(["Dan's plan"]);
+    const curlyQuotedPossessive = extractOwnerTextSpans('Append ‘Dan’s plan’');
+    expect(curlyQuotedPossessive.quoted.map((q) => q.text)).toEqual(['Dan’s plan']);
+
+    // 5. CJK paired quotes and fullwidth colon `：`
+    const cjkSpans = extractOwnerTextSpans('追加：「明日の予定」と『週次レビュー』と《設計メモ》');
+    expect(cjkSpans.quoted.map((q) => q.text)).toEqual(['明日の予定', '週次レビュー', '設計メモ']);
+    expect(cjkSpans.tails[0]?.text).toBe('「明日の予定」と『週次レビュー』と《設計メモ》');
+    const cjkColonSpans = extractOwnerTextSpans('メモに追加：  明日の予定 10:00  ');
+    expect(cjkColonSpans.tails[0]?.text).toBe('  明日の予定 10:00  ');
+
+    // 6. >8 quoted spans signal `quotes_truncated` + `exceeds_span_bound` and fail explicitly
+    const tenQuotes = Array.from({ length: 10 }, (_, i) => `"item_${i}"`).join(' ');
+    const truncAug = buildWindowsAppDecisionAugmentation({ text: `Append ${tenQuotes}`, snapshot });
+    expect(truncAug.eligible).toBe(true);
+    if (truncAug.eligible) {
+      expect(truncAug.limits.ownerQuotesTruncated).toBe(true);
+      const winState = truncAug.statePatch[WINDOWS_APP_DECISION_STATE_KEY] as {
+        owner_spans: { quotes_truncated?: boolean; spans: Array<{ id: string }> };
+      };
+      expect(winState.owner_spans.quotes_truncated).toBe(true);
+      expect(winState.owner_spans.spans.filter((s) => s.id.startsWith('quote_'))).toHaveLength(8);
+      const spanBoundErr = decodeWindowsAppDecision(
+        truncAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('exceeds_span_bound'),
+        }),
+      );
+      expect(spanBoundErr).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'text_span_exceeds_bound' });
+    }
+
+    // 7. Note-only snapshot exposes ONLY selectable spans (no unselectable `block_*` spans leaked in state)
+    const noteOnlySnapshot = makeSnapshot(
+      makeRichV2Context({
+        targets: [{ ref: 'btn_back', label: 'Back', actions: ['activate'] }],
+        recent: [],
+        showData: [{ topic: 'note' }],
+      }),
+    );
+    const noteBlockAug = buildWindowsAppDecisionAugmentation({
+      text: 'Open note:\nLine one\nLine two',
+      snapshot: noteOnlySnapshot,
+    });
+    expect(noteBlockAug.eligible).toBe(true);
+    if (noteBlockAug.eligible) {
+      const winState = noteBlockAug.statePatch[WINDOWS_APP_DECISION_STATE_KEY] as {
+        owner_spans: { spans: Array<{ id: string }> };
+      };
+      expect(winState.owner_spans.spans.some((s) => s.id.startsWith('block_'))).toBe(false);
+    }
+  });
 });
 
 describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4)', () => {
@@ -848,10 +1192,18 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
     expect(stepsWeekOk.kind).toBe('show-data');
   });
 
-  it('accepts noteTitle up to 200 chars including Q4 Goals?, Sprint #2, 100% Focus and rejects raw paths or >200 chars', () => {
+  it('accepts resolver-aligned noteTitles (Q: Standup, Waiting..., Q4 Goals?, Sprint #2, 100% Focus, emoji) and rejects lone surrogates, controls, raw paths, or >200 chars', () => {
     const snapshot = makeSnapshot();
 
-    for (const title of ['Q4 Goals?', 'Sprint #2', '100% Focus', 'T'.repeat(WINDOWS_NOTE_TITLE_MAX_LENGTH)]) {
+    for (const title of [
+      'Q: Standup',
+      'Waiting...',
+      'Q4 Goals?',
+      'Sprint #2',
+      '100% Focus',
+      '🎯 Sprint Plan',
+      'T'.repeat(WINDOWS_NOTE_TITLE_MAX_LENGTH),
+    ]) {
       expect(normalizeWindowsNoteTitle(title)).toBe(title);
       const aug = buildWindowsAppDecisionAugmentation({ text: `Open "${title}"`, snapshot });
       const res = decodeWindowsAppDecision(
@@ -869,14 +1221,23 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
       }
     }
 
-    // Over 200 chars & raw paths rejected
+    // Over 200 chars, lone UTF-16 surrogates, C0/C1 control chars, dot dirs, and raw paths rejected
     for (const badTitle of [
       'T'.repeat(WINDOWS_NOTE_TITLE_MAX_LENGTH + 1),
       'Personal/Weekly Plan.md',
       '../Secrets/vault.md',
       'folder\\note',
       'C:drive',
+      'C:\\Vault\\Plan',
       'Plan.md',
+      '.',
+      '..',
+      'Bad\uD800High',
+      'Bad\uDC00Low',
+      'Bad\u0007Bell',
+      'Bad\u007FDel',
+      'Bad\u0085Nel',
+      'Line1\nLine2',
       '   ',
     ]) {
       expect(normalizeWindowsNoteTitle(badTitle)).toBeNull();
@@ -891,7 +1252,7 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
         }),
       );
       expect(res).toMatchObject({ kind: 'error', code: 'refused', reason: 'invalid_note_title' });
-      if (res.kind === 'error') {
+      if (res.kind === 'error' && badTitle.trim().length > 2) {
         expect(res.message).not.toContain(badTitle);
       }
     }
@@ -1142,17 +1503,75 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       );
       expect(recentOpen.kind).toBe('control');
     }
+
+    // Same `ref` present in BOTH visible (`open`) and recent (`resume`) for legacy v1 actions works cleanly,
+    // while keeping v2 extended actions strictly visible-only
+    const dualRefSnapshot = makeSnapshot(
+      makeRichV2Context({
+        targets: [
+          { ref: 'shared_note_ref', label: 'Q4 Review', actions: ['open', 'activate'] },
+        ],
+        recent: [
+          { ref: 'shared_note_ref', label: 'Q4 Review', actions: ['resume'] },
+        ],
+      }),
+    );
+    const dualResumeAug = buildWindowsAppDecisionAugmentation({
+      text: 'Resume Q4 Review',
+      snapshot: dualRefSnapshot,
+      recentContext: {
+        lastControl: { ref: 'shared_note_ref', action: 'resume', surface: 'home', revision: 'rev_001' },
+      },
+    });
+    expect(dualResumeAug.eligible).toBe(true);
+    if (dualResumeAug.eligible) {
+      const winState = dualResumeAug.statePatch[WINDOWS_APP_DECISION_STATE_KEY] as {
+        recent_context: { last_target_id?: string };
+      };
+      expect(winState.recent_context.last_target_id).toBe('r_0');
+    }
+    const dualResumePlan = decodeWindowsAppDecision(
+      dualResumeAug,
+      baseAnswers({
+        win_app_route: choice('control'),
+        win_app_control_target: choice('r_0'),
+        win_app_control_action: choice('resume'),
+      }),
+      { currentSnapshot: dualRefSnapshot },
+    );
+    expect(dualResumePlan).toMatchObject({
+      kind: 'control',
+      command: { ref: 'shared_note_ref', action: 'resume' },
+    });
+    const dualOpenPlan = decodeWindowsAppDecision(
+      dualResumeAug,
+      baseAnswers({
+        win_app_route: choice('control'),
+        win_app_control_target: choice('t_0'),
+        win_app_control_action: choice('open'),
+      }),
+      { currentSnapshot: dualRefSnapshot },
+    );
+    expect(dualOpenPlan).toMatchObject({
+      kind: 'control',
+      command: { ref: 'shared_note_ref', action: 'open' },
+    });
   });
 
-  it('revalidates exact snapshot selection used by replace immediately before dispatch', () => {
+  it('revalidates activeWindowViewId + exact snapshot selection and surfaces specific invalid reasons without raw selection on wire', () => {
     const initialSnapshot = makeSnapshot(makeRichV2Context(), [
-      { viewId: 'notes_editor', title: 'Draft', front: true, selection: 'three sets' },
+      { viewId: 'notes_window_a', title: 'Draft A', front: true, selection: 'TODO' },
+      { viewId: 'notes_window_b', title: 'Draft B', front: false, selection: 'TODO' },
+    ]);
+    const switchedWindowSameSelectionSnapshot = makeSnapshot(makeRichV2Context(), [
+      { viewId: 'notes_window_a', title: 'Draft A', front: false, selection: 'TODO' },
+      { viewId: 'notes_window_b', title: 'Draft B', front: true, selection: 'TODO' },
     ]);
     const changedSelectionSnapshot = makeSnapshot(makeRichV2Context(), [
-      { viewId: 'notes_editor', title: 'Draft', front: true, selection: 'five sets' },
+      { viewId: 'notes_window_a', title: 'Draft A', front: true, selection: 'DONE' },
     ]);
     const clearedSelectionSnapshot = makeSnapshot(makeRichV2Context(), [
-      { viewId: 'notes_editor', title: 'Draft', front: true },
+      { viewId: 'notes_window_a', title: 'Draft A', front: true },
     ]);
 
     const aug = buildWindowsAppDecisionAugmentation({
@@ -1176,17 +1595,25 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
     expect(plan.kind).toBe('control');
     if (plan.kind === 'control') {
       expect(plan.selectionMatchRequired).toBe(true);
+      expect(plan.selectionWindowViewId).toBe('notes_window_a');
       expect(plan.command).toEqual({
         operation: 'control',
         revision: 'rev_001',
         ref: 'draft_1',
         action: 'replace',
-        match: 'three sets',
+        match: 'TODO',
         text: 'four sets',
       });
 
-      // Exact same selection passes revalidation
+      // Exact same window + selection passes revalidation
       expect(validateWindowsAppPlanAgainstSnapshot(plan, initialSnapshot)).toBeNull();
+
+      // Equal 'TODO' selection in a DIFFERENT front window fails stale!
+      expect(validateWindowsAppPlanAgainstSnapshot(plan, switchedWindowSameSelectionSnapshot)).toMatchObject({
+        kind: 'error',
+        code: 'stale',
+        reason: 'snapshot_selection_changed',
+      });
 
       // Changed or cleared selection (even on SAME revision!) fails stale immediately before dispatch!
       expect(validateWindowsAppPlanAgainstSnapshot(plan, changedSelectionSnapshot)).toMatchObject({
@@ -1198,6 +1625,75 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         kind: 'error',
         code: 'stale',
         reason: 'snapshot_selection_changed',
+      });
+    }
+
+    // Specific snapshotSelectionInvalidReason surfaced cleanly (zero raw selection on wire)
+    const invalidSelectionCases: Array<{
+      windows: NonNullable<WindowsAppDecisionSnapshot['windows']>;
+      invalidReason: 'too_long' | 'forbidden_controls' | 'ambiguous_windows';
+      expectedCode: 'refused' | 'ambiguous';
+      expectedReason: string;
+      secretFragment: string;
+    }> = [
+      {
+        windows: [{ viewId: 'notes', title: 'Draft', front: true, selection: `SECRET_${'€'.repeat(700)}` }],
+        invalidReason: 'too_long',
+        expectedCode: 'refused',
+        expectedReason: 'snapshot_selection_too_long',
+        secretFragment: 'SECRET_',
+      },
+      {
+        windows: [{ viewId: 'notes', title: 'Draft', front: true, selection: 'SECRET_CTRL\u0007TEXT' }],
+        invalidReason: 'forbidden_controls',
+        expectedCode: 'refused',
+        expectedReason: 'snapshot_selection_invalid',
+        secretFragment: 'SECRET_CTRL',
+      },
+      {
+        windows: [
+          { viewId: 'notes_1', title: 'Draft 1', front: true, selection: 'SECRET_WIN1' },
+          { viewId: 'notes_2', title: 'Draft 2', front: true, selection: 'SECRET_WIN2' },
+        ],
+        invalidReason: 'ambiguous_windows',
+        expectedCode: 'ambiguous',
+        expectedReason: 'snapshot_selection_ambiguous',
+        secretFragment: 'SECRET_WIN',
+      },
+    ];
+
+    for (const tc of invalidSelectionCases) {
+      const badAug = buildWindowsAppDecisionAugmentation({
+        text: 'change that to ok',
+        snapshot: makeSnapshot(makeRichV2Context(), tc.windows),
+      });
+      expect(badAug.eligible).toBe(true);
+      if (!badAug.eligible) continue;
+      expect(badAug.snapshotSelectionInvalidReason).toBe(tc.invalidReason);
+      expect(JSON.stringify(badAug.statePatch)).not.toContain(tc.secretFragment);
+      const winState = badAug.statePatch[WINDOWS_APP_DECISION_STATE_KEY] as {
+        snapshot_selection: { present: boolean; invalid_reason?: string };
+      };
+      expect(winState.snapshot_selection).toEqual({ present: false, invalid_reason: tc.invalidReason });
+
+      const err = decodeWindowsAppDecision(
+        badAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('missing_selection'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_3'),
+          win_app_text_end: choice('tok_3'),
+        }),
+      );
+      expect(err).toMatchObject({
+        kind: 'error',
+        code: tc.expectedCode,
+        reason: tc.expectedReason,
+        terminal: true,
+        fallbackToPi: false,
       });
     }
   });
@@ -1448,17 +1944,35 @@ describe('windows-app-decision controls, toggles, contextual follow-ups, calenda
       ),
     ).toEqual({ kind: 'noncommand', reason: 'incomplete_voice_command' });
 
-    // Pure PI analysis vs show-data + separate PI analysis
+    // Pure PI analysis (unified under route: 'noncommand' + pi_analysis >= 0.85)
     expect(
       decodeWindowsAppDecision(
         buildWindowsAppDecisionAugmentation({ text: 'Why did my sleep drop?', snapshot: hostileSnapshot }),
         baseAnswers({
-          win_app_route: choice('analysis_only'),
+          win_app_route: choice('noncommand'),
           win_app_pi_analysis: noul(0.95),
           win_app_data_topic: choice('sleep'),
         }),
       ),
     ).toEqual({ kind: 'pi_analysis', reason: 'analysis_beyond_app_data', relatedTopic: 'sleep' });
+
+    // Show-data + separate PI analysis flag preserved cleanly
+    const showAndAnalyze = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Show my sleep this month and explain why it dropped', snapshot: hostileSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_pi_analysis: noul(0.93),
+        win_app_data_topic: choice('sleep'),
+        win_app_data_mode: choice('view_and_data'),
+        win_app_data_period: choice('month'),
+      }),
+    );
+    expect(showAndAnalyze).toMatchObject({
+      kind: 'show-data',
+      intent: 'data',
+      request: { topic: 'sleep', period: 'month', intent: 'data' },
+      separatePiAnalysisRequested: true,
+    });
 
     // Implicit save refused
     expect(
@@ -1563,6 +2077,433 @@ describe('windows-app-decision controls, toggles, contextual follow-ups, calenda
         { currentSnapshot: nextRevSnapshot },
       ),
     ).toMatchObject({ kind: 'error', code: 'stale', reason: 'snapshot_revision_changed' });
+  });
+});
+
+describe('windows-app-decision restored 37ee4e2e9 coverage & post-lookup show-data validation (Review #7)', () => {
+  it('rejects unadvertised/invalid topics, periods, actions, muscles, omitted showData capability, and snapshot availability smuggling', () => {
+    // 1. Confirmed per-topic period tables in v2 snapshot validation
+    expect(
+      validateWindowsControlContextV2(
+        makeRichV2Context({ showData: [{ topic: 'steps', periods: ['last_month'] as unknown as ('today' | 'week' | 'month')[] }] }),
+      ).status,
+    ).toBe('invalid_v2');
+    expect(
+      validateWindowsControlContextV2(
+        makeRichV2Context({ showData: [{ topic: 'sleep', periods: ['today'] as unknown as ('week' | 'month' | 'last_month')[] }] }),
+      ).status,
+    ).toBe('invalid_v2');
+    expect(
+      validateWindowsControlContextV2(
+        makeRichV2Context({ showData: [{ topic: 'tasks', periods: ['week'] as unknown as ('today' | 'tomorrow')[] }] }),
+      ).status,
+    ).toBe('invalid_v2');
+
+    // 2. Snapshot availability smuggling rejected in controlContext.showData
+    expect(
+      validateWindowsControlContextV2(
+        makeRichV2Context({
+          showData: [
+            {
+              topic: 'calendar',
+              periods: ['today', 'tomorrow'],
+              filters: ['free'],
+              availability: { date: '2026-04-20', timezone: 'Europe/Copenhagen', slots: [] },
+            } as unknown as NonNullable<WindowsControlContextV2['showData']>[number],
+          ],
+        }),
+      ).status,
+    ).toBe('invalid_v2');
+
+    // 3. Omitted showData capability (hidden steps tile) -> terminal unsupported
+    const noShowDataSnapshot = makeSnapshot(makeRichV2Context({ showData: undefined }));
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Show steps today', snapshot: noShowDataSnapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('steps'),
+          win_app_data_mode: choice('view'),
+          win_app_data_period: choice('today'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'topic_not_advertised', fallbackToPi: false });
+
+    // 4. Unadvertised topic, period, muscle, and action on target
+    const restrictedSnapshot = makeSnapshot(
+      makeRichV2Context({
+        showData: [
+          { topic: 'sleep', periods: ['week'] },
+          { topic: 'training', periods: ['week'] },
+          { topic: 'tasks', periods: ['today'], scopes: ['personal'], filters: ['overdue'] },
+        ],
+      }),
+    );
+
+    // Unadvertised topic (`steps` hidden)
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Show steps', snapshot: restrictedSnapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('steps'),
+          win_app_data_mode: choice('view'),
+          win_app_data_period: choice('today'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'topic_not_advertised' });
+
+    // Unadvertised period (`month` on week-only sleep) and invalid `other_period`
+    for (const p of ['month', 'other_period'] as const) {
+      expect(
+        decodeWindowsAppDecision(
+          buildWindowsAppDecisionAugmentation({ text: 'Show sleep', snapshot: restrictedSnapshot }),
+          baseAnswers({
+            win_app_route: choice('show_data'),
+            win_app_data_topic: choice('sleep'),
+            win_app_data_mode: choice('view'),
+            win_app_data_period: choice(p),
+          }),
+        ),
+      ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'period_not_advertised' });
+    }
+
+    // Unadvertised muscle (omitted `muscle` capability -> gated to `other_muscle`) and unsupported `other_muscle`
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Show chest training', snapshot: restrictedSnapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('training'),
+          win_app_data_mode: choice('view'),
+          win_app_data_period: choice('week'),
+          win_app_training_muscle: choice('other_muscle'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'muscle_not_advertised' });
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Show chest training', snapshot: restrictedSnapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('training'),
+          win_app_data_mode: choice('view'),
+          win_app_data_period: choice('week'),
+          win_app_training_muscle: choice('Chest'), // not in gated criteria
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'failed', reason: 'unknown_choice_value' });
+
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Show neck training', snapshot: makeSnapshot() }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('training'),
+          win_app_data_mode: choice('view'),
+          win_app_data_period: choice('week'),
+          win_app_training_muscle: choice('other_muscle'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'muscle_not_supported' });
+
+    // Unadvertised task scope (`work`) & task period + overdue conflict
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Show work tasks today', snapshot: restrictedSnapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('tasks'),
+          win_app_data_mode: choice('view'),
+          win_app_data_period: choice('today'),
+          win_app_data_scope: choice('work'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'scope_not_advertised' });
+
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Show overdue tasks today', snapshot: restrictedSnapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('tasks'),
+          win_app_data_mode: choice('view'),
+          win_app_data_period: choice('today'),
+          win_app_data_filter: choice('overdue'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'tasks_period_and_overdue_conflict' });
+
+    // Unadvertised action on target (`grow` on `btn_back`)
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Grow back button', snapshot: makeSnapshot() }),
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_0'),
+          win_app_control_action: choice('grow'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'action_not_advertised_on_target' });
+  });
+
+  it('rejects calendar free date/duration negatives, self-move, unknown choice, and reversed/overlapping spans', () => {
+    const snapshot = makeSnapshot();
+
+    // Calendar free: missing period, unsupported period (`week`), out_of_range, unclear, 14m, duration on non-free calendar
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'When am I free?', snapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('calendar'),
+          win_app_data_mode: choice('data'),
+          win_app_data_period: choice('none'),
+          win_app_data_filter: choice('free'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'ambiguous', reason: 'free_period_required' });
+
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'When am I free this week?', snapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('calendar'),
+          win_app_data_mode: choice('data'),
+          win_app_data_period: choice('week'),
+          win_app_data_filter: choice('free'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'free_period_not_supported' });
+
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Free today for 10 hours?', snapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('calendar'),
+          win_app_data_mode: choice('data'),
+          win_app_data_period: choice('today'),
+          win_app_data_filter: choice('free'),
+          win_app_free_duration_state: choice('out_of_range'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'free_duration_out_of_range' });
+
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Free today for a bit?', snapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('calendar'),
+          win_app_data_mode: choice('data'),
+          win_app_data_period: choice('today'),
+          win_app_data_filter: choice('free'),
+          win_app_free_duration_state: choice('unclear'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'ambiguous', reason: 'free_duration_unclear' });
+
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Free today for 14 min?', snapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('calendar'),
+          win_app_data_mode: choice('data'),
+          win_app_data_period: choice('today'),
+          win_app_data_filter: choice('free'),
+          win_app_free_duration_state: choice('exact'),
+          win_app_free_duration_hours: choice('h_0'),
+          win_app_free_duration_min_tens: choice('t_1'),
+          win_app_free_duration_min_ones: choice('o_4'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'free_duration_out_of_range' });
+
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Show calendar today for 30 min', snapshot }),
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('calendar'),
+          win_app_data_mode: choice('view'),
+          win_app_data_period: choice('today'),
+          win_app_data_filter: choice('none'),
+          win_app_free_duration_state: choice('exact'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'duration_not_supported' });
+
+    // Self-move in decode (`t_6` relative to `t_6`)
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Move Sleep above Sleep', snapshot }),
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_6'),
+          win_app_control_action: choice('move-before'),
+          win_app_relative_target: choice('t_6'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'relative_target_same_as_target' });
+
+    // Unknown choice value
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Open something', snapshot }),
+        baseAnswers({
+          win_app_route: choice('invented_route_value'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'failed', reason: 'unknown_choice_value' });
+
+    // Reversed token span (`tok_4`..`tok_2`)
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Append alpha beta gamma delta', snapshot }),
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_4'),
+          win_app_text_end: choice('tok_2'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'failed', reason: 'invalid_span_bounds' });
+
+    // Overlapping replace spans (`tok_1`..`tok_3` vs `tok_2`..`tok_4`)
+    expect(
+      decodeWindowsAppDecision(
+        buildWindowsAppDecisionAugmentation({ text: 'Change alpha beta gamma delta', snapshot }),
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('owner_span'),
+          win_app_match_start: choice('tok_1'),
+          win_app_match_end: choice('tok_3'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_2'),
+          win_app_text_end: choice('tok_4'),
+        }),
+      ),
+    ).toMatchObject({ kind: 'error', code: 'ambiguous', reason: 'overlapping_replace_spans' });
+  });
+
+  it('validates post-lookup show-data wire commands (DST 23h/25h days, empty slots, caller commandId, and non-calendar-free availability rejection)', () => {
+    // 1. Valid calendar free with DST spring-forward (23h local day in Europe/Copenhagen: 2026-03-29)
+    expect(
+      validateWindowsShowDataCommand({
+        operation: 'show-data',
+        topic: 'calendar',
+        period: 'today',
+        filter: 'free',
+        availability: {
+          timeZone: 'Europe/Copenhagen',
+          start: '2026-03-28T23:00:00.000Z',
+          end: '2026-03-29T22:00:00.000Z',
+          minimumMinutes: 60,
+          slots: [
+            {
+              start: '2026-03-29T07:00:00.000Z',
+              end: '2026-03-29T08:30:00.000Z',
+            },
+          ],
+        },
+      }).ok,
+    ).toBe(true);
+
+    // 2. Valid calendar free with DST fall-back (25h local day in Europe/Copenhagen: 2026-10-25) and empty slots: []
+    expect(
+      validateWindowsShowDataCommand({
+        operation: 'show-data',
+        topic: 'calendar',
+        period: 'tomorrow',
+        filter: 'free',
+        availability: {
+          timeZone: 'Europe/Copenhagen',
+          start: '2026-10-24T22:00:00.000Z',
+          end: '2026-10-25T23:00:00.000Z',
+          minimumMinutes: 15,
+          slots: [],
+        },
+      }).ok,
+    ).toBe(true);
+
+    // 3. Valid ordinary show-data commands (steps, note with resolved notePath)
+    expect(
+      validateWindowsShowDataCommand({
+        operation: 'show-data',
+        topic: 'steps',
+        period: 'today',
+      }).ok,
+    ).toBe(true);
+    expect(
+      validateWindowsShowDataCommand({
+        operation: 'show-data',
+        topic: 'note',
+        notePath: 'Personal/Q4 Goals.md',
+      }).ok,
+    ).toBe(true);
+
+    // 4. Rejects caller-supplied commandId
+    expect(
+      validateWindowsShowDataCommand({
+        commandId: 'cmd_caller',
+        operation: 'show-data',
+        topic: 'steps',
+        period: 'today',
+      }).ok,
+    ).toBe(false);
+
+    // 5. Rejects availability on EVERY non-calendar-free show-data command (ordinary calendar, steps, tasks, note)
+    const sampleAvailability = {
+      timeZone: 'Europe/Copenhagen',
+      start: '2026-04-19T22:00:00.000Z',
+      end: '2026-04-20T22:00:00.000Z',
+      minimumMinutes: 15,
+      slots: [],
+    };
+    for (const badCmd of [
+      { operation: 'show-data', topic: 'calendar', period: 'today', availability: sampleAvailability },
+      { operation: 'show-data', topic: 'steps', period: 'today', availability: sampleAvailability },
+      { operation: 'show-data', topic: 'tasks', period: 'today', availability: sampleAvailability },
+      { operation: 'show-data', topic: 'note', notePath: 'Personal/Plan.md', availability: sampleAvailability },
+    ]) {
+      expect(validateWindowsShowDataCommand(badCmd).ok).toBe(false);
+    }
+
+    // 6. Rejects invalid per-topic period (e.g. steps with last_month) and slot shorter than minimumMinutes
+    expect(
+      validateWindowsShowDataCommand({
+        operation: 'show-data',
+        topic: 'steps',
+        period: 'last_month',
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateWindowsShowDataCommand({
+        operation: 'show-data',
+        topic: 'calendar',
+        period: 'today',
+        filter: 'free',
+        availability: {
+          timeZone: 'Europe/Copenhagen',
+          start: '2026-04-19T22:00:00.000Z',
+          end: '2026-04-20T22:00:00.000Z',
+          minimumMinutes: 60,
+          slots: [
+            {
+              start: '2026-04-20T07:00:00.000Z',
+              end: '2026-04-20T07:45:00.000Z', // 45m < minimumMinutes (60m)
+            },
+          ],
+        },
+      }).ok,
+    ).toBe(false);
   });
 });
 
