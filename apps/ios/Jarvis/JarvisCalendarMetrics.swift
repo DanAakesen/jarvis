@@ -41,6 +41,13 @@ enum JarvisCalendarMetrics {
     static let editorMinimumFields: CGFloat = 96
     static let initialHour = 7
     static let snapMinutes = 15
+    /// Hold duration before an editable timed event lifts to move or a blank slot opens creation.
+    static let eventMoveHoldDuration: TimeInterval = 0.4
+    /// Maximum finger drift before the hold duration that still counts as a stationary hold; tighter than UIKit's
+    /// 10 pt default so small or slow vertical scroll starts fail the hold early and scroll the grid immediately.
+    static let eventMoveAllowableMovement: CGFloat = 8
+    /// Brief window after a hold-move ends or cancels during which a release tap does not open the event editor.
+    static let eventMoveTapCooldown: TimeInterval = 0.35
     static let todayWash: Double = 0.05
     static let blockMix: Double = 0.30
     static let blockRing: Double = 0.55

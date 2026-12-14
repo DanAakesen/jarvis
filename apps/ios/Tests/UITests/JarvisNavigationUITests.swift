@@ -779,6 +779,352 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertFalse(discard.exists, "Clean Back after Discard must not show a discard confirmation")
     }
 
+    /// Real touch-swipe regression for Calendar vertical scrolling starting on event items (#2498): verifies that slow
+    /// and ordinary vertical swipes beginning inside editable, read-only and overlapping 5-day event blocks scroll the
+    /// grid immediately just like empty-slot swipes, with no accidental open/edit/move/create or sideways paging, while
+    /// preserving tap-to-open, deliberate hold-then-drag move (editable only), hold-empty-slot-to-create, sideways
+    /// paging, and scrolling/tapping in Agenda and Month.
+    func testCalendarScrollStartingOnEventsAndInteractions() {
+        launch(["--ui-test-navigation", "--screenshot-calendar-fixture", "--screenshot-calendar-mode=days"])
+        openFromWheel("navigation.calendar", picture: nil)
+        guard element("calendar.days").waitForExistence(timeout: 15) else {
+            return XCTFail("Calendar 5-day view did not open")
+        }
+
+        let scroll = element("calendar.days")
+        let heads = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.day.'"))
+        let dayEvents = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.event.'"))
+        let movedToast = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Moved to '")).firstMatch
+        XCTAssertTrue(dayEvents.firstMatch.waitForExistence(timeout: 10), "Synthetic 5-day events did not load")
+        XCTAssertEqual(heads.count, 5, "Expected five visible day columns")
+
+        let scrollFrame = scroll.frame
+        let safeBottom = scrollFrame.maxY - 140
+        let initialFirstDay = heads.firstMatch.identifier
+
+        // 1. Editable timed event ("Check-up", 11:00–12:00 on Today): slow vertical swipe starting inside the block
+        // must scroll immediately without opening, moving or paging.
+        let checkUp = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.event.' AND label BEGINSWITH 'Check-up,'"))
+            .firstMatch
+        XCTAssertTrue(checkUp.waitForExistence(timeout: 5), "Today's synthetic Check-up event is missing")
+        let beforeEventSwipeY = checkUp.frame.minY
+        dragVertically(
+            from: CGPoint(x: checkUp.frame.midX, y: checkUp.frame.midY),
+            deltaY: -180,
+            within: scrollFrame,
+            safeBottom: safeBottom
+        )
+        XCTAssertTrue(
+            waitUntil(timeout: 3) { beforeEventSwipeY - checkUp.frame.minY > 40 },
+            "Slow vertical swipe starting on an editable event left Calendar stuck: \(beforeEventSwipeY) -> \(checkUp.frame.minY)"
+        )
+        XCTAssertFalse(element("calendar.editor").exists, "Vertical scroll starting on an event must not open the editor")
+        XCTAssertFalse(movedToast.exists, "Vertical scroll starting on an event must not move the event")
+        XCTAssertEqual(heads.firstMatch.identifier, initialFirstDay, "Vertical scroll on an event must not page sideways")
+
+        // Swipe back down starting inside a visible timed event to verify scrolling in both directions.
+        guard let visibleForDown = visibleTimedEvent(
+            in: dayEvents,
+            scrollFrame: scrollFrame,
+            maxMidY: safeBottom - 180,
+            safeBottom: safeBottom
+        ) ?? visibleTimedEvent(in: dayEvents, scrollFrame: scrollFrame, safeBottom: safeBottom) else {
+            return XCTFail("No visible timed event available for downward scroll check")
+        }
+        let beforeDownY = visibleForDown.frame.minY
+        dragVertically(
+            from: CGPoint(x: visibleForDown.frame.midX, y: visibleForDown.frame.midY),
+            deltaY: 180,
+            within: scrollFrame,
+            safeBottom: safeBottom
+        )
+        XCTAssertTrue(
+            waitUntil(timeout: 3) { visibleForDown.frame.minY - beforeDownY > 40 },
+            "Downward vertical swipe starting on a timed event left Calendar stuck: \(beforeDownY) -> \(visibleForDown.frame.minY)"
+        )
+        XCTAssertFalse(element("calendar.editor").exists, "Downward scroll on an event must not open the editor")
+        XCTAssertEqual(heads.firstMatch.identifier, initialFirstDay, "Downward scroll on an event must not page sideways")
+
+        // Compare against an empty-slot vertical swipe on the same grid (pick a mid-grid point with full drag room).
+        guard let emptyPoint = emptyGridPoint(
+            avoiding: dayEvents,
+            scrollFrame: scrollFrame,
+            minY: scrollFrame.minY + 180,
+            maxY: safeBottom - 120
+        ) ?? emptyGridPoint(avoiding: dayEvents, scrollFrame: scrollFrame, minY: scrollFrame.minY + 60, maxY: safeBottom - 40) else {
+            return XCTFail("Could not locate an empty slot point in the 5-day grid")
+        }
+        let beforeEmptySwipeY = checkUp.frame.minY
+        dragVertically(from: emptyPoint, deltaY: -180, within: scrollFrame, safeBottom: safeBottom)
+        XCTAssertTrue(
+            waitUntil(timeout: 3) { beforeEmptySwipeY - checkUp.frame.minY > 40 },
+            "Empty-slot baseline vertical swipe did not scroll: \(beforeEmptySwipeY) -> \(checkUp.frame.minY)"
+        )
+        XCTAssertFalse(element("calendar.editor").exists, "Empty-slot vertical swipe must not create an event")
+
+        // Return to top-of-day view around Check-up before testing tap, hold-to-move and hold-to-create.
+        dragVertically(from: emptyPoint, deltaY: 180, within: scrollFrame, safeBottom: safeBottom)
+        _ = waitUntil(timeout: 2) { checkUp.frame.midY > scrollFrame.minY + 40 && checkUp.frame.midY < safeBottom - 90 }
+
+        // 2. Tap-to-open still opens the inline editor cleanly.
+        point(checkUp.frame.midX, checkUp.frame.midY).tap()
+        XCTAssertTrue(element("calendar.editor").waitForExistence(timeout: 5), "Tapping an event must still open its editor")
+        tapElement("calendar.editor.done")
+        XCTAssertTrue(waitUntil(timeout: 5) { !self.element("calendar.editor").exists }, "Event editor did not close on Done")
+
+        // 3. Deliberate hold-then-drag moves an editable event without opening the editor or paging sideways.
+        scrollEventIntoView(checkUp, scrollFrame: scrollFrame, safeBottom: safeBottom)
+        let moveStart = point(checkUp.frame.midX, checkUp.frame.midY)
+        let moveEnd = point(checkUp.frame.midX, min(safeBottom - 10, checkUp.frame.midY + 80))
+        moveStart.press(forDuration: 0.6, thenDragTo: moveEnd, withVelocity: .slow, thenHoldForDuration: 0.05)
+        XCTAssertTrue(movedToast.waitForExistence(timeout: 5), "Deliberate hold-then-drag on an editable event must move it")
+        XCTAssertFalse(element("calendar.editor").exists, "Moving an event must not open the editor on release")
+        XCTAssertEqual(heads.firstMatch.identifier, initialFirstDay, "Vertical move drag must not page sideways")
+
+        // 4. Holding an empty slot still opens new-event creation.
+        if let createPoint = emptyGridPoint(avoiding: dayEvents, scrollFrame: scrollFrame, minY: scrollFrame.minY + 60, maxY: safeBottom - 40) {
+            point(createPoint.x, createPoint.y).press(forDuration: 0.6)
+            XCTAssertTrue(element("calendar.editor").waitForExistence(timeout: 5), "Holding an empty slot must open new-event creation")
+            if element("calendar.editor.discard").exists {
+                tapElement("calendar.editor.discard")
+            } else {
+                tapElement("calendar.editor.done")
+            }
+            XCTAssertTrue(waitUntil(timeout: 5) { !self.element("calendar.editor").exists }, "New-event editor did not dismiss")
+        }
+
+        // 5. Horizontal paging + read-only event (Company update, Wed) + overlapping events (Market / Swim class, Sat).
+        let bounds = app.frame
+        var checkedReadOnly = false
+        var checkedOverlapping = false
+        for page in 0..<3 {
+            let currentFirst = heads.firstMatch.identifier
+            if !checkedReadOnly {
+                let readOnly = app.descendants(matching: .any)
+                    .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.event.' AND label BEGINSWITH 'Company update,'"))
+                    .firstMatch
+                if readOnly.exists {
+                    scrollEventIntoView(readOnly, scrollFrame: scrollFrame, safeBottom: safeBottom)
+                    let startY = readOnly.frame.minY
+                    let deltaY: CGFloat = readOnly.frame.midY > scrollFrame.midY ? -160 : 160
+                    dragVertically(
+                        from: CGPoint(x: readOnly.frame.midX, y: readOnly.frame.midY),
+                        deltaY: deltaY,
+                        within: scrollFrame,
+                        safeBottom: safeBottom
+                    )
+                    XCTAssertTrue(
+                        waitUntil(timeout: 3) { abs(readOnly.frame.minY - startY) > 40 },
+                        "Vertical swipe starting on a read-only event left Calendar stuck: \(startY) -> \(readOnly.frame.minY)"
+                    )
+                    XCTAssertFalse(element("calendar.editor").exists, "Scrolling on a read-only event must not open the editor")
+                    XCTAssertEqual(heads.firstMatch.identifier, currentFirst, "Scrolling on a read-only event must not page")
+
+                    // Wait for any earlier move toast to clear before verifying read-only refuses hold-then-drag move.
+                    _ = waitUntil(timeout: 7) { !movedToast.exists }
+                    scrollEventIntoView(readOnly, scrollFrame: scrollFrame, safeBottom: safeBottom)
+                    let roStart = point(readOnly.frame.midX, readOnly.frame.midY)
+                    let roEnd = point(readOnly.frame.midX, min(safeBottom - 10, readOnly.frame.midY + 80))
+                    roStart.press(forDuration: 0.6, thenDragTo: roEnd, withVelocity: .slow, thenHoldForDuration: 0.05)
+                    _ = waitUntil(timeout: 1) { movedToast.exists || self.element("calendar.editor").exists }
+                    XCTAssertFalse(movedToast.exists, "Read-only event must not move on hold-then-drag")
+                    XCTAssertFalse(element("calendar.editor").exists, "Failed move on read-only event must not open the editor")
+                    checkedReadOnly = true
+                }
+            }
+            if !checkedOverlapping {
+                let overlap = app.descendants(matching: .any)
+                    .matching(NSPredicate(
+                        format: "identifier BEGINSWITH 'calendar.days.event.' AND (label BEGINSWITH 'Market,' OR label BEGINSWITH 'Swim class,')"
+                    ))
+                    .firstMatch
+                if overlap.exists {
+                    scrollEventIntoView(overlap, scrollFrame: scrollFrame, safeBottom: safeBottom)
+                    let startY = overlap.frame.minY
+                    let deltaY: CGFloat = overlap.frame.midY > scrollFrame.midY ? -160 : 160
+                    dragVertically(
+                        from: CGPoint(x: overlap.frame.midX, y: overlap.frame.midY),
+                        deltaY: deltaY,
+                        within: scrollFrame,
+                        safeBottom: safeBottom
+                    )
+                    XCTAssertTrue(
+                        waitUntil(timeout: 3) { abs(overlap.frame.minY - startY) > 40 },
+                        "Vertical swipe starting on an overlapping event left Calendar stuck: \(startY) -> \(overlap.frame.minY)"
+                    )
+                    XCTAssertFalse(element("calendar.editor").exists, "Scrolling on an overlapping event must not open the editor")
+                    XCTAssertEqual(heads.firstMatch.identifier, currentFirst, "Scrolling on an overlapping event must not page")
+                    checkedOverlapping = true
+                }
+            }
+            if checkedReadOnly && checkedOverlapping && page > 0 { break }
+            point(bounds.maxX - 40, scrollFrame.midY).press(
+                forDuration: 0.05,
+                thenDragTo: point(bounds.minX + 60, scrollFrame.midY),
+                withVelocity: XCUIGestureVelocity(900),
+                thenHoldForDuration: 0.1
+            )
+            XCTAssertTrue(
+                waitUntil(timeout: 3) { heads.firstMatch.identifier != currentFirst },
+                "Horizontal paging swipe \(page) did not advance the 5-day window"
+            )
+        }
+        XCTAssertTrue(checkedReadOnly, "Fixture sweep must verify scrolling and move-blocking on a read-only event")
+        XCTAssertTrue(checkedOverlapping, "Fixture sweep must verify scrolling on an overlapping event block")
+
+        // 6. Agenda view: real vertical touch swipe starting inside a visible event row scrolls with no accidental open.
+        tapElement("calendar.mode.agenda")
+        let agenda = element("calendar.agenda")
+        XCTAssertTrue(agenda.waitForExistence(timeout: 10), "Calendar Agenda view did not open")
+        let agendaEvents = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.agenda.event.'"))
+        XCTAssertTrue(agendaEvents.firstMatch.waitForExistence(timeout: 5), "Synthetic Agenda events did not load")
+        let agendaFrame = agenda.frame
+        if let agendaRow = visibleElement(
+            in: agendaEvents,
+            within: agendaFrame,
+            minMidY: agendaFrame.minY + 180,
+            safeBottom: agendaFrame.maxY - 140
+        ) ?? visibleElement(in: agendaEvents, within: agendaFrame, safeBottom: agendaFrame.maxY - 140) {
+            let beforeAgendaY = agendaRow.frame.minY
+            dragVertically(
+                from: CGPoint(x: agendaRow.frame.midX, y: agendaRow.frame.midY),
+                deltaY: -180,
+                within: agendaFrame,
+                safeBottom: agendaFrame.maxY - 140
+            )
+            XCTAssertTrue(
+                waitUntil(timeout: 3) { beforeAgendaY - agendaRow.frame.minY > 40 },
+                "Vertical swipe starting on an Agenda event row did not scroll: \(beforeAgendaY) -> \(agendaRow.frame.minY)"
+            )
+            XCTAssertFalse(element("calendar.editor").exists, "Scrolling on an Agenda event must not open its editor")
+        } else {
+            XCTFail("No visible synthetic Agenda event row found for scroll check")
+        }
+        if let tappableAgenda = visibleElement(in: agendaEvents, within: agendaFrame, safeBottom: agendaFrame.maxY - 140) {
+            point(tappableAgenda.frame.midX, tappableAgenda.frame.midY).tap()
+            XCTAssertTrue(element("calendar.editor").waitForExistence(timeout: 5), "Tapping an Agenda event must open its editor")
+            tapElement("calendar.editor.done")
+            XCTAssertTrue(waitUntil(timeout: 5) { !self.element("calendar.editor").exists }, "Agenda event editor did not close")
+        }
+
+        // 7. Month view: vertical touch swipe starting inside a day cell/event pill does not open an editor, and tap still opens.
+        tapElement("calendar.mode.month")
+        let month = element("calendar.month")
+        XCTAssertTrue(month.waitForExistence(timeout: 10), "Calendar Month view did not open")
+        let monthDays = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.month.day.'"))
+        let monthEvents = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.month.event.'"))
+        XCTAssertTrue(monthDays.firstMatch.waitForExistence(timeout: 5), "Month day cells did not load")
+        let monthFrame = month.frame
+        if let dayCell = visibleElement(in: monthDays, within: monthFrame, safeBottom: monthFrame.maxY - 140) {
+            dragVertically(
+                from: CGPoint(x: dayCell.frame.midX, y: dayCell.frame.midY),
+                deltaY: -160,
+                within: monthFrame,
+                safeBottom: monthFrame.maxY - 140
+            )
+            XCTAssertFalse(element("calendar.editor").exists, "Vertical swipe on a Month cell must not open an editor")
+        }
+        if monthEvents.firstMatch.waitForExistence(timeout: 5),
+           let monthRow = visibleElement(in: monthEvents, within: monthFrame, safeBottom: monthFrame.maxY - 140) {
+            point(monthRow.frame.midX, monthRow.frame.midY).tap()
+            XCTAssertTrue(element("calendar.editor").waitForExistence(timeout: 5), "Tapping a Month event must open its editor")
+            tapElement("calendar.editor.done")
+            XCTAssertTrue(waitUntil(timeout: 5) { !self.element("calendar.editor").exists }, "Month event editor did not close")
+        }
+    }
+
+    private func dragVertically(from start: CGPoint, deltaY: CGFloat, within scrollFrame: CGRect, safeBottom: CGFloat) {
+        let clampedEndY = min(safeBottom, max(scrollFrame.minY + 24, start.y + deltaY))
+        point(start.x, start.y).press(
+            forDuration: 0.05,
+            thenDragTo: point(start.x, clampedEndY),
+            withVelocity: .slow,
+            thenHoldForDuration: 0
+        )
+    }
+
+    private func visibleTimedEvent(
+        in query: XCUIElementQuery,
+        scrollFrame: CGRect,
+        maxMidY: CGFloat? = nil,
+        safeBottom: CGFloat
+    ) -> XCUIElement? {
+        let upperBound = maxMidY ?? safeBottom
+        let count = min(query.count, 20)
+        for index in 0..<count {
+            let candidate = query.element(boundBy: index)
+            guard candidate.exists, candidate.isHittable, !candidate.label.hasSuffix(", all day") else { continue }
+            let frame = candidate.frame
+            if frame.width >= 18, frame.height >= 18, frame.midY > scrollFrame.minY + 40, frame.midY < upperBound {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func visibleElement(
+        in query: XCUIElementQuery,
+        within scrollFrame: CGRect,
+        minMidY: CGFloat? = nil,
+        safeBottom: CGFloat
+    ) -> XCUIElement? {
+        let lowerBound = minMidY ?? (scrollFrame.minY + 40)
+        let count = min(query.count, 20)
+        for index in 0..<count {
+            let candidate = query.element(boundBy: index)
+            guard candidate.exists, candidate.isHittable else { continue }
+            let frame = candidate.frame
+            if frame.width >= 18, frame.height >= 18, frame.midY > lowerBound, frame.midY < safeBottom {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func emptyGridPoint(
+        avoiding events: XCUIElementQuery,
+        scrollFrame: CGRect,
+        minY: CGFloat,
+        maxY: CGFloat
+    ) -> CGPoint? {
+        guard minY < maxY else { return nil }
+        let count = min(events.count, 24)
+        let frames = (0..<count).map { events.element(boundBy: $0).frame }.filter { !$0.isEmpty }
+        let xs = stride(from: scrollFrame.minX + 70, to: scrollFrame.maxX - 24, by: 56)
+        let ys = stride(from: minY, to: maxY, by: 44)
+        for y in ys {
+            for x in xs {
+                let probe = CGRect(x: x - 12, y: y - 12, width: 24, height: 24)
+                if !frames.contains(where: { $0.intersects(probe) }) {
+                    return CGPoint(x: x, y: y)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func scrollEventIntoView(_ target: XCUIElement, scrollFrame: CGRect, safeBottom: CGFloat) {
+        let scroll = element("calendar.days")
+        for _ in 0..<4 {
+            let midY = target.frame.midY
+            if target.isHittable, midY > scrollFrame.minY + 50, midY < safeBottom - 90 { return }
+            if midY >= safeBottom - 90 {
+                scroll.swipeUp(velocity: .default)
+            } else {
+                scroll.swipeDown(velocity: .default)
+            }
+            _ = waitUntil(timeout: 0.4) {
+                target.isHittable && target.frame.midY > scrollFrame.minY + 50 && target.frame.midY < safeBottom - 90
+            }
+        }
+    }
+
     private func editorBodyTexts() -> [String] {
         let bodies = app.textViews.matching(identifier: "editor.body")
         return (0..<bodies.count).map { (bodies.element(boundBy: $0).value as? String) ?? "" }

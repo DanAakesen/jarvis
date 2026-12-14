@@ -12,10 +12,13 @@ struct JarvisCalendarDays: View {
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var dragging: String?
     @State private var shift = CGSize.zero
     @State private var hold: Hold?
     @State private var placed = false
+    /// When the last event hold-move ended or was cancelled, so releasing a held event never also triggers tap-to-open.
+    @State private var moveEndedAt = Date.distantPast
     @ScaledMetric(relativeTo: .caption) private var allDayLane = JarvisCalendarMetrics.minimumEventHeight
     @ScaledMetric(relativeTo: .caption) private var gridTop = JarvisCalendarMetrics.gridTopInset
     @ScaledMetric(relativeTo: .body) private var gutter = JarvisCalendarMetrics.gutterWidth
@@ -68,6 +71,8 @@ struct JarvisCalendarDays: View {
                             .jarvisTypeBoundary()
                     }
                     .scrollIndicators(.hidden)
+                    // Lock vertical scrolling only once a deliberate hold-move or blank-slot hold has begun.
+                    .scrollDisabled(dragging != nil || hold != nil)
                     // The day view's identifier sits on its scroll view, a container VoiceOver does not stop on, so
                     // the day heads and events keep their own.
                     .accessibilityIdentifier("calendar.days")
@@ -93,7 +98,20 @@ struct JarvisCalendarDays: View {
         .jarvisMotion(.base, value: allDaySpans.isEmpty)
         // Moving an event or holding a slot keeps the sideways paging out of the way.
         .onChange(of: dragging != nil || hold != nil) { _, handling in model.isHandlingEvent = handling }
-        .onDisappear { model.isHandlingEvent = false }
+        .onChange(of: model.editor?.occurrence.id) { _, editorID in
+            if editorID != nil { resetInteraction() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { resetInteraction() }
+        }
+        .onDisappear { resetInteraction() }
+    }
+
+    private func resetInteraction() {
+        dragging = nil
+        shift = .zero
+        hold = nil
+        model.isHandlingEvent = false
     }
 
     private func hourId(_ value: Int) -> String { "calendar.hour.\(value)" }
@@ -336,8 +354,17 @@ struct JarvisCalendarDays: View {
             .frame(width: max(1, width - JarvisCalendarMetrics.eventInset), height: height, alignment: .topLeading)
             .opacity(isPast && !isActive ? JarvisCalendarMetrics.pastOpacity : 1)
             .contentShape(shape)
-            .onTapGesture { model.open(entry) }
-            .gesture(moveGesture(entry, column: column))
+            .onTapGesture {
+                guard JarvisCalendarEventMove.canOpenOnTap(
+                    activeDragID: dragging,
+                    isHoldingBlankSlot: hold != nil,
+                    now: Date(),
+                    lastMoveEndedAt: moveEndedAt,
+                    cooldown: JarvisCalendarMetrics.eventMoveTapCooldown
+                ) else { return }
+                model.open(entry)
+            }
+            .gesture(moveRecognizer(entry, column: column))
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(entry.title), \(format.time(entry.start))")
@@ -346,35 +373,70 @@ struct JarvisCalendarDays: View {
         .accessibilityIdentifier("calendar.days.event.\(entry.id)")
     }
 
-    private func moveGesture(_ entry: JarvisTodayCalendarEntry, column: CGFloat) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.4)
-            .sequenced(before: DragGesture(minimumDistance: 1))
-            .onChanged { value in
-                guard !model.isReadOnly(entry) else { return }
-                if case let .second(true, drag) = value {
-                    dragging = entry.id
-                    shift = drag?.translation ?? .zero
-                }
-            }
-            .onEnded { value in
-                defer {
+    /// Hold an editable timed event still, then drag it to a new time or day. Uses a native UIKit long press
+    /// (`JarvisCalendarMoveRecognizer`) instead of SwiftUI `LongPressGesture.sequenced(before: DragGesture)` so
+    /// UIKit resolves touches against the parent `ScrollView` pan gesture (#2395 pattern): an ordinary vertical
+    /// swipe starting on any event (including read-only and overlapping blocks) scrolls the grid immediately.
+    private func moveRecognizer(_ entry: JarvisTodayCalendarEntry, column: CGFloat) -> JarvisCalendarMoveRecognizer {
+        let isEnabled = JarvisCalendarEventMove.canRecognizeMove(
+            eventID: entry.id,
+            isReadOnly: model.isReadOnly(entry),
+            activeDragID: dragging,
+            isHoldingBlankSlot: hold != nil,
+            isEditorOpen: model.editor != nil
+        )
+        return JarvisCalendarMoveRecognizer(
+            minimumDuration: JarvisCalendarMetrics.eventMoveHoldDuration,
+            allowableMovement: JarvisCalendarMetrics.eventMoveAllowableMovement,
+            isEnabled: isEnabled,
+            onBegin: {
+                guard JarvisCalendarEventMove.canRecognizeMove(
+                    eventID: entry.id,
+                    isReadOnly: model.isReadOnly(entry),
+                    activeDragID: dragging,
+                    isHoldingBlankSlot: hold != nil,
+                    isEditorOpen: model.editor != nil
+                ) else { return }
+                dragging = entry.id
+                shift = .zero
+            },
+            onMove: { translation in
+                guard dragging == entry.id else { return }
+                shift = translation
+            },
+            onEnd: { translation in
+                let active = dragging == entry.id
+                moveEndedAt = Date()
+                if active {
                     dragging = nil
                     shift = .zero
                 }
-                guard !model.isReadOnly(entry), case let .second(true, drag?) = value else { return }
-                let dayShift = Int((drag.translation.width / column).rounded())
-                let minutes = Int((drag.translation.height / hour * 4).rounded()) * JarvisCalendarMetrics.snapMinutes
-                guard dayShift != 0 || minutes != 0 else { return }
-                let moved = format.addDays(dayShift, to: entry.start)
-                guard let start = model.calendar.date(byAdding: .minute, value: minutes, to: moved) else { return }
-                model.requestMove(entry, to: start)
+                guard active, let translation,
+                      let target = JarvisCalendarEventMove.targetStart(
+                          from: entry.start,
+                          translationWidth: Double(translation.width),
+                          translationHeight: Double(translation.height),
+                          columnWidth: Double(column),
+                          hourHeight: Double(hour),
+                          snapMinutes: JarvisCalendarMetrics.snapMinutes,
+                          isReadOnly: model.isReadOnly(entry),
+                          calendar: model.calendar
+                      ) else {
+                    return
+                }
+                model.requestMove(entry, to: target)
             }
+        )
     }
 
     /// While an event is dragged its new start shows at the left edge, on the line it would land on.
     @ViewBuilder private func dragTime() -> some View {
         if let id = dragging, let entry = model.events.first(where: { $0.id == id }) {
-            let minutes = Int((shift.height / hour * 4).rounded()) * JarvisCalendarMetrics.snapMinutes
+            let minutes = JarvisCalendarEventMove.snappedMinutes(
+                translationHeight: Double(shift.height),
+                hourHeight: Double(hour),
+                snapMinutes: JarvisCalendarMetrics.snapMinutes
+            )
             let start = model.calendar.date(byAdding: .minute, value: minutes, to: entry.start) ?? entry.start
             Text(format.time(start))
                 .font(JarvisFont.font(.gridLabel, weight: .semibold))
@@ -390,12 +452,17 @@ struct JarvisCalendarDays: View {
     // MARK: Hold to create
 
     private func blankPress(column: CGFloat) -> some View {
-        JarvisCalendarBlankPress { state, point in
+        JarvisCalendarBlankPress(isEnabled: dragging == nil && model.editor == nil) { state, point in
             switch state {
             case .began, .changed:
+                guard dragging == nil, model.editor == nil else {
+                    hold = nil
+                    return
+                }
                 hold = slot(at: point, column: column)
             case .ended:
-                let chosen = slot(at: point, column: column)
+                let active = hold != nil && dragging == nil && model.editor == nil
+                let chosen = active ? slot(at: point, column: column) : nil
                 hold = nil
                 if let chosen {
                     model.create(on: chosen.day, minutes: chosen.minutes,
@@ -474,27 +541,88 @@ struct JarvisCalendarDays: View {
     }
 }
 
+/// Hold-then-drag to move a timed event: a native UIKit long press that UIKit resolves against the parent
+/// `ScrollView` pan gesture. Translation is measured in window coordinates (`location(in: nil)`) so offsetting the
+/// dragged event block under the finger never shifts its own coordinate reference.
+struct JarvisCalendarMoveRecognizer: UIGestureRecognizerRepresentable {
+    let minimumDuration: TimeInterval
+    let allowableMovement: CGFloat
+    let isEnabled: Bool
+    let onBegin: () -> Void
+    let onMove: (_ translation: CGSize) -> Void
+    /// Non-nil translation when the finger lifts after a recognised hold; `nil` when cancelled or failed.
+    let onEnd: (_ translation: CGSize?) -> Void
+
+    final class Recognizer: UILongPressGestureRecognizer {
+        var start = CGPoint.zero
+        var isMoving = false
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> Recognizer {
+        let recognizer = Recognizer()
+        recognizer.minimumPressDuration = minimumDuration
+        recognizer.allowableMovement = allowableMovement
+        recognizer.isEnabled = isEnabled
+        return recognizer
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: Recognizer, context: Context) {
+        recognizer.minimumPressDuration = minimumDuration
+        recognizer.allowableMovement = allowableMovement
+        recognizer.isEnabled = isEnabled
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: Recognizer, context: Context) {
+        let location = recognizer.location(in: nil)
+        switch recognizer.state {
+        case .began:
+            recognizer.start = location
+            recognizer.isMoving = true
+            onBegin()
+            onMove(.zero)
+        case .changed where recognizer.isMoving:
+            onMove(CGSize(width: location.x - recognizer.start.x, height: location.y - recognizer.start.y))
+        case .ended where recognizer.isMoving:
+            recognizer.isMoving = false
+            onEnd(CGSize(width: location.x - recognizer.start.x, height: location.y - recognizer.start.y))
+        case .cancelled where recognizer.isMoving, .failed where recognizer.isMoving:
+            recognizer.isMoving = false
+            onEnd(nil)
+        default:
+            break
+        }
+    }
+}
+
 /// A stationary hold reports its place even when the finger lifts without moving.
 struct JarvisCalendarBlankPress: UIViewRepresentable {
+    let isEnabled: Bool
     let update: (UIGestureRecognizer.State, CGPoint) -> Void
 
     final class TouchSurface: UIView {
         var update: ((UIGestureRecognizer.State, CGPoint) -> Void)?
+        var press: UILongPressGestureRecognizer?
 
-        @objc func press(_ recognizer: UILongPressGestureRecognizer) {
+        @objc func handlePress(_ recognizer: UILongPressGestureRecognizer) {
             update?(recognizer.state, recognizer.location(in: self))
         }
     }
 
     func makeUIView(context: Context) -> TouchSurface {
         let view = TouchSurface()
-        let press = UILongPressGestureRecognizer(target: view, action: #selector(TouchSurface.press(_:)))
-        press.minimumPressDuration = 0.4
+        let press = UILongPressGestureRecognizer(target: view, action: #selector(TouchSurface.handlePress(_:)))
+        press.minimumPressDuration = JarvisCalendarMetrics.eventMoveHoldDuration
+        press.allowableMovement = JarvisCalendarMetrics.eventMoveAllowableMovement
+        press.isEnabled = isEnabled
+        view.press = press
         view.addGestureRecognizer(press)
         return view
     }
 
     func updateUIView(_ view: TouchSurface, context: Context) {
         view.update = update
+        view.press?.minimumPressDuration = JarvisCalendarMetrics.eventMoveHoldDuration
+        view.press?.allowableMovement = JarvisCalendarMetrics.eventMoveAllowableMovement
+        view.press?.isEnabled = isEnabled
     }
 }

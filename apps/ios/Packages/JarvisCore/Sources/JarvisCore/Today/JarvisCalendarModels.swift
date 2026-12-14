@@ -181,3 +181,72 @@ extension JarvisCalendarRecurrenceDraft {
         return found
     }
 }
+
+/// Pure eligibility, tap-cooldown and snap logic for dragging a timed event on the iPhone 5-day grid.
+public enum JarvisCalendarEventMove {
+    /// Whether a timed event block may arm its hold-then-drag move recogniser right now. Read-only events, open
+    /// editors, blank-slot holds and a second finger on another event while one is moving all stay disabled.
+    public static func canRecognizeMove(
+        eventID: String,
+        isReadOnly: Bool,
+        activeDragID: String?,
+        isHoldingBlankSlot: Bool,
+        isEditorOpen: Bool
+    ) -> Bool {
+        guard !isReadOnly, !isHoldingBlankSlot, !isEditorOpen else { return false }
+        return activeDragID == nil || activeDragID == eventID
+    }
+
+    /// Whether a tap on a timed event block should open its editor right now. Blocks taps during an active move or
+    /// blank-slot hold and during the brief cooldown right after a hold ends, so lifting a held event in place never
+    /// also opens its editor.
+    public static func canOpenOnTap(
+        activeDragID: String?,
+        isHoldingBlankSlot: Bool,
+        now: Date,
+        lastMoveEndedAt: Date,
+        cooldown: TimeInterval
+    ) -> Bool {
+        guard activeDragID == nil, !isHoldingBlankSlot else { return false }
+        return now.timeIntervalSince(lastMoveEndedAt) > cooldown
+    }
+
+    /// Snaps a vertical drag distance in points to the nearest `snapMinutes` increment.
+    public static func snappedMinutes(
+        translationHeight: Double,
+        hourHeight: Double,
+        snapMinutes: Int = 15
+    ) -> Int {
+        guard hourHeight > 0, snapMinutes > 0 else { return 0 }
+        let stepsPerHour = 60.0 / Double(snapMinutes)
+        return Int((translationHeight / hourHeight * stepsPerHour).rounded()) * snapMinutes
+    }
+
+    /// Converts a window-space drag translation into the snapped new start date, or `nil` when the event is read-only,
+    /// the grid geometry is invalid, or the snapped target equals the event's original start.
+    public static func targetStart(
+        from start: Date,
+        translationWidth: Double,
+        translationHeight: Double,
+        columnWidth: Double,
+        hourHeight: Double,
+        snapMinutes: Int = 15,
+        isReadOnly: Bool,
+        calendar: Calendar
+    ) -> Date? {
+        guard !isReadOnly, columnWidth > 0, hourHeight > 0, snapMinutes > 0 else { return nil }
+        let dayShift = Int((translationWidth / columnWidth).rounded())
+        let minutes = snappedMinutes(
+            translationHeight: translationHeight,
+            hourHeight: hourHeight,
+            snapMinutes: snapMinutes
+        )
+        guard dayShift != 0 || minutes != 0 else { return nil }
+        let shiftedDay = calendar.date(byAdding: .day, value: dayShift, to: start) ?? start
+        guard let target = calendar.date(byAdding: .minute, value: minutes, to: shiftedDay),
+              target != start else {
+            return nil
+        }
+        return target
+    }
+}

@@ -187,4 +187,68 @@ final class JarvisCalendarRecurrenceDraftTests: XCTestCase {
         XCTAssertEqual(JarvisWorkMirrorSwitch.change(draft: fresh, base: nil, isPrimaryCalendar: true), false)
         XCTAssertEqual(JarvisWorkMirrorSwitch(draft: fresh, base: nil, isPrimaryCalendar: false), .hidden)
     }
+
+    func testCalendarEventMoveEligibilityBlocksReadOnlyAndConcurrentInteractions() {
+        XCTAssertTrue(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e1", isReadOnly: false, activeDragID: nil, isHoldingBlankSlot: false, isEditorOpen: false
+        ))
+        XCTAssertFalse(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e1", isReadOnly: true, activeDragID: nil, isHoldingBlankSlot: false, isEditorOpen: false
+        ), "read-only timed events must never arm the move recogniser")
+        XCTAssertTrue(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e1", isReadOnly: false, activeDragID: "e1", isHoldingBlankSlot: false, isEditorOpen: false
+        ), "the actively dragged event stays enabled while moving")
+        XCTAssertFalse(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e2", isReadOnly: false, activeDragID: "e1", isHoldingBlankSlot: false, isEditorOpen: false
+        ), "a second event cannot start a concurrent move")
+        XCTAssertFalse(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e1", isReadOnly: false, activeDragID: nil, isHoldingBlankSlot: true, isEditorOpen: false
+        ))
+        XCTAssertFalse(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e1", isReadOnly: false, activeDragID: nil, isHoldingBlankSlot: false, isEditorOpen: true
+        ))
+    }
+
+    func testCalendarEventMoveTapCooldownBlocksReleaseBounceOnly() {
+        let endedAt = Date(timeIntervalSince1970: 1_797_240_000)
+        XCTAssertTrue(JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: nil, isHoldingBlankSlot: false, now: endedAt, lastMoveEndedAt: .distantPast, cooldown: 0.35
+        ))
+        XCTAssertFalse(JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: "e1", isHoldingBlankSlot: false, now: endedAt.addingTimeInterval(1), lastMoveEndedAt: .distantPast, cooldown: 0.35
+        ))
+        XCTAssertFalse(JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: nil, isHoldingBlankSlot: true, now: endedAt.addingTimeInterval(1), lastMoveEndedAt: .distantPast, cooldown: 0.35
+        ))
+        XCTAssertFalse(JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: nil, isHoldingBlankSlot: false, now: endedAt.addingTimeInterval(0.15), lastMoveEndedAt: endedAt, cooldown: 0.35
+        ), "lifting after a hold must not immediately trigger tap-to-open")
+        XCTAssertTrue(JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: nil, isHoldingBlankSlot: false, now: endedAt.addingTimeInterval(0.4), lastMoveEndedAt: endedAt, cooldown: 0.35
+        ))
+    }
+
+    func testCalendarEventMoveSnapsQuarterHoursAndDaysAndIgnoresReadOnlyOrNoOp() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 18, hour: 11, minute: 0)))
+
+        XCTAssertNil(JarvisCalendarEventMove.targetStart(
+            from: start, translationWidth: 0, translationHeight: 80, columnWidth: 70, hourHeight: 40,
+            isReadOnly: true, calendar: calendar
+        ), "read-only events never produce a move target")
+        XCTAssertNil(JarvisCalendarEventMove.targetStart(
+            from: start, translationWidth: 4, translationHeight: 3, columnWidth: 70, hourHeight: 40,
+            isReadOnly: false, calendar: calendar
+        ), "dropping in place without crossing a snap threshold is a no-op")
+
+        let moved = try XCTUnwrap(JarvisCalendarEventMove.targetStart(
+            from: start, translationWidth: 72, translationHeight: 50, columnWidth: 70, hourHeight: 40,
+            isReadOnly: false, calendar: calendar
+        ))
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: moved)
+        XCTAssertEqual(parts.day, 19)
+        XCTAssertEqual(parts.hour, 12)
+        XCTAssertEqual(parts.minute, 15)
+    }
 }
