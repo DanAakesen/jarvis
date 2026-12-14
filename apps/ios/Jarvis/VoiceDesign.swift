@@ -37,6 +37,7 @@ enum VoiceDesign {
     static let pagerHeight: CGFloat = 44
     static let pagerVerticalPadding: CGFloat = 2
     static let pagerHorizontalInset: CGFloat = 10
+    static let hairlineThickness: CGFloat = 0.5
     static let pagerDot: CGFloat = 6
     static let pagerDotSelectedWidth: CGFloat = 18
     static let pagerGap: CGFloat = 6

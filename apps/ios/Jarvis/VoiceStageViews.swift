@@ -281,13 +281,25 @@ struct VoiceWindowPager: View {
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            singleRow
-            stackedRow
+        VStack(spacing: 0) {
+            hairline
+            ViewThatFits(in: .horizontal) {
+                singleRow
+                stackedRow
+            }
+            .padding(.horizontal, VoiceDesign.pagerHorizontalInset)
+            .padding(.vertical, VoiceDesign.pagerVerticalPadding)
+            .frame(maxWidth: .infinity, minHeight: VoiceDesign.pagerHeight)
+            hairline
         }
-        .padding(.horizontal, VoiceDesign.pagerHorizontalInset)
-        .padding(.vertical, VoiceDesign.pagerVerticalPadding)
-        .frame(maxWidth: .infinity, minHeight: VoiceDesign.pagerHeight)
+    }
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(design.palette.line)
+            .frame(height: VoiceDesign.hairlineThickness)
+            .padding(.horizontal, VoiceDesign.windowInset)
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder

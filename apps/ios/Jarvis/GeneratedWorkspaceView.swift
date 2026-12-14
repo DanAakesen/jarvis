@@ -15,11 +15,11 @@ private enum GeneratedWorkspaceMetrics {
     static let hourlyLabelWidth: CGFloat = 58
     static let chartMinimumPointSpacing: CGFloat = 40
     static let chartMaximumWidth: CGFloat = 1_200
-    static let hourlyPastLineWidth: CGFloat = 1.75
-    static let hourlyFutureLineWidth: CGFloat = 2.25
-    static let hourlyLineWidth: CGFloat = 2
-    static let hourlyPastOpacity = 0.58
-    static let hourlyAreaOpacity = 0.18
+    static let hourlyPastLineWidth: CGFloat = 1.35
+    static let hourlyFutureLineWidth: CGFloat = 1.75
+    static let hourlyLineWidth: CGFloat = 1.75
+    static let hourlyPastOpacity = 0.55
+    static let hourlyAreaOpacity = 0.20
     static let hourlyRuleOpacity = 0.55
     static let hourlyPointSize: CGFloat = 34
     static let hourlySelectedPointSize: CGFloat = 46
@@ -27,6 +27,8 @@ private enum GeneratedWorkspaceMetrics {
     static let hourlyRuleWidth: CGFloat = 1
     static let hourlyDashLength: CGFloat = 3
     static let hourlySummaryDotSize: CGFloat = 6
+    static let hourlyStatRowGap: CGFloat = 2
+    static let hourlyScrubHoldDuration: Double = 0.15
     static let hourlyValuesColumns = 2
     static let timelineMarkerSize: CGFloat = 8
     static let codeLineNumberWidth: CGFloat = 36
@@ -425,14 +427,14 @@ private struct ChartRenderer: View {
     ) -> some View {
         let palette = design.palette
         return ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceMD) {
+            HStack(alignment: .bottom, spacing: JarvisDesignTokens.spaceMD) {
                 hourlyPrimaryStat(hourly, selected: selected)
                 Spacer(minLength: JarvisDesignTokens.spaceSM)
-                hourlyRangeStats(hourly, compact: selected != nil || hourly.currentPoint != nil)
+                hourlyRangeStats(hourly, selected: selected, alignTrailing: true)
             }
             VStack(alignment: .leading, spacing: JarvisDesignTokens.spaceXS) {
                 hourlyPrimaryStat(hourly, selected: selected)
-                hourlyRangeStats(hourly, compact: false)
+                hourlyRangeStats(hourly, selected: selected, alignTrailing: false)
             }
         }
         .foregroundStyle(palette.ink)
@@ -450,20 +452,22 @@ private struct ChartRenderer: View {
             Button {
                 selectedHourlyIndex = nil
             } label: {
-                HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceXS) {
-                    Circle()
-                        .fill(palette.accent)
-                        .frame(
-                            width: GeneratedWorkspaceMetrics.hourlySummaryDotSize,
-                            height: GeneratedWorkspaceMetrics.hourlySummaryDotSize
-                        )
-                        .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: GeneratedWorkspaceMetrics.hourlyStatRowGap) {
+                    HStack(spacing: JarvisDesignTokens.spaceXS) {
+                        Circle()
+                            .fill(palette.accent)
+                            .frame(
+                                width: GeneratedWorkspaceMetrics.hourlySummaryDotSize,
+                                height: GeneratedWorkspaceMetrics.hourlySummaryDotSize
+                            )
+                            .accessibilityHidden(true)
+                        Text(selected.timeLabel)
+                            .font(JarvisFont.font(.caption, mono: true))
+                            .foregroundStyle(palette.inkMuted)
+                    }
                     Text(hourly.format(selected.value, locale: language.locale))
-                        .font(JarvisFont.font(.numMD))
+                        .font(JarvisFont.font(.numLG))
                         .foregroundStyle(palette.ink)
-                    Text(selected.timeLabel)
-                        .font(JarvisFont.font(.caption, mono: true))
-                        .foregroundStyle(palette.inkMuted)
                 }
             }
             .buttonStyle(.plain)
@@ -476,78 +480,108 @@ private struct ChartRenderer: View {
             )
             .accessibilityIdentifier("voice.chart.selected")
         } else if let current = hourly.currentPoint {
-            HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceXS) {
-                Text(text(.chartNow))
-                    .font(JarvisFont.font(.caption))
-                    .foregroundStyle(palette.inkMuted)
+            VStack(alignment: .leading, spacing: GeneratedWorkspaceMetrics.hourlyStatRowGap) {
+                HStack(spacing: JarvisDesignTokens.spaceXS) {
+                    Text(text(.chartNow))
+                        .font(JarvisFont.font(.caption))
+                        .foregroundStyle(palette.inkMuted)
+                    Text(current.timeLabel)
+                        .font(JarvisFont.font(.caption, mono: true))
+                        .foregroundStyle(palette.inkFaint)
+                }
                 Text(hourly.format(current.value, locale: language.locale))
-                    .font(JarvisFont.font(.numMD))
+                    .font(JarvisFont.font(.numLG))
                     .foregroundStyle(palette.ink)
-                Text(current.timeLabel)
-                    .font(JarvisFont.font(.caption, mono: true))
-                    .foregroundStyle(palette.inkFaint)
             }
             .accessibilityIdentifier("voice.chart.now")
         } else {
-            hourlyStatPair(
+            hourlyEndpointStack(
                 label: text(.chartLow),
                 value: hourly.format(hourly.low.value, locale: language.locale),
                 time: hourly.low.timeLabel,
-                emphasize: true
+                alignment: .leading
             )
         }
     }
 
     @ViewBuilder
-    private func hourlyRangeStats(_ hourly: GeneratedHourlyTemperatureChart, compact: Bool) -> some View {
-        if compact {
-            HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceSM) {
-                hourlyStatPair(
-                    label: text(.chartLow),
-                    value: hourly.format(hourly.low.value, locale: language.locale),
-                    time: nil,
-                    emphasize: false
-                )
-                hourlyStatPair(
-                    label: text(.chartHigh),
-                    value: hourly.format(hourly.high.value, locale: language.locale),
-                    time: nil,
-                    emphasize: false
-                )
-            }
-        } else if hourly.currentPoint != nil || selectedHourlyIndex != nil {
-            HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceMD) {
-                hourlyStatPair(
-                    label: text(.chartLow),
-                    value: hourly.format(hourly.low.value, locale: language.locale),
-                    time: hourly.low.timeLabel,
-                    emphasize: false
-                )
-                hourlyStatPair(
-                    label: text(.chartHigh),
-                    value: hourly.format(hourly.high.value, locale: language.locale),
-                    time: hourly.high.timeLabel,
-                    emphasize: false
-                )
+    private func hourlyRangeStats(
+        _ hourly: GeneratedHourlyTemperatureChart,
+        selected: GeneratedHourlyTemperatureChart.Point?,
+        alignTrailing: Bool
+    ) -> some View {
+        let hasPrimaryHour = selected != nil || hourly.currentPoint != nil
+        if hasPrimaryHour {
+            if hourly.isFullDay {
+                VStack(
+                    alignment: alignTrailing ? .trailing : .leading,
+                    spacing: GeneratedWorkspaceMetrics.hourlyStatRowGap
+                ) {
+                    hourlyStatPair(
+                        label: text(.chartHigh),
+                        value: hourly.format(hourly.high.value, locale: language.locale),
+                        time: hourly.high.timeLabel
+                    )
+                    hourlyStatPair(
+                        label: text(.chartLow),
+                        value: hourly.format(hourly.low.value, locale: language.locale),
+                        time: hourly.low.timeLabel
+                    )
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceSM) {
+                    hourlyStatPair(
+                        label: text(.chartLow),
+                        value: hourly.format(hourly.low.value, locale: language.locale),
+                        time: nil
+                    )
+                    hourlyStatPair(
+                        label: text(.chartHigh),
+                        value: hourly.format(hourly.high.value, locale: language.locale),
+                        time: nil
+                    )
+                }
             }
         } else {
-            hourlyStatPair(
+            hourlyEndpointStack(
                 label: text(.chartHigh),
                 value: hourly.format(hourly.high.value, locale: language.locale),
                 time: hourly.high.timeLabel,
-                emphasize: true
+                alignment: alignTrailing ? .trailing : .leading
             )
         }
     }
 
-    private func hourlyStatPair(label: String, value: String, time: String?, emphasize: Bool) -> some View {
+    private func hourlyEndpointStack(
+        label: String,
+        value: String,
+        time: String,
+        alignment: HorizontalAlignment
+    ) -> some View {
+        let palette = design.palette
+        return VStack(alignment: alignment, spacing: GeneratedWorkspaceMetrics.hourlyStatRowGap) {
+            HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceXS) {
+                Text(label)
+                    .font(JarvisFont.font(.caption))
+                    .foregroundStyle(palette.inkMuted)
+                Text(time)
+                    .font(JarvisFont.font(.micro, mono: true))
+                    .foregroundStyle(palette.inkFaint)
+            }
+            Text(value)
+                .font(JarvisFont.font(.numMD))
+                .foregroundStyle(palette.ink)
+        }
+    }
+
+    private func hourlyStatPair(label: String, value: String, time: String?) -> some View {
         let palette = design.palette
         return HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.spaceXS) {
             Text(label)
                 .font(JarvisFont.font(.caption))
                 .foregroundStyle(palette.inkMuted)
             Text(value)
-                .font(JarvisFont.font(emphasize ? .numMD : .numSM))
+                .font(JarvisFont.font(.numSM))
                 .foregroundStyle(palette.ink)
             if let time {
                 Text(time)
@@ -707,21 +741,45 @@ private struct ChartRenderer: View {
                 Rectangle()
                     .fill(.clear)
                     .contentShape(Rectangle())
-                    // Tap-only selection leaves horizontal swipes free for Voice multi-window paging.
+                    // Single tap selects/clears; brief hold-and-drag scrubs hours without fighting
+                    // multi-window horizontal swipes or vertical scrolling.
                     .onTapGesture(coordinateSpace: .local) { location in
                         guard let plotFrame = proxy.plotFrame else { return }
                         let plot = geometry[plotFrame]
                         guard plot.contains(location),
-                              let rawIndex: Double = proxy.value(atX: location.x - plot.minX) else { return }
-                        let clamped = min(max(Int(rawIndex.rounded()), 0), hourly.points.count - 1)
-                        selectedHourlyIndex = selectedHourlyIndex == clamped ? nil : clamped
+                              let index = hourlyIndex(at: location, in: plot, proxy: proxy, count: hourly.points.count) else { return }
+                        selectedHourlyIndex = selectedHourlyIndex == index ? nil : index
                     }
+                    .gesture(
+                        LongPressGesture(minimumDuration: GeneratedWorkspaceMetrics.hourlyScrubHoldDuration)
+                            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .local))
+                            .onChanged { value in
+                                guard case .second(true, let drag?) = value,
+                                      let plotFrame = proxy.plotFrame else { return }
+                                let plot = geometry[plotFrame]
+                                if let index = hourlyIndex(at: drag.location, in: plot, proxy: proxy, count: hourly.points.count) {
+                                    selectedHourlyIndex = index
+                                }
+                            }
+                    )
             }
         }
         .jarvisMotion(.fast, value: selectedHourlyIndex)
         .frame(width: width, height: height)
         .accessibilityLabel(hourlyAccessibilitySummary(hourly))
         .accessibilityIdentifier("voice.chart.hourly")
+    }
+
+    private func hourlyIndex(
+        at location: CGPoint,
+        in plot: CGRect,
+        proxy: ChartProxy,
+        count: Int
+    ) -> Int? {
+        guard count > 0, location.y >= plot.minY, location.y <= plot.maxY else { return nil }
+        let clampedX = min(max(location.x - plot.minX, 0), max(plot.width, 1))
+        guard let rawIndex: Double = proxy.value(atX: clampedX) else { return nil }
+        return min(max(Int(rawIndex.rounded()), 0), count - 1)
     }
 
     @ViewBuilder

@@ -120,6 +120,11 @@ public struct GeneratedHourlyTemperatureChart: Equatable, Sendable {
     public let high: Point
     public let yAxis: GeneratedChartYAxis
 
+    /// True when the series spans a full local day (24 hourly points or 00:00 through 23:00).
+    public var isFullDay: Bool {
+        points.count >= 24 || (points.first?.hour == 0 && points.last?.hour == 23)
+    }
+
     /// Freezing reference line (`0°C` or `32°F`) only when strictly inside the chart's vertical range.
     public var freezingReference: Double? {
         let reference: Double = unit == "°F" ? 32 : 0

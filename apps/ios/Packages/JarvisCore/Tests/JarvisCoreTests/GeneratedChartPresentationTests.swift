@@ -18,6 +18,7 @@ final class GeneratedChartPresentationTests: XCTestCase {
         }
 
         XCTAssertEqual(chart.unit, "°C")
+        XCTAssertTrue(chart.isFullDay)
         XCTAssertTrue(GeneratedChartSeriesUnit.parse(seriesName: "Temperature (°C)").isTemperature)
         XCTAssertNil(chart.currentPoint, "Undated HH:00 series must not guess Now from the device clock")
         XCTAssertTrue(chart.points.allSatisfy { $0.phase == .neutral })
@@ -50,6 +51,7 @@ final class GeneratedChartPresentationTests: XCTestCase {
             return XCTFail("Expected hourly temperature presentation")
         }
 
+        XCTAssertFalse(chart.isFullDay)
         XCTAssertEqual(chart.currentPoint?.timeLabel, "12:00")
         XCTAssertEqual(chart.currentPoint?.value, 7)
         XCTAssertEqual(chart.points.map(\.phase), [.past, .current, .future, .future])
