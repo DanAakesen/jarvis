@@ -368,6 +368,26 @@ public struct GeneratedViewEnvelope<Data: Codable & Equatable & Sendable>: Equat
 public enum GeneratedView: Codable, Equatable, Sendable {
     public static let supportedVersion = 1
 
+    /// Where the content came from and whether it is still being produced, partial or unavailable.
+    public var workspaceSource: GeneratedViewSource? {
+        switch self {
+        case .table(let value): value.source
+        case .list(let value): value.source
+        case .map(let value): value.source
+        case .detail(let value): value.source
+        case .text(let value): value.source
+        case .timeline(let value): value.source
+        case .chart(let value): value.source
+        case .taskCard(let value): value.source
+        case .status(let value): value.source
+        case .image(let value): value.source
+        case .htmlApp(let value): value.source
+        case .knowledgeGraph(let value): value.source
+        case .code(let value): value.source
+        case .unsupportedVersion, .unknown: nil
+        }
+    }
+
     case table(GeneratedViewEnvelope<GeneratedTableData>)
     case list(GeneratedViewEnvelope<GeneratedListData>)
     case detail(GeneratedViewEnvelope<GeneratedDetailData>)

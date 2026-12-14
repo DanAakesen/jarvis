@@ -14,11 +14,14 @@ struct VoiceCaptionsView: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @State private var follow = ChatFollowState()
+    @State private var compactFollow = VoiceCaptionCompactFollow()
     /// The lines are taller than their area, so it scrolls and fades at the top.
     @State private var overflows = false
+    @State private var compactOverflows = false
     @State private var showsEarlierHistory = false
 
     private static let latestID = "caption.latest"
+    private static let compactLatestID = "caption.compact.latest"
 
     private var entries: [VoiceCaptionEntry] {
         model.captionEntries.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -42,67 +45,110 @@ struct VoiceCaptionsView: View {
             maxHeight: .infinity
         )
         .jarvisMotion(.fast, value: showsEarlierHistory)
-        .onAppear { follow = ChatFollowState() }
+        .onAppear {
+            follow = ChatFollowState()
+            compactFollow = VoiceCaptionCompactFollow()
+        }
         .onChange(of: isCompactForWindow) { _, compact in
             if !compact { showsEarlierHistory = false }
+            else { compactFollow.resumedCompactMode() }
+        }
+        .onChange(of: showsEarlierHistory) { wasExpanded, isExpanded in
+            if wasExpanded && !isExpanded {
+                compactFollow.resumedCompactMode()
+            }
         }
     }
 
     private var compactBody: some View {
         let display = VoiceCaptionDisplay.compact(from: entries)
-        return ScrollView {
-            VStack(spacing: VoiceDesign.captionLineSpacing) {
-                if !model.sentMedia.isEmpty {
-                    sentMediaStrip
-                }
-                if let previous = display.previous {
-                    if display.hasEarlierHistory {
-                        Button {
-                            showsEarlierHistory = true
-                        } label: {
-                            HStack(spacing: VoiceDesign.captionHistoryGap) {
-                                Text(previous.text)
-                                    .font(JarvisFont.font(size: VoiceDesign.captionOlderSize, weight: .regular))
-                                    .foregroundStyle(design.palette.inkFaint.opacity(VoiceDesign.captionPreviousOpacity))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                JarvisIcon(.chevronUp)
-                                    .font(JarvisFont.font(size: VoiceDesign.captionHistoryIconSize, weight: .semibold))
-                                    .foregroundStyle(design.palette.inkFaint)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .contentShape(Rectangle())
+        return VStack(spacing: VoiceDesign.captionLineSpacing) {
+            if let previous = display.previous {
+                if display.hasEarlierHistory {
+                    Button {
+                        showsEarlierHistory = true
+                    } label: {
+                        HStack(spacing: VoiceDesign.captionHistoryGap) {
+                            Text(previous.text)
+                                .font(JarvisFont.font(size: VoiceDesign.captionOlderSize, weight: .regular))
+                                .foregroundStyle(design.palette.inkFaint.opacity(VoiceDesign.captionPreviousOpacity))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            JarvisIcon(.chevronUp)
+                                .font(JarvisFont.font(size: VoiceDesign.captionHistoryIconSize, weight: .semibold))
+                                .foregroundStyle(design.palette.inkFaint)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(JarvisVoiceLocalization.string(.showEarlierCaptions))
-                        .accessibilityValue(previous.text)
-                        .accessibilityIdentifier("voice.captions.history")
-                    } else {
-                        Text(previous.text)
-                            .font(JarvisFont.font(size: VoiceDesign.captionOlderSize, weight: .regular))
-                            .foregroundStyle(design.palette.inkFaint.opacity(VoiceDesign.captionPreviousOpacity))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity)
-                            .accessibilityIdentifier("voice.captions.previous")
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
                     }
-                }
-                if let current = display.current {
-                    Text(current.text)
-                        .font(JarvisFont.font(size: VoiceDesign.captionCurrentSize, weight: .medium))
-                        .foregroundStyle(design.palette.ink)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(JarvisVoiceLocalization.string(.showEarlierCaptions))
+                    .accessibilityValue(previous.text)
+                    .accessibilityIdentifier("voice.captions.history")
+                } else {
+                    Text(previous.text)
+                        .font(JarvisFont.font(size: VoiceDesign.captionOlderSize, weight: .regular))
+                        .foregroundStyle(design.palette.inkFaint.opacity(VoiceDesign.captionPreviousOpacity))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .multilineTextAlignment(.center)
-                        .lineSpacing(VoiceDesign.captionTextLineSpacing)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .accessibilityLabel(spokenEntry(current))
-                        .accessibilityIdentifier("voice.captions.current")
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("voice.captions.previous")
                 }
             }
-            .frame(maxWidth: .infinity)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: VoiceDesign.captionLineSpacing) {
+                        if !model.sentMedia.isEmpty {
+                            sentMediaStrip
+                        }
+                        if let current = display.current {
+                            Text(current.text)
+                                .font(JarvisFont.font(size: VoiceDesign.captionCurrentSize, weight: .medium))
+                                .foregroundStyle(design.palette.ink)
+                                .multilineTextAlignment(.center)
+                                .lineSpacing(VoiceDesign.captionTextLineSpacing)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .accessibilityLabel(spokenEntry(current))
+                                .accessibilityIdentifier("voice.captions.current")
+                        }
+                        Color.clear.frame(height: VoiceDesign.controlRingWidth).id(Self.compactLatestID)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .accessibilityIdentifier("voice.captions.compact")
+                .scrollBounceBehavior(.basedOnSize)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(compactFollow.shouldFollow ? .bottom : nil, for: .sizeChanges)
+                .onScrollPhaseChange { _, new in
+                    if compactFollow.scrollPhaseChanged(.init(new)) {
+                        proxy.scrollTo(Self.compactLatestID, anchor: .bottom)
+                    }
+                }
+                .onScrollGeometryChange(for: ChatFollowState.Viewport.self) { .init($0) } action: { old, new in
+                    var updated = compactFollow
+                    let needsAlign = updated.viewportChanged(from: old, to: new)
+                    if updated != compactFollow { compactFollow = updated }
+                    if needsAlign { proxy.scrollTo(Self.compactLatestID, anchor: .bottom) }
+                }
+                .onScrollGeometryChange(for: Bool.self) { $0.contentSize.height > $0.containerSize.height + 1 } action: {
+                    _, value in compactOverflows = value
+                }
+                .onAppear {
+                    if compactFollow.captionChanged(to: display.current) || compactFollow.shouldFollow {
+                        proxy.scrollTo(Self.compactLatestID, anchor: .bottom)
+                    }
+                }
+                .onChange(of: display.current) { _, current in
+                    if compactFollow.captionChanged(to: current) {
+                        proxy.scrollTo(Self.compactLatestID, anchor: .bottom)
+                    }
+                }
+            }
+            .mask { captionTopFadeMask(fades: compactOverflows) }
         }
-        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityAddTraits(.updatesFrequently)
@@ -164,8 +210,9 @@ struct VoiceCaptionsView: View {
             }
             .onScrollGeometryChange(for: ChatFollowState.Viewport.self) { .init($0) } action: { old, new in
                 var updated = follow
-                _ = updated.viewportChanged(from: old, to: new)
+                let needsAlign = updated.viewportChanged(from: old, to: new)
                 if updated != follow { follow = updated }
+                if needsAlign { proxy.scrollTo(Self.latestID, anchor: .bottom) }
             }
             .onScrollGeometryChange(for: Bool.self) { $0.contentSize.height > $0.containerSize.height + 1 } action: {
                 _, value in overflows = value
@@ -174,16 +221,18 @@ struct VoiceCaptionsView: View {
                 if follow.shouldFollow { proxy.scrollTo(Self.latestID, anchor: .bottom) }
             }
         }
-        .mask {
-            VStack(spacing: 0) {
-                LinearGradient(colors: [overflows ? .clear : .black, .black], startPoint: .top, endPoint: .bottom)
-                    .frame(height: VoiceDesign.captionFade)
-                Color.black
-            }
-        }
+        .mask { captionTopFadeMask(fades: overflows) }
         .accessibilityElement(children: canCollapse ? .contain : .combine)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    private func captionTopFadeMask(fades: Bool) -> some View {
+        VStack(spacing: 0) {
+            LinearGradient(colors: [fades ? .clear : .black, .black], startPoint: .top, endPoint: .bottom)
+                .frame(height: VoiceDesign.captionFade)
+            Color.black
+        }
     }
 
     private func spokenEntry(_ entry: VoiceCaptionEntry) -> String {

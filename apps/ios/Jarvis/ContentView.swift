@@ -356,6 +356,7 @@ struct ContentView: View {
                         }
                     }
                     guard !Task.isCancelled else { return }
+                    workspaceRuntime.mapVoice = voiceModel
 #if DEBUG && targetEnvironment(simulator)
                     if ContentView.launchArguments.contains("--screenshot-voice-panel") {
                         loadVoicePanelFixture()
@@ -365,7 +366,6 @@ struct ContentView: View {
                         shell.query = String(argument.dropFirst("--screenshot-search=".count))
                     }
 #endif
-                    workspaceRuntime.mapVoice = voiceModel
                     await workspaceRuntime.run()
                 }
                 .onChange(of: voiceModel.returnToChatRequested, initial: true) { _, _ in
@@ -772,13 +772,25 @@ struct ContentView: View {
               let chart = try? decoder.decode(GeneratedView.self, from: Data(chart.utf8)),
               let htmlView = try? decoder.decode(GeneratedView.self, from: Data(htmlView.utf8)),
               let htmlArtifact = try? decoder.decode(HtmlArtifact.self, from: Data(htmlArtifact.utf8)) else { return }
-        workspaceRuntime.beginVoiceVisuals()
         if ContentView.launchArguments.contains("--screenshot-voice-weather") {
-            workspaceRuntime.presentFixture(viewId: "fixture-weather", view: weather)
-            workspaceRuntime.presentFixture(viewId: "fixture-chart", view: chart)
-            workspaceRuntime.selectVoiceVisual("fixture-weather")
+            let simulatesFollowUp = ContentView.launchArguments.contains("--screenshot-voice-followup")
+            if simulatesFollowUp {
+                workspaceRuntime.setVoiceToolWorkActive(false)
+                workspaceRuntime.beginVoiceVisuals()
+                workspaceRuntime.presentFixture(viewId: "fixture-weather", view: weather)
+                workspaceRuntime.presentFixture(viewId: "fixture-chart", view: chart)
+                workspaceRuntime.selectVoiceVisual("fixture-weather")
+                workspaceRuntime.setVoiceToolWorkActive(voiceModel.isActivelyRunningTool)
+            } else {
+                workspaceRuntime.setVoiceToolWorkActive(voiceModel.isActivelyRunningTool)
+                workspaceRuntime.beginVoiceVisuals()
+                workspaceRuntime.presentFixture(viewId: "fixture-weather", view: weather)
+                workspaceRuntime.presentFixture(viewId: "fixture-chart", view: chart)
+                workspaceRuntime.selectVoiceVisual("fixture-weather")
+            }
             return
         }
+        workspaceRuntime.beginVoiceVisuals()
         workspaceRuntime.presentFixture(viewId: "fixture-chart", view: chart)
         workspaceRuntime.presentFixture(viewId: "fixture-html", view: htmlView, artifact: htmlArtifact)
         if ContentView.launchArguments.contains("--screenshot-voice-chart") {

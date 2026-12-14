@@ -197,4 +197,59 @@ final class VoiceCaptionTests: XCTestCase {
         XCTAssertEqual(long.hiddenEarlierCount, 2)
         XCTAssertTrue(long.hasEarlierHistory)
     }
+
+    func testCompactCaptionFollowTracksGrowingSingleEntryAndRespectsManualScroll() {
+        var follow = VoiceCaptionCompactFollow()
+        let start = VoiceCaptionEntry(id: "reply-1", speaker: .jarvis, text: "Checking the evening wind.")
+        XCTAssertTrue(follow.captionChanged(to: start))
+        XCTAssertTrue(follow.shouldFollow)
+
+        // Repeated identical entry does not trigger redundant scroll calls.
+        XCTAssertFalse(follow.captionChanged(to: start))
+
+        // Same entry growing multiline keeps following the live tail.
+        let grown = VoiceCaptionEntry(
+            id: "reply-1",
+            speaker: .jarvis,
+            text: "Checking the evening wind. Gusts rise along the harbour around eight."
+        )
+        XCTAssertTrue(follow.captionChanged(to: grown))
+        XCTAssertTrue(follow.shouldFollow)
+
+        // Growing viewport content while pinned requests realignment to the bottom.
+        let beforeGrow = ChatFollowState.Viewport(offset: 0, top: 0, bottom: 0)
+        let afterGrow = ChatFollowState.Viewport(offset: 0, top: 0, bottom: 90)
+        XCTAssertTrue(follow.viewportChanged(from: beforeGrow, to: afterGrow))
+        XCTAssertTrue(follow.shouldFollow)
+
+        // User scrolls up manually to read the start of the long caption: follow pauses.
+        let atBottom = ChatFollowState.Viewport(offset: 90, top: 0, bottom: 90)
+        let scrolledUp = ChatFollowState.Viewport(offset: 10, top: 0, bottom: 90)
+        _ = follow.scrollPhaseChanged(.dragging)
+        _ = follow.viewportChanged(from: atBottom, to: scrolledUp)
+        _ = follow.scrollPhaseChanged(.idle)
+        XCTAssertFalse(follow.shouldFollow)
+
+        // Further streaming on the same entry does not yank the user back to the bottom.
+        let grownMore = VoiceCaptionEntry(
+            id: "reply-1",
+            speaker: .jarvis,
+            text: grown.text + " Latest streamed line stays at the bottom."
+        )
+        XCTAssertFalse(follow.captionChanged(to: grownMore))
+        XCTAssertFalse(follow.shouldFollow)
+
+        // A new caption entry resets compact following to the new live line.
+        let next = VoiceCaptionEntry(id: "reply-2", speaker: .jarvis, text: "Next spoken turn.")
+        XCTAssertTrue(follow.captionChanged(to: next))
+        XCTAssertTrue(follow.shouldFollow)
+
+        // Collapsing from expanded history back to compact resumes live-tail following.
+        _ = follow.scrollPhaseChanged(.dragging)
+        _ = follow.viewportChanged(from: atBottom, to: scrolledUp)
+        _ = follow.scrollPhaseChanged(.idle)
+        XCTAssertFalse(follow.shouldFollow)
+        follow.resumedCompactMode()
+        XCTAssertTrue(follow.shouldFollow)
+    }
 }

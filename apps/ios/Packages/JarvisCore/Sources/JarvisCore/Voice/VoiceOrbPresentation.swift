@@ -77,6 +77,8 @@ public struct VoiceStageLayout: Equatable, Sendable {
     public static let columnGap = 6.0
     public static let stateHeight = 20.0
     public static let captionsHeight = 132.0
+    public static let compactCaptionsMinHeight = 96.0
+    public static let stateToCaptionsGap = 12.0
     public static let standardWindowHeight = 358.0
 
     /// The design sizes stretched to the phone, so the height left between the column and the controls is used
@@ -114,10 +116,24 @@ public struct VoiceStageLayout: Equatable, Sendable {
             layout.orbDiameter += growth
             layout.orbBottomMargin += shift - growth
             layout.windowHeight += shift
+            if stateExtra > 0 {
+                // Keep room for the measured Working / state line and compact captions at standard and Accessibility
+                // Dynamic Type sizes so the window action row never overlaps the state line or clips captions.
+                let reservedBelowWindow = columnGap + stateLineHeight + stateToCaptionsGap + compactCaptionsMinHeight
+                let maximumWindowHeight = max(0, availableHeight + columnTopInset - reservedBelowWindow - layout.windowTop)
+                layout.windowHeight = min(layout.windowHeight, maximumWindowHeight)
+            }
             if let content = windowContentHeight, content < layout.windowHeight {
                 // The dimmed orb fits behind the short window, so the state line sits right under it.
                 let block = max(0, layout.windowTop + content - columnTopInset)
                 layout.windowHeight = content
+                layout.orbDiameter = min(layout.orbDiameter, block)
+                layout.orbTopMargin = 0
+                layout.orbBottomMargin = block - layout.orbDiameter
+            } else if stateExtra > 0 {
+                // Align the dimmed orb block to the window bottom so the measured state line starts cleanly below the
+                // action row even when the window fills its slot or expands values.
+                let block = max(0, layout.windowTop + layout.windowHeight - columnTopInset)
                 layout.orbDiameter = min(layout.orbDiameter, block)
                 layout.orbTopMargin = 0
                 layout.orbBottomMargin = block - layout.orbDiameter
@@ -130,7 +146,11 @@ public struct VoiceStageLayout: Equatable, Sendable {
         case (false, true):
             layout.windowTop += stateExtra
             let bottom = layout.windowTop + layout.windowHeight
-            layout.windowHeight += max(0, availableHeight + columnTopInset - bottom)
+            if stateExtra > 0 {
+                layout.windowHeight = max(0, availableHeight + columnTopInset - layout.windowTop)
+            } else {
+                layout.windowHeight += max(0, availableHeight + columnTopInset - bottom)
+            }
             if let content = windowContentHeight, content < layout.windowHeight {
                 // The orb above takes the room the short window leaves, up to its size without a window, and what is
                 // still left is shared above and below, so the orb, state line and window stay one group.

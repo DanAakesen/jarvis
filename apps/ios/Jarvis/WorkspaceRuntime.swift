@@ -56,7 +56,16 @@ final class WorkspaceRuntime: ObservableObject {
     private var sessionGeneration = 0
     private var deviceLookups: [String: Task<Void, Never>] = [:]
     private var acknowledgedLocationCommands: [String: Int64] = [:]
-    weak var mapVoice: VoiceScreenModel?
+    private var isVoiceToolWorkActive = false
+    weak var mapVoice: VoiceScreenModel? {
+        didSet {
+            oldValue?.onActiveToolWorkChange = nil
+            mapVoice?.onActiveToolWorkChange = { [weak self] active in
+                self?.setVoiceToolWorkActive(active)
+            }
+            setVoiceToolWorkActive(mapVoice?.isActivelyRunningTool ?? false)
+        }
+    }
 
     private var language: JarvisAppLanguage {
         .default
@@ -120,6 +129,7 @@ final class WorkspaceRuntime: ObservableObject {
         trustedBlobHost = nil
         presentedView = nil
         voiceVisuals = nil
+        isVoiceToolWorkActive = false
         requestedNavigation = nil
         connectionStatus = workspaceClient == nil ? .unavailable : .connecting
     }
@@ -184,7 +194,16 @@ final class WorkspaceRuntime: ObservableObject {
 
     func beginVoiceVisuals() {
         userDismissedView()
-        voiceVisuals = VoiceVisualHistory()
+        var visuals = VoiceVisualHistory()
+        visuals.setToolWorkActive(isVoiceToolWorkActive)
+        voiceVisuals = visuals
+    }
+
+    /// Tracks real Voice tool work boundaries so only windows already open and unchanged when work started are marked
+    /// as previous results.
+    func setVoiceToolWorkActive(_ active: Bool) {
+        isVoiceToolWorkActive = active
+        voiceVisuals?.setToolWorkActive(active)
     }
 
     func endVoiceVisuals() {

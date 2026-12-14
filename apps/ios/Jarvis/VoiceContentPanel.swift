@@ -7,8 +7,8 @@ struct VoiceContentSlot: View {
     @ObservedObject var runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
     let maximumHeight: CGFloat
-    /// True while a follow-up tool run is active so an already-open previous window reads calmly as prior output.
-    var isPendingFollowUp = false
+    /// True while real tool work is in flight, allowing windows that pre-dated the run to read as prior output.
+    var allowsPreviousResult = false
     /// True while a window is on screen, so the stage can move the orb behind it.
     @Binding var isPresent: Bool
 
@@ -17,14 +17,18 @@ struct VoiceContentSlot: View {
     /// The height a compact window needs (its content and the action row), so the stage closes up around it;
     /// nil when the window fills its slot (expanded or content that uses full height, such as an HTML app).
     @Binding var contentHeight: CGFloat?
-    @State private var summarySizing: VoiceWindowSizing?
+    @State private var summarySizings: [String: VoiceWindowSizing] = [:]
     @State private var measuredPagerHeight: CGFloat = VoiceDesign.pagerHeight
 
     private var hasVisuals: Bool { runtime.voiceVisuals?.selectedID != nil }
 
     private var neededHeight: CGFloat? {
-        guard hasVisuals, !isExpanded, case .fit(let summaryHeight) = summarySizing else { return nil }
-        return summaryHeight + measuredPagerHeight
+        VoiceWindowSizing.resolvedNeededHeight(
+            selectedID: runtime.voiceVisuals?.selectedID,
+            isExpanded: isExpanded,
+            sizings: summarySizings,
+            pagerHeight: Double(measuredPagerHeight)
+        ).map(CGFloat.init)
     }
 
     var body: some View {
@@ -34,13 +38,13 @@ struct VoiceContentSlot: View {
                     runtime: runtime,
                     language: language,
                     isExpanded: isExpanded,
-                    isPendingFollowUp: isPendingFollowUp,
+                    allowsPreviousResult: allowsPreviousResult,
                     onPagerHeightChange: { measuredPagerHeight = max(VoiceDesign.pagerHeight, $0) },
                     toggleExpanded: { setExpanded(!isExpanded) }
                 )
                 // A compact visual (such as an hourly chart or short text) fits tightly without a dead gap below it.
                 .frame(height: isExpanded ? maximumHeight : min(maximumHeight, neededHeight ?? maximumHeight))
-                .onPreferenceChange(VoiceSummarySizing.self) { summarySizing = $0 }
+                .onPreferenceChange(VoiceSummarySizing.self) { summarySizings = $0 }
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -49,7 +53,7 @@ struct VoiceContentSlot: View {
         .onChange(of: hasVisuals, initial: true) { _, visible in
             isPresent = visible
             if !visible {
-                summarySizing = nil
+                summarySizings = [:]
                 setExpanded(false)
             }
 #if DEBUG && targetEnvironment(simulator)
@@ -67,15 +71,10 @@ struct VoiceContentSlot: View {
     }
 }
 
-private enum VoiceWindowSizing: Equatable {
-    case fit(CGFloat)
-    case fill
-}
-
 private struct VoiceSummarySizing: PreferenceKey {
-    static var defaultValue: VoiceWindowSizing? { nil }
-    static func reduce(value: inout VoiceWindowSizing?, nextValue: () -> VoiceWindowSizing?) {
-        if let sizing = nextValue() { value = sizing }
+    static var defaultValue: [String: VoiceWindowSizing] { [:] }
+    static func reduce(value: inout [String: VoiceWindowSizing], nextValue: () -> [String: VoiceWindowSizing]) {
+        VoiceWindowSizing.merge(&value, with: nextValue())
     }
 }
 
@@ -91,7 +90,7 @@ private struct VoiceVisualCarousel: View {
     @ObservedObject var runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
     let isExpanded: Bool
-    let isPendingFollowUp: Bool
+    let allowsPreviousResult: Bool
     let onPagerHeightChange: (CGFloat) -> Void
     let toggleExpanded: () -> Void
 
@@ -216,7 +215,7 @@ private struct VoiceVisualCarousel: View {
             language: language,
             inset: inset,
             measuresSummary: !isExpanded && selected,
-            isPendingFollowUp: isPendingFollowUp,
+            isPreviousResult: allowsPreviousResult && (runtime.voiceVisuals?.isPreviousResult(visual) ?? false),
             chartValuesExpanded: valuesBinding(for: visual.id)
         )
         .overlay {
@@ -363,7 +362,7 @@ private struct VoiceVisualPage: View {
     let language: JarvisAppLanguage
     let inset: CGFloat
     let measuresSummary: Bool
-    let isPendingFollowUp: Bool
+    let isPreviousResult: Bool
     let chartValuesExpanded: Binding<Bool>
 
     @Environment(\.jarvisDesign) private var design
@@ -371,15 +370,11 @@ private struct VoiceVisualPage: View {
     @State private var notice: String?
 
     private var fitsSummary: Bool {
-        guard measuresSummary else { return false }
-        switch presented.view {
-        case .chart, .text, .detail, .list, .status: return true
-        default: return false
-        }
+        measuresSummary && VoiceWindowSizing.fitsCompactSummary(for: presented.view)
     }
 
     private var showsPreviousResultNote: Bool {
-        isPendingFollowUp && presented.view.workspaceSource?.status != .running
+        isPreviousResult && presented.view.workspaceSource?.status != .running
     }
 
     private var title: String? {
@@ -399,7 +394,6 @@ private struct VoiceVisualPage: View {
                     .scrollBounceBehavior(.basedOnSize)
             }
         }
-        .preference(key: VoiceSummarySizing.self, value: measuresSummary && !fitsSummary ? .fill : nil)
         .onChange(of: presented.view) { _, _ in notice = nil }
     }
 
@@ -436,8 +430,13 @@ private struct VoiceVisualPage: View {
         .background {
             if fitsSummary {
                 GeometryReader { proxy in
-                    Color.clear.preference(key: VoiceSummarySizing.self, value: .fit(ceil(proxy.size.height)))
+                    Color.clear.preference(
+                        key: VoiceSummarySizing.self,
+                        value: [presented.id: .fit(Double(ceil(proxy.size.height)))]
+                    )
                 }
+            } else if measuresSummary {
+                Color.clear.preference(key: VoiceSummarySizing.self, value: [presented.id: .fill])
             }
         }
     }

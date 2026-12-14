@@ -117,6 +117,57 @@ final class VoiceOrbPresentationTests: XCTestCase {
         XCTAssertEqual(large.windowTop + large.windowHeight, tall + VoiceStageLayout.columnTopInset, accuracy: 0.001)
     }
 
+    func testStageLayoutReservesRoomForWorkingAndCompactCaptionsAtLargeText() {
+        let available = 640.0
+        let widest = 361.0
+        let largeStateHeight = 64.0
+
+        // Captions on with a tall/expanded-values window: the window is capped so Working and compact captions stay
+        // unclipped below it, and the dimmed orb block aligns cleanly with the window bottom.
+        let capped = VoiceStageLayout.fitting(
+            hasWindow: true,
+            captionsVisible: true,
+            availableHeight: available,
+            maximumOrbDiameter: widest,
+            windowContentHeight: 520,
+            stateLineHeight: largeStateHeight
+        )
+        let windowBottom = capped.windowTop + capped.windowHeight
+        let orbBottom = VoiceStageLayout.columnTopInset + capped.orbTopMargin + capped.orbDiameter + capped.orbBottomMargin
+        XCTAssertEqual(orbBottom, windowBottom, accuracy: 0.001)
+        let remainingBelowWindow = (available + VoiceStageLayout.columnTopInset) - windowBottom
+        let minimumNeeded = VoiceStageLayout.columnGap + largeStateHeight
+            + VoiceStageLayout.stateToCaptionsGap + VoiceStageLayout.compactCaptionsMinHeight
+        XCTAssertGreaterThanOrEqual(remainingBelowWindow, minimumNeeded - 0.001)
+
+        // Captions on with a compact summary chart: keeps the measured compact height without dead vertical space.
+        let compact = VoiceStageLayout.fitting(
+            hasWindow: true,
+            captionsVisible: true,
+            availableHeight: available,
+            maximumOrbDiameter: widest,
+            windowContentHeight: 240,
+            stateLineHeight: largeStateHeight
+        )
+        XCTAssertEqual(compact.windowHeight, 240)
+        XCTAssertEqual(
+            VoiceStageLayout.columnTopInset + compact.orbTopMargin + compact.orbDiameter + compact.orbBottomMargin,
+            compact.windowTop + compact.windowHeight,
+            accuracy: 0.001
+        )
+
+        // Captions off with large Working state row: window never extends past availableHeight.
+        let ccOff = VoiceStageLayout.fitting(
+            hasWindow: true,
+            captionsVisible: false,
+            availableHeight: available,
+            maximumOrbDiameter: widest,
+            windowContentHeight: nil,
+            stateLineHeight: largeStateHeight
+        )
+        XCTAssertLessThanOrEqual(ccOff.windowTop + ccOff.windowHeight, available + VoiceStageLayout.columnTopInset + 0.001)
+    }
+
     func testAPhoneAsShortAsTheDesignKeepsTheDesignSizes() {
         for captions in [true, false] {
             for window in [true, false] {

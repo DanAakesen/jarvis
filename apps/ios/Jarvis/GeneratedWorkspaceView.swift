@@ -1393,26 +1393,6 @@ extension GeneratedView {
         }
     }
 
-    /// Where the content came from and whether it is still being produced, partial or unavailable.
-    var workspaceSource: GeneratedViewSource? {
-        switch self {
-        case .table(let value): value.source
-        case .list(let value): value.source
-        case .map(let value): value.source
-        case .detail(let value): value.source
-        case .text(let value): value.source
-        case .timeline(let value): value.source
-        case .chart(let value): value.source
-        case .taskCard(let value): value.source
-        case .status(let value): value.source
-        case .image(let value): value.source
-        case .htmlApp(let value): value.source
-        case .knowledgeGraph(let value): value.source
-        case .code(let value): value.source
-        case .unsupportedVersion, .unknown: nil
-        }
-    }
-
     var workspaceActions: [GeneratedViewAction] {
         switch self {
         case .table(let value): value.actions ?? []

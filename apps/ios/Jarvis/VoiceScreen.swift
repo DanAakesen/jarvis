@@ -92,6 +92,7 @@ struct VoiceScreenView: View {
             if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--screenshot-camera=") }) {
                 showsCameraScreen = true
             }
+            model.startFixtureCaptionStreamIfNeeded()
 #endif
             // The voice screen shows the stopped call itself.
             model.acknowledgeStop()
@@ -435,7 +436,7 @@ struct VoiceScreenView: View {
                     runtime: workspaceRuntime,
                     language: language,
                     maximumHeight: maximum,
-                    isPendingFollowUp: !isError && model.showsWorking,
+                    allowsPreviousResult: !isError && model.hasActiveToolWork,
                     isPresent: $windowPresent,
                     isExpanded: $expandedWindow,
                     contentHeight: $windowContentHeight

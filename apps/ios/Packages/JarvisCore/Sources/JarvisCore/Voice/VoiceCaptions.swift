@@ -98,3 +98,53 @@ public struct VoiceCaptionDisplay: Equatable, Sendable {
         return .init(previous: previous, current: current, hiddenEarlierCount: max(0, nonEmpty.count - 2))
     }
 }
+
+/// Live-tail following state for compact Voice captions so one growing multiline entry stays anchored to its newest
+/// line, while respecting manual upward scrolling during that entry and resuming cleanly on a new turn or when
+/// returning from expanded history.
+public struct VoiceCaptionCompactFollow: Equatable, Sendable {
+    private var follow = ChatFollowState()
+    private var lastCurrentID: String?
+    private var lastCurrentText: String?
+
+    public init() {}
+
+    public var shouldFollow: Bool {
+        follow.shouldFollow
+    }
+
+    @discardableResult
+    public mutating func captionChanged(to current: VoiceCaptionEntry?) -> Bool {
+        guard let current else {
+            lastCurrentID = nil
+            lastCurrentText = nil
+            return false
+        }
+        if current.id != lastCurrentID {
+            lastCurrentID = current.id
+            lastCurrentText = current.text
+            follow.messageSent()
+            return true
+        }
+        guard current.text != lastCurrentText else { return false }
+        lastCurrentText = current.text
+        return follow.messageArrived()
+    }
+
+    @discardableResult
+    public mutating func scrollPhaseChanged(_ phase: ChatFollowState.Phase) -> Bool {
+        follow.scrollPhaseChanged(phase)
+    }
+
+    @discardableResult
+    public mutating func viewportChanged(
+        from old: ChatFollowState.Viewport,
+        to new: ChatFollowState.Viewport
+    ) -> Bool {
+        follow.viewportChanged(from: old, to: new)
+    }
+
+    public mutating func resumedCompactMode() {
+        follow.messageSent()
+    }
+}

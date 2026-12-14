@@ -212,8 +212,9 @@ final class JarvisNavigationUITests: XCTestCase {
     }
 
     /// Synthetic Voice hourly forecast + Working + long caption history coverage (#2498, #2550):
-    /// verifies the compact frameless hourly chart, unified Show values / Close content row, reserved Working row,
-    /// receded previous caption with expandable history, CC off, and Accessibility Large Dynamic Type.
+    /// Verifies follow-up vs fresh Working state, compact chart-to-action bounds (CC on/off), unified Show values /
+    /// Close content row, reserved Working row at Accessibility Large, and live-tail streaming compact captions with
+    /// expandable history.
     func testVoiceWeatherWindowAndCaptionHistoryPictures() {
         let base = [
             "--screenshot-chat-fixture", "--screenshot-voice-fixture",
@@ -221,27 +222,33 @@ final class JarvisNavigationUITests: XCTestCase {
             "--screenshot-voice-weather", "--screenshot-voice-long-captions",
         ]
 
-        // 1. CC on + Working + long caption history
+        // 1. Follow-up Working (window existed before work began) + CC on + compact spacing + Values + History
         app.terminate()
-        app.launchArguments = base
+        app.launchArguments = base + ["--screenshot-voice-followup"]
         app.launch()
         guard element("voice.panel").waitForExistence(timeout: 30) else {
             attachTree("voice-weather-missing-panel")
             return XCTFail("Voice weather window did not appear")
         }
-        XCTAssertTrue(element("voice.chart.hourly").waitForExistence(timeout: 5), "Hourly forecast chart missing")
+        let chart = element("voice.chart.hourly")
         let valuesButton = element("voice.window.values")
         let closeButton = element("voice.window.close")
         let stateRow = element("voice.state")
         let currentCaption = element("voice.captions.current")
         let historyToggle = element("voice.captions.history")
+        XCTAssertTrue(chart.waitForExistence(timeout: 5), "Hourly forecast chart missing")
         XCTAssertTrue(valuesButton.waitForExistence(timeout: 5), "Show values action missing")
         XCTAssertTrue(closeButton.waitForExistence(timeout: 5), "Close content action missing")
         XCTAssertTrue(stateRow.waitForExistence(timeout: 5), "Working state row missing")
-        XCTAssertTrue(element("voice.panel.previous").waitForExistence(timeout: 5), "Previous result note missing during follow-up Working")
+        XCTAssertTrue(element("voice.panel.previous").waitForExistence(timeout: 5),
+                      "Previous result note missing during genuine follow-up Working")
         XCTAssertTrue(currentCaption.waitForExistence(timeout: 5), "Current caption missing")
         XCTAssertTrue(historyToggle.waitForExistence(timeout: 5), "Receded earlier caption toggle missing")
         _ = waitUntil(timeout: 2) { false }
+        let ccOnChartGap = closeButton.frame.minY - chart.frame.maxY
+        XCTAssertGreaterThanOrEqual(ccOnChartGap, -2, "Chart must not overlap the action row (CC on)")
+        XCTAssertLessThanOrEqual(ccOnChartGap, 56,
+                                 "Compact chart must fit tightly above Show values / Close content without a dead gap (CC on, gap=\(ccOnChartGap))")
         XCTAssertLessThanOrEqual(abs(valuesButton.frame.midY - closeButton.frame.midY), 12,
                                  "Show values and Close content should share one row at standard text size")
         XCTAssertLessThanOrEqual(closeButton.frame.maxY, stateRow.frame.minY + 4,
@@ -250,38 +257,112 @@ final class JarvisNavigationUITests: XCTestCase {
                                  "Working state row must not overlap captions")
         picture("design-voice-weather-working")
 
-        // Expand and collapse values from the unified action row.
+        // Expand and collapse values from the unified action row, confirming compact spacing restores.
         valuesButton.tap()
         XCTAssertTrue(element("voice.chart.values").waitForExistence(timeout: 5), "Chart values did not expand")
         picture("design-voice-weather-values")
         valuesButton.tap()
-        _ = waitUntil(timeout: 3) { !self.element("voice.chart.values").exists }
+        XCTAssertTrue(waitUntil(timeout: 3) { !self.element("voice.chart.values").exists },
+                      "Chart values did not collapse")
+        _ = waitUntil(timeout: 1) { false }
+        XCTAssertLessThanOrEqual(closeButton.frame.minY - chart.frame.maxY, 56,
+                                 "Compact spacing must restore after collapsing chart values")
 
         // Expand and collapse earlier caption history.
         historyToggle.tap()
         XCTAssertTrue(historyToggle.waitForExistence(timeout: 5), "Hide earlier captions control missing")
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "temperature curve"))
+            .firstMatch.waitForExistence(timeout: 5), "Expanded caption history did not reveal earlier turns")
         historyToggle.tap()
+        XCTAssertTrue(currentCaption.waitForExistence(timeout: 5), "Compact current caption missing after collapse")
 
-        // 2. CC off with hourly weather window
+        // 2. Fresh result during Working (no --screenshot-voice-followup) + single-entry streaming multiline live captions
+        app.terminate()
+        app.launchArguments = base + ["--screenshot-voice-stream-captions"]
+        app.launch()
+        XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30), "Voice weather window missing for fresh result")
+        XCTAssertTrue(element("voice.state").waitForExistence(timeout: 5), "Working state row missing for fresh result")
+        XCTAssertFalse(element("voice.panel.previous").exists,
+                       "Fresh chart presented during active Working must not be labelled Previous result")
+        let streamingCaption = element("voice.captions.current")
+        let compactScroll = app.scrollViews["voice.captions.compact"]
+        let endButton = element("voice.end")
+        XCTAssertTrue(streamingCaption.waitForExistence(timeout: 5), "Streaming current caption missing")
+        XCTAssertTrue(compactScroll.waitForExistence(timeout: 5), "Compact live-caption scroll viewport missing")
+        XCTAssertTrue(endButton.waitForExistence(timeout: 5), "Voice end control missing")
+        XCTAssertTrue(
+            waitUntil(timeout: 6) {
+                streamingCaption.label.contains("Latest streamed line stays visible at the bottom.")
+            },
+            "Streamed caption did not receive the final line"
+        )
+        _ = waitUntil(timeout: 1) { false }
+        XCTAssertGreaterThan(streamingCaption.frame.height, compactScroll.frame.height,
+                             "Long single-entry live caption should overflow the compact caption viewport")
+        XCTAssertLessThan(streamingCaption.frame.minY, compactScroll.frame.minY,
+                          "Compact live caption should scroll upward as the single entry grows")
+        XCTAssertLessThanOrEqual(streamingCaption.frame.maxY, compactScroll.frame.maxY + 8,
+                                 "Newest streamed caption line must remain visible at the bottom of the compact viewport")
+        XCTAssertLessThanOrEqual(compactScroll.frame.maxY, endButton.frame.minY + 4,
+                                 "Compact captions must not overlap the Voice control row")
+        let streamHistoryToggle = element("voice.captions.history")
+        XCTAssertTrue(streamHistoryToggle.waitForExistence(timeout: 5),
+                      "Earlier history toggle must remain reachable above overflowing live captions")
+        streamHistoryToggle.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS[c] %@", "temperature curve"))
+            .firstMatch.waitForExistence(timeout: 5), "Expanded history must stay readable after live streaming")
+        streamHistoryToggle.tap()
+
+        // 3. CC off with hourly weather window (compact spacing verified with CC off too)
         app.terminate()
         app.launchArguments = base + ["--screenshot-voice-captions-off"]
         app.launch()
         XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30), "Voice weather window missing with CC off")
-        XCTAssertTrue(element("voice.state").waitForExistence(timeout: 5), "Working state row missing with CC off")
+        let ccOffChart = element("voice.chart.hourly")
+        let ccOffClose = element("voice.window.close")
+        let ccOffState = element("voice.state")
+        XCTAssertTrue(ccOffChart.waitForExistence(timeout: 5), "Hourly forecast chart missing with CC off")
+        XCTAssertTrue(ccOffClose.waitForExistence(timeout: 5), "Close content action missing with CC off")
+        XCTAssertTrue(ccOffState.waitForExistence(timeout: 5), "Working state row missing with CC off")
         XCTAssertFalse(element("voice.captions.current").exists, "Captions should stay hidden when CC is off")
+        XCTAssertFalse(element("voice.panel.previous").exists,
+                       "Fresh chart with CC off must not be labelled Previous result")
         _ = waitUntil(timeout: 2) { false }
+        let ccOffChartGap = ccOffClose.frame.minY - ccOffChart.frame.maxY
+        XCTAssertGreaterThanOrEqual(ccOffChartGap, -2, "Chart must not overlap the action row (CC off)")
+        XCTAssertLessThanOrEqual(ccOffChartGap, 56,
+                                 "Compact chart must fit tightly above actions with CC off (gap=\(ccOffChartGap))")
+        XCTAssertLessThanOrEqual(ccOffState.frame.maxY, ccOffChart.frame.minY + 4,
+                                 "Working state row must not overlap the chart when CC is off")
         picture("design-voice-weather-cc-off")
 
-        // 3. Large Dynamic Type with weather window, Working and receded captions
+        // 4. Large Dynamic Type with weather window, Working and receded captions
         app.terminate()
-        app.launchArguments = base + ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        app.launchArguments = base + [
+            "--screenshot-voice-followup",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL",
+        ]
         app.launch()
         XCTAssertTrue(element("voice.panel").waitForExistence(timeout: 30), "Voice weather window missing at AccessibilityL")
-        XCTAssertTrue(element("voice.window.values").waitForExistence(timeout: 5), "Show values missing at AccessibilityL")
-        XCTAssertTrue(element("voice.window.close").waitForExistence(timeout: 5), "Close content missing at AccessibilityL")
-        XCTAssertTrue(element("voice.state").waitForExistence(timeout: 5), "Working state row missing at AccessibilityL")
-        XCTAssertTrue(element("voice.captions.current").waitForExistence(timeout: 5), "Current caption missing at AccessibilityL")
+        let largeValues = element("voice.window.values")
+        let largeClose = element("voice.window.close")
+        let largeState = element("voice.state")
+        let largeCaption = element("voice.captions.current")
+        let largeEnd = element("voice.end")
+        XCTAssertTrue(largeValues.waitForExistence(timeout: 5), "Show values missing at AccessibilityL")
+        XCTAssertTrue(largeClose.waitForExistence(timeout: 5), "Close content missing at AccessibilityL")
+        XCTAssertTrue(largeState.waitForExistence(timeout: 5), "Working state row missing at AccessibilityL")
+        XCTAssertTrue(largeCaption.waitForExistence(timeout: 5), "Current caption missing at AccessibilityL")
+        XCTAssertTrue(largeEnd.waitForExistence(timeout: 5), "End control missing at AccessibilityL")
         _ = waitUntil(timeout: 2) { false }
+        XCTAssertGreaterThanOrEqual(largeState.frame.height, 34,
+                                    "Working row must have unclipped room at AccessibilityL")
+        XCTAssertLessThanOrEqual(largeClose.frame.maxY, largeState.frame.minY + 4,
+                                 "Window actions must not overlap Working at AccessibilityL")
+        XCTAssertLessThanOrEqual(largeState.frame.maxY, largeCaption.frame.minY + 4,
+                                 "Working must not overlap captions at AccessibilityL")
+        XCTAssertLessThanOrEqual(largeState.frame.maxY, largeEnd.frame.minY,
+                                 "Working must stay cleanly above controls at AccessibilityL")
         picture("design-voice-weather-large")
     }
 
