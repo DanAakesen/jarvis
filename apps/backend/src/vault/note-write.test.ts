@@ -396,9 +396,47 @@ describe('natural-language Vault export intent', () => {
     // Undated actionable intention in Voice succeeds even when approvalInterpreter is completely absent.
     await expect(call('vault_task_create', { text: 'Arrange my annual eye exam' }, voiceRequestWithoutModel))
       .resolves.toMatchObject({ text: 'Arrange my annual eye exam', path: 'Personal/Personal tasks.md', dueDate: null });
+    // Natural multi-turn reference in Voice succeeds without magic phrasing or a second model.
+    const voiceFollowUpText = 'Yes, put that on my tasks for tomorrow at 10.';
+    const voiceFollowUp = {
+      ...request,
+      headers: { 'x-jarvis-message-id': '43' },
+      jarvisConversationMessage: { ...request.jarvisConversationMessage, id: '43', text: voiceFollowUpText },
+      server: {
+        ownerObjectId: config.auth.ownerObjectId,
+        conversationStore: {
+          getSession: async () => ({ channel: 'voice', endedAt: null }),
+          getMessageSessionId: async () => 'turn-1',
+          getHistory: async () => ({ messages: [{
+            id: '42', sessionId: 'turn-1', channel: 'voice', role: 'dan',
+            text: 'I still need to pick up the dry cleaning.',
+            model: null, at: new Date(), interrupted: false, language: 'en', voiceMinutes: null, toolCalls: [], attachments: [],
+          }], nextCursor: null }),
+        },
+        approvalInterpreter: undefined,
+      },
+    } as unknown as FastifyRequest;
+    const multiTurnVault = createMemoryVault();
+    const multiTurnModule = createVaultModule({
+      client: multiTurnVault,
+      indexStore: createVaultIndexFake(),
+      memoryStore: {
+        getSourceMessage: async (id) => ({
+          messageId: id,
+          text: id === '43' ? voiceFollowUpText : ownerText,
+          at: new Date(),
+        }),
+      },
+    });
+    await expect(callTool(multiTurnModule, 'vault_task_create', {
+      text: 'Pick up the dry cleaning', due: '2026-12-08', time: '10:00', priority: 'high', remindAtDue: true,
+    }, voiceFollowUp)).resolves.toMatchObject({
+      text: 'Pick up the dry cleaning', dueDate: '2026-12-08', dueTime: '10:00', remindAtDue: true,
+    });
     expect(throwingInterpreter).not.toHaveBeenCalled();
     expect(vault.files.get('Personal/Personal tasks.md')).toContain('Call the dentist ⏫ 📅 2026-12-07 17:10 [reminder:: at_due_time]');
     expect(vault.files.get('Personal/Personal tasks.md')).toContain('- [ ] Arrange my annual eye exam ⏫');
+    expect(multiTurnVault.files.get('Personal/Personal tasks.md')).toContain('Pick up the dry cleaning ⏫ 📅 2026-12-08 10:00 [reminder:: at_due_time]');
   });
 
   it('edits task wording, notes and reminders in interactive Chat and Voice turns without calling a second semantic model', async () => {
@@ -442,21 +480,68 @@ describe('natural-language Vault export intent', () => {
       confirmation: 'Updated task: Call the clinic.',
     });
 
-    // Voice edit also works with an absent approvalInterpreter.
-    const voiceRequestWithoutModel = {
+    // Voice edit using a natural multi-turn follow-up also works with an absent approvalInterpreter.
+    const followUpEditText = 'Actually move that one to Friday and rename it.';
+    const followUpModule = createVaultModule({
+      client: vault,
+      indexStore: createVaultIndexFake(),
+      memoryStore: {
+        getSourceMessage: async (id) => ({
+          messageId: id,
+          text: id === '43' ? followUpEditText : ownerText,
+          at: new Date(),
+        }),
+      },
+    });
+    const voiceFollowUpEdit = {
       ...chatRequest,
+      headers: { 'x-jarvis-message-id': '43' },
+      jarvisConversationMessage: { ...request.jarvisConversationMessage, id: '43', text: followUpEditText },
       server: {
+        ownerObjectId: config.auth.ownerObjectId,
         conversationStore: { getSession: async () => ({ channel: 'voice', endedAt: null }), getMessageSessionId: async () => 'turn-1' },
         approvalInterpreter: undefined,
       },
     } as unknown as FastifyRequest;
-    await expect(call('vault_task_edit', {
+    await expect(callTool(followUpModule, 'vault_task_edit', {
       path: 'Personal/Personal tasks.md', line: 3, text: 'Call the clinic', version: updated.version as string,
-      newText: 'Call the clinic before lunch',
-    }, voiceRequestWithoutModel)).resolves.toMatchObject({ text: 'Call the clinic before lunch' });
+      newText: 'Call the clinic before lunch', due: '2026-12-11',
+    }, voiceFollowUpEdit)).resolves.toMatchObject({ text: 'Call the clinic before lunch', dueDate: '2026-12-11' });
 
     expect(throwingInterpreter).not.toHaveBeenCalled();
     expect(vault.files.get('Personal/Personal tasks.md')).toContain('- [ ] Call the clinic before lunch');
+  });
+
+  it('keeps permanent note deletion (vault_delete) on its dedicated owner-interaction gate unchanged', async () => {
+    const throwingInterpreter = vi.fn(async () => {
+      throw new Error('vault_delete must not depend on approvalInterpreter');
+    });
+    const { call, vault } = await fixture(
+      files => files.seed('General/Old list.md', '# Old list\n\nMilk\n'),
+      undefined,
+      'Delete General/Old list.md',
+    );
+
+    // Without ownerInteractions, vault_delete still refuses without deleting the note.
+    await expect(call('vault_delete', { path: 'General/Old list.md' }, {
+      ...request,
+      server: { ...request.server, ownerInteractions: null, approvalInterpreter: throwingInterpreter },
+    } as unknown as FastifyRequest)).rejects.toThrow(/Action execution is unavailable/u);
+    expect(vault.files.has('General/Old list.md')).toBe(true);
+
+    // With ownerInteractions, vault_delete still routes through runRequested('delete', ...) even when approvalInterpreter is absent.
+    const runRequested = vi.fn(async (kind: string, summary: string, action: () => Promise<string>) => {
+      expect(kind).toBe('delete');
+      expect(summary).toContain('General/Old list.md');
+      return action();
+    });
+    await expect(call('vault_delete', { path: 'General/Old list.md' }, {
+      ...request,
+      server: { ...request.server, ownerInteractions: { runRequested }, approvalInterpreter: undefined },
+    } as unknown as FastifyRequest)).resolves.toMatchObject({ path: 'General/Old list.md' });
+    expect(runRequested).toHaveBeenCalledTimes(1);
+    expect(throwingInterpreter).not.toHaveBeenCalled();
+    expect(vault.files.has('General/Old list.md')).toBe(false);
   });
 
   it('refuses interactive task writes on stale, ended, missing, mismatched, non-PI or secret-bearing sources while keeping note exports gated', async () => {

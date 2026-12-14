@@ -2143,8 +2143,11 @@ export function createVaultModule(options: {
           actionSourceId = intentSource.id;
         }
       } else {
-        // Interactive Chat/Voice PI turns interpret intent once (matching owner_reminders); the server enforces
-        // authenticated current-owner message and active session binding, safety checks, destination, identity/version and dedup.
+        // Ordinary interactive owner task writes (Chat/Voice PI turns) follow one normal PI path, matching
+        // owner_reminders: Jarvis interprets intent once while common server authorization (checkSource) and
+        // taskWriter enforce active session + live owner message binding, safety/secret checks, destination,
+        // exact task identity/version, time/schema validation, dedup and honest receipts. Exporting private data
+        // to arbitrary Git-backed notes (vault_write) and permanent deletion (vault_delete) keep their own gates.
         if (ownerMessageId !== undefined && ownerMessageId !== source.id) {
           throw new ToolRefusal('The task ownerMessageId must match the current owner message. Nothing was written.');
         }
