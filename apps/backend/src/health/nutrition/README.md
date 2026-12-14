@@ -30,19 +30,26 @@ retain the `daily` namespace.
   a second language-interpretation model for saved favourites, exact labels backed by grounded
   evidence, and staging a non-committing estimate:
   - Text/voice labels are verified with single-pass deterministic arithmetic against explicit
-    structured `label.basis` (`total`, `per_serving`, `per_100g`, `per_100ml`, `per_amount` with
-    `basisQuantity`/`basisUnit` and optional `itemCount`) or verbatim owner-stated totals,
-    binding energy, macros and denominator to one consistent source column and dimension while
-    rejecting unscaled rates and cross-column merges.
-  - Current and fresh preceding owner product-label photos (within 15 minutes, not future, and
-    matching the product when named) are verified by reading the attachment bytes once through
+    structured `label.basis` (`total`, `per_serving` with optional `basisQuantity` for rates such
+    as `per 2 biscuits`, `per_100g`, `per_100ml`, `per_amount` with `basisQuantity`/`basisUnit`,
+    `consumedUnit` including `serving` or explicit `package`, and optional `itemCount`) or
+    verbatim owner-stated totals, binding energy, macros and denominator to one consistent source
+    column and dimension while rejecting unscaled rates and cross-column merges.
+  - Current and immediately preceding fresh owner product-label photos (preceding photo
+    eligibility window: 10 minutes, non-future, explicitly referenced or bound by `attachmentId`,
+    and matching the product when named) are verified by reading the attachment bytes once through
     the structured [label photo reader](photo-label.ts) (reusing `ImageJsonModel`,
     `chooseMealPhotoModel` and `vision` usage accounting; caching only bounded structured facts
-    for 15 minutes and zeroing raw bytes in `finally`). Generic screen-summary prose, Jarvis
-    replies, plate/receipt photos, unreadable/stale/ambiguous photos and storage read failures
-    never bypass exact validation; aborts propagate and transient errors are not cached.
-    Verified label photos keep `photo` (Chat) or `mixed` (Voice + photo) capture method and
-    `photo-label` provenance, while owner-stated exact numbers keep `user-exact`.
+    for 15 minutes separately from preceding-photo eligibility, and zeroing raw bytes in
+    `finally`). Owner photo-turn portion and uncertainty text carry forward into follow-ups such
+    as "Log it" unless overridden by an explicit exact correction; missing `servingsPerPackage`
+    is treated as unknown (returning `needs_portion` instead of assuming one serving); text-grounded
+    exact values, uncertain portions, ambiguous multi-photo turns and unrelated screenshots make
+    zero vision calls. Generic screen-summary prose, Jarvis replies, plate/receipt photos,
+    unreadable/stale/ambiguous photos and storage read failures never bypass exact validation;
+    aborts propagate and transient errors are not cached. Verified label photos keep `photo`
+    (Chat) or `mixed` (Voice + photo) capture method and `photo-label` provenance, while
+    owner-stated exact numbers keep `user-exact`.
   - Unclear `log_exact` calls without `label` return structured `needs_label_or_estimate`, and
     saving an estimate (`confirm_estimate`) still requires owner confirmation against the actual
     proposal. Relative dates use the original request, and `log_estimate` returns
