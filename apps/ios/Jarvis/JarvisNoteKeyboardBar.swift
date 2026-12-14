@@ -67,9 +67,8 @@ struct JarvisNoteKeyboardBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Self.toolStrip(
-                layout: layout, lit: lit, palette: design.palette,
-                onTool: onTool, onCustomise: onCustomise
+            JarvisNoteToolStrip(
+                layout: layout, lit: lit, onTool: onTool, onCustomise: onCustomise
             )
             .frame(maxWidth: .infinity, minHeight: JarvisShellMetrics.floatingBarHeight)
             .clipShape(Capsule())
@@ -92,26 +91,28 @@ struct JarvisNoteKeyboardBar: View {
         .padding(.horizontal, NoteSpace.s3)
         .padding(.bottom, NoteSpace.s2)
     }
+}
 
-    static func toolStrip(
-        layout: JarvisNoteToolLayout,
-        lit: Set<JarvisNoteTool>,
-        palette: JarvisDesignPalette,
-        onTool: @escaping (JarvisNoteTool) -> Void,
-        onCustomise: @escaping () -> Void
-    ) -> some View {
+/// The scrolling row of formatting tools shared by `JarvisNoteKeyboardBar` and `JarvisNoteActionBar`.
+struct JarvisNoteToolStrip: View {
+    let layout: JarvisNoteToolLayout
+    let lit: Set<JarvisNoteTool>
+    let onTool: (JarvisNoteTool) -> Void
+    let onCustomise: () -> Void
+
+    var body: some View {
         ScrollView(.horizontal) {
             HStack(spacing: 0) {
                 ForEach(layout.bar) { tool in
-                    barButton(
+                    JarvisNoteToolStripButton(
                         title: tool.title, systemImage: tool.systemImage,
-                        isLit: lit.contains(tool), palette: palette,
+                        isLit: lit.contains(tool),
                         identifier: "note.tool." + tool.rawValue
                     ) { onTool(tool) }
                 }
-                barButton(
+                JarvisNoteToolStripButton(
                     title: "Customise tools", systemImage: "wrench.adjustable",
-                    isLit: false, palette: palette,
+                    isLit: false,
                     identifier: "note.tools.customise", action: onCustomise
                 )
             }
@@ -119,11 +120,19 @@ struct JarvisNoteKeyboardBar: View {
         }
         .scrollIndicators(.hidden)
     }
+}
 
-    private static func barButton(
-        title: String, systemImage: String, isLit: Bool,
-        palette: JarvisDesignPalette, identifier: String, action: @escaping () -> Void
-    ) -> some View {
+/// One icon button inside `JarvisNoteToolStrip`.
+struct JarvisNoteToolStripButton: View {
+    let title: String
+    let systemImage: String
+    let isLit: Bool
+    let identifier: String
+    let action: () -> Void
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(JarvisFont.font(size: 15, weight: .regular))

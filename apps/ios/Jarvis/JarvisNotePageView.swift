@@ -434,108 +434,31 @@ struct JarvisNotePageView: View {
         }
     }
 
-    @ViewBuilder
-    private var footer: some View {
-        if find != nil {
-            findBar
-        } else if keyboard.isVisible || forcesKeyboardBar {
-            JarvisNoteKeyboardBar(
-                layout: tools, lit: litTools, onTool: { apply($0) },
-                onCustomise: { sheet = .tools }, onHide: { focus = nil }
-            )
-        } else {
-            noteActionBar
-        }
-    }
-
-    private var noteActionBar: some View {
-        HStack(alignment: .center, spacing: theme.spacing.small) {
-            JarvisIconButton(
-                title: copy.notes, systemImage: "chevron.left", identifier: "note.back",
-                isDisabled: closing, isFloating: true
-            ) {
-                Task { await close() }
-            }
-            HStack(spacing: 0) {
-                JarvisNoteKeyboardBar.toolStrip(
-                    layout: tools, lit: litTools, palette: design.palette,
-                    onTool: { apply($0) }, onCustomise: { sheet = .tools }
-                )
-                JarvisFloatingBarSeparator()
-                HStack(spacing: 0) {
-                    JarvisFloatingBarButton(
-                        title: isPinned ? copy.unpin : copy.pin,
-                        systemImage: isPinned ? "pin.fill" : "pin",
-                        isExpanded: isPinned,
-                        isDisabled: baseline == nil,
-                        identifier: "note.pin"
-                    ) { togglePin() }
-                    moreMenu
-                }
-                .padding(.trailing, NoteSpace.s1)
-            }
-            .environment(\.jarvisInsideFloatingSurface, true)
-            .frame(maxWidth: .infinity, minHeight: JarvisShellMetrics.floatingBarHeight)
-            .clipShape(Capsule())
-            .background { JarvisFloatingBarChrome() }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("note.toolbar")
-        }
-        .padding(.horizontal, NoteSpace.s3)
-        .padding(.bottom, theme.spacing.small)
-    }
-
-    private var moreMenu: some View {
-        let palette = design.palette
-        return Menu {
-            Button { startFind() } label: { Label(copy.findInNote, systemImage: "magnifyingglass") }
-            Button { focus = .title } label: { Label(copy.rename, systemImage: "pencil") }
-            Button { sheet = .move } label: { Label(copy.moveToFolder, systemImage: "folder") }
-                .disabled(baseline == nil)
-            Button { Task { await duplicate() } } label: { Label(copy.duplicate, systemImage: "plus.square.on.square") }
-                .disabled(baseline == nil)
-            Button { sheet = .properties } label: { Label(copy.properties, systemImage: "info.circle") }
-            if isHeld {
-                // Stays here after the toast is gone: the refused text is sent again only when the owner asks.
-                Button { retryRefused() } label: { Label(copy.saveAgain, systemImage: "arrow.clockwise") }
-                    .accessibilityIdentifier("note.retryRefused")
-            }
-            if draftStored {
-                Button(role: .destructive) { confirmingDiscard = true } label: {
-                    Label(copy.discardChanges, systemImage: "arrow.uturn.backward")
-                }
-            }
-            Divider()
-            Button(role: .destructive) { confirmingDelete = true } label: {
-                Label(copy.deleteAction, systemImage: "trash")
-            }
-            .disabled(baseline == nil)
-        } label: {
-            Image(systemName: JarvisNoteGlyph.more)
-                .font(JarvisFont.font(size: 15, weight: .regular))
-                .foregroundStyle(palette.inkMuted)
-                .padding(.horizontal, NoteSpace.s3)
-                .frame(minWidth: NoteSize.touch, minHeight: NoteSize.control)
-                .frame(minHeight: JarvisShellMetrics.touch)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(copy[.more])
-        .accessibilityIdentifier("note.more")
-        // On the menu in the bar at the bottom, so its choices open by it. On the whole page they could open at the
-        // top of the screen (build 188).
-        .confirmationDialog(copy.discardChangesTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
-            Button(copy.discardChanges, role: .destructive) { discardChanges() }
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text(copy.discardChangesMessage)
-        }
-        .confirmationDialog(copy[.deleteNoteTitle], isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button(copy[.deleteNote], role: .destructive) { Task { await deleteNote() } }
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text("\(noteTitle)\n\(copy[.deleteNoteMessage])")
-        }
+    private var footer: JarvisNotePageFooter {
+        let total = find == nil ? 0 : findMatches.count
+        let position = min(find?.index ?? 0, max(total - 1, 0)) + 1
+        let query = Binding(get: { find?.query ?? "" }, set: { find = JarvisNoteFind(query: $0, index: 0) })
+        return JarvisNotePageFooter(
+            copy: copy, noteTitle: noteTitle,
+            isFinding: find != nil, findQuery: query, findPosition: position, findTotal: total,
+            focus: $focus,
+            showsKeyboardBar: keyboard.isVisible || forcesKeyboardBar,
+            tools: tools, litTools: litTools,
+            isPinned: isPinned, hasBaseline: baseline != nil, closing: closing,
+            isHeld: isHeld, draftStored: draftStored,
+            confirmingDiscard: $confirmingDiscard, confirmingDelete: $confirmingDelete,
+            onStepFind: { stepFind($0) }, onCloseFind: { endFind() },
+            onClose: { Task { await close() } },
+            onTool: { apply($0) }, onCustomiseTools: { sheet = .tools },
+            onHideKeyboard: { focus = nil },
+            onTogglePin: { togglePin() },
+            onFind: { startFind() }, onRename: { focus = .title },
+            onMove: { sheet = .move }, onDuplicate: { Task { await duplicate() } },
+            onProperties: { sheet = .properties },
+            onRetryRefused: { retryRefused() },
+            onDiscard: { discardChanges() },
+            onDelete: { Task { await deleteNote() } }
+        )
     }
 
     @ViewBuilder
@@ -638,6 +561,213 @@ struct JarvisNotePageView: View {
                 },
                 onClose: { sheet = nil }
             )
+        }
+    }
+}
+
+/// The open-note bottom footer passed to `JarvisPageChromeScaffold`. Keeping the switcher and each footer branch as
+/// small concrete views keeps both the erased scaffold boundary and every catalogued body type safely below the
+/// phone's view-type size limits (#2454).
+struct JarvisNotePageFooter: View {
+    let copy: JarvisNotesCopy
+    let noteTitle: String
+    let isFinding: Bool
+    @Binding var findQuery: String
+    let findPosition: Int
+    let findTotal: Int
+    var focus: FocusState<JarvisNotePageView.Field?>.Binding
+    let showsKeyboardBar: Bool
+    let tools: JarvisNoteToolLayout
+    let litTools: Set<JarvisNoteTool>
+    let isPinned: Bool
+    let hasBaseline: Bool
+    let closing: Bool
+    let isHeld: Bool
+    let draftStored: Bool
+    @Binding var confirmingDiscard: Bool
+    @Binding var confirmingDelete: Bool
+    let onStepFind: (Int) -> Void
+    let onCloseFind: () -> Void
+    let onClose: () -> Void
+    let onTool: (JarvisNoteTool) -> Void
+    let onCustomiseTools: () -> Void
+    let onHideKeyboard: () -> Void
+    let onTogglePin: () -> Void
+    let onFind: () -> Void
+    let onRename: () -> Void
+    let onMove: () -> Void
+    let onDuplicate: () -> Void
+    let onProperties: () -> Void
+    let onRetryRefused: () -> Void
+    let onDiscard: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        if isFinding {
+            JarvisNoteFindBar(
+                copy: copy, query: $findQuery, position: findPosition, total: findTotal,
+                focus: focus, onStep: onStepFind, onClose: onCloseFind
+            )
+        } else if showsKeyboardBar {
+            JarvisNoteKeyboardBar(
+                layout: tools, lit: litTools, onTool: onTool,
+                onCustomise: onCustomiseTools, onHide: onHideKeyboard
+            )
+        } else {
+            JarvisNoteActionBar(
+                copy: copy, noteTitle: noteTitle, tools: tools, litTools: litTools,
+                isPinned: isPinned, hasBaseline: hasBaseline, closing: closing,
+                isHeld: isHeld, draftStored: draftStored,
+                confirmingDiscard: $confirmingDiscard, confirmingDelete: $confirmingDelete,
+                onClose: onClose, onTool: onTool, onCustomiseTools: onCustomiseTools,
+                onTogglePin: onTogglePin, onFind: onFind, onRename: onRename, onMove: onMove,
+                onDuplicate: onDuplicate, onProperties: onProperties,
+                onRetryRefused: onRetryRefused, onDiscard: onDiscard, onDelete: onDelete
+            )
+        }
+    }
+}
+
+/// The keyboard-down open-note footer: floating Back on the left beside the single frosted bar holding the scrolling
+/// formatting strip, Pin and More.
+struct JarvisNoteActionBar: View {
+    let copy: JarvisNotesCopy
+    let noteTitle: String
+    let tools: JarvisNoteToolLayout
+    let litTools: Set<JarvisNoteTool>
+    let isPinned: Bool
+    let hasBaseline: Bool
+    let closing: Bool
+    let isHeld: Bool
+    let draftStored: Bool
+    @Binding var confirmingDiscard: Bool
+    @Binding var confirmingDelete: Bool
+    let onClose: () -> Void
+    let onTool: (JarvisNoteTool) -> Void
+    let onCustomiseTools: () -> Void
+    let onTogglePin: () -> Void
+    let onFind: () -> Void
+    let onRename: () -> Void
+    let onMove: () -> Void
+    let onDuplicate: () -> Void
+    let onProperties: () -> Void
+    let onRetryRefused: () -> Void
+    let onDiscard: () -> Void
+    let onDelete: () -> Void
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        HStack(alignment: .center, spacing: theme.spacing.small) {
+            JarvisIconButton(
+                title: copy.notes, systemImage: "chevron.left", identifier: "note.back",
+                isDisabled: closing, isFloating: true, action: onClose
+            )
+            HStack(spacing: 0) {
+                JarvisNoteToolStrip(
+                    layout: tools, lit: litTools, onTool: onTool, onCustomise: onCustomiseTools
+                )
+                JarvisFloatingBarSeparator()
+                HStack(spacing: 0) {
+                    JarvisFloatingBarButton(
+                        title: isPinned ? copy.unpin : copy.pin,
+                        systemImage: isPinned ? "pin.fill" : "pin",
+                        isExpanded: isPinned,
+                        isDisabled: !hasBaseline,
+                        identifier: "note.pin",
+                        action: onTogglePin
+                    )
+                    JarvisNoteMoreMenu(
+                        copy: copy, noteTitle: noteTitle, hasBaseline: hasBaseline,
+                        isHeld: isHeld, draftStored: draftStored,
+                        confirmingDiscard: $confirmingDiscard, confirmingDelete: $confirmingDelete,
+                        onFind: onFind, onRename: onRename, onMove: onMove, onDuplicate: onDuplicate,
+                        onProperties: onProperties, onRetryRefused: onRetryRefused,
+                        onDiscard: onDiscard, onDelete: onDelete
+                    )
+                }
+                .padding(.trailing, NoteSpace.s1)
+            }
+            .environment(\.jarvisInsideFloatingSurface, true)
+            .frame(maxWidth: .infinity, minHeight: JarvisShellMetrics.floatingBarHeight)
+            .clipShape(Capsule())
+            .background { JarvisFloatingBarChrome() }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("note.toolbar")
+        }
+        .padding(.horizontal, NoteSpace.s3)
+        .padding(.bottom, theme.spacing.small)
+    }
+}
+
+/// The open-note More menu and its anchored discard/delete confirmation dialogs inside the bottom bar.
+struct JarvisNoteMoreMenu: View {
+    let copy: JarvisNotesCopy
+    let noteTitle: String
+    let hasBaseline: Bool
+    let isHeld: Bool
+    let draftStored: Bool
+    @Binding var confirmingDiscard: Bool
+    @Binding var confirmingDelete: Bool
+    let onFind: () -> Void
+    let onRename: () -> Void
+    let onMove: () -> Void
+    let onDuplicate: () -> Void
+    let onProperties: () -> Void
+    let onRetryRefused: () -> Void
+    let onDiscard: () -> Void
+    let onDelete: () -> Void
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        Menu {
+            Button(action: onFind) { Label(copy.findInNote, systemImage: "magnifyingglass") }
+            Button(action: onRename) { Label(copy.rename, systemImage: "pencil") }
+            Button(action: onMove) { Label(copy.moveToFolder, systemImage: "folder") }
+                .disabled(!hasBaseline)
+            Button(action: onDuplicate) { Label(copy.duplicate, systemImage: "plus.square.on.square") }
+                .disabled(!hasBaseline)
+            Button(action: onProperties) { Label(copy.properties, systemImage: "info.circle") }
+            if isHeld {
+                // Stays here after the toast is gone: the refused text is sent again only when the owner asks.
+                Button(action: onRetryRefused) { Label(copy.saveAgain, systemImage: "arrow.clockwise") }
+                    .accessibilityIdentifier("note.retryRefused")
+            }
+            if draftStored {
+                Button(role: .destructive) { confirmingDiscard = true } label: {
+                    Label(copy.discardChanges, systemImage: "arrow.uturn.backward")
+                }
+            }
+            Divider()
+            Button(role: .destructive) { confirmingDelete = true } label: {
+                Label(copy.deleteAction, systemImage: "trash")
+            }
+            .disabled(!hasBaseline)
+        } label: {
+            Image(systemName: JarvisNoteGlyph.more)
+                .font(JarvisFont.font(size: 15, weight: .regular))
+                .foregroundStyle(palette.inkMuted)
+                .padding(.horizontal, NoteSpace.s3)
+                .frame(minWidth: NoteSize.touch, minHeight: NoteSize.control)
+                .frame(minHeight: JarvisShellMetrics.touch)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copy[.more])
+        .accessibilityIdentifier("note.more")
+        // On the menu in the bar at the bottom, so its choices open by it. On the whole page they could open at the
+        // top of the screen (build 188).
+        .confirmationDialog(copy.discardChangesTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button(copy.discardChanges, role: .destructive, action: onDiscard)
+            Button(copy.cancel, role: .cancel) {}
+        } message: {
+            Text(copy.discardChangesMessage)
+        }
+        .confirmationDialog(copy[.deleteNoteTitle], isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button(copy[.deleteNote], role: .destructive, action: onDelete)
+            Button(copy.cancel, role: .cancel) {}
+        } message: {
+            Text("\(noteTitle)\n\(copy[.deleteNoteMessage])")
         }
     }
 }

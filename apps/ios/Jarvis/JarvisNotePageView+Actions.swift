@@ -470,67 +470,6 @@ extension JarvisNotePageView {
         find = next
     }
 
-    var findBar: some View {
-        let palette = design.palette
-        let total = findMatches.count
-        let position = min(find?.index ?? 0, max(total - 1, 0)) + 1
-        let query = Binding(get: { find?.query ?? "" }, set: { find = JarvisNoteFind(query: $0, index: 0) })
-        return HStack(spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: JarvisNoteGlyph.search)
-                    .font(JarvisFont.font(size: 15, weight: .regular)).foregroundStyle(palette.inkMuted)
-                    .accessibilityHidden(true)
-                TextField(copy.findInNote, text: query, prompt: Text(copy.findInNote).foregroundColor(palette.inkFaint))
-                    .font(JarvisFont.font(size: 15)).foregroundStyle(palette.ink).tint(palette.accent)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .submitLabel(.next)
-                    .focused($focus, equals: .find)
-                    .onSubmit { stepFind(1); focus = .find }
-                    .accessibilityIdentifier("note.find.field")
-                if !query.wrappedValue.isEmpty {
-                    Text(copy.matchCount(position, of: total))
-                        .font(JarvisFont.font(size: 12.5)).foregroundStyle(palette.inkMuted).lineLimit(1)
-                        .accessibilityIdentifier("note.find.count")
-                }
-                findStepButton("chevron.up", title: "Previous match", total: total) { stepFind(-1) }
-                findStepButton("chevron.down", title: "Next match", total: total) { stepFind(1) }
-            }
-            .padding(.leading, NoteSpace.s4)
-            .frame(height: NoteSize.touch)
-            .background {
-                Capsule().fill(palette.fillField)
-                    .overlay { Capsule().strokeBorder(palette.accent, lineWidth: 1.5) }
-            }
-            Button(action: endFind) {
-                Image(systemName: JarvisNoteGlyph.close)
-                    .font(JarvisFont.font(size: 14, weight: .semibold)).foregroundStyle(palette.accentInk)
-                    .frame(minWidth: JarvisShellMetrics.touch, minHeight: JarvisShellMetrics.touch)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(copy.cancel)
-            .accessibilityIdentifier("note.find.close")
-        }
-        .padding(.leading, NoteSpace.s1).padding(.trailing, NoteSpace.s2)
-        .frame(height: JarvisShellMetrics.floatingBarHeight + NoteSpace.s2)
-        .background { JarvisFloatingBarChrome() }
-        .padding(.horizontal, NoteSpace.s3)
-        .padding(.bottom, NoteSpace.s2)
-    }
-
-    private func findStepButton(_ systemImage: String, title: String, total: Int, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(JarvisFont.font(size: 13, weight: .semibold))
-                .foregroundStyle(total > 1 ? design.palette.inkMuted : design.palette.inkFaint)
-                .frame(minWidth: NoteSize.control, minHeight: JarvisShellMetrics.touch)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(total < 2)
-        .accessibilityLabel(title)
-    }
-
     // MARK: Properties
 
     var propertiesInfo: JarvisNotePropertiesInfo {
@@ -556,6 +495,85 @@ extension JarvisNotePageView {
     static func createdText(_ date: Date) -> String {
         date.formatted(.dateTime.day().month(.abbreviated).year().hour(.twoDigits(amPM: .omitted)).minute()
             .locale(Locale(identifier: "en_GB")))
+    }
+}
+
+/// Find-in-note floating bar shown in the open-note footer while searching.
+struct JarvisNoteFindBar: View {
+    let copy: JarvisNotesCopy
+    @Binding var query: String
+    let position: Int
+    let total: Int
+    var focus: FocusState<JarvisNotePageView.Field?>.Binding
+    let onStep: (Int) -> Void
+    let onClose: () -> Void
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        HStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: JarvisNoteGlyph.search)
+                    .font(JarvisFont.font(size: 15, weight: .regular)).foregroundStyle(palette.inkMuted)
+                    .accessibilityHidden(true)
+                TextField(copy.findInNote, text: $query, prompt: Text(copy.findInNote).foregroundColor(palette.inkFaint))
+                    .font(JarvisFont.font(size: 15)).foregroundStyle(palette.ink).tint(palette.accent)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .submitLabel(.next)
+                    .focused(focus, equals: .find)
+                    .onSubmit { onStep(1); focus.wrappedValue = .find }
+                    .accessibilityIdentifier("note.find.field")
+                if !query.isEmpty {
+                    Text(copy.matchCount(position, of: total))
+                        .font(JarvisFont.font(size: 12.5)).foregroundStyle(palette.inkMuted).lineLimit(1)
+                        .accessibilityIdentifier("note.find.count")
+                }
+                JarvisNoteFindStepButton(systemImage: "chevron.up", title: "Previous match", total: total) { onStep(-1) }
+                JarvisNoteFindStepButton(systemImage: "chevron.down", title: "Next match", total: total) { onStep(1) }
+            }
+            .padding(.leading, NoteSpace.s4)
+            .frame(height: NoteSize.touch)
+            .background {
+                Capsule().fill(palette.fillField)
+                    .overlay { Capsule().strokeBorder(palette.accent, lineWidth: 1.5) }
+            }
+            Button(action: onClose) {
+                Image(systemName: JarvisNoteGlyph.close)
+                    .font(JarvisFont.font(size: 14, weight: .semibold)).foregroundStyle(palette.accentInk)
+                    .frame(minWidth: JarvisShellMetrics.touch, minHeight: JarvisShellMetrics.touch)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.cancel)
+            .accessibilityIdentifier("note.find.close")
+        }
+        .padding(.leading, NoteSpace.s1).padding(.trailing, NoteSpace.s2)
+        .frame(height: JarvisShellMetrics.floatingBarHeight + NoteSpace.s2)
+        .background { JarvisFloatingBarChrome() }
+        .padding(.horizontal, NoteSpace.s3)
+        .padding(.bottom, NoteSpace.s2)
+    }
+}
+
+/// Previous/next match button inside `JarvisNoteFindBar`.
+struct JarvisNoteFindStepButton: View {
+    let systemImage: String
+    let title: String
+    let total: Int
+    let action: () -> Void
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(JarvisFont.font(size: 13, weight: .semibold))
+                .foregroundStyle(total > 1 ? design.palette.inkMuted : design.palette.inkFaint)
+                .frame(minWidth: NoteSize.control, minHeight: JarvisShellMetrics.touch)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(total < 2)
+        .accessibilityLabel(title)
     }
 }
 
