@@ -1,10 +1,15 @@
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ConversationAgentInput } from '../core/chat-agent.js';
+import type { ReflexClassifier } from '../core/reflex.js';
+import type { ToolCallStore } from '../core/tool-calls.js';
+import type { WindowsBrowserFrame } from '../core/windows-browser.js';
+import type { BackendModule } from '../modules.js';
 import { failureCopy } from '@jarvis/contracts';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { createLogger } from '../logging.js';
@@ -53,7 +58,9 @@ async function until(check: () => boolean, label: string, attempts = 800) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?: string[]) {
+async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?: string[], extra: {
+  reflexClassifier?: ReflexClassifier; toolCallStore?: ToolCallStore; modules?: BackendModule[];
+} = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   const upstreamSockets: WebSocket[] = [];
   const upstreamEvents: Record<string, unknown>[] = [];
@@ -85,7 +92,9 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       }),
       conversationStore: store,
       piAgent,
-      modules: [createVoiceRelayModule({
+      ...(extra.reflexClassifier ? { reflexClassifier: extra.reflexClassifier } : {}),
+      ...(extra.toolCallStore ? { toolCallStore: extra.toolCallStore } : {}),
+      modules: [...(extra.modules ?? []), createVoiceRelayModule({
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
         // The fake upstream never confirms a close; the relay's real drain timer is the only wait left.
@@ -816,6 +825,73 @@ describe('GPT-Live authoritative client events', () => {
       relay.received.some(event => event.type === 'jarvis.voice.input_transcript.delta' && event.delta === text);
     const commentary = (relay: Awaited<ReturnType<typeof startRelay>>) =>
       relay.upstreamEvents.filter(event => event.type === 'session.commentary.append');
+
+    it.each([false, true])('opens a named website from Windows Voice and speaks the receipt without starting PI (shared tab %s)', async shared => {
+      const order: string[] = [];
+      const inputs: ConversationAgentInput[] = [];
+      const logs: string[] = [];
+      const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
+      const browserAgent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
+      const relay = await startRelay(storeFor('720'), {
+        async *stream(input) { order.push('pi'); inputs.push(input); yield 'PI answered.'; },
+      }, logs, {
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            order.push('decision');
+            return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+              target: targets.find(({ choice }) => choice === 'open_web_address') ?? null };
+          },
+        },
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        modules: [createBrowserAgentModule(browserAgent)],
+      });
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      // The Windows app: it acknowledges workspace commands and answers each browser frame with its receipt.
+      const lease = crypto.randomUUID(), tabId = 'web-' + crypto.randomUUID(), grant = crypto.randomUUID();
+      const connection: { sessionId: string } = relay.broker.connect(relay.owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, data.command.commandId, true));
+        }
+        return true;
+      }, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Start' }], contextPanelOpen: false,
+      }, lease);
+      const frames: WindowsBrowserFrame[] = [];
+      relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        frames.push(frame);
+        order.push(frame.kind);
+        setImmediate(() => relay.broker.windowsBrowser.receipt(relay.owner, connection.sessionId, frame.id, frame.tabId, true,
+          frame.kind === 'open' ? { tabId: frame.tabId } : { tabId: frame.tabId, snapshotId: crypto.randomUUID(), title: 'Orca',
+            url: 'https://orca.dev/', elements: [{ index: 0, role: 'link', name: 'Docs', value: '' }] }));
+        return true;
+      });
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: shared ? { sessionId: connection.sessionId, surface: 'browser', tabId } : { sessionId: connection.sessionId, surface: 'desktop' },
+        ...(shared ? { windowsTabGrant: grant } : {}) }));
+      await until(() => relay.upstreamEvents.some(event => event.type === 'session.input_audio.append'), 'provider audio');
+      say(relay, 'orca-input', 'Open Orca', 0, 100);
+      delegate(relay, 'delegate-orca', 100);
+      await until(() => commentary(relay).length > 0, 'spoken fast-path answer');
+      await sleep(100);
+      expect(commentary(relay)).toEqual([expect.objectContaining({ delegation_id: 'delegate-orca', content: 'Opened Orca.' })]);
+      // Decision, then the native open and read; PI never starts and nothing acts on the page.
+      expect(order).toEqual(['decision', 'open', 'inspect']);
+      expect(inputs).toEqual([]);
+      expect(decide).not.toHaveBeenCalled();
+      expect(frames.map(({ kind, tabId: frameTab, grant: frameGrant, ...rest }) => ({ kind, frameTab, frameGrant,
+        ...('url' in rest ? { url: rest.url, create: rest.create } : {}) }))).toEqual([
+        { kind: 'open', frameTab: shared ? tabId : frames[0]!.tabId, frameGrant: shared ? grant : undefined, url: 'https://orca.dev/', create: !shared },
+        { kind: 'inspect', frameTab: shared ? tabId : frames[0]!.tabId, frameGrant: shared ? grant : undefined },
+      ]);
+      const entries = logs.flatMap(chunk => chunk.split('\n').filter(Boolean)).map(line => JSON.parse(line) as Record<string, unknown>);
+      expect(entries.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ source: 'voice-final', executed: true, completedTurn: true,
+        decisionMs: expect.any(Number), actionMs: expect.any(Number) });
+      expect(entries.find(({ msg }) => msg === 'voice.fast_path_turn')).toMatchObject({ outcome: 'ok', transcriptToDoneMs: expect.any(Number) });
+      expect(entries.some(({ msg }) => msg === 'voice.pi_turn')).toBe(false);
+      expect(JSON.stringify(entries).toLowerCase()).not.toContain('orca.dev');
+    });
 
     it('leaves the running PI turn alone when Dan speaks without delegating', async () => {
       const { agent, runs } = gatedAgent();

@@ -322,7 +322,7 @@ class EmptyReplyError extends Error {
 
 function logChatLatency(
   request: FastifyRequest,
-  phase: 'reflex_targets' | 'jev' | 'agent_first_byte' | 'turn_first_token' | 'turn_complete',
+  phase: 'reflex_targets' | 'jev' | 'reflex_action' | 'agent_first_byte' | 'turn_first_token' | 'turn_complete',
   startedAt: number,
 ): void {
   request.log.info({
@@ -758,7 +758,43 @@ return {
             }));
             void reflex.then(finishReflex, () => finishReflex(null));
             // On Windows PI starts after the fast path and is told what it did, so it never opens the same thing twice.
-            if (origin) fastPathNote = reflexTurnNote(await reflex.catch(() => null));
+            // When that action answers the whole message (opening one web destination), the turn ends here with its
+            // reply instead, unless Dan added to the turn meanwhile: then PI handles the rest, told what was done.
+            if (origin) {
+              const action = await reflex.catch(() => null);
+              if (action?.reply && piRequested) {
+                activeTurn.phase = 'finishing';
+                await activeTurn.steeringWrites;
+              }
+              if (action?.reply && piRequested && activeTurn.pendingFollowUps.length === 0 && !controller.signal.aborted) {
+                const replyText = action.reply;
+                yield streamEvent('delta', { text: replyText });
+                logChatLatency(request, 'turn_first_token', turnStartedAt);
+                if (app.replyNotificationsEnabled) await app.awaitReplyNotificationApproval(userMessage.id);
+                const assistantMessage = await store.addMessage({
+                  sessionId,
+                  role: 'jarvis',
+                  text: replyText,
+                  model: null,
+                  replyToTurnId: userMessage.id,
+                  ...(app.replyNotificationsEnabled ? {
+                    replyNotification: { ownerObjectId: request.principal!.objectId, turnMessageId: userMessage.id },
+                  } : {}),
+                });
+                if (!assistantMessage) throw new Error('Chat session ended');
+                publishActivity('ended');
+                try {
+                  app.notifyReply({ sessionId, messageId: assistantMessage.id });
+                } catch {
+                  request.log.warn('reply_notification.delivery_unavailable');
+                }
+                logChatLatency(request, 'turn_complete', turnStartedAt);
+                yield streamEvent('done', assistantMessage);
+                return;
+              }
+              activeTurn.phase = 'model';
+              fastPathNote = reflexTurnNote(action);
+            }
           }
           let turnMessageId = userMessage.id;
           let turnText = text;

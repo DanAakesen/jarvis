@@ -1062,6 +1062,9 @@ type BrowserRunPhase = 'starting' | 'opening' | 'listing_tabs' | 'reading' | 'de
 interface BrowserRunProgress {
   navigatedUrl?: string;
   initialSnapshot?: BrowserSnapshot;
+  /** How long the internal browser took to acknowledge the open, and then to return the first read, in milliseconds. */
+  openMs?: number;
+  readMs?: number;
   phase: BrowserRunPhase;
   inFlight?: 'open' | 'act' | undefined;
 }
@@ -1252,8 +1255,12 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
             progress.phase = 'opening';
             if (!signal.aborted) progress.inFlight = 'open';
           }
+          const openStartedAt = performance.now();
           const opened = await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url, create: creating }, signal);
-          if (progress) progress.inFlight = undefined;
+          if (progress) {
+            progress.inFlight = undefined;
+            progress.openMs = performance.now() - openStartedAt;
+          }
           if (!isRecord(opened) || opened.tabId !== tabId) {
             // A receipt that names another tab is not proof that the requested tab opened; neither is a bare one.
             const mismatched = isRecord(opened) && typeof opened.tabId === 'string';
@@ -1269,8 +1276,12 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
           if (progress) progress.navigatedUrl = url;
         }
         if (progress) progress.phase = 'reading';
+        const readStartedAt = performance.now();
         const page = await snapshot(tabId, signal);
-        if (progress) progress.initialSnapshot = page;
+        if (progress) {
+          progress.initialSnapshot = page;
+          progress.readMs = performance.now() - readStartedAt;
+        }
         return { id: tabId, title: page.title, url: page.url, focused: true };
       },
       openUrl: async () => { throw new ToolRefusal('Internal browser navigation requires an originating tab.'); },
@@ -1986,11 +1997,23 @@ export function createBrowserAgent(
         };
       }
       if (deadline.aborted) throw deadline.reason;
-      const unsharedWindowsFastOpen = isFastPathToolCall(request) &&
-        panelTask.getStore() !== undefined && !windowsTurn.getStore()?.grant;
+      const windowsFastPath = isFastPathToolCall(request) && panelTask.getStore() !== undefined;
+      const sharedTabGrant = Boolean(windowsTurn.getStore()?.grant);
+      const unsharedWindowsFastOpen = windowsFastPath && !sharedTabGrant;
+      // A fast-path open stops after opening and reading, in an unshared tab or in the tab shared with the turn: the
+      // fast path only ever opens a destination, never acts on the page it lands on.
+      const windowsFastOpen = unsharedWindowsFastOpen || (windowsFastPath && input.url !== undefined);
+      const surface = sharedTabGrant ? 'shared_internal_browser' : 'internal_browser';
       const executor = browserExecutor(request, progress);
       tab = await chooseTab(executor, input, deadline, progress);
-      if (progress.navigatedUrl && (unsharedWindowsFastOpen || isNavigationOnlyGoal(input.goal))) {
+      if (windowsFastOpen && progress.navigatedUrl) {
+        request.log.info({
+          surface,
+          openMs: Math.round(progress.openMs ?? 0),
+          ...(progress.readMs === undefined ? {} : { readMs: Math.round(progress.readMs) }),
+        }, 'browser_do.fast_open');
+      }
+      if (progress.navigatedUrl && (windowsFastOpen || isNavigationOnlyGoal(input.goal))) {
         last = { browser: target.label, step: 1, action: 'observe', detail: `Reading the current page in ${target.phrase}.` };
         await publishProgress(request, viewId, last, deadline, created);
         progress.phase = 'reading';
@@ -2016,10 +2039,9 @@ export function createBrowserAgent(
             result: `Opened ${displayUrl} in ${target.phrase}; nothing else was done.`,
           };
         }
-        // An unshared Windows fast-path open only opens and reads, independent of goal recognition: on a sign-in,
-        // consent, error, empty, redirected or unconfirmed-goal page it stops here with what it saw and never plans,
-        // clicks or types.
-        if (unsharedWindowsFastOpen) {
+        // A Windows fast-path open only opens and reads, independent of goal recognition: on a sign-in, consent, error,
+        // empty, redirected or unconfirmed-goal page it stops here with what it saw and never plans, clicks or types.
+        if (windowsFastOpen) {
           if (snapshot.tabId !== tab.id) {
             throw new ToolFailure(cleanObservedText(`Opened ${cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160)} in ${target.phrase}, but the page read came from another tab, so the open is not confirmed. Check the tab before repeating.`, 490), { outcomeUnknown: true });
           }
@@ -2041,7 +2063,7 @@ export function createBrowserAgent(
           const message = cleanObservedText(`${lead}; nothing was clicked or changed. Check the page before repeating.`, 490);
           request.log.warn({
             reason: 'fast_path_stopped',
-            surface: 'internal_browser',
+            surface,
           }, 'browser_do.opened_unverified');
           last = { browser: target.label, step: 1, action: 'open', detail: message };
           await publishProgress(request, viewId, { ...last, final: true }, deadline, created);

@@ -558,6 +558,11 @@ function registerVoiceRoute(
         if (!active) statusAnnouncer?.flush();
       },
       log: (turn) => {
+        if (turn.engine === 'fast_path') {
+          // PI did not run, so this is no evidence about it either way.
+          log.info({ ...turn, channel: 'voice' }, 'voice.fast_path_turn');
+          return;
+        }
         log.info({ ...turn, channel: 'voice' }, 'voice.pi_turn');
         app.systemStatusReader.recordEvidence('foundry.voice', {
           status: turn.outcome === 'ok' ? 'ok'
@@ -757,15 +762,21 @@ function registerVoiceRoute(
       const captureSignal = AbortSignal.any([signal, controller.signal]);
       if (group.windowsOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
       // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up.
-      const fastPath = group.windowsOrigin && app.reflexClassifier
+      const fastPathRun = group.windowsOrigin && app.reflexClassifier
         ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, group.windowsOrigin, captureSignal)
         : undefined;
       const iphoneCapture = !group.windowsOrigin && iphoneVision
         ? await iphoneVision.capture(group.id, turnText, captureSignal)
         : undefined;
-      const visualContext = group.windowsOrigin
-        ? await windowsVision.capture(sendClient, captureSignal, turnText)
-        : iphoneCapture?.context;
+      // A turn the fast path answers needs no frame: its capture is abandoned rather than waited for.
+      const windowsCaptureController = new AbortController();
+      const windowsCapture = group.windowsOrigin
+        ? windowsVision.capture(sendClient, AbortSignal.any([captureSignal, windowsCaptureController.signal]), turnText)
+        : undefined;
+      const fastPath = fastPathRun ? await fastPathRun : undefined;
+      if (fastPath?.reply) windowsCaptureController.abort();
+      const visualContext = fastPath?.reply ? undefined
+        : group.windowsOrigin ? await windowsCapture : iphoneCapture?.context;
       if (signal.aborted || controller.signal.aborted || !termination.isActive ||
           pendingDelegationGroup !== group) return;
       iphoneCapture?.commit();
