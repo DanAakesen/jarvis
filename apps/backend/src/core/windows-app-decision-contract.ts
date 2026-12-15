@@ -256,7 +256,9 @@ export interface OwnerTextSpans {
   readonly tails: readonly OwnerTextSpanCandidate[];
   readonly tokens: readonly OwnerTextSpanCandidate[];
   readonly quotedAmbiguous: boolean;
+  readonly hasOpenerAmbiguousInchSpan: boolean;
   readonly firstTopLevelStraightQuoteOffset?: number;
+  readonly nonStraightQuotePairs?: Int32Array;
   readonly quoteScanSteps: number;
   readonly quotedTruncated: boolean;
   readonly blocksTruncated: boolean;
@@ -534,7 +536,8 @@ export interface SnapshotSelectionExtraction {
 }
 
 /**
- * Extracts real bounded `selection` from the originating snapshot's front window.
+ * Extracts real bounded `selection` from the originating snapshot's single non-minimised
+ * `front: true` window with a nonblank `viewId`. Never falls back to background windows.
  * Enforces the 2048 UTF-8 byte cap and shared `isWorkspaceControlText` guard.
  * Never reads or forwards `window.content` (draft body contents).
  */
@@ -544,44 +547,32 @@ export function extractRealSnapshotSelection(
   const windows = snapshot?.windows;
   if (!Array.isArray(windows) || windows.length === 0) return {};
 
-  const visibleWindows = windows.filter((window) => window.state !== 'minimised');
-  const frontWindows = visibleWindows.filter((window) => window.front === true);
+  const frontWindows = windows.filter((window) => window.state !== 'minimised' && window.front === true);
   if (frontWindows.length > 1) {
     return { selectionInvalidReason: 'ambiguous_windows' };
   }
   const frontWindow = frontWindows[0];
+  if (!frontWindow) return {};
 
-  let selectedWindow: WorkspaceSnapshotWindow | undefined = frontWindow;
-  if (!selectedWindow) {
-    const withSelection = visibleWindows.filter(
-      (window) => typeof window.selection === 'string' && window.selection.trim().length > 0,
-    );
-    if (withSelection.length === 1) {
-      selectedWindow = withSelection[0];
-    } else if (withSelection.length > 1) {
-      return { selectionInvalidReason: 'ambiguous_windows' };
-    } else if (visibleWindows.length === 1) {
-      selectedWindow = visibleWindows[0];
-    }
+  const activeWindowViewId = frontWindow.viewId;
+  if (typeof activeWindowViewId !== 'string' || activeWindowViewId.trim().length === 0) {
+    return {};
   }
-
-  if (!selectedWindow) return {};
-  const activeWindowViewId = selectedWindow.viewId;
-  if (typeof selectedWindow.selection !== 'string' || selectedWindow.selection.trim().length === 0) {
+  if (typeof frontWindow.selection !== 'string' || frontWindow.selection.trim().length === 0) {
     return { activeWindowViewId };
   }
   if (
-    selectedWindow.selection.length > WINDOWS_DRAFT_TEXT_MAX_LENGTH ||
-    Buffer.byteLength(selectedWindow.selection, 'utf8') > WINDOWS_SNAPSHOT_SELECTION_MAX_UTF8_BYTES
+    frontWindow.selection.length > WINDOWS_DRAFT_TEXT_MAX_LENGTH ||
+    Buffer.byteLength(frontWindow.selection, 'utf8') > WINDOWS_SNAPSHOT_SELECTION_MAX_UTF8_BYTES
   ) {
     return { activeWindowViewId, selectionInvalidReason: 'too_long' };
   }
-  if (!isWorkspaceControlText(selectedWindow.selection)) {
+  if (!isWorkspaceControlText(frontWindow.selection)) {
     return { activeWindowViewId, selectionInvalidReason: 'forbidden_controls' };
   }
   return {
     activeWindowViewId,
-    text: selectedWindow.selection,
+    text: frontWindow.selection,
   };
 }
 
@@ -596,30 +587,75 @@ const letterOrDigitPattern = /[\p{L}\p{N}]/u;
 const digitPattern = /\p{N}/u;
 const nonSpacingScriptPattern =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
-const emojiSymbolPrefixPattern = /\p{Extended_Pictographic}/u;
+const closePunctuationPattern = /\p{Pe}/u;
+const finalQuotePunctuationPattern = /\p{Pf}/u;
+const openPrefixPunctOrSymbolPattern = /[\p{P}\p{S}\p{Extended_Pictographic}]/u;
+const combiningMarkPattern = /\p{M}/u;
+const emojiModifierPattern = /\p{Emoji_Modifier}/u;
 const quoteBoundaryCharPattern = /[\s\p{P}\p{S}\p{Extended_Pictographic}]/u;
 
-const openingQuoteDelimiterChars = new Set([
-  '(', '[', '{', '（', '「', '『', '《', '〈', '【',
-]);
 const closingQuoteDelimiterChars = new Set([
   ')', ']', '}', '）', '」', '』', '》', '〉', '】',
 ]);
-const straightQuoteOpenPrefixPunctuation = new Set([
-  '-', '–', '—', '−', '~', '〜', '→', '⇒', '➔', '=', '+', '|', '/', '\\', '*', '#', '@',
-  ':', '：', ',', '，', ';', '；', '、',
+const sentenceTerminalPunctuationChars = new Set([
+  '.', '!', '?', '…', '。', '！', '？', '．',
 ]);
+const finalQuoteOrPrimeChars = new Set(["'", '’', '′']);
 
-function prevCodePointChar(text: string, index: number): string | undefined {
+function prevCodePointBefore(
+  text: string,
+  index: number,
+): { readonly char: string; readonly start: number } | undefined {
   if (index <= 0) return undefined;
   const prevUnit = text.charCodeAt(index - 1);
   if (prevUnit >= 0xdc00 && prevUnit <= 0xdfff && index >= 2) {
     const highUnit = text.charCodeAt(index - 2);
     if (highUnit >= 0xd800 && highUnit <= 0xdbff) {
-      return text.slice(index - 2, index);
+      return { char: text.slice(index - 2, index), start: index - 2 };
     }
   }
-  return text[index - 1];
+  const ch = text[index - 1];
+  return ch !== undefined ? { char: ch, start: index - 1 } : undefined;
+}
+
+function prevCodePointChar(text: string, index: number): string | undefined {
+  return prevCodePointBefore(text, index)?.char;
+}
+
+interface PrevQuoteContext {
+  readonly immediate: string | undefined;
+  readonly effective: string | undefined;
+  readonly isEmojiSuffix: boolean;
+}
+
+/**
+ * Resolves the immediate previous code point (used for inch-digit checks so keycap emoji like
+ * `1️⃣"` are never treated as digits) and the effective base code point before any combining
+ * marks / variation selectors (e.g. `➡️` -> `➡`, NFD `e\u0301` -> `e`). Across all straight
+ * quotes in a string, combining-mark walks are disjoint and strictly O(n) total.
+ */
+function getPrevQuoteContext(
+  text: string,
+  index: number,
+  onStep?: () => void,
+): PrevQuoteContext {
+  const first = prevCodePointBefore(text, index);
+  if (!first) {
+    return { immediate: undefined, effective: undefined, isEmojiSuffix: false };
+  }
+  if (first.char === '\u20e3' || emojiModifierPattern.test(first.char)) {
+    return { immediate: first.char, effective: first.char, isEmojiSuffix: true };
+  }
+  let cur: { readonly char: string; readonly start: number } | undefined = first;
+  while (cur !== undefined && combiningMarkPattern.test(cur.char)) {
+    onStep?.();
+    cur = prevCodePointBefore(text, cur.start);
+  }
+  return {
+    immediate: first.char,
+    effective: cur?.char,
+    isEmojiSuffix: false,
+  };
 }
 
 function nextCodePointChar(text: string, index: number): string | undefined {
@@ -634,6 +670,14 @@ function nextCodePointChar(text: string, index: number): string | undefined {
   return text[index + 1];
 }
 
+function isKeycapEmojiAt(text: string, index: number): boolean {
+  const ch = text[index];
+  if (ch === undefined) return false;
+  if (!((ch >= '0' && ch <= '9') || ch === '#' || ch === '*')) return false;
+  const after = text[index + 1];
+  return after === '\u20e3' || (after === '\ufe0f' && text[index + 2] === '\u20e3');
+}
+
 function isQuoteBoundaryChar(ch: string | undefined): boolean {
   return (
     ch === undefined ||
@@ -643,22 +687,66 @@ function isQuoteBoundaryChar(ch: string | undefined): boolean {
   );
 }
 
-function isStraightDoubleQuoteOpener(prev: string | undefined, next: string | undefined): boolean {
+function isStraightDoubleQuoteOpener(
+  prev: PrevQuoteContext,
+  next: string | undefined,
+): boolean {
   if (next === undefined) return false;
-  if (prev === undefined || /\s/u.test(prev)) return true;
-  if (closingQuoteDelimiterChars.has(prev)) return false;
-  if (letterOrDigitPattern.test(prev) && !nonSpacingScriptPattern.test(prev)) return false;
-  if (/\s/u.test(next)) return false;
-  return (
-    nonSpacingScriptPattern.test(prev) ||
-    openingQuoteDelimiterChars.has(prev) ||
-    straightQuoteOpenPrefixPunctuation.has(prev) ||
-    emojiSymbolPrefixPattern.test(prev)
-  );
+  if (prev.immediate === undefined || /\s/u.test(prev.immediate)) return true;
+  if (prev.isEmojiSuffix) return true;
+  const eff = prev.effective;
+  if (eff === undefined) return false;
+  if (eff === '"' || eff === '＂') return false;
+  if (
+    closingQuoteDelimiterChars.has(eff) ||
+    closePunctuationPattern.test(eff) ||
+    sentenceTerminalPunctuationChars.has(eff) ||
+    finalQuoteOrPrimeChars.has(eff) ||
+    finalQuotePunctuationPattern.test(eff)
+  ) {
+    return false;
+  }
+  if (letterOrDigitPattern.test(eff)) {
+    return nonSpacingScriptPattern.test(eff);
+  }
+  return openPrefixPunctOrSymbolPattern.test(eff);
 }
 
-function isStraightDoubleQuoteCloser(prev: string | undefined, next: string | undefined): boolean {
-  return prev !== undefined && isQuoteBoundaryChar(next);
+function isStraightDoubleQuoteCloser(
+  prev: string | undefined,
+  next: string | undefined,
+  nextIsKeycapEmoji = false,
+): boolean {
+  return prev !== undefined && (nextIsKeycapEmoji || isQuoteBoundaryChar(next));
+}
+
+/**
+ * General closing invariant once a straight-quoted span has already absorbed an unescaped
+ * inch mark: only a genuine payload terminator (letter, digit, closing bracket, sentence-
+ * terminal punctuation, foot/prime/final-quote mark, or backslash-escaped quote) at a valid
+ * closing boundary may close the span. Trailing whitespace, separator punctuation/symbols,
+ * open brackets, dashes, arrows, and emoji prefixes cannot close an inch-containing span,
+ * preventing 3-quote missing-closer inputs from fabricating a merged span while preserving
+ * ordinary measurement sentences and CJK/fullwidth/bracketed measurements.
+ */
+function isStraightDoubleQuoteCloserAfterInch(
+  prev: PrevQuoteContext,
+  next: string | undefined,
+  nextIsKeycapEmoji = false,
+  prevIsEscapedQuote = false,
+): boolean {
+  if (!isStraightDoubleQuoteCloser(prev.immediate, next, nextIsKeycapEmoji)) return false;
+  if (prev.isEmojiSuffix || prev.effective === undefined || prev.immediate === undefined) return false;
+  if (/\s/u.test(prev.immediate)) return false;
+  return (
+    prevIsEscapedQuote ||
+    letterOrDigitPattern.test(prev.effective) ||
+    closingQuoteDelimiterChars.has(prev.effective) ||
+    closePunctuationPattern.test(prev.effective) ||
+    finalQuoteOrPrimeChars.has(prev.effective) ||
+    finalQuotePunctuationPattern.test(prev.effective) ||
+    sentenceTerminalPunctuationChars.has(prev.effective)
+  );
 }
 
 function isStraightDoubleQuoteInchCandidate(prev: string | undefined): boolean {
@@ -727,6 +815,7 @@ type RawQuoteMarker =
       readonly kind: 'straight';
       readonly pos: number;
       readonly quoteChar: '"' | '＂';
+      readonly prevIsEscapedQuote: boolean;
     }
   | {
       readonly kind: 'other';
@@ -743,6 +832,7 @@ type QuoteEvent =
       readonly spec: QuoteSpec;
       readonly canOpen: boolean;
       readonly canClose: boolean;
+      readonly canCloseAfterInch: boolean;
       readonly canInch: boolean;
     }
   | {
@@ -761,7 +851,9 @@ interface ResolvedQuoteMatch {
 interface ResolvedQuoteResult {
   readonly matches: readonly ResolvedQuoteMatch[];
   readonly ambiguous: boolean;
+  readonly hasOpenerAmbiguousInchSpan: boolean;
   readonly firstTopLevelStraightQuoteOffset?: number;
+  readonly nonStraightQuotePairs?: Int32Array;
   readonly scanSteps: number;
 }
 
@@ -774,14 +866,17 @@ interface ResolvedQuoteResult {
  *    no repeated forward rescans (preventing quadratic blowup on repeated openers).
  * 3. Linear `firstEventAtOrAfter` lookup builds `jumpIndex` in O(n + m) (no binary search).
  * 4. 5-state min-inch DP (`outside`, `inside_clean` for `"`/`＂`, `inside_with_inch` for `"`/`＂`)
- *    preserves exact trailing-space/open-bracket closers before punctuation while requiring
- *    `canClose && !canOpen` to close a span that already absorbed an inch mark (so 3-quote
- *    unclosed inputs cannot fabricate a merged span by closing on the next span's opener).
+ *    preserves exact trailing-space/open-bracket closers before punctuation in clean spans
+ *    while requiring `canCloseAfterInch` to close a span that already absorbed an inch mark
+ *    (blocking 3-quote missing-closer fabrications while keeping genuine CJK/fullwidth/bracketed
+ *    measurements intact).
  */
 function resolveQuotedSpans(text: string): ResolvedQuoteResult {
   let scanSteps = 0;
   const rawMarkers: RawQuoteMarker[] = [];
   let backslashRun = 0;
+  let lastEscapedStraightQuotePos = -2;
+  let lastEscapedStraightQuoteChar: '"' | '＂' | undefined;
 
   for (let i = 0; i < text.length; i += 1) {
     scanSteps += 1;
@@ -795,8 +890,16 @@ function resolveQuotedSpans(text: string): ResolvedQuoteResult {
     backslashRun = 0;
 
     if (ch === '"' || ch === '＂') {
-      if (!escaped) {
-        rawMarkers.push({ kind: 'straight', pos: i, quoteChar: ch });
+      if (escaped) {
+        lastEscapedStraightQuotePos = i;
+        lastEscapedStraightQuoteChar = ch;
+      } else {
+        rawMarkers.push({
+          kind: 'straight',
+          pos: i,
+          quoteChar: ch,
+          prevIsEscapedQuote: i === lastEscapedStraightQuotePos + 1 && ch === lastEscapedStraightQuoteChar,
+        });
       }
       continue;
     }
@@ -839,7 +942,7 @@ function resolveQuotedSpans(text: string): ResolvedQuoteResult {
   }
 
   if (rawMarkers.length === 0) {
-    return { matches: [], ambiguous: false, scanSteps };
+    return { matches: [], ambiguous: false, hasOpenerAmbiguousInchSpan: false, scanSteps };
   }
 
   const nextCloser = new Int32Array(nonStraightQuoteSpecs.length);
@@ -852,8 +955,11 @@ function resolveQuotedSpans(text: string): ResolvedQuoteResult {
     const marker = rawMarkers[r];
     if (!marker) continue;
     if (marker.kind === 'straight') {
-      const prev = prevCodePointChar(text, marker.pos);
+      const prev = getPrevQuoteContext(text, marker.pos, () => {
+        scanSteps += 1;
+      });
       const next = nextCodePointChar(text, marker.pos);
+      const nextIsKeycapEmoji = isKeycapEmojiAt(text, marker.pos + 1);
       const spec = marker.quoteChar === '"' ? asciiStraightQuoteSpec : fullwidthStraightQuoteSpec;
       reversedEvents.push({
         kind: 'straight',
@@ -861,8 +967,14 @@ function resolveQuotedSpans(text: string): ResolvedQuoteResult {
         quoteChar: marker.quoteChar,
         spec,
         canOpen: isStraightDoubleQuoteOpener(prev, next),
-        canClose: isStraightDoubleQuoteCloser(prev, next),
-        canInch: isStraightDoubleQuoteInchCandidate(prev),
+        canClose: isStraightDoubleQuoteCloser(prev.immediate, next, nextIsKeycapEmoji),
+        canCloseAfterInch: isStraightDoubleQuoteCloserAfterInch(
+          prev,
+          next,
+          nextIsKeycapEmoji,
+          marker.prevIsEscapedQuote,
+        ),
+        canInch: isStraightDoubleQuoteInchCandidate(prev.immediate),
       });
       continue;
     }
@@ -894,7 +1006,7 @@ function resolveQuotedSpans(text: string): ResolvedQuoteResult {
   const events = reversedEvents;
   const m = events.length;
   if (m === 0) {
-    return { matches: [], ambiguous: false, scanSteps };
+    return { matches: [], ambiguous: false, hasOpenerAmbiguousInchSpan: false, scanSteps };
   }
 
   // Build jumpIndex past each non-straight quote span in strict O(n + m) time.
@@ -1014,10 +1126,10 @@ function resolveQuotedSpans(text: string): ResolvedQuoteResult {
     countAtMin[base + cleanState] = cleanCnt > 2 ? 2 : cleanCnt;
 
     // state = inchState (inside matching straight quote, >=1 embedded inch):
-    // close only at a non-opener closer (+0 inch) or absorb another embedded inch (+1 inch)
+    // close only at a verified payload terminator (+0 inch) or absorb another embedded inch (+1 inch)
     let inInchMin = INF;
     let inInchCnt = 0;
-    if (ev.canClose && !ev.canOpen) {
+    if (ev.canCloseAfterInch) {
       const cMin = minInch[nextBase] ?? INF;
       const cCnt = countAtMin[nextBase] ?? 0;
       if (cCnt > 0 && cMin < INF) {
@@ -1068,15 +1180,38 @@ function resolveQuotedSpans(text: string): ResolvedQuoteResult {
         break;
       }
     }
+    let nonStraightQuotePairs: Int32Array | undefined;
+    if (hasOtherEvent) {
+      let otherCount = 0;
+      for (let i = 0; i < m; i += 1) {
+        if (events[i]?.kind === 'other') otherCount += 1;
+      }
+      if (otherCount > 0) {
+        const pairs = new Int32Array(otherCount * 2);
+        let p = 0;
+        for (let i = 0; i < m; i += 1) {
+          const ev = events[i];
+          if (ev?.kind === 'other') {
+            pairs[p] = ev.pos;
+            pairs[p + 1] = ev.endPos;
+            p += 2;
+          }
+        }
+        nonStraightQuotePairs = pairs;
+      }
+    }
     return {
       matches: prefixMatches,
       ambiguous: true,
+      hasOpenerAmbiguousInchSpan: false,
       ...(firstTopLevelStraightQuoteOffset !== undefined ? { firstTopLevelStraightQuoteOffset } : {}),
+      ...(nonStraightQuotePairs !== undefined ? { nonStraightQuotePairs } : {}),
       scanSteps,
     };
   }
 
   const matches: ResolvedQuoteMatch[] = [];
+  let hasOpenerAmbiguousInchSpan = false;
   let state: 0 | 1 | 2 | 3 | 4 = 0;
   let openPos = -1;
   let openSpec: QuoteSpec | undefined;
@@ -1128,12 +1263,14 @@ function resolveQuotedSpans(text: string): ResolvedQuoteResult {
       e += 1;
     } else if (state === inchState) {
       if (
-        ev.canClose &&
-        !ev.canOpen &&
+        ev.canCloseAfterInch &&
         (minInch[nextBase] ?? INF) === curMin &&
         (countAtMin[nextBase] ?? 0) === 1 &&
         openSpec !== undefined
       ) {
+        if (ev.canOpen) {
+          hasOpenerAmbiguousInchSpan = true;
+        }
         matches.push({ openPos, closePos: ev.pos, spec: openSpec });
         state = 0;
         openPos = -1;
@@ -1145,14 +1282,44 @@ function resolveQuotedSpans(text: string): ResolvedQuoteResult {
     }
   }
 
-  return { matches, ambiguous: false, scanSteps };
+  return { matches, ambiguous: false, hasOpenerAmbiguousInchSpan, scanSteps };
+}
+
+/**
+ * O(m) two-pointer check for whether any top-level paired non-straight quoted region in
+ * `nonStraightQuotePairs` starts strictly before `offset` and closes at or after `offset`,
+ * ignoring inner delimiters enclosed inside an already-closed prefix quote match.
+ */
+function hasTopLevelNonStraightQuoteCrossing(
+  pairs: Int32Array | undefined,
+  offset: number,
+  prefixMatches: readonly ResolvedQuoteMatch[],
+): boolean {
+  if (!pairs || pairs.length === 0) return false;
+  let mIdx = 0;
+  for (let i = 0; i < pairs.length; i += 2) {
+    const openPos = pairs[i] ?? -1;
+    if (openPos >= offset) break;
+    const closePos = pairs[i + 1] ?? -1;
+    if (closePos < offset) continue;
+    while (mIdx < prefixMatches.length && (prefixMatches[mIdx]?.closePos ?? -1) < openPos) {
+      mIdx += 1;
+    }
+    const enclosing = prefixMatches[mIdx];
+    if (enclosing !== undefined && enclosing.openPos <= openPos && openPos <= enclosing.closePos) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 /**
  * Checks whether a selected non-token span (`quote_*`, `tail_*`, `block_*`) is structurally
  * isolated from straight-double-quote ambiguity so exact delimited payloads (e.g. colon tails
  * `Append: Use " for inches` or multiline blocks after clean lines) remain usable while
- * ambiguous token ranges and post-quote tails are refused.
+ * ambiguous token ranges, post-quote tails, and spans starting inside any paired quoted
+ * region are refused.
  */
 export function isSpanSafeUnderQuoteAmbiguity(
   spans: OwnerTextSpans,
@@ -1161,14 +1328,29 @@ export function isSpanSafeUnderQuoteAmbiguity(
   if (!spans.quotedAmbiguous) return true;
   if (span.kind === 'quote') return true;
   if (span.kind === 'tail') {
-    return (
-      spans.firstTopLevelStraightQuoteOffset === undefined ||
-      span.start <= spans.firstTopLevelStraightQuoteOffset
+    if (
+      spans.firstTopLevelStraightQuoteOffset !== undefined &&
+      span.start > spans.firstTopLevelStraightQuoteOffset
+    ) {
+      return false;
+    }
+    const prefixResolved = resolveQuotedSpans(spans.sourceText.slice(0, span.start));
+    if (prefixResolved.ambiguous) return false;
+    return !hasTopLevelNonStraightQuoteCrossing(
+      spans.nonStraightQuotePairs,
+      span.start,
+      prefixResolved.matches,
     );
   }
   if (span.kind === 'block') {
     if (span.lineStart < 2) return false;
-    return !resolveQuotedSpans(spans.sourceText.slice(0, span.start)).ambiguous;
+    const prefixResolved = resolveQuotedSpans(spans.sourceText.slice(0, span.start));
+    if (prefixResolved.ambiguous) return false;
+    return !hasTopLevelNonStraightQuoteCrossing(
+      spans.nonStraightQuotePairs,
+      span.start,
+      prefixResolved.matches,
+    );
   }
   return false;
 }
@@ -1459,8 +1641,12 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
     tails: Object.freeze(tails),
     tokens: Object.freeze(tokens),
     quotedAmbiguous,
+    hasOpenerAmbiguousInchSpan: resolvedQuotes.hasOpenerAmbiguousInchSpan,
     ...(resolvedQuotes.firstTopLevelStraightQuoteOffset !== undefined
       ? { firstTopLevelStraightQuoteOffset: resolvedQuotes.firstTopLevelStraightQuoteOffset }
+      : {}),
+    ...(resolvedQuotes.nonStraightQuotePairs !== undefined
+      ? { nonStraightQuotePairs: resolvedQuotes.nonStraightQuotePairs }
       : {}),
     quoteScanSteps: resolvedQuotes.scanSteps,
     quotedTruncated,

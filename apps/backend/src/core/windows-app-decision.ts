@@ -720,6 +720,13 @@ export function buildWindowsAppDecisionAugmentation(
 
   // Extract snapshot selection ONLY when a visible target advertises `replace`; never send raw text to Decision.
   const selectionInfo = hasReplaceCapability ? extractRealSnapshotSelection(input.snapshot) : {};
+  const selectionActiveWindowViewId =
+    typeof selectionInfo.activeWindowViewId === 'string' &&
+    selectionInfo.activeWindowViewId.trim().length > 0
+      ? selectionInfo.activeWindowViewId
+      : undefined;
+  const hasValidSnapshotSelection =
+    selectionInfo.text !== undefined && selectionActiveWindowViewId !== undefined;
 
   const visibleTargetRefToId = new Map<string, string>();
   const recentTargetRefToId = new Map<string, string>();
@@ -1118,7 +1125,7 @@ export function buildWindowsAppDecisionAugmentation(
   if (hasReplaceCapability && ownerSpans) {
     const matchSourceCriteria: Record<string, string> = {
       none: 'Not a replace action or no target text specified.',
-      ...(selectionInfo.text !== undefined
+      ...(hasValidSnapshotSelection
         ? {
             snapshot_selection: `Use opaque current selection ref ${WINDOWS_APP_OPAQUE_SELECTION_REF} in windows_app.snapshot_selection.`,
           }
@@ -1289,11 +1296,13 @@ export function buildWindowsAppDecisionAugmentation(
     channel,
     surface: context.surface,
     revision: context.revision,
-    ...(selectionInfo.activeWindowViewId ? { active_window_view_id: selectionInfo.activeWindowViewId } : {}),
+    ...(selectionActiveWindowViewId !== undefined
+      ? { active_window_view_id: selectionActiveWindowViewId }
+      : {}),
     ...(hasReplaceCapability
       ? {
           snapshot_selection:
-            selectionInfo.text !== undefined
+            hasValidSnapshotSelection
               ? { present: true, ref: WINDOWS_APP_OPAQUE_SELECTION_REF }
               : selectionInfo.selectionInvalidReason !== undefined
                 ? { present: false, invalid_reason: selectionInfo.selectionInvalidReason }
@@ -1349,9 +1358,11 @@ export function buildWindowsAppDecisionAugmentation(
     originatingSurface: context.surface,
     ...(input.commandTarget === 'desktop' ? { commandTarget: 'desktop' as const } : {}),
     controlContext: context,
-    ...(selectionInfo.text !== undefined ? { snapshotSelection: selectionInfo.text } : {}),
-    ...(selectionInfo.text !== undefined && selectionInfo.activeWindowViewId !== undefined
-      ? { selectionWindowViewId: selectionInfo.activeWindowViewId }
+    ...(selectionInfo.text !== undefined && selectionActiveWindowViewId !== undefined
+      ? {
+          snapshotSelection: selectionInfo.text,
+          selectionWindowViewId: selectionActiveWindowViewId,
+        }
       : {}),
     ...(selectionInfo.selectionInvalidReason
       ? { snapshotSelectionInvalidReason: selectionInfo.selectionInvalidReason }
@@ -1866,12 +1877,22 @@ export function validateWindowsAppPlanAgainstSnapshot(
       }
     }
     if (cmd.action === 'replace' && plan.selectionMatchRequired) {
+      if (
+        typeof plan.selectionWindowViewId !== 'string' ||
+        plan.selectionWindowViewId.trim().length === 0
+      ) {
+        return terminalError(
+          'refused',
+          'snapshot_selection_invalid',
+          'Selection-based draft replacement requires an identifiable front window, so this command was not executed.',
+        );
+      }
       const currentSelection = extractRealSnapshotSelection(currentSnapshot);
       if (
         currentSelection.text === undefined ||
-        currentSelection.text !== cmd.match ||
-        (plan.selectionWindowViewId !== undefined &&
-          currentSelection.activeWindowViewId !== plan.selectionWindowViewId)
+        currentSelection.activeWindowViewId === undefined ||
+        currentSelection.activeWindowViewId !== plan.selectionWindowViewId ||
+        currentSelection.text !== cmd.match
       ) {
         return terminalError(
           'stale',
@@ -2923,10 +2944,25 @@ function decodeControlPlan(
           'The text to replace exceeded the single-request span or token bound. Please highlight it or isolate it in quotes.',
         );
       }
+      if (
+        augmentation.ownerSpans.hasOpenerAmbiguousInchSpan &&
+        (!textSpanChoice.startsWith('quote_') ||
+          (!source.startsWith('quote_') && source !== 'snapshot_selection'))
+      ) {
+        return terminalError(
+          'ambiguous',
+          'ambiguous_quoted_text',
+          'The straight quotes and measurement marks in that replacement are ambiguous. Please wrap both sides in balanced quotes or escape inner quotes.',
+        );
+      }
 
       let resolvedMatch: ResolvedSpan;
       if (source === 'snapshot_selection') {
-        if (augmentation.snapshotSelection === undefined) {
+        if (
+          augmentation.snapshotSelection === undefined ||
+          typeof augmentation.selectionWindowViewId !== 'string' ||
+          augmentation.selectionWindowViewId.trim().length === 0
+        ) {
           if (augmentation.snapshotSelectionInvalidReason === 'too_long') {
             return terminalError(
               'refused',

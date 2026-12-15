@@ -5895,7 +5895,7 @@ describe('windows-app-decision-adapter', () => {
       expect(JSON.stringify(absentTurnBody)).not.toContain(secretSelection);
     });
 
-    it('stops ambiguous quoted measurements, missing-closer 3-quote pairs, and clipped tok_47 before lookup, dispatch, save, retry, or PI fallback while keeping Replace "10" with "-5", trailing-whitespace/bracket edits before punctuation, literal quote content, and valid titles working across Chat and Voice without leaking internal metadata (d300fa7ef + 12584898 + 32eccf809)', async () => {
+    it('stops ambiguous quoted measurements, missing-closer/incomplete replacements, and clipped tok_47 before lookup, dispatch, save, retry, or PI fallback while keeping Replace "10" with "-5", trailing-whitespace/bracket edits before punctuation, exact Unicode measurements, literal quote content, and valid titles working across Chat and Voice without leaking internal metadata (d300fa7ef..96e4ebb16)', async () => {
       const pad45 = Array.from({ length: 45 }, (_, i) => `p${i + 1}`).join(' ');
       const pad44 = Array.from({ length: 44 }, (_, i) => `p${i + 1}`).join(' ');
       const draftSnapshot = (): WorkspaceSnapshot => ({
@@ -6664,6 +6664,156 @@ describe('windows-app-decision-adapter', () => {
         expect(directHarness.toolCalls).toHaveLength(0);
         expect(directHarness.injectCalls).toHaveLength(0);
         expect(directHarness.sentCommands).toHaveLength(0);
+      }
+
+      // 3h. Incomplete replacements (EOF, ASCII arrow `->`, variation-selector emoji `➡️`) refuse as `ambiguous_quoted_text`
+      //     with zero action/save/lookup/PI fallback while exact quoted measurements (closing-bracket, CJK, NFD) dispatch
+      //     verbatim across Chat and Voice with zero implicit Save and zero internal metadata (0d238c826..96e4ebb16).
+      const incompleteReplaceCases: readonly { readonly label: string; readonly text: string }[] = [
+        { label: 'incomplete-eof', text: 'Replace "10" with "' },
+        { label: 'incomplete-ascii-arrow', text: 'Replace "10"->"-5' },
+        { label: 'incomplete-emoji-arrow', text: 'Replace "10"➡️"-5' },
+      ];
+      for (const tc of incompleteReplaceCases) {
+        for (const source of reflexChannels) {
+          const harness = createTestHarness({ snapshot: draftSnapshot() });
+          let decisionCalls = 0;
+          let capturedBody: ReflexDecisionRequestShape | undefined;
+          const classifier = createJevReflexClassifier(
+            async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+            async (_url, init) => {
+              decisionCalls += 1;
+              const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+              capturedBody = body;
+              return new Response(
+                JSON.stringify(
+                  makeNativeDecisionResponse(body, {
+                    ...(source === 'voice-final' ? { complete_command: noul(0.99) } : {}),
+                    target: choice('windows_command_missing', 0.99),
+                    whole_request: noul(0.99),
+                    win_app_route: choice('control', 0.99),
+                    win_app_control_target: choice('t_1', 0.99),
+                    win_app_control_action: choice('replace', 0.99),
+                    win_app_match_source: choice('owner_span', 0.99),
+                    win_app_match_start: choice('tok_1', 0.99),
+                    win_app_match_end: choice('tok_1', 0.99),
+                    win_app_text_span: choice('token_range', 0.99),
+                    win_app_text_start: choice('tok_1', 0.99),
+                    win_app_text_end: choice('tok_1', 0.99),
+                    win_app_explicit_save: noul(0.05),
+                  }),
+                ),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            },
+          );
+          const action = await windowsTurn.run(harness.origin, () =>
+            runReflexTurn(
+              makeReflexRequest(harness, source),
+              classifier,
+              tc.text,
+              `msg-0d238c826-${tc.label}-${source}`,
+              new AbortController().signal,
+              {
+                source,
+                budgetMs: 5_000,
+                turnEnding: true,
+                turnId: `turn-0d238c826-${tc.label}-${source}`,
+                rawText: tc.text,
+              },
+            ),
+          );
+          expect(decisionCalls, `${tc.label}:${source}`).toBe(1);
+          assertNoInternalOwnerSpanMetadata(capturedBody, `${tc.label}:${source}`);
+          const ownerSpansOut = (
+            capturedBody!.state as { readonly windows_app?: { readonly owner_spans?: { readonly quotes_ambiguous?: boolean } } }
+          ).windows_app?.owner_spans;
+          expect(ownerSpansOut?.quotes_ambiguous, `${tc.label}:${source}:quotes_ambiguous`).toBe(true);
+          expect(action, `${tc.label}:${source}`).toMatchObject({
+            tool: 'windows_command',
+            outcome: 'refused',
+            terminalStatus: 'ambiguous',
+            arguments: expect.objectContaining({ redacted: true, status: 'refused', reason: 'ambiguous_quoted_text' }),
+          });
+          expect(harness.toolCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.injectCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.sentCommands, `${tc.label}:${source}`).toHaveLength(0);
+        }
+      }
+
+      const exactUnicodeMeasurementCases: readonly {
+        readonly label: string;
+        readonly text: string;
+        readonly expectedText: string;
+      }[] = [
+        { label: 'exact-measurement-closing-bracket', text: 'Append "10" (wide)".', expectedText: '10" (wide)' },
+        { label: 'exact-measurement-cjk', text: 'メモに"10"幅"を追加', expectedText: '10"幅' },
+        { label: 'exact-measurement-nfd', text: 'Append "10" cafe\u0301"', expectedText: '10" cafe\u0301' },
+      ];
+      for (const tc of exactUnicodeMeasurementCases) {
+        for (const source of reflexChannels) {
+          const harness = createTestHarness({ snapshot: draftSnapshot() });
+          let decisionCalls = 0;
+          let capturedBody: ReflexDecisionRequestShape | undefined;
+          const classifier = createJevReflexClassifier(
+            async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+            async (_url, init) => {
+              decisionCalls += 1;
+              const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+              capturedBody = body;
+              return new Response(
+                JSON.stringify(
+                  makeNativeDecisionResponse(body, {
+                    ...(source === 'voice-final' ? { complete_command: noul(0.99) } : {}),
+                    target: choice('windows_command_missing', 0.99),
+                    whole_request: noul(0.99),
+                    win_app_route: choice('control', 0.99),
+                    win_app_control_target: choice('t_1', 0.99),
+                    win_app_control_action: choice('append', 0.99),
+                    win_app_text_span: choice('quote_0', 0.99),
+                    win_app_explicit_save: noul(0.05),
+                  }),
+                ),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            },
+          );
+          const action = await windowsTurn.run(harness.origin, () =>
+            runReflexTurn(
+              makeReflexRequest(harness, source),
+              classifier,
+              tc.text,
+              `msg-0d238c826-${tc.label}-${source}`,
+              new AbortController().signal,
+              {
+                source,
+                budgetMs: 5_000,
+                turnEnding: true,
+                turnId: `turn-0d238c826-${tc.label}-${source}`,
+                rawText: tc.text,
+              },
+            ),
+          );
+          expect(decisionCalls, `${tc.label}:${source}`).toBe(1);
+          assertNoInternalOwnerSpanMetadata(capturedBody, `${tc.label}:${source}`);
+          expect(action, `${tc.label}:${source}`).toMatchObject({
+            tool: 'workspace_command',
+            outcome: 'ok',
+          });
+          expect(harness.toolCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.injectCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.sentCommands, `${tc.label}:${source}`).toHaveLength(1);
+          expect(harness.sentCommands[0], `${tc.label}:${source}`).toMatchObject({
+            operation: 'control',
+            ref: 'draft_body',
+            action: 'append',
+            text: tc.expectedText,
+          });
+          expect(
+            harness.sentCommands.some((cmd) => cmd.operation === 'control' && cmd.action === 'save'),
+            `${tc.label}:${source}:no-implicit-save`,
+          ).toBe(false);
+        }
       }
     });
   });

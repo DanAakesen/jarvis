@@ -14,6 +14,7 @@ import {
   buildWindowsAppDecisionAugmentation,
   decodeWindowsAppDecision,
   extractOwnerTextSpans,
+  extractRealSnapshotSelection,
   isSpanSafeUnderQuoteAmbiguity,
   isValidWindowsFreeDurationMinutes,
   isWindowsControlContextV2,
@@ -1924,6 +1925,420 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
     }
   });
 
+  it('requires exactly one non-minimised front:true window with nonblank viewId for snapshot selection and refuses missing selectionWindowViewId on revalidation', () => {
+    const secretSelection = 'CONFIDENTIAL_BG_SELECTION_TOKEN';
+    const secretDraftBody = 'CONFIDENTIAL_DRAFT_BODY_TOKEN';
+
+    const noFrontCases: readonly {
+      readonly label: string;
+      readonly windows: NonNullable<WindowsAppDecisionSnapshot['windows']>;
+    }[] = [
+      {
+        label: 'single visible non-front window with selection (front: false)',
+        windows: [
+          {
+            viewId: 'notes_window_a',
+            title: 'Draft A',
+            front: false,
+            selection: secretSelection,
+            content: secretDraftBody,
+          },
+        ],
+      },
+      {
+        label: 'single visible non-front window with selection (front omitted)',
+        windows: [
+          {
+            viewId: 'notes_window_a',
+            title: 'Draft A',
+            selection: secretSelection,
+            content: secretDraftBody,
+          },
+        ],
+      },
+      {
+        label: 'two visible non-front windows with selection',
+        windows: [
+          { viewId: 'notes_window_a', title: 'Draft A', front: false, selection: secretSelection },
+          { viewId: 'notes_window_b', title: 'Draft B', front: false, selection: `${secretSelection}_2` },
+        ],
+      },
+      {
+        label: 'minimised front window with selection',
+        windows: [
+          {
+            viewId: 'notes_window_a',
+            title: 'Draft A',
+            front: true,
+            state: 'minimised',
+            selection: secretSelection,
+            content: secretDraftBody,
+          },
+        ],
+      },
+      {
+        label: 'front window with empty viewId',
+        windows: [
+          {
+            viewId: '',
+            title: 'Draft A',
+            front: true,
+            selection: secretSelection,
+            content: secretDraftBody,
+          },
+        ],
+      },
+      {
+        label: 'front window with whitespace-only viewId',
+        windows: [
+          {
+            viewId: '   \t ',
+            title: 'Draft A',
+            front: true,
+            selection: secretSelection,
+            content: secretDraftBody,
+          },
+        ],
+      },
+    ];
+
+    for (const tc of noFrontCases) {
+      const snap = makeSnapshot(makeRichV2Context(), tc.windows);
+      expect(extractRealSnapshotSelection(snap), tc.label).toEqual({});
+
+      const aug = buildWindowsAppDecisionAugmentation({
+        text: 'change that to four sets',
+        snapshot: snap,
+      });
+      expect(aug.eligible, tc.label).toBe(true);
+      if (!aug.eligible) continue;
+      expect(aug.snapshotSelection, tc.label).toBeUndefined();
+      expect(aug.selectionWindowViewId, tc.label).toBeUndefined();
+
+      const serialized = JSON.stringify({ statePatch: aug.statePatch, questions: aug.questions });
+      expect(serialized, tc.label).not.toContain(secretSelection);
+      expect(serialized, tc.label).not.toContain(secretDraftBody);
+      expect(serialized, tc.label).not.toContain('Jev');
+      expect(serialized, tc.label).not.toContain('TypeSafe');
+
+      const winState = aug.statePatch[WINDOWS_APP_DECISION_STATE_KEY] as {
+        snapshot_selection: { present: boolean; invalid_reason?: string };
+      };
+      expect(winState.snapshot_selection, tc.label).toEqual({ present: false });
+
+      const decodedMissing = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('missing_selection'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_3'),
+          win_app_text_end: choice('tok_4'),
+        }),
+        { currentSnapshot: snap },
+      );
+      expect(decodedMissing, tc.label).toMatchObject({
+        kind: 'error',
+        code: 'unavailable',
+        reason: 'missing_snapshot_selection',
+        fallbackToPi: false,
+      });
+      if (decodedMissing.kind === 'error') {
+        expect(decodedMissing.message, tc.label).not.toContain(secretSelection);
+      }
+
+      // Even if a forged answer selects snapshot_selection, decoder refuses cleanly
+      const decodedDirect = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('snapshot_selection'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_3'),
+          win_app_text_end: choice('tok_4'),
+        }),
+        { currentSnapshot: snap },
+      );
+      expect(decodedDirect, `${tc.label} direct`).toMatchObject({
+        kind: 'error',
+        fallbackToPi: false,
+      });
+    }
+
+    // Positive: exactly one non-minimised front:true window with nonblank viewId (alongside background & minimised windows)
+    const positiveSnapshot = makeSnapshot(makeRichV2Context(), [
+      {
+        viewId: 'notes_window_min',
+        title: 'Minimised Draft',
+        front: true,
+        state: 'minimised',
+        selection: 'MINIMISED_SELECTION',
+      },
+      {
+        viewId: 'notes_window_bg',
+        title: 'Background Draft',
+        front: false,
+        selection: 'BG_SELECTION',
+      },
+      {
+        viewId: 'notes_window_a',
+        title: 'Front Draft',
+        front: true,
+        selection: secretSelection,
+        content: secretDraftBody,
+      },
+    ]);
+
+    expect(extractRealSnapshotSelection(positiveSnapshot)).toEqual({
+      activeWindowViewId: 'notes_window_a',
+      text: secretSelection,
+    });
+
+    const positiveAug = buildWindowsAppDecisionAugmentation({
+      text: 'change that to four sets',
+      snapshot: positiveSnapshot,
+    });
+    expect(positiveAug.eligible).toBe(true);
+    if (!positiveAug.eligible) return;
+    const positiveSerialized = JSON.stringify({
+      statePatch: positiveAug.statePatch,
+      questions: positiveAug.questions,
+    });
+    expect(positiveSerialized).not.toContain(secretSelection);
+    expect(positiveSerialized).not.toContain(secretDraftBody);
+    expect(positiveSerialized).not.toContain('MINIMISED_SELECTION');
+    expect(positiveSerialized).not.toContain('BG_SELECTION');
+
+    const positivePlan = decodeWindowsAppDecision(
+      positiveAug,
+      baseAnswers({
+        win_app_route: choice('control'),
+        win_app_control_target: choice('t_4'),
+        win_app_control_action: choice('replace'),
+        win_app_match_source: choice('snapshot_selection'),
+        win_app_text_span: choice('token_range'),
+        win_app_text_start: choice('tok_3'),
+        win_app_text_end: choice('tok_4'),
+      }),
+      { currentSnapshot: positiveSnapshot },
+    );
+    expect(positivePlan.kind).toBe('control');
+    if (positivePlan.kind !== 'control') return;
+    expect(positivePlan.selectionMatchRequired).toBe(true);
+    expect(positivePlan.selectionWindowViewId).toBe('notes_window_a');
+    expect(positivePlan.command).toMatchObject({
+      action: 'replace',
+      match: secretSelection,
+      text: 'four sets',
+    });
+    expect(validateWindowsAppPlanAgainstSnapshot(positivePlan, positiveSnapshot)).toBeNull();
+
+    // Forged augmentation carrying snapshotSelection without a nonblank selectionWindowViewId must fail decode
+    const forgedAugWithoutViewId = { ...positiveAug };
+    delete (forgedAugWithoutViewId as { selectionWindowViewId?: string }).selectionWindowViewId;
+    expect(
+      decodeWindowsAppDecision(
+        forgedAugWithoutViewId,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('snapshot_selection'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_3'),
+          win_app_text_end: choice('tok_4'),
+        }),
+      ),
+    ).toMatchObject({
+      kind: 'error',
+      code: 'unavailable',
+      reason: 'missing_snapshot_selection',
+      fallbackToPi: false,
+    });
+
+    // Losing focus with IDENTICAL revision, selection text, and viewId must fail stale
+    const lostFocusSnapshot = makeSnapshot(makeRichV2Context(), [
+      {
+        viewId: 'notes_window_a',
+        title: 'Front Draft',
+        front: false,
+        selection: secretSelection,
+      },
+    ]);
+    expect(validateWindowsAppPlanAgainstSnapshot(positivePlan, lostFocusSnapshot)).toMatchObject({
+      kind: 'error',
+      code: 'stale',
+      reason: 'snapshot_selection_changed',
+      fallbackToPi: false,
+    });
+
+    // Becoming minimised with IDENTICAL revision, selection text, and viewId must fail stale
+    const minimisedSameWindowSnapshot = makeSnapshot(makeRichV2Context(), [
+      {
+        viewId: 'notes_window_a',
+        title: 'Front Draft',
+        front: true,
+        state: 'minimised',
+        selection: secretSelection,
+      },
+    ]);
+    expect(
+      validateWindowsAppPlanAgainstSnapshot(positivePlan, minimisedSameWindowSnapshot),
+    ).toMatchObject({
+      kind: 'error',
+      code: 'stale',
+      reason: 'snapshot_selection_changed',
+      fallbackToPi: false,
+    });
+
+    // Multiple non-minimised front windows on decoder and revalidation must fail cleanly
+    const multiFrontSnapshot = makeSnapshot(makeRichV2Context(), [
+      { viewId: 'notes_window_a', title: 'Draft A', front: true, selection: secretSelection },
+      { viewId: 'notes_window_b', title: 'Draft B', front: true, selection: secretSelection },
+    ]);
+    expect(extractRealSnapshotSelection(multiFrontSnapshot)).toEqual({
+      selectionInvalidReason: 'ambiguous_windows',
+    });
+    const multiFrontAug = buildWindowsAppDecisionAugmentation({
+      text: 'change that to four sets',
+      snapshot: multiFrontSnapshot,
+    });
+    expect(multiFrontAug.eligible).toBe(true);
+    if (multiFrontAug.eligible) {
+      expect(multiFrontAug.snapshotSelection).toBeUndefined();
+      expect(multiFrontAug.selectionWindowViewId).toBeUndefined();
+      expect(multiFrontAug.snapshotSelectionInvalidReason).toBe('ambiguous_windows');
+      const multiFrontDecoded = decodeWindowsAppDecision(
+        multiFrontAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('missing_selection'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_3'),
+          win_app_text_end: choice('tok_4'),
+        }),
+        { currentSnapshot: multiFrontSnapshot },
+      );
+      expect(multiFrontDecoded).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'snapshot_selection_ambiguous',
+        fallbackToPi: false,
+      });
+    }
+    expect(validateWindowsAppPlanAgainstSnapshot(positivePlan, multiFrontSnapshot)).toMatchObject({
+      kind: 'error',
+      code: 'stale',
+      reason: 'snapshot_selection_changed',
+      fallbackToPi: false,
+    });
+
+    // Empty viewId on revalidation must fail stale
+    const emptyIdSnapshot = makeSnapshot(makeRichV2Context(), [
+      { viewId: '', title: 'Draft A', front: true, selection: secretSelection },
+    ]);
+    expect(validateWindowsAppPlanAgainstSnapshot(positivePlan, emptyIdSnapshot)).toMatchObject({
+      kind: 'error',
+      code: 'stale',
+      reason: 'snapshot_selection_changed',
+      fallbackToPi: false,
+    });
+
+    // Missing or blank selectionWindowViewId on a selection-dependent replace plan must be REFUSED
+    const planWithoutViewId = { ...positivePlan };
+    delete (planWithoutViewId as { selectionWindowViewId?: string }).selectionWindowViewId;
+    expect(validateWindowsAppPlanAgainstSnapshot(planWithoutViewId, positiveSnapshot)).toMatchObject({
+      kind: 'error',
+      code: 'refused',
+      reason: 'snapshot_selection_invalid',
+      fallbackToPi: false,
+    });
+    expect(
+      validateWindowsAppPlanAgainstSnapshot(
+        { ...planWithoutViewId, selectionWindowViewId: '   ' },
+        positiveSnapshot,
+      ),
+    ).toMatchObject({
+      kind: 'error',
+      code: 'refused',
+      reason: 'snapshot_selection_invalid',
+      fallbackToPi: false,
+    });
+
+    // Unrelated actions, explicit quoted text edits, and show-data period behavior remain unaffected when no window is front
+    const explicitReplaceAug = buildWindowsAppDecisionAugmentation({
+      text: 'Replace "old line" with "new line"',
+      snapshot: lostFocusSnapshot,
+    });
+    expect(explicitReplaceAug.eligible).toBe(true);
+    if (explicitReplaceAug.eligible) {
+      const explicitReplacePlan = decodeWindowsAppDecision(
+        explicitReplaceAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('quote_0'),
+          win_app_text_span: choice('quote_1'),
+        }),
+        { currentSnapshot: lostFocusSnapshot },
+      );
+      expect(explicitReplacePlan).toMatchObject({
+        kind: 'control',
+        command: { action: 'replace', match: 'old line', text: 'new line' },
+      });
+    }
+
+    const activateAug = buildWindowsAppDecisionAugmentation({
+      text: 'Go back',
+      snapshot: lostFocusSnapshot,
+    });
+    expect(activateAug.eligible).toBe(true);
+    if (activateAug.eligible) {
+      const activatePlan = decodeWindowsAppDecision(
+        activateAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_0'),
+          win_app_control_action: choice('activate'),
+        }),
+        { currentSnapshot: lostFocusSnapshot },
+      );
+      expect(activatePlan).toMatchObject({
+        kind: 'control',
+        command: { ref: 'btn_back', action: 'activate' },
+      });
+    }
+
+    const showDataAug = buildWindowsAppDecisionAugmentation({
+      text: 'How were my steps this week?',
+      snapshot: lostFocusSnapshot,
+    });
+    expect(showDataAug.eligible).toBe(true);
+    if (showDataAug.eligible) {
+      const showDataPlan = decodeWindowsAppDecision(
+        showDataAug,
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('steps'),
+          win_app_data_mode: choice('data'),
+          win_app_data_period: choice('week'),
+        }),
+        { currentSnapshot: lostFocusSnapshot },
+      );
+      expect(showDataPlan).toMatchObject({
+        kind: 'show-data',
+        request: { topic: 'steps', period: 'week', intent: 'data' },
+      });
+    }
+  });
+
   it('reconciles trimmed #2553 base state.text with raw ownerText offsets, enforces 20k cap, and refuses unrelated mismatch', () => {
     const snapshot = makeSnapshot();
     const rawInputs = [
@@ -2685,6 +3100,85 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         expectedMatch: '10',
         expectedText: '明日の12',
       },
+      // Gap 1: EOF, leading payload whitespace, ASCII arrows, variation-selector/keycap/modifier emoji, and fullwidth equivalents
+      {
+        balanced: 'Replace "10" with " 12"',
+        unclosed: 'Replace "10" with "',
+        expectedMatch: '10',
+        expectedText: ' 12',
+      },
+      {
+        balanced: 'Replace "10"–" 12"',
+        unclosed: 'Replace "10"–"',
+        expectedMatch: '10',
+        expectedText: ' 12',
+      },
+      {
+        balanced: 'Replace "10"→" 12"',
+        unclosed: 'Replace "10"→" 12',
+        expectedMatch: '10',
+        expectedText: ' 12',
+      },
+      {
+        balanced: 'Replace "10"–" -5"',
+        unclosed: 'Replace "10"–" -5',
+        expectedMatch: '10',
+        expectedText: ' -5',
+      },
+      {
+        balanced: 'Replace "10":" foo"',
+        unclosed: 'Replace "10":" foo',
+        expectedMatch: '10',
+        expectedText: ' foo',
+      },
+      {
+        balanced: 'Replace "10"," bar"',
+        unclosed: 'Replace "10"," bar',
+        expectedMatch: '10',
+        expectedText: ' bar',
+      },
+      {
+        balanced: 'Replace "10"->"-5"',
+        unclosed: 'Replace "10"->"-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
+      {
+        balanced: 'Replace "10"=>"(a) 12"',
+        unclosed: 'Replace "10"=>"(a) 12',
+        expectedMatch: '10',
+        expectedText: '(a) 12',
+      },
+      {
+        balanced: 'Replace "10"➡️"-5"',
+        unclosed: 'Replace "10"➡️"-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
+      {
+        balanced: 'Replace ＂10＂→＂ -5＂',
+        unclosed: 'Replace ＂10＂→＂ -5',
+        expectedMatch: '10',
+        expectedText: ' -5',
+      },
+      {
+        balanced: 'Replace ＂10＂➡️＂-5＂',
+        unclosed: 'Replace ＂10＂➡️＂-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
+      {
+        balanced: 'Replace "10"1️⃣"-5"',
+        unclosed: 'Replace "10"1️⃣"-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
+      {
+        balanced: 'Replace "10"👍🏽"-5"',
+        unclosed: 'Replace "10"👍🏽"-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
     ];
 
     for (const tc of pairedCases) {
@@ -2707,6 +3201,8 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       const balAug = buildWindowsAppDecisionAugmentation({ text: tc.balanced, snapshot });
       expect(balAug.eligible, tc.balanced).toBe(true);
       if (balAug.eligible) {
+        expect(JSON.stringify(balAug.statePatch), tc.balanced).not.toContain('quoteScanSteps');
+        expect(JSON.stringify(balAug.questions), tc.balanced).not.toContain('quoteScanSteps');
         const balRes = decodeWindowsAppDecision(
           balAug,
           baseAnswers({
@@ -2728,7 +3224,7 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         });
       }
 
-      // Missing 4th quote: MUST NOT fabricate a merged span, MUST refuse both quote and token-range paths without save or PI fallback
+      // Missing 4th quote: MUST NOT fabricate a merged span, MUST refuse quote, token, owner, title, and tail paths without save or PI fallback
       const unSpans = extractOwnerTextSpans(tc.unclosed);
       expect(unSpans.quotedAmbiguous, tc.unclosed).toBe(true);
       expect(unSpans.quoted, tc.unclosed).toEqual([]);
@@ -2736,6 +3232,11 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       const unAug = buildWindowsAppDecisionAugmentation({ text: tc.unclosed, snapshot });
       expect(unAug.eligible, tc.unclosed).toBe(true);
       if (!unAug.eligible) continue;
+      expect(JSON.stringify(unAug.statePatch), tc.unclosed).not.toContain('quoteScanSteps');
+      expect(JSON.stringify(unAug.questions), tc.unclosed).not.toContain('quoteScanSteps');
+
+      const lastTokId = unSpans.tokens[unSpans.tokens.length - 1]?.id ?? 'tok_0';
+      const secondTokId = unSpans.tokens[Math.min(1, unSpans.tokens.length - 1)]?.id ?? 'tok_0';
 
       const replaceTokenRes = decodeWindowsAppDecision(
         unAug,
@@ -2744,18 +3245,39 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
           win_app_control_target: choice('t_4'),
           win_app_control_action: choice('replace'),
           win_app_match_source: choice('owner_span'),
-          win_app_match_start: choice('tok_1'),
-          win_app_match_end: choice('tok_2'),
+          win_app_match_start: choice(secondTokId),
+          win_app_match_end: choice(secondTokId),
           win_app_text_span: choice('token_range'),
-          win_app_text_start: choice('tok_2'),
-          win_app_text_end: choice('tok_3'),
+          win_app_text_start: choice(secondTokId),
+          win_app_text_end: choice(lastTokId),
           win_app_explicit_save: noul(0.05),
         }),
       );
-      expect(replaceTokenRes, `${tc.unclosed} (replace token_range)`).toMatchObject({
+      expect(replaceTokenRes, `${tc.unclosed} (replace owner_span + token_range)`).toMatchObject({
         kind: 'error',
         code: 'ambiguous',
         reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+
+      const replaceWithSaveRes = decodeWindowsAppDecision(
+        unAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('owner_span'),
+          win_app_match_start: choice(secondTokId),
+          win_app_match_end: choice(secondTokId),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice(secondTokId),
+          win_app_text_end: choice(lastTokId),
+          win_app_explicit_save: noul(0.95),
+        }),
+      );
+      expect(replaceWithSaveRes, `${tc.unclosed} (replace + explicit_save never saves or falls back)`).toMatchObject({
+        kind: 'error',
+        terminal: true,
         fallbackToPi: false,
       });
 
@@ -2766,8 +3288,8 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
           win_app_control_target: choice('t_4'),
           win_app_control_action: choice('append'),
           win_app_text_span: choice('token_range'),
-          win_app_text_start: choice('tok_1'),
-          win_app_text_end: choice('tok_3'),
+          win_app_text_start: choice(secondTokId),
+          win_app_text_end: choice(lastTokId),
           win_app_explicit_save: noul(0.05),
         }),
       );
@@ -2776,6 +3298,548 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         code: 'ambiguous',
         reason: 'ambiguous_quoted_text',
         fallbackToPi: false,
+      });
+
+      const noteTitleRes = decodeWindowsAppDecision(
+        unAug,
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('note'),
+          win_app_data_mode: choice('view'),
+          win_app_note_mode: choice('title_span'),
+          win_app_note_title_start: choice(secondTokId),
+          win_app_note_title_end: choice(lastTokId),
+        }),
+      );
+      expect(noteTitleRes, `${tc.unclosed} (note title_span bypass)`).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+
+      const firstTail = unSpans.tails[0];
+      if (firstTail) {
+        const appendTailRes = decodeWindowsAppDecision(
+          unAug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('append'),
+            win_app_text_span: choice(firstTail.id),
+            win_app_explicit_save: noul(0.05),
+          }),
+        );
+        expect(appendTailRes, `${tc.unclosed} (append ${firstTail.id} bypass)`).toMatchObject({
+          kind: 'error',
+          code: 'ambiguous',
+          reason: 'ambiguous_quoted_text',
+          fallbackToPi: false,
+        });
+
+        const noteTailRes = decodeWindowsAppDecision(
+          unAug,
+          baseAnswers({
+            win_app_route: choice('show_data'),
+            win_app_data_topic: choice('note'),
+            win_app_data_mode: choice('view'),
+            win_app_note_mode: choice(firstTail.id),
+          }),
+        );
+        expect(noteTailRes, `${tc.unclosed} (note ${firstTail.id} bypass)`).toMatchObject({
+          kind: 'error',
+          code: 'ambiguous',
+          reason: 'ambiguous_quoted_text',
+          fallbackToPi: false,
+        });
+      }
+    }
+  });
+
+  it('restores genuine CJK, fullwidth, closing-bracket, and NFD quoted measurements while refusing structurally ambiguous trailing whitespace or open brackets after an inch mark', () => {
+    const snapshot = makeSnapshot();
+
+    const validMeasurements: readonly {
+      readonly text: string;
+      readonly expected: string;
+    }[] = [
+      { text: 'メモに"10"幅"を追加', expected: '10"幅' },
+      { text: 'メモに"27"画面"。', expected: '27"画面' },
+      { text: 'Append "10"幅".', expected: '10"幅' },
+      { text: 'メモに＂10＂幅＂を追加', expected: '10＂幅' },
+      { text: 'Append "10" (wide)"', expected: '10" (wide)' },
+      { text: 'Append "10" (wide)".', expected: '10" (wide)' },
+      { text: 'メモに"10"（幅）"を追加', expected: '10"（幅）' },
+      { text: 'Append "10" cafe\u0301"', expected: '10" cafe\u0301' },
+    ];
+
+    for (const tc of validMeasurements) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.text).toBe(false);
+      expect(
+        spans.quoted.map((q) => q.text),
+        tc.text,
+      ).toEqual([tc.expected]);
+      expect(
+        tc.text.slice(spans.quoted[0]!.start, spans.quoted[0]!.end),
+        tc.text,
+      ).toBe(tc.expected);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.text).toBe(true);
+      if (!aug.eligible) continue;
+      const decoded = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('quote_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded, tc.text).toMatchObject({
+        kind: 'control',
+        command: {
+          action: 'append',
+          text: tc.expected,
+        },
+      });
+    }
+
+    const ambiguousAfterInch: readonly string[] = [
+      'Append "10" "',
+      'Append "10" monitor "',
+      'Append "10" ("',
+      'Append "10" (".',
+      'Append "10" ".',
+    ];
+
+    for (const text of ambiguousAfterInch) {
+      const spans = extractOwnerTextSpans(text);
+      expect(spans.quotedAmbiguous, text).toBe(true);
+      expect(spans.quoted, text).toEqual([]);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text, snapshot });
+      expect(aug.eligible, text).toBe(true);
+      if (!aug.eligible) continue;
+      const lastTokId = spans.tokens[spans.tokens.length - 1]?.id ?? 'tok_0';
+      const decoded = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_0'),
+          win_app_text_end: choice(lastTokId),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded, text).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+    }
+  });
+
+  it('prevents block and tail spans from starting inside a paired quoted region under quote ambiguity across delimiters and LF/CRLF while keeping valid complete blocks', () => {
+    const snapshot = makeSnapshot();
+
+    const crossingBlockCases: readonly {
+      readonly label: string;
+      readonly text: string;
+    }[] = [
+      { label: 'single quotes with inner straight quote (LF)', text: 'Append \'old "a\nb\' and "new' },
+      { label: 'single quotes with inner straight quote (CRLF)', text: 'Append \'old "a\r\nb\' and "new' },
+      { label: 'single quotes without inner straight quote (LF)', text: "Append 'old\nb' and \"new" },
+      { label: 'single quotes without inner straight quote (CRLF)', text: "Append 'old\r\nb' and \"new" },
+      { label: 'curly double quotes (LF)', text: 'Append “old "a\nb” and "new' },
+      { label: 'curly double quotes (CRLF)', text: 'Append “old "a\r\nb” and "new' },
+      { label: 'low-9 curly quotes (LF)', text: 'Append „old "a\nb” and "new' },
+      { label: 'guillemets (LF)', text: 'Append «old "a\nb» and "new' },
+      { label: 'CJK corner brackets (LF)', text: 'Append 「old "a\nb」 and "new' },
+      { label: 'CJK corner brackets (CRLF)', text: 'Append 「old "a\r\nb」 and "new' },
+      { label: 'backticks (LF)', text: 'Append `old "a\nb` and "new' },
+      { label: 'balanced straight quote before crossing single quote (LF)', text: 'Append "ok" and \'old\nb\' and "new' },
+    ];
+
+    for (const tc of crossingBlockCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.label).toBe(true);
+      expect(spans.blocks.length, tc.label).toBeGreaterThanOrEqual(1);
+      for (const block of spans.blocks) {
+        expect(isSpanSafeUnderQuoteAmbiguity(spans, block), `${tc.label} (${block.id})`).toBe(false);
+      }
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.label).toBe(true);
+      if (!aug.eligible) continue;
+
+      const decodedAppend = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('block_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decodedAppend, `${tc.label} append block_0`).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+
+      const decodedSave = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('block_0'),
+          win_app_explicit_save: noul(0.95),
+        }),
+      );
+      expect(decodedSave, `${tc.label} append+save`).toMatchObject({
+        kind: 'error',
+        fallbackToPi: false,
+      });
+    }
+
+    const crossingTailCases: readonly {
+      readonly label: string;
+      readonly text: string;
+    }[] = [
+      { label: 'single-quoted colon tail before unclosed straight quote', text: 'Append \'old: "a\' and "new' },
+      { label: 'curly-quoted colon tail before unclosed straight quote', text: 'Append “old: b” and "new' },
+      { label: 'CJK-quoted colon tail before unclosed straight quote', text: 'Append 「old: b」 and "new' },
+    ];
+
+    for (const tc of crossingTailCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.label).toBe(true);
+      expect(spans.tails.length, tc.label).toBeGreaterThanOrEqual(1);
+      expect(isSpanSafeUnderQuoteAmbiguity(spans, spans.tails[0]!), tc.label).toBe(false);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.label).toBe(true);
+      if (!aug.eligible) continue;
+      const decoded = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('tail_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded, `${tc.label} tail_0`).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+    }
+
+    const safeBlockCases: readonly {
+      readonly label: string;
+      readonly text: string;
+      readonly expectedText: string;
+    }[] = [
+      { label: 'clean LF block after plain header', text: 'Append to draft\nUse " for inches', expectedText: 'Use " for inches' },
+      { label: 'clean CRLF block after plain header', text: 'Append to draft\r\nUse " for inches', expectedText: 'Use " for inches' },
+      { label: 'clean LF block after closed single quote', text: 'Append \'header\' to draft\nUse " for inches', expectedText: 'Use " for inches' },
+      { label: 'clean LF block after closed straight quote with inner apostrophe', text: 'Append "say \'hi"\nIt\'s fine\nUse " for inches', expectedText: 'It\'s fine\nUse " for inches' },
+    ];
+
+    for (const tc of safeBlockCases) {
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.label).toBe(true);
+      if (!aug.eligible) continue;
+      const decoded = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('block_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded, tc.label).toMatchObject({
+        kind: 'control',
+        command: {
+          action: 'append',
+          text: tc.expectedText,
+        },
+      });
+    }
+  });
+
+  it('restores ordinary measurement sentences (sentence punctuation, feet/primes, escaped quotes, CJK trailing parentheses) while rejecting paired unclosed forms', () => {
+    const snapshot = makeSnapshot();
+
+    const positiveMeasurementCases: readonly {
+      readonly text: string;
+      readonly expected: readonly string[];
+      readonly rawExpected?: readonly string[];
+      readonly action: 'append' | 'replace';
+    }[] = [
+      { text: 'Append "The screen is 27" wide."', expected: ['The screen is 27" wide.'], action: 'append' },
+      {
+        text: 'Replace "Old 10" screen." with "New 27" screen."',
+        expected: ['Old 10" screen.', 'New 27" screen.'],
+        action: 'replace',
+      },
+      { text: 'Append "Board is 10" x 5\'"', expected: ["Board is 10\" x 5'"], action: 'append' },
+      { text: 'Append "Need 27" screen?"', expected: ['Need 27" screen?'], action: 'append' },
+      {
+        text: 'Append "10" \\"pro\\""',
+        expected: ['10" "pro"'],
+        rawExpected: ['10" \\"pro\\"'],
+        action: 'append',
+      },
+      { text: 'メモに"27"画面。"', expected: ['27"画面。'], action: 'append' },
+      { text: 'メモに"10"幅"（任意）を追加', expected: ['10"幅'], action: 'append' },
+      {
+        text: 'Append "10" \\"pro\\"".',
+        expected: ['10" "pro"'],
+        rawExpected: ['10" \\"pro\\"'],
+        action: 'append',
+      },
+    ];
+
+    for (const tc of positiveMeasurementCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.text).toBe(false);
+      expect(
+        spans.quoted.map((q) => q.text),
+        tc.text,
+      ).toEqual([...tc.expected]);
+      spans.quoted.forEach((q, idx) => {
+        const expectedRaw = tc.rawExpected?.[idx] ?? q.text;
+        expect(tc.text.slice(q.start, q.end), tc.text).toBe(expectedRaw);
+      });
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.text).toBe(true);
+      if (!aug.eligible) continue;
+
+      if (tc.action === 'append') {
+        const decoded = decodeWindowsAppDecision(
+          aug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('append'),
+            win_app_text_span: choice('quote_0'),
+            win_app_explicit_save: noul(0.05),
+          }),
+        );
+        expect(decoded, tc.text).toMatchObject({
+          kind: 'control',
+          command: { action: 'append', text: tc.expected[0] },
+        });
+      } else {
+        const decoded = decodeWindowsAppDecision(
+          aug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('replace'),
+            win_app_match_source: choice('quote_0'),
+            win_app_text_span: choice('quote_1'),
+            win_app_explicit_save: noul(0.05),
+          }),
+        );
+        expect(decoded, tc.text).toMatchObject({
+          kind: 'control',
+          command: { action: 'replace', match: tc.expected[0], text: tc.expected[1] },
+        });
+      }
+    }
+
+    // Paired unclosed negative forms must stay terminal ambiguous with no fabricated spans
+    const negativeMeasurementCases: readonly string[] = [
+      'Replace "Old 10" screen." with "(a)',
+      'Replace "Old 10" screen." with "New 27',
+      'Append "The screen is 27" wide." and "extra',
+      'Append "The screen is 27" "wide.',
+      'Append "Board is 10" x 5\'" and "extra',
+      'Append "Need 27" screen?" and "extra',
+      'Append "10" \\\\"',
+      'Replace "10" with " foo',
+    ];
+
+    for (const text of negativeMeasurementCases) {
+      const spans = extractOwnerTextSpans(text);
+      expect(spans.quotedAmbiguous, text).toBe(true);
+      expect(spans.quoted, text).toEqual([]);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text, snapshot });
+      expect(aug.eligible, text).toBe(true);
+      if (!aug.eligible) continue;
+      const lastTokId = spans.tokens[spans.tokens.length - 1]?.id ?? 'tok_0';
+      const decoded = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('owner_span'),
+          win_app_match_start: choice('tok_0'),
+          win_app_match_end: choice('tok_0'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice(lastTokId),
+          win_app_text_end: choice(lastTokId),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded, text).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+    }
+  });
+
+  it('refuses unclosed non-spacing-script replacements at decoder level when an opener-ambiguous inch span mixes with unquoted operands, while preserving balanced replacements and safe measurement appends', () => {
+    const snapshot = makeSnapshot();
+
+    const unclosedCjkReplaceCases: readonly string[] = [
+      'メモの"10"を"明日の12',
+      'メモの"10"を"明日の 12',
+      '把"10"改成"明天的12',
+      '把"10"改成"明天的 12',
+      'メモに"10"を"(a) 12',
+      'メモの＂10＂を＂明日の12',
+      'メモの＂10＂を＂明日の 12',
+    ];
+
+    for (const text of unclosedCjkReplaceCases) {
+      const aug = buildWindowsAppDecisionAugmentation({ text, snapshot });
+      expect(aug.eligible, text).toBe(true);
+      if (!aug.eligible) continue;
+
+      // Never expose internal quote-resolution metadata in model statePatch or questions
+      const serialized = JSON.stringify({ statePatch: aug.statePatch, questions: aug.questions });
+      expect(serialized, text).not.toContain('hasOpenerAmbiguousInchSpan');
+      expect(serialized, text).not.toContain('nonStraightQuotePairs');
+
+      const lastTokId = aug.ownerSpans?.tokens[aug.ownerSpans.tokens.length - 1]?.id ?? 'tok_0';
+      const combinations: readonly {
+        readonly label: string;
+        readonly overrides: Record<string, unknown>;
+      }[] = [
+        {
+          label: 'quote_0 + token_range',
+          overrides: {
+            win_app_match_source: choice('quote_0'),
+            win_app_text_span: choice('token_range'),
+            win_app_text_start: choice(lastTokId),
+            win_app_text_end: choice(lastTokId),
+          },
+        },
+        {
+          label: 'owner_span + token_range',
+          overrides: {
+            win_app_match_source: choice('owner_span'),
+            win_app_match_start: choice('tok_0'),
+            win_app_match_end: choice('tok_0'),
+            win_app_text_span: choice('token_range'),
+            win_app_text_start: choice(lastTokId),
+            win_app_text_end: choice(lastTokId),
+          },
+        },
+        {
+          label: 'owner_span + quote_0',
+          overrides: {
+            win_app_match_source: choice('owner_span'),
+            win_app_match_start: choice(lastTokId),
+            win_app_match_end: choice(lastTokId),
+            win_app_text_span: choice('quote_0'),
+          },
+        },
+      ];
+
+      for (const combo of combinations) {
+        const decoded = decodeWindowsAppDecision(
+          aug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('replace'),
+            win_app_explicit_save: noul(0.05),
+            ...combo.overrides,
+          }),
+        );
+        expect(decoded, `${text} (${combo.label})`).toMatchObject({
+          kind: 'error',
+          code: 'ambiguous',
+          reason: 'ambiguous_quoted_text',
+          fallbackToPi: false,
+        });
+      }
+    }
+
+    // Balanced CJK measurement replace and selection replace still succeed verbatim
+    const balancedCjkReplace = 'メモの"10"幅"を"27"幅"に置換';
+    const balancedAug = buildWindowsAppDecisionAugmentation({ text: balancedCjkReplace, snapshot });
+    expect(balancedAug.eligible).toBe(true);
+    if (balancedAug.eligible) {
+      const decoded = decodeWindowsAppDecision(
+        balancedAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('quote_0'),
+          win_app_text_span: choice('quote_1'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded).toMatchObject({
+        kind: 'control',
+        command: { action: 'replace', match: '10"幅', text: '27"幅' },
+      });
+    }
+
+    const selectionSnapshot = makeSnapshot(makeRichV2Context(), [
+      {
+        viewId: 'notes_editor',
+        title: 'Draft',
+        front: true,
+        selection: '10"幅',
+      },
+    ]);
+    const selectionCjkReplace = '選択部分を"27"幅"に置換';
+    const selectionAug = buildWindowsAppDecisionAugmentation({
+      text: selectionCjkReplace,
+      snapshot: selectionSnapshot,
+    });
+    expect(selectionAug.eligible).toBe(true);
+    if (selectionAug.eligible) {
+      const decoded = decodeWindowsAppDecision(
+        selectionAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('snapshot_selection'),
+          win_app_text_span: choice('quote_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded).toMatchObject({
+        kind: 'control',
+        command: { action: 'replace', match: '10"幅', text: '27"幅' },
       });
     }
   });
@@ -2827,6 +3891,12 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         expectedStart: 1,
         expectedEnd: 2 + 9_990 * 2,
       },
+      {
+        label: 'combining-mark runs before straight double quotes',
+        text: `➡${'\uFE0F'.repeat(9_990)}"b${'\u0301'.repeat(9_990)}"`,
+        expectedStart: 9_992,
+        expectedEnd: 19_983,
+      },
     ];
 
     for (const tc of repeatedOpenerCases) {
@@ -2836,6 +3906,42 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       expect(spans.quoted.length, tc.label).toBe(1);
       expect(spans.quoted[0]?.start, tc.label).toBe(tc.expectedStart);
       expect(spans.quoted[0]?.end, tc.label).toBe(tc.expectedEnd);
+      expect(spans.quoteScanSteps, tc.label).toBeGreaterThan(0);
+      expect(spans.quoteScanSteps, tc.label).toBeLessThanOrEqual(maxAllowedSteps);
+    }
+
+    // Unmatched and mixed interleaved openers at max length must remain strictly O(n)
+    const unmatchedAndMixedCases: readonly {
+      readonly label: string;
+      readonly text: string;
+      readonly expectedAmbiguous: boolean;
+      readonly expectedCount: number;
+    }[] = [
+      {
+        label: 'unmatched CJK corner openers',
+        text: '「'.repeat(maxLen),
+        expectedAmbiguous: false,
+        expectedCount: 0,
+      },
+      {
+        label: 'unmatched curly double openers',
+        text: '“'.repeat(maxLen),
+        expectedAmbiguous: false,
+        expectedCount: 0,
+      },
+      {
+        label: 'mixed interleaved unmatched and matched openers',
+        text: `${"「“«' ".repeat(3_999)}」”»`,
+        expectedAmbiguous: false,
+        expectedCount: 1,
+      },
+    ];
+
+    for (const tc of unmatchedAndMixedCases) {
+      expect(tc.text.length, tc.label).toBeLessThanOrEqual(maxLen);
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.label).toBe(tc.expectedAmbiguous);
+      expect(spans.quoted.length, tc.label).toBe(tc.expectedCount);
       expect(spans.quoteScanSteps, tc.label).toBeGreaterThan(0);
       expect(spans.quoteScanSteps, tc.label).toBeLessThanOrEqual(maxAllowedSteps);
     }
