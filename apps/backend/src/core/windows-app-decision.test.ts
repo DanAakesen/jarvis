@@ -280,11 +280,12 @@ describe('windows-app-decision v2 budget, opaque selection, gating, and base ded
     for (const r of winState.recent) expect(r.label.length).toBeLessThanOrEqual(WINDOWS_STATE_PREVIEW_MAX_CHARS);
     expect(JSON.stringify(merged)).not.toContain('S'.repeat(100));
 
-    // Zero duplicate base control targets left; base instructions aligned for v2
+    // Zero duplicate base control targets left; base instructions aligned for v2 without question-ID leaks
     const mergedTarget = merged.questions.target as { instructions: string; criteria: Record<string, string> };
     expect(Object.keys(mergedTarget.criteria).filter((k) => k.startsWith('workspace_ctrl_'))).toHaveLength(0);
     expect(Object.keys(mergedTarget.criteria).filter((k) => k.startsWith('workspace_nav_'))).toHaveLength(15);
-    expect(mergedTarget.instructions).toContain('win_app_*');
+    expect(mergedTarget.instructions).toContain('windows_app');
+    expect(mergedTarget.instructions).not.toContain('win_app_');
     const mergedConfirm = merged.questions.needs_confirmation as { instructions: string };
     expect(mergedConfirm.instructions).toContain('Reversible Windows v2 controls');
 
@@ -397,7 +398,7 @@ describe('windows-app-decision v2 budget, opaque selection, gating, and base ded
       augmentDecisionRequest(
         {
           model: 'jev-latest',
-          state: { text: 'Go back' },
+          state: { text: longMidInstruction },
           questions: {
             target: { type: 'choice', instructions: 'Pick target.', criteria: overflowingCriteria },
           },
@@ -411,7 +412,7 @@ describe('windows-app-decision v2 budget, opaque selection, gating, and base ded
       augmentDecisionRequest(
         {
           model: 'jev-latest',
-          state: { text: 'Go back', huge_base_blob: 'Z'.repeat(270_000) },
+          state: { text: longMidInstruction, huge_base_blob: 'Z'.repeat(270_000) },
           questions: {},
         },
         midAug,
@@ -1168,25 +1169,56 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
       baseAnswers({
         win_app_route: choice('show_data'),
         win_app_data_topic: choice('steps'),
-        win_app_data_mode: choice('view'),
+        win_app_data_mode: choice('data'),
         win_app_data_period: choice('none'),
       }),
     );
     expect(stepsDefaultMissing).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'period_not_advertised' });
 
-    // Omitted Sleep period with month-only capability: succeeds, preserves omitted period on wire (no substitution to 'month').
+    // Pure `intent: 'view'` with omitted period on week-only steps is allowed (leaves period omitted, never forces default 'today').
+    const stepsUnqualifiedViewOk = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Open steps', snapshot: monthOnlySleepSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('steps'),
+        win_app_data_mode: choice('view'),
+        win_app_data_period: choice('none'),
+      }),
+    );
+    expect(stepsUnqualifiedViewOk).toMatchObject({
+      kind: 'show-data',
+      request: { topic: 'steps', intent: 'view' },
+    });
+    if (stepsUnqualifiedViewOk.kind === 'show-data') {
+      expect('period' in stepsUnqualifiedViewOk.request).toBe(false);
+      expect(validateWindowsAppPlanAgainstSnapshot(stepsUnqualifiedViewOk, monthOnlySleepSnapshot)).toBeNull();
+    }
+
+    // Explicit unadvertised period ('today') on week-only steps still fails even for pure `intent: 'view'`.
+    const stepsExplicitTodayViewDenied = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Open today steps', snapshot: monthOnlySleepSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('steps'),
+        win_app_data_mode: choice('view'),
+        win_app_data_period: choice('today'),
+      }),
+    );
+    expect(stepsExplicitTodayViewDenied).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'period_not_advertised' });
+
+    // Omitted Sleep period for `intent: 'data'` with month-only capability: succeeds, preserves omitted period on wire (no substitution to 'month').
     const sleepDefaultMonthOnlyOk = decodeWindowsAppDecision(
-      buildWindowsAppDecisionAugmentation({ text: 'Show my sleep', snapshot: monthOnlySleepSnapshot }),
+      buildWindowsAppDecisionAugmentation({ text: 'How did I sleep?', snapshot: monthOnlySleepSnapshot }),
       baseAnswers({
         win_app_route: choice('show_data'),
         win_app_data_topic: choice('sleep'),
-        win_app_data_mode: choice('view'),
+        win_app_data_mode: choice('data'),
         win_app_data_period: choice('none'),
       }),
     );
     expect(sleepDefaultMonthOnlyOk).toMatchObject({
       kind: 'show-data',
-      request: { topic: 'sleep', intent: 'view' },
+      request: { topic: 'sleep', intent: 'data' },
     });
     if (sleepDefaultMonthOnlyOk.kind === 'show-data') {
       expect('period' in sleepDefaultMonthOnlyOk.request).toBe(false);
@@ -1198,9 +1230,21 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
       });
     }
 
-    // Omitted Sleep period with week-only capability: fails (effective default is 'month', no substitution to 'week').
+    // Omitted Sleep period for `intent: 'data'` with week-only capability: fails (effective default is rolling 30-day 'month', no substitution to 'week').
     const sleepDefaultWeekOnlyMissing = decodeWindowsAppDecision(
-      buildWindowsAppDecisionAugmentation({ text: 'Show my sleep', snapshot: weekOnlySleepSnapshot }),
+      buildWindowsAppDecisionAugmentation({ text: 'How did I sleep?', snapshot: weekOnlySleepSnapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('sleep'),
+        win_app_data_mode: choice('data'),
+        win_app_data_period: choice('none'),
+      }),
+    );
+    expect(sleepDefaultWeekOnlyMissing).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'period_not_advertised' });
+
+    // Pure `intent: 'view'` with omitted Sleep period on week-only capability: allowed, leaves period omitted (reconciled with resolver 504b06906).
+    const sleepUnqualifiedViewWeekOnlyOk = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Open sleep', snapshot: weekOnlySleepSnapshot }),
       baseAnswers({
         win_app_route: choice('show_data'),
         win_app_data_topic: choice('sleep'),
@@ -1208,7 +1252,14 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
         win_app_data_period: choice('none'),
       }),
     );
-    expect(sleepDefaultWeekOnlyMissing).toMatchObject({ kind: 'error', code: 'unsupported', reason: 'period_not_advertised' });
+    expect(sleepUnqualifiedViewWeekOnlyOk).toMatchObject({
+      kind: 'show-data',
+      request: { topic: 'sleep', intent: 'view' },
+    });
+    if (sleepUnqualifiedViewWeekOnlyOk.kind === 'show-data') {
+      expect('period' in sleepUnqualifiedViewWeekOnlyOk.request).toBe(false);
+      expect(validateWindowsAppPlanAgainstSnapshot(sleepUnqualifiedViewWeekOnlyOk, weekOnlySleepSnapshot)).toBeNull();
+    }
 
     // Explicit Sleep period 'week' is preserved on week-only capability and rejected on month-only capability (no substitution).
     const sleepExplicitWeekOk = decodeWindowsAppDecision(
@@ -1846,6 +1897,627 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       });
     }
   });
+
+  it('reconciles trimmed #2553 base state.text with raw ownerText offsets, enforces 20k cap, and refuses unrelated mismatch', () => {
+    const snapshot = makeSnapshot();
+    const rawInputs = [
+      '\nAppend to draft:\n\tline one  ',
+      '   \t  Replace "alpha" with "beta"   ',
+      'Append "trailing spaces"   \n',
+    ];
+
+    for (const rawText of rawInputs) {
+      const aug = buildWindowsAppDecisionAugmentation({ text: rawText, snapshot });
+      expect(aug.eligible).toBe(true);
+      if (!aug.eligible) continue;
+
+      // #2553 reflex.ts:414 trims baseRequest.state.text while owner_spans offsets are raw.
+      const mergedFromTrimmed = augmentDecisionRequest(
+        {
+          model: 'jev-latest',
+          state: { text: rawText.trim(), situation: 'Direct chat message.' } as Record<string, unknown>,
+          questions: {},
+        },
+        aug,
+      );
+      expect(mergedFromTrimmed.state.text).toBe(rawText);
+
+      // Raw-equal and omitted baseRequest.state.text also emit exact raw ownerText once.
+      const mergedFromRaw = augmentDecisionRequest(
+        {
+          model: 'jev-latest',
+          state: { text: rawText, situation: 'Direct chat message.' } as Record<string, unknown>,
+          questions: {},
+        },
+        aug,
+      );
+      expect(mergedFromRaw.state.text).toBe(rawText);
+
+      const mergedFromOmitted = augmentDecisionRequest(
+        {
+          model: 'jev-latest',
+          state: { situation: 'Direct chat message.' } as Record<string, unknown>,
+          questions: {},
+        },
+        aug,
+      );
+      expect(mergedFromOmitted.state.text).toBe(rawText);
+
+      // Every span and token offset in state.windows_app matches merged.state.text verbatim.
+      const winState = mergedFromTrimmed.state[WINDOWS_APP_DECISION_STATE_KEY] as {
+        owner_spans: {
+          spans: Array<{ start: number; end: number; preview: string }>;
+          tokens: Array<{ start: number; end: number; text: string }>;
+        };
+      };
+      for (const tok of winState.owner_spans.tokens) {
+        expect(rawText.slice(tok.start, tok.end)).toBe(tok.text);
+      }
+      for (const span of winState.owner_spans.spans) {
+        expect(rawText.slice(span.start, span.end)).toBe(span.preview);
+      }
+
+      // Unrelated or non-string baseRequest.state.text is explicitly refused.
+      expect(() =>
+        augmentDecisionRequest({ model: 'jev-latest', state: { text: 'completely different message' }, questions: {} }, aug),
+      ).toThrow(/does not match/i);
+      expect(() =>
+        augmentDecisionRequest({ model: 'jev-latest', state: { text: 42 }, questions: {} }, aug),
+      ).toThrow(/must be a string/i);
+    }
+
+    // 20,000 char boundary: exact 20,000 accepted, 20,001 rejected cleanly both in build and augment.
+    const exactCap = ` ${'x'.repeat(19_998)} `;
+    expect(exactCap.length).toBe(20_000);
+    const capAug = buildWindowsAppDecisionAugmentation({ text: exactCap, snapshot });
+    expect(capAug.eligible).toBe(true);
+    if (capAug.eligible) {
+      const mergedCap = augmentDecisionRequest(
+        { model: 'jev-latest', state: { text: exactCap.trim() }, questions: {} },
+        capAug,
+      );
+      expect(mergedCap.state.text).toBe(exactCap);
+      expect(() =>
+        augmentDecisionRequest({ model: 'jev-latest', state: { text: 'y'.repeat(20_001) }, questions: {} }, capAug),
+      ).toThrow(WindowsAppDecisionBudgetError);
+    }
+    const overCapAug = buildWindowsAppDecisionAugmentation({ text: 'x'.repeat(20_001), snapshot });
+    expect(overCapAug.eligible).toBe(false);
+    if (!overCapAug.eligible) {
+      expect(overCapAug.ineligibleReason).toBe('input_too_long');
+    }
+  });
+
+  it('separates clear ordinary noncommands and PI analysis from command certainty while keeping ties and uncertain negatives terminal', () => {
+    const snapshot = makeSnapshot();
+    const aug = buildWindowsAppDecisionAugmentation({
+      text: 'How are you doing today?',
+      snapshot,
+    });
+    expect(aug.eligible).toBe(true);
+    if (!aug.eligible) return;
+
+    // Strong ordinary noncommand (0.85 vs 0.08) passes cleanly to regular chat (not terminally refused).
+    const clearChatWithMap = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('noncommand', 0.85, {
+          noncommand: 0.85,
+          show_data: 0.08,
+          control: 0.04,
+          ambiguous_app_command: 0.02,
+          unsupported_app_command: 0.01,
+        }),
+        win_app_pi_analysis: noul(0.05),
+      }),
+    );
+    expect(clearChatWithMap).toEqual({ kind: 'noncommand', reason: 'not_app_command' });
+
+    // Strong ordinary noncommand without map (0.85) also passes cleanly.
+    const clearChatNoMap = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('noncommand', 0.85),
+        win_app_pi_analysis: noul(0.05),
+      }),
+    );
+    expect(clearChatNoMap).toEqual({ kind: 'noncommand', reason: 'not_app_command' });
+
+    // Genuine PI analysis (0.85 vs 0.08 + pi_analysis >= 0.70) routes to pi_analysis.
+    const genuineAnalysis = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('noncommand', 0.85, {
+          noncommand: 0.85,
+          show_data: 0.08,
+          control: 0.03,
+          ambiguous_app_command: 0.02,
+          unsupported_app_command: 0.02,
+        }),
+        win_app_pi_analysis: noul(0.88),
+        win_app_data_topic: choice('sleep', 0.94),
+      }),
+    );
+    expect(genuineAnalysis).toEqual({
+      kind: 'pi_analysis',
+      reason: 'analysis_beyond_app_data',
+      relatedTopic: 'sleep',
+    });
+
+    // 0.52 / 0.48 tie stays terminal ambiguous_choice_margin (never falls back to PI).
+    const tieRoute = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('noncommand', 0.52, { noncommand: 0.52, control: 0.48 }),
+        win_app_pi_analysis: noul(0.95),
+      }),
+    );
+    expect(tieRoute).toMatchObject({
+      kind: 'error',
+      code: 'ambiguous',
+      reason: 'ambiguous_choice_margin',
+      terminal: true,
+      fallbackToPi: false,
+    });
+
+    // Uncertain 0.61 without probability map stays terminal (never falls back to PI).
+    const uncertainNoMap = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('noncommand', 0.61),
+        win_app_pi_analysis: noul(0.95),
+      }),
+    );
+    expect(uncertainNoMap).toMatchObject({
+      kind: 'error',
+      code: 'ambiguous',
+      reason: 'low_route_confidence',
+      terminal: true,
+      fallbackToPi: false,
+    });
+
+    // Ambiguous negative with material competing app-command probability (0.76 vs 0.24) stays terminal.
+    const ambiguousNegative = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('noncommand', 0.76, { noncommand: 0.76, control: 0.24 }),
+        win_app_pi_analysis: noul(0.9),
+      }),
+    );
+    expect(ambiguousNegative).toMatchObject({
+      kind: 'error',
+      code: 'ambiguous',
+      reason: 'ambiguous_choice_margin',
+      terminal: true,
+      fallbackToPi: false,
+    });
+
+    // Command routes still require strict >= 0.90 certainty (0.88 control/show_data stays terminal, no PI fallback).
+    for (const cmdRoute of ['control', 'show_data', 'unsupported_app_command'] as const) {
+      const subThresholdCmd = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice(cmdRoute, 0.88, { [cmdRoute]: 0.88, noncommand: 0.12 }),
+          win_app_pi_analysis: noul(0.95),
+        }),
+      );
+      expect(subThresholdCmd).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'low_route_confidence',
+        terminal: true,
+        fallbackToPi: false,
+      });
+    }
+  });
+
+  it('scans straight quotes adjacent to CJK, dashes, punctuation, and embedded inch markers without partial or merged spans', () => {
+    const cases: Array<{ readonly text: string; readonly expectedQuotes: readonly string[] }> = [
+      { text: 'Append "明日の予定"を追加', expectedQuotes: ['明日の予定'] },
+      { text: 'メモに"明日の予定"を追加', expectedQuotes: ['明日の予定'] },
+      { text: 'Replace "foo"–"bar"', expectedQuotes: ['foo', 'bar'] },
+      { text: 'Replace "foo"—"bar"', expectedQuotes: ['foo', 'bar'] },
+      { text: 'Replace "foo"→"bar"', expectedQuotes: ['foo', 'bar'] },
+      { text: 'Append "a 10" monitor"', expectedQuotes: ['a 10" monitor'] },
+      { text: 'Replace "a 10" monitor" with "a 12" screen"', expectedQuotes: ['a 10" monitor', 'a 12" screen'] },
+      { text: 'Replace "a 10" monitor"–"a 12" monitor"', expectedQuotes: ['a 10" monitor', 'a 12" monitor'] },
+      { text: 'Append "a 10" x 12" frame"', expectedQuotes: ['a 10" x 12" frame'] },
+      { text: 'Append "a 10" (wide)"', expectedQuotes: ['a 10" (wide)'] },
+      { text: 'Replace "10" with "12"', expectedQuotes: ['10', '12'] },
+      { text: 'Replace "10"–"12"', expectedQuotes: ['10', '12'] },
+      { text: 'The screen is 10" wide, replace "old" with "new"', expectedQuotes: ['old', 'new'] },
+      { text: "Replace 'foo'–'bar' in Dan's draft", expectedQuotes: ['foo', 'bar'] },
+    ];
+
+    for (const tc of cases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quoted.map((q) => q.text), tc.text).toEqual(tc.expectedQuotes);
+    }
+  });
+
+  it('aligns actual #2553 reflex base questions (terminal choices, whole_request, needs_confirmation) with self-contained parallel wording', () => {
+    const snapshot = makeSnapshot();
+    const aug = buildWindowsAppDecisionAugmentation({
+      text: 'Append "check list" to draft',
+      snapshot,
+    });
+    expect(aug.eligible).toBe(true);
+    if (!aug.eligible) return;
+
+    const baseTargetInstructions =
+      'Choose the exact advertised action that satisfies the message, a Windows terminal choice when it asks for a Windows app action that is missing, ambiguous, or unsupported, or main_agent for anything else.';
+    const baseWholeRequestInstructions =
+      'Does the single chosen fast-path action satisfy the whole user message, with no second action or extra request left over?';
+    const baseConfirmInstructions = 'Would executing this action require user confirmation first?';
+
+    const reflexBaseRequest = {
+      model: 'jev-latest',
+      state: { text: 'Append "check list" to draft', situation: 'Direct message.' },
+      questions: {
+        addressed: { type: 'noul', instructions: 'Is this addressed to Jarvis?' },
+        intent: { type: 'choice', instructions: 'Classify intent.', criteria: { command: 'Command.', chat: 'Chat.' } },
+        target: {
+          type: 'choice',
+          instructions: baseTargetInstructions,
+          criteria: {
+            main_agent: 'Not a single advertised fast-path action, or better handled by the main assistant.',
+            windows_command_missing:
+              'The message asks for a Windows app command, but the required target, panel, destination, URL, or query is missing.',
+            windows_command_ambiguous:
+              'The message asks for a Windows app command, but more than one advertised Windows target could match.',
+            windows_command_unsupported:
+              'The message asks for a Windows app command that cannot be expressed with the advertised Windows commands.',
+            workspace_0: 'Navigate to Today with arguments {"operation":"navigate","destination":"today"}',
+            workspace_1: 'Browse URL with arguments {"operation":"browse-url","url":"https://example.com"}',
+            workspace_2: 'Activate back with arguments {"operation":"control","ref":"btn_back","action":"activate"}',
+            workspace_3: 'Show steps with arguments {"operation":"show-data","topic":"steps"}',
+          },
+        },
+        whole_request: { type: 'noul', instructions: baseWholeRequestInstructions },
+        needs_confirmation: { type: 'noul', instructions: baseConfirmInstructions },
+      },
+    };
+
+    const merged = augmentDecisionRequest(reflexBaseRequest, aug);
+    const targetQ = merged.questions.target as { instructions: string; criteria: Record<string, string> };
+    const wholeQ = merged.questions.whole_request as { instructions: string };
+    const confirmQ = merged.questions.needs_confirmation as { instructions: string };
+
+    // Base instructions preserved verbatim and extended cleanly
+    expect(targetQ.instructions.startsWith(baseTargetInstructions)).toBe(true);
+    expect(wholeQ.instructions.startsWith(baseWholeRequestInstructions)).toBe(true);
+    expect(confirmQ.instructions.startsWith(baseConfirmInstructions)).toBe(true);
+
+    // Stripped v2 control & show-data criteria; kept remaining navigation/browser commands
+    expect(targetQ.criteria.workspace_0).toBeDefined();
+    expect(targetQ.criteria.workspace_1).toBeDefined();
+    expect(targetQ.criteria.workspace_2).toBeUndefined();
+    expect(targetQ.criteria.workspace_3).toBeUndefined();
+
+    // Base terminal choices scoped to remaining window/panel/navigation/browser commands and exclude windows_app v2 actions
+    for (const termKey of ['windows_command_missing', 'windows_command_ambiguous', 'windows_command_unsupported'] as const) {
+      expect(targetQ.criteria[termKey]).toContain('window, panel, navigation, and internal-browser commands');
+      expect(targetQ.criteria[termKey]).toContain('windows_app');
+      expect(targetQ.criteria[termKey]).toContain('main_agent');
+    }
+
+    // whole_request acknowledges single v2 commands in windows_app
+    expect(wholeQ.instructions).toContain('windows_app');
+
+    // Parallel questions are self-contained from shared state: ZERO `win_app_*` question-ID references in any prompt text.
+    for (const [qKey, qVal] of Object.entries(merged.questions)) {
+      const qObj = qVal as { instructions?: string; criteria?: Record<string, string> };
+      expect(qObj.instructions ?? '', `instructions for ${qKey}`).not.toContain('win_app_');
+      if (qObj.criteria) {
+        for (const [cKey, cDesc] of Object.entries(qObj.criteria)) {
+          expect(cDesc, `criterion ${qKey}.${cKey}`).not.toContain('win_app_');
+        }
+      }
+    }
+  });
+
+  it('supports complete deliberate tok_47 selection before separate prose while rejecting clipped boundaries and attached currency/emoji', () => {
+    const snapshot = makeSnapshot();
+    const pad45 = Array.from({ length: 45 }, (_, i) => `p${i + 1}`).join(' ');
+
+    // 1. Deliberate complete selection ending at tok_47 followed by sentence break + separate prose -> SUCCEEDS.
+    const sentenceBreakText = `Append ${pad45} final_a final_b. Also please check my reminders tomorrow morning`;
+    const sentenceSpans = extractOwnerTextSpans(sentenceBreakText);
+    expect(sentenceSpans.tokensTruncated).toBe(true);
+    expect(sentenceSpans.tokens[47]?.text).toBe('final_b');
+    const sentenceAug = buildWindowsAppDecisionAugmentation({ text: sentenceBreakText, snapshot });
+    const sentencePlan = decodeWindowsAppDecision(
+      sentenceAug,
+      baseAnswers({
+        win_app_route: choice('control'),
+        win_app_control_target: choice('t_4'),
+        win_app_control_action: choice('append'),
+        win_app_text_span: choice('token_range'),
+        win_app_text_start: choice('tok_46'),
+        win_app_text_end: choice('tok_47'),
+      }),
+    );
+    expect(sentencePlan).toMatchObject({
+      kind: 'control',
+      command: { action: 'append', text: 'final_a final_b' },
+    });
+
+    // 2. Deliberate complete selection ending at tok_47 followed by newline + separate prose -> SUCCEEDS.
+    const newlineBreakText = `Append ${pad45} final_a final_b\nAlso check my calendar later`;
+    const newlineSpans = extractOwnerTextSpans(newlineBreakText);
+    expect(newlineSpans.tokensTruncated).toBe(true);
+    expect(newlineSpans.tokens[47]?.text).toBe('final_b');
+    const newlineAug = buildWindowsAppDecisionAugmentation({ text: newlineBreakText, snapshot });
+    const newlinePlan = decodeWindowsAppDecision(
+      newlineAug,
+      baseAnswers({
+        win_app_route: choice('control'),
+        win_app_control_target: choice('t_4'),
+        win_app_control_action: choice('append'),
+        win_app_text_span: choice('token_range'),
+        win_app_text_start: choice('tok_46'),
+        win_app_text_end: choice('tok_47'),
+      }),
+    );
+    expect(newlinePlan).toMatchObject({
+      kind: 'control',
+      command: { action: 'append', text: 'final_a final_b' },
+    });
+
+    // 3. Clipped or ambiguous boundaries at tok_47 (including trailing/attached €, emoji, continuing word, unclosed paren, comma) -> REJECTED.
+    const clippedCases = [
+      `Append ${pad45} total 50 €`,
+      `Append ${pad45} total 50. €`,
+      `Append ${pad45} status done 🎯`,
+      `Append ${pad45} status done! 🎯`,
+      `Append ${pad45} final_a final_b word48 word49`,
+      `Append ${pad45} (10 min)`,
+      `Append ${pad45} value 10.5 kg`,
+      `Append ${pad45} status done... maybe`,
+      `Append ${pad45} apples, pears, bananas`,
+      `Append ${pad45} price (50) €`,
+    ];
+    for (const clippedText of clippedCases) {
+      const spans = extractOwnerTextSpans(clippedText);
+      expect(spans.tokensTruncated, clippedText).toBe(true);
+      const clippedAug = buildWindowsAppDecisionAugmentation({ text: clippedText, snapshot });
+      const err = decodeWindowsAppDecision(
+        clippedAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_45'),
+          win_app_text_end: choice('tok_47'),
+        }),
+      );
+      expect(err, clippedText).toMatchObject({
+        kind: 'error',
+        code: 'unsupported',
+        reason: 'text_span_exceeds_bound',
+      });
+    }
+  });
+
+  it('uses workspaceWireCommandProblems for internal wire validation without model-surface leakage', () => {
+    // Extended v2 control missing relativeRef reports exact wire path `relativeRef` (not model-surface action rejection).
+    const badMove = validateWindowsControlCommandPlan({
+      operation: 'control',
+      revision: 'rev_001',
+      ref: 'widget_steps',
+      action: 'move-before',
+    });
+    expect(badMove).toEqual({ ok: false, reason: 'invalid_control_command:relativeRef' });
+
+    // Server-only show-data with bad availability reports exact wire path (not `operation` model rejection) and no raw value leak.
+    const badShowData = validateWindowsShowDataCommand({
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'today',
+      filter: 'free',
+      availability: {
+        timeZone: 'Europe/Copenhagen',
+        start: '2026-04-19T22:00:00.000Z',
+        end: '2026-04-20T22:00:00.000Z',
+        minimumMinutes: 45,
+        slots: 'SECRET_RAW_PAYLOAD',
+      },
+    });
+    expect(badShowData.ok).toBe(false);
+    if (!badShowData.ok) {
+      expect(badShowData.reason).toBe('invalid_show_data_command:availability.slots');
+      expect(badShowData.reason).not.toContain('SECRET_RAW_PAYLOAD');
+    }
+
+    // Valid server-only show-data wire command passes cleanly against d80a105ce workspaceWireCommandProblems.
+    const goodShowData = validateWindowsShowDataCommand({
+      operation: 'show-data',
+      topic: 'calendar',
+      period: 'today',
+      filter: 'free',
+      availability: {
+        timeZone: 'Europe/Copenhagen',
+        start: '2026-04-19T22:00:00.000Z',
+        end: '2026-04-20T22:00:00.000Z',
+        minimumMinutes: 45,
+        slots: [{ start: '2026-04-20T08:00:00.000Z', end: '2026-04-20T09:00:00.000Z' }],
+      },
+    });
+    expect(goodShowData).toEqual({ ok: true });
+  });
+
+  it('prevents low-certainty neutral choices from dropping unsupported note periods or non-free calendar durations while preserving yesterday mode and irrelevant modifiers', () => {
+    const snapshot = makeSnapshot();
+
+    // 1. Note-title request with low-certainty neutral `win_app_data_period: none (0.51)` MUST fail (cannot drop unsupported note period).
+    const noteTitleAug = buildWindowsAppDecisionAugmentation({
+      text: 'Open note "Standup" for this week',
+      snapshot,
+    });
+    const lowCertNotePeriod = decodeWindowsAppDecision(
+      noteTitleAug,
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('note'),
+        win_app_data_mode: choice('view'),
+        win_app_note_mode: choice('quote_0'),
+        win_app_data_period: choice('none', 0.51),
+      }),
+    );
+    expect(lowCertNotePeriod).toMatchObject({ kind: 'error', code: 'ambiguous', reason: 'low_choice_confidence' });
+
+    // 2. Yesterday note preserves yesterday mode when `none` and `other_period` split >= 0.90 combined probability,
+    //    but rejects competing supported period (`week`) or mapless low confidence (0.51).
+    const yesterdayAug = buildWindowsAppDecisionAugmentation({ text: "Open yesterday's note", snapshot });
+    const yesterdaySplitOk = decodeWindowsAppDecision(
+      yesterdayAug,
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('note'),
+        win_app_data_mode: choice('view'),
+        win_app_note_mode: choice('yesterday'),
+        win_app_data_period: choice('none', 0.55, { none: 0.55, other_period: 0.43, week: 0.02 }),
+        // Irrelevant modifiers on note (muscle, scope, duration) still tolerated when neutral
+        win_app_training_muscle: choice('none', 0.52),
+        win_app_free_duration_state: choice('unspecified', 0.52),
+      }),
+    );
+    expect(yesterdaySplitOk).toMatchObject({
+      kind: 'show-data',
+      request: { topic: 'note', period: 'yesterday', intent: 'view' },
+    });
+
+    const yesterdayCompetingWeek = decodeWindowsAppDecision(
+      yesterdayAug,
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('note'),
+        win_app_data_mode: choice('view'),
+        win_app_note_mode: choice('yesterday'),
+        win_app_data_period: choice('none', 0.55, { none: 0.55, week: 0.45 }),
+      }),
+    );
+    expect(yesterdayCompetingWeek).toMatchObject({ kind: 'error', code: 'ambiguous' });
+
+    const yesterdayMaplessLow = decodeWindowsAppDecision(
+      yesterdayAug,
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('note'),
+        win_app_data_mode: choice('view'),
+        win_app_note_mode: choice('yesterday'),
+        win_app_data_period: choice('none', 0.51),
+      }),
+    );
+    expect(yesterdayMaplessLow).toMatchObject({ kind: 'error', code: 'ambiguous', reason: 'low_choice_confidence' });
+
+    // 3. Non-free calendar request with low-certainty neutral `win_app_free_duration_state: unspecified (0.51)` MUST fail
+    //    so unsupported durations on non-free calendar views cannot be silently dropped.
+    const calNonFreeAug = buildWindowsAppDecisionAugmentation({
+      text: 'Show my calendar today for 45 minutes',
+      snapshot,
+    });
+    const lowCertCalDuration = decodeWindowsAppDecision(
+      calNonFreeAug,
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('view'),
+        win_app_data_period: choice('today'),
+        win_app_data_filter: choice('none'),
+        win_app_free_duration_state: choice('unspecified', 0.51),
+      }),
+    );
+    expect(lowCertCalDuration).toMatchObject({ kind: 'error', code: 'ambiguous', reason: 'low_choice_confidence' });
+
+    // 4. Irrelevant modifiers on non-calendar/non-training/non-tasks topics remain cleanly ignored when neutral.
+    const stepsAug = buildWindowsAppDecisionAugmentation({ text: 'Show my steps this week', snapshot });
+    const stepsWithIrrelevantLow = decodeWindowsAppDecision(
+      stepsAug,
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('steps'),
+        win_app_data_mode: choice('view'),
+        win_app_data_period: choice('week'),
+        win_app_data_scope: choice('none', 0.51),
+        win_app_training_muscle: choice('none', 0.51),
+        win_app_free_duration_state: choice('unspecified', 0.51),
+      }),
+    );
+    expect(stepsWithIrrelevantLow).toMatchObject({
+      kind: 'show-data',
+      request: { topic: 'steps', period: 'week', intent: 'view' },
+    });
+  });
+
+  it('reserves whole multiline payload and key individual lines on 10+ line messages without tail starvation and preserves exact whitespace', () => {
+    const snapshot = makeSnapshot();
+    const lines = [
+      'Append to draft:',
+      '\tline 1 indented',
+      '  line 2 spaced',
+      '\tline 3',
+      '\tline 4',
+      '\tline 5',
+      '\tline 6',
+      '\tline 7',
+      '\tline 8',
+      '\tline 9 final',
+    ];
+    const multilineText = lines.join('\r\n');
+    const spans = extractOwnerTextSpans(multilineText);
+
+    expect(spans.blocks).toHaveLength(8);
+    expect(spans.blocksTruncated).toBe(true);
+
+    const blockTexts = spans.blocks.map((b) => b.text);
+    // Whole multiline payload preserved verbatim with exact CRLF & tabs
+    expect(blockTexts).toContain(lines.slice(1).join('\r\n'));
+    // Key individual lines are NOT starved by 8 multiline tails
+    expect(blockTexts).toContain('\tline 1 indented');
+    expect(blockTexts).toContain('  line 2 spaced');
+    expect(blockTexts).toContain('\tline 9 final');
+    expect(blockTexts).toContain('Append to draft:');
+
+    // Unselectable middle line fails explicitly via `exceeds_span_bound` rather than silently clipping.
+    const aug = buildWindowsAppDecisionAugmentation({ text: multilineText, snapshot });
+    expect(aug.eligible).toBe(true);
+    if (!aug.eligible) return;
+    expect(aug.limits.ownerBlocksTruncated).toBe(true);
+
+    const explicitOverflow = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('control'),
+        win_app_control_target: choice('t_4'),
+        win_app_control_action: choice('append'),
+        win_app_text_span: choice('exceeds_span_bound'),
+      }),
+    );
+    expect(explicitOverflow).toMatchObject({
+      kind: 'error',
+      code: 'unsupported',
+      reason: 'text_span_exceeds_bound',
+    });
+
+    // Selecting the reserved whole payload block preserves exact `\t` and `\r\n` verbatim.
+    const wholeBlockId = spans.blocks.find((b) => b.text === lines.slice(1).join('\r\n'))?.id;
+    expect(wholeBlockId).toBeDefined();
+    const exactWholePlan = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('control'),
+        win_app_control_target: choice('t_4'),
+        win_app_control_action: choice('append'),
+        win_app_text_span: choice(wholeBlockId!),
+      }),
+    );
+    expect(exactWholePlan).toMatchObject({
+      kind: 'control',
+      command: { action: 'append', text: lines.slice(1).join('\r\n') },
+    });
+  });
 });
 
 describe('windows-app-decision controls, toggles, contextual follow-ups, calendar free, and negative guards', () => {
@@ -2265,7 +2937,9 @@ describe('windows-app-decision restored 37ee4e2e9 coverage & post-lookup show-da
     ).toBe('invalid_v2');
 
     // 3. Omitted showData capability (hidden steps tile) -> terminal unsupported
-    const noShowDataSnapshot = makeSnapshot(makeRichV2Context({ showData: undefined }));
+    const { showData: _omittedShowData, ...contextWithoutShowData } = makeRichV2Context();
+    void _omittedShowData;
+    const noShowDataSnapshot = makeSnapshot(contextWithoutShowData);
     expect(
       decodeWindowsAppDecision(
         buildWindowsAppDecisionAugmentation({ text: 'Show steps today', snapshot: noShowDataSnapshot }),

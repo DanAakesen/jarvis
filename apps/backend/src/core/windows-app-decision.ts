@@ -59,6 +59,10 @@ export const WINDOWS_APP_DEFAULT_SINGLE_ACTION_THRESHOLD = 0.5;
 export const WINDOWS_APP_DEFAULT_EXPLICIT_SAVE_THRESHOLD = 0.9;
 export const WINDOWS_APP_DEFAULT_PI_ANALYSIS_THRESHOLD = 0.7;
 export const WINDOWS_APP_DEFAULT_AMBIGUITY_MARGIN = 0.15;
+export const WINDOWS_APP_DEFAULT_NONCOMMAND_CONFIDENCE = 0.75;
+export const WINDOWS_APP_DEFAULT_NONCOMMAND_MARGIN = 0.25;
+export const WINDOWS_APP_DEFAULT_NONCOMMAND_MAX_COMPETING = 0.2;
+export const WINDOWS_APP_DEFAULT_NONCOMMAND_NO_MAP_CONFIDENCE = 0.8;
 
 export interface DecisionNoulQuestion {
   readonly type: 'noul';
@@ -99,6 +103,9 @@ export interface WindowsAppDecisionThresholds {
   readonly completeCommand?: number;
   readonly choiceConfidence?: number;
   readonly ambiguityMargin?: number;
+  readonly noncommandConfidence?: number;
+  readonly noncommandMargin?: number;
+  readonly noncommandMaxCompeting?: number;
   readonly confirmation?: number;
   readonly singleAction?: number;
   readonly explicitSave?: number;
@@ -523,11 +530,60 @@ function resolveThresholds(overrides?: WindowsAppDecisionThresholds): Required<W
     completeCommand: overrides?.completeCommand ?? reflexCompleteCommandThreshold,
     choiceConfidence: overrides?.choiceConfidence ?? jevChoiceConfidenceThreshold,
     ambiguityMargin: overrides?.ambiguityMargin ?? WINDOWS_APP_DEFAULT_AMBIGUITY_MARGIN,
+    noncommandConfidence: overrides?.noncommandConfidence ?? WINDOWS_APP_DEFAULT_NONCOMMAND_CONFIDENCE,
+    noncommandMargin: overrides?.noncommandMargin ?? WINDOWS_APP_DEFAULT_NONCOMMAND_MARGIN,
+    noncommandMaxCompeting: overrides?.noncommandMaxCompeting ?? WINDOWS_APP_DEFAULT_NONCOMMAND_MAX_COMPETING,
     confirmation: overrides?.confirmation ?? reflexConfirmationThreshold,
     singleAction: overrides?.singleAction ?? WINDOWS_APP_DEFAULT_SINGLE_ACTION_THRESHOLD,
     explicitSave: overrides?.explicitSave ?? WINDOWS_APP_DEFAULT_EXPLICIT_SAVE_THRESHOLD,
     piAnalysis: overrides?.piAnalysis ?? WINDOWS_APP_DEFAULT_PI_ANALYSIS_THRESHOLD,
   };
+}
+
+function checkNonCommandRouteCertainty(
+  choice: ParsedChoiceAnswer,
+  thresholds: Required<WindowsAppDecisionThresholds>,
+): WindowsAppDecisionError | null {
+  const effectiveMinConfidence = Math.min(thresholds.noncommandConfidence, thresholds.choiceConfidence);
+  if (choice.probabilities) {
+    const chosenProb = choice.probabilities[choice.choice] ?? choice.confidence;
+    let maxCompetingProb = 0;
+    for (const [opt, prob] of Object.entries(choice.probabilities)) {
+      if (opt !== choice.choice && prob > maxCompetingProb) {
+        maxCompetingProb = prob;
+      }
+    }
+    if (
+      chosenProb - maxCompetingProb < thresholds.noncommandMargin ||
+      maxCompetingProb > thresholds.noncommandMaxCompeting
+    ) {
+      return terminalError(
+        'ambiguous',
+        'ambiguous_choice_margin',
+        'That Windows app request is ambiguous. Please specify whether you want a Windows app action.',
+      );
+    }
+    if (chosenProb < effectiveMinConfidence) {
+      return terminalError(
+        'ambiguous',
+        'low_route_confidence',
+        'That Windows app request is ambiguous. Please specify whether you want a Windows app action.',
+      );
+    }
+    return null;
+  }
+  const effectiveNoMapMinConfidence = Math.min(
+    Math.max(effectiveMinConfidence, WINDOWS_APP_DEFAULT_NONCOMMAND_NO_MAP_CONFIDENCE),
+    thresholds.choiceConfidence,
+  );
+  if (choice.confidence < effectiveNoMapMinConfidence) {
+    return terminalError(
+      'ambiguous',
+      'low_route_confidence',
+      'That Windows app request is ambiguous. Please specify whether you want a Windows app action.',
+    );
+  }
+  return null;
 }
 
 function checkChoiceMargin(
@@ -901,17 +957,20 @@ export function buildWindowsAppDecisionAugmentation(
       }
       questions[Q_FREE_DURATION_HOURS] = {
         type: 'choice',
-        instructions: 'If `win_app_free_duration_state` is `exact`, pick the whole hours digit (`h_0`..`h_8`); else `none`.',
+        instructions:
+          'When `text` specifies an exact whole-minute calendar free-slot duration in 15..480 minutes, pick the whole hours digit (`h_0`..`h_8`); otherwise choose `none`.',
         criteria: hoursCriteria,
       };
       questions[Q_FREE_DURATION_MIN_TENS] = {
         type: 'choice',
-        instructions: 'If `win_app_free_duration_state` is `exact`, pick the tens-of-minutes digit (`t_0`..`t_5` for 00..50m); else `none`.',
+        instructions:
+          'When `text` specifies an exact whole-minute calendar free-slot duration in 15..480 minutes, pick the tens-of-minutes digit (`t_0`..`t_5` for 00..50m); otherwise choose `none`.',
         criteria: tensCriteria,
       };
       questions[Q_FREE_DURATION_MIN_ONES] = {
         type: 'choice',
-        instructions: 'If `win_app_free_duration_state` is `exact`, pick the ones-of-minutes digit (`o_0`..`o_9` for 0..9m); else `none`.',
+        instructions:
+          'When `text` specifies an exact whole-minute calendar free-slot duration in 15..480 minutes, pick the ones-of-minutes digit (`o_0`..`o_9` for 0..9m); otherwise choose `none`.',
         criteria: onesCriteria,
       };
     }
@@ -1010,7 +1069,8 @@ export function buildWindowsAppDecisionAugmentation(
       textSpanCriteria[t.id] = describeSpanCriterion('Delimited tail', t);
     }
     if (ownerSpans.tokens.length > 0) {
-      textSpanCriteria.token_range = 'Unquoted token range via win_app_text_start..win_app_text_end.';
+      textSpanCriteria.token_range =
+        'Unquoted new text located inside `windows_app.owner_spans.tokens` (not covered by a listed quote/block/tail span).';
     }
     if (ownerSpans.tokensTruncated) {
       textSpanCriteria.exceeds_token_bound =
@@ -1028,8 +1088,8 @@ export function buildWindowsAppDecisionAugmentation(
     };
 
     if (ownerSpans.tokens.length > 0) {
-      const startTokCriteria: Record<string, string> = { none: 'Not using token_range.' };
-      const endTokCriteria: Record<string, string> = { none: 'Not using token_range.' };
+      const startTokCriteria: Record<string, string> = { none: 'Not selecting an unquoted token range for new draft text.' };
+      const endTokCriteria: Record<string, string> = { none: 'Not selecting an unquoted token range for new draft text.' };
       for (const tok of ownerSpans.tokens) {
         startTokCriteria[tok.id] = `Token ${tok.id} (chars ${tok.start}..${tok.end}, L${tok.lineStart}).`;
         endTokCriteria[tok.id] = `Token ${tok.id} (chars ${tok.start}..${tok.end}, L${tok.lineStart}).`;
@@ -1039,12 +1099,14 @@ export function buildWindowsAppDecisionAugmentation(
       }
       questions[Q_TEXT_START] = {
         type: 'choice',
-        instructions: 'If `win_app_text_span` is `token_range`, choose the FIRST token ID in `windows_app.owner_spans.tokens`; else `none`.',
+        instructions:
+          'When `text` asks to append or replace with unquoted new text not covered by a listed quote/block/tail span in `windows_app.owner_spans.spans`, choose the FIRST token ID of that new text in `windows_app.owner_spans.tokens`; otherwise choose `none`.',
         criteria: startTokCriteria,
       };
       questions[Q_TEXT_END] = {
         type: 'choice',
-        instructions: 'If `win_app_text_span` is `token_range`, choose the LAST token ID in `windows_app.owner_spans.tokens` (or `exceeds_token_bound` if the span continues past listed tokens); else `none`.',
+        instructions:
+          'When `text` asks to append or replace with unquoted new text not covered by a listed quote/block/tail span in `windows_app.owner_spans.spans`, choose the LAST token ID of that new text in `windows_app.owner_spans.tokens` (or `exceeds_token_bound` if the span continues past listed tokens); otherwise choose `none`.',
         criteria: endTokCriteria,
       };
     }
@@ -1075,7 +1137,8 @@ export function buildWindowsAppDecisionAugmentation(
       matchSourceCriteria[t.id] = describeSpanCriterion('Delimited tail', t);
     }
     if (ownerSpans.tokens.length > 0) {
-      matchSourceCriteria.owner_span = 'Unquoted token range via win_app_match_start..win_app_match_end.';
+      matchSourceCriteria.owner_span =
+        'Unquoted existing text to replace located inside `windows_app.owner_spans.tokens` (not covered by a listed quote/block/tail span).';
     }
     if (ownerSpans.tokensTruncated) {
       matchSourceCriteria.exceeds_token_bound =
@@ -1093,8 +1156,8 @@ export function buildWindowsAppDecisionAugmentation(
     };
 
     if (ownerSpans.tokens.length > 0) {
-      const startTokCriteria: Record<string, string> = { none: 'Not using owner_span.' };
-      const endTokCriteria: Record<string, string> = { none: 'Not using owner_span.' };
+      const startTokCriteria: Record<string, string> = { none: 'Not selecting an unquoted token range for match text.' };
+      const endTokCriteria: Record<string, string> = { none: 'Not selecting an unquoted token range for match text.' };
       for (const tok of ownerSpans.tokens) {
         startTokCriteria[tok.id] = `Token ${tok.id} (chars ${tok.start}..${tok.end}, L${tok.lineStart}).`;
         endTokCriteria[tok.id] = `Token ${tok.id} (chars ${tok.start}..${tok.end}, L${tok.lineStart}).`;
@@ -1104,12 +1167,14 @@ export function buildWindowsAppDecisionAugmentation(
       }
       questions[Q_MATCH_START] = {
         type: 'choice',
-        instructions: 'If `win_app_match_source` is `owner_span`, choose the FIRST token ID in `windows_app.owner_spans.tokens`; else `none`.',
+        instructions:
+          'When `text` asks to replace unquoted existing text not covered by `windows_app.snapshot_selection` or a listed span in `windows_app.owner_spans.spans`, choose the FIRST token ID of that match text in `windows_app.owner_spans.tokens`; otherwise choose `none`.',
         criteria: startTokCriteria,
       };
       questions[Q_MATCH_END] = {
         type: 'choice',
-        instructions: 'If `win_app_match_source` is `owner_span`, choose the LAST token ID in `windows_app.owner_spans.tokens` (or `exceeds_token_bound` if truncated); else `none`.',
+        instructions:
+          'When `text` asks to replace unquoted existing text not covered by `windows_app.snapshot_selection` or a listed span in `windows_app.owner_spans.spans`, choose the LAST token ID of that match text in `windows_app.owner_spans.tokens` (or `exceeds_token_bound` if truncated); otherwise choose `none`.',
         criteria: endTokCriteria,
       };
     }
@@ -1131,7 +1196,8 @@ export function buildWindowsAppDecisionAugmentation(
       noteModeCriteria[t.id] = describeSpanCriterion('Delimited title', t);
     }
     if (ownerSpans.tokens.length > 0) {
-      noteModeCriteria.title_span = 'Unquoted title via win_app_note_title_start..win_app_note_title_end.';
+      noteModeCriteria.title_span =
+        'Unquoted note title located inside `windows_app.owner_spans.tokens` (not covered by a listed quote/tail span).';
     }
     if (ownerSpans.tokensTruncated) {
       noteModeCriteria.exceeds_token_bound = 'Unquoted title extends beyond indexed tokens without a matching span.';
@@ -1148,8 +1214,8 @@ export function buildWindowsAppDecisionAugmentation(
     };
 
     if (ownerSpans.tokens.length > 0) {
-      const startTokCriteria: Record<string, string> = { none: 'Not using title_span.' };
-      const endTokCriteria: Record<string, string> = { none: 'Not using title_span.' };
+      const startTokCriteria: Record<string, string> = { none: 'Not selecting an unquoted token range for a note title.' };
+      const endTokCriteria: Record<string, string> = { none: 'Not selecting an unquoted token range for a note title.' };
       for (const tok of ownerSpans.tokens) {
         startTokCriteria[tok.id] = `Token ${tok.id} (chars ${tok.start}..${tok.end}, L${tok.lineStart}).`;
         endTokCriteria[tok.id] = `Token ${tok.id} (chars ${tok.start}..${tok.end}, L${tok.lineStart}).`;
@@ -1159,12 +1225,14 @@ export function buildWindowsAppDecisionAugmentation(
       }
       questions[Q_NOTE_TITLE_START] = {
         type: 'choice',
-        instructions: 'If `win_app_note_mode` is `title_span`, choose the FIRST token ID of the note title; else `none`.',
+        instructions:
+          'When `text` requests a Vault note by an unquoted title not covered by a listed span in `windows_app.owner_spans.spans`, choose the FIRST token ID of that title in `windows_app.owner_spans.tokens`; otherwise choose `none`.',
         criteria: startTokCriteria,
       };
       questions[Q_NOTE_TITLE_END] = {
         type: 'choice',
-        instructions: 'If `win_app_note_mode` is `title_span`, choose the LAST token ID of the note title (or `exceeds_token_bound` if truncated); else `none`.',
+        instructions:
+          'When `text` requests a Vault note by an unquoted title not covered by a listed span in `windows_app.owner_spans.spans`, choose the LAST token ID of that title in `windows_app.owner_spans.tokens` (or `exceeds_token_bound` if truncated); otherwise choose `none`.',
         criteria: endTokCriteria,
       };
     }
@@ -1303,7 +1371,17 @@ export interface ReflexDecisionRequestShape {
 
 const baseWorkspaceV2OperationPattern = /"operation"\s*:\s*"(?:control|show-data)"/u;
 const baseTargetV2Addendum =
-  ' Windows v2 control and show-data requests are classified separately by `win_app_*` questions; choose `main_agent` here when a v2 Windows control or show-data command applies.';
+  ' Screen-control actions (controls, toggles, draft edits, save, layout) and guided data/note queries advertised in `windows_app` are outside this window, panel, navigation, and internal-browser target list; choose `main_agent` here for them instead of `windows_command_missing`, `windows_command_ambiguous`, or `windows_command_unsupported`.';
+const baseWindowsTerminalScopeAddenda: Readonly<Record<string, string>> = Object.freeze({
+  windows_command_missing:
+    ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `main_agent` instead).',
+  windows_command_ambiguous:
+    ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `main_agent` instead).',
+  windows_command_unsupported:
+    ' Applies only to unsupported window, panel, navigation, and internal-browser commands; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `main_agent` instead).',
+});
+const baseWholeRequestV2Addendum =
+  ' When `text` is a single Windows screen-control or guided data/note command covered by `windows_app` with no second action or extra request left over, answer yes; answer no if any second action, follow-up question, or extra request remains.';
 const baseNeedsConfirmationV2Addendum =
   ' Reversible Windows v2 controls (activate, toggle enable/disable, staged draft/layout edits), read-only `show-data` queries, and explicit user-requested Save actions on a visible draft/layout need no extra confirmation; still answer yes for any destructive, irreversible, external, credential/permission, spending, or unrequested save action.';
 
@@ -1316,14 +1394,20 @@ function alignBaseQuestionsForV2(
   const targetQuestion = baseQuestions.target;
   if (isPlainRecord(targetQuestion) && targetQuestion.type === 'choice' && isPlainRecord(targetQuestion.criteria)) {
     const filteredCriteria: Record<string, unknown> = {};
-    let removedAny = false;
+    let criteriaChanged = false;
     for (const [key, description] of Object.entries(targetQuestion.criteria)) {
       if (
         key.startsWith('workspace_') &&
         typeof description === 'string' &&
         baseWorkspaceV2OperationPattern.test(description)
       ) {
-        removedAny = true;
+        criteriaChanged = true;
+        continue;
+      }
+      const terminalAddendum = baseWindowsTerminalScopeAddenda[key];
+      if (terminalAddendum && typeof description === 'string' && !description.includes(terminalAddendum)) {
+        filteredCriteria[key] = `${description}${terminalAddendum}`;
+        criteriaChanged = true;
         continue;
       }
       filteredCriteria[key] = description;
@@ -1339,7 +1423,7 @@ function alignBaseQuestionsForV2(
     const updatedInstructions = existingInstructions.includes(baseTargetV2Addendum)
       ? existingInstructions
       : `${existingInstructions}${baseTargetV2Addendum}`;
-    if (removedAny || updatedInstructions !== existingInstructions) {
+    if (criteriaChanged || updatedInstructions !== existingInstructions) {
       nextQuestions.target = {
         ...targetQuestion,
         instructions: updatedInstructions,
@@ -1347,6 +1431,20 @@ function alignBaseQuestionsForV2(
       };
       changed = true;
     }
+  }
+
+  const wholeRequestQuestion = baseQuestions.whole_request;
+  if (
+    isPlainRecord(wholeRequestQuestion) &&
+    wholeRequestQuestion.type === 'noul' &&
+    typeof wholeRequestQuestion.instructions === 'string' &&
+    !wholeRequestQuestion.instructions.includes(baseWholeRequestV2Addendum)
+  ) {
+    nextQuestions.whole_request = {
+      ...wholeRequestQuestion,
+      instructions: `${wholeRequestQuestion.instructions}${baseWholeRequestV2Addendum}`,
+    };
+    changed = true;
   }
 
   const confirmQuestion = baseQuestions.needs_confirmation;
@@ -1368,12 +1466,13 @@ function alignBaseQuestionsForV2(
 
 /**
  * Purely merges the v2 augmentation into the SAME single Decision request built by `core/reflex.ts`:
- * - Keeps the full original `state.text` ONCE verbatim within provider bounds (`<= 20,000` chars) so
- *   middle negation, save, compound, destructive, or non-app clauses are never lost.
+ * - Sends the validated raw `augmentation.ownerText` ONCE at `state.text` (<= 20,000 chars) so
+ *   `windows_app.owner_spans` offsets align with `state.text` even when `#2553` `reflex.ts` trimmed
+ *   `baseRequest.state.text`, and refuses any unrelated or non-string `state.text` mismatch.
  * - Deduplicates overlapping v1 `"operation":"control"` / `"show-data"` entries from base
- *   `questions.target.criteria`, verifies remaining base options `<= 255`, and aligns base
- *   `target` and `needs_confirmation` instructions so v2 reversible actions are not contradicted
- *   while preserving all real confirmation/safety gates.
+ *   `questions.target.criteria`, scopes base `windows_command_missing/ambiguous/unsupported`
+ *   choices to remaining window/panel/navigation/browser commands, preserves base instructions,
+ *   and aligns `whole_request` and `needs_confirmation` in self-contained parallel wording.
  * - Fails explicitly (`WindowsAppDecisionBudgetError`) if any choice question exceeds 255 options
  *   or if the single serialized request exceeds 256 KiB; never truncates `state.text` or executes a fragment.
  * - Throws on colliding state or question keys.
@@ -1394,16 +1493,33 @@ export function augmentDecisionRequest<TRequest extends ReflexDecisionRequestSha
     }
   }
 
+  const rawOwnerText = augmentation.ownerText;
+  if (rawOwnerText.length > WINDOWS_OWNER_TEXT_MAX_CHARS) {
+    throw new WindowsAppDecisionBudgetError(
+      'owner_text_exceeds_bound',
+      `Augmentation ownerText exceeds maximum length (${rawOwnerText.length} > ${WINDOWS_OWNER_TEXT_MAX_CHARS}).`,
+    );
+  }
+  if (Object.hasOwn(baseRequest.state, 'text') && baseRequest.state.text !== undefined) {
+    if (typeof baseRequest.state.text !== 'string') {
+      throw new Error('Decision request state.text must be a string when present.');
+    }
+    if (baseRequest.state.text.length > WINDOWS_OWNER_TEXT_MAX_CHARS) {
+      throw new WindowsAppDecisionBudgetError(
+        'owner_text_exceeds_bound',
+        `Decision state.text exceeds maximum length (${baseRequest.state.text.length} > ${WINDOWS_OWNER_TEXT_MAX_CHARS}).`,
+      );
+    }
+    if (baseRequest.state.text !== rawOwnerText && baseRequest.state.text !== rawOwnerText.trim()) {
+      throw new Error('Decision request state.text does not match augmentation ownerText.');
+    }
+  }
+
   const nextState: Record<string, unknown> = {
     ...baseRequest.state,
     ...augmentation.statePatch,
+    text: rawOwnerText,
   };
-  if (typeof nextState.text === 'string' && nextState.text.length > WINDOWS_OWNER_TEXT_MAX_CHARS) {
-    throw new WindowsAppDecisionBudgetError(
-      'owner_text_exceeds_bound',
-      `Decision state.text exceeds maximum length (${nextState.text.length} > ${WINDOWS_OWNER_TEXT_MAX_CHARS}).`,
-    );
-  }
 
   const alignedBaseQuestions = alignBaseQuestionsForV2(baseRequest.questions);
   const mergedQuestions: Record<string, unknown> = {
@@ -1506,7 +1622,11 @@ function getEffectiveShowDataPeriod(request: WindowsDataRequest): WindowsShowDat
   if (request.topic === 'note') return undefined;
   if (request.topic === 'tasks') return request.filter === 'overdue' ? undefined : request.period;
   if (request.topic === 'calendar' && request.filter === 'free') return request.period;
-  return request.period ?? windowsDefaultPeriodByTopic[request.topic];
+  if (request.period !== undefined) return request.period;
+  // Reconciles with resolver 504b06906: `intent: 'data'` resolves the topic's effective default
+  // period (so that default must be advertised), while pure `intent: 'view'` allows omitted
+  // periods without forcing a default.
+  return request.intent === 'data' ? windowsDefaultPeriodByTopic[request.topic] : undefined;
 }
 
 /**
@@ -1695,6 +1815,48 @@ interface ResolvedSpan {
   readonly fromOwnerText: boolean;
 }
 
+const enclosingDelimiterPairs: Readonly<Record<string, string>> = Object.freeze({
+  '(': ')',
+  '[': ']',
+  '{': '}',
+  '（': '）',
+  '「': '」',
+  '『': '』',
+  '【': '】',
+});
+const closingDelimiterSet = new Set(Object.values(enclosingDelimiterPairs));
+
+function hasUnclosedEnclosingDelimiter(text: string): boolean {
+  const stack: string[] = [];
+  for (const ch of text) {
+    const expectedClose = enclosingDelimiterPairs[ch];
+    if (expectedClose !== undefined) {
+      stack.push(expectedClose);
+    } else if (closingDelimiterSet.has(ch)) {
+      if (stack.length > 0 && stack[stack.length - 1] === ch) {
+        stack.pop();
+      }
+    }
+  }
+  return stack.length > 0;
+}
+
+function isCleanCompleteBoundaryAtTruncation(selectedText: string, endTokenText: string, rest: string): boolean {
+  if (hasUnclosedEnclosingDelimiter(selectedText)) return false;
+  if (rest.length === 0) return true;
+  // Clean line break separating an explicit payload ending at `tok_47` from later prose.
+  if (/^[ \t]*(?:\r\n|\r|\n)/u.test(rest)) return true;
+  // Single ASCII sentence terminator immediately after `endToken`, not ellipsis/decimal and not followed by a symbol/emoji.
+  if (/^[.!?;](?:$|\s+(?!\p{S}))/u.test(rest)) return true;
+  // Fullwidth CJK sentence terminator immediately after `endToken`, not followed by an attached symbol/emoji.
+  if (/^[。！？；](?:$|\s*(?!\p{S}))/u.test(rest)) return true;
+  // `endToken` itself is a sentence terminator followed by whitespace before separate non-symbol prose.
+  if (/^[.!?;。！？；]$/u.test(endTokenText) && (/^\s*$/u.test(rest) || /^\s+(?!\p{S})\S/u.test(rest))) {
+    return true;
+  }
+  return false;
+}
+
 function resolveTokenRangeSpan(
   spans: OwnerTextSpans,
   startChoiceId: string,
@@ -1739,12 +1901,16 @@ function resolveTokenRangeSpan(
       error: terminalError('failed', 'invalid_span_bounds', 'Could not resolve the text span from the Decision response.'),
     };
   }
-  // Never silently clip unquoted text at the token index bound when more word/number tokens continue past it.
-  // Allow a genuinely complete span ending at the last indexed token when only whitespace or trailing punctuation remains.
+  const startOffset = startToken.start;
+  const endOffset = endToken.end;
+  const selectedText = spans.sourceText.slice(startOffset, endOffset);
+  // Allow a complete deliberate selection ending at the last indexed token when followed by a clean
+  // sentence or line boundary before separate prose, while rejecting clipped or ambiguous boundaries
+  // (including continuing words, unclosed brackets, or attached/trailing currency symbols and emoji).
   if (
     spans.tokensTruncated &&
     endIdx === spans.tokens.length - 1 &&
-    /[\p{L}\p{N}]/u.test(spans.sourceText.slice(endToken.end))
+    !isCleanCompleteBoundaryAtTruncation(selectedText, endToken.text, spans.sourceText.slice(endOffset))
   ) {
     return {
       ok: false,
@@ -1755,12 +1921,10 @@ function resolveTokenRangeSpan(
       ),
     };
   }
-  const startOffset = startToken.start;
-  const endOffset = endToken.end;
   return {
     ok: true,
     span: {
-      text: spans.sourceText.slice(startOffset, endOffset),
+      text: selectedText,
       start: startOffset,
       end: endOffset,
       fromOwnerText: true,
@@ -1837,7 +2001,12 @@ function readScopedModifierChoice(
   questions: Readonly<Record<string, WindowsAppDecisionQuestion>>,
   key: string,
   thresholds: Required<WindowsAppDecisionThresholds>,
-  options: { readonly isApplicable: boolean; readonly noneValue: string },
+  options: {
+    readonly isApplicable: boolean;
+    readonly noneValue: string;
+    /** Optional neutral choice set whose combined probability may satisfy certainty (e.g. `none` + `other_period` for yesterday's note). */
+    readonly benignGroup?: readonly string[];
+  },
 ): { readonly ok: true; readonly choice: string } | { readonly ok: false; readonly error: WindowsAppDecisionError } {
   const question = questions[key];
   if (!question || question.type !== 'choice') {
@@ -1855,6 +2024,25 @@ function readScopedModifierChoice(
     };
   }
   if (parsed.answer.choice !== options.noneValue || options.isApplicable) {
+    if (
+      options.benignGroup &&
+      options.benignGroup.includes(parsed.answer.choice) &&
+      parsed.answer.probabilities
+    ) {
+      const benignSet = new Set(options.benignGroup);
+      let benignSum = 0;
+      let maxOutside = 0;
+      for (const [opt, prob] of Object.entries(parsed.answer.probabilities)) {
+        if (benignSet.has(opt)) {
+          benignSum += prob;
+        } else if (prob > maxOutside) {
+          maxOutside = prob;
+        }
+      }
+      if (benignSum >= thresholds.choiceConfidence && benignSum - maxOutside >= thresholds.ambiguityMargin) {
+        return { ok: true, choice: parsed.answer.choice };
+      }
+    }
     const certaintyError = checkChoiceCertainty(parsed.answer, thresholds);
     if (certaintyError) return { ok: false, error: certaintyError };
   }
@@ -1932,10 +2120,25 @@ function decodeShowDataPlan(
     );
   }
 
-  // Scope certainty strictly to questions relevant to the chosen topic while still catching non-none cross-topic modifiers.
+  // Read note mode before period certainty so yesterday mode can accept `none`/`other_period`
+  // while low-certainty neutral period choices on note-title requests never silently drop unsupported periods.
+  let noteMode: string | undefined;
+  if (topic === 'note') {
+    if (!augmentation.ownerSpans) {
+      return terminalError('failed', 'invalid_answer', 'Note span context was not prepared for this request.');
+    }
+    const noteModeRes = readRequiredChoice(answers, augmentation.questions, Q_NOTE_MODE, thresholds);
+    if (!noteModeRes.ok) return noteModeRes.error;
+    noteMode = noteModeRes.answer.choice;
+  }
+
+  // Enforce certainty on `Q_DATA_PERIOD` for ALL topics (including `note`) and on
+  // `Q_FREE_DURATION_STATE` for ALL calendar requests (free and non-free) so low-certainty
+  // neutral choices cannot silently drop unsupported note periods or non-free calendar durations.
   const periodRes = readScopedModifierChoice(answers, augmentation.questions, Q_DATA_PERIOD, thresholds, {
-    isApplicable: topic !== 'note',
+    isApplicable: true,
     noneValue: 'none',
+    ...(topic === 'note' && noteMode === 'yesterday' ? { benignGroup: ['none', 'other_period'] } : {}),
   });
   if (!periodRes.ok) return periodRes.error;
 
@@ -1963,7 +2166,7 @@ function decodeShowDataPlan(
     Q_FREE_DURATION_STATE,
     thresholds,
     {
-      isApplicable: topic === 'calendar' && filterRes.choice === 'free',
+      isApplicable: topic === 'calendar',
       noneValue: 'unspecified',
     },
   );
@@ -1990,12 +2193,9 @@ function decodeShowDataPlan(
         'Note requests only support yesterday\'s edited note or a note title.',
       );
     }
-    if (!augmentation.ownerSpans) {
+    if (!augmentation.ownerSpans || noteMode === undefined) {
       return terminalError('failed', 'invalid_answer', 'Note span context was not prepared for this request.');
     }
-    const noteModeRes = readRequiredChoice(answers, augmentation.questions, Q_NOTE_MODE, thresholds);
-    if (!noteModeRes.ok) return noteModeRes.error;
-    const noteMode = noteModeRes.answer.choice;
     if (noteMode === 'none') {
       return terminalError('ambiguous', 'missing_note_target', 'Please specify which note you want to open.');
     }
@@ -2197,8 +2397,10 @@ function decodeShowDataPlan(
         );
       }
       explicitPeriod = candidatePeriod;
-    } else {
-      // Validate effective resolver default period against the advertised snapshot periods.
+    } else if (intent === 'data') {
+      // Reconciles with resolver 504b06906: `intent: 'data'` resolves the effective topic default
+      // period (e.g. Sleep -> rolling 30-day `month`), so that default must be advertised.
+      // Pure `intent: 'view'` leaves omitted periods undefined without forcing a default.
       const defaultPeriod = windowsDefaultPeriodByTopic[nonNoteTopic];
       if (defaultPeriod !== undefined && !advertised.periods?.includes(defaultPeriod)) {
         return terminalError(
@@ -2851,12 +3053,11 @@ export function decodeWindowsAppDecision(
     );
   }
 
-  // Enforce route certainty AND margin BEFORE noncommand / unsupported exits
-  // so uncertain ties (e.g. 0.52 noncommand vs 0.48 control) cannot silently fall through.
-  const routeCertaintyError = checkChoiceCertainty(parsedRoute.answer, thresholds, 'low_route_confidence');
-  if (routeCertaintyError) return routeCertaintyError;
-
+  // Separate clear ordinary noncommands from command execution while keeping `.52/.48` ties,
+  // uncertain `.61` without a probability map, and uncertain app commands terminal (`fallbackToPi: false`).
   if (route === 'noncommand') {
+    const noncommandCertaintyError = checkNonCommandRouteCertainty(parsedRoute.answer, thresholds);
+    if (noncommandCertaintyError) return noncommandCertaintyError;
     if (separatePiAnalysisRequested) {
       const topicQuestion = augmentation.questions[Q_DATA_TOPIC];
       let relatedTopic: WindowsShowDataTopic | undefined;
@@ -2878,6 +3079,10 @@ export function decodeWindowsAppDecision(
     }
     return Object.freeze({ kind: 'noncommand', reason: 'not_app_command' });
   }
+
+  // Command execution routes (`control`, `show_data`, `unsupported_app_command`) keep strict >= 0.90 certainty & margin.
+  const routeCertaintyError = checkChoiceCertainty(parsedRoute.answer, thresholds, 'low_route_confidence');
+  if (routeCertaintyError) return routeCertaintyError;
 
   if (route === 'unsupported_app_command') {
     return terminalError(
