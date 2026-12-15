@@ -661,10 +661,19 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
 
     @MainActor
     func testBackgroundSuspensionCancelsDrainTimerAndExtraWorkOnExpiryAndCancelAll() async {
+        let ack1Started = AsyncGate()
+        let ack1WaitGate = CancellableAsyncGate()
         let ack1Gate = AsyncGate()
         let ack1CancelledGate = AsyncGate()
+        let extraWorkStarted = AsyncGate()
+        let extraWorkGate = CancellableAsyncGate()
         let extraWorkCancelled = AsyncGate()
-        let timerCancelled = AsyncGate()
+        let timer1Started = AsyncGate()
+        let timer1Cancelled = AsyncGate()
+        let timer2Started = AsyncGate()
+        let timer2Cancelled = AsyncGate()
+        let extraWork2Started = AsyncGate()
+        let extraWork2Gate = CancellableAsyncGate()
         let extraWork2Cancelled = AsyncGate()
         let lease1Done = AsyncGate()
         let lease2Done = AsyncGate()
@@ -672,24 +681,36 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         let coordinator = WorkspaceBackgroundSuspensionCoordinator(
             drainTimeout: .seconds(5),
             sleep: { _ in
+                let cycle = await MainActor.run {
+                    state.timerStarts += 1
+                    return state.timerStarts
+                }
+                let started = cycle == 1 ? timer1Started : timer2Started
+                let cancelled = cycle == 1 ? timer1Cancelled : timer2Cancelled
+                started.open()
                 do {
-                    try await Task.sleep(for: .seconds(60))
+                    try await CancellableAsyncGate().wait()
                 } catch is CancellationError {
-                    timerCancelled.open()
+                    cancelled.open()
                     throw CancellationError()
                 }
             }
         )
 
-        _ = coordinator.trackAcknowledgement {
+        let ack1Task = coordinator.trackAcknowledgement {
+            ack1Started.open()
             do {
-                try await Task.sleep(for: .seconds(60))
+                try await ack1WaitGate.wait()
             } catch is CancellationError {
                 state.ack1Cancelled = true
                 ack1CancelledGate.open()
+            } catch {
+                XCTFail("Unexpected error in ack1: \(error)")
             }
             await ack1Gate.wait()
         }
+        await ack1Started.wait()
+
         let token1 = coordinator.beginSuspension(
             endLease: {
                 Task { @MainActor in
@@ -698,16 +719,20 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
                 }
             },
             extraWork: {
+                extraWorkStarted.open()
                 do {
-                    try await Task.sleep(for: .seconds(60))
+                    try await extraWorkGate.wait()
                 } catch is CancellationError {
                     extraWorkCancelled.open()
+                } catch {
+                    XCTFail("Unexpected error in extraWork: \(error)")
                 }
             },
             shouldCloseStream: { true },
             closeStream: { state.streamCloses += 1 }
         )
-        await Task.yield()
+        await timer1Started.wait()
+        await extraWorkStarted.wait()
 
         // Expiring token1 cancels its timer and extraWork, ends its lease once, and closes the current stream
         // without cancelling the tracked acknowledgement owned by the runtime.
@@ -718,12 +743,12 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         )
         await lease1Done.wait()
         await extraWorkCancelled.wait()
-        await timerCancelled.wait()
+        await timer1Cancelled.wait()
         XCTAssertEqual(state.lease1Ended, 1)
         XCTAssertEqual(state.streamCloses, 1)
         XCTAssertFalse(state.ack1Cancelled)
 
-        // Starting a second cycle and calling cancelAll cancels acks, extraWork, and ends L2 exactly once.
+        // Starting a second cycle and calling cancelAll cancels acks, timer, extraWork, and ends L2 exactly once.
         _ = coordinator.beginSuspension(
             endLease: {
                 Task { @MainActor in
@@ -732,21 +757,27 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
                 }
             },
             extraWork: {
+                extraWork2Started.open()
                 do {
-                    try await Task.sleep(for: .seconds(60))
+                    try await extraWork2Gate.wait()
                 } catch is CancellationError {
                     extraWork2Cancelled.open()
+                } catch {
+                    XCTFail("Unexpected error in extraWork2: \(error)")
                 }
             },
             shouldCloseStream: { true },
             closeStream: { state.streamCloses += 1 }
         )
-        await Task.yield()
+        await timer2Started.wait()
+        await extraWork2Started.wait()
 
         coordinator.cancelAll()
         ack1Gate.open()
         await ack1CancelledGate.wait()
+        await ack1Task.value
         await lease2Done.wait()
+        await timer2Cancelled.wait()
         await extraWork2Cancelled.wait()
         XCTAssertTrue(state.ack1Cancelled)
         XCTAssertEqual(state.lease1Ended, 1)
@@ -1961,6 +1992,8 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
                 try await ack1Release.wait()
             } catch is CancellationError {
                 recorder.ack1Cancelled = true
+            } catch {
+                XCTFail("Unexpected error in ack1: \(error)")
             }
         }
         await ack1Started.wait()
@@ -2080,6 +2113,8 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
                 try await CancellableAsyncGate().wait()
             } catch is CancellationError {
                 ack2CancelledGate.open()
+            } catch {
+                XCTFail("Unexpected error in ack2: \(error)")
             }
         }
         await ack2Started.wait()
@@ -2218,6 +2253,7 @@ private final class SuspensionTestRecorder {
     var ack1Completed = false
     var lease1Ended = 0
     var lease2Ended = 0
+    var timerStarts = 0
     var streamCloses = 0
     var streamClosed = false
     var leaseEnded = false

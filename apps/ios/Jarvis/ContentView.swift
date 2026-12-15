@@ -15,7 +15,8 @@ struct ContentView: View {
     @State private var chatHandoff: JarvisChatHandoff?
     /// Chat turn recovery is owned above ContentView by the gate model so sign-out and 401 expiry invalidate it
     /// synchronously even when off Chat or while `signOutGeneration` replaces the shell.
-    private let chatTurnRecovery: JarvisChatTurnRecoveryStore
+    private let injectedChatTurnRecovery: JarvisChatTurnRecoveryStore?
+    @State private var fallbackChatTurnRecovery: JarvisChatTurnRecoveryStore?
     /// Dictate lives above Home so a capture still answers after the owner leaves Home and comes back.
     @State private var dictateCapture = JarvisDictateCapture()
     @StateObject private var captureDictation = ChatDictation()
@@ -63,6 +64,16 @@ struct ContentView: View {
     private let openedNotification: JarvisOpenedNotification?
     @State private var appliedSessionEpoch: Int
 
+    private var chatTurnRecovery: JarvisChatTurnRecoveryStore {
+        if let injectedChatTurnRecovery {
+            return injectedChatTurnRecovery
+        }
+        if let fallbackChatTurnRecovery {
+            return fallbackChatTurnRecovery
+        }
+        return JarvisChatTurnRecoveryStore(initialEpoch: sessionEpoch)
+    }
+
     private var language: JarvisAppLanguage {
         .default
     }
@@ -79,15 +90,21 @@ struct ContentView: View {
 
     /// `onColdStartData` is passed only on a cold start: Home then loads fresh data once and reports when it has
     /// settled, so the opening screen can end. It is never called by a timer.
+    @MainActor
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
-        chatTurnRecovery: JarvisChatTurnRecoveryStore = JarvisChatTurnRecoveryStore(),
+        chatTurnRecovery: JarvisChatTurnRecoveryStore? = nil,
         onColdStartData: (@MainActor () -> Void)? = nil,
         openedURL: JarvisOpenedURL? = nil,
         openedNotification: JarvisOpenedNotification? = nil
     ) {
         self.sessionEpoch = sessionEpoch
-        self.chatTurnRecovery = chatTurnRecovery
+        self.injectedChatTurnRecovery = chatTurnRecovery
+        _fallbackChatTurnRecovery = State(
+            initialValue: chatTurnRecovery == nil
+                ? JarvisChatTurnRecoveryStore(initialEpoch: sessionEpoch)
+                : nil
+        )
         self.openedURL = openedURL
         self.openedNotification = openedNotification
         self.onColdStartData = onColdStartData

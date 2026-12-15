@@ -1708,7 +1708,10 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             let harness = ResumeUnwindHarness()
             let token = harness.lifecycle.beginSubmission(sessionID: "12")
             let accepted = ActiveChatTurn(sessionId: "12", messageId: "m-accepted")
-            XCTAssertEqual(harness.lifecycle.recordServerAccepted(turn: accepted, token: token), .keepObserving)
+            XCTAssertEqual(
+                harness.lifecycle.recordUserAcknowledgement(turn: accepted, token: token),
+                .continueObserving(accepted)
+            )
 
             let sendTask = Task<Void, Never> { @MainActor in
                 await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in

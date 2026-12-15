@@ -307,25 +307,27 @@ final class WorkspaceRuntime: ObservableObject {
         updateStatusOnError: Bool,
         ignoreNoActiveConnection: Bool = false
     ) -> Task<Void, Never> {
-        snapshotPublisher.enqueue(
-            origin: origin,
-            force: force,
-            intendedAvailable: effectivePhoneLookupsAvailable,
-            suppressStatusUpdates: !updateStatusOnSuccess && !updateStatusOnError,
-            matchesOrigin: { [weak self] candidate in
-                self?.matches(candidate) ?? false
-            },
-            currentAvailable: { [weak self] in
-                self?.effectivePhoneLookupsAvailable ?? false
-            },
-            publish: { [weak self] targetOrigin, available in
-                guard let self else { return }
-                try await self.registerCurrentSnapshot(origin: targetOrigin, available: available)
-            },
-            onSuccess: updateStatusOnSuccess ? { [weak self] _ in
+        let matchesOrigin: @MainActor @Sendable (WorkspaceConnectionOrigin) -> Bool = { [weak self] candidate in
+            self?.matches(candidate) ?? false
+        }
+        let currentAvailable: @MainActor @Sendable () -> Bool = { [weak self] in
+            self?.effectivePhoneLookupsAvailable ?? false
+        }
+        let publish: @MainActor @Sendable (WorkspaceConnectionOrigin, Bool) async throws -> Void = { [weak self] targetOrigin, available in
+            guard let self else { return }
+            try await self.registerCurrentSnapshot(origin: targetOrigin, available: available)
+        }
+        let onSuccess: (@MainActor @Sendable (WorkspaceConnectionOrigin) -> Void)?
+        if updateStatusOnSuccess {
+            onSuccess = { [weak self] _ in
                 self?.connectionStatus = .connected
-            } : nil,
-            onError: updateStatusOnError ? { [weak self] targetOrigin, error in
+            }
+        } else {
+            onSuccess = nil
+        }
+        let onError: (@MainActor @Sendable (WorkspaceConnectionOrigin, any Error) -> Void)?
+        if updateStatusOnError {
+            onError = { [weak self] targetOrigin, error in
                 guard let self else { return }
                 if ignoreNoActiveConnection,
                    let workspaceError = error as? JarvisWorkspaceClientError,
@@ -333,7 +335,20 @@ final class WorkspaceRuntime: ObservableObject {
                     return
                 }
                 self.updateConnectionStatus(for: error, origin: targetOrigin)
-            } : nil
+            }
+        } else {
+            onError = nil
+        }
+        return snapshotPublisher.enqueue(
+            origin: origin,
+            force: force,
+            intendedAvailable: effectivePhoneLookupsAvailable,
+            suppressStatusUpdates: !updateStatusOnSuccess && !updateStatusOnError,
+            matchesOrigin: matchesOrigin,
+            currentAvailable: currentAvailable,
+            publish: publish,
+            onSuccess: onSuccess,
+            onError: onError
         )
     }
 
