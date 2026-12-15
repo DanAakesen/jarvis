@@ -228,6 +228,20 @@ export interface SharedBrowserTaskInput {
   readonly tabTitle?: string;
 }
 
+export type BrowserActionOutcome =
+  | 'scrolled_down'
+  | 'scrolled_up'
+  | 'at_bottom'
+  | 'at_top'
+  | 'scroll_down_unverified'
+  | 'scroll_up_unverified'
+  | 'clicked'
+  | 'click_unchanged'
+  | 'verified'
+  | 'observed'
+  | 'acted_unverified'
+  | 'not_completed';
+
 export interface BrowserClauseResult {
   readonly tabId: string;
   readonly step: number;
@@ -235,6 +249,7 @@ export interface BrowserClauseResult {
   readonly target?: string;
   readonly completed: boolean;
   readonly outcome?: 'completed' | 'not_completed' | 'unverified';
+  readonly actionOutcome?: BrowserActionOutcome;
   readonly verification?: 'verified' | 'not_complete' | 'unavailable';
   readonly observed?: BrowserObservedPage;
   readonly detail: string;
@@ -250,6 +265,7 @@ export interface BrowserObservedPage {
 
 export interface BrowserTaskResult {
   readonly status: 'completed' | 'not_completed' | 'unverified';
+  readonly actionOutcome?: BrowserActionOutcome;
   readonly verification?: 'unavailable';
   readonly acted?: boolean;
   readonly navigated?: boolean;
@@ -696,7 +712,7 @@ function createJevQuestions(
     },
     completes_goal: {
       type: 'noul',
-      instructions: 'If the single chosen operation succeeds now, will Dan’s entire goal be satisfied with no further browser steps needed? Answer 1 when this single step finishes the goal (or when operation is done), and 0 when more browser steps remain afterwards.',
+      instructions: 'Looking only at state.goal, state.page, state.openedUrl, and state.previousActions, will at most one single browser action on state.page (or no further action if state.goal is already satisfied) completely satisfy Dan’s entire goal? Answer 1 when the goal is already complete or one single click, scroll, type, select, wait, or key step on state.page finishes the whole goal with no later browser steps needed. Answer 0 when multiple further browser steps remain afterwards.',
     },
     target_click: { type: 'choice', instructions: 'Choose the observed target for click (never a scroll area), or none.', criteria: nonScrollChoices },
     target_type: { type: 'choice', instructions: 'Choose the observed target for type (never a scroll area), or none.', criteria: nonScrollChoices },
@@ -1172,7 +1188,8 @@ interface BrowserRunProgress {
   initialSnapshot?: BrowserSnapshot;
   nextSnapshot?: BrowserSnapshot;
   unchangedClickedControls?: Set<string>;
-  awaitingSingleActionFollowUp?: boolean;
+  unchangedScrolls?: Set<string>;
+  awaitingSingleActionFollowUp?: 'click' | 'scroll_up' | 'scroll_down';
   /** How long the internal browser took to acknowledge the open, and then to return the first read, in milliseconds. */
   openMs?: number;
   readMs?: number;
@@ -1853,7 +1870,7 @@ export function createBrowserAgent(
           decision.confidence < jevChoiceConfidenceThreshold) {
         throw new BrowserDecisionUnavailable('The decision provider is not confident enough to choose the next browser action. Please clarify the goal or ask Jarvis to continue.');
       }
-      if (runtime?.state) runtime.state.progress.awaitingSingleActionFollowUp = false;
+      if (runtime?.state) delete runtime.state.progress.awaitingSingleActionFollowUp;
       if (decision.operation === 'blocked') {
         throw new ToolRefusal('BLOCKED: This browser action is unsafe or unclear. Please tell Jarvis what to do next.');
       }
@@ -1957,6 +1974,18 @@ export function createBrowserAgent(
         };
       } else if (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') {
         const direction = decision.operation === 'scroll_up' ? 'up' : 'down';
+        const scrollKeyFor = (el: BrowserElement | undefined) => `${direction}\u0000${el ? controlKey(el) : 'page'}`;
+        const unchangedScrollResult = (label: string) => ({
+          tabId: tab.id,
+          step,
+          operation: decision.operation,
+          target: label,
+          completed: true,
+          outcome: 'unverified' as const,
+          actionOutcome: (direction === 'down' ? 'scroll_down_unverified' : 'scroll_up_unverified') as BrowserActionOutcome,
+          observed: formatObservedSnapshot(snapshot),
+          detail: `Sent one scroll ${direction} command on ${label} in ${browserTargetFor().phrase}, but the page snapshot remained unchanged. I did not scroll again.`,
+        });
         if (decision.targetIndex !== undefined) {
           const target = snapshot.elements.find(({ index }) => index === decision.targetIndex);
           if (!target) throw new ToolRefusal('The selected browser element is no longer in the current page snapshot.');
@@ -1973,10 +2002,13 @@ export function createBrowserAgent(
                 target: targetLabel,
                 completed: true,
                 outcome: 'not_completed',
+                actionOutcome: direction === 'down' ? 'at_bottom' : 'at_top',
                 observed: formatObservedSnapshot(snapshot),
                 detail: `${targetLabel} in ${browserTargetFor().phrase} is already at the ${edge} (${hint}); nothing was scrolled.`,
               };
             }
+          } else if (runtime?.state?.progress.unchangedScrolls?.has(scrollKeyFor(target))) {
+            return unchangedScrollResult(targetLabel);
           }
           if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
           action = { ...snapshotAction(snapshot, tab.id, target.index, 'scroll'), direction };
@@ -1995,6 +2027,7 @@ export function createBrowserAgent(
                 target: targetLabel,
                 completed: true,
                 outcome: 'not_completed',
+                actionOutcome: direction === 'down' ? 'at_bottom' : 'at_top',
                 observed: formatObservedSnapshot(snapshot),
                 detail: `${targetLabel} in ${browserTargetFor().phrase} is already at the ${edge} (${hint}); nothing was scrolled.`,
               };
@@ -2004,6 +2037,9 @@ export function createBrowserAgent(
           } else {
             // Never infer an arbitrary first element is the root scroll area; send page-level scroll without elementIndex.
             targetLabel = 'page';
+            if (runtime?.state?.progress.unchangedScrolls?.has(scrollKeyFor(undefined))) {
+              return unchangedScrollResult(targetLabel);
+            }
             if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
             action = { tabId: tab.id, snapshotId: snapshot.snapshotId, action: 'scroll', direction };
           }
@@ -2014,6 +2050,9 @@ export function createBrowserAgent(
           }
           scrollTarget = fallback;
           targetLabel = 'page';
+          if (runtime?.state?.progress.unchangedScrolls?.has(scrollKeyFor(fallback))) {
+            return unchangedScrollResult(targetLabel);
+          }
           if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
           action = { ...snapshotAction(snapshot, tab.id, fallback.index, 'scroll'), direction };
         }
@@ -2068,6 +2107,7 @@ export function createBrowserAgent(
               target: targetLabel,
               completed: true,
               outcome: 'unverified',
+              actionOutcome: 'click_unchanged',
               observed: formatObservedSnapshot(snapshot),
               detail,
             };
@@ -2096,6 +2136,7 @@ export function createBrowserAgent(
             ...(targetLabel ? { target: targetLabel } : {}),
             completed: true,
             outcome: 'not_completed',
+            actionOutcome: direction === 'down' ? 'at_bottom' : 'at_top',
             observed: formatObservedSnapshot(snapshot),
             detail: `Could not scroll ${direction} on ${targetLabel ?? 'the page'} in ${browserTargetFor().phrase} because it is already at the ${edge} or not scrollable. Sharing is unchanged and nothing was scrolled.`,
           };
@@ -2108,7 +2149,7 @@ export function createBrowserAgent(
       }
       if (signal.aborted) throw signal.reason;
       const surfacePhrase = browserTargetFor().phrase;
-      if (runtime?.state && decision.completesGoal === true) {
+      if (runtime?.state) {
         if (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') {
           const direction = decision.operation === 'scroll_up' ? 'up' : 'down';
           runtime.state.progress.phase = 'reading';
@@ -2117,28 +2158,47 @@ export function createBrowserAgent(
           runtime.state.lastSnapshot = postSnapshot;
           const observed = formatObservedSnapshot(postSnapshot);
           const targetField = targetLabel ? { target: targetLabel } : {};
-          if (internalOrigin && scrollTarget && isScrollAreaElement(scrollTarget)) {
+          const confirmedScrollArea = internalOrigin && scrollTarget && isScrollAreaElement(scrollTarget);
+          const pageChanged = postSnapshot.url !== snapshot.url || elementsDiffer(snapshot.elements, postSnapshot.elements);
+          if (confirmedScrollArea) {
             // Confirmed Windows client contract: acted:true + action:"scroll" is returned only after >= 1px movement.
-            return {
-              tabId: tab.id, step, operation: decision.operation, ...targetField,
-              completed: true, outcome: 'completed', verification: 'verified', observed,
-              detail: `Scrolled ${direction} on ${targetLabel} in ${surfacePhrase} and confirmed movement.`,
-            };
+            if (decision.completesGoal === true) {
+              return {
+                tabId: tab.id, step, operation: decision.operation, ...targetField,
+                completed: true, outcome: 'completed', actionOutcome: direction === 'down' ? 'scrolled_down' : 'scrolled_up',
+                verification: 'verified', observed,
+                detail: `Scrolled ${direction} on ${targetLabel} in ${surfacePhrase} and confirmed movement.`,
+              };
+            }
+            runtime.state.progress.nextSnapshot = postSnapshot;
+            runtime.state.progress.unchangedScrolls?.clear();
+          } else if (pageChanged) {
+            if (decision.completesGoal === true) {
+              return {
+                tabId: tab.id, step, operation: decision.operation, ...targetField,
+                completed: true, outcome: 'completed', actionOutcome: direction === 'down' ? 'scrolled_down' : 'scrolled_up',
+                verification: 'verified', observed,
+                detail: `Scrolled ${direction} in ${surfacePhrase} and verified the visible page content updated.`,
+              };
+            }
+            runtime.state.progress.nextSnapshot = postSnapshot;
+            runtime.state.progress.unchangedScrolls?.clear();
+          } else {
+            if (decision.completesGoal === true) {
+              return {
+                tabId: tab.id, step, operation: decision.operation, ...targetField,
+                completed: true, outcome: 'unverified',
+                actionOutcome: direction === 'down' ? 'scroll_down_unverified' : 'scroll_up_unverified',
+                observed,
+                detail: `Sent one scroll ${direction} command in ${surfacePhrase} and the browser confirmed it, but this client snapshot does not report a scroll area so movement could not be independently verified. I did not scroll again.`,
+              };
+            }
+            runtime.state.progress.nextSnapshot = postSnapshot;
+            runtime.state.progress.unchangedScrolls ??= new Set();
+            runtime.state.progress.unchangedScrolls.add(`${direction}\u0000${scrollTarget ? controlKey(scrollTarget) : 'page'}`);
+            runtime.state.progress.awaitingSingleActionFollowUp = decision.operation;
           }
-          if (postSnapshot.url !== snapshot.url || elementsDiffer(snapshot.elements, postSnapshot.elements)) {
-            return {
-              tabId: tab.id, step, operation: decision.operation, ...targetField,
-              completed: true, outcome: 'completed', verification: 'verified', observed,
-              detail: `Scrolled ${direction} in ${surfacePhrase} and verified the visible page content updated.`,
-            };
-          }
-          return {
-            tabId: tab.id, step, operation: decision.operation, ...targetField,
-            completed: true, outcome: 'unverified', observed,
-            detail: `Sent one scroll ${direction} command in ${surfacePhrase} and the browser confirmed it, but this client snapshot does not report a scroll area so movement could not be independently verified. I did not scroll again.`,
-          };
-        }
-        if (decision.operation === 'click' && clickedTarget) {
+        } else if (decision.operation === 'click' && clickedTarget) {
           runtime.state.progress.phase = 'reading';
           const postSnapshot = await executor.snapshot(tab.id, signal);
           refuseGmailComputerAccess(postSnapshot.url, postSnapshot.title);
@@ -2148,18 +2208,23 @@ export function createBrowserAgent(
             !postSnapshot.elements.some((element) => sameControl(element, clickedTarget));
           const targetStateChanged = postSnapshot.elements.some((element) =>
             sameControl(element, clickedTarget) && element.value !== clickedTarget.value);
-          if (urlChanged || targetDismissed || targetStateChanged) {
+          const progressed = urlChanged || targetDismissed || targetStateChanged;
+          if (progressed && decision.completesGoal === true) {
             return {
               tabId: tab.id, step, operation: 'click', ...(targetLabel ? { target: targetLabel } : {}),
-              completed: true, outcome: 'completed', verification: 'verified',
+              completed: true, outcome: 'completed', actionOutcome: 'clicked', verification: 'verified',
               observed: formatObservedSnapshot(postSnapshot),
               detail: `Clicked ${targetLabel} in ${surfacePhrase} and verified the page updated.`,
             };
           }
           runtime.state.progress.nextSnapshot = postSnapshot;
-          runtime.state.progress.unchangedClickedControls ??= new Set();
-          runtime.state.progress.unchangedClickedControls.add(controlKey(clickedTarget));
-          runtime.state.progress.awaitingSingleActionFollowUp = true;
+          if (progressed || (decision.completesGoal !== true && elementsDiffer(snapshot.elements, postSnapshot.elements))) {
+            runtime.state.progress.unchangedClickedControls?.clear();
+          } else {
+            runtime.state.progress.unchangedClickedControls ??= new Set();
+            runtime.state.progress.unchangedClickedControls.add(controlKey(clickedTarget));
+            runtime.state.progress.awaitingSingleActionFollowUp = 'click';
+          }
         }
       }
       if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action completed.', signal);
@@ -2458,6 +2523,7 @@ export function createBrowserAgent(
           if (result.outcome === 'not_completed' || result.outcome === 'unverified') {
             return {
               status: result.outcome,
+              ...(result.actionOutcome ? { actionOutcome: result.actionOutcome } : {}),
               acted: runState.acted,
               browser: target.label,
               tabId: tab.id,
@@ -2469,6 +2535,7 @@ export function createBrowserAgent(
           if (result.outcome === 'completed') {
             return {
               status: 'completed',
+              ...(result.actionOutcome ? { actionOutcome: result.actionOutcome } : {}),
               acted: runState.acted,
               ...(progress.navigatedUrl ? { navigated: true } : {}),
               browser: target.label,
@@ -2482,6 +2549,7 @@ export function createBrowserAgent(
             const observed = formatObservedSnapshot(runState.lastSnapshot);
             return {
               status: 'completed',
+              actionOutcome: 'observed',
               acted: false,
               browser: target.label,
               tabId: tab.id,
@@ -2492,6 +2560,8 @@ export function createBrowserAgent(
           }
           return {
             status: 'completed',
+            actionOutcome: 'verified',
+            acted: runState.acted,
             browser: target.label,
             tabId: tab.id,
             steps: step,
@@ -2516,6 +2586,7 @@ export function createBrowserAgent(
         await publishProgress(request, viewId, { ...last, final: true }, deadline, created);
         return {
           status: 'not_completed',
+          actionOutcome: 'not_completed',
           acted: false,
           browser: target.label,
           tabId: runState.lastSnapshot.tabId,
@@ -2580,8 +2651,16 @@ export function createBrowserAgent(
       }
       if (progress.awaitingSingleActionFollowUp && runState.acted && tab && seen &&
           !signal.aborted && !deadline.aborted && progress.phase === 'deciding' && error instanceof BrowserDecisionUnavailable) {
+        const followUp = progress.awaitingSingleActionFollowUp;
+        const actionOutcome: BrowserActionOutcome = followUp === 'scroll_down'
+          ? 'scroll_down_unverified'
+          : followUp === 'scroll_up'
+            ? 'scroll_up_unverified'
+            : 'click_unchanged';
         const message = cleanObservedText(
-          `Clicked the requested control once in ${target.phrase}, but the next step could not be decided so completion could not be verified. I did not click it again. Check the page before repeating.`,
+          followUp === 'click'
+            ? `Clicked the requested control once in ${target.phrase}, but the next step could not be decided so completion could not be verified. I did not click it again. Check the page before repeating.`
+            : `Sent one scroll ${followUp === 'scroll_down' ? 'down' : 'up'} command in ${target.phrase}, but the next step could not be decided so movement could not be verified. I did not scroll again. Check the page before repeating.`,
           490,
         );
         last = { ...last, detail: message };
@@ -2590,6 +2669,7 @@ export function createBrowserAgent(
         }
         return {
           status: 'unverified',
+          actionOutcome,
           verification: 'unavailable',
           acted: true,
           browser: target.label,

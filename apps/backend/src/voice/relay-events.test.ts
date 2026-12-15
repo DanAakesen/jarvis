@@ -9,7 +9,7 @@ import type { ConversationAgentInput } from '../core/chat-agent.js';
 import type { ReflexClassifier } from '../core/reflex.js';
 import type { ToolCallStore } from '../core/tool-calls.js';
 import type { WindowsBrowserFrame } from '../core/windows-browser.js';
-import { windowsOriginForMessage, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { windowsOriginForMessage, windowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
 import { failureCopy } from '@jarvis/contracts';
@@ -1179,8 +1179,9 @@ describe('GPT-Live authoritative client events', () => {
       await expect(read(first, grant)).rejects.toThrow(/Sharing ended/u);
       delegate(relay, 'heard', 400);
       await until(() => inputs.length === 2, 'the utterance heard before the switch');
-      // That utterance keeps where it was bound; the old share is still revoked for it.
-      expect(bound[1]).toMatchObject({ tabId: first, grant });
+      // That utterance keeps its bound tab (no silent retarget to second), and strips the revoked grant at dispatch.
+      expect(bound[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: first });
+      expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
       expect((await turn('switched', 600)).origin).toMatchObject({ clientId: lease, tabId: second, grant: next });
 
       // A duplicate or reordered revision changes nothing and keeps the current share.
@@ -1522,6 +1523,144 @@ describe('GPT-Live authoritative client events', () => {
       expect(commands.slice(beforeFastPath)).toEqual([
         expect.objectContaining({ operation: 'control', revision: 'r-voice-1', ref: 'rail-chat', action: 'select' }),
       ]);
+    }, 30_000);
+
+    it('revalidates live Windows tab share/unshare grants at Voice dispatch without using revoked grants or retargeting tabs (#2553)', async () => {
+      const { coreModule } = await import('../core/index.js');
+      const lease = crypto.randomUUID();
+      const tab1 = `web-${crypto.randomUUID()}`;
+      const tab2 = `web-${crypto.randomUUID()}`;
+      const grant1 = crypto.randomUUID();
+      const grant2 = crypto.randomUUID();
+      const inputs: ConversationAgentInput[] = [];
+      const piOrigins: Array<WindowsTurnOrigin | undefined> = [];
+      const offeredToDecision: Array<string[]> = [];
+      let browserDoCalls = 0;
+      const seenToolOrigins: Array<WindowsTurnOrigin | undefined> = [];
+      const relay = await startRelay(storeFor('726'), {
+        async *stream(input) {
+          inputs.push(input);
+          piOrigins.push(windowsOriginForMessage(relay.owner, input.messageId));
+          yield 'Handled by PI.';
+        },
+      }, [], {
+        modules: [coreModule, {
+          id: 'test-browser',
+          registerRoutes: async () => {},
+          tools: [{
+            name: 'browser_do',
+            description: 'Browser automation stub',
+            effect: 'external',
+            reflexSafe: true,
+            inputSchema: {
+              type: 'object',
+              properties: { goal: { type: 'string' }, url: { type: 'string' }, newTab: { type: 'boolean' } },
+              required: ['goal'],
+              additionalProperties: false,
+            },
+            execute: async () => {
+              browserDoCalls += 1;
+              const origin = windowsTurn.getStore();
+              seenToolOrigins.push(origin);
+              if (!origin?.grant || relay.broker.windowsBrowser.isRevoked(origin.grant)) {
+                throw new Error('Revoked or missing grant reached browser_do');
+              }
+              return {
+                status: 'completed',
+                actionOutcome: 'scrolled_down',
+                acted: true,
+                browser: 'shared internal browser tab',
+                tabId: origin.tabId ?? tab1,
+                steps: 1,
+                result: 'Scrolled down.',
+              };
+            },
+          }],
+        }],
+        toolCallStore: { record: async () => {} } as never,
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            offeredToDecision.push(targets.map(({ choice }) => choice));
+            const sharedTarget = targets.find(({ choice }) => choice === 'browser_shared_page');
+            if (sharedTarget) {
+              return {
+                addressed: true, intent: 'action' as const, confidence: 0.96,
+                needsConfirmation: false, wholeRequest: true, target: sharedTarget,
+              };
+            }
+            return {
+              addressed: true, intent: 'action' as const, confidence: 0.96,
+              needsConfirmation: false, wholeRequest: false, target: null,
+            };
+          },
+        },
+      });
+      const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: tab1, title: 'Tab 1' }, { viewId: tab2, title: 'Tab 2' }],
+        contextPanelOpen: true,
+      }, lease);
+
+      const sendUpdate = async (revision: number, origin: Record<string, unknown>, tabGrant?: string) => {
+        const before = relay.received.filter(e => e.type === 'jarvis.voice.windows.context.result').length;
+        relay.browser.send(JSON.stringify({
+          type: 'jarvis.voice.windows.context', revision, windowsOrigin: origin,
+          ...(tabGrant ? { windowsTabGrant: tabGrant } : {}),
+        }));
+        await until(() => relay.received.filter(e => e.type === 'jarvis.voice.windows.context.result').length > before,
+          `context result ${revision}`);
+        return relay.received.filter(e => e.type === 'jarvis.voice.windows.context.result').at(-1);
+      };
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      // Bind call on unshared tab1.
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 },
+      }));
+
+      // Case 1: Utterance starts on unshared tab1; Dan shares tab1 mid-utterance before transcript settles.
+      say(relay, 'share-mid-in', 'Scroll down', 0, 100);
+      await until(() => heard(relay, 'Scroll down'), 'partial heard before mid-utterance share');
+      expect(await sendUpdate(1, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant1))
+        .toMatchObject({ revision: 1, applied: true });
+      delegate(relay, 'share-mid', 100);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'share-mid'), 'mid-utterance share fast path');
+      expect(commentary(relay).find(e => e.delegation_id === 'share-mid')?.content)
+        .toBe('Scrolled down on the shared browser page.');
+      expect(browserDoCalls).toBe(1);
+      expect(seenToolOrigins[0]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1, grant: grant1 });
+      expect(inputs).toHaveLength(0);
+
+      // Case 2: Utterance starts on shared tab1 (grant1); Dan unshares tab1 mid-utterance before transcript settles.
+      say(relay, 'unshare-mid-in', 'Scroll down again', 300, 400);
+      await until(() => heard(relay, 'Scroll down again'), 'partial heard before mid-utterance unshare');
+      expect(await sendUpdate(2, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }))
+        .toMatchObject({ revision: 2, applied: true });
+      delegate(relay, 'unshare-mid', 400);
+      await until(() => inputs.length === 1, 'unshared turn reaches PI without revoked grant');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(1);
+      expect(piOrigins[0]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+      expect(inputs[0]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 3: Utterance starts on shared tab1 (grant2); Dan switches to shared tab2 mid-utterance.
+      // Must NOT retarget to tab2 and must NOT carry revoked grant2.
+      expect(await sendUpdate(3, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant2))
+        .toMatchObject({ revision: 3, applied: true });
+      say(relay, 'switch-mid-in', 'Scroll this page', 600, 700);
+      await until(() => heard(relay, 'Scroll this page'), 'partial heard before mid-utterance tab switch');
+      const grant3 = crypto.randomUUID();
+      expect(await sendUpdate(4, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant3))
+        .toMatchObject({ revision: 4, applied: true });
+      delegate(relay, 'switch-mid', 700);
+      await until(() => inputs.length === 2, 'tab-switched turn preserves tab1 without revoked grant');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(1);
+      expect(piOrigins[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+      expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
     }, 30_000);
 
     it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {
