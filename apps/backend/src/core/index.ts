@@ -32,7 +32,8 @@ import { executePhoneTool } from '../phone/approval.js';
 import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusResponseSchema } from '../system-status.js';
 import { toolArgumentRefusal, unexpectedToolArgument } from './tool-arguments.js';
 import { startWorkPresentation } from './work-presentation.js';
-import { voiceWindowTurn } from './chat-blocks.js';
+import { archiveVoiceWindow, voiceWindowTurn } from './chat-blocks.js';
+import { nativeResultTurn, type NativeResultTurnContext } from './native-results.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import { safeErrorFields } from '../logging.js';
 
@@ -299,9 +300,15 @@ export const coreModule: BackendModule = {
         reply.raw.once('close', abortOnClose);
         const carPlay = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' &&
           request.headers['x-jarvis-voice-surface'] === 'carplay';
+        const presentationSurface = carPlay ? 'carplay' : voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat';
         const presentation = smoke || brain ? undefined : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
           messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
-          carPlay ? 'carplay' : voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat'));
+          presentationSurface));
+        const isVoiceTurn = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId;
+        const archiveVoiceResult = (isVoiceTurn || (voiceItemHeader !== undefined && validMessageId)) && phoneSessionId === undefined;
+        const nativeTurnContext: NativeResultTurnContext | undefined = validMessageId && !smoke && !brain
+          ? { ownerId: app.ownerObjectId, turnId: messageId!, staged: [], deletedCalendarEvents: [] }
+          : undefined;
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
         try {
@@ -316,8 +323,11 @@ export const coreModule: BackendModule = {
               signal: controller.signal,
               execute: () => tool.execute(request.body, request, controller.signal),
             });
-          const run = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId
-            ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, execute) : execute;
+          const withNativeTurn = nativeTurnContext
+            ? () => nativeResultTurn.run(nativeTurnContext, execute)
+            : execute;
+          const run = isVoiceTurn
+            ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, withNativeTurn) : withNativeTurn;
           result = validMessageId
             ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
             : await run();
@@ -353,6 +363,29 @@ export const coreModule: BackendModule = {
           }
         } finally {
           if (outcome === 'error') app.systemHealthDiagnostics.record('failed');
+          if (outcome === 'ok' && nativeTurnContext) {
+            const committed = app.nativeResults?.recordToolResult({
+              ownerId: nativeTurnContext.ownerId,
+              turnId: nativeTurnContext.turnId,
+              toolName: tool.name,
+              toolInput: request.body,
+              result,
+              staged: nativeTurnContext.staged,
+              deletedCalendarEvents: nativeTurnContext.deletedCalendarEvents,
+            });
+            const calendarHandledByPresentation =
+              (committed?.voiceArchive?.payload?.kind === 'calendar' ||
+                (committed?.voiceArchive?.payload === null && committed.voiceArchive.viewId === `google-${nativeTurnContext.turnId}`)) &&
+              presentationSurface !== 'chat';
+            if (archiveVoiceResult && committed?.voiceArchive && !calendarHandledByPresentation && app.conversationStore?.saveVoiceWindow) {
+              void archiveVoiceWindow(
+                { app, turnId: messageId! },
+                committed.voiceArchive.viewId,
+                committed.voiceArchive.view,
+                committed.voiceArchive.payload,
+              ).catch(() => {});
+            }
+          }
           presentation?.finish(result, outcome === 'ok');
           request.raw.removeListener('aborted', abortOnRequest);
           reply.raw.removeListener('close', abortOnClose);

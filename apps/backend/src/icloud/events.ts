@@ -1,5 +1,6 @@
 import ICAL from 'ical.js';
 import { calendarLocalTime, localDateTimeUtc } from '../calendar-time.js';
+import { attachVerifiedCalendarIdentity } from '../core/native-results.js';
 import type { Appointment } from '../google/calendar-edit-routes.js';
 import { eventKey, strongTag, unavailable, type CalDav, type Collection } from './caldav.js';
 import { CalendarError } from './credentials.js';
@@ -64,7 +65,7 @@ export function readEvents(resource: Resource, calendar: Collection, timeZone: s
       if (item.summary && typeof item.summary !== 'string') throw unavailable();
       const self = item.attendees.find(p => personal.matches(String(p.getFirstValue()).replace(/^mailto:/iu, '')));
       const answer = String(self?.getParameter('partstat') ?? 'NEEDS-ACTION').toLowerCase();
-      events.push({
+      const personalEvent: Record<string, unknown> = {
         id: (original?.toICALString() ?? '') + '_' + resource.file, iCalUID: master.uid,
         summary: item.summary || '(No title)', location: item.location, description: item.description,
         start: allDay ? { date: startDate.toString() } : { dateTime: start.toISOString() },
@@ -72,7 +73,13 @@ export function readEvents(resource: Resource, calendar: Collection, timeZone: s
         transparency: free ? 'transparent' : 'opaque', status: 'confirmed',
         ...(self ? { attendees: [{ self: true, responseStatus: answer === 'needs-action' ? 'needsAction' : answer }] } : {}),
         ...(original ? { recurringEventId: '_' + resource.file, originalStartTime } : {}),
+      };
+      attachVerifiedCalendarIdentity(personalEvent, {
+        calendarId: calendar.id,
+        eventId: eventKey(calendar.id, resource.file, original?.toICALString()),
+        readOnly: calendar.readOnly || blocked || !etag,
       });
+      events.push(personalEvent);
       return;
     }
     const id = eventKey(calendar.id, resource.file, original?.toICALString());

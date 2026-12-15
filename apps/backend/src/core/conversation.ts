@@ -7,7 +7,7 @@ import { registerSseShutdown } from './sse.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, windowsOriginSchema, type WindowsOriginInput } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
-import { chatBlockLimits, type ConversationSearchPage } from '@jarvis/contracts';
+import { chatBlockLimits, nativeResultsSchema, type ConversationSearchPage } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import type {
   ConversationChannel,
@@ -270,6 +270,7 @@ const historySchema = {
           },
           at: { type: 'string', format: 'date-time' },
           blocks: { type: 'array', maxItems: chatBlockLimits.blocksPerMessage, items: { type: 'object', additionalProperties: true } },
+          nativeResults: nativeResultsSchema,
           toolCalls: {
             type: 'array',
             items: {
@@ -745,6 +746,7 @@ return {
         app.chatBlocks.discard(sessionId);
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
+        const nativeResultMessages = new Set<string>([userMessage.id]);
         try {
           // A shared Windows tab keeps the fast path; other shared screens leave the whole turn to PI.
           const classifier = request.requireSharedScreenContext && !(origin && sharedTab)
@@ -818,6 +820,7 @@ ${fastPathNote}` : earlierAnswer;
           let isSteering = false;
           let firstTurnTokenLogged = false;
           while (!controller.signal.aborted) {
+            nativeResultMessages.add(turnMessageId);
             let partial = '';
             let partialBytes = 0;
             let lastCodeUnit = NaN;
@@ -1020,7 +1023,15 @@ ${fastPathNote}` : earlierAnswer;
             }
             if (nextFollowUp) {
               activeTurn.phase = 'model';
-              const partialBlocks = app.chatBlocks.take(sessionId);
+              const rawPartialBlocks = app.chatBlocks.take(sessionId);
+              const finalizedPartial = app.nativeResults?.finalizeChatReply({
+                app,
+                ownerId: app.ownerObjectId,
+                turnId: turnMessageId,
+                blocks: rawPartialBlocks,
+              });
+              const partialBlocks = finalizedPartial?.blocks ?? rawPartialBlocks;
+              const partialNativeResults = finalizedPartial?.nativeResults;
               const partialMessage = partial.trim() || partialBlocks.length > 0
                 ? await store.addMessage({
                   sessionId,
@@ -1029,6 +1040,7 @@ ${fastPathNote}` : earlierAnswer;
                   model: piRequested ? 'pi' : null,
                   interrupted,
                   ...(partialBlocks.length > 0 ? { blocks: partialBlocks } : {}),
+                  ...(partialNativeResults && partialNativeResults.length > 0 ? { nativeResults: partialNativeResults } : {}),
                 })
                 : null;
               if (partialMessage) yield streamEvent(interrupted ? 'interrupted' : 'continued', partialMessage);
@@ -1043,7 +1055,15 @@ ${fastPathNote}` : earlierAnswer;
             if (interrupted) {
               throw new Error('Chat turn was interrupted without a steering message');
             }
-            const replyBlocks = app.chatBlocks.take(sessionId);
+            const rawReplyBlocks = app.chatBlocks.take(sessionId);
+            const finalizedReply = app.nativeResults?.finalizeChatReply({
+              app,
+              ownerId: app.ownerObjectId,
+              turnId: turnMessageId,
+              blocks: rawReplyBlocks,
+            });
+            const replyBlocks = finalizedReply?.blocks ?? rawReplyBlocks;
+            const replyNativeResults = finalizedReply?.nativeResults;
             if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError();
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
@@ -1055,6 +1075,7 @@ ${fastPathNote}` : earlierAnswer;
               model: piRequested ? 'pi' : null,
               replyToTurnId: userMessage.id,
               ...(replyBlocks.length > 0 ? { blocks: replyBlocks } : {}),
+              ...(replyNativeResults && replyNativeResults.length > 0 ? { nativeResults: replyNativeResults } : {}),
               ...(app.replyNotificationsEnabled ? {
                 replyNotification: {
                   ownerObjectId: request.principal!.objectId,
@@ -1127,6 +1148,7 @@ ${fastPathNote}` : earlierAnswer;
           }
           activeTurn.roundController = null;
           app.chatBlocks.discard(sessionId);
+          for (const id of nativeResultMessages) app.nativeResults?.discardTurn(app.ownerObjectId, id);
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
           for (const id of windowsMessages) releaseWindowsTurn(id);
           if (activeTurns.get(sessionId) === activeTurn) activeTurns.delete(sessionId);

@@ -23,7 +23,10 @@ import type {
   AddProactiveMessageResult,
 } from '../core/conversation-store.js';
 import { InvalidConversationAttachmentsError } from '../core/conversation-store.js';
-import { chatBlockLimits, isChatBlock, type ChatBlock } from '@jarvis/contracts';
+import {
+  chatBlockLimits, filterNativeResultsForBlocks, isChatBlock, isNativeResult, isNativeResults,
+  type ChatBlock, type NativeResult,
+} from '@jarvis/contracts';
 import { trustedBlobHostFromEnvironment } from '../core/generated-view-validation.js';
 import { normalizeVisualContext, persistedVisualContext } from '../core/visual-context.js';
 import {
@@ -122,8 +125,11 @@ function messageFromRow(row: MessageRow): ConversationMessage {
   let replyToTurnId: string | undefined;
   let reminderItemId: string | undefined;
   let blocks: ChatBlock[] = [];
+  let nativeResults: NativeResult[] | undefined;
   try {
-    const metadata = row.metadata ? JSON.parse(row.metadata) as { visualContext?: unknown; blocks?: unknown; replyToTurnId?: unknown; reminderItemId?: unknown } : undefined;
+    const metadata = row.metadata
+      ? JSON.parse(row.metadata) as { visualContext?: unknown; blocks?: unknown; nativeResults?: unknown; replyToTurnId?: unknown; reminderItemId?: unknown }
+      : undefined;
     if (row.role === 'jarvis' && typeof metadata?.reminderItemId === 'string' &&
         /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/iu.test(metadata.reminderItemId)) reminderItemId = metadata.reminderItemId;
     visualContext = metadata?.visualContext === undefined ? undefined : normalizeVisualContext(metadata.visualContext, true);
@@ -132,6 +138,9 @@ function messageFromRow(row: MessageRow): ConversationMessage {
       const trustedBlobHost = trustedBlobHostFromEnvironment();
       blocks = metadata.blocks.filter((block): block is ChatBlock =>
         isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {})).map(block => restoreArchivedImage(block, trustedBlobHost));
+      if (blocks.length > 0 && metadata.nativeResults !== undefined) {
+        nativeResults = filterNativeResultsForBlocks(metadata.nativeResults, blocks);
+      }
     }
   } catch { /* Ignore malformed legacy metadata. */ }
   return {
@@ -145,6 +154,7 @@ function messageFromRow(row: MessageRow): ConversationMessage {
     ...(reminderItemId ? { reminderItemId } : {}),
     ...(visualContext ? { metadata: { visualContext } } : {}),
     ...(blocks.length > 0 ? { blocks } : {}),
+    ...(nativeResults ? { nativeResults } : {}),
   };
 }
 
@@ -224,6 +234,11 @@ function messageMetadata(input: Parameters<ConversationStore['addMessage']>[0]):
   if (replyToTurnId !== undefined && (input.role !== 'jarvis' || input.interrupted || !validReplyToTurnId(replyToTurnId))) {
     throw new TypeError('Invalid reply turn ID');
   }
+  if (input.nativeResults !== undefined) {
+    if (input.role !== 'jarvis' || input.blocks === undefined || !isNativeResults(input.nativeResults, input.blocks)) {
+      throw new TypeError('Invalid native results');
+    }
+  }
   if (input.blocks !== undefined) {
     const trustedBlobHost = trustedBlobHostFromEnvironment();
     const options = trustedBlobHost ? { trustedBlobHost } : {};
@@ -231,7 +246,11 @@ function messageMetadata(input: Parameters<ConversationStore['addMessage']>[0]):
         input.blocks.length > chatBlockLimits.blocksPerMessage || !input.blocks.every((block) => isChatBlock(block, options))) {
       throw new TypeError('Invalid message blocks');
     }
-    return JSON.stringify({ blocks: input.blocks, replyToTurnId });
+    return JSON.stringify({
+      blocks: input.blocks,
+      ...(input.nativeResults === undefined ? {} : { nativeResults: input.nativeResults }),
+      replyToTurnId,
+    });
   }
   if (input.visualContext === undefined) return replyToTurnId === undefined ? null : JSON.stringify({ replyToTurnId });
   const visualContext = normalizeVisualContext(input.visualContext, true);
@@ -336,10 +355,13 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
   let initialized = false;
   let fullTextSearchAvailable = false;
   async function saveWindow(channel: 'voice' | 'chat', owner: string, turnId: string, sourceItemId: string,
-    block: Extract<ChatBlock, { type: 'voice-window' | 'view' }>) {
+    block: Extract<ChatBlock, { type: 'voice-window' | 'view' }>, nativeResult?: NativeResult) {
     if (!validReplyToTurnId(turnId)) return false;
     const trustedBlobHost = trustedBlobHostFromEnvironment();
     if (!isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {})) throw new TypeError('Invalid conversation window');
+    if (nativeResult !== undefined && (!isNativeResult(nativeResult) || nativeResult.blockId !== block.id)) {
+      throw new TypeError('Invalid conversation window native result');
+    }
     const result = await pool.request()
       .input('channel', sql.NVarChar(16), channel)
       .input('turnId', sql.BigInt, BigInt(turnId))
@@ -348,7 +370,11 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       .input('requestedVersion', sql.Int, block.artifactVersion ?? null)
       .input('sourceItemId', sql.NVarChar(128), sourceItemId)
       .input('title', sql.NVarChar(200), block.title)
-      .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ blocks: [block], ...(channel === 'voice' ? { replyToTurnId: turnId } : {}) }))
+      .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({
+        blocks: [block],
+        ...(nativeResult ? { nativeResults: [nativeResult] } : {}),
+        ...(channel === 'voice' ? { replyToTurnId: turnId } : {}),
+      }))
       .query<{ id: string }>(`IF @artifactId IS NOT NULL
         BEGIN
           DECLARE @version int = (SELECT COALESCE(@requestedVersion, artifact.version_number)
@@ -364,7 +390,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
                WHERE m.id = @turnId AND m.role = N'dan' AND s.channel = @channel) AS source
         ON target.jarvis_session_id = source.id AND target.source_item_id = @sourceItemId AND target.role = N'jarvis'
         WHEN MATCHED THEN UPDATE SET text = @title,
-          metadata = JSON_MODIFY(@metadata, '$.blocks[0].id', JSON_VALUE(target.metadata, '$.blocks[0].id'))
+          metadata = CASE
+            WHEN JSON_QUERY(@metadata, '$.nativeResults') IS NOT NULL
+              THEN JSON_MODIFY(
+                JSON_MODIFY(@metadata, '$.blocks[0].id', JSON_VALUE(target.metadata, '$.blocks[0].id')),
+                '$.nativeResults[0].blockId', JSON_VALUE(target.metadata, '$.blocks[0].id')
+              )
+            ELSE JSON_MODIFY(@metadata, '$.blocks[0].id', JSON_VALUE(target.metadata, '$.blocks[0].id'))
+          END
         WHEN NOT MATCHED THEN INSERT (jarvis_session_id, role, text, language, interrupted, source_item_id, metadata)
           VALUES (source.id, N'jarvis', @title, source.language, 0, @sourceItemId, @metadata)
         OUTPUT CONVERT(varchar(20), inserted.id) AS id;`);
@@ -463,8 +496,10 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.recordset[0]?.session_exists === 1;
     },
 
-    saveVoiceWindow: (owner, turnId, sourceItemId, block) => saveWindow('voice', owner, turnId, sourceItemId, block),
-    saveChatWindow: (owner, turnId, sourceItemId, block) => saveWindow('chat', owner, turnId, sourceItemId, block),
+    saveVoiceWindow: (owner, turnId, sourceItemId, block, nativeResult) =>
+      saveWindow('voice', owner, turnId, sourceItemId, block, nativeResult),
+    saveChatWindow: (owner, turnId, sourceItemId, block, nativeResult) =>
+      saveWindow('chat', owner, turnId, sourceItemId, block, nativeResult),
 
     readDraft: owner => readDraft(pool, owner),
     writeDraft: (owner, text, revision) => writeDraft(pool, owner, text, revision),

@@ -268,8 +268,43 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   const app = request.server;
   const input = object(rawInput);
   const google = tool.startsWith('calendar_') || tool.startsWith('mail_');
+  const calendar = tool.startsWith('calendar_');
   const selected = vaultTools.has(tool) || repoTools.has(tool) || taskTools.has(tool) || google || tool === 'web_search' || tool === 'search_web';
-  if (!selected || (surface !== 'carplay' && !app.workspaceCommands.isConnected(app.ownerObjectId)) || signal.aborted) return { finish: () => {} };
+  const buildGoogleView = (value: Record<string, unknown>): GeneratedView | undefined => {
+    const shown = googlePresentation(tool, value);
+    if (!shown) return undefined;
+    // An incomplete result is a partial source with the same static note as the in-view line.
+    const updatedAt = new Date().toISOString();
+    const incomplete = shown.incomplete;
+    const source: GeneratedViewSource = incomplete === undefined
+      ? { id: 'now', status: 'complete', updatedAt }
+      : { id: 'now', status: 'partial', updatedAt, reason: incomplete };
+    return 'items' in shown
+      ? { version: 1, title: shown.title, renderer: 'list', source, data: { items: shown.items } }
+      : { version: 1, title: shown.title, renderer: 'status', source, data: shown.status };
+  };
+  const archiveVoiceCalendar = (value: Record<string, unknown>, forceWhenEmpty = false) => {
+    if (!calendar || !app.conversationStore?.saveVoiceWindow) return;
+    const payload = app.nativeResults?.calendarForTurn(app.ownerObjectId, turnId);
+    if (!payload && !forceWhenEmpty) return;
+    const view = buildGoogleView(value);
+    if (!view || !isGeneratedView(view)) return;
+    void archiveVoiceWindow({ app, turnId }, `google-${turnId}`, view, payload ?? null).catch(() => {});
+  };
+  const disconnectedVoiceCalendar = surface === 'voice' && calendar && !app.workspaceCommands.isConnected(app.ownerObjectId);
+  if (!selected || (surface !== 'carplay' && !app.workspaceCommands.isConnected(app.ownerObjectId) && !disconnectedVoiceCalendar) || signal.aborted) {
+    return { finish: () => {} };
+  }
+  if (disconnectedVoiceCalendar) {
+    return {
+      finish(result: unknown, successful: boolean) {
+        if (!successful || signal.aborted) return;
+        try {
+          archiveVoiceCalendar(object(result), tool === 'calendar_delete_event');
+        } catch { /* Never change the tool outcome for a presentation failure. */ }
+      },
+    };
+  }
   const publish = (event: Parameters<typeof app.jarvisActivityHub.publish>[0]) => {
     try { app.jarvisActivityHub.publish(event); } catch { /* Presentation is best effort. */ }
   };
@@ -300,7 +335,12 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   return {
     finish(result: unknown, successful: boolean) {
       void started.then((show) => {
-        if (!show) return;
+        if (!show) {
+          if (surface === 'voice' && successful && !signal.aborted) {
+            try { archiveVoiceCalendar(object(result), tool === 'calendar_delete_event'); } catch { /* Best effort. */ }
+          }
+          return;
+        }
         try {
           if (!successful || signal.aborted) return;
           let ownerTurns = turns.get(app.workspaceCommands);
@@ -315,7 +355,8 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
           const showView = (viewId: string, view: GeneratedView) => {
             if (!isGeneratedView(view)) return;
             if (surface === 'carplay') {
-              void archiveVoiceWindow({ app, turnId }, viewId, view).catch(() => {});
+              const payload = calendar ? (app.nativeResults?.calendarForTurn(app.ownerObjectId, turnId) ?? null) : null;
+              void archiveVoiceWindow({ app, turnId }, viewId, view, payload).catch(() => {});
               return;
             }
             const cached = state.views.has(viewId) ? state : viewId === 'knowledge-graph'
@@ -343,17 +384,10 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
               void deliver({ commandId: randomUUID(), operation: 'navigate', page: 'factory', taskId });
             }
           } else if (google) {
-            const shown = googlePresentation(tool, value);
-            // An incomplete result is a partial source with the same static note as the in-view line.
-            const updatedAt = new Date().toISOString();
-            const incomplete = shown?.incomplete;
-            const source: GeneratedViewSource = incomplete === undefined
-              ? { id: 'now', status: 'complete', updatedAt }
-              : { id: 'now', status: 'partial', updatedAt, reason: incomplete };
-            if (shown && 'items' in shown) {
-              showView(`google-${turnId}`, { version: 1, title: shown.title, renderer: 'list', source, data: { items: shown.items } });
-            } else if (shown) {
-              showView(`google-${turnId}`, { version: 1, title: shown.title, renderer: 'status', source, data: shown.status });
+            const view = buildGoogleView(value);
+            if (view) {
+              showView(`google-${turnId}`, view);
+              if (surface === 'voice') archiveVoiceCalendar(value, tool === 'calendar_delete_event');
             }
           }
         } catch { /* Never change the tool outcome for a presentation failure. */ }

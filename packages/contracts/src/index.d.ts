@@ -898,6 +898,52 @@ export interface JarvisVoiceWakeEvent {
   at: string;
 }
 
+export const nativeResultVersion: 1;
+export type NativeResultKind = 'task' | 'calendar' | 'training' | 'cost';
+export type NativeResultEligibleBlockType = 'view' | 'chart' | 'voice-window';
+export type NativeResultCostSource = 'usage' | 'azure';
+export type NativeResultCostUsagePeriod = UsagePeriod;
+export type NativeResultCostAzurePeriod = '7d' | '30d' | '90d' | 'current_month' | 'last_month';
+export const nativeResultKinds: readonly NativeResultKind[];
+export const nativeResultEligibleBlockTypes: readonly NativeResultEligibleBlockType[];
+export const nativeResultCostSources: readonly NativeResultCostSource[];
+export const nativeResultCostUsagePeriods: readonly NativeResultCostUsagePeriod[];
+export const nativeResultCostAzurePeriods: readonly NativeResultCostAzurePeriod[];
+export const nativeResultLimits: Readonly<{
+  resultsPerMessage: 8;
+  calendarEventsPerResult: 50;
+  maxTrainingDays: 366;
+  maxEventIdLength: 1024;
+  maxCalendarIdLength: 512;
+}>;
+export interface NativeResultCalendarEvent {
+  eventId: string;
+  calendarId: string;
+  readOnly: boolean;
+}
+export type NativeResultPayload =
+  | { kind: 'task'; taskId: string; taskVersion: string; done: boolean }
+  | { kind: 'calendar'; events: NativeResultCalendarEvent[] }
+  | { kind: 'training'; startDate: string; endDate: string }
+  | { kind: 'cost'; source: 'usage'; period: NativeResultCostUsagePeriod }
+  | { kind: 'cost'; source: 'azure'; period: NativeResultCostAzurePeriod };
+export type NativeResult = NativeResultPayload & {
+  version: 1;
+  blockId: string;
+};
+export const nativeResultSchema: Readonly<Record<string, unknown>>;
+export const nativeResultsSchema: Readonly<Record<string, unknown>>;
+export function isNativeResultCalendarEvent(value: unknown): value is NativeResultCalendarEvent;
+export function isNativeResult(value: unknown): value is NativeResult;
+export function isNativeResults(
+  value: unknown,
+  blocks?: readonly Pick<ChatBlock, 'id' | 'type'>[],
+): value is NativeResult[];
+export function filterNativeResultsForBlocks(
+  value: unknown,
+  blocks: readonly Pick<ChatBlock, 'id' | 'type'>[],
+): NativeResult[] | undefined;
+
 export function isJarvisVoiceWakeEvent(value: unknown): value is JarvisVoiceWakeEvent;
 
 export const generatedViewSchema: Readonly<Record<string, unknown>>;

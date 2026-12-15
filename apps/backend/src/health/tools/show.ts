@@ -6,6 +6,7 @@ import {
 import type { FastifyRequest } from 'fastify';
 import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from '../../core/chat-blocks.js';
 import { generatedViewValidationOptions } from '../../core/generated-view-validation.js';
+import { nativeResultTurn } from '../../core/native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { resolveHealthOwner } from '../owner.js';
 import type { HealthQueryService } from '../query.js';
@@ -206,9 +207,27 @@ export function healthShowTool(service: Pick<HealthQueryService, 'query'>): Jarv
             result,
           };
         }
-        const operation = await publish(request, ownerId, build, operationSignal, sessionId);
-        // A late success after the abort or the deadline must not look like one.
-        operationSignal.throwIfAborted();
+        const nativeTurn = nativeResultTurn.getStore();
+        const trainingPayload = query.source === sources.workouts &&
+          typeof query.startDate === 'string' && typeof query.endDate === 'string'
+          ? { kind: 'training' as const, startDate: query.startDate, endDate: query.endDate }
+          : undefined;
+        if (nativeTurn) {
+          if (trainingPayload) {
+            request.server.nativeResults?.bindWindow(nativeTurn.ownerId, nativeTurn.turnId, build.viewId, trainingPayload);
+          } else {
+            request.server.nativeResults?.clearWindow(nativeTurn.ownerId, nativeTurn.turnId, build.viewId);
+          }
+        }
+        let operation: Awaited<ReturnType<typeof publish>>;
+        try {
+          operation = await publish(request, ownerId, build, operationSignal, sessionId);
+          // A late success after the abort or the deadline must not look like one.
+          operationSignal.throwIfAborted();
+        } catch (error) {
+          if (nativeTurn) request.server.nativeResults?.clearWindow(nativeTurn.ownerId, nativeTurn.turnId, build.viewId);
+          throw error;
+        }
         return { view: { viewId: build.viewId, operation, ...build.receipt }, result };
       } catch (error) {
         // An outer abort passes through untouched; only this tool's own deadline becomes a clear failure.

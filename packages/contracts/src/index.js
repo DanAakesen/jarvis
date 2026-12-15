@@ -13,6 +13,12 @@ export {
   chatBlockVersion, chatBlockTypes, chatBlockForecastSymbols, chatBlockChartKinds, chatBlockViewRenderers,
   chatBlockLimits,
 } from './chat-blocks.js';
+export {
+  nativeResultVersion, nativeResultKinds, nativeResultEligibleBlockTypes,
+  nativeResultCostSources, nativeResultCostUsagePeriods, nativeResultCostAzurePeriods,
+  nativeResultLimits, nativeResultSchema, nativeResultsSchema,
+  isNativeResultCalendarEvent, isNativeResult, isNativeResults, filterNativeResultsForBlocks,
+} from './native-results.js';
 
 import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
 export { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView };
