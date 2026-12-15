@@ -39,12 +39,15 @@ import {
 } from './windows-app-decision.js';
 import {
   createJevReflexClassifier,
+  createReflexTargets,
   createWorkspaceReflexTargets,
+  executeReflexAction,
   runReflexTurn,
   startWindowsVoiceFastPath,
   windowsFastPathOutcome,
   type ReflexTarget,
 } from './reflex.js';
+import { listWindowsWebDestinations } from './web-destinations.js';
 import { runModelToolCall } from './tool-origin.js';
 import { ToolFailure, type RegisteredTool } from './tool-registry.js';
 import { type VaultNoteHistoryReader } from '../vault/index.js';
@@ -255,6 +258,8 @@ function createTestHarness(options?: {
   readonly freeSlotsError?: Error;
   readonly onFreeSlotsCall?: () => Promise<void> | void;
   readonly notesSearchResult?: unknown;
+  readonly tasksResult?: unknown;
+  readonly usageResult?: unknown;
   readonly vaultNoteHistory?: VaultNoteHistoryReader;
 }): TestHarness {
   let nowMs = options?.initialNowMs ?? Date.parse('2026-03-29T10:00:00.000Z');
@@ -361,6 +366,22 @@ function createTestHarness(options?: {
       },
     ],
     [
+      'get_usage',
+      {
+        execute: async (args, req) => {
+          toolCalls.push({ name: 'get_usage', args, request: req });
+          return options?.usageResult ?? {
+            period: 'month',
+            from: '2026-04-01T00:00:00.000Z',
+            to: '2026-04-19T12:00:00.000Z',
+            totalCostUsd: 1.25,
+            entries: [],
+            unpricedToolCalls: [],
+          };
+        },
+      },
+    ],
+    [
       'vault_search',
       {
         execute: async (args, req) => {
@@ -402,6 +423,12 @@ function createTestHarness(options?: {
       hasRoute: ({ url }: { method: string; url: string }) => url === '/notes' || url === '/vault/tasks',
       inject: async (opts: { method: string; url: string }) => {
         injectCalls.push(`${opts.method} ${opts.url}`);
+        if (opts.url.startsWith('/vault/tasks')) {
+          return {
+            statusCode: 200,
+            json: () => options?.tasksResult ?? { tasks: [] },
+          };
+        }
         return {
           statusCode: 200,
           json: () =>
@@ -4319,6 +4346,770 @@ describe('windows-app-decision-adapter', () => {
         });
         expect(harness.sentCommands, entry.label).toHaveLength(entry.expectedDispatched ? 1 : 0);
       }
+    });
+
+    it('routes Tasks dueDate-strict overdue/today/tomorrow and Usage unpricedToolCalls + period boundaries end to end (4c8aa5b2d + f23af79c9)', async () => {
+      const fixedNowMs = Date.parse('2026-04-19T10:00:00.000Z'); // 2026-04-19 12:00 Europe/Copenhagen
+
+      // 1. Tasks: strict saved YYYY-MM-DD dueDate classification across overdue / today / tomorrow (ignoring dueAt shift & missing dueDate).
+      const tasksPayload = {
+        items: [
+          { text: 'Overdue tax', scope: 'personal', done: false, dueDate: '2026-04-18', dueAt: '2026-04-20T10:00:00.000Z' },
+          { text: 'Today sync', scope: 'work', done: false, dueDate: '2026-04-19', dueAt: '2026-04-18T22:30:00.000Z' },
+          { text: 'Tomorrow dentist', scope: 'personal', done: false, dueDate: '2026-04-20', dueAt: '2026-04-19T22:30:00.000Z' },
+          { text: 'No saved dueDate', scope: 'personal', done: false, dueAt: '2026-04-18T08:00:00.000Z' },
+        ],
+        truncated: false,
+      };
+
+      const taskCases: Array<{
+        readonly label: string;
+        readonly text: string;
+        readonly overrides: Record<string, unknown>;
+        readonly mustInclude: string;
+        readonly mustExclude: readonly string[];
+      }> = [
+        {
+          label: 'overdue tasks',
+          text: 'What tasks are overdue?',
+          overrides: {
+            win_app_route: choice('show_data', 0.99),
+            win_app_data_topic: choice('tasks', 0.99),
+            win_app_data_mode: choice('data', 0.99),
+            win_app_data_filter: choice('overdue', 0.99),
+          },
+          mustInclude: 'Overdue tax (due 2026-04-18)',
+          mustExclude: ['Today sync', 'Tomorrow dentist', 'No saved dueDate'],
+        },
+        {
+          label: 'today tasks',
+          text: 'What tasks are due today?',
+          overrides: {
+            win_app_route: choice('show_data', 0.99),
+            win_app_data_topic: choice('tasks', 0.99),
+            win_app_data_mode: choice('data', 0.99),
+            win_app_data_period: choice('today', 0.99),
+          },
+          mustInclude: 'Today sync (due 2026-04-19)',
+          mustExclude: ['Overdue tax', 'Tomorrow dentist', 'No saved dueDate'],
+        },
+        {
+          label: 'tomorrow tasks',
+          text: 'What tasks are due tomorrow?',
+          overrides: {
+            win_app_route: choice('show_data', 0.99),
+            win_app_data_topic: choice('tasks', 0.99),
+            win_app_data_mode: choice('data', 0.99),
+            win_app_data_period: choice('tomorrow', 0.99),
+          },
+          mustInclude: 'Tomorrow dentist (due 2026-04-20)',
+          mustExclude: ['Overdue tax', 'Today sync', 'No saved dueDate'],
+        },
+      ];
+
+      for (const tc of taskCases) {
+        const harness = createTestHarness({ initialNowMs: fixedNowMs, tasksResult: tasksPayload });
+        const res = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest(tc.text),
+            async (req) => makeNativeDecisionResponse(req, tc.overrides),
+            new AbortController().signal,
+            { text: tc.text, timeZone: OWNER_ZONE, now: () => new Date(fixedNowMs) },
+          ),
+        );
+        expect(res.outcome.kind, tc.label).toBe('show_data_applied');
+        if (res.outcome.kind === 'show_data_applied') {
+          expect(res.outcome.answer, tc.label).toContain(tc.mustInclude);
+          for (const excluded of tc.mustExclude) {
+            expect(res.outcome.answer, tc.label).not.toContain(excluded);
+          }
+        }
+        expect(harness.sentCommands, tc.label).toHaveLength(1);
+      }
+
+      // 2. Usage: exact BigInt sum, zero-total omission, malformed fallback, and other_period fail-closed.
+      const usageCases: Array<{
+        readonly label: string;
+        readonly unpricedToolCalls: readonly unknown[];
+        readonly expectContain?: string;
+        readonly expectNotContain?: string;
+      }> = [
+        {
+          label: 'exact unpriced sum',
+          unpricedToolCalls: [
+            { tool: 'search_web', count: 2 },
+            { tool: 'image_generation', count: '1' },
+          ],
+          expectContain: '3 unpriced tool calls (cost unverified)',
+        },
+        {
+          label: 'zero total omitted',
+          unpricedToolCalls: [{ tool: 'search_web', count: 0 }],
+          expectNotContain: 'unpriced',
+        },
+        {
+          label: 'malformed count falls back to group count without partial sum',
+          unpricedToolCalls: [
+            { tool: 'search_web', count: 5 },
+            { tool: 'image_generation', count: 1.5 },
+          ],
+          expectContain: '2 unpriced tool groups (cost unverified)',
+          expectNotContain: '5 unpriced',
+        },
+      ];
+
+      for (const uc of usageCases) {
+        const harness = createTestHarness({
+          initialNowMs: fixedNowMs,
+          usageResult: {
+            period: 'current_month',
+            from: '2026-04-01T00:00:00.000Z',
+            to: '2026-04-19T10:00:00.000Z',
+            total: { dkk: 17.5, usd: 2.5, estimatedEntries: 0, unverifiedEntries: 0, costStatus: 'measured' },
+            unpricedToolCalls: uc.unpricedToolCalls,
+            truncated: false,
+          },
+        });
+        const res = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('How much has AI usage cost this month?'),
+            async (req) => makeNativeDecisionResponse(req, {
+              win_app_route: choice('show_data', 0.99),
+              win_app_data_topic: choice('usage', 0.99),
+              win_app_data_mode: choice('data', 0.99),
+              win_app_data_period: choice('month', 0.99),
+            }),
+            new AbortController().signal,
+            { text: 'How much has AI usage cost this month?', timeZone: OWNER_ZONE, now: () => new Date(fixedNowMs) },
+          ),
+        );
+        expect(res.outcome.kind, uc.label).toBe('show_data_applied');
+        if (res.outcome.kind === 'show_data_applied') {
+          if (uc.expectContain) expect(res.outcome.answer, uc.label).toContain(uc.expectContain);
+          if (uc.expectNotContain) expect(res.outcome.answer, uc.label).not.toContain(uc.expectNotContain);
+        }
+        expect(harness.sentCommands, uc.label).toHaveLength(1);
+      }
+
+      // 3. Usage rolling "last 30 days" -> planner other_period fails closed as unsupported with zero lookup/dispatch.
+      const otherPeriodHarness = createTestHarness({ initialNowMs: fixedNowMs });
+      const otherPeriodRes = await windowsTurn.run(otherPeriodHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          otherPeriodHarness.request,
+          makeBaseDecisionRequest('Show my usage for the last 30 days'),
+          async (req) => makeNativeDecisionResponse(req, {
+            win_app_route: choice('show_data', 0.99),
+            win_app_data_topic: choice('usage', 0.99),
+            win_app_data_mode: choice('data', 0.99),
+            win_app_data_period: choice('other_period', 0.99),
+          }),
+          new AbortController().signal,
+          { text: 'Show my usage for the last 30 days', timeZone: OWNER_ZONE, now: () => new Date(fixedNowMs) },
+        ),
+      );
+      expect(otherPeriodRes.outcome.kind).toBe('error');
+      if (otherPeriodRes.outcome.kind === 'error') {
+        expect(otherPeriodRes.outcome.code).toBe('unsupported');
+        expect(otherPeriodRes.outcome.dispatchState).toBe('not_sent');
+      }
+      expect(otherPeriodHarness.toolCalls).toHaveLength(0);
+      expect(otherPeriodHarness.sentCommands).toHaveLength(0);
+    });
+  });
+
+  describe('independent review regressions (d80a105ce..f26e5b1c5)', () => {
+    it('Item 1: honors typed selectionMatchRequired and selectionWindowViewId independently of raw answers and fails closed pre-dispatch on disappearance, change, window switch, or multi-front ambiguity', async () => {
+      const secretSelection = 'TOP_SECRET_DRAFT_SELECTION_9182';
+      const draftSnapshot: WorkspaceSnapshot = {
+        ...makeRichV2Snapshot({ revision: 'rev-sel', targetCount: 4, recentCount: 1, includeDraftWindow: false }),
+        windows: [
+          { viewId: 'win-draft-primary', title: 'Reply draft', state: 'open', front: true, selection: secretSelection },
+          { viewId: 'win-notes-secondary', title: 'Notes', state: 'open', front: false },
+        ],
+      };
+
+      const mutationCases: Array<{ readonly label: string; readonly nextWindows: WorkspaceSnapshot['windows'] }> = [
+        {
+          label: 'selection disappeared on same revision',
+          nextWindows: [
+            { viewId: 'win-draft-primary', title: 'Reply draft', state: 'open', front: true },
+            { viewId: 'win-notes-secondary', title: 'Notes', state: 'open', front: false },
+          ],
+        },
+        {
+          label: 'selection changed on same revision',
+          nextWindows: [
+            { viewId: 'win-draft-primary', title: 'Reply draft', state: 'open', front: true, selection: 'CHANGED_TEXT' },
+            { viewId: 'win-notes-secondary', title: 'Notes', state: 'open', front: false },
+          ],
+        },
+        {
+          label: 'selection moved to different window on same revision',
+          nextWindows: [
+            { viewId: 'win-draft-primary', title: 'Reply draft', state: 'open', front: false },
+            { viewId: 'win-notes-secondary', title: 'Notes', state: 'open', front: true, selection: secretSelection },
+          ],
+        },
+        {
+          label: 'multiple front windows on same revision',
+          nextWindows: [
+            { viewId: 'win-draft-primary', title: 'Reply draft', state: 'open', front: true, selection: secretSelection },
+            { viewId: 'win-notes-secondary', title: 'Notes', state: 'open', front: true, selection: 'other' },
+          ],
+        },
+      ];
+
+      for (const tc of mutationCases) {
+        const harness = createTestHarness({ snapshot: draftSnapshot });
+        const replaceText = 'Replace that with "16:00"';
+        const prep = windowsTurn.run(harness.origin, () =>
+          prepareWindowsAppDecisionRequest(harness.request, makeBaseDecisionRequest(replaceText), {
+            text: replaceText,
+          }),
+        );
+        expect(prep.status, tc.label).toBe('eligible');
+        if (prep.status !== 'eligible') return;
+        expect(prep.binding.snapshotSelection).toEqual({
+          text: secretSelection,
+          viewId: 'win-draft-primary',
+        });
+
+        const decisionResponse = makeNativeDecisionResponse(prep.request, {
+          whole_request: noul(0.99),
+          needs_confirmation: noul(0.01),
+          win_app_route: choice('control', 0.99),
+          win_app_control_action: choice('replace', 0.99),
+          win_app_control_target: choice('t_1', 0.99),
+          win_app_text_span: choice('quote_0', 0.99),
+          win_app_match_source: choice('snapshot_selection', 0.99),
+          win_app_explicit_save: noul(0.05),
+        });
+
+        // A. Mutate live snapshot on the SAME revision before execution.
+        harness.broker.updateSnapshot(OWNER_ID, harness.sessionId, { ...draftSnapshot, windows: tc.nextWindows }, CLIENT_ID);
+        const execOutcome = await windowsTurn.run(harness.origin, () =>
+          executeWindowsAppDecisionOutcome(harness.request, prep, decisionResponse, new AbortController().signal, {
+            text: replaceText,
+          }),
+        );
+        expect(execOutcome.kind, tc.label).toBe('error');
+        if (execOutcome.kind === 'error') {
+          expect(execOutcome.code, tc.label).toBe('stale');
+          expect(execOutcome.reason, tc.label).toMatch(/^(snapshot_selection_changed|stale_selection)$/);
+          expect(execOutcome.dispatchState, tc.label).toBe('not_sent');
+          expect(execOutcome.message, tc.label).not.toContain(secretSelection);
+          expect(JSON.stringify(execOutcome), tc.label).not.toContain(secretSelection);
+        }
+        expect(harness.sentCommands, tc.label).toHaveLength(0);
+
+        // B. Mutate live snapshot IMMEDIATELY pre-dispatch (right before broker.dispatchWindowsControlV2):
+        // proves adapter forwards typed selectionMatchRequired + selectionWindowViewId into broker expectedSelection/expectedSelectionViewId
+        // and broker fails closed with zero dispatch and zero selection leak.
+        const raceHarness = createTestHarness({ snapshot: draftSnapshot });
+        const racePrep = windowsTurn.run(raceHarness.origin, () =>
+          prepareWindowsAppDecisionRequest(raceHarness.request, makeBaseDecisionRequest(replaceText), {
+            text: replaceText,
+          }),
+        );
+        expect(racePrep.status, `${tc.label} (pre-dispatch race)`).toBe('eligible');
+        if (racePrep.status !== 'eligible') return;
+        const origDispatch = raceHarness.broker.dispatchWindowsControlV2.bind(raceHarness.broker);
+        vi.spyOn(raceHarness.broker, 'dispatchWindowsControlV2').mockImplementation(async (binding, command, sig, opts) => {
+          expect(command.expectedSelection, tc.label).toBe(secretSelection);
+          expect(command.expectedSelectionViewId, tc.label).toBe('win-draft-primary');
+          raceHarness.broker.updateSnapshot(OWNER_ID, raceHarness.sessionId, { ...draftSnapshot, windows: tc.nextWindows }, CLIENT_ID);
+          return origDispatch(binding, command, sig, opts);
+        });
+        const raceOutcome = await windowsTurn.run(raceHarness.origin, () =>
+          executeWindowsAppDecisionOutcome(raceHarness.request, racePrep, decisionResponse, new AbortController().signal, {
+            text: replaceText,
+          }),
+        );
+        expect(raceOutcome.kind, `${tc.label} (pre-dispatch race)`).toBe('error');
+        if (raceOutcome.kind === 'error') {
+          expect(raceOutcome.code, `${tc.label} (pre-dispatch race)`).toBe('stale');
+          expect(raceOutcome.reason, `${tc.label} (pre-dispatch race)`).toBe('stale_selection');
+          expect(raceOutcome.dispatchState, `${tc.label} (pre-dispatch race)`).toBe('not_sent');
+          expect(JSON.stringify(raceOutcome), `${tc.label} (pre-dispatch race)`).not.toContain(secretSelection);
+        }
+        expect(raceHarness.sentCommands, `${tc.label} (pre-dispatch race)`).toHaveLength(0);
+      }
+    });
+
+    it('Item 2: aligns omitted request.intent with resolver default data, rejects contradictions and legacy bridges, and supports mixed query + show', async () => {
+      // Omitted request.intent aligns with resolver default 'data' (never downgrades to 'view').
+      const omittedIntent = bridgeShowDataPlanToResolverRequest({
+        kind: 'show_data_plan',
+        intent: 'data',
+        request: { topic: 'steps', period: 'today' },
+      });
+      expect(omittedIntent).toEqual({
+        intent: 'data',
+        mixedAnswerAndShow: true,
+        resolverInput: { topic: 'steps', period: 'today', intent: 'data' },
+      });
+
+      const expectInvalidBridge = (plan: WindowsAppShowDataPlanOutcome, label: string): void => {
+        let caught: unknown;
+        try {
+          bridgeShowDataPlanToResolverRequest(plan);
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught, label).toBeInstanceOf(WindowsShowDataError);
+        expect((caught as WindowsShowDataError).code, label).toBe('invalid_request');
+      };
+
+      // Contradiction: plan.intent='view' with omitted request.intent (which defaults to 'data') MUST be rejected.
+      expectInvalidBridge({
+        kind: 'show_data_plan',
+        intent: 'view',
+        request: { topic: 'steps', period: 'today' },
+      }, 'view vs omitted request.intent');
+
+      // Explicit contradictions in either direction MUST be rejected.
+      expectInvalidBridge({
+        kind: 'show_data_plan',
+        intent: 'view',
+        request: { topic: 'steps', period: 'today', intent: 'data' },
+      }, 'view vs data');
+      expectInvalidBridge({
+        kind: 'show_data_plan',
+        intent: 'data',
+        request: { topic: 'steps', period: 'today', intent: 'view' },
+      }, 'data vs view');
+
+      // Legacy mode / operation / target fields MUST be rejected (no legacy bridges).
+      expectInvalidBridge({
+        kind: 'show_data_plan',
+        intent: 'data',
+        mode: 'data',
+        request: { topic: 'steps', period: 'today', intent: 'data' },
+      } as unknown as WindowsAppShowDataPlanOutcome, 'legacy mode');
+      expectInvalidBridge({
+        kind: 'show_data_plan',
+        intent: 'data',
+        request: { operation: 'show-data', topic: 'steps', period: 'today', intent: 'data' },
+      } as unknown as WindowsAppShowDataPlanOutcome, 'legacy operation');
+
+      // Mixed query + show end-to-end: win_app_data_mode='view_and_data' fetches live data, dispatches show-data, and returns grounded answer.
+      const fixedNowMs = Date.parse('2026-04-19T10:00:00.000Z');
+      const mixedHarness = createTestHarness({
+        initialNowMs: fixedNowMs,
+        healthResult: {
+          status: 'available',
+          items: [{ metric_date: '2026-04-19', value: 7420 }],
+          total: 1,
+          limit: 200,
+          offset: 0,
+          coverage: { hasMore: false },
+        },
+      });
+      const mixedText = 'Show my steps today and tell me how many I walked';
+      const mixedRes = await windowsTurn.run(mixedHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          mixedHarness.request,
+          makeBaseDecisionRequest(mixedText),
+          async (req) => makeNativeDecisionResponse(req, {
+            win_app_route: choice('show_data', 0.99),
+            win_app_data_topic: choice('steps', 0.99),
+            win_app_data_mode: choice('view_and_data', 0.99),
+            win_app_data_period: choice('today', 0.99),
+          }),
+          new AbortController().signal,
+          { text: mixedText, timeZone: OWNER_ZONE, now: () => new Date(fixedNowMs) },
+        ),
+      );
+      expect(mixedRes.outcome.kind).toBe('show_data_applied');
+      if (mixedRes.outcome.kind === 'show_data_applied') {
+        expect(mixedRes.outcome.intent).toBe('data');
+        expect(mixedRes.outcome.answer).toContain('7,420');
+      }
+      expect(mixedHarness.toolCalls).toHaveLength(1);
+      expect(mixedHarness.sentCommands).toHaveLength(1);
+    });
+
+    it('Item 4: measures real combined #2553 Chat and Voice Decision requests across 5 and 32 windows with full controls, recent, navigation, PC, web URLs, and shared page', async () => {
+      const buildRealCombinedScreen = (windowCount: number): WorkspaceSnapshot => {
+        const targets: WorkspaceControlTargetEntry[] = Array.from({ length: 40 }, (_, i) => ({
+          ref: `ctrl_${String(i + 1).padStart(2, '0')}`,
+          label: `Workspace control ${String(i + 1).padStart(2, '0')} — realistic dashboard tile action label`.slice(0, 80),
+          actions: i === 0
+            ? ['enable', 'disable']
+            : i === 1
+              ? ['append', 'replace', 'save']
+              : i < 8
+                ? ['select', 'open', 'grow', 'shrink', 'move-before', 'move-after', 'save']
+                : ['select', 'open', 'activate'],
+          ...(i === 0 ? { checked: false } : {}),
+        }));
+        const recent: WorkspaceControlTargetEntry[] = Array.from({ length: 10 }, (_, i) => ({
+          ref: `rec_${String(i + 1).padStart(2, '0')}`,
+          label: `Recent workspace item ${String(i + 1).padStart(2, '0')} — restored session draft`.slice(0, 80),
+          actions: ['resume'],
+        }));
+        const windows: WorkspaceSnapshot['windows'] = Array.from({ length: windowCount }, (_, i) => ({
+          viewId: `win-${String(i + 1).padStart(2, '0')}`,
+          title: `Workspace Window ${i + 1} — Q2 Operations`,
+          state: i % 5 === 4 ? 'minimised' : 'open',
+          front: i === 0,
+          ...(i === 0 ? { selection: 'Review deployment checklist at 14:00' } : {}),
+        }));
+        const snap: WorkspaceSnapshot = {
+          contextPanelOpen: true,
+          view: { page: 'home' },
+          device: { kind: 'desktop' },
+          windows,
+          controlContext: {
+            version: 2,
+            revision: `rev-full-${windowCount}w`,
+            surface: 'home',
+            targets,
+            recent,
+            showData: [...fullShowDataCapabilities],
+          },
+        };
+        expect(isWorkspaceSnapshot(snap)).toBe(true);
+        return snap;
+      };
+
+      const promptWithUrls =
+        'Replace "14:00" with "15:30" in the reply draft, or check https://docs.example.com/q2 and https://status.example.org/ops';
+      const webDestinations = listWindowsWebDestinations(promptWithUrls);
+      expect(webDestinations.length).toBeGreaterThanOrEqual(4); // 2 trusted sites + 2 explicit URLs
+
+      const realisticTools: readonly RegisteredTool[] = [
+        { ...workspaceCommandTool, moduleId: 'core' },
+        {
+          name: 'browser_do',
+          moduleId: 'browser',
+          description: 'Control the shared internal browser tab or open an allowed website',
+          inputSchema: { type: 'object', properties: { goal: { type: 'string' }, url: { type: 'string' } } },
+          reflexSafe: true,
+          execute: async () => ({ ok: true }),
+        },
+        {
+          name: 'pc_media',
+          moduleId: 'pc',
+          description: 'Control media playback and volume on the Windows PC',
+          inputSchema: { type: 'object', properties: { action: { type: 'string' } } },
+          reflexSafe: true,
+          execute: async () => ({ ok: true }),
+        },
+        {
+          name: 'pause_task',
+          moduleId: 'tasks',
+          description: 'Pause an active running task',
+          inputSchema: { type: 'object', required: ['taskId'], properties: { taskId: { type: 'string' } } },
+          reflexSafe: true,
+          execute: async () => ({ ok: true }),
+        },
+      ];
+
+      const recordMetrics = async (
+        windowCount: number,
+        mode: 'chat' | 'voice_partial' | 'voice_final',
+      ): Promise<{
+        readonly bytes: number;
+        readonly questionCount: number;
+        readonly largestCriteria: number;
+        readonly targetCriteria: number;
+        readonly totalChoices: number;
+        readonly callCount: number;
+      }> => {
+        const snapshot = buildRealCombinedScreen(windowCount);
+        const harness = createTestHarness({ snapshot });
+        const targets = createReflexTargets(
+          realisticTools,
+          ['task-alpha', 'task-beta'],
+          promptWithUrls,
+          snapshot,
+          undefined,
+          { health: true, sharedTab: true, webDestinations, turnEnding: true },
+        );
+
+        let capturedBody: ReflexDecisionRequestShape | undefined;
+        let callCount = 0;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            callCount += 1;
+            capturedBody = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(capturedBody, {
+                target: choice('main_agent', 0.96),
+                win_app_route: choice('control', 0.98),
+                win_app_control_action: choice('activate', 0.97),
+                win_app_control_target: choice('t_8', 0.97),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+
+        await windowsTurn.run(harness.origin, () =>
+          classifier.classify(promptWithUrls, targets, new AbortController().signal, {
+            windows: { health: true, sharedTab: true, webDestinations, turnEnding: true },
+            ...(mode === 'voice_partial' ? { executed: [] } : {}),
+            ...(mode === 'voice_final' ? { executed: ['Opened Calendar'], final: true } : {}),
+            windowsV2: {
+              request: harness.request,
+              origin: harness.origin,
+              timeZone: OWNER_ZONE,
+            },
+          }),
+        );
+
+        expect(callCount).toBe(1);
+        expect(capturedBody).toBeDefined();
+        const body = capturedBody!;
+        // Zero silent truncation of Dan's prompt text.
+        expect((body.state as { text?: string }).text).toBe(promptWithUrls);
+        const measured = measureDecisionRequest(body, 0);
+        const targetCriteria = Object.keys(body.questions.target.criteria).length;
+        return {
+          bytes: measured.augmentedBytes,
+          questionCount: measured.questionCount,
+          largestCriteria: measured.largestChoiceQuestionOptions,
+          targetCriteria,
+          totalChoices: measured.totalChoiceOptions,
+          callCount,
+        };
+      };
+
+      const chat5 = await recordMetrics(5, 'chat');
+      const voicePartial5 = await recordMetrics(5, 'voice_partial');
+      const voiceFinal5 = await recordMetrics(5, 'voice_final');
+      const chat32 = await recordMetrics(32, 'chat');
+      const voicePartial32 = await recordMetrics(32, 'voice_partial');
+      const voiceFinal32 = await recordMetrics(32, 'voice_final');
+
+      for (const [label, m] of [
+        ['chat-5w', chat5],
+        ['voice-partial-5w', voicePartial5],
+        ['voice-final-5w', voiceFinal5],
+        ['chat-32w', chat32],
+        ['voice-partial-32w', voicePartial32],
+        ['voice-final-32w', voiceFinal32],
+      ] as const) {
+        expect(m.callCount, label).toBe(1);
+        expect(m.bytes, label).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
+        // Jev OpenAPI Choice.criteria.maxProperties is 255 (64 is a test target only, not a proven provider limit).
+        expect(m.largestCriteria, label).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
+        expect(m.targetCriteria, label).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
+        expect(m.questionCount, label).toBeGreaterThanOrEqual(30);
+      }
+
+      // 32 windows genuinely exceeds the synthetic 64-choice target even after v2 control dedup (32*6=192 window choices alone), proving why Jev's 255 Choice.criteria limit matters.
+      expect(chat32.targetCriteria).toBeGreaterThan(64);
+      expect(chat32.targetCriteria).toBeLessThanOrEqual(255);
+      expect(voiceFinal32.questionCount).toBeGreaterThan(chat32.questionCount);
+
+      // Single-call failure never silently substitutes another control or retries via PI.
+      const failSnapshot = buildRealCombinedScreen(5);
+      const failHarness = createTestHarness({ snapshot: failSnapshot });
+      let piInvocations = 0;
+      let decisionCalls = 0;
+      const failClassifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+        async (_url, init) => {
+          decisionCalls += 1;
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          return new Response(
+            JSON.stringify(makeNativeDecisionResponse(body, {
+              target: choice('windows_command_missing', 0.99),
+              whole_request: noul(0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+              win_app_control_target: choice('none', 0.99),
+            })),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      );
+      const failRequest = Object.assign(Object.create(failHarness.request), {
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        routeOptions: { url: '/chat' },
+        server: Object.assign(Object.create(failHarness.request.server), {
+          jarvisActivityHub: { publish: vi.fn() },
+          systemHealthDiagnostics: { record: vi.fn() },
+        }),
+      }) as FastifyRequest;
+      const failAction = await windowsTurn.run(failHarness.origin, () =>
+        runReflexTurn(
+          failRequest,
+          failClassifier,
+          'Turn on nonexistent widget',
+          'msg-fail-1',
+          new AbortController().signal,
+          { source: 'chat', budgetMs: 5_000, turnEnding: true, turnId: 'turn-fail-1' },
+        ),
+      );
+      if (!failAction) piInvocations += 1;
+      expect(decisionCalls).toBe(1);
+      expect(piInvocations).toBe(0);
+      expect(failAction).not.toBeNull();
+      expect(failAction?.outcome).toBe('refused');
+      expect(failAction?.terminalStatus).toBe('ambiguous');
+      expect(failHarness.sentCommands).toHaveLength(0);
+    });
+
+    it('Item 5: aligns outgoing base target/whole_request instructions with v2, prioritizes valid v2 over base windows_command_missing, preserves browser/navigation/PC choices, and sends zero private context without an active turn even when options.origin is provided', async () => {
+      const secretSelection = 'PRIVATE_ABSENT_TURN_SECRET_7721';
+      const snapshot: WorkspaceSnapshot = {
+        ...makeRichV2Snapshot({ revision: 'rev-dedup', targetCount: 6, recentCount: 2, includeDraftWindow: false }),
+        windows: [
+          { viewId: 'win-1', title: 'Private Notes', state: 'open', front: true, selection: secretSelection },
+        ],
+      };
+      const prompt = 'Turn on Focus mode or open https://docs.example.com/guide';
+      const webDestinations = listWindowsWebDestinations(prompt);
+      const tools: readonly RegisteredTool[] = [
+        { ...workspaceCommandTool, moduleId: 'core' },
+        {
+          name: 'browser_do',
+          moduleId: 'browser',
+          description: 'Control shared internal browser or open allowed web URL',
+          inputSchema: { type: 'object', properties: { goal: { type: 'string' }, url: { type: 'string' } } },
+          reflexSafe: true,
+          execute: async () => ({ ok: true, applied: true }),
+        },
+        {
+          name: 'pc_media',
+          moduleId: 'pc',
+          description: 'Control media playback',
+          inputSchema: { type: 'object', properties: { action: { type: 'string' } } },
+          reflexSafe: true,
+          execute: async () => ({ ok: true, applied: true }),
+        },
+      ];
+      const targets = createReflexTargets(tools, [], prompt, snapshot, undefined, {
+        health: true,
+        sharedTab: true,
+        webDestinations,
+        turnEnding: true,
+      });
+
+      // A. Real outgoing request inspection + combined precedence (base says windows_command_missing, v2 decodes valid enable).
+      const harness = createTestHarness({ snapshot });
+      let outgoingBody: ReflexDecisionRequestShape | undefined;
+      const classifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async (_url, init) => {
+          outgoingBody = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          return new Response(
+            JSON.stringify(makeNativeDecisionResponse(outgoingBody, {
+              target: choice('windows_command_missing', 0.99),
+              whole_request: noul(0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+            })),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      );
+
+      const classified = await windowsTurn.run(harness.origin, () =>
+        classifier.classify(prompt, targets, new AbortController().signal, {
+          windows: { health: true, sharedTab: true, webDestinations, turnEnding: true },
+          windowsV2: { request: harness.request, origin: harness.origin, timeZone: OWNER_ZONE },
+        }),
+      );
+
+      expect(outgoingBody).toBeDefined();
+      const targetQuestion = outgoingBody!.questions.target;
+      const wholeRequestQuestion = outgoingBody!.questions.whole_request;
+      // Outgoing instructions explicitly explain that Windows v2 controls/show-data moved to win_app_* and must not trigger windows_command_*.
+      expect(targetQuestion.instructions).toContain('win_app_*');
+      expect(targetQuestion.criteria.windows_command_missing).toContain('win_app_*');
+      expect(wholeRequestQuestion?.instructions).toContain('win_app_*');
+      // Duplicate v1 control choices are removed, while browser, navigation, window, and PC media choices remain intact.
+      expect(Object.values(targetQuestion.criteria).some((desc) => desc.includes('"operation":"control"'))).toBe(false);
+      expect(targetQuestion.criteria.browser_shared_page).toBeDefined();
+      expect(Object.keys(targetQuestion.criteria).some((k) => k.startsWith('open_web_'))).toBe(true);
+      expect(Object.values(targetQuestion.criteria).some((desc) => desc.includes('"operation":"navigate"'))).toBe(true);
+      expect(Object.values(targetQuestion.criteria).some((desc) => desc.includes('"action":"play_pause"'))).toBe(true);
+
+      // Combined precedence: valid v2 command wins over base target=windows_command_missing!
+      expect(classified && 'windowsV2' in classified && classified.windowsV2 !== undefined).toBe(true);
+      const execRequest = Object.assign(Object.create(harness.request), {
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        routeOptions: { url: '/chat' },
+        server: Object.assign(Object.create(harness.request.server), {
+          jarvisActivityHub: { publish: vi.fn() },
+          systemHealthDiagnostics: { record: vi.fn() },
+        }),
+      }) as FastifyRequest;
+      const executed = await windowsTurn.run(harness.origin, () =>
+        executeReflexAction(
+          classified as Exclude<typeof classified, null | { failure: unknown }>,
+          execRequest,
+          'msg-dedup-1',
+          new AbortController().signal,
+        ),
+      );
+      expect(executed?.outcome).toBe('ok');
+      expect(harness.sentCommands).toHaveLength(1);
+      expect(harness.sentCommands[0]).toMatchObject({ operation: 'control', action: 'enable' });
+
+      // B. Preserved browser/navigation/PC choices and independent questions work when v2 chooses noncommand.
+      const navChoice = targets.find((t) => t.arguments.operation === 'navigate')?.choice;
+      expect(navChoice).toBeDefined();
+      const nonCommandHarness = createTestHarness({ snapshot });
+      const navClassifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          return new Response(
+            JSON.stringify(makeNativeDecisionResponse(body, {
+              target: choice(navChoice!, 0.99),
+              whole_request: noul(0.99),
+              win_app_route: choice('noncommand', 0.99),
+            })),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      );
+      const navClassified = await windowsTurn.run(nonCommandHarness.origin, () =>
+        navClassifier.classify('Go to Calendar', targets, new AbortController().signal, {
+          windows: { health: true, sharedTab: true, webDestinations, turnEnding: true },
+          windowsV2: { request: nonCommandHarness.request, origin: nonCommandHarness.origin, timeZone: OWNER_ZONE },
+        }),
+      );
+      expect(navClassified && 'target' in navClassified && navClassified.target?.choice).toBe(navChoice);
+
+      // C. Absent active turn MUST NOT send any private screen context or win_app_* questions to Decision, EVEN when options.origin is passed explicitly.
+      const absentTurnHarness = createTestHarness({ snapshot });
+      const directPrep = prepareWindowsAppDecisionRequest(
+        absentTurnHarness.request,
+        makeBaseDecisionRequest('Replace that with hello'),
+        { text: 'Replace that with hello', origin: absentTurnHarness.origin },
+      );
+      expect(directPrep).toMatchObject({ status: 'ineligible', reason: 'missing_origin' });
+
+      let absentTurnBody: ReflexDecisionRequestShape | undefined;
+      const absentTurnClassifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async (_url, init) => {
+          absentTurnBody = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          return new Response(
+            JSON.stringify(makeNativeDecisionResponse(absentTurnBody, { target: choice('main_agent', 0.99) })),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      );
+      // Deliberately run OUTSIDE windowsTurn.run(...) while still supplying windowsV2.origin!
+      await absentTurnClassifier.classify('Replace that with hello', targets, new AbortController().signal, {
+        windows: { health: true, sharedTab: true, webDestinations, turnEnding: true },
+        windowsV2: { request: absentTurnHarness.request, origin: absentTurnHarness.origin, timeZone: OWNER_ZONE },
+      });
+      expect(absentTurnBody).toBeDefined();
+      expect(Object.hasOwn(absentTurnBody!.state, WINDOWS_APP_DECISION_STATE_KEY)).toBe(false);
+      expect(Object.keys(absentTurnBody!.questions).some((k) => k.startsWith(WINDOWS_APP_DECISION_QUESTION_PREFIX))).toBe(false);
+      expect(JSON.stringify(absentTurnBody)).not.toContain(secretSelection);
     });
   });
 });

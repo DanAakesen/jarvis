@@ -721,8 +721,9 @@ function isWorkspaceMuscle(value) {
 }
 
 export function isWorkspaceNotePath(value) {
-  if (typeof value !== 'string' || value.length < 1 || value.length > 180 || value !== value.normalize('NFC') ||
-    /^[A-Za-z]:/.test(value) || /[\\?#%]|\p{Cc}|\p{Cs}/u.test(value) || !/\.md$/iu.test(value)) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 180 || value !== value.trim() ||
+    value !== value.normalize('NFC') || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(value) ||
+    /[\\?#%]|\p{Cc}|\p{Cs}/u.test(value) || !/\.md$/iu.test(value)) {
     return false;
   }
   const segments = value.split('/');

@@ -959,6 +959,122 @@ describe('Windows control v2 broker (#2563)', () => {
     await expect(piSelect).resolves.toMatchObject({ applied: true, operation: 'control', ref: 'nav-cal', action: 'select' });
   });
 
+  it('rejects ambiguous multi-front windows, disappearance, change, or window switch pre-dispatch on selection replace without leaking selection text', async () => {
+    const secretSelection = 'PRIVATE_SELECTED_PHRASE_404';
+    const baseWindows: WorkspaceSnapshot['windows'] = [
+      { viewId: 'draft-win', title: 'Draft A', state: 'open', front: true, selection: secretSelection },
+      { viewId: 'other-win', title: 'Draft B', state: 'open', front: false },
+    ];
+    const { broker, origin, conn, clientId, sent } = createHarness();
+    broker.updateSnapshot(owner, conn.sessionId, { ...v2Snapshot(), windows: baseWindows }, clientId);
+    const bound = broker.bindWindowsControlV2(origin);
+    expect(bound.ok).toBe(true);
+    if (!bound.ok) return;
+    expect(bound.value.snapshotSelection).toEqual({ text: secretSelection, viewId: 'draft-win' });
+
+    const invalidCases: Array<{ readonly label: string; readonly windows: WorkspaceSnapshot['windows'] }> = [
+      {
+        label: 'multiple front windows on same revision',
+        windows: [
+          { viewId: 'draft-win', title: 'Draft A', state: 'open', front: true, selection: secretSelection },
+          { viewId: 'other-win', title: 'Draft B', state: 'open', front: true, selection: 'other text' },
+        ],
+      },
+      {
+        label: 'selection disappeared on same revision',
+        windows: [
+          { viewId: 'draft-win', title: 'Draft A', state: 'open', front: true },
+          { viewId: 'other-win', title: 'Draft B', state: 'open', front: false },
+        ],
+      },
+      {
+        label: 'selection text changed on same revision',
+        windows: [
+          { viewId: 'draft-win', title: 'Draft A', state: 'open', front: true, selection: 'edited selection' },
+          { viewId: 'other-win', title: 'Draft B', state: 'open', front: false },
+        ],
+      },
+      {
+        label: 'selection moved to different window on same revision',
+        windows: [
+          { viewId: 'draft-win', title: 'Draft A', state: 'open', front: false },
+          { viewId: 'other-win', title: 'Draft B', state: 'open', front: true, selection: secretSelection },
+        ],
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      broker.updateSnapshot(owner, conn.sessionId, { ...v2Snapshot(), windows: tc.windows }, clientId);
+      const err = await windowsTurn.run(origin, () => broker.dispatchWindowsControlV2(
+        bound.value,
+        {
+          revision: 'rev-1',
+          ref: 'draft-1',
+          action: 'replace',
+          match: secretSelection,
+          text: 'updated phrase',
+          expectedSelection: secretSelection,
+          expectedSelectionViewId: 'draft-win',
+        },
+        new AbortController().signal,
+      )).then(() => undefined, (e: unknown) => e);
+      expect(err, tc.label).toBeInstanceOf(WindowsV2Refusal);
+      expect((err as WindowsV2Refusal).v2Code, tc.label).toBe('stale_selection');
+      expect((err as Error).message, tc.label).not.toContain(secretSelection);
+    }
+    expect(sent).toHaveLength(0);
+
+    // Multi-front at bind time yields no snapshotSelection and fails closed pre-dispatch even if expectedSelectionViewId is omitted.
+    broker.updateSnapshot(owner, conn.sessionId, {
+      ...v2Snapshot(),
+      windows: [
+        { viewId: 'draft-win', title: 'Draft A', state: 'open', front: true, selection: secretSelection },
+        { viewId: 'other-win', title: 'Draft B', state: 'open', front: true, selection: secretSelection },
+      ],
+    }, clientId);
+    const ambiguousBound = broker.bindWindowsControlV2(origin);
+    expect(ambiguousBound.ok).toBe(true);
+    if (!ambiguousBound.ok) return;
+    expect(ambiguousBound.value.snapshotSelection).toBeUndefined();
+    const ambigCheck = broker.validateWindowsControlV2(ambiguousBound.value, {
+      revision: 'rev-1',
+      ref: 'draft-1',
+      action: 'replace',
+      match: secretSelection,
+      text: 'updated phrase',
+      expectedSelection: secretSelection,
+    });
+    expect(ambigCheck).toMatchObject({ ok: false, code: 'stale_selection' });
+    if (!ambigCheck.ok) expect(ambigCheck.reason).not.toContain(secretSelection);
+  });
+
+  it('rejects URI schemes and untrimmed whitespace before issuing trusted Windows note paths while preserving legitimate paths', () => {
+    const rejectedPaths = [
+      'http:foo.md',
+      'https://evil.example/a.md',
+      'file:a.md',
+      'file:///Personal/Secret.md',
+      ' Work/Sample.md',
+      'Work/Sample.md ',
+      '\tWork/Sample.md',
+    ];
+    for (const rawPath of rejectedPaths) {
+      let caught: unknown;
+      try {
+        createTrustedWindowsNotePath(rawPath);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, rawPath).toBeInstanceOf(TypeError);
+      expect((caught as Error).message, rawPath).not.toContain(rawPath.trim());
+    }
+    for (const validPath of ['Work/Sample.md', 'Work/Meeting: Q2.md', 'Personal/\u00c6r\u00f8 plan.md', 'Top.md']) {
+      const trusted = createTrustedWindowsNotePath(validPath);
+      expect(isTrustedWindowsNotePath(trusted), validPath).toBe(true);
+      expect(trusted.notePath, validPath).toBe(validPath);
+    }
+  });
+
   it('rejects forged v2 calls on POST /tools/workspace_command before execution with zero v2 leaks while preserving #2553 select', async () => {
     const [{ buildApp }, { loadConfig }, { coreModule }, { createPiAuth }] = await Promise.all([
       import('../app.js'),

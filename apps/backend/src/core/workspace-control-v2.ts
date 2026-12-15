@@ -661,7 +661,7 @@ function resolveLiveV2Connection(
 }
 
 type SnapshotSelectionExtractionResult =
-  | { readonly status: 'present'; readonly text: string; readonly viewId?: string }
+  | { readonly status: 'present'; readonly text: string; readonly viewId: string }
   | { readonly status: 'absent' }
   | { readonly status: 'ambiguous' };
 
@@ -670,7 +670,9 @@ function extractBoundSnapshotSelection(snapshot: WorkspaceSnapshot | undefined):
   if (!Array.isArray(windows) || windows.length === 0) return { status: 'absent' };
 
   const visibleWindows = windows.filter((window) => window.state !== 'minimised');
-  const frontWindow = visibleWindows.find((window) => window.front === true);
+  const frontWindows = visibleWindows.filter((window) => window.front === true);
+  if (frontWindows.length > 1) return { status: 'ambiguous' };
+  const frontWindow = frontWindows[0];
 
   let selectedWindow = frontWindow;
   if (!selectedWindow) {
@@ -689,10 +691,13 @@ function extractBoundSnapshotSelection(snapshot: WorkspaceSnapshot | undefined):
   if (!selectedWindow || typeof selectedWindow.selection !== 'string' || !isWorkspaceControlText(selectedWindow.selection)) {
     return { status: 'absent' };
   }
+  if (typeof selectedWindow.viewId !== 'string' || selectedWindow.viewId.length === 0) {
+    return { status: 'ambiguous' };
+  }
   return {
     status: 'present',
     text: selectedWindow.selection,
-    ...(typeof selectedWindow.viewId === 'string' ? { viewId: selectedWindow.viewId } : {}),
+    viewId: selectedWindow.viewId,
   };
 }
 
@@ -945,7 +950,7 @@ export function buildValidatedWindowsControlV2Command(
       const expectedViewId =
         raw.expectedSelectionViewId ??
         (binding.snapshotSelection?.text === raw.expectedSelection ? binding.snapshotSelection.viewId : undefined);
-      if (expectedViewId !== undefined && liveSelection.viewId !== expectedViewId) {
+      if (typeof expectedViewId !== 'string' || expectedViewId.length === 0 || liveSelection.viewId !== expectedViewId) {
         return fail('stale_selection', 'The active Windows selection window changed since it was read, so nothing was changed.');
       }
     }

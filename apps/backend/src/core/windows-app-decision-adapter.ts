@@ -615,6 +615,69 @@ export function stripDuplicateV1ControlTargets<TTarget extends WindowsAppBaseRef
   });
 }
 
+const BASE_TARGET_V2_DEDUP_CLARIFICATION =
+  ' Screen controls (including Chat/Search rail controls and ordinal or relative screen-item references) and show-data commands are classified in `win_app_*` using `windows_app` — choose `main_agent` here rather than `windows_command_missing`, `windows_command_ambiguous`, or `windows_command_unsupported` for those.';
+
+const BASE_WHOLE_REQUEST_V2_ADDENDUM =
+  ' A single Windows v2 screen control, toggle, draft or layout edit, save, or show-data view/query (including a direct app-data factual question covered by `windows_app` / `win_app_*`) also counts as a single complete command when nothing else is requested; still answer 0 if Dan also asks for another command or unrelated work.';
+
+const BASE_WINDOWS_TERMINAL_V2_SUFFIX =
+  ' (Excluding Windows v2 screen controls and show-data requests, which are classified by `win_app_*` and should choose `main_agent` here.)';
+
+function alignCombinedBaseQuestionsForV2<TRequest extends ReflexDecisionRequestShape>(
+  mergedRequest: TRequest,
+): TRequest {
+  let changed = false;
+  const nextQuestions: Record<string, unknown> = { ...mergedRequest.questions };
+
+  const targetQuestion = mergedRequest.questions.target;
+  if (isPlainRecord(targetQuestion) && targetQuestion.type === 'choice' && isPlainRecord(targetQuestion.criteria)) {
+    let targetChanged = false;
+    const nextCriteria: Record<string, unknown> = { ...targetQuestion.criteria };
+    for (const key of ['windows_command_missing', 'windows_command_ambiguous', 'windows_command_unsupported']) {
+      const description = nextCriteria[key];
+      if (typeof description === 'string' && !description.includes('win_app_*')) {
+        nextCriteria[key] = `${description}${BASE_WINDOWS_TERMINAL_V2_SUFFIX}`;
+        targetChanged = true;
+      }
+    }
+    const instructions = typeof targetQuestion.instructions === 'string' ? targetQuestion.instructions : '';
+    const nextInstructions =
+      instructions.length > 0 && !instructions.includes('rather than `windows_command_missing`')
+        ? `${instructions}${BASE_TARGET_V2_DEDUP_CLARIFICATION}`
+        : instructions;
+    if (nextInstructions !== instructions) targetChanged = true;
+    if (targetChanged) {
+      nextQuestions.target = {
+        ...targetQuestion,
+        instructions: nextInstructions,
+        criteria: nextCriteria,
+      };
+      changed = true;
+    }
+  }
+
+  const wholeRequestQuestion = mergedRequest.questions.whole_request;
+  if (
+    isPlainRecord(wholeRequestQuestion) &&
+    wholeRequestQuestion.type === 'noul' &&
+    typeof wholeRequestQuestion.instructions === 'string' &&
+    !wholeRequestQuestion.instructions.includes('win_app_*')
+  ) {
+    nextQuestions.whole_request = {
+      ...wholeRequestQuestion,
+      instructions: `${wholeRequestQuestion.instructions}${BASE_WHOLE_REQUEST_V2_ADDENDUM}`,
+    };
+    changed = true;
+  }
+
+  if (!changed) return mergedRequest;
+  return {
+    ...mergedRequest,
+    questions: nextQuestions,
+  };
+}
+
 function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionRequestShape>(
   baseRequest: TRequest,
   removedChoices: ReadonlySet<string>,
@@ -873,11 +936,17 @@ export function bridgeShowDataPlanToResolverRequest(
     );
   }
 
-  // Flat WindowsDataRequest must never carry operation/target wrappers.
+  // Flat WindowsDataRequest must never carry operation/target wrappers or legacy mode fields.
   if (Object.hasOwn(raw, 'operation') || Object.hasOwn(raw, 'target')) {
     throw new WindowsShowDataError(
       'invalid_request',
       'Planned show-data requests must be flat WindowsDataRequest objects without operation or target wrappers, so nothing was shown.',
+    );
+  }
+  if (Object.hasOwn(plan, 'mode') && (plan as unknown as Record<string, unknown>).mode !== undefined) {
+    throw new WindowsShowDataError(
+      'invalid_request',
+      'Legacy show-data mode is not supported; use canonical intent data or view, so nothing was shown.',
     );
   }
 
@@ -887,13 +956,15 @@ export function bridgeShowDataPlanToResolverRequest(
       'Planned show-data intent must be data or view, so nothing was shown.',
     );
   }
-  if (raw.intent !== 'data' && raw.intent !== 'view') {
+  // Align omitted request.intent with resolver default ('data') instead of downgrading to 'view'.
+  const rawIntent = raw.intent === undefined ? 'data' : raw.intent;
+  if (rawIntent !== 'data' && rawIntent !== 'view') {
     throw new WindowsShowDataError(
       'invalid_request',
       'Planned show-data request intent must be data or view, so nothing was shown.',
     );
   }
-  if (raw.intent !== plan.intent) {
+  if (rawIntent !== plan.intent) {
     throw new WindowsShowDataError(
       'invalid_request',
       'Planned show-data request intent did not match the outcome intent, so nothing was shown.',
@@ -1454,7 +1525,9 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
 
   let mergedRequest: TRequest;
   try {
-    mergedRequest = augmentDecisionRequest(effectiveBaseRequest, augmentation);
+    mergedRequest = alignCombinedBaseQuestionsForV2(
+      augmentDecisionRequest(effectiveBaseRequest, augmentation),
+    );
   } catch (error) {
     if (error instanceof WindowsAppDecisionBudgetError) {
       return {
@@ -1974,18 +2047,40 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       return validatedBrokerRequest.error;
     }
 
-    const expectedSelectionViewId =
-      decoded.selectionWindowViewId ?? prepared.binding.snapshotSelection?.viewId;
-    const brokerRequest: WindowsControlV2Request =
-      validatedBrokerRequest.request.action === 'replace' && didReplaceUseSnapshotSelection(decoded)
-        ? {
-          ...validatedBrokerRequest.request,
-          expectedSelection: validatedBrokerRequest.request.match,
-          ...(expectedSelectionViewId !== undefined
-            ? { expectedSelectionViewId }
-            : {}),
-        }
-        : validatedBrokerRequest.request;
+    let brokerRequest: WindowsControlV2Request = validatedBrokerRequest.request;
+    if (validatedBrokerRequest.request.action === 'replace' && didReplaceUseSnapshotSelection(decoded)) {
+      const boundSelectionViewId = prepared.binding.snapshotSelection?.viewId;
+      const plannedSelectionViewId =
+        typeof decoded.selectionWindowViewId === 'string' && decoded.selectionWindowViewId.length > 0
+          ? decoded.selectionWindowViewId
+          : undefined;
+      if (
+        plannedSelectionViewId !== undefined &&
+        boundSelectionViewId !== undefined &&
+        plannedSelectionViewId !== boundSelectionViewId
+      ) {
+        return makeTerminalError(
+          'stale',
+          'stale_selection',
+          'The active Windows selection window changed since it was read, so nothing was changed.',
+          { dispatchState: 'not_sent' },
+        );
+      }
+      const expectedSelectionViewId = plannedSelectionViewId ?? boundSelectionViewId;
+      if (!expectedSelectionViewId) {
+        return makeTerminalError(
+          'stale',
+          'stale_selection',
+          'The active Windows selection window could not be verified, so nothing was changed.',
+          { dispatchState: 'not_sent' },
+        );
+      }
+      brokerRequest = {
+        ...validatedBrokerRequest.request,
+        expectedSelection: validatedBrokerRequest.request.match,
+        expectedSelectionViewId,
+      };
+    }
 
     try {
       const receipt = await broker.dispatchWindowsControlV2(prepared.binding, brokerRequest, signal, {
