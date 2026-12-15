@@ -14,6 +14,8 @@ import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import {
   DECISION_CHOICE_MAX_OPTIONS,
   WINDOWS_APP_DECISION_STATE_KEY,
+  WINDOWS_OWNER_TEXT_MAX_CHARS,
+  WindowsAppDecisionBudgetError,
   augmentDecisionRequest,
   buildWindowsAppDecisionAugmentation,
   decodeWindowsAppDecision,
@@ -68,7 +70,6 @@ export type WindowsAppVoiceMode = 'partial' | 'final';
 
 const VOICE_PARTIAL_DEFERRED_ACTIONS = new Set<string>(workspaceControlExtendedActions);
 const DEGRADED_ROUTE_QUESTION_KEY = 'win_app_route';
-const DEGRADED_STATE_PREVIEW_MAX_CHARS = 200;
 const DEFAULT_AMBIGUITY_MARGIN = 0.15;
 const DEFAULT_TURN_LEDGER_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_TURN_LEDGER_MAX_ENTRIES = 2048;
@@ -1092,24 +1093,44 @@ function buildDegradedDecisionRequest<TRequest extends ReflexDecisionRequestShap
     type: 'choice',
     criteria: { ...DEGRADED_ROUTE_CRITERIA },
   };
-  const preview =
-    rawText.length > DEGRADED_STATE_PREVIEW_MAX_CHARS
-      ? rawText.slice(0, DEGRADED_STATE_PREVIEW_MAX_CHARS)
-      : rawText;
+  const preservedText = typeof baseRequest.state.text === 'string' ? baseRequest.state.text : rawText;
   return {
     ...baseRequest,
     state: {
+      text: preservedText,
       [WINDOWS_APP_DECISION_STATE_KEY]: {
         version: 2,
         channel,
         ...(voiceMode ? { voiceMode } : {}),
         degraded: true,
         reason: degradedReason,
-        textPreview: preview,
       },
     },
     questions,
   };
+}
+
+function mapBudgetErrorToTerminalError(error: WindowsAppDecisionBudgetError): WindowsAppDecisionExecutionError {
+  switch (error.code) {
+    case 'owner_text_exceeds_bound':
+      return makeTerminalError(
+        'failed',
+        'owner_text_exceeds_bound',
+        'That message exceeds the single-request Windows Decision text bound, so nothing was changed.',
+      );
+    case 'choice_option_limit_exceeded':
+      return makeTerminalError(
+        'failed',
+        'decision_choice_limit_exceeded',
+        'The combined Windows screen Decision request exceeded the provider choice-option limit, so nothing was changed.',
+      );
+    case 'request_bytes_exceeded':
+      return makeTerminalError(
+        'failed',
+        'decision_request_too_large',
+        'The combined Windows screen Decision request exceeded the single-request size bound, so nothing was changed.',
+      );
+  }
 }
 
 function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestShape>(
@@ -1125,6 +1146,18 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
   rawTextHash: string,
   degradedError: WindowsAppDecisionExecutionError,
 ): PreparedWindowsAppDecisionDegraded<TRequest> | PreparedWindowsAppDecisionError {
+  const preservedText = typeof baseRequest.state.text === 'string' ? baseRequest.state.text : rawText;
+  if (rawText.length > WINDOWS_OWNER_TEXT_MAX_CHARS || preservedText.length > WINDOWS_OWNER_TEXT_MAX_CHARS) {
+    return {
+      status: 'error',
+      error: makeTerminalError(
+        'failed',
+        'owner_text_exceeds_bound',
+        'That message exceeds the single-request Windows Decision text bound, so nothing was changed.',
+      ),
+      metrics: baseMetrics,
+    };
+  }
   const degradedRequest = buildDegradedDecisionRequest(
     baseRequest,
     channel,
@@ -1340,16 +1373,39 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
   }
 
   // Pass exact raw owner text (untrimmed, preserving \r\n / \n and leading/trailing spaces) strictly server-side.
-  const augmentation = buildWindowsAppDecisionAugmentation({
-    text: options.text,
-    snapshot: liveSnapshot.value,
-    channel,
-    clientId: bound.value.clientId,
-    ...(options.recentContext ? { recentContext: options.recentContext } : {}),
-    ...(options.commandTarget ? { commandTarget: options.commandTarget } : {}),
-  });
+  let augmentation: ReturnType<typeof buildWindowsAppDecisionAugmentation>;
+  try {
+    augmentation = buildWindowsAppDecisionAugmentation({
+      text: options.text,
+      snapshot: liveSnapshot.value,
+      channel,
+      clientId: bound.value.clientId,
+      ...(options.recentContext ? { recentContext: options.recentContext } : {}),
+      ...(options.commandTarget ? { commandTarget: options.commandTarget } : {}),
+    });
+  } catch (error) {
+    if (error instanceof WindowsAppDecisionBudgetError) {
+      return {
+        status: 'error',
+        error: mapBudgetErrorToTerminalError(error),
+        metrics: baseMetrics,
+      };
+    }
+    throw error;
+  }
 
   if (!augmentation.eligible) {
+    if (augmentation.ineligibleReason === 'input_too_long') {
+      return {
+        status: 'error',
+        error: makeTerminalError(
+          'failed',
+          'owner_text_exceeds_bound',
+          'That message exceeds the single-request Windows Decision text bound, so nothing was changed.',
+        ),
+        metrics: baseMetrics,
+      };
+    }
     if (augmentation.ineligibleReason === 'invalid_v2_context') {
       const invalidErr = makeTerminalError(
         'unavailable',
@@ -1399,7 +1455,14 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
   let mergedRequest: TRequest;
   try {
     mergedRequest = augmentDecisionRequest(effectiveBaseRequest, augmentation);
-  } catch {
+  } catch (error) {
+    if (error instanceof WindowsAppDecisionBudgetError) {
+      return {
+        status: 'error',
+        error: mapBudgetErrorToTerminalError(error),
+        metrics: baseMetrics,
+      };
+    }
     return {
       status: 'error',
       error: makeTerminalError(
@@ -1911,13 +1974,15 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       return validatedBrokerRequest.error;
     }
 
+    const expectedSelectionViewId =
+      decoded.selectionWindowViewId ?? prepared.binding.snapshotSelection?.viewId;
     const brokerRequest: WindowsControlV2Request =
       validatedBrokerRequest.request.action === 'replace' && didReplaceUseSnapshotSelection(decoded)
         ? {
           ...validatedBrokerRequest.request,
           expectedSelection: validatedBrokerRequest.request.match,
-          ...(prepared.binding.snapshotSelection?.viewId !== undefined
-            ? { expectedSelectionViewId: prepared.binding.snapshotSelection.viewId }
+          ...(expectedSelectionViewId !== undefined
+            ? { expectedSelectionViewId }
             : {}),
         }
         : validatedBrokerRequest.request;

@@ -17,6 +17,7 @@ import { createGoogleModule } from '../google/tools.js';
 import { calendarDiscovery, type CalendarProvider } from '../proactive/sources/calendar-reader.js';
 import { VaultHistoryAuthorizationError, type VaultNoteHistoryReader } from '../vault/index.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { validateWindowsShowDataCommand } from './windows-app-decision.js';
 import { WindowsV2Refusal, WorkspaceCommandBroker } from './workspace-commands.js';
 import { WindowsShowDataError } from './windows-show-data.js';
 import {
@@ -876,7 +877,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     });
     expect('period' in genericCommand).toBe(false);
 
-    // 2. Unsupported data defaults (steps default 'today' when only 'month' or no periods advertised; sleep default 'week' when only 'month' advertised)
+    // 2. Unsupported data defaults (steps default 'today' when only 'month' or no periods advertised; sleep default 'month' when only 'week' advertised)
     //    must fail closed BEFORE any data lookup with ZERO silent substitution or dispatch.
     const healthSpy = vi.fn(async () => ({
       status: 'available',
@@ -886,7 +887,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     for (const [showData, req] of [
       [[{ topic: 'steps', periods: ['month'] }], { topic: 'steps', intent: 'data' }],
       [[{ topic: 'steps' }], { topic: 'steps', intent: 'data' }],
-      [[{ topic: 'sleep', periods: ['month'] }], { topic: 'sleep', intent: 'data' }],
+      [[{ topic: 'sleep', periods: ['week'] }], { topic: 'sleep', intent: 'data' }],
     ] as const) {
       const h = createCrossModuleHarness({
         snapshot: makeV2Snapshot({ showData: [...showData] }),
@@ -1888,6 +1889,64 @@ describe('Windows show-data server-only adapter (#2563)', () => {
           { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-expected-id' },
         ),
       )).rejects.toBeInstanceOf(ToolFailure);
+    });
+
+    it('resolves owner-local calendar week (Mon-Sun) and actual calendar month ranges and validates resolved wire commands with validateWindowsShowDataCommand', async () => {
+      // Wednesday 2026-04-15 in Europe/Copenhagen -> week Mon 2026-04-13..Sun 2026-04-19; month 2026-04-01..2026-04-30.
+      const midApril = Date.parse('2026-04-15T10:00:00.000Z');
+      const seenRanges: Array<{ start: string; end: string }> = [];
+      const listEventsSpy = vi.fn(async (input: Record<string, unknown>) => {
+        seenRanges.push({ start: String(input.start), end: String(input.end) });
+        return {
+          timeZone: 'Europe/Copenhagen',
+          truncated: false,
+          events: [{ subject: 'Sprint review', start: '2026-04-15T13:00:00+02:00', end: '2026-04-15T14:00:00+02:00' }],
+        };
+      });
+      const calHarness = createCrossModuleHarness({
+        initialNowMs: midApril,
+        tools: [makeTool('calendar_list_events', listEventsSpy)],
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+
+      const weekRes = await windowsTurn.run(calHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          calHarness.request,
+          { topic: 'calendar', period: 'week', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-cal-week-1' },
+        ),
+      );
+      expect(weekRes.receipt.applied).toBe(true);
+      expect(seenRanges[0]).toEqual({
+        start: '2026-04-13',
+        end: '2026-04-19',
+      });
+      const weekWire = (calHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
+      const weekWithoutId = Object.fromEntries(Object.entries(weekWire).filter(([key]) => key !== 'commandId'));
+      expect(validateWindowsShowDataCommand(weekWithoutId)).toEqual({ ok: true });
+
+      const monthRes = await windowsTurn.run(calHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          calHarness.request,
+          { topic: 'calendar', period: 'month', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-cal-month-1' },
+        ),
+      );
+      expect(monthRes.receipt.applied).toBe(true);
+      expect(seenRanges[1]).toEqual({
+        start: '2026-04-01',
+        end: '2026-04-30',
+      });
+      const monthWire = (calHarness.sent[1]!.data as { command: Record<string, unknown> }).command;
+      const monthWithoutId = Object.fromEntries(Object.entries(monthWire).filter(([key]) => key !== 'commandId'));
+      expect(validateWindowsShowDataCommand(monthWithoutId)).toEqual({ ok: true });
+      // Confirm validateWindowsShowDataCommand rejects caller-supplied commandId and invalid topic/period pairs.
+      expect(validateWindowsShowDataCommand(monthWire).ok).toBe(false);
+      expect(validateWindowsShowDataCommand({ operation: 'show-data', topic: 'steps', period: 'last_month' }).ok).toBe(false);
     });
   });
 });

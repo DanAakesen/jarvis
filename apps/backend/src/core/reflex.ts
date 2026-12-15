@@ -466,10 +466,16 @@ export function createJevReflexClassifier(
       let expectCompleteCommand = isStreaming;
 
       if (v2Context) {
+        const v2OwnerText = v2Context.rawText ?? text;
+        const v2BaseState: Record<string, unknown> = {
+          ...baseRequest.state,
+          text: v2OwnerText,
+        };
         const v2CandidateBaseRequest: ReflexDecisionRequestShape =
           v2Context.channel === 'voice' && !Object.hasOwn(baseRequest.questions, 'complete_command')
             ? {
               ...baseRequest,
+              state: v2BaseState,
               questions: {
                 ...baseRequest.questions,
                 complete_command: {
@@ -478,10 +484,13 @@ export function createJevReflexClassifier(
                 },
               },
             }
-            : baseRequest;
+            : {
+              ...baseRequest,
+              state: v2BaseState,
+            };
 
         v2Prepared = prepareWindowsAppDecisionRequest(v2Context.request, v2CandidateBaseRequest, {
-          text: v2Context.rawText ?? text,
+          text: v2OwnerText,
           channel: v2Context.channel,
           ...(v2Context.voiceMode !== undefined ? { voiceMode: v2Context.voiceMode } : {}),
           turnId: v2Context.turnId,
@@ -504,20 +513,7 @@ export function createJevReflexClassifier(
         }
 
         if (v2Prepared.status === 'eligible') {
-          const targetQuestion = record(v2Prepared.request.questions.target);
-          const augmentedTargetQuestion = targetQuestion && typeof targetQuestion.instructions === 'string'
-            ? {
-              ...targetQuestion,
-              instructions: `${targetQuestion.instructions} Windows v2 screen controls (open, select, resume, append, replace, save, clear, undo, filter, switch, toggle) and app data views/queries (show-data) are answered via the win_app_* questions; choose main_agent in target when win_app_route handles the command.`,
-            }
-            : v2Prepared.request.questions.target;
-          activeRequest = {
-            ...v2Prepared.request,
-            questions: {
-              ...v2Prepared.request.questions,
-              target: augmentedTargetQuestion,
-            },
-          };
+          activeRequest = v2Prepared.request;
           activeTargets = (v2Prepared.deduplicatedBaseTargets ?? targets) as readonly ReflexTarget[];
           const strippedCriteria = record(record(activeRequest.questions.target)?.criteria);
           activeChoices = strippedCriteria

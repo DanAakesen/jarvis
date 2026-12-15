@@ -864,7 +864,7 @@ describe('windows-app-decision-adapter', () => {
       });
     });
 
-    it('preserves exact long raw drafts including CRLF and LF line endings with zero truncation while bounding provider preview', async () => {
+    it('preserves exact long raw drafts including CRLF and LF line endings once in state.text with zero silent truncation', async () => {
       const harness = createTestHarness({
         snapshot: makeRichV2Snapshot({
           includeDraftWindow: true,
@@ -881,14 +881,14 @@ describe('windows-app-decision-adapter', () => {
 
       const text = `  Append to the reply draft:\r\n${exactLongBody}`;
       let providerStateText = '';
-      let providerPayload = '';
+      let providerWindowAppState: Record<string, unknown> | undefined;
       const result = await windowsTurn.run(harness.origin, () =>
         runWindowsAppDecisionTurn(
           harness.request,
           makeBaseDecisionRequest(text),
           async (req) => {
             providerStateText = String(req.state.text ?? '');
-            providerPayload = JSON.stringify(req);
+            providerWindowAppState = req.state[WINDOWS_APP_DECISION_STATE_KEY] as Record<string, unknown> | undefined;
             return makeNativeDecisionResponse(req, {
               win_app_route: choice('control', 0.98),
               win_app_control_action: choice('append', 0.97),
@@ -901,10 +901,11 @@ describe('windows-app-decision-adapter', () => {
         ),
       );
 
-      // Provider state.text preview is strictly bounded (<= 200 chars, middle elided) and never exposes raw full draft.
-      expect(providerStateText.length).toBeLessThanOrEqual(200);
-      expect(providerStateText).not.toContain('Line 3: Confirm monitoring alerts, latency budgets');
-      expect(providerPayload).not.toContain(exactLongBody);
+      // Full owner text is preserved intact once in state.text (zero silent truncation) and never duplicated in windows_app state.
+      expect(providerStateText).toBe(text.trim());
+      expect(providerStateText).toContain(exactLongBody);
+      expect(providerWindowAppState).toBeDefined();
+      expect('textPreview' in (providerWindowAppState ?? {})).toBe(false);
 
       // Dispatched broker command receives exact raw draft including \r\n, \n, tabs, and leading/trailing spaces without truncation.
       expect(result.outcome.kind).toBe('control_applied');
@@ -3835,6 +3836,137 @@ describe('windows-app-decision-adapter', () => {
         key.startsWith(WINDOWS_APP_DECISION_QUESTION_PREFIX),
       )).toBe(false);
       expect(legacyRes.replyText).toBe('Selected Calendar.');
+    });
+
+    it('catches WindowsAppDecisionBudgetError cleanly without silent truncation, second call, or PI fallback and rejects activeWindowViewId mismatch on selection replace', async () => {
+      // 1. Owner text exceeding 20,000 chars -> caught WindowsAppDecisionBudgetError returns terminal error with 0 Decision calls and 0 dispatches.
+      const overBoundText = 'A'.repeat(20_005);
+      const harness = createTestHarness();
+      const untouchedSender = vi.fn(async (req: ReflexDecisionRequestShape) => makeNativeDecisionResponse(req, {}));
+      const overTextRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(overBoundText),
+          untouchedSender,
+          new AbortController().signal,
+          { text: overBoundText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(overTextRes.prepared.status).toBe('error');
+      expect(overTextRes.decisionCalls).toBe(0);
+      expect(untouchedSender).not.toHaveBeenCalled();
+      expect(harness.sentCommands).toHaveLength(0);
+      expect(overTextRes.outcome.kind).toBe('error');
+      if (overTextRes.outcome.kind === 'error') {
+        expect(overTextRes.outcome.code).toBe('failed');
+        expect(overTextRes.outcome.reason).toBe('owner_text_exceeds_bound');
+        expect(overTextRes.outcome.terminal).toBe(true);
+        expect(overTextRes.outcome.fallbackToPi).toBe(false);
+        expect(overTextRes.outcome.dispatchState).toBe('not_sent');
+      }
+
+      // 1b. Short options.text but baseRequest.state.text exceeding 20,000 chars -> augmentDecisionRequest throws WindowsAppDecisionBudgetError('owner_text_exceeds_bound'), caught cleanly with 0 Decision calls.
+      const overStateBase = makeBaseDecisionRequest(overBoundText);
+      const overStatePrep = await windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, overStateBase, {
+          text: 'Turn on Dark mode',
+          timeZone: OWNER_ZONE,
+        }),
+      );
+      expect(overStatePrep.status).toBe('error');
+      if (overStatePrep.status === 'error') {
+        expect(overStatePrep.error.reason).toBe('owner_text_exceeds_bound');
+        expect(overStatePrep.error.terminal).toBe(true);
+        expect(overStatePrep.error.fallbackToPi).toBe(false);
+      }
+
+      // 2. Choice option limit (> 255) and > 256 KiB serialized request throw WindowsAppDecisionBudgetError -> terminal status:'error', zero truncation, zero Decision calls.
+      const tooManyCriteria: Record<string, string> = { main_agent: 'Main agent' };
+      for (let i = 0; i < 260; i += 1) {
+        tooManyCriteria[`extra_target_${i}`] = `Extra non-workspace target ${i}`;
+      }
+      const overChoiceBase = makeBaseDecisionRequest('Turn on Dark mode');
+      (overChoiceBase.questions.target as { criteria: Record<string, string> }).criteria = tooManyCriteria;
+      const choiceBudgetPrep = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, overChoiceBase, { text: 'Turn on Dark mode' }),
+      );
+      expect(choiceBudgetPrep.status).toBe('error');
+      if (choiceBudgetPrep.status === 'error') {
+        expect(choiceBudgetPrep.error.reason).toBe('decision_choice_limit_exceeded');
+        expect(choiceBudgetPrep.error.terminal).toBe(true);
+        expect(choiceBudgetPrep.error.fallbackToPi).toBe(false);
+      }
+
+      const overByteBase = makeBaseDecisionRequest('Turn on Dark mode');
+      overByteBase.state.huge_context = 'X'.repeat(270 * 1024);
+      const byteBudgetPrep = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, overByteBase, {
+          text: 'Turn on Dark mode',
+          maxRequestBytes: 300 * 1024,
+        }),
+      );
+      expect(byteBudgetPrep.status).toBe('error');
+      if (byteBudgetPrep.status === 'error') {
+        expect(byteBudgetPrep.error.reason).toBe('decision_request_too_large');
+        expect(byteBudgetPrep.error.terminal).toBe(true);
+        expect(byteBudgetPrep.error.fallbackToPi).toBe(false);
+      }
+
+      // 3. Selection replace refuses when activeWindowViewId shifts between prepare and execute even if selection text is identical.
+      const selHarness = createTestHarness({
+        snapshot: makeRichV2Snapshot({
+          includeDraftWindow: true,
+          draftBody: 'old phrase',
+        }),
+      });
+      const replaceText = 'Replace the selected text with "new phrase"';
+      const preparedSel = windowsTurn.run(selHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(selHarness.request, makeBaseDecisionRequest(replaceText), {
+          text: replaceText,
+        }),
+      );
+      expect(preparedSel.status).toBe('eligible');
+      if (preparedSel.status !== 'eligible') throw new Error('expected eligible');
+
+      // Shift active window viewId to a different draft window carrying the same selection string on the same revision.
+      const shiftedSnapshot = makeRichV2Snapshot({
+        includeDraftWindow: true,
+        draftBody: 'old phrase',
+      });
+      const shiftedWindows = shiftedSnapshot.windows.map((win) =>
+        win.front ? { ...win, viewId: 'draft-window-2' } : win,
+      );
+      selHarness.broker.updateSnapshot(
+        OWNER_ID,
+        selHarness.sessionId,
+        { ...shiftedSnapshot, windows: shiftedWindows },
+        CLIENT_ID,
+      );
+
+      const selOutcome = await windowsTurn.run(selHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(
+          selHarness.request,
+          preparedSel,
+          makeNativeDecisionResponse(preparedSel.request, {
+            win_app_route: choice('control', 0.99),
+            win_app_control_action: choice('replace', 0.99),
+            win_app_control_target: choice('t_1', 0.99),
+            win_app_match_source: choice('snapshot_selection', 0.99),
+            win_app_text_span: choice('quote_0', 0.99),
+            win_app_explicit_save: noul(0.05),
+          }),
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(selOutcome.kind).toBe('error');
+      if (selOutcome.kind === 'error') {
+        expect(selOutcome.code).toBe('stale');
+        expect(selOutcome.reason).toBe('stale_selection');
+        expect(selOutcome.fallbackToPi).toBe(false);
+        expect(selOutcome.dispatchState).toBe('not_sent');
+      }
+      expect(selHarness.sentCommands).toHaveLength(0);
     });
   });
 });

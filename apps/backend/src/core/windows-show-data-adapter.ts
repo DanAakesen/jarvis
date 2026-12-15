@@ -10,6 +10,7 @@ import {
 import { ToolRefusal } from './tool-registry.js';
 import { isJarvisToolCall } from './tool-origin.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { validateWindowsShowDataCommand } from './windows-app-decision.js';
 import { WindowsV2DispatchError, WindowsV2Refusal } from './workspace-commands.js';
 import {
   WindowsShowDataError,
@@ -494,16 +495,22 @@ export async function resolveAndDispatchWindowsShowData(
     throw error;
   }
 
-  // Mint commandId and verify the complete wire payload via shared @jarvis/contracts validator.
+  // Mint commandId and verify the complete wire payload via shared planner + @jarvis/contracts validators.
   const commandId = (options.createCommandId ?? randomUUID)();
   const cleanedCommand: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(resolved.command)) {
     if (value !== undefined) cleanedCommand[key] = value;
   }
+  const commandWithoutId = options.target === 'desktop'
+    ? { target: 'desktop' as const, ...cleanedCommand }
+    : cleanedCommand;
+  const plannerWireCheck = validateWindowsShowDataCommand(commandWithoutId);
+  if (!plannerWireCheck.ok) {
+    throw new ToolRefusal('The resolved Windows show-data command failed shared wire contract validation, so nothing was shown.');
+  }
   const wireCandidate = {
     commandId,
-    ...(options.target === 'desktop' ? { target: 'desktop' as const } : {}),
-    ...cleanedCommand,
+    ...commandWithoutId,
   };
   if (!isWorkspaceCommand(wireCandidate)) {
     throw new ToolRefusal('The resolved Windows show-data command failed shared wire contract validation, so nothing was shown.');
