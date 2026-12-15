@@ -3968,5 +3968,187 @@ describe('windows-app-decision-adapter', () => {
       }
       expect(selHarness.sentCommands).toHaveLength(0);
     });
+
+    it('aligns Sleep default period (30 rolling days) vs explicit week across planner, resolver, and broker with omitted wire period and stale/unadvertised rejection', async () => {
+      const fixedNowMs = Date.parse('2026-04-19T10:00:00.000Z');
+      const monthOnlySnap = makeRichV2Snapshot({
+        showData: [{ topic: 'sleep', periods: ['month'] }],
+      });
+      const weekOnlySnap = makeRichV2Snapshot({
+        showData: [{ topic: 'sleep', periods: ['week'] }],
+      });
+
+      // 1. Omitted Sleep view on month-only capability succeeds, preserves omitted period on wire, and makes zero health_query calls.
+      const viewHarness = createTestHarness({ snapshot: monthOnlySnap, initialNowMs: fixedNowMs });
+      const viewRes = await windowsTurn.run(viewHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          viewHarness.request,
+          makeBaseDecisionRequest('Show my sleep'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('show_data', 0.99),
+              win_app_data_topic: choice('sleep', 0.99),
+              win_app_data_mode: choice('view', 0.99),
+              win_app_data_period: choice('none', 0.99),
+            }),
+          new AbortController().signal,
+          { text: 'Show my sleep', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-sleep-view-omitted' },
+        ),
+      );
+      expect(viewRes.outcome.kind).toBe('show_data_applied');
+      expect(viewHarness.toolCalls).toHaveLength(0);
+      expect(viewHarness.sentCommands).toHaveLength(1);
+      expect(viewHarness.sentCommands[0]).toEqual({
+        commandId: 'cmd-sleep-view-omitted',
+        operation: 'show-data',
+        topic: 'sleep',
+      });
+      expect('period' in viewHarness.sentCommands[0]!).toBe(false);
+
+      // 2. Omitted Sleep data on month-only capability queries 30 rolling days (2026-03-21 to 2026-04-19).
+      const data30Harness = createTestHarness({
+        snapshot: monthOnlySnap,
+        initialNowMs: fixedNowMs,
+        healthResult: {
+          status: 'available',
+          items: [{ sleep_date: '2026-04-18', asleep_hours: 7.5 }],
+          coverage: { hasMore: false },
+        },
+      });
+      const data30Res = await windowsTurn.run(data30Harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          data30Harness.request,
+          makeBaseDecisionRequest('How did I sleep?'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.99),
+              win_app_data_topic: choice('sleep', 0.99),
+              win_app_data_mode: choice('data', 0.99),
+              win_app_data_period: choice('none', 0.99),
+            }),
+          new AbortController().signal,
+          { text: 'How did I sleep?', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-sleep-data-30d' },
+        ),
+      );
+      expect(data30Res.outcome.kind).toBe('show_data_applied');
+      expect(data30Harness.toolCalls).toHaveLength(1);
+      expect(data30Harness.toolCalls[0]!.name).toBe('health_query');
+      expect(data30Harness.toolCalls[0]!.args).toMatchObject({
+        source: 'daily.health.sleep',
+        startDate: '2026-03-21',
+        endDate: '2026-04-19',
+      });
+      expect(data30Harness.sentCommands[0]).toEqual({
+        commandId: 'cmd-sleep-data-30d',
+        operation: 'show-data',
+        topic: 'sleep',
+        period: 'month',
+      });
+
+      // 3. Explicit Sleep week on week-only capability queries 7 rolling days (2026-04-13 to 2026-04-19) and preserves period:'week' on wire.
+      const data7Harness = createTestHarness({
+        snapshot: weekOnlySnap,
+        initialNowMs: fixedNowMs,
+        healthResult: {
+          status: 'available',
+          items: [{ sleep_date: '2026-04-18', asleep_hours: 7.5 }],
+          coverage: { hasMore: false },
+        },
+      });
+      const data7Res = await windowsTurn.run(data7Harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          data7Harness.request,
+          makeBaseDecisionRequest('How did I sleep this week?'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.99),
+              win_app_data_topic: choice('sleep', 0.99),
+              win_app_data_mode: choice('data', 0.99),
+              win_app_data_period: choice('week', 0.99),
+            }),
+          new AbortController().signal,
+          { text: 'How did I sleep this week?', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-sleep-data-7d' },
+        ),
+      );
+      expect(data7Res.outcome.kind).toBe('show_data_applied');
+      expect(data7Harness.toolCalls).toHaveLength(1);
+      expect(data7Harness.toolCalls[0]!.args).toMatchObject({
+        source: 'daily.health.sleep',
+        startDate: '2026-04-13',
+        endDate: '2026-04-19',
+      });
+      expect(data7Harness.sentCommands[0]).toEqual({
+        commandId: 'cmd-sleep-data-7d',
+        operation: 'show-data',
+        topic: 'sleep',
+        period: 'week',
+      });
+
+      // 4. Unadvertised effective default (omitted Sleep on week-only) and explicit 'week' on month-only are refused with zero lookup/dispatch.
+      for (const [snap, text, periodChoice] of [
+        [weekOnlySnap, 'Show my sleep', 'none'],
+        [monthOnlySnap, 'Show my sleep this week', 'week'],
+      ] as const) {
+        const unadvHarness = createTestHarness({ snapshot: snap, initialNowMs: fixedNowMs });
+        const unadvRes = await windowsTurn.run(unadvHarness.origin, () =>
+          runWindowsAppDecisionTurn(
+            unadvHarness.request,
+            makeBaseDecisionRequest(text),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('show_data', 0.99),
+                win_app_data_topic: choice('sleep', 0.99),
+                win_app_data_mode: choice('view', 0.99),
+                win_app_data_period: choice(periodChoice, 0.99),
+              }),
+            new AbortController().signal,
+            { text, timeZone: OWNER_ZONE },
+          ),
+        );
+        expect(unadvRes.outcome.kind).toBe('error');
+        if (unadvRes.outcome.kind === 'error') {
+          expect(unadvRes.outcome.code).toBe('unsupported');
+          expect(unadvRes.outcome.fallbackToPi).toBe(false);
+          expect(unadvRes.outcome.dispatchState).toBe('not_sent');
+        }
+        expect(unadvHarness.toolCalls).toHaveLength(0);
+        expect(unadvHarness.sentCommands).toHaveLength(0);
+      }
+
+      // 5. Stale effective period: snapshot shifts from month-only to week-only between prepare and execute -> rejected as stale with zero lookup/dispatch.
+      const staleHarness = createTestHarness({ snapshot: monthOnlySnap, initialNowMs: fixedNowMs });
+      const stalePrepared = windowsTurn.run(staleHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(staleHarness.request, makeBaseDecisionRequest('Show my sleep'), {
+          text: 'Show my sleep',
+        }),
+      );
+      expect(stalePrepared.status).toBe('eligible');
+      if (stalePrepared.status !== 'eligible') throw new Error('expected eligible');
+      staleHarness.broker.updateSnapshot(OWNER_ID, staleHarness.sessionId, weekOnlySnap, CLIENT_ID);
+      const staleRes = await windowsTurn.run(staleHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(
+          staleHarness.request,
+          stalePrepared,
+          makeNativeDecisionResponse(stalePrepared.request, {
+            win_app_route: choice('show_data', 0.99),
+            win_app_data_topic: choice('sleep', 0.99),
+            win_app_data_mode: choice('view', 0.99),
+            win_app_data_period: choice('none', 0.99),
+          }),
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(staleRes.kind).toBe('error');
+      if (staleRes.kind === 'error') {
+        expect(staleRes.code).toBe('stale');
+        expect(staleRes.fallbackToPi).toBe(false);
+        expect(staleRes.dispatchState).toBe('not_sent');
+      }
+      expect(staleHarness.toolCalls).toHaveLength(0);
+      expect(staleHarness.sentCommands).toHaveLength(0);
+    });
   });
 });
