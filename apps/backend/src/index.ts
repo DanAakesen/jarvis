@@ -1555,7 +1555,7 @@ try {
       },
       onChanged: () => {
         nowEventHub.publish({ type: 'refresh' });
-        nowEventHub.publish({ type: 'settings_changed' });
+        nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
       },
     })
     : undefined;

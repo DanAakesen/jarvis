@@ -1,5 +1,9 @@
+import { isNowSseEvent } from '@jarvis/contracts';
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { coreModule } from './index.js';
 import {
   armApiVersion,
   createArmModelCatalogueReader,
@@ -1311,5 +1315,208 @@ describe('Model deployment create, update, approval, stale guard and async readb
     assertAllNumbersSafeNonNegativeInts(filteredOverQuota);
     expect(filteredOverQuota.models[0]!.skus.find((s) => s.sku === 'GlobalStandard')?.quotaRemaining).toBe(0);
     expect(filteredOverQuota.models[0]!.skus.find((s) => s.sku === 'Standard')?.quotaRemaining).toBeUndefined();
+  });
+
+  it('emits scoped settings_changed {} on owner /now/events only after verified model writes and keeps unrelated settings updates internal', async () => {
+    const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+    const app = buildApp(config, undefined, {
+      modules: [coreModule],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+    });
+    const controller = new AbortController();
+    const internalSettingsEvents: Array<{ type: string; scope?: string }> = [];
+    const unsubscribeInternal = app.nowEventHub.subscribe((event) => {
+      if (event.type === 'settings_changed') internalSettingsEvents.push(event);
+    });
+
+    try {
+      const address = await app.listen({ port: 0, host: '127.0.0.1' });
+      const response = await fetch(`${address}/now/events`, {
+        headers: { authorization: 'Bearer owner.test.token' },
+        signal: controller.signal,
+      });
+      expect(response.status).toBe(200);
+
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const frames: Array<{ event: string; data: unknown; raw: string }> = [];
+      let waiter: (() => void) | null = null;
+      const readLoop = (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            for (;;) {
+              const split = buffer.indexOf('\n\n');
+              if (split < 0) break;
+              const raw = buffer.slice(0, split);
+              buffer = buffer.slice(split + 2);
+              const eventLine = raw.split('\n').find((line) => line.startsWith('event: '));
+              const dataLine = raw.split('\n').find((line) => line.startsWith('data: '));
+              if (eventLine && dataLine) {
+                frames.push({
+                  event: eventLine.slice(7),
+                  data: JSON.parse(dataLine.slice(6)),
+                  raw,
+                });
+                waiter?.();
+              }
+            }
+          }
+        } catch {
+          // Stream closed via AbortController during cleanup.
+        }
+      })();
+      const waitForFrames = async (count: number) => {
+        const deadline = Date.now() + 2_000;
+        while (frames.length < count) {
+          if (Date.now() > deadline) throw new Error(`Timed out waiting for ${count} SSE frames (got ${frames.length})`);
+          await new Promise<void>((resolve) => {
+            waiter = resolve;
+            setTimeout(resolve, 25);
+          });
+          waiter = null;
+        }
+      };
+
+      await waitForFrames(1);
+      expect(frames[0]?.event).toBe('workspace-ready');
+
+      // 1. Unrelated settings_changed stays internal: internal subscribers fire, /now/events emits nothing.
+      app.nowEventHub.publish({ type: 'settings_changed' });
+      app.nowEventHub.publish({ type: 'refresh' });
+      await waitForFrames(2);
+      expect(internalSettingsEvents).toEqual([{ type: 'settings_changed' }]);
+      expect(frames.slice(1).map((f) => f.event)).toEqual(['now']);
+
+      // 2. Verified create, update, and delete invalidate catalogue first, then emit now + settings_changed {}.
+      const state: FakeArmState = {
+        region: 'swedencentral',
+        modelsPages: [baseModels()],
+        deployments: [],
+        writes: [],
+        reads: [],
+      };
+      const fetcher = createFakeArmFetcher(state);
+      const client = createArmModelDeploymentClient({ resourceId, getToken: async () => 'token', fetcher });
+      const rawCatalogue = createArmModelCatalogueReader({ resourceId, getToken: async () => 'token', fetcher });
+      const order: string[] = [];
+      const catalogue = {
+        read: (options?: { fresh?: boolean }) => rawCatalogue.read(options),
+        invalidate: () => {
+          order.push('invalidate');
+          rawCatalogue.invalidate();
+        },
+      };
+      let confirmMode: 'approve' | 'refuse' | 'drift' = 'approve';
+      const workflow = createModelDeploymentWorkflow({
+        catalogue,
+        settings: buildSettingsStore(),
+        client,
+        confirm: async (_kind, _summary, action) => {
+          if (confirmMode === 'refuse') throw new Error('Owner refused');
+          if (confirmMode === 'drift' && state.deployments[0]) {
+            state.deployments[0].etag = '"drifted"';
+          }
+          return action();
+        },
+        onChanged: () => {
+          order.push('onChanged');
+          app.nowEventHub.publish({ type: 'refresh' });
+          app.nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
+        },
+        sleep: async () => {},
+        maxReadbackAttempts: 2,
+      });
+
+      const beforeCreateFrames = frames.length;
+      order.length = 0;
+      await workflow.create({ model: 'gpt-6-luna', version: '2026-10-15', sku: 'GlobalStandard', capacity: 20 });
+      await waitForFrames(beforeCreateFrames + 2);
+      expect(order.slice(-2)).toEqual(['invalidate', 'onChanged']);
+      const createFrames = frames.slice(beforeCreateFrames);
+      expect(createFrames.map((f) => ({ event: f.event, data: f.data }))).toEqual([
+        { event: 'now', data: {} },
+        { event: 'settings_changed', data: {} },
+      ]);
+      for (const frame of createFrames) {
+        expect(isNowSseEvent({ event: frame.event, data: frame.data })).toBe(true);
+        expect(frame.raw).not.toContain('gpt-6-luna');
+      }
+
+      const beforeUpdateFrames = frames.length;
+      order.length = 0;
+      await workflow.update('gpt-6-luna-2026-10-15', { capacity: 30 });
+      await waitForFrames(beforeUpdateFrames + 2);
+      expect(order.slice(-2)).toEqual(['invalidate', 'onChanged']);
+      expect(frames.slice(beforeUpdateFrames).map((f) => ({ event: f.event, data: f.data }))).toEqual([
+        { event: 'now', data: {} },
+        { event: 'settings_changed', data: {} },
+      ]);
+
+      // 3. Refusal, post-approval drift, and verification timeout emit zero settings_changed SSE frames.
+      const beforeNegativeFrames = frames.length;
+      confirmMode = 'refuse';
+      await expect(workflow.update('gpt-6-luna-2026-10-15', { capacity: 40 })).rejects.toThrow('Owner refused');
+
+      confirmMode = 'drift';
+      await expect(workflow.update('gpt-6-luna-2026-10-15', { capacity: 40 }))
+        .rejects.toMatchObject({ statusCode: 409, code: 'stale_state' });
+
+      confirmMode = 'approve';
+      const pendingState: FakeArmState = {
+        region: 'swedencentral',
+        modelsPages: [baseModels()],
+        deployments: [],
+        writeProvisioningSequence: ['Creating', 'Creating', 'Creating'],
+        writes: [],
+        reads: [],
+      };
+      const pendingFetcher = createFakeArmFetcher(pendingState);
+      const pendingWorkflow = createModelDeploymentWorkflow({
+        catalogue: createArmModelCatalogueReader({ resourceId, getToken: async () => 'token', fetcher: pendingFetcher }),
+        settings: buildSettingsStore(),
+        client: createArmModelDeploymentClient({ resourceId, getToken: async () => 'token', fetcher: pendingFetcher }),
+        confirm: async (_kind, _summary, action) => action(),
+        onChanged: () => {
+          app.nowEventHub.publish({ type: 'refresh' });
+          app.nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
+        },
+        sleep: async () => {},
+        maxReadbackAttempts: 2,
+      });
+      await expect(pendingWorkflow.create({
+        model: 'gpt-6-luna',
+        version: '2026-10-15',
+        sku: 'GlobalStandard',
+        capacity: 20,
+      })).rejects.toMatchObject({ statusCode: 503, code: 'verification_pending' });
+
+      // Sentinel refresh proves no settings_changed frames were queued by any of the three non-verified outcomes.
+      app.nowEventHub.publish({ type: 'refresh' });
+      await waitForFrames(beforeNegativeFrames + 1);
+      expect(frames.slice(beforeNegativeFrames).map((f) => f.event)).toEqual(['now']);
+
+      // 4. Verified delete invalidates catalogue first, then emits now + settings_changed {}.
+      const beforeDeleteFrames = frames.length;
+      order.length = 0;
+      await workflow.delete('gpt-6-luna-2026-10-15');
+      await waitForFrames(beforeDeleteFrames + 2);
+      expect(order.slice(-2)).toEqual(['invalidate', 'onChanged']);
+      expect(frames.slice(beforeDeleteFrames).map((f) => ({ event: f.event, data: f.data }))).toEqual([
+        { event: 'now', data: {} },
+        { event: 'settings_changed', data: {} },
+      ]);
+      expect(internalSettingsEvents.filter((e) => e.scope === 'models')).toHaveLength(3);
+
+      controller.abort();
+      await readLoop;
+    } finally {
+      unsubscribeInternal();
+      controller.abort();
+      await app.close();
+    }
   });
 });

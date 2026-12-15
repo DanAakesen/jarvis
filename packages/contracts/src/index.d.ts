@@ -1069,7 +1069,7 @@ export function isBackgroundJobDetails(value: unknown): value is BackgroundJobDe
 export function isBackgroundJobEvent(value: unknown): value is BackgroundJobEvent;
 
 export const nowSseEventNames: readonly [
-  'mode', 'now', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
+  'mode', 'now', 'settings_changed', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
   'workspace-cancel', 'board',
 ];
 export interface TaskEventRecord {
@@ -1087,6 +1087,7 @@ export interface TaskEventMessage extends TaskEventRecord {
 export type NowSseEvent =
   | { event: 'mode'; data: Record<string, never> }
   | { event: 'now'; data: Record<string, never> }
+  | { event: 'settings_changed'; data: Record<string, never> }
   | { event: 'board'; data: FactoryBoardUpdate }
   | { event: 'voice-wake'; data: JarvisVoiceWakeEvent }
   | { event: 'job'; data: BackgroundJob }

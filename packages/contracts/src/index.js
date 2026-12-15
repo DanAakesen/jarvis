@@ -1925,7 +1925,7 @@ export function isBackgroundJobEvent(value) {
 }
 
 export const nowSseEventNames = Object.freeze([
-  'mode', 'now', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
+  'mode', 'now', 'settings_changed', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
   'workspace-cancel', 'board',
 ]);
 export const factoryBoardColumnIds = Object.freeze([
@@ -2061,6 +2061,7 @@ export function isNowSseEvent(value, options = {}) {
   switch (value.event) {
     case 'mode':
     case 'now':
+    case 'settings_changed':
       return isEmptyObject(value.data);
     case 'board':
       return isFactoryBoardUpdate(value.data);
