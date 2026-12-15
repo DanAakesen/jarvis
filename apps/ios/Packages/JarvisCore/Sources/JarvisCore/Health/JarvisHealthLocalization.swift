@@ -160,9 +160,11 @@ public enum JarvisHealthLocalization {
         case "63", "healthkit63", "rawvalue63", "highintensityintervaltraining", "hiit": key = .workoutHIIT
         case "37", "healthkit37", "rawvalue37", "running", "run", "runs",
              "outdoorrun", "outdoorrunning", "indoorrun", "indoorrunning",
-             "trailrun", "trailrunning", "treadmill", "treadmillrun", "treadmillrunning":
+             "trailrun", "trailrunning", "trackrun", "trackrunning",
+             "treadmillrun", "treadmillrunning":
             key = .workoutRunning
         case "walk", "walking", "outdoorwalk", "outdoorwalking", "indoorwalk", "indoorwalking",
+             "treadmillwalk", "treadmillwalking",
              "52", "healthkit52", "rawvalue52":
             key = .workoutWalking
         case "cycling", "13", "healthkit13", "rawvalue13": key = .workoutCycling
@@ -175,7 +177,7 @@ public enum JarvisHealthLocalization {
         case "flexibility", "19", "healthkit19", "rawvalue19": key = .workoutFlexibility
         case "mixedcardio", "73", "healthkit73", "rawvalue73": key = .workoutMixedCardio
         case "jumprope", "65", "healthkit65", "rawvalue65": key = .workoutJumpRope
-        case "gym", "strength", "strengthtraining", "weighttraining": key = .gym
+        case "gym", "gymworkout", "gymsession", "strength", "strengthtraining", "weighttraining", "weightlifting": key = .gym
         default: key = .workout
         }
         return string(key, language: language)

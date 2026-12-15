@@ -47,10 +47,11 @@ final class HealthInsightsTests: XCTestCase {
 
     func testWorkoutKindCountsOnlyGymStrengthAndRuns() {
         for gym in [
-            "gym", "strength", "strength_training", "traditional_strength_training",
-            "functional_strength_training", "traditional_strenght_training", "weight_training",
+            "gym", "gym_workout", "gym_session", "strength", "strength_training", "traditional_strength_training",
+            "functional_strength_training", "traditional_strenght_training", "weight_training", "weightlifting",
             "20", "50", "healthkit_20", "healthkit_50", "HKWorkoutActivityType(rawValue: 50)",
-            "HKWorkoutActivityType(rawValue: 20)", "chest", "back", "arms", "legs",
+            "HKWorkoutActivityType(rawValue: 20)", "HKWorkoutActivityType.init(rawValue: 20)",
+            "chest", "back", "arms", "legs",
             "chest_triceps_core", "back_biceps_core", "arms_shoulders", "legs_core",
         ] {
             XCTAssertEqual(JarvisHealthLogic.workoutKind(gym), .gym, gym)
@@ -59,15 +60,17 @@ final class HealthInsightsTests: XCTestCase {
         for run in [
             "run", "runs", "running", "outdoor_run", "outdoor_running",
             "indoor_run", "indoor_running", "trail_run", "trail_running",
-            "treadmill", "treadmill_run", "treadmill_running",
+            "track_run", "track_running", "treadmill_run", "treadmill_running",
             "37", "healthkit_37", "HKWorkoutActivityType(rawValue: 37)",
+            "HKWorkoutActivityType.init(rawValue: 37)",
         ] {
             XCTAssertEqual(JarvisHealthLogic.workoutKind(run), .run, run)
             XCTAssertTrue(JarvisHealthLogic.isCountedWorkout(run), run)
             XCTAssertEqual(JarvisHealthLocalization.workoutName(run, language: .en), "Running", run)
         }
         for excluded in [
-            "walking", "walk", "outdoor_walk", "52", "healthkit_52", "HKWorkoutActivityType(rawValue: 52)",
+            "walking", "walk", "outdoor_walk", "treadmill_walk", "power_walk", "treadmill",
+            "52", "healthkit_52", "HKWorkoutActivityType(rawValue: 52)",
             "cycling", "13", "swimming", "46", "hiking", "yoga", "cardio", "mixed_cardio",
             "high_intensity_interval_training", "hiit", "63", "healthkit_63", "HKWorkoutActivityType(rawValue: 63)",
             "cross_training", "11", "healthkit_11", "HKWorkoutActivityType(rawValue: 11)",
@@ -77,7 +80,13 @@ final class HealthInsightsTests: XCTestCase {
             XCTAssertEqual(JarvisHealthLogic.workoutKind(excluded), .other, excluded)
             XCTAssertFalse(JarvisHealthLogic.isCountedWorkout(excluded), excluded)
         }
-        // Manual gym split (including core) counts as gym; standalone HealthKit core or manual cardio alone does not.
+        // Ambiguous equipment falls back to activity_identifier; a known walk wins over a conflicting identifier.
+        XCTAssertEqual(JarvisHealthLogic.workoutKind("treadmill", activityIdentifier: "37"), .run)
+        XCTAssertEqual(JarvisHealthLogic.workoutKind("other", activityIdentifier: "running"), .run)
+        XCTAssertEqual(JarvisHealthLogic.workoutKind("walking", activityIdentifier: "37"), .other)
+        XCTAssertEqual(JarvisHealthLogic.workoutKind("treadmill_walk", activityIdentifier: "running"), .other)
+
+        // Manual gym split (including core) counts as gym; manual cardio/other counts as run only with an explicit run title.
         XCTAssertEqual(
             JarvisHealthLogic.workoutKind(type: "other", session: nil, muscleGroups: [.core], isManual: true),
             .gym
@@ -87,8 +96,38 @@ final class HealthInsightsTests: XCTestCase {
             .other
         )
         XCTAssertEqual(
+            JarvisHealthLogic.workoutKind(type: "other", session: "cardio", muscleGroups: [.cardio], title: "Morning run", isManual: true),
+            .run
+        )
+        XCTAssertEqual(
+            JarvisHealthLogic.workoutKind(type: "other", session: "cardio", muscleGroups: [.cardio], title: "Treadmill run", isManual: true),
+            .run
+        )
+        XCTAssertEqual(
+            JarvisHealthLogic.workoutKind(type: "other", session: "other", muscleGroups: [], title: "Løbetur", isManual: true),
+            .run
+        )
+        for rejected in ["Treadmill", "Treadmill walk", "Walking to the gym", "Gåtur til gym"] {
+            XCTAssertEqual(
+                JarvisHealthLogic.workoutKind(type: "other", session: "cardio", muscleGroups: [.cardio], title: rejected, isManual: true),
+                .other,
+                rejected
+            )
+            XCTAssertEqual(JarvisHealthLogic.classifyManualTitle(rejected), .other, rejected)
+        }
+        XCTAssertEqual(
             JarvisHealthLogic.workoutKind(type: "other", session: "cardio", muscleGroups: [.cardio], isManual: true),
             .other
+        )
+        XCTAssertEqual(
+            JarvisHealthLogic.workoutKind(row: [
+                "workout_type": .string("other"),
+                "session": .string("cardio"),
+                "muscle_groups": .array([.string("Cardio")]),
+                "title": .string("Morning run"),
+                "manual_workout_id": .string("m1"),
+            ]),
+            .run
         )
     }
 

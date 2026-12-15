@@ -56,7 +56,8 @@ public struct JarvisManualWorkoutSource: JarvisGymLogStore {
             return JarvisGymLogEntry(
                 performedAt: date, session: .derived(muscleGroups: entry.muscleGroups, sessionType: entry.sessionType),
                 muscleGroups: entry.muscleGroups, durationMinutes: Double(entry.durationMinutes ?? 0),
-                manualWorkoutID: entry.id, manualDurationMinutes: entry.durationMinutes
+                manualWorkoutID: entry.id, manualDurationMinutes: entry.durationMinutes,
+                title: entry.title
             )
         }
         // Only a server that does not say `hasMore` (older) is judged by a full page.
@@ -103,8 +104,9 @@ public struct JarvisSyncedWorkoutSource: JarvisGymLogStore {
             guard let date else { throw JarvisHealthClientError.invalidResponse }
             guard date >= since else { return nil }
             let raw = text(row["workout_type"])
+            let activityIdentifier = text(row["activity_identifier"])
             let session: JarvisGymSessionType
-            switch JarvisHealthLogic.workoutKind(raw) {
+            switch JarvisHealthLogic.workoutKind(raw, activityIdentifier: activityIdentifier) {
             case .gym: session = .strength
             case .run: session = .cardio
             case .other: session = .other
@@ -112,7 +114,8 @@ public struct JarvisSyncedWorkoutSource: JarvisGymLogStore {
             return JarvisGymLogEntry(performedAt: date, session: session,
                 durationMinutes: (number(row["duration_seconds"]) ?? 0) / 60,
                 activeKilocalories: number(row["active_energy_value"]) ?? 0,
-                healthKitID: text(row["id"]), healthActivity: raw)
+                healthKitID: text(row["id"]), healthActivity: raw,
+                healthActivityIdentifier: activityIdentifier)
         }
     }
 }

@@ -691,11 +691,7 @@ struct JarvisHealthArea: View {
         }
         var identities = data.workouts.items.map { row -> JarvisHealthWorkoutIdentity? in
             guard let start = instant(row["start_at"]?.stringValue) else { return nil }
-            let kind = JarvisHealthLogic.workoutKind(
-                type: row["workout_type"]?.stringValue,
-                session: row["session"]?.stringValue,
-                isManual: row["manual_workout_id"]?.stringValue != nil
-            )
+            let kind = JarvisHealthLogic.workoutKind(row: row)
             return JarvisHealthWorkoutIdentity(
                 id: row["id"]?.stringValue,
                 start: start,
@@ -740,6 +736,10 @@ struct JarvisHealthArea: View {
                 if entry.session != .other, data.workouts.items[index]["session"] == nil {
                     data.workouts.items[index]["session"] = .string(entry.session.rawValue.capitalized)
                 }
+                if let identifier = entry.healthActivityIdentifier,
+                   data.workouts.items[index]["activity_identifier"] == nil {
+                    data.workouts.items[index]["activity_identifier"] = .string(identifier)
+                }
                 Self.attachManualDetails(entry, to: &data.workouts.items[index])
                 continue
             }
@@ -750,6 +750,7 @@ struct JarvisHealthArea: View {
             if let id = entry.healthKitID ?? entry.manualWorkoutID { row["id"] = .string(id) }
             row["session"] = .string(entry.session.rawValue.capitalized)
             if let id = entry.healthKitID { row["healthkit_id"] = .string(id) }
+            if let identifier = entry.healthActivityIdentifier { row["activity_identifier"] = .string(identifier) }
             if entry.activeKilocalories > 0 {
                 row["active_energy_value"] = .number(entry.activeKilocalories)
                 row["active_energy_unit"] = .string("kcal")
@@ -769,6 +770,10 @@ struct JarvisHealthArea: View {
         guard let manualID = entry.manualWorkoutID else { return }
         row["manual_workout_id"] = .string(manualID)
         row["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
+        if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+           row["title"] == nil {
+            row["title"] = .string(title)
+        }
         // The row's own saved minutes, which differ from the device's when the two workouts were merged.
         if let minutes = entry.manualDurationMinutes { row["manual_workout_minutes"] = .number(Double(minutes)) }
     }

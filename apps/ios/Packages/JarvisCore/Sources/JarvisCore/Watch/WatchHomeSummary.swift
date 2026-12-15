@@ -61,11 +61,7 @@ public struct WatchHomeSummary: Equatable, Sendable {
         var seconds = 0.0
         var found = false
         for row in rows {
-            guard JarvisHealthLogic.workoutKind(
-                type: row["workout_type"]?.stringValue,
-                session: row["session"]?.stringValue,
-                isManual: row["manual_workout_id"]?.stringValue != nil
-            ).isCountedWorkout,
+            guard JarvisHealthLogic.workoutKind(row: row).isCountedWorkout,
                   case .number(let duration)? = row["duration_seconds"], duration.isFinite, duration > 0,
                   let date = workoutDate(row, calendar: calendar),
                   date >= since, date <= now.addingTimeInterval(60) else { continue }

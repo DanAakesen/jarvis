@@ -135,13 +135,21 @@ enum JarvisHealthSeries {
     static func workoutName(_ row: [String: JSONValue], language: JarvisAppLanguage) -> String {
         let raw = row["workout_type"]?.stringValue
         let session = row["session"]?.stringValue
+        let kind = JarvisHealthLogic.workoutKind(row: row)
         if let type = JarvisGymSessionType(rawValue: session?.lowercased() ?? ""), type != .other {
-            if type != .cardio || JarvisHealthLogic.workoutKind(raw) != .run {
+            if type != .cardio || kind != .run {
                 return type.title(language: language)
             }
         }
         let localized = JarvisHealthLocalization.workoutName(raw, language: language)
         if localized != JarvisHealthLocalization.string(.workout, language: language) { return localized }
+        if kind.isCountedWorkout, let identifier = row["activity_identifier"]?.stringValue {
+            let fromIdentifier = JarvisHealthLocalization.workoutName(identifier, language: language)
+            if fromIdentifier != JarvisHealthLocalization.string(.workout, language: language) { return fromIdentifier }
+        }
+        if let title = row["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
         if let session, !session.isEmpty, session.lowercased() != "other" { return session }
         if let raw, raw.rangeOfCharacter(from: .letters) != nil, !raw.lowercased().hasPrefix("healthkit"),
            raw.lowercased() != "other" { return raw.capitalized }
@@ -172,12 +180,7 @@ enum JarvisHealthSeries {
             } else {
                 groups = []
             }
-            let kind = JarvisHealthLogic.workoutKind(
-                type: row["workout_type"]?.stringValue,
-                session: row["session"]?.stringValue,
-                muscleGroups: groups,
-                isManual: row["manual_workout_id"]?.stringValue != nil
-            )
+            let kind = JarvisHealthLogic.workoutKind(row: row)
             return JarvisHealthSession(
                 id: id, row: row, day: day, start: start,
                 name: workoutName(row, language: language),

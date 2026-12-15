@@ -148,29 +148,13 @@ struct JarvisHealthCards<Lifts: View>: View {
     }
     private func workoutRows(in window: JarvisHealthPeriod) -> [[String: JSONValue]] {
         data.workouts.items.filter { row in
-            guard JarvisHealthLogic.workoutKind(
-                type: row["workout_type"]?.stringValue,
-                session: row["session"]?.stringValue,
-                isManual: row["manual_workout_id"]?.stringValue != nil
-            ).isCountedWorkout else { return false }
+            guard JarvisHealthLogic.workoutKind(row: row).isCountedWorkout else { return false }
             return day(row).map { (window.startDate...window.endDate).contains($0) } ?? false
         }
     }
 
     private func name(_ row: [String: JSONValue]) -> String {
-        let raw = row["workout_type"]?.stringValue
-        let session = row["session"]?.stringValue
-        if let type = JarvisGymSessionType(rawValue: session?.lowercased() ?? ""), type != .other {
-            if type != .cardio || JarvisHealthLogic.workoutKind(raw) != .run {
-                return type.title(language: language)
-            }
-        }
-        let localized = JarvisHealthLocalization.workoutName(raw, language: language)
-        if localized != JarvisHealthLocalization.string(.workout, language: language) { return localized }
-        if let session, !session.isEmpty, session.lowercased() != "other" { return session }
-        if let raw, raw.rangeOfCharacter(from: .letters) != nil, !raw.lowercased().hasPrefix("healthkit"),
-           raw.lowercased() != "other" { return raw.capitalized }
-        return JarvisGymSessionType.other.title(language: language)
+        JarvisHealthSeries.workoutName(row, language: language)
     }
 
     @ViewBuilder private func workoutTypes(in rows: [[String: JSONValue]], recentOnly: Bool = false) -> some View {

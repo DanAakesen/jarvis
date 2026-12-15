@@ -136,7 +136,13 @@ public enum JarvisTodayActivity {
     ) -> [JarvisGymSessionType: Int] {
         var counts: [JarvisGymSessionType: Int] = [:]
         for entry in countedEntriesInRange(entries, range: range, now: now, calendar: calendar) {
-            counts[entry.session, default: 0] += 1
+            let bucket: JarvisGymSessionType
+            if entry.session == .other {
+                bucket = entry.workoutKind == .run ? .cardio : .strength
+            } else {
+                bucket = entry.session
+            }
+            counts[bucket, default: 0] += 1
         }
         return counts
     }

@@ -149,6 +149,31 @@ final class TrainingLogTests: XCTestCase {
         )
         let hkStrength = JarvisHealthWorkoutIdentity(id: "hk-strength", start: strengthHK, kind: .gym, source: .healthKit)
         XCTAssertTrue(mergedManual.matches(hkStrength))
+
+        // Generic manual cardio never merges into a HealthKit run; explicit manual run ("Morning run") merges once.
+        let genericCardio = JarvisGymLogEntry(
+            performedAt: eveningRun.addingTimeInterval(-600), session: .cardio, muscleGroups: [.cardio],
+            durationMinutes: 25, manualWorkoutID: "manual-cardio", title: "Treadmill walk"
+        )
+        let noCardioMerge = try await JarvisCombinedGymLogStore(
+            primary: StaticGymLogStore(items: [genericCardio]),
+            others: [StaticGymLogStore(items: [run])]
+        ).entries(since: morningWalk.addingTimeInterval(-3600))
+        XCTAssertEqual(noCardioMerge.count, 2)
+        XCTAssertEqual(noCardioMerge.filter(\.isCountedWorkout).count, 1)
+
+        let manualRun = JarvisGymLogEntry(
+            performedAt: eveningRun.addingTimeInterval(-600), session: .cardio, muscleGroups: [.cardio],
+            durationMinutes: 30, manualWorkoutID: "manual-run", title: "Morning run"
+        )
+        let mergedRun = try await JarvisCombinedGymLogStore(
+            primary: StaticGymLogStore(items: [manualRun]),
+            others: [StaticGymLogStore(items: [run])]
+        ).entries(since: morningWalk.addingTimeInterval(-3600))
+        XCTAssertEqual(mergedRun.count, 1)
+        XCTAssertEqual(mergedRun.first?.workoutKind, .run)
+        XCTAssertEqual(mergedRun.first?.healthKitID, "hk-run")
+        XCTAssertEqual(mergedRun.first?.title, "Morning run")
     }
 
     func testEmptiedMinutesSendNullAndAnUntouchedFieldSendsNothing() throws {
@@ -196,6 +221,19 @@ final class TrainingLogTests: XCTestCase {
         let body = #"{"items":[{"id":"w1","sessionType":"other","muscleGroups":["Core"],"title":null,"startedAt":"2026-03-05T10:00:00.000Z","durationMinutes":20,"note":null,"vault":"synced"}]"#
         XCTAssertEqual(try JSONDecoder().decode(JarvisWorkoutPage.self, from: Data((body + #","hasMore":true}"#).utf8)).hasMore, true)
         XCTAssertNil(try JSONDecoder().decode(JarvisWorkoutPage.self, from: Data((body + "}").utf8)).hasMore)
+
+        // Saved manual cardio entries preserve their title so explicit runs count and generic cardio does not.
+        let runJSON = #"{"id":"w-run","sessionType":"cardio","muscleGroups":["Cardio"],"title":"Morning run","startedAt":"2026-03-06T07:00:00.000Z","durationMinutes":30,"note":null,"vault":"synced"}"#
+        let walkJSON = #"{"id":"w-walk","sessionType":"cardio","muscleGroups":["Cardio"],"title":"Treadmill walk","startedAt":"2026-03-06T09:00:00.000Z","durationMinutes":25,"note":null,"vault":"synced"}"#
+        let cardioItems = try [
+            JSONDecoder().decode(JarvisWorkoutEntry.self, from: Data(runJSON.utf8)),
+            JSONDecoder().decode(JarvisWorkoutEntry.self, from: Data(walkJSON.utf8)),
+        ]
+        let savedCardio = try JarvisManualWorkoutSource.saved(
+            from: JarvisWorkoutPage(items: cardioItems, hasMore: false), since: since, coverStart: before, limit: 100
+        )
+        XCTAssertEqual(savedCardio.entries.map(\.title), ["Morning run", "Treadmill walk"])
+        XCTAssertEqual(savedCardio.entries.map(\.workoutKind), [.run, .other])
 
         // The 30-day fallback reaches back less far than the window, whatever its page holds.
         let cut = since.addingTimeInterval(20 * 86_400)

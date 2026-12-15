@@ -51,14 +51,18 @@ final class WatchHomeSummaryTests: XCTestCase {
         let old = ISO8601DateFormatter().string(from: now.addingTimeInterval(-9 * 24 * 3600))
         let rows: [[String: JSONValue]] = [
             ["workout_type": .string("traditional_strength_training"), "start_at": .string(recent), "duration_seconds": .number(3000)],
-            ["workout_type": .string("treadmill"), "start_at": .string(recent), "duration_seconds": .number(1200)],
-            ["workout_type": .string("walking"), "start_at": .string(recent), "duration_seconds": .number(2400)],
+            ["workout_type": .string("treadmill_run"), "start_at": .string(recent), "duration_seconds": .number(1200)],
+            ["workout_type": .string("treadmill"), "activity_identifier": .string("37"), "start_at": .string(recent), "duration_seconds": .number(600)],
+            ["workout_type": .string("other"), "session": .string("cardio"), "title": .string("Morning run"), "manual_workout_id": .string("m-run"), "start_at": .string(recent), "duration_seconds": .number(900)],
+            ["workout_type": .string("treadmill"), "start_at": .string(recent), "duration_seconds": .number(1800)],
+            ["workout_type": .string("walking"), "activity_identifier": .string("running"), "start_at": .string(recent), "duration_seconds": .number(2400)],
+            ["workout_type": .string("other"), "session": .string("cardio"), "title": .string("Treadmill walk"), "manual_workout_id": .string("m-walk"), "start_at": .string(recent), "duration_seconds": .number(1200)],
             ["workout_type": .string("high_intensity_interval_training"), "start_at": .string(recent), "duration_seconds": .number(1800)],
             ["workout_type": .string("running"), "start_at": .string(old), "duration_seconds": .number(3000)],
             ["workout_type": .string("running"), "start_at": .string(recent), "duration_seconds": .null]
         ]
-        XCTAssertEqual(WatchHomeSummary.trainingMinutes(rows, now: now, calendar: calendar), 70)
-        XCTAssertNil(WatchHomeSummary.trainingMinutes([rows[2], rows[3], rows[4], rows[5]], now: now, calendar: calendar))
+        XCTAssertEqual(WatchHomeSummary.trainingMinutes(rows, now: now, calendar: calendar), 95)
+        XCTAssertNil(WatchHomeSummary.trainingMinutes(Array(rows.dropFirst(4)), now: now, calendar: calendar))
     }
 
     func testUpNextTimelineRaisesTheCardBeforeTheEventAndMovesOnAtItsEnd() {

@@ -194,11 +194,7 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
         return Double(data.workouts.items.filter { row in
             let date = date(row["workout_date"]) ?? date(row["start_at"])
             guard let date, date >= period.startDate, date <= period.endDate else { return false }
-            return JarvisHealthLogic.workoutKind(
-                type: row["workout_type"]?.stringValue,
-                session: row["session"]?.stringValue,
-                isManual: row["manual_workout_id"]?.stringValue != nil
-            ) == kind
+            return JarvisHealthLogic.workoutKind(row: row) == kind
         }.count)
     }
 }
@@ -255,11 +251,7 @@ struct JarvisHealthSessionsSection: View {
 
     private var recentSessions: [[String: JSONValue]] {
         read.items.filter { row in
-            guard JarvisHealthLogic.workoutKind(
-                type: row["workout_type"]?.stringValue,
-                session: row["session"]?.stringValue,
-                isManual: row["manual_workout_id"]?.stringValue != nil
-            ).isCountedWorkout else { return false }
+            guard JarvisHealthLogic.workoutKind(row: row).isCountedWorkout else { return false }
             let day = date(row["workout_date"]) ?? date(row["start_at"])
             return day.map { $0 >= period.startDate && $0 <= period.endDate } == true
         }
@@ -274,7 +266,7 @@ struct JarvisHealthSessionsSection: View {
     @ViewBuilder
     private func sessionRow(_ row: [String: JSONValue]) -> some View {
         let id = row["id"]?.stringValue
-        let title = sessionTitle(row["workout_type"]?.stringValue)
+        let title = JarvisHealthSeries.workoutName(row, language: language)
         let dateText = date(row["workout_date"]) ?? date(row["start_at"]) ?? copy.text(.notRecorded)
         if let id, row["device_only"]?.booleanValue != true {
             NavigationLink {
@@ -295,7 +287,7 @@ struct JarvisHealthSessionsSection: View {
 
     private func sessionLabel(title: String, date: String, row: [String: JSONValue]) -> some View {
         JarvisThemeHStack(spacing: .medium) {
-            Image(systemName: sessionSymbol(row["workout_type"]?.stringValue))
+            Image(systemName: sessionSymbol(row))
                 .foregroundStyle(JarvisPalette.shared.primaryColor)
                 .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .accessibilityHidden(true)
@@ -325,12 +317,8 @@ struct JarvisHealthSessionsSection: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func sessionTitle(_ raw: String?) -> String {
-        JarvisHealthLocalization.workoutName(raw, language: language)
-    }
-
-    private func sessionSymbol(_ raw: String?) -> String {
-        switch JarvisHealthLogic.workoutKind(raw) {
+    private func sessionSymbol(_ row: [String: JSONValue]) -> String {
+        switch JarvisHealthLogic.workoutKind(row: row) {
         case .gym: "figure.strengthtraining.traditional"
         case .run: "figure.run"
         case .other: "figure.mixed.cardio"

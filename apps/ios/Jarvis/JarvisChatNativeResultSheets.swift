@@ -892,11 +892,7 @@ struct JarvisChatTrainingResultSheet: View {
         }
         var identities: [JarvisHealthWorkoutIdentity?] = result.map { row in
             guard let start = instant(row["start_at"]?.stringValue) else { return nil }
-            let kind = JarvisHealthLogic.workoutKind(
-                type: row["workout_type"]?.stringValue,
-                session: row["session"]?.stringValue,
-                isManual: row["manual_workout_id"]?.stringValue != nil
-            )
+            let kind = JarvisHealthLogic.workoutKind(row: row)
             return JarvisHealthWorkoutIdentity(
                 id: row["id"]?.stringValue,
                 start: start,
@@ -931,6 +927,10 @@ struct JarvisChatTrainingResultSheet: View {
             if let index = matchedIndex {
                 result[index]["manual_workout_id"] = .string(manualID)
                 result[index]["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
+                if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+                   result[index]["title"] == nil {
+                    result[index]["title"] = .string(title)
+                }
                 if let minutes = entry.manualDurationMinutes {
                     result[index]["manual_workout_minutes"] = .number(Double(minutes))
                 }
@@ -945,6 +945,12 @@ struct JarvisChatTrainingResultSheet: View {
                     "manual_workout_id": .string(manualID),
                     "muscle_groups": .array(entry.muscleGroups.map { .string($0.rawValue) }),
                 ]
+                if let identifier = entry.healthActivityIdentifier {
+                    row["activity_identifier"] = .string(identifier)
+                }
+                if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                    row["title"] = .string(title)
+                }
                 if let minutes = entry.manualDurationMinutes {
                     row["manual_workout_minutes"] = .number(Double(minutes))
                 }
