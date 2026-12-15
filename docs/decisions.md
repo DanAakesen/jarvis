@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-15 · Keep routine acknowledgements brief ([#2595](https://github.com/DanAakesen/jarvis/pull/2595))
+
+A clear service response is enough to report the outcome it establishes. Keep failures and unresolved writes distinct so a successful action does not prompt a redundant warning and an uncertain one is not repeated. Voice passes the request to PI silently and speaks each result once unless the owner asks for repetition or a detail needs clarification or approval.
+
 ### 2026-12-15 · Bind native actions to verified results ([#2593](https://github.com/DanAakesen/jarvis/pull/2593))
 
 Only the server can link a native action to a specific result for the signed-in owner. Keep each Voice turn separate in history. Recheck the approved target and available capacity before changing a model deployment. The deployment configuration controls Voice startup greetings so a normal deployment can disable them without rewriting live instructions.
