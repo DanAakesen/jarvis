@@ -1074,9 +1074,19 @@ describe('Model deployment create, update, approval, stale guard and async readb
             dynamicThrottlingEnabled: true,
             spilloverDeploymentName: 'spillover-dep',
             parentDeploymentName: 'parent-dep',
-            capacitySettings: { designatedCapacity: 15, priority: 2 },
             rateLimits: [{ key: 'token', count: 1000 }],
             currentCapacity: 50,
+          },
+        },
+        {
+          name: 'internal-cap-dep',
+          etag: '"ic1"',
+          sku: { name: 'GlobalStandard', capacity: 30, tier: 'Standard' },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-10-15' },
+            versionUpgradeOption: 'NoAutoUpgrade',
+            capacitySettings: { designatedCapacity: 15, priority: 2 },
           },
         },
         {
@@ -1114,15 +1124,16 @@ describe('Model deployment create, update, approval, stale guard and async readb
       sleep: async () => {},
     });
 
-    // Editable fields expose full editing on rich-dep, capacity-only on legacy-scale-dep, and none on unknown-sku-dep.
+    // Editable fields expose full editing on rich-dep, capacity-only on internal-cap-dep and legacy-scale-dep, and none on unknown-sku-dep.
     const opts = await workflow.readDeploymentOptions();
     expect(opts.deployments.find((d) => d.name === 'rich-dep')?.editableFields).toEqual([
       'capacity', 'version', 'versionUpgradeOption', 'raiPolicyName',
     ]);
+    expect(opts.deployments.find((d) => d.name === 'internal-cap-dep')?.editableFields).toEqual(['capacity']);
     expect(opts.deployments.find((d) => d.name === 'legacy-scale-dep')?.editableFields).toEqual(['capacity']);
     expect(opts.deployments.find((d) => d.name === 'unknown-sku-dep')?.editableFields).toEqual([]);
 
-    // Non-capacity PUT preserves tags, sku metadata, model metadata, dynamicThrottlingEnabled, spilloverDeploymentName, parentDeploymentName, capacitySettings.
+    // Non-capacity PUT preserves supported writable fields (tags, sku/model metadata, dynamicThrottlingEnabled, spilloverDeploymentName, parentDeploymentName) and never sends internal capacitySettings.
     await workflow.update('rich-dep', { versionUpgradeOption: 'NoAutoUpgrade', raiPolicyName: 'StrictFilter' });
     expect(state.writes).toHaveLength(1);
     expect(state.writes[0]?.method).toBe('PUT');
@@ -1143,9 +1154,9 @@ describe('Model deployment create, update, approval, stale guard and async readb
         dynamicThrottlingEnabled: true,
         spilloverDeploymentName: 'spillover-dep',
         parentDeploymentName: 'parent-dep',
-        capacitySettings: { designatedCapacity: 15, priority: 2 },
       },
     });
+    expect((state.writes[0]?.body as { properties?: Record<string, unknown> })?.properties).not.toHaveProperty('capacitySettings');
 
     // Preserved-field drift during approval refuses 409 stale_state with no write.
     const driftUpdateWorkflow = createModelDeploymentWorkflow({
@@ -1168,6 +1179,23 @@ describe('Model deployment create, update, approval, stale guard and async readb
     await expect(workflow.update('rich-dep', { versionUpgradeOption: 'OnceNewDefaultVersionAvailable' }))
       .rejects.toMatchObject({ statusCode: 503, code: 'verification_pending' });
     state.dropPreservedOnWrite = false;
+
+    // Deployment carrying internal-only capacitySettings avoids PUT (422 unsupported_field) while allowing SKU-only PATCH without sending capacitySettings.
+    const writesBeforeInternalCap = state.writes.length;
+    await expect(workflow.update('internal-cap-dep', { versionUpgradeOption: 'OnceCurrentVersionExpired' }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'unsupported_field' });
+    expect(state.writes).toHaveLength(writesBeforeInternalCap);
+
+    await workflow.update('internal-cap-dep', { capacity: 40 });
+    expect(state.writes.at(-1)).toMatchObject({
+      method: 'PATCH',
+      body: { sku: { name: 'GlobalStandard', capacity: 40, tier: 'Standard' } },
+    });
+    expect(JSON.stringify(state.writes.at(-1)?.body)).not.toContain('capacitySettings');
+    expect(state.deployments.find((d) => d.name === 'internal-cap-dep')?.properties.capacitySettings).toEqual({
+      designatedCapacity: 15,
+      priority: 2,
+    });
 
     // Legacy scaleSettings deployment refuses non-capacity PUT (422 unsupported_field) but allows capacity PATCH preserving sku.tier.
     const writesBeforeUnsafe = state.writes.length;

@@ -167,11 +167,6 @@ export interface ArmDeploymentModelMeta {
   readonly sourceAccount?: string;
 }
 
-export interface ArmDeploymentCapacitySettings {
-  readonly designatedCapacity?: number;
-  readonly priority?: number;
-}
-
 export interface ArmDeploymentPreservedSettings {
   readonly tags?: Readonly<Record<string, string>>;
   readonly skuMeta?: ArmDeploymentSkuMeta;
@@ -179,7 +174,6 @@ export interface ArmDeploymentPreservedSettings {
   readonly dynamicThrottlingEnabled?: boolean;
   readonly spilloverDeploymentName?: string;
   readonly parentDeploymentName?: string;
-  readonly capacitySettings?: ArmDeploymentCapacitySettings;
 }
 
 export interface ArmDeploymentRecord {
@@ -394,7 +388,6 @@ const knownDeploymentPropertyKeys = new Set([
   'dynamicThrottlingEnabled',
   'spilloverDeploymentName',
   'parentDeploymentName',
-  'capacitySettings',
   // Server-computed / read-only properties in ARM 2025-06-01
   'provisioningState',
   'callRateLimit',
@@ -402,7 +395,6 @@ const knownDeploymentPropertyKeys = new Set([
   'rateLimits',
   'currentCapacity',
 ]);
-const knownCapacitySettingKeys = new Set(['designatedCapacity', 'priority']);
 
 function toSafeWholeUnits(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
@@ -478,9 +470,15 @@ function parseArmDeploymentRecord(raw: unknown): ArmDeploymentRecord | null {
     }
   }
   for (const [key, value] of Object.entries(properties)) {
-    if (value !== undefined && value !== null && !knownDeploymentPropertyKeys.has(key)) {
-      markUnpreserved();
+    if (value === undefined || value === null || knownDeploymentPropertyKeys.has(key)) continue;
+    // ARM 2025-06-01 marks properties.capacitySettings "Internal use only"; never send it on writes.
+    // An empty object with no populated entries has no internal configuration to lose, while any
+    // populated capacitySettings marks the deployment unsafe for full PUT replacement.
+    if (key === 'capacitySettings' && isObject(value) &&
+        Object.values(value).every((entry) => entry === undefined || entry === null)) {
+      continue;
     }
+    markUnpreserved();
   }
 
   const provisioningState = typeof properties.provisioningState === 'string' && properties.provisioningState.length > 0
@@ -557,54 +555,13 @@ function parseArmDeploymentRecord(raw: unknown): ArmDeploymentRecord | null {
   const spilloverDeploymentName = parseOptionalStringField(properties.spilloverDeploymentName, markUnpreserved);
   const parentDeploymentName = parseOptionalStringField(properties.parentDeploymentName, markUnpreserved);
 
-  let capacitySettings: ArmDeploymentCapacitySettings | undefined;
-  if (properties.capacitySettings !== undefined && properties.capacitySettings !== null) {
-    if (isObject(properties.capacitySettings)) {
-      let valid = true;
-      for (const [key, value] of Object.entries(properties.capacitySettings)) {
-        if (value !== undefined && value !== null && !knownCapacitySettingKeys.has(key)) {
-          valid = false;
-        }
-      }
-      const rawDesignated = properties.capacitySettings.designatedCapacity;
-      const rawPriority = properties.capacitySettings.priority;
-      let designatedCapacity: number | undefined;
-      let priority: number | undefined;
-      if (rawDesignated !== undefined && rawDesignated !== null) {
-        if (typeof rawDesignated === 'number' && Number.isSafeInteger(rawDesignated) && rawDesignated >= 0) {
-          designatedCapacity = rawDesignated;
-        } else {
-          valid = false;
-        }
-      }
-      if (rawPriority !== undefined && rawPriority !== null) {
-        if (typeof rawPriority === 'number' && Number.isSafeInteger(rawPriority) && rawPriority >= 0) {
-          priority = rawPriority;
-        } else {
-          valid = false;
-        }
-      }
-      if (!valid) {
-        markUnpreserved();
-      } else if (designatedCapacity !== undefined || priority !== undefined) {
-        capacitySettings = {
-          ...(designatedCapacity !== undefined ? { designatedCapacity } : {}),
-          ...(priority !== undefined ? { priority } : {}),
-        };
-      }
-    } else {
-      markUnpreserved();
-    }
-  }
-
   const preserved: ArmDeploymentPreservedSettings | undefined =
     tags !== undefined ||
     skuMeta !== undefined ||
     modelMeta !== undefined ||
     dynamicThrottlingEnabled !== undefined ||
     spilloverDeploymentName !== undefined ||
-    parentDeploymentName !== undefined ||
-    capacitySettings !== undefined
+    parentDeploymentName !== undefined
       ? {
         ...(tags !== undefined ? { tags } : {}),
         ...(skuMeta !== undefined ? { skuMeta } : {}),
@@ -612,7 +569,6 @@ function parseArmDeploymentRecord(raw: unknown): ArmDeploymentRecord | null {
         ...(dynamicThrottlingEnabled !== undefined ? { dynamicThrottlingEnabled } : {}),
         ...(spilloverDeploymentName !== undefined ? { spilloverDeploymentName } : {}),
         ...(parentDeploymentName !== undefined ? { parentDeploymentName } : {}),
-        ...(capacitySettings !== undefined ? { capacitySettings } : {}),
       }
       : undefined;
 
@@ -1008,18 +964,6 @@ export function createArmModelDeploymentClient({
         ...(request.preserved?.parentDeploymentName !== undefined
           ? { parentDeploymentName: request.preserved.parentDeploymentName }
           : {}),
-        ...(request.preserved?.capacitySettings !== undefined
-          ? {
-            capacitySettings: {
-              ...(request.preserved.capacitySettings.designatedCapacity !== undefined
-                ? { designatedCapacity: request.preserved.capacitySettings.designatedCapacity }
-                : {}),
-              ...(request.preserved.capacitySettings.priority !== undefined
-                ? { priority: request.preserved.capacitySettings.priority }
-                : {}),
-            },
-          }
-          : {}),
       };
       return writeRequest('PUT', request.name, {
         ...(request.preserved?.tags !== undefined ? { tags: { ...request.preserved.tags } } : {}),
@@ -1287,14 +1231,6 @@ function modelMetaEqual(
     left?.sourceAccount === right?.sourceAccount;
 }
 
-function capacitySettingsEqual(
-  left: ArmDeploymentCapacitySettings | undefined,
-  right: ArmDeploymentCapacitySettings | undefined,
-): boolean {
-  return left?.designatedCapacity === right?.designatedCapacity &&
-    left?.priority === right?.priority;
-}
-
 function preservedSettingsEqual(
   left: ArmDeploymentPreservedSettings | undefined,
   right: ArmDeploymentPreservedSettings | undefined,
@@ -1305,8 +1241,7 @@ function preservedSettingsEqual(
     modelMetaEqual(left?.modelMeta, right?.modelMeta) &&
     left?.dynamicThrottlingEnabled === right?.dynamicThrottlingEnabled &&
     left?.spilloverDeploymentName === right?.spilloverDeploymentName &&
-    left?.parentDeploymentName === right?.parentDeploymentName &&
-    capacitySettingsEqual(left?.capacitySettings, right?.capacitySettings);
+    left?.parentDeploymentName === right?.parentDeploymentName;
 }
 
 function deploymentMatchesExpected(
@@ -1354,10 +1289,6 @@ function deploymentMatchesExpected(
     }
     if (preserved.parentDeploymentName !== undefined &&
         live.preserved?.parentDeploymentName !== preserved.parentDeploymentName) {
-      return false;
-    }
-    if (preserved.capacitySettings !== undefined &&
-        !capacitySettingsEqual(live.preserved?.capacitySettings, preserved.capacitySettings)) {
       return false;
     }
   }
