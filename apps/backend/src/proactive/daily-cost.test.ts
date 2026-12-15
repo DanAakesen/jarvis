@@ -516,4 +516,49 @@ describe('daily Azure cost report', () => {
     expect(t.deliver).toHaveBeenCalledTimes(1);
     await t.report.stop();
   });
+
+  it('applies a shared 503 Retry-After floor across both scopes during a provider outage while keeping entity throttles and plain 503 distinct', async () => {
+    const t = setup();
+    // 09:00 Copenhagen (08:00Z): subscription returns 503 with shared Retry-After: 900 (15 min).
+    // Group MUST NOT be queried during the shared provider outage.
+    t.time.value = '2026-11-29T08:00:00Z';
+    t.fetcher.mockResolvedValueOnce(new Response(null, {
+      status: 503,
+      headers: { 'retry-after': '900' },
+    }));
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(1);
+    expect(t.warn).toHaveBeenCalledWith(expect.objectContaining({
+      reason: 'daily_cost_retry',
+      scope: 'subscription',
+      retryScope: 'shared',
+      retryAfterMs: 900_000,
+      delayMs: 900_000,
+    }));
+
+    // 09:10 Copenhagen (inside 15-min shared 503 cooldown): neither subscription nor group is queried.
+    advanceMs(t.time, 10 * 60_000);
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(1);
+
+    // 09:15 Copenhagen (cooldown elapsed): subscription returns entity-scoped 429 (600s), so group IS queried immediately.
+    advanceMs(t.time, 5 * 60_000);
+    t.fetcher
+      .mockResolvedValueOnce(new Response(null, {
+        status: 429,
+        headers: { 'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after': '600' },
+      }))
+      .mockResolvedValueOnce(response(18));
+    await t.report.tick();
+    expect(t.fetcher).toHaveBeenCalledTimes(3);
+
+    // Plain 503 without Retry-After still does not block the other scope.
+    const plain = setup();
+    plain.time.value = '2026-11-29T08:00:00Z';
+    plain.fetcher
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(response(22));
+    await plain.report.tick();
+    expect(plain.fetcher).toHaveBeenCalledTimes(2);
+  });
 });

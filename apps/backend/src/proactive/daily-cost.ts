@@ -182,7 +182,9 @@ async function queryCost(
     const retryAfterMs = response.status === 429 || response.status === 503
       ? azureRetryAfterMs(response, receivedAtMs)
       : undefined;
-    const retryScope = response.status === 429 ? azureRetryScope(response, receivedAtMs) : undefined;
+    const retryScope = response.status === 429 || (response.status === 503 && retryAfterMs !== undefined && retryAfterMs > 0)
+      ? azureRetryScope(response, receivedAtMs)
+      : undefined;
     await response.body?.cancel().catch(() => undefined);
     return {
       kind: 'transient',

@@ -270,40 +270,46 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
           , signal);
       return { count: result.recordset.length, textHashes: result.recordset.map(row => row.text_hash.trim()) };
     },
-    async latestProactiveMessage(owner, since, signal) {
+    async recentProactiveMessages(owner, since, limit, signal) {
+      const bounded = Math.max(1, Math.min(8, Math.trunc(limit)));
       const result = await query<{
         run_id: string; session_id: string | number; message_id: string | number; text_hash: string;
         message_text: string | null; evidence_json: string; follow_up_ids_json: string; at: Date;
       }>(databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
-        .input('since', sql.DateTime2, since),
-      `SELECT TOP (1) run_id, CONVERT(varchar(19), session_id) AS session_id,
+        .input('since', sql.DateTime2, since)
+        .input('limit', sql.Int, bounded),
+      `SELECT TOP (@limit) run_id, CONVERT(varchar(19), session_id) AS session_id,
           CONVERT(varchar(19), message_id) AS message_id, text_hash, message_text, evidence_json,
           follow_up_ids_json, at
         FROM dbo.pi_message
         WHERE owner_object_id = @owner AND at >= @since
         ORDER BY at DESC, id DESC;`, signal);
-      const row = result.recordset[0];
-      if (!row) return undefined;
-      let evidence: unknown = [];
-      let followUpIds: unknown = [];
-      try { evidence = JSON.parse(row.evidence_json); } catch { /* Invalid JSON cannot make a delivery current. */ }
-      try { followUpIds = JSON.parse(row.follow_up_ids_json); } catch { /* Same for follow-up identities. */ }
-      return {
-        ownerObjectId: owner.toLowerCase(),
-        runId: row.run_id.trim(),
-        sessionId: String(row.session_id),
-        messageId: String(row.message_id),
-        textHash: row.text_hash.trim(),
-        text: row.message_text ?? '',
-        evidence: Array.isArray(evidence)
-          ? evidence.filter(proactiveEvidence)
-          : [],
-        followUpIds: Array.isArray(followUpIds)
-          ? followUpIds.filter((value): value is string => typeof value === 'string').slice(0, 16)
-          : [],
-        at: row.at,
-      };
+      return result.recordset.map((row) => {
+        let evidence: unknown = [];
+        let followUpIds: unknown = [];
+        try { evidence = JSON.parse(row.evidence_json); } catch { /* Invalid JSON cannot make a delivery current. */ }
+        try { followUpIds = JSON.parse(row.follow_up_ids_json); } catch { /* Same for follow-up identities. */ }
+        return {
+          ownerObjectId: owner.toLowerCase(),
+          runId: row.run_id.trim(),
+          sessionId: String(row.session_id),
+          messageId: String(row.message_id),
+          textHash: row.text_hash.trim(),
+          text: row.message_text ?? '',
+          evidence: Array.isArray(evidence)
+            ? evidence.filter(proactiveEvidence)
+            : [],
+          followUpIds: Array.isArray(followUpIds)
+            ? followUpIds.filter((value): value is string => typeof value === 'string').slice(0, 16)
+            : [],
+          at: row.at,
+        };
+      });
+    },
+    async latestProactiveMessage(owner, since, signal) {
+      const rows = await this.recentProactiveMessages!(owner, since, 1, signal);
+      return rows[0];
     },
     async recentAzureCostReceipts(owner, since, signal) {
       const result = await query<{ run_id: string; evidence_json: string; at: Date }>(databaseReadRequest(pool)

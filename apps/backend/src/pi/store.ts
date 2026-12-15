@@ -116,6 +116,8 @@ export interface PiStore {
     readonly textHashes: readonly string[];
   }>;
   latestProactiveMessage(owner: string, since: Date, signal: AbortSignal): Promise<PiProactiveMessageContext | undefined>;
+  /** Bounded newest-first proactive messages for this owner since `since` (at most 8 rows), so an unrelated summary does not hide an earlier structured task alert. */
+  recentProactiveMessages?(owner: string, since: Date, limit: number, signal: AbortSignal): Promise<readonly PiProactiveMessageContext[]>;
   /** Recent `azure-cost:*` delivery receipts for this owner, newest first (up to 64 rows), used to deduplicate and recover across restarts. */
   recentAzureCostReceipts(owner: string, since: Date, signal: AbortSignal): Promise<readonly PiProactiveReceipt[]>;
   recordProactiveMessageFeedback(owner: string, messageId: string, rating: PiProactiveMessageFeedback['rating'], at: Date, signal: AbortSignal): Promise<boolean>;
@@ -194,6 +196,21 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
         evidence: [...(record.evidence ?? [])],
         followUpIds: [...(record.followUpIds ?? [])],
       } : undefined;
+    },
+    async recentProactiveMessages(owner, since, limit) {
+      const bounded = Math.max(1, Math.min(8, Math.trunc(limit)));
+      return [...messages]
+        .reverse()
+        .filter((message) =>
+          message.ownerObjectId?.toLowerCase() === owner.toLowerCase() && message.at >= since)
+        .slice(0, bounded)
+        .map((record) => ({
+          ...structuredClone(record),
+          ownerObjectId: owner.toLowerCase(),
+          text: record.text ?? '',
+          evidence: [...(record.evidence ?? [])],
+          followUpIds: [...(record.followUpIds ?? [])],
+        }));
     },
     async recentAzureCostReceipts(owner, since) {
       return [...messages]

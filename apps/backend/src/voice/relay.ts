@@ -64,6 +64,8 @@ interface InputGroup {
 interface OutputGroup {
   readonly id: string;
   delegationId: string | null;
+  readonly commentarySource: 'greeting' | 'status' | null;
+  readonly isOpeningOutput: boolean;
   text: string;
   readonly startedAt: number;
   lastDeltaAt: number;
@@ -258,6 +260,9 @@ function registerVoiceRoute(
     let pendingDelegation: AbortController | undefined;
     let pendingDelegationGroup: InputGroup | undefined;
     let lastCommentaryDelegation: string | null = null;
+    let pendingCommentarySource: 'greeting' | 'status' | null = null;
+    let pendingCommentaryTimer: ReturnType<typeof setTimeout> | undefined;
+    let openedOutputGroups = 0;
     let inputWaitTimer: ReturnType<typeof setTimeout> | undefined;
     let waitingForDirectReply = false;
     const clearInputWait = () => {
@@ -431,14 +436,21 @@ function registerVoiceRoute(
         });
       }
       // Completion describes the audio stream, not whether Chat history has been written.
-      if (sessionId && group.delegationId === null && group.text.trim()) {
-        if (!startupGreeting.onRenderedSpeech(sessionId, group.text, terminal)) {
+      if (group.delegationId === null) {
+        const renderedGreeting = group.commentarySource === 'greeting' && sessionId && group.text.trim()
+          ? startupGreeting.onRenderedSpeech(sessionId, group.text, terminal)
+          : false;
+        if (group.commentarySource === 'greeting' && !renderedGreeting) {
+          startupGreeting.cancel();
+        }
+        if (!renderedGreeting && sessionId && group.text.trim()) {
           greetingContinuity?.recordDirectVoiceSpeech(sessionId, group.text, {
-            isGreeting: persistedOutputGroups === 0 && !group.answers,
+            isGreeting: group.commentarySource !== 'status' && group.isOpeningOutput && !group.answers,
           });
         }
       }
       void persistOutput(group);
+      if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
     };
 
     const persistOutput = (group: OutputGroup): Promise<void> => {
@@ -492,14 +504,26 @@ function registerVoiceRoute(
       }
     };
 
+    const clearPendingCommentaryWait = () => {
+      clock.clearTimeout(pendingCommentaryTimer);
+      pendingCommentaryTimer = undefined;
+    };
+
     const ensureOutputGroup = (delegationId = lastCommentaryDelegation) => {
       startupGreeting.cancelPendingSend();
       if (activeOutput && !activeOutput.completed) return activeOutput;
       clearInputWait();
+      clearPendingCommentaryWait();
+      const commentarySource = delegationId === null ? pendingCommentarySource : null;
+      pendingCommentarySource = null;
+      const isOpeningOutput = openedOutputGroups === 0;
+      openedOutputGroups += 1;
       const owner = currentInput ?? pendingDelegationGroup;
       const group: OutputGroup = {
         id: `voice_${randomUUID().replaceAll('-', '')}`,
         delegationId,
+        commentarySource,
+        isOpeningOutput,
         text: '',
         startedAt: clock.now(),
         lastDeltaAt: clock.now(),
@@ -527,10 +551,27 @@ function registerVoiceRoute(
       commentaryAudioTimer = undefined;
     };
 
+    const armPendingCommentaryWait = (source: 'greeting' | 'status') => {
+      clearPendingCommentaryWait();
+      pendingCommentarySource = source;
+      pendingCommentaryTimer = clock.setTimeout(() => {
+        pendingCommentaryTimer = undefined;
+        if (pendingCommentarySource !== source) return;
+        pendingCommentarySource = null;
+        if (source === 'greeting') startupGreeting.cancel();
+        if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
+      }, VOICE_REPLY_WAIT_MS);
+      pendingCommentaryTimer.unref();
+    };
+
     const sendCommentary = (text: string, delegationId: string | null): boolean => {
       if (!providerReady || controller.signal.aborted || !termination.isActive) return false;
       const parts = commentaryParts(text);
       if (parts.length === 0) return false;
+      if (delegationId !== null) {
+        clearPendingCommentaryWait();
+        pendingCommentarySource = null;
+      }
       lastCommentaryDelegation = delegationId;
       for (const content of parts) {
         if (!sendUpstream({
@@ -558,8 +599,13 @@ function registerVoiceRoute(
       language,
       carPlay: () => carPlay,
       signal: controller.signal,
-      canSpeak: () => providerReady && !piBusy && !activeOutput && !currentInput && !latestInput && termination.isActive,
-      speak: (text) => sendCommentary(text, null),
+      canSpeak: () => providerReady && !piBusy && !activeOutput && pendingCommentarySource === null &&
+        !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
+      speak: (text) => {
+        if (!sendCommentary(text, null)) return false;
+        armPendingCommentaryWait('greeting');
+        return true;
+      },
       log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
     });
 
@@ -618,6 +664,8 @@ function registerVoiceRoute(
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
       pendingDelegation?.abort();
       piTurns.cancel();
+      clearPendingCommentaryWait();
+      startupGreeting.cancelPendingSend();
       statusAnnouncer?.close();
       handleTerminationEffect(termination.apply({
         type: 'end-requested',
@@ -628,8 +676,11 @@ function registerVoiceRoute(
     };
 
     const newInputGroup = (): InputGroup => {
-      startupGreeting.onOwnerInput();
+      startupGreeting.cancelPendingSend();
+      clearPendingCommentaryWait();
       if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
+      pendingCommentarySource = null;
+      startupGreeting.onOwnerInput();
       lastCommentaryDelegation = null;
       if (seenDelegations.size >= MAX_TRANSCRIPTS_PER_SESSION) {
         closeSession(1008, 'Too many voice turns');
@@ -1026,8 +1077,12 @@ ${fastPath.note}` : earlierAnswer }
             (text) => statusAnnouncer?.announce(text) ?? false,
           );
         }
-        statusAnnouncer?.flush();
-        startupGreeting.onSessionStarted(sessionId);
+        const flushedStatus = statusAnnouncer?.flush() ?? false;
+        if (flushedStatus || statusAnnouncer?.hasPending()) {
+          startupGreeting.cancel();
+        } else {
+          startupGreeting.onSessionStarted(sessionId);
+        }
         piTurns.warm();
         return;
       }
@@ -1146,11 +1201,12 @@ ${fastPath.note}` : earlierAnswer }
       clearTimeout(endTimer);
       endTimer = undefined;
       clearCommentaryAudioWait();
+      clearPendingCommentaryWait();
       pendingDelegation?.abort();
       piTurns.cancel();
       // Every tool the app saw start is finished before the session's last word, so its orb never stays acting.
       finishRunningTools();
-      startupGreeting.cancel();
+      startupGreeting.cancelPendingSend();
       statusAnnouncer?.close();
       iphoneVision?.close();
       unregisterVisionVoice?.();
@@ -1158,6 +1214,8 @@ ${fastPath.note}` : earlierAnswer }
       if (activeOutput) {
         finishOutputGroup(activeOutput, effect.allowWallClockFallback ? 'completed' : 'cancelled');
       }
+      pendingCommentarySource = null;
+      startupGreeting.cancel();
       controller.abort();
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
       unregisterSessionConnection();
@@ -1253,8 +1311,12 @@ ${fastPath.note}` : earlierAnswer }
       taskEvents: app.eventHub,
       nowEvents: app.nowEventHub,
       canSpeak: () => providerReady && termination.isActive && !piBusy && !activeOutput &&
+        pendingCommentarySource === null &&
         browser.readyState === WebSocket.OPEN && upstream?.readyState === WebSocket.OPEN,
-      speak: (text) => sendCommentary(text, null),
+      speak: (text) => {
+        startupGreeting.cancel();
+        if (sendCommentary(text, null)) armPendingCommentaryWait('status');
+      },
     });
 
     const limitTimer = setInterval(() => {

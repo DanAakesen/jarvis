@@ -68,6 +68,12 @@ function makeMemoryStore(): ConversationStore {
       messages.push(msg);
       return msg;
     }),
+    updateMessage: vi.fn(async (input: { messageId: string; sessionId: string; role: 'dan' | 'jarvis'; text: string }) => {
+      const target = messages.find((m) => m.id === input.messageId && m.sessionId === input.sessionId && m.role === input.role);
+      if (!target) return null;
+      (target as { text: string }).text = input.text;
+      return target;
+    }),
     getHistory: vi.fn(async () => ({
       messages: messages.map((m) => ({ ...m, channel: 'voice' as const })),
       hasMore: false,
@@ -115,6 +121,7 @@ function freshSituation(): PiSituationView {
 async function openVoiceHarness(options: {
   continuity?: OwnerGreetingContinuity;
   startupGreetingEnabled?: boolean;
+  beforeSessionStarted?: (app: ReturnType<typeof buildApp>) => void;
 }) {
   const store = makeMemoryStore();
   const upstream = new WebSocketServer({ port: 0 });
@@ -126,6 +133,9 @@ async function openVoiceHarness(options: {
     socket.on('message', (data) => {
       upstreamEvents.push(JSON.parse(data.toString()) as Record<string, unknown>);
     });
+    if (options.beforeSessionStarted) {
+      options.beforeSessionStarted(app);
+    }
     socket.send(JSON.stringify({
       type: 'session.started',
       event_id: 'evt-started',
@@ -189,7 +199,7 @@ async function openVoiceHarness(options: {
     () => clientEvents.some((e) => e.type === 'jarvis.session.ready') && upstreamSockets.length === 1,
     'voice ready',
   );
-  return { upstreamSockets, upstreamEvents, client, clientEvents, receivedPiTurns, store };
+  return { app, upstreamSockets, upstreamEvents, client, clientEvents, receivedPiTurns, store };
 }
 
 describe('voice startup greeting and direct-speech continuity', () => {
@@ -348,5 +358,255 @@ describe('voice startup greeting and direct-speech continuity', () => {
     expect(turn.hasPrecedingJarvisTurn).toBe(true);
     expect(turn.notes.join('\n')).toContain('Morning Dan, what would you like to tackle first today?');
     expect(turn.notes.join('\n')).not.toContain('[Shared greeting & fresh briefing context');
+  });
+
+  it('confirms rendered startup greeting once on barge-in even after periodic persistence and on close during quiet window', async () => {
+    const spyConfirmRendered = (continuity: OwnerGreetingContinuity) => {
+      const confirmed: Array<{ sessionId: string; text: string }> = [];
+      const original = continuity.prepareVoiceStartupGreeting.bind(continuity);
+      vi.spyOn(continuity, 'prepareVoiceStartupGreeting').mockImplementation(async (input) => {
+        const plan = await original(input);
+        if (!plan) return null;
+        return {
+          ...plan,
+          confirmRendered: (sessionId: string, renderedText: string) => {
+            confirmed.push({ sessionId, text: renderedText });
+            plan.confirmRendered(sessionId, renderedText);
+          },
+        };
+      });
+      return confirmed;
+    };
+
+    const situation = freshSituation();
+    const continuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      situation: { read: async () => situation },
+    });
+    const confirmed = spyConfirmRendered(continuity);
+
+    // 1. Barge-in after periodic persistence (OUTPUT_PERSIST_BOUND_MS = 3000ms) confirms once with actual spoken words.
+    const barge = await openVoiceHarness({ continuity, startupGreetingEnabled: true });
+    await until(
+      () => barge.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
+      'startup greeting sent',
+    );
+    for (let i = 0; i < 8; i += 1) {
+      barge.upstreamSockets[0]!.send(JSON.stringify({
+        type: 'session.output_transcript.delta',
+        event_id: `evt-g2-${i}`,
+        delta: i === 0 ? 'Morning Dan. ' : `part${i} `,
+      }));
+      await settle(liveSockets);
+      if (i < 7) clock.runTo(clock.now() + 500); // 7 * 500 = 3500ms > 3000ms periodic flush; each gap < 600ms quiet window.
+    }
+    await settle(liveSockets);
+    expect(barge.store.addMessage).toHaveBeenCalled();
+    expect(confirmed).toHaveLength(0);
+
+    // Owner barges in while greeting output is still active after periodic persistence.
+    barge.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.input_transcript.delta',
+      event_id: 'evt-barge-in',
+      delta: 'Hold on',
+    }));
+    await until(
+      () => barge.clientEvents.some((e) => e.type === 'jarvis.voice.response.cancelled'),
+      'instant barge-in cancellation',
+    );
+    expect(confirmed).toHaveLength(1);
+    expect(confirmed[0]?.text).toContain('Morning Dan.');
+
+    // 2. Close/finalize while greeting output is in the quiet window confirms once.
+    const continuity3 = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      situation: { read: async () => situation },
+    });
+    const confirmed3 = spyConfirmRendered(continuity3);
+    const closing = await openVoiceHarness({ continuity: continuity3, startupGreetingEnabled: true });
+    await until(
+      () => closing.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
+      'startup greeting 3 sent',
+    );
+    closing.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.output_transcript.delta',
+      event_id: 'evt-g3-1',
+      delta: 'Good morning Dan, quick check-in.',
+    }));
+    await settle(liveSockets);
+    expect(confirmed3).toHaveLength(0);
+
+    closing.client.send(JSON.stringify({ type: 'jarvis.session.end' }));
+    await until(
+      () => closing.upstreamEvents.some((e) => e.type === 'session.close'),
+      'upstream session.close',
+    );
+    closing.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.closed',
+      event_id: 'evt-closed',
+      usage: { seconds: 4 },
+    }));
+    await until(
+      () => closing.clientEvents.some((e) => e.type === 'jarvis.session.ended'),
+      'session ended',
+    );
+    expect(confirmed3).toHaveLength(1);
+    expect(confirmed3[0]?.text).toBe('Good morning Dan, quick check-in.');
+  });
+
+  it('never records unspoken text on silent cancellation and never misattributes later direct speech as the greeting', async () => {
+    const situation = freshSituation();
+    const continuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      situation: { read: async () => situation },
+    });
+    const confirmed: string[] = [];
+    const original = continuity.prepareVoiceStartupGreeting.bind(continuity);
+    vi.spyOn(continuity, 'prepareVoiceStartupGreeting').mockImplementation(async (input) => {
+      const plan = await original(input);
+      if (!plan) return null;
+      return {
+        ...plan,
+        confirmRendered: (sessionId: string, renderedText: string) => {
+          confirmed.push(renderedText);
+          plan.confirmRendered(sessionId, renderedText);
+        },
+      };
+    });
+    const harness = await openVoiceHarness({ continuity, startupGreetingEnabled: true });
+    await until(
+      () => harness.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
+      'startup greeting sent',
+    );
+
+    // Audible audio-only output starts with zero transcript, then owner interrupts silently.
+    harness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.output_audio.delta',
+      event_id: 'evt-audio-only',
+      delta: Buffer.alloc(64, 0x3f).toString('base64'),
+    }));
+    await settle(liveSockets);
+    harness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.input_transcript.delta',
+      event_id: 'evt-silent-barge',
+      delta: 'What time is it?',
+    }));
+    await until(
+      () => harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.cancelled'),
+      'silent greeting cancelled',
+    );
+    expect(confirmed).toHaveLength(0);
+
+    // Later direct GPT-Live response must NOT be misattributed as the startup greeting.
+    harness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.output_transcript.delta',
+      event_id: 'evt-later-reply',
+      delta: 'It is half past eight.',
+    }));
+    await until(
+      () => harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.completed'),
+      'later reply completed',
+    );
+    expect(confirmed).toHaveLength(0);
+    const chatNotes = continuity.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-check',
+      messageId: 'm-1',
+      situation,
+    }).notes.join('\n');
+    expect(chatNotes).not.toContain('already greeted Dan on voice');
+  });
+
+  it('gives queued status announcements priority on session.started without double commentary or greeting misattribution, and flushes later status after greeting finishes', async () => {
+    const situation = freshSituation();
+    const continuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      situation: { read: async () => situation },
+    });
+    const confirmed: string[] = [];
+    const original = continuity.prepareVoiceStartupGreeting.bind(continuity);
+    vi.spyOn(continuity, 'prepareVoiceStartupGreeting').mockImplementation(async (input) => {
+      const plan = await original(input);
+      if (!plan) return null;
+      return {
+        ...plan,
+        confirmRendered: (sessionId: string, renderedText: string) => {
+          confirmed.push(renderedText);
+          plan.confirmRendered(sessionId, renderedText);
+        },
+      };
+    });
+    const recordDirectSpy = vi.spyOn(continuity, 'recordDirectVoiceSpeech');
+
+    // 1. Queued status present when session.started fires -> status speaks, greeting does NOT send, and rendered status is not marked isGreeting.
+    const pendingHarness = await openVoiceHarness({
+      continuity,
+      startupGreetingEnabled: true,
+      beforeSessionStarted: (app) => {
+        app.nowEventHub.publish({ type: 'status', kind: 'deployment_failed' });
+      },
+    });
+    // Wait for the real 500ms status merge window to flush.
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    await until(
+      () => pendingHarness.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
+      'queued status commentary',
+    );
+    await settle(liveSockets);
+
+    const commentaries = pendingHarness.upstreamEvents.filter((e) => e.type === 'session.commentary.append');
+    expect(commentaries).toHaveLength(1);
+    expect(String(commentaries[0]!.content)).toContain('deployment has failed');
+
+    pendingHarness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.output_transcript.delta',
+      event_id: 'evt-status-out',
+      delta: 'A deployment has failed.',
+    }));
+    await until(
+      () => pendingHarness.clientEvents.some((e) => e.type === 'jarvis.voice.response.completed'),
+      'status output completed',
+    );
+    expect(confirmed).toHaveLength(0);
+    expect(recordDirectSpy).toHaveBeenCalledWith(
+      'voice-session-1',
+      'A deployment has failed.',
+      { isGreeting: false },
+    );
+
+    // 2. Status arriving AFTER greeting commentary was sent (before activeOutput starts) waits and flushes automatically when greeting finishes.
+    const continuity2 = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      situation: { read: async () => situation },
+    });
+    const afterGreeting = await openVoiceHarness({ continuity: continuity2, startupGreetingEnabled: true });
+    await until(
+      () => afterGreeting.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
+      'greeting commentary sent',
+    );
+    // Publish a status event BEFORE GPT-Live emits any output delta (activeOutput is still undefined).
+    afterGreeting.app.nowEventHub.publish({ type: 'status', kind: 'pull_request_ready' });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await settle(liveSockets);
+    // Still only the greeting commentary — no double commentary!
+    expect(afterGreeting.upstreamEvents.filter((e) => e.type === 'session.commentary.append')).toHaveLength(1);
+
+    // Once greeting finishes rendering, the queued status flushes immediately with no wait for Dan.
+    afterGreeting.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.output_transcript.delta',
+      event_id: 'evt-greet-then-status',
+      delta: 'Good morning Dan.',
+    }));
+    await until(
+      () => afterGreeting.upstreamEvents.filter((e) => e.type === 'session.commentary.append').length === 2,
+      'queued status flushed after greeting',
+    );
+    const second = afterGreeting.upstreamEvents.filter((e) => e.type === 'session.commentary.append')[1]!;
+    expect(String(second.content)).toContain('pull request is ready');
   });
 });

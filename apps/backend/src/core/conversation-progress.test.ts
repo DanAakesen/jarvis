@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
-import type { ConversationAgent, ConversationAgentChunk } from './chat-agent.js';
+import type { ConversationAgent, ConversationAgentChunk, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 
@@ -61,5 +61,110 @@ describe('chat progress events', () => {
     expect(events.filter((event) => event.name === 'acknowledgment')).toHaveLength(2);
     expect(events.some((event) => event.name === 'error')).toBe(false);
     expect(reply?.text).toBe('Done.');
+  });
+
+  it('reads proactiveConversationContext once per actual turn, keeps streaming on failure, skips auth failure and runtimeTest, and re-reads on steering', async () => {
+    const messages: ConversationMessage[] = [];
+    let steerQueued = false;
+    const store = {
+      getSession: async (id: string) => ({
+        id,
+        channel: 'chat',
+        language: 'en',
+        startedAt: new Date(),
+        endedAt: null,
+        runtimeTest: id === '99' ? 'foundry' : undefined,
+      }),
+      getMessageSessionId: async () => '7',
+      addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => {
+        const message = { id: String(messages.length + 1), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
+        messages.push(message);
+        return message;
+      },
+      getDanMessagesAfter: async () => [],
+      getDanMessageIdBySourceItemId: async () => null,
+      readRecentUserMessages: async () => [],
+    } as unknown as ConversationStore;
+
+    const seenContexts: Array<string | undefined> = [];
+    const read = vi.fn(async () => {
+      if (read.mock.calls.length === 1) throw new Error('proactive SQL timeout');
+      return `ctx-${read.mock.calls.length}`;
+    });
+    const appRef: { current?: ReturnType<typeof buildApp> } = {};
+    const agent: ConversationAgent = {
+      stream: async function* (input: ConversationAgentInput) {
+        seenContexts.push(input.proactiveContext);
+        if (steerQueued) {
+          steerQueued = false;
+          const steerReply = await appRef.current!.inject({
+            method: 'POST',
+            url: '/conversation/sessions/7/steer',
+            payload: { text: 'Actually use the fresh selection' },
+            headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+          });
+          expect(steerReply.statusCode).toBe(202);
+        }
+        yield `ok:${input.proactiveContext ?? 'none'}`;
+      },
+    };
+    const app = buildApp(config, undefined, {
+      modules: [createConversationModule()],
+      auth: async (token) => (token === 'a.b.c'
+        ? { objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }
+        : null),
+      conversationStore: store,
+      conversationAgent: agent,
+      piAgent: agent,
+      proactiveConversationContext: { read },
+    });
+    appRef.current = app;
+    apps.push(app);
+
+    // 1. Unauthenticated request must reject before touching proactiveConversationContext.
+    const unauth = await app.inject({
+      method: 'POST',
+      url: '/conversation/sessions/7/turns',
+      payload: { text: 'Hello' },
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(unauth.statusCode).toBe(401);
+    expect(read).toHaveBeenCalledTimes(0);
+
+    // 2. runtimeTest session must never read owner proactive context.
+    const runtimeTest = await app.inject({
+      method: 'POST',
+      url: '/conversation/sessions/99/turns',
+      payload: { text: 'Synthetic probe' },
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+    });
+    expect(runtimeTest.statusCode).toBe(200);
+    expect(read).toHaveBeenCalledTimes(0);
+    expect(seenContexts).toEqual([undefined]);
+
+    // 3. Real turn where read rejects: called ONCE (no duplicate pre-accept read) and stream still succeeds with undefined context.
+    const resilient = await app.inject({
+      method: 'POST',
+      url: '/conversation/sessions/7/turns',
+      payload: { text: 'Yes, done' },
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+    });
+    expect(resilient.statusCode).toBe(200);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(resilient.body).not.toContain('event: error');
+    expect(seenContexts.at(-1)).toBeUndefined();
+    expect(messages.filter((m) => m.role === 'jarvis').at(-1)?.text).toBe('ok:none');
+
+    // 4. Steered turn: reads once for initial turn and once fresh for the steering pass.
+    steerQueued = true;
+    const steered = await app.inject({
+      method: 'POST',
+      url: '/conversation/sessions/7/turns',
+      payload: { text: 'First thought' },
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+    });
+    expect(steered.statusCode).toBe(200);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(seenContexts.slice(-2)).toEqual(['ctx-2', 'ctx-3']);
   });
 });
