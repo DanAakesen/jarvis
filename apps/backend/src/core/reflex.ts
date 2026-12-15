@@ -462,12 +462,12 @@ export function createJevReflexClassifier(
         targetEntries.push(
           {
             choice: spokenWebChoices.current,
-            description: 'open a spoken or spaced web domain from state.text (whose domain labels are separated by a spoken dot word in any language or a spaced literal ".", not already listed as an explicit URL or trusted site, and NOT an ordinary non-address phrase merely mentioning a dot) in the current or reused tab of the Jarvis internal browser, and nothing more',
+            description: 'open a spoken or spaced web domain from state.text (whose domain labels are separated by a spoken dot word in any language or a spaced literal ".", including mixed literal-and-spoken addresses such as "news dot bbc.co.uk" or "docs.example punkt org", not already listed as one complete literal URL or trusted site, and NOT an ordinary non-address phrase merely mentioning a dot) in the current or reused tab of the Jarvis internal browser, and nothing more',
             domain: 'app',
           },
           {
             choice: spokenWebChoices.newTab,
-            description: 'open a spoken or spaced web domain from state.text (whose domain labels are separated by a spoken dot word in any language or a spaced literal ".", not already listed as an explicit URL or trusted site, and NOT an ordinary non-address phrase merely mentioning a dot) in a new tab of the Jarvis internal browser, and nothing more',
+            description: 'open a spoken or spaced web domain from state.text (whose domain labels are separated by a spoken dot word in any language or a spaced literal ".", including mixed literal-and-spoken addresses such as "news dot bbc.co.uk" or "docs.example punkt org", not already listed as one complete literal URL or trusted site, and NOT an ordinary non-address phrase merely mentioning a dot) in a new tab of the Jarvis internal browser, and nothing more',
             domain: 'app',
           },
         );
@@ -599,17 +599,17 @@ export function createJevReflexClassifier(
         ...(spokenPlan ? {
           spoken_domain_start: {
             type: 'choice',
-            instructions: 'Looking only at state.text and state.text_tokens, if Dan is naming a website domain using a spoken dot-separator word (in any language) or a spaced literal "." between domain labels (not already written as a single literal URL, and NOT an ordinary non-address phrase merely mentioning a dot such as "put a dot in the middle" or "red dot on the screen"), choose the exact token where the domain itself begins — excluding any surrounding verb, article, preposition, or qualifier even if it is a single letter. Choose none otherwise.',
+            instructions: 'Looking only at state.text and state.text_tokens, if Dan is naming a website domain using a spoken dot-separator word (in any language) or a spaced literal "." between domain labels (including mixed literal-and-spoken addresses such as "news dot bbc.co.uk" or "docs.example punkt org", not already written as one complete literal URL, and NOT an ordinary non-address phrase merely mentioning a dot such as "put a dot in the middle" or "red dot on the screen"), choose the exact token where the full domain itself begins — excluding any surrounding verb, article, preposition, or qualifier even if it is a single letter, and never clipping a prefix or a mixed-separator continuation. Choose none otherwise.',
             criteria: spokenStartChoices,
           },
           spoken_domain_end: {
             type: 'choice',
-            instructions: 'Looking only at state.text and state.text_tokens, if Dan is naming a website domain using a spoken dot-separator word (in any language) or a spaced literal "." between domain labels (not already written as a single literal URL, and NOT an ordinary non-address phrase merely mentioning a dot), choose the exact token where the domain itself ends (the final token of its top-level domain) — excluding any trailing words, prepositions, or qualifiers even if single letters. Choose none otherwise.',
+            instructions: 'Looking only at state.text and state.text_tokens, if Dan is naming a website domain using a spoken dot-separator word (in any language) or a spaced literal "." between domain labels (including mixed literal-and-spoken addresses, not already written as one complete literal URL, and NOT an ordinary non-address phrase merely mentioning a dot), choose the exact token where the full domain itself ends (the final token of its top-level domain) — excluding any trailing words, prepositions, or qualifiers even if single letters, and never clipping a suffix, a mixed-separator continuation (e.g. ". org"), or a spaced path/query/fragment/port ("/docs", "?lang=da", "#sec", ":8080"). Choose none otherwise.',
             criteria: spokenEndChoices,
           },
           spoken_domain_separator: {
             type: 'choice',
-            instructions: 'Looking only at state.text and state.text_tokens, if Dan is naming a website domain using a spoken dot-separator word (in any language) or a spaced literal "." between domain labels (not already written as a single literal URL, and NOT an ordinary non-address phrase merely mentioning a dot), choose the exact token from state.text_tokens serving as the dot separator between labels. Choose none otherwise.',
+            instructions: 'Looking only at state.text and state.text_tokens, if Dan is naming a website domain using a spoken dot-separator word (in any language) or a spaced literal "." between domain labels (including mixed literal-and-spoken addresses, not already written as one complete literal URL, and NOT an ordinary non-address phrase merely mentioning a dot), choose the exact token from state.text_tokens serving as the dot separator between labels. Choose none otherwise.',
             criteria: spokenSeparatorChoices,
           },
         } : {}),
@@ -856,7 +856,54 @@ export function createJevReflexClassifier(
           }
         }
       } else if (resolvedChoice && resolvedChoice !== 'main_agent' && terminalCommand === undefined) {
-        target = targets.find((item) => item.choice === resolvedChoice) ?? null;
+        const candidate = targets.find((item) => item.choice === resolvedChoice) ?? null;
+        // Never allow a truncated literal URL fragment (`open_web_url*`) or partial match to outrank or substitute for
+        // a spoken/mixed domain identified by Decision's parallel `spoken_domain_*` questions in the same pass.
+        if (candidate && spokenPlan && candidate.tool.name === 'browser_do' && candidate.choice.startsWith('open_web_')) {
+          const startAnswer = answer(answers, 'spoken_domain_start', 'choice');
+          const endAnswer = answer(answers, 'spoken_domain_end', 'choice');
+          const sepAnswer = answer(answers, 'spoken_domain_separator', 'choice');
+          const hasSpokenClaim = [startAnswer, endAnswer, sepAnswer].some((item) =>
+            typeof item?.choice === 'string' && item.choice !== 'none');
+          if (hasSpokenClaim) {
+            const startChoice = startAnswer?.choice;
+            const endChoice = endAnswer?.choice;
+            const sepChoice = sepAnswer?.choice;
+            const startConf = startAnswer?.confidence;
+            const endConf = endAnswer?.confidence;
+            const sepConf = sepAnswer?.confidence;
+            const allValidAndConfident =
+              typeof startChoice === 'string' && startChoice !== 'none' && Object.hasOwn(spokenStartChoices, startChoice) &&
+              typeof endChoice === 'string' && endChoice !== 'none' && Object.hasOwn(spokenEndChoices, endChoice) &&
+              typeof sepChoice === 'string' && sepChoice !== 'none' && Object.hasOwn(spokenSeparatorChoices, sepChoice) &&
+              validProbability(startConf) && startConf >= jevChoiceConfidenceThreshold &&
+              validProbability(endConf) && endConf >= jevChoiceConfidenceThreshold &&
+              validProbability(sepConf) && sepConf >= jevChoiceConfidenceThreshold;
+            if (!allValidAndConfident) {
+              terminalCommand = 'ambiguous';
+            } else {
+              const startIndex = Number(startChoice.slice(4));
+              const endIndex = Number(endChoice.slice(4));
+              const separatorValue = spokenSeparatorById.get(sepChoice);
+              const spokenResolved = separatorValue
+                ? resolveSpokenWebDestination(spokenPlan, { startIndex, endIndex, separator: separatorValue })
+                : null;
+              if (!spokenResolved) {
+                confidence = Math.min(confidence, startConf, endConf, sepConf);
+                terminalCommand = 'unsupported';
+              } else if (spokenResolved.url !== candidate.arguments.url) {
+                confidence = Math.min(confidence, startConf, endConf, sepConf);
+                terminalCommand = 'ambiguous';
+              } else {
+                target = candidate;
+              }
+            }
+          } else {
+            target = candidate;
+          }
+        } else {
+          target = candidate;
+        }
       }
       return {
         addressed: addressed >= reflexAddressedThreshold,
@@ -1552,6 +1599,10 @@ function createWebDestinationTarget(
     ? `open ${destination.name} (${destination.url}) in a new tab of the Jarvis internal browser`
     : `open ${destination.name} (${destination.url}) in the Jarvis internal browser${sharedTab ? ', in the tab Dan shared with this turn' : ''}`;
   const replyName = newTab ? `${destination.name} in a new tab` : destination.name;
+  const isLiteralUrl = destination.id === 'url' || destination.id.startsWith('url_');
+  const description = isLiteralUrl
+    ? `${scope} (ONLY when this exact literal URL is the complete address Dan asked for, never when it is a fragment of a wider spoken or spaced domain), and nothing more`
+    : `${scope}, and nothing more`;
   return {
     choice,
     tool,
@@ -1559,7 +1610,7 @@ function createWebDestinationTarget(
     arguments: newTab
       ? { goal: `Open ${destination.url}`, url: destination.url, newTab: true }
       : { goal: `Open ${destination.url}`, url: destination.url },
-    description: `${scope}, and nothing more`,
+    description,
     turnScope: scope,
     turnReply: (outcome, result) => webOpenTerminal(replyName, outcome, result).reply,
     turnStatus: (outcome, result) => webOpenTerminal(replyName, outcome, result).status,

@@ -11,6 +11,7 @@ import { createConversationModule } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
 import type { ToolCallStore } from './tool-calls.js';
 import { createBrowserAgent, createBrowserAgentModule, createJevBrowserPlanner } from './browser-agent.js';
+import type { DecisionTarget } from './decision-provider.js';
 import {
   isInternalBrowserConfirmationKeySequence,
   isIrreversibleKeySequence,
@@ -1425,7 +1426,7 @@ describe('Windows pane operations', () => {
     let sharedBody: Record<string, unknown> | undefined;
     let unsharedBody: Record<string, unknown> | undefined;
     const capturePlanner = (store: (body: Record<string, unknown>) => void) => createJevBrowserPlanner(
-      async () => ({ endpoint: 'https://jev.invalid/decide', model: 'jev', token: 'tok' }),
+      async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev', token: 'tok' }),
       (async (_url: unknown, init?: RequestInit) => {
         store(JSON.parse(String(init?.body)) as Record<string, unknown>);
         return new Response(JSON.stringify({
@@ -1441,7 +1442,7 @@ describe('Windows pane operations', () => {
     );
     await windowsTurn.run(origin, () =>
       sharedPlannerAgent.runSharedTask({ goal: 'Press Ctrl+L then Enter', screenDescription: 'Docs tab' }, sharedRequest, new AbortController().signal));
-    const sharedKeyCriteria = ((sharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence.criteria);
+    const sharedKeyCriteria = ((sharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence!.criteria);
     const sharedLabels = Object.entries(sharedKeyCriteria).filter(([k]) => k !== 'none').map(([, v]) => v);
     expect(sharedLabels).toContain('Tab');
     expect(sharedLabels).toContain('Ctrl+A');
@@ -1466,14 +1467,14 @@ describe('Windows pane operations', () => {
     const unsharedDo = createBrowserAgentModule(unsharedPlannerAgent).tools.find((t) => t.name === 'browser_do')!;
     await windowsTurn.run(origin, () =>
       unsharedDo.execute({ goal: 'Open docs and click Guide', url: 'https://example.org/docs' }, unsharedReq, new AbortController().signal));
-    const unsharedKeyCriteria = ((unsharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence.criteria);
+    const unsharedKeyCriteria = ((unsharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence!.criteria);
     expect(Object.keys(unsharedKeyCriteria)).toEqual(['none']);
   });
 
   it('marks abort or run deadline during the first in-flight open or act as outcomeUnknown instead of ToolRefusal', async () => {
     const tabId = 'web-' + randomUUID();
     const grant = randomUUID();
-    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+    const origin: WindowsTurnOrigin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser', tabId };
 
     // 1. User abort while FIRST open is in flight through WindowsBrowserChannel (rethrows outcomeUnknown before abort branch).
     const channel = new WindowsBrowserChannel();
@@ -1898,7 +1899,7 @@ describe('opening one web destination through the Windows Decision fast path, in
     const decision = (
       choice: string,
       wholeRequest = true,
-      overrides: Partial<{ confidence: number; needsConfirmation: boolean; intent: 'action' | 'question' | 'chat'; addressed: boolean }> = {},
+      overrides: Partial<{ confidence: number; needsConfirmation: boolean; intent: 'action' | 'question' | 'other'; addressed: boolean }> = {},
     ): ReflexClassifier => ({
       classify: async (_text, targets) => {
         offered.push(targets.map(({ choice: id, arguments: args }) => ({ choice: id, arguments: args })));
@@ -2135,6 +2136,25 @@ describe('opening one web destination through the Windows Decision fast path, in
       { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
       { id: 'url_2', name: 'example.org', url: 'https://example.org/docs?a=1#frag' },
     ]);
+    // Preserves bare query/fragment URLs, deduplicates overlapping spans (`www.example.org?lang=da` never also offers
+    // stripped root `https://www.example.org/`), keeps sentence `?` separate, and stops cleanly at CJK script boundaries.
+    expect(extractExplicitWebUrls('example.org?lang=da and example.org#section-3')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/?lang=da' },
+      { id: 'url_2', name: 'example.org', url: 'https://example.org/#section-3' },
+    ]);
+    expect(extractExplicitWebUrls('www.example.org?lang=da and www.example.org?lang=da')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://www.example.org/?lang=da' },
+    ]);
+    expect(extractExplicitWebUrls('Can you open example.org?')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    expect(extractExplicitWebUrls('dr.dkを開いて 「example.org」を開いて')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+      { id: 'url_2', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    // Rejects RFC 2606 reserved `.example` and incomplete scheme-less 2-label `www.<label>` fragments in mixed addresses.
+    expect(extractExplicitWebUrls('öffne docs.example punkt org')).toEqual([]);
+    expect(extractExplicitWebUrls('open www.dr dot dk and open www.bbc dot co dot uk')).toEqual([]);
     expect(extractExplicitWebUrls('open D R dot D K in a new tab')).toEqual([]);
     expect(extractExplicitWebUrls('öffne example punkt org und ouvre example point com')).toEqual([]);
     // Rejects malformed bare-domain continuations instead of silently clipping a valid prefix.
@@ -2163,6 +2183,36 @@ describe('opening one web destination through the Windows Decision fast path, in
     const longSpelledPlan = buildSpokenDomainTokenPlan('open a b c d e f g h i j k l m dot com')!;
     expect(resolveSpokenWebDestination(longSpelledPlan, { startIndex: 1, endIndex: 15, separator: 'dot' })).toBeNull();
     expect(resolveSpokenWebDestination(longSpelledPlan, { startIndex: 2, endIndex: 15, separator: 'dot' })).toBeNull();
+    // Clipped 11-of-13 and 1-of-13 suffix bypasses of the 12-letter spelled limit must also be rejected.
+    expect(resolveSpokenWebDestination(longSpelledPlan, { startIndex: 3, endIndex: 15, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(longSpelledPlan, { startIndex: 13, endIndex: 15, separator: 'dot' })).toBeNull();
+    // Malformed `dot..` separator and interior dotted initials (`D. R. dot D. K.`) are rejected outright.
+    const malformedDotPlan = buildSpokenDomainTokenPlan('open example dot.. com')!;
+    expect(malformedDotPlan.separators.map((s) => s.value)).not.toContain('dot');
+    expect(malformedDotPlan.separators.map((s) => s.value)).not.toContain('dot..');
+    expect(resolveSpokenWebDestination(malformedDotPlan, { startIndex: 1, endIndex: 3, separator: 'dot..' })).toBeNull();
+    const dottedInitialsPlan = buildSpokenDomainTokenPlan('open D. R. dot D. K.')!;
+    expect(resolveSpokenWebDestination(dottedInitialsPlan, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
+    // Valid IDN spelled letters (`æ ø dot dk`) resolve to punycode without inventing suffixes.
+    const idnSpelledPlan = buildSpokenDomainTokenPlan('open æ ø dot dk')!;
+    expect(resolveSpokenWebDestination(idnSpelledPlan, { startIndex: 1, endIndex: 4, separator: 'dot' })).toEqual({
+      id: 'spoken',
+      name: 'xn--6ca0b.dk',
+      url: 'https://xn--6ca0b.dk/',
+    });
+    // CJK quotes & script boundaries resolve without inventing suffixes.
+    const cjkQuotedPlan = buildSpokenDomainTokenPlan('「exampleドットcom」を開いて')!;
+    expect(resolveSpokenWebDestination(cjkQuotedPlan, { startIndex: 0, endIndex: 2, separator: 'ドット' })).toEqual({
+      id: 'spoken',
+      name: 'example.com',
+      url: 'https://example.com/',
+    });
+    const cjkSpelledPlan = buildSpokenDomainTokenPlan('D R ドット D K。')!;
+    expect(resolveSpokenWebDestination(cjkSpelledPlan, { startIndex: 0, endIndex: 4, separator: 'ドット' })).toEqual({
+      id: 'spoken',
+      name: 'dr.dk',
+      url: 'https://dr.dk/',
+    });
     // Over-bound token count (> 32 tokens) is rejected outright rather than silently truncated.
     expect(buildSpokenDomainTokenPlan(Array.from({ length: 35 }, (_, i) => `t${i}`).join(' '))).toBeNull();
 
@@ -3352,8 +3402,8 @@ describe('the real Windows Chat turn for a web destination', () => {
   });
 
   it('exercises real createJevReflexClassifier transport, independent System One questions, bare/spoken domains, postconditions, scale/limits, timeout, and auth guards (#2553)', async () => {
-    const decisionTarget = {
-      provider: 'typesafe' as const,
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
       endpoint: 'https://decision.test/v1/systemone',
       model: 'system-one-test',
       token: 'test-token',
@@ -3370,7 +3420,7 @@ describe('the real Windows Chat turn for a web destination', () => {
     let nextAnswers: (body: Record<string, unknown>) => Response = () => jsonResponse({});
 
     const classifier = createJevReflexClassifier(
-      () => decisionTarget,
+      async () => decisionTarget,
       (async (_url, init) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
         sentBodies.push(body);
@@ -3383,7 +3433,6 @@ describe('the real Windows Chat turn for a web destination', () => {
       name: 'browser_do',
       description: 'Browser automation',
       moduleId: 'core',
-      effect: 'external',
       reflexSafe: true,
       inputSchema: {
         type: 'object',
@@ -3395,7 +3444,8 @@ describe('the real Windows Chat turn for a web destination', () => {
         required: ['goal'],
         additionalProperties: false,
       },
-      execute: async (raw) => {
+      execute: async (input) => {
+        const raw = input as Record<string, unknown>;
         panelCalls.push(raw);
         if (typeof raw.url === 'string') {
           return {
@@ -3421,26 +3471,26 @@ describe('the real Windows Chat turn for a web destination', () => {
       },
     };
     const pcMediaCalls: unknown[] = [];
-    const pcMediaTool: JarvisTool = {
+    const pcMediaTool: RegisteredTool = {
       name: 'pc_media',
+      moduleId: 'core',
       description: 'Control PC media playback',
-      effect: 'external',
       reflexSafe: true,
       inputSchema: { type: 'object', properties: { action: { type: 'string' } }, required: ['action'], additionalProperties: false },
       execute: async (input) => { pcMediaCalls.push(input); return { ok: true }; },
     };
-    const pauseTaskTool: JarvisTool = {
+    const pauseTaskTool: RegisteredTool = {
       name: 'pause_task',
+      moduleId: 'core',
       description: 'Pause the active task',
-      effect: 'external',
       reflexSafe: true,
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       execute: async () => ({ ok: true }),
     };
-    const extraSafeTool: JarvisTool = {
+    const extraSafeTool: RegisteredTool = {
       name: 'quick_status',
+      moduleId: 'core',
       description: 'Quick safe utility check',
-      effect: 'read',
       reflexSafe: true,
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       execute: async () => ({ ok: true }),
@@ -3450,7 +3500,6 @@ describe('the real Windows Chat turn for a web destination', () => {
       name: 'windows_show_data',
       moduleId: 'core',
       description: 'Show app data (#2563 provider extension)',
-      effect: 'read',
       reflexSafe: true,
       inputSchema: { type: 'object', properties: { view: { type: 'string' } }, required: ['view'], additionalProperties: false },
       execute: async (input) => { extra2563Calls.push(input); return { ok: true }; },
@@ -3820,34 +3869,34 @@ describe('the real Windows Chat turn for a web destination', () => {
 
     // 7. Provider option/size caps & timeout behavior.
     const capFetch = vi.fn<typeof fetch>();
-    const tightChoiceClassifier = createJevReflexClassifier(() => decisionTarget, capFetch, { maxChoices: 2 });
+    const tightChoiceClassifier = createJevReflexClassifier(async () => decisionTarget, capFetch, { maxChoices: 2 });
     // 20 targets at maxChoices=2 would need 20 single-target chunks, exceeding the 12-partition ceiling; must fail locally without clipping or calling Decision.
     const dummyTargets = Array.from({ length: 20 }, (_, i) => ({
       choice: `c_${i}`, tool: browserTool, arguments: { goal: `g${i}` },
     }));
     expect(await tightChoiceClassifier.classify('open', dummyTargets, AbortSignal.timeout(1_000)))
-      .toEqual({ failure: 'invalid_answer', provider: 'typesafe' });
-    const tightSizeClassifier = createJevReflexClassifier(() => decisionTarget, capFetch, { maxRequestBytes: 64 });
+      .toEqual({ failure: 'invalid_answer', provider: 'jev' });
+    const tightSizeClassifier = createJevReflexClassifier(async () => decisionTarget, capFetch, { maxRequestBytes: 64 });
     expect(await tightSizeClassifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(1_000)))
-      .toEqual({ failure: 'invalid_answer', provider: 'typesafe' });
+      .toEqual({ failure: 'invalid_answer', provider: 'jev' });
     expect(capFetch).not.toHaveBeenCalled();
 
     const http400Classifier = createJevReflexClassifier(
-      () => decisionTarget,
+      async () => decisionTarget,
       (async () => new Response('too many options', { status: 400 })) as typeof fetch,
     );
     expect(await http400Classifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(1_000)))
-      .toEqual({ failure: 'http_400', provider: 'typesafe' });
+      .toEqual({ failure: 'http_400', provider: 'jev' });
 
     const timeoutClassifier = createJevReflexClassifier(
-      () => decisionTarget,
+      async () => decisionTarget,
       ((_url, init) => new Promise((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')));
       })) as typeof fetch,
       { requestTimeoutMs: 25 },
     );
     expect(await timeoutClassifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(5_000)))
-      .toEqual({ failure: 'timeout', provider: 'typesafe' });
+      .toEqual({ failure: 'timeout', provider: 'jev' });
 
     // 8. Independent `completes_goal` question + postcondition anti-repeat on unchanged click & scroll even when completesGoal is false.
     const plannerBodies: Array<Record<string, unknown>> = [];
@@ -3872,7 +3921,7 @@ describe('the real Windows Chat turn for a web destination', () => {
       goal: 'Click Continue',
       snapshot: {
         tabId, snapshotId: 's1', url: 'https://example.org/', title: 'Example',
-        elements: [{ index: 0, role: 'button', name: 'Continue' }],
+        elements: [{ index: 0, role: 'button', name: 'Continue', value: '' }],
       },
       step: 1,
       previousActions: [],
@@ -4062,7 +4111,12 @@ describe('the real Windows Chat turn for a web destination', () => {
     const clientId = 'desktop-lang';
     const tabId = 'tab-shared-lang';
     const grant = 'grant-shared-lang';
-    const decisionTarget = { provider: 'typesafe' as const, url: 'https://decision.invalid/v1/decision', token: 'tok' };
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://decision.test/v1/systemone',
+      model: 'system-one-test',
+      token: 'test-token',
+    };
     const desktopOrigin: WindowsTurnOrigin = { ownerId, clientId, surface: 'desktop' };
     const sharedOrigin: WindowsTurnOrigin = { ownerId, clientId, surface: 'browser', tabId, grant };
     const panelCalls: Array<Record<string, unknown>> = [];
@@ -4071,6 +4125,7 @@ describe('the real Windows Chat turn for a web destination', () => {
 
     const browserTool: RegisteredTool = {
       name: 'browser_do',
+      moduleId: 'core',
       description: 'Internal browser',
       reflexSafe: true,
       inputSchema: { type: 'object', properties: {} },
@@ -4092,14 +4147,15 @@ describe('the real Windows Chat turn for a web destination', () => {
     const wsConn = wsBroker.connect(ownerId, () => true, false, clientId);
     wsBroker.updateSnapshot(ownerId, wsConn.sessionId, {
       device: { kind: 'desktop' },
-      windows: [{ viewId: tabId, title: 'Browser', minimised: false }],
+      windows: [{ viewId: tabId, title: 'Browser' }],
       contextPanelOpen: true,
     }, clientId);
 
-    const makeRequest = (shared = false) => ({
+    const makeRequest = (shared = false, routeUrl = '/conversation/sessions/1/turns') => ({
+      headers: {},
       principal: { objectId: ownerId },
       log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-      routeOptions: { url: '/conversation/sessions/1/turns' },
+      routeOptions: { url: routeUrl },
       ...(shared ? {
         requireSharedScreenContext: true,
         sharedScreenContext: { screenDescription: 'Example', windowsTab: { id: tabId, grant } },
@@ -4123,7 +4179,7 @@ describe('the real Windows Chat turn for a web destination', () => {
         headers: { 'content-type': 'application/json' },
       });
     const classifier = createJevReflexClassifier(
-      () => decisionTarget,
+      async () => decisionTarget,
       (async (_url, init) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
         sentBodies.push(body);
@@ -4138,15 +4194,22 @@ describe('the real Windows Chat turn for a web destination', () => {
     };
     const turnOpts = (source: 'chat' | 'voice-final') => ({ source, budgetMs: 5_000 });
 
-    // 1. Multi-language spoken domains (beyond EN/DA: DE, FR, ES, JA unspaced) + mixed literal/spoken + reuse vs new tab.
+    // 1. Multi-language spoken domains (EN/DA/DE/FR/ES/JA unspaced + CJK quotes + IDN spelled letters) +
+    //    mixed literal/spoken + reuse vs new tab.
     const spokenSuccessCases = [
       { text: 'åbn example punktum org', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_3', sep: 'punktum', url: 'https://example.org/', name: 'example.org', newTab: false, shared: true },
       { text: 'öffne B B C punkt co punkt U K', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_8', sep: 'punkt', url: 'https://bbc.co.uk/', name: 'bbc.co.uk', newTab: false, shared: false },
       { text: 'ouvre example point com dans un nouvel onglet', choice: spokenWebChoices.newTab, start: 'tok_1', end: 'tok_3', sep: 'point', url: 'https://example.com/', name: 'example.com', newTab: true, shared: false },
       { text: 'abre «D R punto D K».', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: 'punto', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
       { text: 'D R ドット D Kを開いて', choice: spokenWebChoices.current, start: 'tok_0', end: 'tok_4', sep: 'ドット', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
-      { text: 'exampleドットcomを開いて', choice: spokenWebChoices.current, start: 'tok_0', end: 'tok_2', sep: 'ドット', url: 'https://example.com/', name: 'example.com', newTab: false, shared: false },
+      { text: 'D R ドット D K。', choice: spokenWebChoices.current, start: 'tok_0', end: 'tok_4', sep: 'ドット', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: '「exampleドットcom」を開いて', choice: spokenWebChoices.current, start: 'tok_0', end: 'tok_2', sep: 'ドット', url: 'https://example.com/', name: 'example.com', newTab: false, shared: false },
+      { text: 'open æ ø dot dk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_4', sep: 'dot', url: 'https://xn--6ca0b.dk/', name: 'xn--6ca0b.dk', newTab: false, shared: false },
       { text: 'öffne docs.example punkt org', choice: spokenWebChoices.newTab, start: 'tok_1', end: 'tok_3', sep: 'punkt', url: 'https://docs.example.org/', name: 'docs.example.org', newTab: true, shared: false },
+      { text: 'open www.dr dot dk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_3', sep: 'dot', url: 'https://www.dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'open www.bbc dot co dot uk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://www.bbc.co.uk/', name: 'bbc.co.uk', newTab: false, shared: false },
+      { text: 'open B B C dot co.uk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://bbc.co.uk/', name: 'bbc.co.uk', newTab: false, shared: false },
+      { text: 'open news dot bbc.co.uk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_3', sep: 'dot', url: 'https://news.bbc.co.uk/', name: 'news.bbc.co.uk', newTab: false, shared: false },
       { text: 'open D R dot D K i ny fane', choice: spokenWebChoices.newTab, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: true, shared: false },
       { text: 'open a D R dot D K', choice: spokenWebChoices.current, start: 'tok_2', end: 'tok_6', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
       { text: 'open D R . D K', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: '.', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
@@ -4171,7 +4234,14 @@ describe('the real Windows Chat turn for a web destination', () => {
         runReflexTurn(makeRequest(c.shared), classifier, c.text, `9910${idx}`, AbortSignal.timeout(5_000), turnOpts('voice-final')));
       // Exactly one Decision call per utterance (no second classifier).
       expect(sentBodies.length).toBe(beforeCalls + 1);
+      const outboundQuestions = sentBodies.at(-1)!.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
       expect(findSep(sentBodies.at(-1)!, c.sep), `separator "${c.sep}" in "${c.text}"`).toBeDefined();
+      // Decision wording explicitly includes spaced literal "."
+      expect(outboundQuestions.spoken_domain_start?.instructions).toContain('spaced literal "."');
+      // Reserved `.example` and incomplete `www.<label>` must never offer truncated literal URL options.
+      if (c.text === 'öffne docs.example punkt org' || c.text === 'open www.dr dot dk' || c.text === 'open www.bbc dot co dot uk') {
+        expect(outboundQuestions.target?.criteria?.open_web_url, `unexpected literal fragment for "${c.text}"`).toBeUndefined();
+      }
       expect(res).toMatchObject({
         tool: 'browser_do',
         terminalStatus: 'completed',
@@ -4182,35 +4252,104 @@ describe('the real Windows Chat turn for a web destination', () => {
       );
     }
 
-    // 2. Explicit URL with path, query, and fragment preserved (new unshared tab).
-    nextAnswers = () => jsonResponse({
-      addressed: { type: 'noul', noul: 0.99 },
-      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
-      target: { type: 'choice', choice: 'open_web_url_new_tab', confidence: 0.97 },
-      whole_request: { type: 'noul', noul: 0.98 },
-      needs_confirmation: { type: 'noul', noul: 0.01 },
-    });
-    const fullUrl = 'https://example.org/docs/guide?lang=da&v=2#section-3';
-    const fullUrlRes = await windowsTurn.run(desktopOrigin, () =>
-      runReflexTurn(makeRequest(), classifier, `open ${fullUrl} in a new tab`, '99120', AbortSignal.timeout(5_000), turnOpts('chat')));
-    expect(fullUrlRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened example.org in a new tab.' });
-    expect(panelCalls.at(-1)).toEqual({ goal: `Open ${fullUrl}`, url: fullUrl, newTab: true });
+    // 1b. Adversarial conflicting literal-vs-spoken choices: even when a mixed address contains a structurally valid
+    //     trailing/leading literal fragment (`one.two.three`, `co.uk`, `bbc.co.uk`) and Decision picks `open_web_url`
+    //     while also reporting `spoken_domain_*`, the literal fragment NEVER executes or substitutes for the spoken span.
+    const callsBeforeConflict = panelCalls.length;
+    for (const [idx, conflict] of [
+      { text: 'open one.two.three dot example dot com', start: 'tok_1', end: 'tok_5', sep: 'dot', expectedStatus: 'unsupported' as const },
+      { text: 'open B B C dot co.uk', start: 'tok_1', end: 'tok_5', sep: 'dot', expectedStatus: 'ambiguous' as const },
+      { text: 'open news dot bbc.co.uk', start: 'tok_1', end: 'tok_3', sep: 'dot', expectedStatus: 'ambiguous' as const },
+    ].entries()) {
+      nextAnswers = (body) => jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        target: { type: 'choice', choice: 'open_web_url', confidence: 0.97 },
+        whole_request: { type: 'noul', noul: 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+        spoken_domain_start: { type: 'choice', choice: conflict.start, confidence: 0.98 },
+        spoken_domain_end: { type: 'choice', choice: conflict.end, confidence: 0.98 },
+        spoken_domain_separator: { type: 'choice', choice: findSep(body, conflict.sep) ?? 'none', confidence: 0.98 },
+      });
+      const conflictRes = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(makeRequest(), classifier, conflict.text, `9911${idx}`, AbortSignal.timeout(5_000), turnOpts('voice-final')));
+      const q = sentBodies.at(-1)!.questions as Record<string, { criteria?: Record<string, string> }>;
+      expect(q.target?.criteria?.open_web_url).toContain('ONLY when this exact literal URL is the complete address');
+      expect(conflictRes, `conflict for "${conflict.text}"`).toMatchObject({
+        tool: 'windows_command',
+        outcome: 'refused',
+        terminalStatus: conflict.expectedStatus,
+        result: { status: 'refused', reason: conflict.expectedStatus },
+      });
+    }
+    expect(panelCalls).toHaveLength(callsBeforeConflict);
 
-    // 3. Over-bound and malformed spoken continuations: MUST reject as terminal `unsupported`, never silently clip or dispatch.
+    // 2. Standalone literal URLs & bare domains with path, query, fragment, CJK boundary, and `www.` span dedup.
+    for (const [idx, lit] of [
+      { text: 'open https://example.org/docs/guide?lang=da&v=2#section-3 in a new tab', url: 'https://example.org/docs/guide?lang=da&v=2#section-3', name: 'example.org', newTab: true },
+      { text: 'open example.org?lang=da', url: 'https://example.org/?lang=da', name: 'example.org', newTab: false },
+      { text: 'open example.org#section-3', url: 'https://example.org/#section-3', name: 'example.org', newTab: false },
+      { text: 'open www.example.org?lang=da', url: 'https://www.example.org/?lang=da', name: 'example.org', newTab: false },
+      { text: 'dr.dkを開いて', url: 'https://dr.dk/', name: 'dr.dk', newTab: false },
+      { text: 'open bbc.co.uk', url: 'https://bbc.co.uk/', name: 'bbc.co.uk', newTab: false },
+    ].entries()) {
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, unknown>;
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: lit.newTab ? 'open_web_url_new_tab' : 'open_web_url', confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          ...(questions.spoken_domain_start ? {
+            spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.99 },
+            spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+            spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+          } : {}),
+        });
+      };
+      const litRes = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(makeRequest(), classifier, lit.text, `9912${idx}`, AbortSignal.timeout(5_000), turnOpts('chat')));
+      if (lit.text === 'open www.example.org?lang=da') {
+        const q = sentBodies.at(-1)!.questions as Record<string, { criteria?: Record<string, string> }>;
+        expect(q.target?.criteria?.open_web_url).toContain('https://www.example.org/?lang=da');
+        expect(q.target?.criteria?.open_web_url_2).toBeUndefined();
+      }
+      expect(litRes, lit.text).toMatchObject({
+        tool: 'browser_do',
+        terminalStatus: 'completed',
+        reply: lit.newTab ? `Opened ${lit.name} in a new tab.` : `Opened ${lit.name}.`,
+      });
+      expect(panelCalls.at(-1)).toEqual(
+        lit.newTab ? { goal: `Open ${lit.url}`, url: lit.url, newTab: true } : { goal: `Open ${lit.url}`, url: lit.url },
+      );
+    }
+
+    // 3. Over-bound, spaced-suffix, mixed-separator, and malformed spoken continuations: MUST reject as terminal
+    //    `unsupported` (or `ambiguous` when separator itself is malformed/absent), never silently clip or dispatch.
     const callsBeforeRejects = panelCalls.length;
     const rejectedSpokenCases = [
-      // 5 labels > maxSpokenDomainLabels (4): full span, clipped prefix (`one.two.three.example`), and clipped suffix (`two.three.example.com`).
+      // 5 labels > maxSpokenDomainLabels (4): full span, clipped prefix, clipped suffix.
       { text: 'open one dot two dot three dot example dot com', start: 'tok_1', end: 'tok_9', sep: 'dot' },
       { text: 'open one dot two dot three dot example dot com', start: 'tok_1', end: 'tok_7', sep: 'dot' },
       { text: 'open one dot two dot three dot example dot com', start: 'tok_3', end: 'tok_9', sep: 'dot' },
       // Mixed literal+spoken exceeding 4 labels (`one.two.three.example.com`).
       { text: 'open one.two.three dot example dot com', start: 'tok_1', end: 'tok_5', sep: 'dot' },
-      // 13 spelled letters > maxSpelledLabelLength (12): full span and clipped 12-letter sub-span.
+      // 13 spelled letters > maxSpelledLabelLength (12): full span, 12-of-13, 11-of-13, and 1-of-13 suffix bypasses.
       { text: 'open a b c d e f g h i j k l m dot com', start: 'tok_1', end: 'tok_15', sep: 'dot' },
       { text: 'open a b c d e f g h i j k l m dot com', start: 'tok_2', end: 'tok_15', sep: 'dot' },
-      // Malformed continuations: trailing separator, leading separator, double separator, mixed word+letter segment,
-      // mixed-case spelled runs sweeping adjacent single-letter words (must never silently open dr.dki or adr.dk),
-      // spaced literal "." clipping/sweeping, and reserved/non-web TLDs.
+      { text: 'open a b c d e f g h i j k l m dot com', start: 'tok_3', end: 'tok_15', sep: 'dot' },
+      { text: 'open a b c d e f g h i j k l m dot com', start: 'tok_13', end: 'tok_15', sep: 'dot' },
+      // Spaced URL path/query/fragment/port continuations and mixed literal "." continuations must never clip to root.
+      { text: 'open example dot com /docs', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open example dot com ?lang=da', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open example dot com #sec', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open example dot com :8080', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open example dot com . org', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open sub . example dot com', start: 'tok_3', end: 'tok_5', sep: 'dot' },
+      // Interior dotted initials (`D. R. dot D. K.`, `D R. dot D K`), malformed continuations, and greedy article sweep.
+      { text: 'open D. R. dot D. K.', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      { text: 'open D R. dot D K', start: 'tok_1', end: 'tok_5', sep: 'dot' },
       { text: 'open example dot com dot', start: 'tok_1', end: 'tok_3', sep: 'dot' },
       { text: 'dot example dot com', start: 'tok_1', end: 'tok_3', sep: 'dot' },
       { text: 'open example dot dot com', start: 'tok_1', end: 'tok_4', sep: 'dot' },
@@ -4248,6 +4387,22 @@ describe('the real Windows Chat turn for a web destination', () => {
         result: { status: 'refused', reason: 'unsupported' },
       });
     }
+    // Malformed `dot..` is never even offered as a valid separator choice, and fails closed with 0 dispatches.
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: spokenWebChoices.current, confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      spoken_domain_start: { type: 'choice', choice: 'tok_1', confidence: 0.98 },
+      spoken_domain_end: { type: 'choice', choice: 'tok_3', confidence: 0.98 },
+      spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.98 },
+    });
+    const malformedSepRes = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open example dot.. com', '99149', AbortSignal.timeout(5_000), turnOpts('voice-final')));
+    expect(findSep(sentBodies.at(-1)!, 'dot..')).toBeUndefined();
+    expect(findSep(sentBodies.at(-1)!, 'dot')).toBeUndefined();
+    expect(malformedSepRes).toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'ambiguous' });
     expect(panelCalls).toHaveLength(callsBeforeRejects);
 
     // 4. Low-confidence or `none` spoken separator -> terminal `ambiguous` (no dispatch, no PI fallback).
@@ -4290,21 +4445,27 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(longRes).toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'unsupported' });
 
     // 6. Ordinary non-command & non-address dot phrases ("put a dot in the middle", "red dot on the screen") +
-    //    separate analysis negatives never invent web addresses and stay on PI (null, 0 dispatches).
-    for (const [idx, phrase] of [
-      'wie ist das Wetter in Berlin heute',
-      'put a dot in the middle',
-      'red dot on the screen',
+    //    separate analysis negatives classify legitimately (verified via log.info, NOT invalid_answer/timeout) and stay on PI.
+    for (const [idx, neg] of [
+      { phrase: 'wie ist das Wetter in Berlin heute', intent: 'question' as const },
+      { phrase: 'put a dot in the middle', intent: 'other' as const },
+      { phrase: 'red dot on the screen', intent: 'other' as const },
     ].entries()) {
+      const req = makeRequest();
       nextAnswers = () => jsonResponse({
         addressed: { type: 'noul', noul: 0.99 },
-        intent: { type: 'choice', choice: 'other', confidence: 0.98 },
+        intent: { type: 'choice', choice: neg.intent, confidence: 0.98 },
         target: { type: 'choice', choice: 'main_agent', confidence: 0.98 },
         whole_request: { type: 'noul', noul: 0.04 },
         needs_confirmation: { type: 'noul', noul: 0.01 },
       });
       expect(await windowsTurn.run(desktopOrigin, () =>
-        runReflexTurn(makeRequest(), classifier, phrase, `99152${idx}`, AbortSignal.timeout(5_000), turnOpts('chat')))).toBeNull();
+        runReflexTurn(req, classifier, neg.phrase, `99152${idx}`, AbortSignal.timeout(5_000), turnOpts('chat')))).toBeNull();
+      expect(req.log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ addressed: true, intent: neg.intent, executed: false, reason: 'not_action' }),
+        'reflex.decision',
+      );
+      expect(req.log.warn).not.toHaveBeenCalled();
     }
     // Even if a non-address dot phrase were misrouted to open_web_spoken with none, it refuses as ambiguous with 0 dispatches.
     nextAnswers = () => jsonResponse({
@@ -4321,6 +4482,7 @@ describe('the real Windows Chat turn for a web destination', () => {
       runReflexTurn(makeRequest(), classifier, 'put a dot in the middle', '99152x', AbortSignal.timeout(5_000), turnOpts('chat'))))
       .toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'ambiguous' });
 
+    const analysisReq = makeRequest();
     nextAnswers = (body) => jsonResponse({
       addressed: { type: 'noul', noul: 0.99 },
       intent: { type: 'choice', choice: 'action', confidence: 0.98 },
@@ -4332,7 +4494,57 @@ describe('the real Windows Chat turn for a web destination', () => {
       spoken_domain_separator: { type: 'choice', choice: findSep(body, 'punkt') ?? 'none', confidence: 0.98 },
     });
     expect(await windowsTurn.run(desktopOrigin, () =>
-      runReflexTurn(makeRequest(), classifier, 'öffne example punkt org und fasse die Seite zusammen', '99153', AbortSignal.timeout(5_000), turnOpts('chat')))).toBeNull();
+      runReflexTurn(analysisReq, classifier, 'öffne example punkt org und fasse die Seite zusammen', '99153', AbortSignal.timeout(5_000), turnOpts('chat')))).toBeNull();
+    expect(analysisReq.log.info).toHaveBeenCalledWith(
+      expect.objectContaining({ addressed: true, intent: 'action', executed: false, reason: 'partial_request' }),
+      'reflex.decision',
+    );
+    expect(analysisReq.log.warn).not.toHaveBeenCalled();
     expect(panelCalls).toHaveLength(callsBeforeRejects);
+
+    // 7. Real `startWindowsVoiceFastPath` end-to-end coverage: spoken open, conflicting literal rejection, and legitimate negative.
+    nextAnswers = (body) => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: spokenWebChoices.newTab, confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      spoken_domain_start: { type: 'choice', choice: 'tok_1', confidence: 0.98 },
+      spoken_domain_end: { type: 'choice', choice: 'tok_5', confidence: 0.98 },
+      spoken_domain_separator: { type: 'choice', choice: findSep(body, 'dot') ?? 'none', confidence: 0.98 },
+    });
+    const voiceOpen = await startWindowsVoiceFastPath(
+      makeRequest(false, '/voice/relay'),
+      classifier,
+      'open D R dot D K i ny fane',
+      '99160',
+      desktopOrigin,
+      AbortSignal.timeout(5_000),
+    );
+    expect(voiceOpen).toMatchObject({ reply: 'Opened dr.dk in a new tab.', terminalStatus: 'completed' });
+    expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://dr.dk/', url: 'https://dr.dk/', newTab: true });
+
+    const voiceNegReq = makeRequest(false, '/voice/relay');
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'question', confidence: 0.98 },
+      target: { type: 'choice', choice: 'main_agent', confidence: 0.98 },
+      whole_request: { type: 'noul', noul: 0.05 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+    });
+    const voiceNeg = await startWindowsVoiceFastPath(
+      voiceNegReq,
+      classifier,
+      'What is that red dot on the screen?',
+      '99161',
+      desktopOrigin,
+      AbortSignal.timeout(5_000),
+    );
+    expect(voiceNeg).toEqual({});
+    expect(voiceNegReq.log.info).toHaveBeenCalledWith(
+      expect.objectContaining({ addressed: true, intent: 'question', executed: false, reason: 'not_action' }),
+      'reflex.decision',
+    );
+    expect(voiceNegReq.log.warn).not.toHaveBeenCalled();
   });
 });

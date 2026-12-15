@@ -1129,7 +1129,7 @@ describe('GPT-Live authoritative client events', () => {
       relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
         device: { kind: 'desktop' }, windows: [{ viewId: first, title: 'Forecast' }, { viewId: second, title: 'Docs' }],
         contextPanelOpen: true,
-        controlContext: { revision: 'r-1', surface: 'tasks', targets: [{ ref: 'p1', label: 'Go to Proactive page in Jarvis', actions: ['select'] }] },
+        controlContext: { revision: 'r-1', surface: 'tasks', targets: [{ ref: 'p1', label: 'Go to Proactive page in Jarvis', actions: ['select'] }], recent: [] },
       }, lease);
       // A later, foreign Windows app of the same owner: the call never moves to it.
       const foreign = relay.broker.connect(relay.owner, () => true, false, crypto.randomUUID());
@@ -1556,7 +1556,6 @@ describe('GPT-Live authoritative client events', () => {
           tools: [{
             name: 'browser_do',
             description: 'Browser automation stub',
-            effect: 'external',
             reflexSafe: true,
             inputSchema: {
               type: 'object',
