@@ -186,20 +186,67 @@ export class AzureUsageError extends Error {
   }
 }
 
-/**
- * How long Azure asked us to wait, in seconds: Cost Management names its limits per QPU, entity, tenant or client,
- * other Azure APIs use `Retry-After`. Only a plain number is read.
- */
-export function azureRetryAfterMs(response: Response): number | undefined {
-  for (const name of [
-    'x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after', 'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after',
-    'x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after', 'x-ms-ratelimit-microsoft.costmanagement-client-retry-after',
-    'retry-after',
-  ]) {
-    const value = response.headers.get(name)?.trim();
-    if (value && /^\d+(\.\d+)?$/u.test(value)) return Math.ceil(Number(value) * 1000);
+const maxRetryAfterMs = 24 * 60 * 60_000;
+
+const costManagementSharedRetryHeaders = [
+  'x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after',
+  'x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after',
+  'x-ms-ratelimit-microsoft.costmanagement-client-retry-after',
+  'x-ms-ratelimit-microsoft.consumption-retry-after',
+] as const;
+
+const costManagementRetryHeaders = [
+  ...costManagementSharedRetryHeaders,
+  'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after',
+  'retry-after',
+] as const;
+
+function parseRetryAfterHeader(name: string, raw: string | null, now: number): number | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  if (/^\d+(\.\d+)?$/u.test(value)) {
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds)) return maxRetryAfterMs;
+    return Math.min(maxRetryAfterMs, Math.max(0, Math.ceil(seconds * 1000)));
+  }
+  if (name === 'retry-after' && Number.isFinite(now)) {
+    const date = Date.parse(value);
+    if (Number.isFinite(date)) {
+      return Math.min(maxRetryAfterMs, Math.max(0, Math.ceil(date - now)));
+    }
   }
   return undefined;
+}
+
+/**
+ * How long Azure asked us to wait, in milliseconds: Cost Management names its limits per QPU, entity, tenant, client or
+ * consumption quota, and other Azure APIs use `Retry-After` (delta seconds or HTTP-date). Returns the longest bounded wait.
+ */
+export function azureRetryAfterMs(response: Response, now = Date.now()): number | undefined {
+  let max: number | undefined;
+  for (const name of costManagementRetryHeaders) {
+    const ms = parseRetryAfterHeader(name, response.headers.get(name), now);
+    if (ms !== undefined && (max === undefined || ms > max)) max = ms;
+  }
+  return max;
+}
+
+/**
+ * Whether a throttled Cost Management response reflects a shared quota (QPU, tenant, client, consumption or generic
+ * `Retry-After`) or a single entity scope (`x-ms-ratelimit-microsoft.costmanagement-entity-retry-after` only).
+ */
+export function azureRetryScope(response: Response, now = Date.now()): 'shared' | 'entity' {
+  for (const name of costManagementSharedRetryHeaders) {
+    if (parseRetryAfterHeader(name, response.headers.get(name), now) !== undefined) return 'shared';
+  }
+  if (parseRetryAfterHeader(
+    'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after',
+    response.headers.get('x-ms-ratelimit-microsoft.costmanagement-entity-retry-after'),
+    now,
+  ) !== undefined) {
+    return 'entity';
+  }
+  return 'shared';
 }
 
 async function refuseUnreadable(response: Response, forbidden: string, missing: string, step: 'budget_read' | 'cost_query') {
@@ -207,7 +254,7 @@ async function refuseUnreadable(response: Response, forbidden: string, missing: 
   await response.body?.cancel().catch(() => undefined);
   if (response.status === 401 || response.status === 403) throw new UsageNotConnected(forbidden);
   if (response.status === 404) throw new UsageNotConnected(missing);
-  const wait = response.status === 429 ? azureRetryAfterMs(response) : undefined;
+  const wait = response.status === 429 || response.status === 503 ? azureRetryAfterMs(response) : undefined;
   throw new AzureUsageError(step, { statusCode: response.status, ...(wait === undefined ? {} : { retryAfterMs: wait }) });
 }
 

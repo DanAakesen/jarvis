@@ -364,6 +364,20 @@ export function createBrain(options: BrainOptions) {
   }
 
   type Prepared = Awaited<ReturnType<typeof prepareContext>>;
+  const wakeEventTextsOf = (events: readonly QueuedEvent[]): string[] => {
+    const texts: string[] = [];
+    for (const event of events.slice(0, MAX_WAKE_EVENTS)) {
+      const parts = [
+        event.summary,
+        typeof event.detail.subject === 'string' ? event.detail.subject : '',
+        typeof event.detail.title === 'string' ? event.detail.title : '',
+        typeof event.detail.from === 'string' ? event.detail.from : '',
+        typeof event.detail.snippet === 'string' ? event.detail.snippet : '',
+      ].filter((part) => part && !hasCredentialMarker(part));
+      if (parts.length > 0) texts.push(parts.join(' ').slice(0, 400));
+    }
+    return texts;
+  };
   async function wakeSources(settings: Settings, current: Date, signal: AbortSignal, prepared: Prepared,
     events: readonly QueuedEvent[], recordPriority?: (evidence: PiProactiveEvidence) => void, mailSince?: Date) {
     const same = events.length === prepared.ids.length && events.every(event => prepared.ids.includes(event.id));
@@ -371,8 +385,10 @@ export function createBrain(options: BrainOptions) {
     const sections = [...prepared.sections, ...(same ? prepared.related : await relatedContext(events, settings, signal))];
     if (!options.readWakeSources) return [...sections, ...await told];
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+    const wakeEventTexts = wakeEventTextsOf(events);
     try {
       return [...sections, ...await options.readWakeSources({ settings, now: current, signal: timeout, admittedWake: true,
+        ...(wakeEventTexts.length ? { wakeEventTexts } : {}),
         ...(mailSince ? { mailSince } : {}) }, recordPriority), ...await told];
     }
     catch { return [...sections, 'Additional source context unavailable for this turn.', ...await told]; }

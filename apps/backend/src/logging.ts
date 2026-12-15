@@ -671,7 +671,32 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     return fields;
   }
   if (input.msg === 'proactive.billing') {
-    return input.reason === 'daily_cost_retry' ? { reason: input.reason } : {};
+    const reasons = new Set([
+      'daily_cost_retry', 'daily_cost_fallback', 'daily_cost_recovered',
+      'daily_cost_exhausted', 'daily_cost_delivery', 'daily_cost_receipts',
+    ]);
+    const scopes = new Set(['subscription', 'group', 'token', 'delivery', 'receipts']);
+    const failures = new Set<string>([...azureUsageFailures, 'delivery', 'receipts']);
+    const kinds = new Set(['http', 'auth', 'transport', 'protocol', 'timeout', 'internal']);
+    const fields: Record<string, unknown> = {};
+    if (typeof input.reason === 'string' && reasons.has(input.reason)) fields.reason = input.reason;
+    if (typeof input.scope === 'string' && scopes.has(input.scope)) fields.scope = input.scope;
+    if (typeof input.failure === 'string' && failures.has(input.failure)) fields.failure = input.failure;
+    if (typeof input.kind === 'string' && kinds.has(input.kind)) fields.kind = input.kind;
+    if (input.retryScope === 'shared' || input.retryScope === 'entity') fields.retryScope = input.retryScope;
+    if (typeof input.statusCode === 'number' && Number.isInteger(input.statusCode) &&
+        input.statusCode >= 100 && input.statusCode <= 599) fields.statusCode = input.statusCode;
+    if (typeof input.attempt === 'number' && Number.isInteger(input.attempt) &&
+        input.attempt >= 1 && input.attempt <= 100) fields.attempt = input.attempt;
+    if (typeof input.unsettled === 'number' && Number.isInteger(input.unsettled) &&
+        input.unsettled >= 0 && input.unsettled <= 2) fields.unsettled = input.unsettled;
+    for (const key of ['retryAfterMs', 'delayMs']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 86_400_000) {
+        fields[key] = value;
+      }
+    }
+    return fields;
   }
   if (input.msg === 'proactive.tibo_stream') {
     if (typeof input.state !== 'string' || !streamStates.has(input.state)) return {};

@@ -602,8 +602,6 @@ return {
       if (request.body.visualContext !== undefined && !visualContext) {
         return reply.code(400).send({ error: 'Invalid visual context' });
       }
-      // Resolve the server-owned selection before accepting a message. No notification prose is stored as a turn.
-      await app.proactiveConversationContext?.read(request.principal!.objectId);
       const attachmentIds = request.body.attachmentIds ?? [];
       if (attachmentIds.length > 0 && !app.conversationAttachments) {
         return reply.code(503).send({ error: 'Conversation attachments are unavailable.' });
@@ -855,8 +853,33 @@ ${fastPathNote}` : earlierAnswer;
               }
             });
             try {
-              const proactiveContext = session.runtimeTest ? undefined
-                : await app.proactiveConversationContext?.read(request.principal!.objectId);
+              let proactiveContext: string | undefined;
+              if (!session.runtimeTest && app.proactiveConversationContext) {
+                const readPromise = app.proactiveConversationContext.read(request.principal!.objectId);
+                try {
+                  if (signal.aborted) {
+                    void readPromise.catch(() => {});
+                    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+                  }
+                  proactiveContext = await new Promise<string | undefined>((resolve, reject) => {
+                    const onAbort = () => {
+                      void readPromise.catch(() => {});
+                      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+                    };
+                    signal.addEventListener('abort', onAbort, { once: true });
+                    readPromise.then(
+                      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+                      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+                    );
+                  });
+                } catch (error) {
+                  if (signal.aborted) throw error;
+                  request.log.warn(
+                    { failure: error instanceof Error ? error.name : 'unknown' },
+                    'conversation.proactive_context_unavailable',
+                  );
+                }
+              }
               if (origin && piRequested) {
                 bindWindowsTurn(turnMessageId, origin);
                 windowsMessages.add(turnMessageId);

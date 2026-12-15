@@ -47,7 +47,7 @@ const morningCheckInInstructions = [
 ].join(' ');
 
 /** An event wake stays on its events; the 07:00 and 18:00 looks do the general review. Every character is paid for on every round. */
-export const eventWakeScope = 'This is an event wake: apply the routine to these events and their records. Connect each change to its mail thread, calendar entry or task. Give [DUE NOW] watches a full look. Run independent lookups together. The server records your closing statement. Keep a pi_note only for what a later wake must pick up.';
+export const eventWakeScope = 'Event wake: apply the routine to these events and records. Connect each change to its thread, calendar entry or open task (name matching tasks, say why it matters, separate covered parts from anomalies, ask one focused question). Give [DUE NOW] watches a full look. Run lookups together. Keep pi_note only for later wakes.';
 
 /**
  * Follows the wake's calendar of the coming days whenever it has entries or the mail may add one, in every wake kind (#2269):
@@ -73,7 +73,7 @@ export const actionRule = 'Act yourself, never twice. Mail confirming Dan’s ow
  * every wake. A scheduled look gets its own wording with the mail it lists (`readMailSinceLook`), and a quiet mail is not lost: its
  * event settles quiet and the next scheduled look lists it.
  */
-export const quietMailRule = 'Mail rule: message Dan about a mail only when this wake changed something for it (the server sends that line), or it needs his decision or action that no open task or calendar entry covers, or you are unsure whether to act: one short line, what is needed and by when, with needs set, unless Already told has it. Anything else (an offer, newsletter, receipt, shipping notice, someone else’s booking, a notice that needs nothing, a mail whose only news is that it arrived) gets no message; give the reason in your closing statement (quiet: offer). The next scheduled look lists it.';
+export const quietMailRule = 'Mail rule: message Dan only when this wake acted on a mail (server sends that line), it needs his decision, action or confirmation on a commitment, matching open task or anomaly (name the task, why it matters, covered vs anomaly, one question), or you are unsure: one short line, what is needed and by when, with needs set, unless Already told has it. Redundant routine noise already covered with nothing new (offer, newsletter, receipt, shipping, others’ booking, arrival-only notice) stays quiet; log why (quiet: offer). The next scheduled look lists it.';
 
 /** Printed next to a work-calendar decline event only, so ordinary wakes stay unchanged. */
 export const workDeclinedRule = 'Work calendar declined this personal entry: tell Dan which entry clashes with work and offer to move it; never move it yourself.';

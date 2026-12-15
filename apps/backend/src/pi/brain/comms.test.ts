@@ -143,6 +143,40 @@ describe('the brain\'s chat message', () => {
     expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY + 1);
   });
 
+  it('deduplicates an azure-cost fallback and allows one subsequent recovery report independently of the push cap', async () => {
+    const { comms, conversations, pushes } = setup();
+    const { createMemoryPiStore } = await import('../store.js');
+    const evidence = [{
+      source: 'azure-cost', ref: 'group', identity: '2026-11', label: 'DKK 38.00',
+      observedAt: '2026-11-16T08:00:00.000Z', verifiedAt: '2026-11-16T08:00:00.000Z',
+      origin: 'event' as const, materialHash: 'ok',
+    }];
+    for (let n = 0; n < MAX_BRAIN_MESSAGES_PER_DAY; n++) await comms.send({ text: 'News ' + n }, run(), signal);
+    const fallbackFirst = await comms.send({ text: 'Azure costs · November so far (partial)', evidence }, run('azure-cost:2026-11-16:fallback'), signal);
+    const fallbackReplay = await comms.send({ text: 'Azure costs · November so far (partial) replay', evidence }, run('azure-cost:2026-11-16:fallback'), signal);
+    const recoveryFirst = await comms.send({ text: 'Azure costs · November so far (updated)', evidence }, run('azure-cost:2026-11-16'), signal);
+    const recoveryReplay = await comms.send({ text: 'Azure costs · November so far (updated) replay', evidence }, run('azure-cost:2026-11-16'), signal);
+    expect(fallbackFirst.delivery).not.toBe('existing');
+    expect(fallbackReplay.delivery).toBe('existing');
+    expect(recoveryFirst.delivery).not.toBe('existing');
+    expect(recoveryReplay.delivery).toBe('existing');
+    expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY + 2);
+    expect(conversations.messages.slice(-2).map((entry) => entry.text)).toEqual([
+      'Azure costs · November so far (partial)',
+      'Azure costs · November so far (updated)',
+    ]);
+    const piStore = createMemoryPiStore();
+    await piStore.recordMessage({
+      ownerObjectId: 'dan', runId: 'azure-cost:2026-11-16:fallback', textHash: 'h1', evidence,
+    }, new Date('2026-11-16T11:00:00Z'), signal);
+    await piStore.recordMessage({
+      ownerObjectId: 'dan', runId: 'azure-cost:2026-11-16', textHash: 'h2', evidence,
+    }, new Date('2026-11-16T12:00:00Z'), signal);
+    const receipts = await piStore.recentAzureCostReceipts('dan', new Date('2026-11-01T00:00:00Z'), signal);
+    expect(receipts.map((entry) => entry.runId)).toEqual(['azure-cost:2026-11-16', 'azure-cost:2026-11-16:fallback']);
+    expect(receipts[0]?.evidence).toEqual(evidence);
+  });
+
   it('stores owner-requested X events once per post independently of spontaneous messages', async () => {
     const { comms, pushes } = setup();
     await comms.send({ text: 'First reset.' }, run('tibo-reset:123'), signal);

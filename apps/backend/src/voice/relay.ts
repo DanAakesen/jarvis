@@ -12,7 +12,9 @@ import { createVoiceDiagnostics, VOICE_STARTUP_CLOSE_CODE } from './diagnostics.
 import { createVoiceCredentialCache } from './credential-cache.js';
 import { createSessionLimits, SESSION_LIMIT_CHECK_MS, type SessionEndReason } from './session-limits.js';
 import { createVoiceStatusAnnouncer } from './status-updates.js';
+import { createVoiceStartupGreeting } from './startup-greeting.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
+import type { OwnerGreetingContinuity } from '../pi/greeting-continuity.js';
 import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer } from '../core/reflex.js';
 import {
   commentaryParts, dataSize, FOUNDRY_VOICE_SCOPE, GPT_LIVE_DEPLOYMENT, isCompatibleLiveSessionFormat,
@@ -62,6 +64,8 @@ interface InputGroup {
 interface OutputGroup {
   readonly id: string;
   delegationId: string | null;
+  readonly commentarySource: 'greeting' | 'status' | null;
+  readonly isOpeningOutput: boolean;
   text: string;
   readonly startedAt: number;
   lastDeltaAt: number;
@@ -81,6 +85,8 @@ export interface VoiceRelayOptions {
   readonly connect?: VoiceConnectionFactory;
   readonly vision?: VoiceFrameCaptioner;
   readonly visionWatch?: Pick<VisionWatchService, 'registerVoice'>;
+  readonly greetingContinuity?: OwnerGreetingContinuity;
+  readonly startupGreetingEnabled?: boolean;
   readonly drainTimeoutMs?: number;
   readonly clock?: VoiceRelayClock;
 }
@@ -179,6 +185,8 @@ function registerVoiceRoute(
   visionWatch?: VoiceRelayOptions['visionWatch'],
   drainTimeoutMs = CLEAN_END_TIMEOUT_MS,
   clock: VoiceRelayClock = realClock,
+  greetingContinuity?: VoiceRelayOptions['greetingContinuity'],
+  startupGreetingEnabled = false,
 ): void {
   app.get('/voice', { websocket: true }, (browser, request) => {
     const controller = new AbortController();
@@ -252,6 +260,9 @@ function registerVoiceRoute(
     let pendingDelegation: AbortController | undefined;
     let pendingDelegationGroup: InputGroup | undefined;
     let lastCommentaryDelegation: string | null = null;
+    let pendingCommentarySource: 'greeting' | 'status' | null = null;
+    let pendingCommentaryTimer: ReturnType<typeof setTimeout> | undefined;
+    let openedOutputGroups = 0;
     let inputWaitTimer: ReturnType<typeof setTimeout> | undefined;
     let waitingForDirectReply = false;
     const clearInputWait = () => {
@@ -425,7 +436,21 @@ function registerVoiceRoute(
         });
       }
       // Completion describes the audio stream, not whether Chat history has been written.
+      if (group.delegationId === null) {
+        const renderedGreeting = group.commentarySource === 'greeting' && sessionId && group.text.trim()
+          ? startupGreeting.onRenderedSpeech(sessionId, group.text, terminal)
+          : false;
+        if (group.commentarySource === 'greeting' && !renderedGreeting) {
+          startupGreeting.cancel();
+        }
+        if (!renderedGreeting && sessionId && group.text.trim()) {
+          greetingContinuity?.recordDirectVoiceSpeech(sessionId, group.text, {
+            isGreeting: group.commentarySource !== 'status' && group.isOpeningOutput && !group.answers,
+          });
+        }
+      }
       void persistOutput(group);
+      if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
     };
 
     const persistOutput = (group: OutputGroup): Promise<void> => {
@@ -479,13 +504,26 @@ function registerVoiceRoute(
       }
     };
 
+    const clearPendingCommentaryWait = () => {
+      clock.clearTimeout(pendingCommentaryTimer);
+      pendingCommentaryTimer = undefined;
+    };
+
     const ensureOutputGroup = (delegationId = lastCommentaryDelegation) => {
+      startupGreeting.cancelPendingSend();
       if (activeOutput && !activeOutput.completed) return activeOutput;
       clearInputWait();
+      clearPendingCommentaryWait();
+      const commentarySource = delegationId === null ? pendingCommentarySource : null;
+      pendingCommentarySource = null;
+      const isOpeningOutput = openedOutputGroups === 0;
+      openedOutputGroups += 1;
       const owner = currentInput ?? pendingDelegationGroup;
       const group: OutputGroup = {
         id: `voice_${randomUUID().replaceAll('-', '')}`,
         delegationId,
+        commentarySource,
+        isOpeningOutput,
         text: '',
         startedAt: clock.now(),
         lastDeltaAt: clock.now(),
@@ -513,17 +551,34 @@ function registerVoiceRoute(
       commentaryAudioTimer = undefined;
     };
 
-    const sendCommentary = (text: string, delegationId: string | null) => {
-      if (!providerReady || controller.signal.aborted || !termination.isActive) return;
+    const armPendingCommentaryWait = (source: 'greeting' | 'status') => {
+      clearPendingCommentaryWait();
+      pendingCommentarySource = source;
+      pendingCommentaryTimer = clock.setTimeout(() => {
+        pendingCommentaryTimer = undefined;
+        if (pendingCommentarySource !== source) return;
+        pendingCommentarySource = null;
+        if (source === 'greeting') startupGreeting.cancel();
+        if (termination.isActive && !controller.signal.aborted) statusAnnouncer?.flush();
+      }, VOICE_REPLY_WAIT_MS);
+      pendingCommentaryTimer.unref();
+    };
+
+    const sendCommentary = (text: string, delegationId: string | null): boolean => {
+      if (!providerReady || controller.signal.aborted || !termination.isActive) return false;
       const parts = commentaryParts(text);
-      if (parts.length === 0) return;
+      if (parts.length === 0) return false;
+      if (delegationId !== null) {
+        clearPendingCommentaryWait();
+        pendingCommentarySource = null;
+      }
       lastCommentaryDelegation = delegationId;
       for (const content of parts) {
         if (!sendUpstream({
           type: 'session.commentary.append',
           delegation_id: delegationId,
           content,
-        })) return;
+        })) return false;
       }
       if (delegationId !== null) {
         // PI has handed off its words, but GPT-Live hasn't started voicing them yet.
@@ -535,7 +590,24 @@ function registerVoiceRoute(
         commentaryAudioTimer.unref();
         refreshActivity('commentary_sent');
       }
+      return true;
     };
+
+    const startupGreeting = createVoiceStartupGreeting({
+      enabled: startupGreetingEnabled,
+      continuity: greetingContinuity,
+      language,
+      carPlay: () => carPlay,
+      signal: controller.signal,
+      canSpeak: () => providerReady && !piBusy && !activeOutput && pendingCommentarySource === null &&
+        !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive,
+      speak: (text) => {
+        if (!sendCommentary(text, null)) return false;
+        armPendingCommentaryWait('greeting');
+        return true;
+      },
+      log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
+    });
 
     const finishRunningTools = () => {
       for (const toolCallId of [...runningTools]) {
@@ -592,6 +664,8 @@ function registerVoiceRoute(
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
       pendingDelegation?.abort();
       piTurns.cancel();
+      clearPendingCommentaryWait();
+      startupGreeting.cancelPendingSend();
       statusAnnouncer?.close();
       handleTerminationEffect(termination.apply({
         type: 'end-requested',
@@ -602,7 +676,11 @@ function registerVoiceRoute(
     };
 
     const newInputGroup = (): InputGroup => {
+      startupGreeting.cancelPendingSend();
+      clearPendingCommentaryWait();
       if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
+      pendingCommentarySource = null;
+      startupGreeting.onOwnerInput();
       lastCommentaryDelegation = null;
       if (seenDelegations.size >= MAX_TRANSCRIPTS_PER_SESSION) {
         closeSession(1008, 'Too many voice turns');
@@ -999,7 +1077,12 @@ ${fastPath.note}` : earlierAnswer }
             (text) => statusAnnouncer?.announce(text) ?? false,
           );
         }
-        statusAnnouncer?.flush();
+        const flushedStatus = statusAnnouncer?.flush() ?? false;
+        if (flushedStatus || statusAnnouncer?.hasPending()) {
+          startupGreeting.cancel();
+        } else {
+          startupGreeting.onSessionStarted(sessionId);
+        }
         piTurns.warm();
         return;
       }
@@ -1118,10 +1201,12 @@ ${fastPath.note}` : earlierAnswer }
       clearTimeout(endTimer);
       endTimer = undefined;
       clearCommentaryAudioWait();
+      clearPendingCommentaryWait();
       pendingDelegation?.abort();
       piTurns.cancel();
       // Every tool the app saw start is finished before the session's last word, so its orb never stays acting.
       finishRunningTools();
+      startupGreeting.cancelPendingSend();
       statusAnnouncer?.close();
       iphoneVision?.close();
       unregisterVisionVoice?.();
@@ -1129,6 +1214,8 @@ ${fastPath.note}` : earlierAnswer }
       if (activeOutput) {
         finishOutputGroup(activeOutput, effect.allowWallClockFallback ? 'completed' : 'cancelled');
       }
+      pendingCommentarySource = null;
+      startupGreeting.cancel();
       controller.abort();
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
       unregisterSessionConnection();
@@ -1224,8 +1311,12 @@ ${fastPath.note}` : earlierAnswer }
       taskEvents: app.eventHub,
       nowEvents: app.nowEventHub,
       canSpeak: () => providerReady && termination.isActive && !piBusy && !activeOutput &&
+        pendingCommentarySource === null &&
         browser.readyState === WebSocket.OPEN && upstream?.readyState === WebSocket.OPEN,
-      speak: (text) => sendCommentary(text, null),
+      speak: (text) => {
+        startupGreeting.cancel();
+        if (sendCommentary(text, null)) armPendingCommentaryWait('status');
+      },
     });
 
     const limitTimer = setInterval(() => {
@@ -1465,6 +1556,8 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         options.visionWatch,
         options.drainTimeoutMs,
         options.clock,
+        options.greetingContinuity,
+        options.startupGreetingEnabled === true,
       );
     },
   };

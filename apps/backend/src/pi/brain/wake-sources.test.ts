@@ -280,4 +280,64 @@ describe('sources on an admitted review', () => {
     await readWakeSources([], ctx, undefined, undefined, google());
     expect(asked).toEqual([]);
   });
+
+  it('surfaces bounded matching open tasks beyond the 6-item sample from the same todos read and records todos evidence (#2584)', async () => {
+    const ctx: SourceContext = {
+      ...context(),
+      wakeEventTexts: ['Municipal parking permit invoice arrived for North Harbor zone'],
+    };
+    const read = vi.fn(async () => ({
+      source: 'todos' as const,
+      state: 'ok' as const,
+      reason: null,
+      observedAt: ctx.now.toISOString(),
+      facts: [
+        ...Array.from({ length: 7 }, (_, i) => ({
+          ref: `todo:sample-${i}`,
+          kind: 'todo' as const,
+          label: `Routine task ${i}`,
+          text: `Routine household errand ${i}`,
+          observedAt: ctx.now.toISOString(),
+        })),
+        {
+          ref: 'todo:match-permit',
+          identity: 'task:permit',
+          kind: 'todo' as const,
+          label: 'Renew municipal parking permit',
+          text: 'Renew municipal parking permit before Friday',
+          dueAt: '2026-12-04T00:00:00.000Z',
+          observedAt: ctx.now.toISOString(),
+        },
+        {
+          ref: 'todo:match-harbor',
+          kind: 'todo' as const,
+          label: 'Check North Harbor locker key',
+          text: 'Return North Harbor locker key',
+          observedAt: ctx.now.toISOString(),
+        },
+        {
+          ref: 'todo:secret-permit',
+          kind: 'todo' as const,
+          label: 'Permit secret',
+          text: 'Parking permit password=secret-token',
+          observedAt: ctx.now.toISOString(),
+        },
+      ],
+    }));
+    const recorded: unknown[] = [];
+    const sections = await readWakeSources([{ id: 'todos', label: 'Todo list', read }], ctx, undefined, (ev) => recorded.push(ev));
+    const joined = sections.join('\n');
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(joined).toContain('Relevant open Vault tasks beyond sample for current events');
+    expect(joined).toContain('Renew municipal parking permit before Friday');
+    expect(joined).toContain('Return North Harbor locker key');
+    expect(joined).not.toContain('Routine household errand 6');
+    expect(joined).not.toContain('secret-token');
+    expect(recorded).toContainEqual(expect.objectContaining({
+      source: 'todos',
+      ref: 'todo:match-permit',
+      identity: 'task:permit',
+      origin: 'direct',
+    }));
+  });
 });

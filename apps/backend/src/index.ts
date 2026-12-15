@@ -86,6 +86,7 @@ import { TaskDispatcher } from './factory/dispatcher.js';
 import { runCodexRenewalOnce, startHealthCodexRenewalJob } from './credentials/codex-renewal.js';
 import { startHealthCopilotStatusJob } from './credentials/copilot-status.js';
 import { createNowFeedStore } from './database/now-feed-store.js';
+import { createOwnerGreetingContinuity } from './pi/greeting-continuity.js';
 import { createGitHubAppRepositoryCatalog, createGitHubAppTokenIssuer } from './github-app.js';
 import { createRepoAdminRepositoryCreator } from './credentials/repo-admin.js';
 import { createWebhookDeliveryStore } from './database/webhook-delivery-store.js';
@@ -671,6 +672,15 @@ try {
   const piActivations = piSituationService
     ? createPiActivationService({ registry: piRegistry, situation: piSituationService })
     : undefined;
+  const ownerGreetingContinuity = piSituationService || conversationStore || nowFeedStore
+    ? createOwnerGreetingContinuity({
+      timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
+      ...(piSituationService ? { situation: piSituationService } : {}),
+      ...(nowFeedStore ? { nowFeed: nowFeedStore } : {}),
+      ...(vaultPiContext ? { vaultPriorities: (signal) => vaultPiContext.read(signal, { curatedMap: false }) } : {}),
+      ...(conversationStore ? { conversationStore } : {}),
+    })
+    : undefined;
   const piEnvironment = buildPiEnvironment(process.env);
   const piRecall = memoryStore && settingsStore
     ? async (text: string, signal: AbortSignal, includeRecentTurns = true) => {
@@ -704,6 +714,7 @@ try {
       ),
       ...(piRecall ? { memoryContext: piRecall } : {}),
       ...(vaultPiContext ? { vaultContext: vaultPiContext.read } : {}),
+      ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
       recordUsage: usageStore?.recordFoundryUsage
         ? (usage) => usageStore.recordFoundryUsage!({ role: 'chat', ...usage }) : undefined,
       log: (event, fields) => logger.info({ msg: event, ...fields }, event),
@@ -1287,6 +1298,8 @@ try {
     ? createVoiceRelayModule({
       ...(voiceVision ? { vision: voiceVision } : {}),
       ...(visionWatch ? { visionWatch } : {}),
+      ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
+      startupGreetingEnabled: config.voiceStartupGreetingEnabled,
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('Voice identity unavailable');
@@ -2197,13 +2210,18 @@ try {
     const report = createDailyCostReport({
       subscription: billingSubscription, group: billingGroup,
       token: async signal => (await credential.getToken('https://management.azure.com/.default', { abortSignal: signal })).token,
-      deliver: async (day, report, signal) => {
+      deliver: async (_day, report, signal) => {
         await chatDelivery.send({
           text: report.text, notificationTitle: 'Azure costs',
+          evidence: report.evidence,
           notificationEvidence: { subscriptionSummary: report.subscriptionSummary },
-        }, { runId: 'azure-cost:' + day, sent: [], wrote: [], looked: [] }, signal);
+        }, { runId: report.runId, sent: [], wrote: [], looked: [] }, signal);
       },
-      warn: () => logger.warn({ reason: 'daily_cost_retry' }, 'proactive.billing'),
+      ...(piStore ? {
+        readReceipts: (since, signal) => piStore.recentAzureCostReceipts(config.auth.ownerObjectId, since, signal),
+      } : {}),
+      warn: (event) => logger.warn(event, 'proactive.billing'),
+      info: (event) => logger.info(event, 'proactive.billing'),
     });
     app.addHook('onReady', async () => { report.start(); });
     app.addHook('onClose', async () => { await report.stop(); });

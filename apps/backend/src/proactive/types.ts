@@ -101,6 +101,8 @@ export interface SourceContext {
   admittedWake?: boolean;
   /** A scheduled look: where its list of the mail that arrived since the previous look starts (#2412). */
   mailSince?: Date;
+  /** Bounded untrusted summaries/snippets from the current wake's incoming events for matching relevant open tasks. */
+  wakeEventTexts?: readonly string[];
   calendarFacts?: readonly SourceFact[];
   now: Date;
   signal: AbortSignal;

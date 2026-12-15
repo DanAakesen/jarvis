@@ -705,6 +705,75 @@ describe('PI MCP server', () => {
     expect(blocked.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('disabled') } });
   });
 
+  it('routes vault_search kind "tasks" through the todos source switch rather than notes (#2584)', async () => {
+    const vaultSearch: JarvisTool = {
+      name: 'vault_search',
+      description: 'Search Vault notes or open tasks.',
+      inputSchema: {
+        type: 'object',
+        properties: { kind: { type: 'string' }, state: { type: 'string' }, query: { type: 'string' } },
+        additionalProperties: false,
+      },
+      execution: { defaultEffect: 'read' },
+      execute: async () => ({ items: [{ path: 'Personal/Tasks.md', line: 5, text: 'Book dentist checkup', version: 'v1', done: false }] }),
+    };
+    const makeSituation = (disabledSources: string[]) => ({
+      async read() {
+        return {
+          state: null, revision: 0, hash: null, policyRevision: 'a'.repeat(64),
+          staleSources: [], missingSources: [], disabledSources, freshSources: [],
+          asOf: null, updatedAt: null, lastActivation: null,
+        };
+      },
+    } as PiSituationService);
+
+    // Notes disabled, todos enabled -> vault_search(kind: "tasks") is allowed, note search is refused.
+    const allowedSetup = setup([], { tools: [vaultSearch], situation: makeSituation(['notes']) });
+    const allowGrant = allowedSetup.registry.open({
+      ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '',
+      brain: { runId: '00000000-0000-4000-8000-000000000010', sent: [], wrote: [], looked: [] },
+      signal: live(),
+      activation: {
+        id: '00000000-0000-4000-8000-000000000010', type: 'event', source: 'timer', slotKey: null,
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0,
+        disabledSources: ['notes'],
+      },
+    });
+    allowGrant.discovered.add('vault_search');
+    const taskAllowed = await allowedSetup.tool('call_tool', {
+      turn: allowGrant.turn,
+      name: 'vault_search',
+      arguments: { kind: 'tasks', state: 'open', query: 'dentist' },
+    });
+    expect(taskAllowed.body).toMatchObject({ outcome: 'ok' });
+    const noteBlocked = await allowedSetup.tool('call_tool', {
+      turn: allowGrant.turn,
+      name: 'vault_search',
+      arguments: { kind: 'notes', query: 'dentist' },
+    });
+    expect(noteBlocked.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('disabled') } });
+
+    // Todos disabled, notes enabled -> vault_search(kind: "tasks") is refused.
+    const deniedSetup = setup([], { tools: [vaultSearch], situation: makeSituation(['todos']) });
+    const denyGrant = deniedSetup.registry.open({
+      ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '',
+      brain: { runId: '00000000-0000-4000-8000-000000000011', sent: [], wrote: [], looked: [] },
+      signal: live(),
+      activation: {
+        id: '00000000-0000-4000-8000-000000000011', type: 'event', source: 'timer', slotKey: null,
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0,
+        disabledSources: ['todos'],
+      },
+    });
+    denyGrant.discovered.add('vault_search');
+    const taskBlocked = await deniedSetup.tool('call_tool', {
+      turn: denyGrant.turn,
+      name: 'vault_search',
+      arguments: { kind: 'tasks', state: 'open', query: 'dentist' },
+    });
+    expect(taskBlocked.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('disabled') } });
+  });
+
   it('discovers the interactive and background tools appropriate to each turn', async () => {
     // The tools are only listed in this test, never run: the stores behind them stay empty and any turn registry will do.
     const empty = {} as never;
