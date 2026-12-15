@@ -312,30 +312,19 @@ function createTestHarness(options?: {
       sentCommands.push(frame.command);
       if (ackMode === 'apply') {
         queueMicrotask(() => {
-          broker.acknowledge(
-            OWNER_ID,
-            sessionId,
-            frame.command.commandId,
-            true,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            CLIENT_ID,
-          );
+          // Installed apps/windows workspace-feed.mjs sendReceipt omits x-jarvis-windows-client.
+          broker.acknowledge(OWNER_ID, sessionId, frame.command.commandId, true);
         });
       } else if (ackMode === 'decline') {
         queueMicrotask(() => {
+          // Real refusal receipt: applied:false, outcome:'refused', safe synthetic reason, no client header.
           broker.acknowledge(
             OWNER_ID,
             sessionId,
             frame.command.commandId,
             false,
-            'Client refused the command.',
-            undefined,
-            undefined,
-            undefined,
-            CLIENT_ID,
+            'Synthetic raw refusal detail: widget-742 locked',
+            'refused',
           );
         });
       }
@@ -3455,12 +3444,12 @@ describe('windows-app-decision-adapter', () => {
           surface: 'notes',
           targets: [
             { ref: 'rail_tasks', label: 'Go to Tasks page', actions: ['select'] },
-            { ref: 'note_row_1', label: 'Daily note (selected)', actions: ['open', 'append'] },
+            { ref: 'note_row_1', label: 'Daily note (selected)', actions: ['open', 'append', 'grow'] },
             { ref: 'note_row_2', label: 'Quarterly roadmap', actions: ['open'] },
             { ref: 'toggle_quiet', label: 'Quiet hours', actions: ['enable', 'disable'], checked: false },
           ],
           recent: [
-            { ref: 'rec_chat', label: 'Budget review', actions: ['resume'] },
+            { ref: 'rec_chat', label: 'Budget review', actions: ['resume', 'grow'] },
           ],
           showData: [{ topic: 'steps', periods: ['today'] }],
         },
@@ -3494,7 +3483,8 @@ describe('windows-app-decision-adapter', () => {
         expect.objectContaining({ commandId: 'cmd-vis-open', operation: 'control', ref: 'note_row_2', action: 'open' }),
       ]);
 
-      // 3b. Recent resume item executes on Decision fast path, while v2 extended action against recent fails before dispatch.
+      // 3b. Recent resume executes on Decision fast path, while extended action advertised on recent
+      //     is stripped from provider state and a forged choice hits refused/mutation_requires_visible_target.
       const recentHarness = createTestHarness({ snapshot: mixedV2Snapshot });
       const recentPrepared = windowsTurn.run(recentHarness.origin, () =>
         prepareWindowsAppDecisionRequest(recentHarness.request, makeBaseDecisionRequest('Resume Budget review'), {
@@ -3503,6 +3493,22 @@ describe('windows-app-decision-adapter', () => {
       );
       expect(recentPrepared.status).toBe('eligible');
       if (recentPrepared.status !== 'eligible') return;
+
+      // Extended action 'grow' is selectable in the Decision request (offered by visible target note_row_1),
+      // yet stripped from the provider's recent state entry so only non-extended 'resume' is exposed there.
+      const controlActionQuestion = recentPrepared.request.questions.win_app_control_action;
+      expect(controlActionQuestion?.type).toBe('choice');
+      if (controlActionQuestion?.type === 'choice') {
+        expect(controlActionQuestion.criteria).toHaveProperty('grow');
+      }
+      const providerRecent = (
+        recentPrepared.request.state.windows_app as { recent?: Array<{ id: string; actions: string[] }> }
+      ).recent;
+      expect(providerRecent).toEqual([
+        expect.objectContaining({ id: 'r_0', actions: ['resume'] }),
+      ]);
+      expect(providerRecent?.[0]?.actions).not.toContain('grow');
+
       const resumeOutcome = await windowsTurn.run(recentHarness.origin, () =>
         executeWindowsAppDecisionOutcome(
           recentHarness.request,
@@ -3521,49 +3527,124 @@ describe('windows-app-decision-adapter', () => {
         expect.objectContaining({ commandId: 'cmd-rec-resume', operation: 'control', ref: 'rec_chat', action: 'resume' }),
       ]);
 
-      // Extended v2 action targeting recent entry (r_0) must fail closed before wire dispatch.
+      // Forged extended action ('grow', advertised on recent in the raw snapshot and selectable in the request)
+      // must specifically trip the visibility guard (refused / mutation_requires_visible_target) with zero extra dispatch and no PI.
       const badRecentOutcome = await windowsTurn.run(recentHarness.origin, () =>
         executeWindowsAppDecisionOutcome(
           recentHarness.request,
           recentPrepared,
           makeNativeDecisionResponse(recentPrepared.request, {
             win_app_route: choice('control', 0.98),
-            win_app_control_action: choice('enable', 0.97),
+            win_app_control_action: choice('grow', 0.97),
             win_app_control_target: choice('r_0', 0.97),
           }),
           new AbortController().signal,
-          { timeZone: OWNER_ZONE, createCommandId: () => 'cmd-rec-enable-blocked' },
+          { timeZone: OWNER_ZONE, createCommandId: () => 'cmd-rec-grow-blocked' },
         ),
       );
       expect(badRecentOutcome.kind).toBe('error');
       if (badRecentOutcome.kind === 'error') {
+        expect(badRecentOutcome.code).toBe('refused');
+        expect(badRecentOutcome.reason).toBe('mutation_requires_visible_target');
         expect(badRecentOutcome.dispatched).toBe(false);
         expect(badRecentOutcome.fallbackToPi).toBe(false);
       }
       expect(recentHarness.sentCommands).toHaveLength(1);
 
-      // 3c. Client df73dd0ae refusal ack (applied:false, outcome:'refused') yields terminal sent_refused with zero fallbackToPi.
+      // 3c. Real headerless client refusal ack (applied:false, outcome:'refused', safe synthetic reason, no client header)
+      //     yields terminal sent_refused with safe owner-facing messaging (no raw client text), no retry, and zero fallbackToPi.
       const refusalHarness = createTestHarness({ snapshot: mixedV2Snapshot });
       refusalHarness.setAutoAck('decline');
+      let refusalDecisionCalls = 0;
       const refusalRes = await windowsTurn.run(refusalHarness.origin, () =>
         runWindowsAppDecisionTurn(
           refusalHarness.request,
           makeBaseDecisionRequest('Turn on Quiet hours'),
-          async (req) =>
-            makeNativeDecisionResponse(req, {
+          async (req) => {
+            refusalDecisionCalls += 1;
+            return makeNativeDecisionResponse(req, {
               win_app_route: choice('control', 0.98),
               win_app_control_action: choice('enable', 0.98),
               win_app_control_target: choice('t_3', 0.98),
-            }),
+            });
+          },
           new AbortController().signal,
           { text: 'Turn on Quiet hours', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-df73-refused' },
         ),
       );
+      expect(refusalDecisionCalls).toBe(1);
+      expect(refusalHarness.sentCommands).toHaveLength(1);
       expect(refusalRes.outcome.kind).toBe('error');
       if (refusalRes.outcome.kind === 'error') {
         expect(refusalRes.outcome.code).toBe('refused');
+        expect(refusalRes.outcome.reason).toBe('client_refused');
         expect(refusalRes.outcome.dispatchState).toBe('sent_refused');
+        expect(refusalRes.outcome.dispatched).toBe(true);
+        expect(refusalRes.outcome.retryable).toBe(false);
         expect(refusalRes.outcome.fallbackToPi).toBe(false);
+        expect(refusalRes.outcome.message).not.toContain('widget-742');
+        expect(refusalRes.outcome.message).not.toContain('Synthetic raw refusal detail');
+      }
+
+      // Separate check: a supplied but mismatched x-jarvis-windows-client header is rejected as stale without settling,
+      // then the legitimate headerless refusal receipt settles cleanly with safe messaging and zero retry.
+      const mismatchHarness = createTestHarness({ snapshot: mixedV2Snapshot });
+      mismatchHarness.setAutoAck('none');
+      let mismatchDecisionCalls = 0;
+      const mismatchPending = windowsTurn.run(mismatchHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          mismatchHarness.request,
+          makeBaseDecisionRequest('Turn on Quiet hours'),
+          async (req) => {
+            mismatchDecisionCalls += 1;
+            return makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('enable', 0.98),
+              win_app_control_target: choice('t_3', 0.98),
+            });
+          },
+          new AbortController().signal,
+          { text: 'Turn on Quiet hours', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-df73-mismatch-then-refused' },
+        ),
+      );
+      await vi.waitFor(() => {
+        expect(mismatchHarness.sentCommands).toHaveLength(1);
+      });
+      const wrongClientId = '00000000-0000-4000-8000-000000000099';
+      expect(
+        mismatchHarness.broker.acknowledge(
+          OWNER_ID,
+          mismatchHarness.sessionId,
+          'cmd-df73-mismatch-then-refused',
+          true,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          wrongClientId,
+        ),
+      ).toEqual({ status: 'stale' });
+      expect(
+        mismatchHarness.broker.acknowledge(
+          OWNER_ID,
+          mismatchHarness.sessionId,
+          'cmd-df73-mismatch-then-refused',
+          false,
+          'Synthetic raw refusal detail: headerless path',
+          'refused',
+        ),
+      ).toEqual({ status: 'accepted' });
+      const mismatchRes = await mismatchPending;
+      expect(mismatchDecisionCalls).toBe(1);
+      expect(mismatchHarness.sentCommands).toHaveLength(1);
+      expect(mismatchRes.outcome.kind).toBe('error');
+      if (mismatchRes.outcome.kind === 'error') {
+        expect(mismatchRes.outcome.code).toBe('refused');
+        expect(mismatchRes.outcome.reason).toBe('client_refused');
+        expect(mismatchRes.outcome.dispatchState).toBe('sent_refused');
+        expect(mismatchRes.outcome.dispatched).toBe(true);
+        expect(mismatchRes.outcome.fallbackToPi).toBe(false);
+        expect(mismatchRes.outcome.message).not.toContain('Synthetic raw refusal detail');
       }
     });
   });

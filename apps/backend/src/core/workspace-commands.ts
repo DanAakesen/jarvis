@@ -1255,9 +1255,14 @@ export class WorkspaceCommandBroker {
     if (!record) return { status: 'unknown' };
     if (!record.sessionIds.has(sessionId)) return { status: 'stale' };
     if (record.v2) {
-      // Version 2 commands strictly require a matching Windows client header on acknowledgement.
-      // Legacy v1 commands keep the existing optional-header contract for current apps/windows v1 clients.
-      if (connection.browser || !connection.windowsClientId || windowsClientId !== connection.windowsClientId) {
+      // Installed apps/windows workspace-feed.mjs sendReceipt omits x-jarvis-windows-client on acks.
+      // Accept legitimate headerless receipts for a verified owner on the live non-browser Windows
+      // session with a matching dispatched commandId, while refusing any supplied mismatched clientId.
+      if (
+        connection.browser ||
+        !connection.windowsClientId ||
+        (windowsClientId !== undefined && windowsClientId !== connection.windowsClientId)
+      ) {
         return { status: 'stale' };
       }
     }
@@ -1325,11 +1330,19 @@ export class WorkspaceCommandBroker {
     if (record.abort) record.signal.removeEventListener('abort', record.abort);
     if (record.v2) {
       if (refusal) {
-        record.reject(new WindowsV2ClientRefusal(refusal.reason));
+        // Never expose raw client refusal text in owner-facing messages or diagnostics.
+        record.reject(new WindowsV2ClientRefusal('The Windows app could not apply that command.'));
       } else if (mayHaveApplied) {
         record.reject(new WindowsV2DispatchError('uncertain', 'disconnected_before_ack', reason));
       } else {
-        record.reject(new WindowsV2DispatchError('sent_refused', 'client_error', reason));
+        // Never expose raw client error text in owner-facing messages or diagnostics.
+        record.reject(
+          new WindowsV2DispatchError(
+            'sent_refused',
+            'client_error',
+            'The Windows app failed while applying that command.',
+          ),
+        );
       }
       return;
     }

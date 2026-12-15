@@ -2486,16 +2486,23 @@ function mapDispatchExceptionToTerminalError(
     });
   }
   if (error instanceof WindowsV2ClientRefusal) {
-    return makeTerminalError('refused', 'client_refused', error.message, {
-      dispatchState: 'sent_refused',
-    });
+    return makeTerminalError(
+      'refused',
+      'client_refused',
+      'The Windows app could not apply that command.',
+      { dispatchState: 'sent_refused' },
+    );
   }
   if (error instanceof WindowsV2DispatchError) {
     const code: WindowsAppDecisionErrorCode =
       error.dispatchReason === 'cancelled_before_send' || error.dispatchReason === 'cancelled_after_send'
         ? 'unavailable'
         : 'failed';
-    return makeTerminalError(code, error.dispatchReason, error.message, {
+    const safeMessage =
+      error.dispatchReason === 'client_error'
+        ? 'The Windows app failed while applying that command.'
+        : error.message;
+    return makeTerminalError(code, error.dispatchReason, safeMessage, {
       dispatchState: error.dispatchState,
     });
   }

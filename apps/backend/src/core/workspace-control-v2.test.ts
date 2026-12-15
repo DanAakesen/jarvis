@@ -197,14 +197,14 @@ describe('Windows control v2 broker (#2563)', () => {
     expect(secondSent).toHaveLength(0);
 
     const commandId = sent[0]!.commandId!;
-    // Spoofed acknowledgements from another session, wrong owner, missing client ID, or wrong client ID are rejected.
+    // Spoofed acknowledgements from another session, wrong owner, or supplied-but-mismatched client ID are rejected.
     expect(broker.acknowledge(owner, secondConn.sessionId, commandId, true, undefined, undefined, undefined, undefined, secondClientId)).toEqual({ status: 'stale' });
     expect(broker.acknowledge(otherOwner, conn.sessionId, commandId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'stale' });
-    expect(broker.acknowledge(owner, conn.sessionId, commandId, true)).toEqual({ status: 'stale' });
     expect(broker.acknowledge(owner, conn.sessionId, commandId, true, undefined, undefined, undefined, undefined, secondClientId)).toEqual({ status: 'stale' });
 
-    // Real originating session acknowledges with matching clientId and resolves the receipt.
-    expect(broker.acknowledge(owner, conn.sessionId, commandId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'accepted' });
+    // Real originating session acknowledges headerless (matching installed workspace-feed.mjs sendReceipt)
+    // and resolves the receipt with the verified bound clientId.
+    expect(broker.acknowledge(owner, conn.sessionId, commandId, true)).toEqual({ status: 'accepted' });
     await expect(pending).resolves.toMatchObject({
       applied: true,
       commandId,
@@ -212,6 +212,21 @@ describe('Windows control v2 broker (#2563)', () => {
       action: 'activate',
       revision: 'rev-1',
       ref: 'btn-sync',
+      sessionId: conn.sessionId,
+      clientId,
+    });
+
+    // Explicit matching clientId header is also accepted when supplied.
+    const secondPending = windowsTurn.run(origin, () => broker.dispatchWindowsControlV2(
+      bound.value,
+      { revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
+      new AbortController().signal,
+    ));
+    const secondCommandId = sent[1]!.commandId!;
+    expect(broker.acknowledge(owner, conn.sessionId, secondCommandId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'accepted' });
+    await expect(secondPending).resolves.toMatchObject({
+      applied: true,
+      commandId: secondCommandId,
       sessionId: conn.sessionId,
       clientId,
     });
@@ -901,16 +916,22 @@ describe('Windows control v2 broker (#2563)', () => {
       new AbortController().signal,
     ));
     broker.acknowledge(owner, conn.sessionId, sent[1]!.commandId!, false, 'Control was busy.', 'refused', undefined, undefined, clientId);
-    await expect(refused).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(refused).rejects.toSatisfy((error: unknown) =>
+      error instanceof ToolRefusal && !error.message.includes('Control was busy'),
+    );
 
-    // Client error -> ToolFailure with outcomeUnknown: false.
+    // Client error -> ToolFailure with outcomeUnknown: false, never exposing raw client error text.
     const errored = windowsTurn.run(origin, () => broker.dispatchWindowsControlV2(
       bound.value,
       { revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
       new AbortController().signal,
     ));
     broker.acknowledge(owner, conn.sessionId, sent[2]!.commandId!, false, 'Control action failed.', 'error', undefined, undefined, clientId);
-    await expect(errored).rejects.toMatchObject({ name: 'ToolFailure', outcomeUnknown: false });
+    await expect(errored).rejects.toSatisfy((error: unknown) =>
+      error instanceof ToolFailure &&
+      error.outcomeUnknown === false &&
+      !error.message.includes('Control action failed'),
+    );
 
     // Timeout -> ToolFailure with outcomeUnknown: true, and late ack is rejected as stale.
     const timedOut = windowsTurn.run(origin, () => broker.dispatchWindowsControlV2(
@@ -1694,7 +1715,8 @@ describe('Windows control v2 broker (#2563)', () => {
     v2Broker.acknowledge(owner, v2Conn.sessionId, showCmdId, true, undefined, undefined, undefined, undefined, v2ClientId);
     await expect(showPending).resolves.toMatchObject({ applied: true, commandId: showCmdId, ownerId: owner, sessionId: v2Conn.sessionId, clientId: v2ClientId });
 
-    // 3. A df73dd0ae client refusal ack for an unsupported v2 command maps cleanly to WindowsV2ClientRefusal (sent_refused).
+    // 3. A df73dd0ae headerless client refusal ack (no x-jarvis-windows-client header, matching installed workspace-feed.mjs)
+    //    maps cleanly to WindowsV2ClientRefusal (sent_refused) without exposing raw client text, while a supplied mismatched header is refused.
     expect(v2Broker.updateSnapshot(owner, v2Conn.sessionId, {
       windows: [],
       contextPanelOpen: false,
@@ -1712,24 +1734,116 @@ describe('Windows control v2 broker (#2563)', () => {
         new AbortController().signal,
       ),
     );
-    v2Broker.acknowledge(
+    expect(v2Broker.acknowledge(
       owner,
       v2Conn.sessionId,
       v2Sent[1]!.commandId!,
       false,
-      'This command is unavailable on this version of Jarvis Windows.',
+      'Synthetic raw refusal detail: wrong client',
       'refused',
       undefined,
       undefined,
-      v2ClientId,
-    );
+      randomUUID(),
+    )).toEqual({ status: 'stale' });
+    expect(v2Broker.acknowledge(
+      owner,
+      v2Conn.sessionId,
+      v2Sent[1]!.commandId!,
+      false,
+      'Synthetic raw refusal detail: toggle-t1 locked',
+      'refused',
+    )).toEqual({ status: 'accepted' });
     await expect(refusedPending).rejects.toSatisfy((error: unknown) =>
       error instanceof WindowsV2ClientRefusal &&
-      error.dispatchState === 'sent_refused',
+      error.dispatchState === 'sent_refused' &&
+      !error.message.includes('toggle-t1') &&
+      !error.message.includes('Synthetic raw refusal detail'),
     );
 
-    // 4. Server-only exclusion boundary: isWorkspaceModelCommand allows visible v1 select/open (compatible with #2553 af1044f43 visibleControlsOnly)
-    // while continuing to block all v2-only show-data and extended control actions/fields.
+    // 4. PI screen prompt and model call path on sampleV2 (#2553 visibleControlsOnly, introduced at 355cab33b, current 9f638c3e5):
+    //    Inspect actual windowsScreen(v2Origin) and real workspaceCommandTool execution (not just literal validators).
+    const piScreen = v2Broker.windowsScreen(v2Origin);
+    expect(piScreen).toBeDefined();
+    expect(piScreen).toContain('shows its notes screen now');
+    expect(piScreen).toContain('screen revision rev-df73');
+    const listedControlsSuffix = piScreen?.split('a refusal means nothing changed: ')[1];
+    expect(listedControlsSuffix).toBe('1. "Go to Notes page" ref=rail-notes actions=select; 2. "Daily note (selected)" ref=n1 actions=open (open 1/1).]');
+    const piScreenWithoutStaticExamples = piScreen?.replace('Steps picker', '') ?? '';
+    for (const forbidden of [
+      't1',
+      'Quiet hours',
+      'enable',
+      'disable',
+      'append',
+      'replace',
+      'save',
+      'grow',
+      'r1',
+      'Trip plan',
+      'resume',
+      'showData',
+      'steps',
+      'calendar',
+      'free',
+    ]) {
+      const tokenPattern = new RegExp(`(?<![a-z-])${forbidden}(?![a-z-])`, 'i');
+      expect(piScreenWithoutStaticExamples, `PI screen leaked ${forbidden}`).not.toMatch(tokenPattern);
+    }
+
+    const piRequest = {
+      headers: {},
+      agentPrincipal: { id: 'pi-agent' },
+      server: {
+        ownerObjectId: owner,
+        workspaceCommands: v2Broker,
+        jarvisTools: { list: () => [] },
+      },
+    } as never;
+
+    // Visible select and open succeed through the actual PI model tool path (visibleControlsOnly) with headerless ack.
+    for (const [ref, action] of [['rail-notes', 'select'], ['n1', 'open']] as const) {
+      const cmdId = randomUUID();
+      const sentBefore = v2Sent.length;
+      const pending = windowsTurn.run(v2Origin, () =>
+        workspaceCommandTool.execute(
+          { commandId: cmdId, operation: 'control', revision: 'rev-df73', ref, action },
+          piRequest,
+          new AbortController().signal,
+        ),
+      );
+      expect(v2Sent).toHaveLength(sentBefore + 1);
+      expect(v2Sent[v2Sent.length - 1]?.command).toMatchObject({ commandId: cmdId, operation: 'control', ref, action });
+      expect(v2Broker.acknowledge(owner, v2Conn.sessionId, cmdId, true)).toEqual({ status: 'accepted' });
+      await expect(pending).resolves.toMatchObject({ applied: true, commandId: cmdId, operation: 'control', ref, action });
+    }
+
+    // Extended actions, v2-only rows, recent/resume, recent/open, and show-data are all refused through the actual PI model call path with zero dispatch.
+    const sentBeforeBlocked = v2Sent.length;
+    const blockedPiPayloads: Array<Record<string, unknown>> = [
+      { operation: 'control', revision: 'rev-df73', ref: 't1', action: 'enable' },
+      { operation: 'control', revision: 'rev-df73', ref: 't1', action: 'disable' },
+      { operation: 'control', revision: 'rev-df73', ref: 'n1', action: 'append', text: 'x' },
+      { operation: 'control', revision: 'rev-df73', ref: 'n1', action: 'save' },
+      { operation: 'control', revision: 'rev-df73', ref: 'r1', action: 'resume' },
+      { operation: 'control', revision: 'rev-df73', ref: 'r1', action: 'open' },
+      { operation: 'control', revision: 'rev-df73', ref: 'r1', action: 'grow' },
+      { operation: 'show-data', topic: 'steps', period: 'today' },
+      { operation: 'show-data', topic: 'calendar', period: 'today', filter: 'free' },
+    ];
+    for (const payload of blockedPiPayloads) {
+      await expect(
+        windowsTurn.run(v2Origin, () =>
+          workspaceCommandTool.execute(
+            { commandId: randomUUID(), ...payload },
+            piRequest,
+            new AbortController().signal,
+          ),
+        ),
+      ).rejects.toBeInstanceOf(ToolRefusal);
+    }
+    expect(v2Sent).toHaveLength(sentBeforeBlocked);
+
+    // Literal shared wire model-command validator agrees with the runtime boundary.
     expect(isWorkspaceModelCommand({ commandId: 'm-sel', operation: 'control', revision: 'rev-df73', ref: 'rail-notes', action: 'select' })).toBe(true);
     expect(isWorkspaceModelCommand({ commandId: 'm-open', operation: 'control', revision: 'rev-df73', ref: 'n1', action: 'open' })).toBe(true);
     expect(isWorkspaceModelCommand({ commandId: 'm-v2-act', operation: 'control', revision: 'rev-df73', ref: 't1', action: 'enable' })).toBe(false);
@@ -2104,8 +2218,9 @@ describe('Windows control v2 broker (#2563)', () => {
     }
     expect(sent).toHaveLength(0);
 
-    // 4. Matching 5-field origin dispatches training show-data, requires matching clientId on v2 ack,
-    //    and returns receipt with clientId, muscle, and exact wire commandDigest.
+    // 4. Matching 5-field origin dispatches training show-data, refuses supplied mismatched clientId on v2 ack,
+    //    accepts legitimate headerless v2 ack (matching installed workspace-feed.mjs sendReceipt),
+    //    and returns receipt with verified clientId, muscle, and exact wire commandDigest.
     const trainingPending = windowsTurn.run(browserOrigin, () =>
       broker.dispatchWindowsShowDataV2(
         bound.value,
@@ -2115,10 +2230,10 @@ describe('Windows control v2 broker (#2563)', () => {
     );
     expect(sent).toHaveLength(1);
     const trainingWire = sent[0]!.command!;
-    // Missing or wrong clientId on v2 ack is rejected without settling pending command.
-    expect(broker.acknowledge(owner, conn.sessionId, trainingWire.commandId, true)).toEqual({ status: 'stale' });
+    // Supplied but mismatched clientId on v2 ack is rejected without settling pending command.
     expect(broker.acknowledge(owner, conn.sessionId, trainingWire.commandId, true, undefined, undefined, undefined, undefined, randomUUID())).toEqual({ status: 'stale' });
-    expect(broker.acknowledge(owner, conn.sessionId, trainingWire.commandId, true, undefined, undefined, undefined, undefined, clientId)).toEqual({ status: 'accepted' });
+    // Legitimate headerless receipt from verified owner + live session + matching dispatched command is accepted.
+    expect(broker.acknowledge(owner, conn.sessionId, trainingWire.commandId, true)).toEqual({ status: 'accepted' });
     const trainingReceipt = await trainingPending;
     expect(trainingReceipt).toEqual({
       applied: true,
