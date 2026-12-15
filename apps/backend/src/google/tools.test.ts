@@ -218,6 +218,114 @@ describe('personal calendar coverage', () => {
       ['/calendars/primary/events', 'Workshop'], ['/calendars/primary/events', 'Return estimate'],
     ]);
   });
+
+  it('marks calendar_list_events partial on incomplete range coverage while omitting partial on complete and maxResults-truncated reads', async () => {
+    const range = { start: '2026-11-23', end: '2026-11-23' };
+
+    // Complete empty read (with an unconnected optional provider) omits partial.
+    const completeEmpty = tools({
+      calendars,
+      calendarProviders: [{ bestEffort: true, discover: async () => ({ state: 'not_connected' }) }],
+    });
+    const emptyOut = await completeEmpty.call('calendar_list_events', range);
+    expect(emptyOut).toEqual({
+      outcome: 'ok',
+      result: { timeZone: 'Europe/Copenhagen', events: [], truncated: false },
+    });
+    expect('partial' in (emptyOut.result as Json)).toBe(false);
+
+    // Complete nonempty read over maxResults reports truncated: true without partial.
+    const completeTruncated = tools({
+      calendars,
+      events: [event('e1', 'First', '09:00', '10:00'), event('e2', 'Second', '11:00', '12:00')],
+      secondary: [event('e3', 'Third', '13:00', '14:00')],
+    });
+    const truncOut = await completeTruncated.call('calendar_list_events', { ...range, maxResults: 2 });
+    expect(truncOut).toMatchObject({
+      outcome: 'ok',
+      result: { events: [{ id: 'e1' }, { id: 'e2' }], truncated: true },
+    });
+    expect('partial' in (truncOut.result as Json)).toBe(false);
+    // eventId path stays intact without partial.
+    const byId = await completeTruncated.call('calendar_list_events', { eventId: 'e1' });
+    expect(byId).toMatchObject({ outcome: 'ok', result: { event: { id: 'e1', subject: 'First' } } });
+    expect('partial' in (byId.result as Json)).toBe(false);
+
+    // Cached primaryOnly discovery marks both empty and nonempty range reads partial without altering legacy agenda or strict free slots.
+    for (const primaryEvents of [[], [event('visit', 'Visit', '10:00', '11:00')]]) {
+      const degradedList = tools({
+        events: primaryEvents,
+        fail: c => c.path === '/users/me/calendarList' ? new GoogleApiError('forbidden', 403) : undefined,
+      });
+      await calendarDiscovery.run({}, async () => {
+        const first = await degradedList.call('calendar_list_events', range);
+        const second = await degradedList.call('calendar_list_events', range);
+        for (const out of [first, second]) {
+          expect(out).toMatchObject({
+            outcome: 'ok',
+            result: { events: primaryEvents.map(e => ({ id: e.id })), truncated: false, partial: true },
+          });
+        }
+        const agenda = await degradedList.call('calendar_today_agenda', {});
+        expect(agenda).toMatchObject({ outcome: 'ok', result: { events: primaryEvents.map(e => ({ id: e.id })), truncated: false } });
+        expect('partial' in (agenda.result as Json)).toBe(false);
+        expect(await degradedList.call('calendar_find_free_slots', slot)).toMatchObject({
+          outcome: 'error', result: { error: expect.stringContaining('incomplete') },
+        });
+      });
+      expect(degradedList.calls.filter(c => c.path === '/users/me/calendarList')).toHaveLength(1);
+    }
+
+    // Stale unavailable Google secondary calendar (403 empty, 404 nonempty) preserves best-effort events with partial: true.
+    const secondaryEmpty = tools({
+      calendars,
+      fail: c => c.path.includes('fixture%40') ? new GoogleApiError('forbidden', 403) : undefined,
+    });
+    expect(await secondaryEmpty.call('calendar_list_events', range)).toEqual({
+      outcome: 'ok',
+      result: { timeZone: 'Europe/Copenhagen', events: [], truncated: false, partial: true },
+    });
+
+    const secondaryNonEmpty = tools({
+      calendars,
+      events: [event('visit', 'Visit', '10:00', '11:00')],
+      fail: c => c.path.includes('fixture%40') ? new GoogleApiError('not-found', 404) : undefined,
+    });
+    expect(await secondaryNonEmpty.call('calendar_list_events', range)).toMatchObject({
+      outcome: 'ok',
+      result: { events: [{ id: 'visit' }], truncated: false, partial: true },
+    });
+
+    // Optional provider discovery failure (empty) and incomplete range with maxResults truncation (nonempty) both set partial: true.
+    const providerDown = tools({
+      calendars,
+      calendarProviders: [{ bestEffort: true, discover: async () => ({ state: 'unavailable' }) }],
+    });
+    expect(await providerDown.call('calendar_list_events', range)).toEqual({
+      outcome: 'ok',
+      result: { timeZone: 'Europe/Copenhagen', events: [], truncated: false, partial: true },
+    });
+
+    const providerIncomplete = tools({
+      calendars,
+      events: [event('e1', 'First', '09:00', '10:00'), event('e2', 'Second', '11:00', '12:00')],
+      calendarProviders: [{
+        bestEffort: true,
+        discover: async () => ({
+          state: 'connected',
+          calendars: () => [{
+            key: 'icloud:family',
+            exact: async () => undefined,
+            range: async () => ({ events: [], incomplete: true, truncated: false }),
+          }],
+        }),
+      }],
+    });
+    expect(await providerIncomplete.call('calendar_list_events', { ...range, maxResults: 1 })).toMatchObject({
+      outcome: 'ok',
+      result: { events: [{ id: 'e1' }], truncated: true, partial: true },
+    });
+  });
 });
 
 describe('bounded calendar pagination', () => {
@@ -3094,6 +3202,7 @@ describe('iCloud in the owner Calendar API', () => {
     expect(writes).toEqual([]);
     const tool = module.tools.find((item) => item.name === 'calendar_list_events')!;
     const agenda = await tool.execute({ start: '2026-03-26', end: '2026-04-01' }, {} as FastifyRequest, AbortSignal.timeout(5000));
+    expect('partial' in (agenda as Json)).toBe(false);
     const id = (agenda as { events: Json[] }).events.find(e => e.start === occurrence.start)!.id;
     expect(id).toMatch(/^pc_[\w-]{1,117}$/u);
     const reference = 'calendar-event:' + id;
@@ -3107,6 +3216,9 @@ describe('iCloud in the owner Calendar API', () => {
     state.elapsed += 16 * 60_000;
     expect(await get('/calendar/calendars')).toMatchObject({ iCloud: 'unavailable', calendars: [{ source: 'google' }] });
     expect(await get(url)).toMatchObject({ events: [{ id: 'g' }], failedCalendarIds: [family.id, shared.id], iCloud: 'unavailable' });
+    expect(await tool.execute({ start: '2026-03-26', end: '2026-04-01' }, {} as FastifyRequest, AbortSignal.timeout(5000))).toMatchObject({
+      events: [{ id: 'g' }], truncated: false, partial: true,
+    });
   });
 
   it('edits an untitled Apple event without rewriting its embedded zone, folded location or other properties', async ({ onTestFinished }) => {
