@@ -1036,11 +1036,12 @@ describe('windows-show-data topic resolvers', () => {
         { text: 'Submit Q1 report', scope: 'work', done: false, dueDate: '2026-04-14', dueAt: null },
         // Saved dueDate Apr 14 with UTC midnight Apr 15 dueAt (02:00 CEST) must remain overdue on Copenhagen Apr 15, never today.
         { text: 'Cross-zone yesterday deadline', scope: 'work', done: false, dueDate: '2026-04-14', dueAt: '2026-04-15T00:00:00.000Z' },
+        // Placed within the first 5 visible open Work rows so unfiltered preview directly exercises missing/invalid dueDate handling.
+        { text: 'Undated with stray dueAt', scope: 'work', done: false, dueDate: null, dueAt: '2026-04-14T10:00:00Z' },
+        { text: 'Invalid dueDate string', scope: 'work', done: false, dueDate: 'not-a-date', dueAt: '2026-04-14T10:00:00Z' },
         { text: 'Morning deadline', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: '2026-04-15T09:00:00+02:00' },
         { text: 'Afternoon deadline', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: '2026-04-15T16:00:00+02:00' },
         { text: 'Due today no time', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: null },
-        { text: 'Undated with stray dueAt', scope: 'work', done: false, dueDate: null, dueAt: '2026-04-14T10:00:00Z' },
-        { text: 'Invalid dueDate string', scope: 'work', done: false, dueDate: 'not-a-date', dueAt: '2026-04-14T10:00:00Z' },
         { text: 'Completed old work', scope: 'work', done: true, dueDate: '2026-04-01', dueAt: null },
         { text: 'Personal overdue', scope: 'personal', done: false, dueDate: '2026-04-10', dueAt: null },
       ],
@@ -1089,13 +1090,17 @@ describe('windows-show-data topic resolvers', () => {
     expect(todayResult.answer).not.toContain('Cross-zone yesterday deadline');
     expect(todayResult.answer).not.toContain('Undated with stray dueAt');
 
-    // Unfiltered tasks preview omits "(due ...)" for missing or invalid dueDate
+    // Unfiltered tasks preview shows missing and invalid dueDate titles among first 5 rows with no invented "(due ...)"
     const allWorkResult = await resolveWindowsShowData(
       request,
       { topic: 'tasks', scope: 'work' },
       new AbortController().signal,
       { now: fixedNow },
     );
+    expect(allWorkResult.answer).toContain('7 open Work Vault tasks: ');
+    expect(allWorkResult.answer).toContain('Undated with stray dueAt; Invalid dueDate string; Morning deadline (due 2026-04-15)');
+    expect(allWorkResult.answer).not.toContain('Undated with stray dueAt (due');
+    expect(allWorkResult.answer).not.toContain('Invalid dueDate string (due');
     expect(allWorkResult.answer).not.toContain('not-a-date');
 
     // No 40-result vault_search fallback when /vault/tasks route is absent
@@ -1280,6 +1285,7 @@ describe('windows-show-data topic resolvers', () => {
     const badPayloads: unknown[] = [
       { timeZone: 'Europe/Copenhagen', durationMinutes: 30, slots: [], truncated: true },
       { timeZone: 'Europe/Copenhagen', durationMinutes: 30, slots: [], truncated: false, partial: true },
+      { timeZone: 'Europe/Copenhagen', durationMinutes: 30, slots: [], truncated: false, complete: false },
       { timeZone: 'Europe/Copenhagen', durationMinutes: 15, slots: [], truncated: false }, // duration mismatch
       { timeZone: 'America/New_York', durationMinutes: 30, slots: [], truncated: false }, // TZ mismatch with day bounds
       { timeZone: '+02:00', durationMinutes: 30, slots: [], truncated: false }, // non-IANA offset
@@ -1338,47 +1344,140 @@ describe('windows-show-data topic resolvers', () => {
     }
   });
 
-  it('resolves ordinary calendar views using subject (not summary), forward 7-day label, truncation guard, and error preservation', async () => {
+  it('resolves ordinary calendar views with real eventSummary fields, incomplete-coverage refusal, truncation guard, and plain view no-read', async () => {
+    const timedDentistEvent = {
+      id: 'evt-dentist-1',
+      subject: 'Dentist',
+      start: '2026-03-12T09:00:00.000Z',
+      end: '2026-03-12T10:00:00.000Z',
+      allDay: false,
+      startLocal: '12 March 2026 at 10:00',
+      endLocal: '12 March 2026 at 11:00',
+    };
+    const timedTripEvent = {
+      id: 'evt-trip-2',
+      subject: 'Trip',
+      start: '2026-04-18T07:00:00.000Z',
+      end: '2026-04-18T15:00:00.000Z',
+      allDay: false,
+      startLocal: '18 April 2026 at 09:00',
+      endLocal: '18 April 2026 at 17:00',
+    };
+    const allDayHolidayEvent = {
+      id: 'evt-holiday-3',
+      subject: 'Spring Holiday',
+      start: '2026-04-19',
+      end: '2026-04-20',
+      allDay: true,
+    };
+
     const listEvents = vi.fn(async (input: unknown) => {
       expect(input).toEqual({ start: '2026-03-01', end: '2026-03-31', maxResults: 100 });
       return {
         timeZone: 'Europe/Copenhagen',
-        events: [{ subject: 'Dentist', startLocal: '2026-03-12 10:00' }],
+        events: [timedDentistEvent],
         truncated: false,
       };
     });
     const { request } = makeRequest({ tools: [makeTool('calendar_list_events', listEvents)] });
-    const result = await resolveWindowsShowData(
+
+    // Plain view intent: returns show-data command without calling calendar_list_events
+    const plainView = await resolveWindowsShowData(
       request,
-      { topic: 'calendar', period: 'last_month' },
+      { topic: 'calendar', period: 'today', intent: 'view' },
       new AbortController().signal,
       { now: fixedNow, snapshot: FULL_V2_SNAPSHOT },
     );
+    expect(plainView.command).toEqual({ operation: 'show-data', topic: 'calendar', period: 'today' });
+    expect(plainView.answer).toContain('Opening');
+    expect(listEvents).not.toHaveBeenCalled();
+
+    const result = await resolveWindowsShowData(
+      request,
+      { topic: 'calendar', period: 'last_month', intent: 'data' },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(listEvents).toHaveBeenCalledTimes(1);
     expect(result.command).toEqual({ operation: 'show-data', topic: 'calendar', period: 'last_month' });
     expect('availability' in result.command).toBe(false);
     expect(isValidWindowsShowDataCommand(result.command)).toBe(true);
     expect(result.answer).toContain('1 personal calendar event for last calendar month (2026-03-01 to 2026-03-31)');
-    expect(result.answer).toContain('Dentist');
+    expect(result.answer).toContain('12 March 2026 at 10:00 Dentist');
 
-    // Calendar week is Monday–Sunday (2026-04-13 to 2026-04-19 for Wednesday 2026-04-15), matching DesktopCalendar/home-data.mjs
+    // Legitimate complete nonempty maxResults-limited list: preserves 'At least N' and '(list truncated)'
     const weekCal = vi.fn(async (input: unknown) => {
       expect(input).toEqual({ start: '2026-04-13', end: '2026-04-19', maxResults: 100 });
       return {
         timeZone: 'Europe/Copenhagen',
-        events: [{ subject: 'Trip', startLocal: '2026-04-18 09:00' }],
+        events: [timedTripEvent, allDayHolidayEvent],
         truncated: true,
+        partial: false,
       };
     });
     const { request: weekReq } = makeRequest({ tools: [makeTool('calendar_list_events', weekCal)] });
     const weekRes = await resolveWindowsShowData(
       weekReq,
-      { topic: 'calendar', period: 'week' },
+      { topic: 'calendar', period: 'week', intent: 'data' },
       new AbortController().signal,
       { now: fixedNow, snapshot: FULL_V2_SNAPSHOT },
     );
-    expect(weekRes.answer).toContain('At least 1 personal calendar event for this week (2026-04-13 to 2026-04-19)');
-    expect(weekRes.answer).toContain('Trip');
+    expect(weekRes.answer).toContain('At least 2 personal calendar events for this week (2026-04-13 to 2026-04-19)');
+    expect(weekRes.answer).toContain('18 April 2026 at 09:00 Trip');
+    expect(weekRes.answer).toContain('2026-04-19 Spring Holiday');
     expect(weekRes.answer).toContain('list truncated');
+
+    // Complete empty day succeeds cleanly
+    const emptyDayCal = vi.fn(async (input: unknown) => {
+      expect(input).toEqual({ start: '2026-04-15', end: '2026-04-15', maxResults: 100 });
+      return { timeZone: 'Europe/Copenhagen', events: [], truncated: false, partial: false, complete: true };
+    });
+    const { request: emptyDayReq } = makeRequest({ tools: [makeTool('calendar_list_events', emptyDayCal)] });
+    const emptyDayRes = await resolveWindowsShowData(
+      emptyDayReq,
+      { topic: 'calendar', period: 'today', intent: 'data' },
+      new AbortController().signal,
+      { now: fixedNow, snapshot: FULL_V2_SNAPSHOT },
+    );
+    expect(emptyDayRes.command).toEqual({ operation: 'show-data', topic: 'calendar', period: 'today' });
+    expect(emptyDayRes.answer).toBe('No personal calendar events scheduled for today (2026-04-15). Work calendar is not included.');
+
+    // Incomplete provider coverage (partial:true or explicit complete:false) MUST fail closed before answer/dispatch
+    // regardless of events.length or truncated, with no fallback/substitution lookup.
+    const incompletePayloads: readonly Record<string, unknown>[] = [
+      { timeZone: 'Europe/Copenhagen', events: [], truncated: false, partial: true },
+      { timeZone: 'Europe/Copenhagen', events: [timedTripEvent], truncated: false, partial: true },
+      { timeZone: 'Europe/Copenhagen', events: [timedTripEvent], truncated: true, partial: true },
+      { timeZone: 'Europe/Copenhagen', events: [], truncated: true, partial: true },
+      { timeZone: 'Europe/Copenhagen', events: [], truncated: false, complete: false },
+      { timeZone: 'Europe/Copenhagen', events: [timedTripEvent, allDayHolidayEvent], truncated: false, complete: false },
+      { timeZone: 'Europe/Copenhagen', events: [allDayHolidayEvent], truncated: true, complete: false },
+    ];
+    for (const payload of incompletePayloads) {
+      const listSpy = vi.fn(async () => payload);
+      const fallbackSpy = vi.fn(async () => ({ events: [] }));
+      const { request: partialReq, logCalls } = makeRequest({
+        tools: [
+          makeTool('calendar_list_events', listSpy),
+          makeTool('calendar_today_agenda', fallbackSpy),
+          makeTool('calendar_next_event', fallbackSpy),
+          makeTool('calendar_find_free_slots', fallbackSpy),
+        ],
+      });
+      const err = await expectShowDataError(
+        resolveWindowsShowData(
+          partialReq,
+          { topic: 'calendar', period: 'today', intent: 'data' },
+          new AbortController().signal,
+          { now: fixedNow, snapshot: FULL_V2_SNAPSHOT },
+        ),
+        'upstream_unavailable',
+      );
+      expect(err.message).toContain('incomplete');
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(fallbackSpy).not.toHaveBeenCalled();
+      expect(logCalls).toHaveLength(0);
+    }
 
     // Calendar month is actual calendar month (no spillover grid days), across year and DST boundaries
     const monthQueries: unknown[] = [];
