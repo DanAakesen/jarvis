@@ -1707,7 +1707,7 @@ describe('GPT-Live authoritative client events', () => {
       delegate(relay, 'next-shared', 900);
       await until(() => commentary(relay).some(e => e.delegation_id === 'next-shared'), 'next utterance uses grant1');
       expect(commentary(relay).find(e => e.delegation_id === 'next-shared')?.content)
-        .toBe('Scrolled down on the shared browser page.');
+        .toBe('Scrolled down.');
       expect(browserDoCalls).toBe(1);
       expect(seenToolOrigins[0]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1, grant: grant1 });
 
@@ -1769,7 +1769,7 @@ describe('GPT-Live authoritative client events', () => {
       await until(() => commentary(relay).some(e => e.delegation_id === 'reconnect-shared'),
         'reconnected SSE preserves unchanged grant3');
       expect(commentary(relay).find(e => e.delegation_id === 'reconnect-shared')?.content)
-        .toBe('Scrolled down on the shared browser page.');
+        .toBe('Scrolled down.');
       expect(browserDoCalls).toBe(2);
       expect(seenToolOrigins[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab2, grant: grant3 });
     }, 30_000);
@@ -3754,7 +3754,7 @@ describe('GPT-Live authoritative client events', () => {
       expect(piInputs).toHaveLength(0);
       expect(commentary()[0]).toMatchObject({
         delegation_id: 'del-voice-scroll-stop',
-        content: 'Stopped continuous scrolling on the shared browser page.',
+        content: 'Stopped scrolling.',
       });
       expect(relay.broker.windowsBrowserScrollState(activeOrigin, tabId)?.continuousScrollActive).toBe(false);
     }, 20_000);

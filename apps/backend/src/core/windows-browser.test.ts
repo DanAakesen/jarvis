@@ -34,8 +34,8 @@ import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-comman
 import {
   browserSharedTerminal, createJevReflexClassifier, createReflexTargets, findChatReflexReplay, maxDecisionChoices,
   maxDecisionRequestBytes, reflexTurnNote, registerChatReflex, runReflexTurn, spokenWebChoices,
-  startWindowsVoiceFastPath, webOpenReply, webOpenTerminal, windowsFastPathOutcome, windowsReflexBudgetMs,
-  windowsTerminalChoices, workspaceCommandTerminal, type ReflexClassifier, type ReflexTarget,
+  startWindowsVoiceFastPath, webOpenReply, webOpenTerminal, windowsFastPathOutcome, windowsNoExecReply,
+  windowsReflexBudgetMs, windowsTerminalChoices, workspaceCommandTerminal, type ReflexClassifier, type ReflexTarget,
   type WindowsCommandTargetProvider,
 } from './reflex.js';
 import {
@@ -2024,13 +2024,12 @@ describe('opening one web destination through the Windows Decision fast path, in
 
     // Never success on a wrong, absent or refused receipt for the new tab: every identified command returns a clear
     // terminal reply directly (zero PI fallback, zero retry).
-    const unknown = 'I asked the browser to open YouTube in a new tab, but it did not confirm, so I cannot tell whether it opened. ' +
-      'I did not try again; check the browser first.';
+    const unknown = 'Asked the browser to open YouTube in a new tab, but got no confirmation. Check the browser.';
     for (const [open, outcome, terminalStatus, reply] of [
       [(op: WindowsBrowserRequest) => ({ tabId: `${op.tabId}-other` }), 'error', 'unverified', unknown],
       [() => undefined, 'error', 'unverified', unknown],
       [() => { throw new ToolRefusal('The internal browser already has its most tabs open.'); }, 'refused', 'refused',
-        'I did not open YouTube in a new tab: The internal browser already has its most tabs open.'],
+        'Did not open YouTube in a new tab: The internal browser already has its most tabs open.'],
     ] as const) {
       const { panel, request, decision } = fixture({ open });
       const action = await chat(request(), decision('open_web_youtube_new_tab'), 'Open YouTube in a new tab', `9317${index += 1}`);
@@ -2115,7 +2114,7 @@ describe('opening one web destination through the Windows Decision fast path, in
       ]);
       expect(decide, channel).not.toHaveBeenCalled();
       expect(chrome, channel).not.toHaveBeenCalled();
-      expect(outcome?.reply, channel).toBe('Opened YouTube, but it is showing a consent page. I left it there without clicking anything.');
+      expect(outcome?.reply, channel).toBe('Opened YouTube, showing a consent page.');
       expect(outcome?.terminalStatus, channel).toBe('unverified');
       expect(turnRequest.log.warn, channel).toHaveBeenCalledWith({ reason: 'fast_path_stopped', surface: 'shared_internal_browser' }, 'browser_do.opened_unverified');
       expect(turnRequest.log.info, channel).toHaveBeenCalledWith(
@@ -2545,7 +2544,7 @@ describe('opening one web destination through the Windows Decision fast path, in
     const cases: Array<[answer: unknown, expectedReply: string | undefined, opens: boolean, reason: string]> = [
       [{ type: 'noul', noul: 1 }, 'Opened YouTube.', true, 'executed'],
       [{ type: 'noul', noul: 0.9 }, 'Opened YouTube.', true, 'executed'],
-      [{ type: 'noul', noul: 0.89 }, 'That command is ambiguous on the current screen, so I did not act. Please specify which target you want.', false, 'ambiguous'],
+      [{ type: 'noul', noul: 0.89 }, 'That command is ambiguous on the current screen. Specify which target you want.', false, 'ambiguous'],
       [{ type: 'noul', noul: 0.1 }, undefined, false, 'partial_request'],
       [{ type: 'noul', noul: 0 }, undefined, false, 'partial_request'],
       [undefined, undefined, false, 'invalid_answer'],
@@ -2595,17 +2594,17 @@ describe('opening one web destination through the Windows Decision fast path, in
   it('never reports success on a mismatched, missing, denied or refused receipt, mismatched read tab, or failed read', async () => {
     const cases: Array<[Parameters<typeof fixture>[0], RegExp, string]> = [
       [{ open: () => ({ tabId: 'web-' + randomUUID() }) }, /reported navigation in a different tab/u,
-        'I asked the browser to open YouTube, but it did not confirm, so I cannot tell whether it opened. I did not try again; check the browser first.'],
+        'Asked the browser to open YouTube, but got no confirmation. Check the browser.'],
       [{ open: () => undefined }, /did not confirm navigation; the page may have loaded/u,
-        'I asked the browser to open YouTube, but it did not confirm, so I cannot tell whether it opened. I did not try again; check the browser first.'],
+        'Asked the browser to open YouTube, but got no confirmation. Check the browser.'],
       [{ open: () => { throw new ToolFailure('The tab closed before answering.', { outcomeUnknown: true }); } }, /tab closed before answering/u,
-        'I asked the browser to open YouTube, but it did not confirm, so I cannot tell whether it opened. I did not try again; check the browser first.'],
+        'Asked the browser to open YouTube, but got no confirmation. Check the browser.'],
       [{ inspect: () => ({ tabId: 'web-' + randomUUID(), snapshotId: randomUUID(), title: 'Other', url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] }) },
         /^Opened https:\/\/www\.youtube\.com\/ in the internal browser, but reading the page failed: The internal browser tab did not return a readable page/u,
-        'Opened YouTube, but I could not read the page to confirm it loaded. I did nothing else and did not try again.'],
+        'Opened YouTube, but could not read the page to confirm it loaded.'],
       [{ inspect: () => { throw new ToolFailure('The internal browser tab did not return a readable page.'); } },
         /^Opened https:\/\/www\.youtube\.com\/ in the internal browser, but reading the page failed/u,
-        'Opened YouTube, but I could not read the page to confirm it loaded. I did nothing else and did not try again.'],
+        'Opened YouTube, but could not read the page to confirm it loaded.'],
     ];
     for (const [receipts, message, reply] of cases) {
       const { panel, decide, request, decision } = fixture(receipts);
@@ -2616,19 +2615,19 @@ describe('opening one web destination through the Windows Decision fast path, in
     }
     // An open the browser confirmed whose read then ran out of time is reported as exactly that.
     expect(webOpenReply('YouTube', 'error', { failure: 'Opened https://www.youtube.com/ in the internal browser, then reached the 90-second time limit before later steps finished. Check the page before repeating.', outcomeUnknown: true }))
-      .toBe('Opened YouTube, but the page did not finish loading in time for me to check it. I did nothing else and did not try again.');
+      .toBe('Opened YouTube, but the page did not finish loading in time to check.');
     // A failure the browser reports before doing anything is said as such.
     const failed = fixture({ open: () => { throw new ToolFailure('The internal browser pane is currently unavailable.'); } });
     await expect(chat(failed.request(), failed.decision('open_web_youtube'), 'Open YouTube', '9313'))
-      .resolves.toMatchObject({ outcome: 'error', terminalStatus: 'failed', reply: 'I could not open YouTube: the browser did not accept the request.' });
+      .resolves.toMatchObject({ outcome: 'error', terminalStatus: 'failed', reply: 'Could not open YouTube; the browser did not accept the request.' });
     // A refusal returns a clear terminal reply directly (zero PI fallback, zero retry).
     for (const reason of ['Nothing was opened.', 'Permission denied by Windows browser host.']) {
       const refused = fixture({ open: () => { throw new ToolRefusal(reason); } });
       const action = await chat(refused.request(), refused.decision('open_web_youtube'), 'Open YouTube', '9314');
       expect(action).toMatchObject({ outcome: 'refused', terminalStatus: 'refused', result: { refused: reason },
-        reply: `I did not open YouTube: ${reason}` });
+        reply: `Did not open YouTube: ${reason}` });
       expect(windowsFastPathOutcome(action)).toEqual({
-        reply: `I did not open YouTube: ${reason}`,
+        reply: `Did not open YouTube: ${reason}`,
         terminalStatus: 'refused',
         answerNote: expect.stringMatching(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u),
       });
@@ -2761,7 +2760,7 @@ describe('opening one web destination through the Windows Decision fast path, in
       type: 'tool-call-finished', source: 'voice', toolName: 'browser_do', outcome: 'ok', status: 'opened_unverified',
     }));
     expect(voiceOutcome).toEqual({
-      reply: 'Opened YouTube, but it is showing a consent page. I left it there without clicking anything.',
+      reply: 'Opened YouTube, showing a consent page.',
       terminalStatus: 'unverified',
       answerNote: expect.stringMatching(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u),
     });
@@ -3618,7 +3617,7 @@ describe('the real Windows Chat turn for a web destination', () => {
     });
     // Terminal fast-path: browser scroll completes directly on the fast path with 0 PI dispatches and a server-authored reply.
     expect(directPiInputs).toHaveLength(0);
-    expect(res.body).toContain('Scrolled down on the shared browser page.');
+    expect(res.body).toContain('Scrolled down.');
   });
 
   it('exercises real createJevReflexClassifier transport, independent System One questions, bare/spoken domains, postconditions, scale/limits, timeout, and auth guards (#2553)', async () => {
@@ -4061,30 +4060,66 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(sharedRes).toMatchObject({
       tool: 'browser_do',
       terminalStatus: 'completed',
-      reply: 'Clicked the requested control on the shared browser page.',
+      reply: 'Clicked.',
     });
     expect(sharedRes?.reply).not.toContain('INJECTED PAGE TEXT');
 
     // Direct browserSharedTerminal coverage across real BrowserTaskResult shapes without echoing untrusted text.
     const poison = 'UNTRUSTED <script>alert(1)</script> PAGE TEXT';
     expect(browserSharedTerminal('ok', { status: 'completed', actionOutcome: 'scrolled_up', result: poison }))
-      .toEqual({ status: 'completed', reply: 'Scrolled up on the shared browser page.' });
+      .toEqual({ status: 'completed', reply: 'Scrolled up.' });
     expect(browserSharedTerminal('ok', { status: 'not_completed', actionOutcome: 'at_bottom', acted: false, result: poison }))
-      .toEqual({ status: 'failed', reply: 'The shared browser page is already at the bottom, so nothing was scrolled.' });
+      .toEqual({ status: 'failed', reply: 'Already at the bottom.' });
     expect(browserSharedTerminal('ok', { status: 'not_completed', actionOutcome: 'at_top', acted: false, result: poison }))
-      .toEqual({ status: 'failed', reply: 'The shared browser page is already at the top, so nothing was scrolled.' });
+      .toEqual({ status: 'failed', reply: 'Already at the top.' });
     expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'scroll_down_unverified', acted: true, result: poison }))
-      .toEqual({ status: 'unverified', reply: 'I sent one scroll down command on the shared browser page, but could not verify movement. I did not scroll again.' });
+      .toEqual({ status: 'unverified', reply: 'Sent scroll down, but could not confirm movement.' });
     expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'click_unchanged', acted: true, result: poison }))
-      .toEqual({ status: 'unverified', reply: 'I clicked the requested control once on the shared browser page, but the page did not appear to change. I did not click it again.' });
+      .toEqual({ status: 'unverified', reply: 'Clicked the control, but the page did not appear to change.' });
     expect(browserSharedTerminal('ok', { status: 'unverified', interstitial: 'login', acted: false, result: poison }))
-      .toEqual({ status: 'unverified', reply: 'Reached a sign-in page in the shared browser tab and stopped before acting.' });
+      .toEqual({ status: 'unverified', reply: 'Reached a sign-in page and stopped.' });
     expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'acted_unverified', interstitial: 'error', acted: true, result: poison }))
-      .toEqual({ status: 'unverified', reply: 'I acted on the shared browser page, but reached an error page instead. I did not try again.' });
+      .toEqual({ status: 'unverified', reply: 'Acted on the page, but reached an error page.' });
     expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'acted_unverified', interstitial: 'login', acted: true, result: poison }))
-      .toEqual({ status: 'unverified', reply: 'I acted on the shared browser page, but reached a sign-in page instead. I did not try again.' });
+      .toEqual({ status: 'unverified', reply: 'Acted on the page, but reached a sign-in page.' });
     expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'acted_unverified', interstitial: 'consent', acted: true, result: poison }))
-      .toEqual({ status: 'unverified', reply: 'I acted on the shared browser page, but reached a consent page instead. I did not try again.' });
+      .toEqual({ status: 'unverified', reply: 'Acted on the page, but reached a consent page.' });
+
+    // Owner-facing control/browser replies stay non-empty (no PI re-execution), concise, and free of gratuitous
+    // self-verification or no-retry narration while preserving exact terminal statuses (#2594 / #2563).
+    const gratuitousNarration = /\b(?:I did not (?:try|scroll|click(?: it)?) again|Nothing was retried|I did nothing else|I left it there without clicking anything)\b/iu;
+    const ownerReplies = [
+      webOpenTerminal('YouTube', 'ok', { status: 'completed', navigated: true }),
+      webOpenTerminal('YouTube', 'ok', { status: 'unverified', navigated: true }),
+      webOpenTerminal('YouTube', 'ok', { status: 'unverified', navigated: true, interstitial: 'login' }),
+      webOpenTerminal('YouTube', 'ok', { status: 'unverified', navigated: false }),
+      webOpenTerminal('YouTube', 'error', { failure: 'Opened https://www.youtube.com/ in the internal browser, then reached the 90-second time limit.' }),
+      webOpenTerminal('YouTube', 'error', { outcomeUnknown: true }),
+      webOpenTerminal('YouTube', 'error', {}),
+      webOpenTerminal('YouTube', 'refused', {}),
+      browserSharedTerminal('ok', { status: 'completed', actionOutcome: 'scrolled_down' }),
+      browserSharedTerminal('ok', { status: 'completed', actionOutcome: 'continuous_scroll_stopped' }),
+      browserSharedTerminal('ok', { status: 'completed', actionOutcome: 'observed' }),
+      browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'scroll_up_unverified' }),
+      browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'acted_unverified' }),
+      browserSharedTerminal('ok', { status: 'not_completed', actionOutcome: 'not_completed' }),
+      browserSharedTerminal('error', { outcomeUnknown: true }),
+      browserSharedTerminal('error', {}),
+      workspaceCommandTerminal('Settings', { operation: 'navigate' }, 'ok', { applied: true }),
+      workspaceCommandTerminal('Settings', { operation: 'navigate' }, 'ok', { applied: false }),
+      workspaceCommandTerminal('Settings', { operation: 'navigate' }, 'error', { outcomeUnknown: true }),
+      workspaceCommandTerminal('Settings', { operation: 'navigate' }, 'error', {}),
+      workspaceCommandTerminal('Settings', { operation: 'navigate' }, 'refused', {}),
+    ];
+    for (const resolution of ownerReplies) {
+      expect(resolution.reply.trim().length, resolution.reply).toBeGreaterThan(0);
+      expect(resolution.reply).not.toMatch(gratuitousNarration);
+    }
+    for (const status of ['missing', 'ambiguous', 'unsupported'] as const) {
+      const reply = windowsNoExecReply(status, 'desktop');
+      expect(reply.trim().length, status).toBeGreaterThan(0);
+      expect(reply).not.toMatch(gratuitousNarration);
+    }
 
     // 6. Auth & audit guards enforced BEFORE no-exec terminal (missing principal or toolCallStore returns null, 0 dispatches).
     nextAnswers = (body) => partitionedAnswers(body, { route: windowsTerminalChoices.missing });
@@ -6347,7 +6382,7 @@ describe('the real Windows Chat turn for a web destination', () => {
           title: `404 Not Found ${poison}`,
           elements: [{ index: 0, role: 'heading', name: `Not found ${poison}`, value: '' }],
         },
-        expectedReply: 'I acted on the shared browser page, but reached an error page instead. I did not try again.',
+        expectedReply: 'Acted on the page, but reached an error page.',
       },
       {
         kind: 'login',
@@ -6356,7 +6391,7 @@ describe('the real Windows Chat turn for a web destination', () => {
           title: `Sign in ${poison}`,
           elements: [{ index: 0, role: 'heading', name: `Sign in ${poison}`, value: '' }],
         },
-        expectedReply: 'I acted on the shared browser page, but reached a sign-in page instead. I did not try again.',
+        expectedReply: 'Acted on the page, but reached a sign-in page.',
       },
       {
         kind: 'consent',
@@ -6365,7 +6400,7 @@ describe('the real Windows Chat turn for a web destination', () => {
           title: `Before you continue ${poison}`,
           elements: [{ index: 0, role: 'button', name: `Accept all ${poison}`, value: '' }],
         },
-        expectedReply: 'I acted on the shared browser page, but reached a consent page instead. I did not try again.',
+        expectedReply: 'Acted on the page, but reached a consent page.',
       },
     ];
 
@@ -6831,7 +6866,7 @@ describe('the real Windows Chat turn for a web destination', () => {
     finishFirstTurn?.();
     const activeTurnRes = await activeTurnPromise;
     expect(activeTurnRes.statusCode).toBe(200);
-    expect(activeTurnRes.body).toContain('Stopped continuous scrolling on the shared browser page.');
+    expect(activeTurnRes.body).toContain('Stopped scrolling.');
     // Standalone scroll stop did NOT invoke PI a second time.
     expect(steerPiInputs).toHaveLength(1);
 

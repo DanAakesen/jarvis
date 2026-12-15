@@ -12270,7 +12270,7 @@ describe('windows-app-decision-adapter', () => {
         expect(transportPosts).toBe(1);
         expect(budgetRes).not.toBeNull();
         expect(budgetRes?.terminalStatus).toBe('failed');
-        expect(budgetRes?.reply).toContain('nothing was changed');
+        expect(budgetRes?.reply).toBe('The Windows command timed out before running.');
 
         // 2g. Positively classified ordinary conversation on v2 -> reaches PI cleanly (1 POST, 1 PI input, 0 dispatches).
         transportPosts = 0;

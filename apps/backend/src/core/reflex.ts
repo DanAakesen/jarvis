@@ -1717,11 +1717,11 @@ export function createJevReflexClassifier(
 }
 
 export function windowsNoExecReply(status: WindowsCommandNoExecReason, surface?: WindowsTurnOrigin['surface']): string {
-  if (status === 'missing') return 'I could not find that target on the current screen, so nothing was changed.';
-  if (status === 'ambiguous') return 'That command is ambiguous on the current screen, so I did not act. Please specify which target you want.';
+  if (status === 'missing') return 'Could not find that target on the current screen.';
+  if (status === 'ambiguous') return 'That command is ambiguous on the current screen. Specify which target you want.';
   return surface === 'widget'
-    ? 'That command is not supported in the compact widget, so nothing was changed.'
-    : 'That Windows app or browser command is not supported here, so nothing was changed.';
+    ? 'That command is not supported in the compact widget.'
+    : 'That command is not supported here.';
 }
 
 function windowsNoExecAction(
@@ -1803,7 +1803,7 @@ function resolveWindowsNoExecTerminal(
     return null;
   }
   if (classification.needsConfirmation) {
-    const reply = 'I did not run that command because it requires explicit confirmation. Nothing was changed.';
+    const reply = 'Did not run that command; it requires confirmation.';
     return windowsNoExecAction(
       'refused',
       'confirmation_required',
@@ -1868,9 +1868,9 @@ function windowsV2ControlReply(
     case 'shrink':
       return `Made ${safeTarget} smaller.`;
     case 'move-before':
-      return `Moved ${safeTarget} earlier in the layout.`;
+      return `Moved ${safeTarget} earlier.`;
     case 'move-after':
-      return `Moved ${safeTarget} later in the layout.`;
+      return `Moved ${safeTarget} later.`;
     case 'append':
       return `Added text to ${safeTarget}.`;
     case 'replace':
@@ -1933,7 +1933,7 @@ function formatReplayedWindowsV2ReflexResult(
     topic: outcome.receipt.topic,
     intent: outcome.intent,
   };
-  const reply = outcome.answer.trim() || `Showed ${showReq.topic} in the Windows app.`;
+  const reply = outcome.answer.trim() || `Showed ${showReq.topic}.`;
   const note = `Windows v2 show-data (${showReq.topic}) applied: ${reply}`;
   return {
     tool: 'workspace_command',
@@ -1959,9 +1959,9 @@ function windowsV2ErrorOutcomeAndStatus(error: WindowsAppDecisionExecutionError)
 }
 
 const WINDOWS_V2_FALLBACK_REASON: Readonly<Record<'refused' | 'unverified' | 'failed', string>> = {
-  refused: 'The Windows app command was refused, so nothing was changed.',
-  unverified: 'The Windows app command was sent, but its outcome could not be confirmed. Check the Windows app before retrying.',
-  failed: 'The Windows app command could not be completed, so nothing was changed.',
+  refused: 'The Windows command was refused.',
+  unverified: 'Sent the Windows command, but could not confirm its outcome. Check the Windows app before retrying.',
+  failed: 'The Windows command failed.',
 };
 
 function sanitizeWindowsV2FailureReason(
@@ -2051,7 +2051,7 @@ function makeWindowsV2AuditUnavailableError(): WindowsAppDecisionExecutionError 
     kind: 'error',
     code: 'unavailable',
     reason: 'audit_unavailable',
-    message: 'I could not run that Windows command because audit logging is unavailable. Nothing was changed.',
+    message: 'Could not run that Windows command because audit logging is unavailable.',
     terminal: true,
     retryable: false,
     fallbackToPi: false,
@@ -2066,7 +2066,7 @@ function makeWindowsV2FailureFromJev(failure: JevFailure['failure']): WindowsApp
       kind: 'error',
       code: 'unavailable',
       reason: 'decision_rate_limited',
-      message: 'The Decision service is rate-limited right now, so I did not change anything in the Windows app.',
+      message: 'The decision service is rate-limited right now, so that command did not run.',
       terminal: true,
       retryable: false,
       fallbackToPi: false,
@@ -2079,7 +2079,7 @@ function makeWindowsV2FailureFromJev(failure: JevFailure['failure']): WindowsApp
       kind: 'error',
       code: 'unavailable',
       reason: 'decision_timeout',
-      message: 'The Windows command timed out before completing classification, so nothing was changed.',
+      message: 'The Windows command timed out before running.',
       terminal: true,
       retryable: false,
       fallbackToPi: false,
@@ -2092,7 +2092,7 @@ function makeWindowsV2FailureFromJev(failure: JevFailure['failure']): WindowsApp
       kind: 'error',
       code: 'failed',
       reason: 'decision_invalid_answer',
-      message: 'The Decision service returned an unusable answer for this Windows command, so nothing was changed.',
+      message: 'Could not resolve that Windows command.',
       terminal: true,
       retryable: false,
       fallbackToPi: false,
@@ -2104,7 +2104,7 @@ function makeWindowsV2FailureFromJev(failure: JevFailure['failure']): WindowsApp
     kind: 'error',
     code: 'unavailable',
     reason: 'decision_unavailable',
-    message: 'The Decision service is unavailable right now, so I did not change anything in the Windows app.',
+    message: 'The decision service is unavailable right now, so that command did not run.',
     terminal: true,
     retryable: false,
     fallbackToPi: false,
@@ -2137,7 +2137,7 @@ async function executeWindowsV2ReflexAction(
         kind: 'error',
         code: 'failed',
         reason: 'decision_multiple_attempts',
-        message: 'The Decision provider attempted more than one call for a single Windows v2 turn, so nothing was changed.',
+        message: 'Could not resolve that Windows command cleanly, so it did not run.',
         terminal: true,
         retryable: false,
         fallbackToPi: false,
@@ -2191,7 +2191,7 @@ async function executeWindowsV2ReflexAction(
       request.server.jarvisActivityHub.publish({ type: 'failed', activityId, source, ...activityMessage });
     }
     if (signal.aborted) return { handled: true, result: null };
-    const failure = 'The Windows app command failed unexpectedly. Nothing was retried.';
+    const failure = 'The Windows command failed unexpectedly.';
     return {
       handled: true,
       result: {
@@ -2237,7 +2237,7 @@ async function executeWindowsV2ReflexAction(
       );
       if (!recorded) {
         request.server.systemHealthDiagnostics.record('failed');
-        const failure = 'I sent that Windows command, but could not record its result, so I cannot confirm its status. I did not try again.';
+        const failure = 'Sent that Windows command, but could not record its result to confirm its status.';
         return {
           handled: true,
           result: {
@@ -2306,7 +2306,7 @@ async function executeWindowsV2ReflexAction(
     );
     if (!recorded) {
       request.server.systemHealthDiagnostics.record('failed');
-      const failure = 'I ran that Windows command, but could not record its result, so I cannot confirm its status. I did not try again.';
+      const failure = 'Ran that Windows command, but could not record its result to confirm its status.';
       return {
         handled: true,
         result: {
@@ -2368,7 +2368,7 @@ async function executeWindowsV2ReflexAction(
   );
   if (!recorded) {
     request.server.systemHealthDiagnostics.record('failed');
-    const failure = 'I opened that Windows data view, but could not record its result, so I cannot confirm its status. I did not try again.';
+    const failure = 'Opened that Windows data view, but could not record its result to confirm its status.';
     return {
       handled: true,
       result: {
@@ -2392,7 +2392,7 @@ async function executeWindowsV2ReflexAction(
   request.server.jarvisActivityHub.publish({
     type: 'tool-call-finished', activityId, source, toolName: 'workspace_command', outcome: 'ok', ...activityMessage,
   });
-  const reply = outcome.answer.trim() || `Showed ${showReq.topic} in the Windows app.`;
+  const reply = outcome.answer.trim() || `Showed ${showReq.topic}.`;
   const note = `Windows v2 show-data (${showReq.topic}) applied: ${reply}`;
   return {
     handled: true,
@@ -2504,7 +2504,7 @@ export async function executeReflexAction(
       source: request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
     });
     const fallbackReply = target.windowsCommand
-      ? 'I ran that command, but could not record its result, so I cannot confirm its status. I did not try again.'
+      ? 'Ran that command, but could not record its result to confirm its status.'
       : undefined;
     return {
       tool: target.tool.name,
@@ -2772,13 +2772,13 @@ export function webOpenTerminal(name: string, outcome: ToolCallOutcome, result: 
       return {
         status: 'unverified',
         reply: stop
-          ? `Opened ${name}, but it is showing ${stop}. I left it there without clicking anything.`
-          : `Opened ${name}, but I could not confirm that the right page loaded. I did nothing else.`,
+          ? `Opened ${name}, showing ${stop}.`
+          : `Opened ${name}, but could not confirm the page loaded.`,
       };
     }
     return {
       status: 'unverified',
-      reply: `I asked the browser to open ${name}, but could not confirm that it did. I did not try again; check the browser first.`,
+      reply: `Asked the browser to open ${name}, but could not confirm it opened. Check the browser.`,
     };
   }
   if (outcome === 'error') {
@@ -2787,19 +2787,19 @@ export function webOpenTerminal(name: string, outcome: ToolCallOutcome, result: 
       return {
         status: 'unverified',
         reply: /time limit/u.test(value.failure)
-          ? `Opened ${name}, but the page did not finish loading in time for me to check it. I did nothing else and did not try again.`
-          : `Opened ${name}, but I could not read the page to confirm it loaded. I did nothing else and did not try again.`,
+          ? `Opened ${name}, but the page did not finish loading in time to check.`
+          : `Opened ${name}, but could not read the page to confirm it loaded.`,
       };
     }
     if (value?.outcomeUnknown === true) {
       return {
         status: 'unverified',
-        reply: `I asked the browser to open ${name}, but it did not confirm, so I cannot tell whether it opened. I did not try again; check the browser first.`,
+        reply: `Asked the browser to open ${name}, but got no confirmation. Check the browser.`,
       };
     }
     return {
       status: 'failed',
-      reply: `I could not open ${name}: the browser did not accept the request.`,
+      reply: `Could not open ${name}; the browser did not accept the request.`,
     };
   }
   const refusal = typeof value?.refused === 'string' && value.refused.trim() ? value.refused.trim() : undefined;
@@ -2809,8 +2809,8 @@ export function webOpenTerminal(name: string, outcome: ToolCallOutcome, result: 
   return {
     status,
     reply: refusal
-      ? `I did not open ${name}: ${refusal}`
-      : `I did not open ${name} because the request was refused. Nothing was changed.`,
+      ? `Did not open ${name}: ${refusal}`
+      : `Did not open ${name}; the request was refused.`,
   };
 }
 
@@ -2820,21 +2820,21 @@ export function webOpenReply(name: string, outcome: ToolCallOutcome, result: unk
 }
 
 const browserActionOutcomeReplies: Readonly<Record<BrowserActionOutcome, string>> = {
-  scrolled_down: 'Scrolled down on the shared browser page.',
-  scrolled_up: 'Scrolled up on the shared browser page.',
-  continuous_scroll_started_down: 'Started continuous scrolling down on the shared browser page.',
-  continuous_scroll_started_up: 'Started continuous scrolling up on the shared browser page.',
-  continuous_scroll_stopped: 'Stopped continuous scrolling on the shared browser page.',
-  at_bottom: 'The shared browser page is already at the bottom, so nothing was scrolled.',
-  at_top: 'The shared browser page is already at the top, so nothing was scrolled.',
-  scroll_down_unverified: 'I sent one scroll down command on the shared browser page, but could not verify movement. I did not scroll again.',
-  scroll_up_unverified: 'I sent one scroll up command on the shared browser page, but could not verify movement. I did not scroll again.',
-  clicked: 'Clicked the requested control on the shared browser page.',
-  click_unchanged: 'I clicked the requested control once on the shared browser page, but the page did not appear to change. I did not click it again.',
-  verified: 'Completed the requested action on the shared browser page.',
-  observed: 'Read the shared browser page without changing anything.',
-  acted_unverified: 'I acted on the shared browser page, but could not confirm the result. I did not try again.',
-  not_completed: 'I could not complete that on the shared browser page. I did not try again.',
+  scrolled_down: 'Scrolled down.',
+  scrolled_up: 'Scrolled up.',
+  continuous_scroll_started_down: 'Scrolling down.',
+  continuous_scroll_started_up: 'Scrolling up.',
+  continuous_scroll_stopped: 'Stopped scrolling.',
+  at_bottom: 'Already at the bottom.',
+  at_top: 'Already at the top.',
+  scroll_down_unverified: 'Sent scroll down, but could not confirm movement.',
+  scroll_up_unverified: 'Sent scroll up, but could not confirm movement.',
+  clicked: 'Clicked.',
+  click_unchanged: 'Clicked the control, but the page did not appear to change.',
+  verified: 'Done.',
+  observed: 'Checked the page.',
+  acted_unverified: 'Sent the browser action, but could not confirm the result.',
+  not_completed: 'Could not complete that browser action.',
 };
 
 /**
@@ -2851,7 +2851,7 @@ export function browserSharedTerminal(outcome: ToolCallOutcome, result: unknown)
     if (value?.status === 'completed') {
       if (actionOutcome) return { status: 'completed', reply: browserActionOutcomeReplies[actionOutcome] };
       if (value.navigated === true) {
-        return { status: 'completed', reply: 'Opened the requested page in the shared browser tab.' };
+        return { status: 'completed', reply: 'Opened the page.' };
       }
       if (value.acted === false) {
         return { status: 'completed', reply: browserActionOutcomeReplies.observed };
@@ -2863,40 +2863,40 @@ export function browserSharedTerminal(outcome: ToolCallOutcome, result: unknown)
         return {
           status: 'unverified',
           reply: value.acted === true
-            ? 'I acted on the shared browser page, but reached a sign-in page instead. I did not try again.'
-            : 'Reached a sign-in page in the shared browser tab and stopped before acting.',
+            ? 'Acted on the page, but reached a sign-in page.'
+            : 'Reached a sign-in page and stopped.',
         };
       }
       if (value.interstitial === 'consent') {
         return {
           status: 'unverified',
           reply: value.acted === true
-            ? 'I acted on the shared browser page, but reached a consent page instead. I did not try again.'
-            : 'Reached a consent page in the shared browser tab and stopped before acting.',
+            ? 'Acted on the page, but reached a consent page.'
+            : 'Reached a consent page and stopped.',
         };
       }
       if (value.interstitial === 'error') {
         return {
           status: 'unverified',
           reply: value.acted === true
-            ? 'I acted on the shared browser page, but reached an error page instead. I did not try again.'
-            : 'Reached an error page in the shared browser tab and stopped before acting.',
+            ? 'Acted on the page, but reached an error page.'
+            : 'Reached an error page and stopped.',
         };
       }
       if (actionOutcome) return { status: 'unverified', reply: browserActionOutcomeReplies[actionOutcome] };
       if (value.acted === false) {
-        return { status: 'unverified', reply: 'I could not verify the shared browser page, so nothing was changed.' };
+        return { status: 'unverified', reply: 'Could not verify the page, so did not act.' };
       }
       return { status: 'unverified', reply: browserActionOutcomeReplies.acted_unverified };
     }
     if (value?.status === 'not_completed') {
       if (actionOutcome) return { status: 'failed', reply: browserActionOutcomeReplies[actionOutcome] };
       if (value.acted === false) {
-        return { status: 'failed', reply: 'I could not complete that on the shared browser page, so nothing was changed.' };
+        return { status: 'failed', reply: 'Could not complete that; nothing ran on the page.' };
       }
       return { status: 'failed', reply: browserActionOutcomeReplies.not_completed };
     }
-    return { status: 'unverified', reply: 'I could not confirm the result on the shared browser page. I did not try again.' };
+    return { status: 'unverified', reply: 'Could not confirm the browser result.' };
   }
   if (outcome === 'refused') {
     const refusal = typeof value?.refused === 'string' && value.refused.trim() ? value.refused.trim() : undefined;
@@ -2905,14 +2905,14 @@ export function browserSharedTerminal(outcome: ToolCallOutcome, result: unknown)
         : 'refused';
     return {
       status,
-      reply: refusal ?? 'I could not run that command on the shared browser page because it was refused. Nothing was changed.',
+      reply: refusal ?? 'The browser action was refused.',
     };
   }
   const failure = typeof value?.failure === 'string' && value.failure.trim() ? value.failure.trim() : undefined;
   if (value?.outcomeUnknown === true) {
-    return { status: 'unverified', reply: failure ?? 'I could not confirm whether the browser command completed. I did not try again.' };
+    return { status: 'unverified', reply: failure ?? 'Sent the browser command, but could not confirm the result. Check the page.' };
   }
-  return { status: 'failed', reply: failure ?? 'The browser command failed. I did not try again.' };
+  return { status: 'failed', reply: failure ?? 'The browser command failed.' };
 }
 
 /**
@@ -2968,8 +2968,8 @@ export function workspaceCommandTerminal(
         return {
           status: 'completed',
           reply: arguments_.arrangement === 'tiled'
-            ? 'Arranged the workspace windows side by side.'
-            : 'Layered the workspace windows.',
+            ? 'Arranged the windows side by side.'
+            : 'Layered the windows.',
         };
       }
       const verb = operation === 'close' ? 'Closed'
@@ -2982,24 +2982,24 @@ export function workspaceCommandTerminal(
     }
     return {
       status: 'unverified',
-      reply: 'I sent that Windows app command, but could not confirm that it was applied. I did not try again.',
+      reply: 'Sent the Windows command, but could not confirm it was applied.',
     };
   }
   if (outcome === 'refused') {
     const refusal = typeof value?.refused === 'string' && value.refused.trim() ? value.refused.trim() : undefined;
     return {
       status: classifyWorkspaceRefusalStatus(refusal),
-      reply: refusal ?? 'I could not run that Windows app command because it was refused. Nothing was changed.',
+      reply: refusal ?? 'The Windows command was refused.',
     };
   }
   const failure = typeof value?.failure === 'string' && value.failure.trim() ? value.failure.trim() : undefined;
   if (value?.outcomeUnknown === true) {
     return {
       status: 'unverified',
-      reply: failure ?? 'I sent that Windows app command, but could not confirm whether it was applied. I did not try again.',
+      reply: failure ?? 'Sent the Windows command, but could not confirm whether it was applied.',
     };
   }
-  return { status: 'failed', reply: failure ?? 'The Windows app command failed. Nothing was retried.' };
+  return { status: 'failed', reply: failure ?? 'The Windows command failed.' };
 }
 
 /**
@@ -3695,7 +3695,7 @@ export async function runReflexTurn(
           kind: 'error',
           code: 'failed',
           reason: 'unexpected_error',
-          message: 'The Windows app command failed unexpectedly. Nothing was retried.',
+          message: 'The Windows command failed unexpectedly.',
           terminal: true,
           retryable: false,
           fallbackToPi: false,
