@@ -551,7 +551,12 @@ try {
       logger.warn({ provider }, 'decision.provider_unavailable');
     },
   });
-  const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
+  const reflexClassifier = createJevReflexClassifier(
+    decisions.resolve,
+    decisions.fetch,
+    undefined,
+    decisions.singleAttemptFetch,
+  );
   const decisionsAvailable = Boolean(jevSecretClient || (credential && decisionHosts.length > 0));
   const pcActPlanner = decisionsAvailable ? createJevPcActPlanner(decisions.resolve, decisions.fetch) : undefined;
   const browserAgent = decisionsAvailable && config.foundryProjectEndpoint && credential

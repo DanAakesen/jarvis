@@ -15,8 +15,10 @@ import { WINDOWS_DECISION_MAX_REQUEST_BYTES } from './windows-app-decision-contr
 import {
   DECISION_CHOICE_MAX_OPTIONS,
   WINDOWS_APP_DECISION_STATE_KEY,
+  WINDOWS_APP_V2_ACTION_ENUM_TEXT,
   WINDOWS_OWNER_TEXT_MAX_CHARS,
   WindowsAppDecisionBudgetError,
+  alignWholeRequestQuestionForV2,
   augmentDecisionRequest,
   buildWindowsAppDecisionAugmentation,
   decodeWindowsAppDecision,
@@ -109,10 +111,10 @@ const DEGRADED_STRIPPED_SPOKEN_DOMAIN_PATTERN = /^spoken_domain_/u;
 const COMMAND_DIGEST_HEX_PATTERN = /^[a-f0-9]{64}$/u;
 
 const DEGRADED_ROUTE_CRITERIA: Readonly<Record<string, string>> = Object.freeze({
-  noncommand: 'Not a Windows app v2 data, control, toggle, draft, or layout command.',
+  noncommand: `Not a Windows app v2 data or screen-control command (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}).`,
   analysis_only: 'Analysis, advice, or planning beyond showing/reading app data, with no app command.',
   show_data: 'Show, highlight, or answer a factual question from one of the 7 app data topics.',
-  control: 'Act on a Windows control, toggle, picker/chart item, draft edit/save, or layout edit/save.',
+  control: `Act on a Windows screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}).`,
   unsupported_app_command: 'Windows app command that is unsupported, destructive, or impossible.',
   ambiguous_app_command: 'Windows app command whose target, action, or value is ambiguous.',
 });
@@ -230,6 +232,7 @@ export interface PreparedWindowsAppDecisionDegraded<TRequest extends ReflexDecis
   readonly turnId: string;
   readonly channel: WindowsAppDecisionChannel;
   readonly voiceMode?: WindowsAppVoiceMode;
+  readonly commandTarget?: 'desktop';
   readonly rawTextHash: string;
   readonly degradedReason: string;
   readonly degradedError: WindowsAppDecisionExecutionError;
@@ -287,6 +290,13 @@ export interface WindowsAppDecisionExecuteOptions {
   readonly turnLedger?: WindowsAppDecisionTurnLedger;
   readonly now?: () => Date;
   readonly createCommandId?: () => string;
+  /**
+   * Optional pre-work hook invoked immediately before any backend read (show-data) or broker dispatch (control).
+   * Returning `{ ok: false, error }` fails closed before any read or dispatch without recording a permanent action block.
+   */
+  readonly onBeforeWork?: () =>
+    | { readonly ok: true }
+    | { readonly ok: false; readonly error: WindowsAppDecisionExecutionError };
 }
 
 export type WindowsAppDecisionTurnOutcome =
@@ -454,7 +464,7 @@ export class WindowsAppDecisionTurnLedger {
 
   private pruneExpired(nowMs: number): void {
     for (const [key, entry] of this.records) {
-      if (entry.expiresAtMs <= nowMs && !this.isTurnActive(key)) {
+      if (entry.expiresAtMs <= nowMs && !this.hasInFlightAction(entry)) {
         this.records.delete(key);
       }
     }
@@ -496,7 +506,7 @@ export class WindowsAppDecisionTurnLedger {
     this.pruneExpired(nowMs);
     const entry = this.records.get(turnKey);
     if (!entry) return undefined;
-    if (entry.expiresAtMs <= nowMs && !this.isTurnActive(turnKey)) {
+    if (entry.expiresAtMs <= nowMs && !this.hasInFlightAction(entry)) {
       this.records.delete(turnKey);
       return undefined;
     }
@@ -511,7 +521,7 @@ export class WindowsAppDecisionTurnLedger {
     this.pruneExpired(nowMs);
     const entry = this.records.get(turnKey);
     if (!entry) return false;
-    if (entry.expiresAtMs <= nowMs && !this.isTurnActive(turnKey)) {
+    if (entry.expiresAtMs <= nowMs && !this.hasInFlightAction(entry)) {
       this.records.delete(turnKey);
       return false;
     }
@@ -561,7 +571,7 @@ export class WindowsAppDecisionTurnLedger {
     }
     if (entry.attemptedActions.size === 0 && entry.attemptedRequestOutcomes.size === 0 && !this.isTurnActive(turnKey)) {
       this.records.delete(turnKey);
-    } else if (entry.expiresAtMs <= nowMs && !this.isTurnActive(turnKey)) {
+    } else if (entry.expiresAtMs <= nowMs && !this.hasInFlightAction(entry)) {
       this.records.delete(turnKey);
     }
   }
@@ -570,7 +580,7 @@ export class WindowsAppDecisionTurnLedger {
     this.pruneExpired(nowMs);
     const entry = this.records.get(turnKey);
     if (!entry) return undefined;
-    if (entry.expiresAtMs <= nowMs && !this.isTurnActive(turnKey)) {
+    if (entry.expiresAtMs <= nowMs && !this.hasInFlightAction(entry)) {
       this.records.delete(turnKey);
       return undefined;
     }
@@ -609,10 +619,10 @@ export class WindowsAppDecisionTurnLedger {
     if (waiterSignal.aborted) {
       entry.waiters = Math.max(0, entry.waiters - 1);
       if (entry.waiters === 0) {
-        entry.controller.abort();
         if (this.inFlightRequests.get(requestKey) === entry) {
           this.inFlightRequests.delete(requestKey);
         }
+        entry.controller.abort();
         return entry.promise.then((result) => ({
           cancelled: false as const,
           joined: !isLeader,
@@ -628,10 +638,11 @@ export class WindowsAppDecisionTurnLedger {
         settled = true;
         entry.waiters = Math.max(0, entry.waiters - 1);
         if (entry.waiters === 0) {
-          entry.controller.abort();
+          // Evict BEFORE aborting so a synchronous replacement triggered by abort never joins an aborted entry.
           if (this.inFlightRequests.get(requestKey) === entry) {
             this.inFlightRequests.delete(requestKey);
           }
+          entry.controller.abort();
           // Last waiter aborted: await the shared run's settled result so a post-send abort
           // preserves `dispatchState: 'uncertain'` (`dispatched: true`) instead of reporting `not_sent`.
           entry.promise.then(
@@ -684,7 +695,7 @@ export class WindowsAppDecisionTurnLedger {
       return Promise.resolve({ cancelled: true });
     }
     const existing = this.inFlightRequests.get(requestKey);
-    if (existing) {
+    if (existing && !existing.controller.signal.aborted) {
       existing.waiters += 1;
       return this.waitOnEntry<TRequest>(requestKey, existing, waiterSignal, false);
     }
@@ -757,21 +768,92 @@ function buildTurnKey(ownerId: string, scopeId: string, turnId: string): string 
   return `${ownerId.toLowerCase()}\0${scopeId}\0${turnId}`;
 }
 
+function buildAuthorityDigest(request: FastifyRequest): string {
+  const reqRecord = request as unknown as Record<string, unknown>;
+  const principalId =
+    typeof request.principal?.objectId === 'string' ? request.principal.objectId.toLowerCase() : '';
+  const tenantId =
+    typeof request.principal?.tenantId === 'string' ? request.principal.tenantId.toLowerCase() : '';
+  const hasAgent = reqRecord.agentPrincipal != null ? '1' : '0';
+  const hasRunner = reqRecord.runnerPrincipal != null ? '1' : '0';
+  const hasPiMcp = reqRecord.piMcpAccess === true ? '1' : '0';
+  const jarvisPi = typeof reqRecord.jarvisPi === 'string' ? reqRecord.jarvisPi : '';
+  const ownerSessionId = typeof request.ownerSession?.id === 'string' ? request.ownerSession.id : '';
+  return [principalId, tenantId, hasAgent, hasRunner, hasPiMcp, jarvisPi, ownerSessionId].join(':');
+}
+
 function buildRequestCoalesceKey(
   turnKey: string,
   channel: WindowsAppDecisionChannel,
   voiceMode: WindowsAppVoiceMode | undefined,
   rawTextHash: string,
+  origin: WindowsTurnOrigin,
+  authority: string,
+  commandTarget: string | undefined,
+  hasAuditStore: boolean,
 ): string {
-  return `${turnKey}\0${channel}\0${voiceMode ?? 'chat'}\0${rawTextHash}`;
+  return [
+    turnKey,
+    channel,
+    voiceMode ?? 'chat',
+    rawTextHash,
+    authority,
+    origin.surface,
+    origin.tabId ?? '',
+    origin.grant ?? '',
+    commandTarget ?? '',
+    hasAuditStore ? 'audit:1' : 'audit:0',
+  ].join('\0');
 }
 
-function buildSequentialRequestRecordKey(
-  coalesceKey: string,
-  sessionId: string,
-  revision: string | undefined,
+/**
+ * Session- and revision-independent per-turn request dedup key scoped under `(ownerId, clientId, turnId)`.
+ * Keeps replay/dedup aligned across SSE session reconnects and snapshot revision bumps while still verifying
+ * full 5-field origin and live session/revision on replay.
+ */
+function buildTurnRequestOutcomeKey(
+  channel: WindowsAppDecisionChannel,
+  voiceMode: WindowsAppVoiceMode | undefined,
+  rawTextHash: string,
+  commandTarget: string | undefined,
 ): string {
-  return `${coalesceKey}\0${sessionId}\0${revision ?? ''}`;
+  return [channel, voiceMode ?? 'chat', rawTextHash, commandTarget ?? ''].join('\0');
+}
+
+const NON_DEDUPED_ERROR_REASONS = new Set<string>([
+  'cancelled',
+  'turn_ledger_capacity',
+  'unauthorized',
+  'originating_client_mismatch',
+  'audit_unavailable',
+  'owner_text_mismatch',
+  'decision_request_collision',
+]);
+
+function shouldRecordAttemptedOutcome(outcome: WindowsAppDecisionTurnOutcome): boolean {
+  if (outcome.kind === 'control_applied' || outcome.kind === 'show_data_applied') {
+    return true;
+  }
+  if (outcome.kind === 'error') {
+    return !NON_DEDUPED_ERROR_REASONS.has(outcome.reason);
+  }
+  return false;
+}
+
+function safeRecordAttemptedRequestOutcome(
+  turnLedger: WindowsAppDecisionTurnLedger,
+  leaseTurnKey: string,
+  requestOutcomeKey: string,
+  record: RecordedTurnRequestOutcome,
+  nowMs: number,
+): void {
+  try {
+    turnLedger.recordAttemptedRequestOutcome(leaseTurnKey, requestOutcomeKey, record, nowMs);
+  } catch (error) {
+    if (!(error instanceof WindowsAppTurnLedgerCapacityError)) {
+      throw error;
+    }
+  }
 }
 
 function resolveStableTurnId(
@@ -1674,7 +1756,10 @@ function buildDegradedDecisionRequest<TRequest extends ReflexDecisionRequestShap
   const questions: Record<string, unknown> = {};
   for (const key of ['addressed', 'intent', 'needs_confirmation', 'whole_request', 'contradicted_action'] as const) {
     if (Object.hasOwn(baseRequest.questions, key)) {
-      questions[key] = baseRequest.questions[key];
+      questions[key] =
+        key === 'whole_request'
+          ? alignWholeRequestQuestionForV2(baseRequest.questions[key])
+          : baseRequest.questions[key];
     }
   }
   if (channel === 'voice') {
@@ -1843,6 +1928,7 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
   rawTextHash: string,
   degradedError: WindowsAppDecisionExecutionError,
   baseTargets?: readonly WindowsAppBaseReflexTarget[],
+  commandTarget?: 'desktop',
 ): PreparedWindowsAppDecisionDegraded<TRequest> | PreparedWindowsAppDecisionError {
   const preservedText = typeof baseRequest.state.text === 'string' ? baseRequest.state.text : rawText;
   if (rawText.length > WINDOWS_OWNER_TEXT_MAX_CHARS || preservedText.length > WINDOWS_OWNER_TEXT_MAX_CHARS) {
@@ -1900,6 +1986,7 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
     turnId,
     channel,
     ...(voiceMode ? { voiceMode } : {}),
+    ...(commandTarget ? { commandTarget } : {}),
     rawTextHash,
     degradedReason: degradedError.reason,
     degradedError,
@@ -2081,6 +2168,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
         rawTextHash,
         brokerErr,
         options.baseTargets,
+        options.commandTarget,
       );
     }
     return {
@@ -2119,6 +2207,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
         rawTextHash,
         snapErr,
         options.baseTargets,
+        options.commandTarget,
       );
     }
     return {
@@ -2181,6 +2270,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
         rawTextHash,
         invalidErr,
         options.baseTargets,
+        options.commandTarget,
       );
     }
     const reason: WindowsAppDecisionIneligibleReason =
@@ -2341,6 +2431,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
       rawTextHash,
       sizeErr,
       options.baseTargets,
+      options.commandTarget,
     );
   }
 
@@ -2527,6 +2618,44 @@ function mapDispatchExceptionToTerminalError(
   });
 }
 
+function recordPreDispatchTurnOutcome(
+  turnLedger: WindowsAppDecisionTurnLedger,
+  broker: { readonly currentTimeMs?: () => number } | undefined,
+  options: { readonly now?: () => Date },
+  prepared: PreparedWindowsAppDecisionEligible<ReflexDecisionRequestShape> | PreparedWindowsAppDecisionDegraded<ReflexDecisionRequestShape>,
+  outcome: WindowsAppDecisionTurnOutcome,
+): WindowsAppDecisionTurnOutcome {
+  if (!shouldRecordAttemptedOutcome(outcome)) {
+    return outcome;
+  }
+  const leaseTurnKey = buildTurnKey(prepared.origin.ownerId, prepared.origin.clientId, prepared.turnId);
+  const commandTarget = prepared.status === 'eligible' ? prepared.augmentation.commandTarget : prepared.commandTarget;
+  const requestOutcomeKey = buildTurnRequestOutcomeKey(
+    prepared.channel,
+    prepared.voiceMode,
+    prepared.rawTextHash,
+    commandTarget,
+  );
+  const nowMs = resolveConsistentNowMs(options, broker, turnLedger);
+  safeRecordAttemptedRequestOutcome(
+    turnLedger,
+    leaseTurnKey,
+    requestOutcomeKey,
+    {
+      outcome,
+      sessionId: prepared.sessionId,
+      ...(prepared.status === 'eligible' ? { revision: prepared.binding.revision } : {}),
+      ownerId: prepared.origin.ownerId,
+      clientId: prepared.origin.clientId,
+      originSurface: prepared.origin.surface,
+      ...(prepared.origin.tabId !== undefined ? { originTabId: prepared.origin.tabId } : {}),
+      ...(prepared.origin.grant !== undefined ? { originGrant: prepared.origin.grant } : {}),
+    },
+    nowMs,
+  );
+  return outcome;
+}
+
 function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestShape>(
   request: FastifyRequest,
   prepared: PreparedWindowsAppDecisionDegraded<TRequest>,
@@ -2534,6 +2663,10 @@ function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestS
   signal: AbortSignal,
   options: WindowsAppDecisionExecuteOptions,
 ): WindowsAppDecisionTurnOutcome {
+  const turnLedger = options.turnLedger ?? defaultWindowsAppDecisionTurnLedger;
+  const recordIfTerminal = (outcome: WindowsAppDecisionTurnOutcome): WindowsAppDecisionTurnOutcome =>
+    recordPreDispatchTurnOutcome(turnLedger, request.server.workspaceCommands, options, prepared, outcome);
+
   if (signal.aborted) {
     return makeTerminalError('unavailable', 'cancelled', 'The Windows command was cancelled before execution.');
   }
@@ -2551,17 +2684,19 @@ function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestS
 
   const unwrapped = unwrapNativeDecisionAnswersStrict(decisionResponseOrFailure);
   if (!unwrapped.ok) {
-    return unwrapped.error;
+    return recordIfTerminal(unwrapped.error);
   }
   const answers = unwrapped.answers;
   const thresholds = resolveThresholds(options.thresholds);
 
   if (Object.hasOwn(prepared.request.questions, 'addressed') || answers.addressed !== undefined) {
     if (!isValidNoulAnswer(answers.addressed)) {
-      return makeTerminalError(
-        'failed',
-        'decision_invalid_answer',
-        'The fast Decision classifier returned an invalid addressed score, so nothing was changed.',
+      return recordIfTerminal(
+        makeTerminalError(
+          'failed',
+          'decision_invalid_answer',
+          'The fast Decision classifier returned an invalid addressed score, so nothing was changed.',
+        ),
       );
     }
     if (answers.addressed.noul < thresholds.addressed) {
@@ -2581,10 +2716,12 @@ function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestS
       answers.complete_command !== undefined);
   if (shouldValidateCompleteCommand) {
     if (!isValidNoulAnswer(answers.complete_command)) {
-      return makeTerminalError(
-        'failed',
-        'decision_invalid_answer',
-        'The Voice Decision response omitted a valid complete_command score, so nothing was changed.',
+      return recordIfTerminal(
+        makeTerminalError(
+          'failed',
+          'decision_invalid_answer',
+          'The Voice Decision response omitted a valid complete_command score, so nothing was changed.',
+        ),
       );
     }
     if (answers.complete_command.noul < thresholds.completeCommand) {
@@ -2608,14 +2745,16 @@ function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestS
 
   const route = parseChoiceAnswer(answers[DEGRADED_ROUTE_QUESTION_KEY]);
   if (!route.ok || !Object.hasOwn(DEGRADED_ROUTE_CRITERIA, route.choice)) {
-    return makeTerminalError(
-      'failed',
-      'decision_invalid_answer',
-      'The degraded Windows Decision route answer was malformed, so nothing was changed.',
+    return recordIfTerminal(
+      makeTerminalError(
+        'failed',
+        'decision_invalid_answer',
+        'The degraded Windows Decision route answer was malformed, so nothing was changed.',
+      ),
     );
   }
   if (!isCertainChoice(route, thresholds.choiceConfidence, thresholds.choiceMargin)) {
-    return prepared.degradedError;
+    return recordIfTerminal(prepared.degradedError);
   }
   if (route.choice === 'noncommand') {
     return Object.freeze({
@@ -2634,7 +2773,7 @@ function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestS
     });
   }
   // App command while degraded -> stop explicitly with the underlying degraded error, zero PI fallback, zero second call.
-  return prepared.degradedError;
+  return recordIfTerminal(prepared.degradedError);
 }
 
 /**
@@ -2675,9 +2814,15 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   }
   const activeOrigin = verifiedOrigin.activeOrigin;
 
+  const turnLedger = options.turnLedger ?? defaultWindowsAppDecisionTurnLedger;
+  const recordPreDispatch = <TOutcome extends WindowsAppDecisionTurnOutcome>(outcome: TOutcome): TOutcome => {
+    recordPreDispatchTurnOutcome(turnLedger, broker, options, prepared, outcome);
+    return outcome;
+  };
+
   const unwrapped = unwrapNativeDecisionAnswersStrict(decisionResponseOrFailure);
   if (!unwrapped.ok) {
-    return unwrapped.error;
+    return recordPreDispatch(unwrapped.error);
   }
   const answers = unwrapped.answers;
   const thresholds = resolveThresholds(options.thresholds);
@@ -2691,10 +2836,12 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       answers.complete_command !== undefined);
   if (shouldValidateCompleteCommand) {
     if (!isValidNoulAnswer(answers.complete_command)) {
-      return makeTerminalError(
-        'failed',
-        'decision_invalid_answer',
-        'Voice Windows turns require a valid complete_command score, so nothing was changed.',
+      return recordPreDispatch(
+        makeTerminalError(
+          'failed',
+          'decision_invalid_answer',
+          'Voice Windows turns require a valid complete_command score, so nothing was changed.',
+        ),
       );
     }
     if (answers.complete_command.noul < thresholds.completeCommand) {
@@ -2744,10 +2891,10 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   }
 
   if (decoded.kind === 'error') {
-    return fromPlannerError(decoded);
+    return recordPreDispatch(fromPlannerError(decoded));
   }
 
-  // Enforce af1044f43 Voice final contradiction rule on matched commands.
+  // Enforce Voice final contradiction rule on matched commands.
   if (
     prepared.channel === 'voice' &&
     prepared.voiceMode === 'final' &&
@@ -2755,25 +2902,31 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   ) {
     const contradicted = parseChoiceAnswer(answers.contradicted_action);
     if (!contradicted.ok) {
-      return makeTerminalError(
-        'failed',
-        'decision_invalid_answer',
-        'The Voice final transcript returned an invalid contradicted_action answer, so nothing was changed.',
+      return recordPreDispatch(
+        makeTerminalError(
+          'failed',
+          'decision_invalid_answer',
+          'The Voice final transcript returned an invalid contradicted_action answer, so nothing was changed.',
+        ),
       );
     }
     if (contradicted.choice !== 'none') {
       if (isCertainChoice(contradicted, thresholds.choiceConfidence, thresholds.choiceMargin)) {
-        return makeTerminalError(
-          'refused',
-          'contradicted_by_final_transcript',
-          'The final Voice transcript contradicted the Windows command, so nothing was changed.',
-          { contradictedAction: contradicted.choice },
+        return recordPreDispatch(
+          makeTerminalError(
+            'refused',
+            'contradicted_by_final_transcript',
+            'The final Voice transcript contradicted the Windows command, so nothing was changed.',
+            { contradictedAction: contradicted.choice },
+          ),
         );
       }
-      return makeTerminalError(
-        'ambiguous',
-        'contradicted_action_uncertain',
-        'The final Voice transcript might have contradicted the Windows command, so nothing was changed.',
+      return recordPreDispatch(
+        makeTerminalError(
+          'ambiguous',
+          'contradicted_action_uncertain',
+          'The final Voice transcript might have contradicted the Windows command, so nothing was changed.',
+        ),
       );
     }
   }
@@ -2781,37 +2934,44 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   // Enforce base needs_confirmation rule on matched commands (no generic bypass).
   if (Object.hasOwn(prepared.request.questions, 'needs_confirmation') || answers.needs_confirmation !== undefined) {
     if (!isValidNoulAnswer(answers.needs_confirmation)) {
-      return makeTerminalError(
-        'failed',
-        'decision_invalid_answer',
-        'The Decision response returned an invalid needs_confirmation score, so nothing was changed.',
+      return recordPreDispatch(
+        makeTerminalError(
+          'failed',
+          'decision_invalid_answer',
+          'The Decision response returned an invalid needs_confirmation score, so nothing was changed.',
+        ),
       );
     }
     if (answers.needs_confirmation.noul >= thresholds.confirmation) {
-      return makeTerminalError(
-        'refused',
-        'requires_confirmation',
-        'That Windows command requires explicit confirmation before running, so nothing was changed.',
+      return recordPreDispatch(
+        makeTerminalError(
+          'refused',
+          'requires_confirmation',
+          'That Windows command requires explicit confirmation before running, so nothing was changed.',
+        ),
       );
     }
   }
 
-  // Enforce af1044f43 whole_request rule on matched commands (compound requests must not silently execute only a fragment).
-  // When Decision explicitly signaled `separatePiAnalysisRequested`, the caller executes the v2 command and hands
-  // the remaining requested analysis to PI via fastPathNote rather than rejecting the turn as a partial fragment.
+  // Enforce whole_request unconditionally on ALL matched commands — including when `separatePiAnalysisRequested` is true,
+  // so separate analysis can never bypass negation, conditional/delayed requests, external actions, or authorization.
   if (Object.hasOwn(prepared.request.questions, 'whole_request') || answers.whole_request !== undefined) {
     if (!isValidNoulAnswer(answers.whole_request)) {
-      return makeTerminalError(
-        'failed',
-        'decision_invalid_answer',
-        'The Decision response returned an invalid whole_request score, so nothing was changed.',
+      return recordPreDispatch(
+        makeTerminalError(
+          'failed',
+          'decision_invalid_answer',
+          'The Decision response returned an invalid whole_request score, so nothing was changed.',
+        ),
       );
     }
-    if (!decoded.separatePiAnalysisRequested && answers.whole_request.noul < thresholds.completeCommand) {
-      return makeTerminalError(
-        'unsupported',
-        'partial_request',
-        'Only part of the request matched a Windows command, so nothing was changed.',
+    if (answers.whole_request.noul < thresholds.completeCommand) {
+      return recordPreDispatch(
+        makeTerminalError(
+          'unsupported',
+          'partial_request',
+          'Only part of the request matched a Windows command, so nothing was changed.',
+        ),
       );
     }
   }
@@ -2865,11 +3025,13 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       boundViewId !== augmentationViewId ||
       plannedViewId !== boundViewId
     ) {
-      return makeTerminalError(
-        'stale',
-        'stale_selection',
-        'The active Windows selection window changed since it was read, so nothing was changed.',
-        { dispatchState: 'not_sent' },
+      return recordPreDispatch(
+        makeTerminalError(
+          'stale',
+          'stale_selection',
+          'The active Windows selection window changed since it was read, so nothing was changed.',
+          { dispatchState: 'not_sent' },
+        ),
       );
     }
     selectionGuard = {
@@ -2885,7 +3047,9 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
     requireActiveTurn: true,
   });
   if (!liveSnapshot.ok) {
-    return makeTerminalError(mapBrokerErrorCode(liveSnapshot.code), liveSnapshot.code, liveSnapshot.reason);
+    return recordPreDispatch(
+      makeTerminalError(mapBrokerErrorCode(liveSnapshot.code), liveSnapshot.code, liveSnapshot.reason),
+    );
   }
 
   // Re-validate plan via the shared planner validator against the fresh bound snapshot and live active clientId.
@@ -2894,18 +3058,17 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
     currentClientId: activeOrigin.clientId,
   });
   if (staleError) {
-    return fromPlannerError(staleError);
+    return recordPreDispatch(fromPlannerError(staleError));
   }
 
-  // Enforce once-only dispatch per (owner, session, turnId) using a revision-independent action fingerprint
-  // so rev-1 -> rev-2 retries or overlapping replays on the same turn never duplicate side effects, while
-  // pre-send cancellations / `not_sent` refusals are distinguished from completed or sent actions.
+  // Enforce once-only dispatch per stable (owner, client, turnId) lease using a revision-independent action fingerprint
+  // so rev-1 -> rev-2 retries, SSE session reconnects, or overlapping replays on the same turn never duplicate side effects,
+  // while pre-send cancellations / `not_sent` refusals are distinguished from completed or sent actions.
   const turnActionFingerprint = computeWindowsAppTurnActionFingerprint(decoded);
-  const turnLedger = options.turnLedger ?? defaultWindowsAppDecisionTurnLedger;
   const nowMs = resolveConsistentNowMs(options, broker, turnLedger);
-  const turnKey = buildTurnKey(prepared.binding.ownerId, prepared.binding.sessionId, prepared.turnId);
+  const leaseTurnKey = buildTurnKey(prepared.binding.ownerId, prepared.binding.clientId, prepared.turnId);
 
-  const priorActionState = turnLedger.getActionState(turnKey, turnActionFingerprint, nowMs);
+  const priorActionState = turnLedger.getActionState(leaseTurnKey, turnActionFingerprint, nowMs);
   if (
     priorActionState !== undefined ||
     options.attemptedCommandFingerprints?.has(decoded.commandFingerprint) ||
@@ -2919,7 +3082,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   }
 
   try {
-    turnLedger.recordAttemptedAction(turnKey, turnActionFingerprint, nowMs, 'in_flight');
+    turnLedger.recordAttemptedAction(leaseTurnKey, turnActionFingerprint, nowMs, 'in_flight');
   } catch (error) {
     if (error instanceof WindowsAppTurnLedgerCapacityError) {
       return makeTerminalError('unavailable', 'turn_ledger_capacity', error.message, {
@@ -2929,17 +3092,11 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
     throw error;
   }
 
-  const serialTurnKey = buildTurnKey(prepared.origin.ownerId, prepared.origin.clientId, prepared.turnId);
-  const coalesceKey = buildRequestCoalesceKey(
-    serialTurnKey,
+  const requestOutcomeKey = buildTurnRequestOutcomeKey(
     prepared.channel,
     prepared.voiceMode,
     prepared.rawTextHash,
-  );
-  const sequentialRecordKey = buildSequentialRequestRecordKey(
-    coalesceKey,
-    prepared.sessionId,
-    prepared.binding.revision,
+    prepared.augmentation.commandTarget,
   );
 
   const settleActionAttempt = (
@@ -2948,17 +3105,12 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   ): void => {
     const settleNowMs = resolveConsistentNowMs(options, broker, turnLedger);
     if (state === 'not_sent') {
-      turnLedger.clearInFlightAction(turnKey, turnActionFingerprint, settleNowMs);
-      return;
-    }
-    turnLedger.recordAttemptedAction(turnKey, turnActionFingerprint, settleNowMs, state);
-    options.attemptedCommandFingerprints?.add(decoded.commandFingerprint);
-    options.attemptedCommandFingerprints?.add(turnActionFingerprint);
-    if (recordedOutcome) {
-      try {
-        turnLedger.recordAttemptedRequestOutcome(
-          turnKey,
-          sequentialRecordKey,
+      turnLedger.clearInFlightAction(leaseTurnKey, turnActionFingerprint, settleNowMs);
+      if (recordedOutcome && shouldRecordAttemptedOutcome(recordedOutcome)) {
+        safeRecordAttemptedRequestOutcome(
+          turnLedger,
+          leaseTurnKey,
+          requestOutcomeKey,
           {
             outcome: recordedOutcome,
             sessionId: prepared.sessionId,
@@ -2971,11 +3123,29 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
           },
           settleNowMs,
         );
-      } catch (error) {
-        if (!(error instanceof WindowsAppTurnLedgerCapacityError)) {
-          throw error;
-        }
       }
+      return;
+    }
+    turnLedger.recordAttemptedAction(leaseTurnKey, turnActionFingerprint, settleNowMs, state);
+    options.attemptedCommandFingerprints?.add(decoded.commandFingerprint);
+    options.attemptedCommandFingerprints?.add(turnActionFingerprint);
+    if (recordedOutcome) {
+      safeRecordAttemptedRequestOutcome(
+        turnLedger,
+        leaseTurnKey,
+        requestOutcomeKey,
+        {
+          outcome: recordedOutcome,
+          sessionId: prepared.sessionId,
+          revision: prepared.binding.revision,
+          ownerId: prepared.origin.ownerId,
+          clientId: prepared.origin.clientId,
+          originSurface: prepared.origin.surface,
+          ...(prepared.origin.tabId !== undefined ? { originTabId: prepared.origin.tabId } : {}),
+          ...(prepared.origin.grant !== undefined ? { originGrant: prepared.origin.grant } : {}),
+        },
+        settleNowMs,
+      );
     }
   };
 
@@ -2983,8 +3153,16 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
     const commandId = (options.createCommandId ?? randomUUID)();
     const validatedBrokerRequest = buildValidatedBrokerControlRequest(decoded.command, commandId);
     if (!validatedBrokerRequest.ok) {
-      settleActionAttempt('not_sent');
+      settleActionAttempt('not_sent', validatedBrokerRequest.error);
       return validatedBrokerRequest.error;
+    }
+
+    if (options.onBeforeWork) {
+      const preCheck = options.onBeforeWork();
+      if (!preCheck.ok) {
+        settleActionAttempt('not_sent');
+        return preCheck.error;
+      }
     }
 
     const brokerRequest: WindowsControlV2Request =
@@ -3034,7 +3212,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
         'broker_failed',
         'The Windows control command failed to execute.',
       );
-      settleActionAttempt(mapped.dispatchState, mapped.dispatchState === 'not_sent' ? undefined : mapped);
+      settleActionAttempt(mapped.dispatchState, mapped);
       return mapped;
     }
   }
@@ -3044,18 +3222,27 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   try {
     bridged = bridgeShowDataPlanToResolverRequest(decoded);
   } catch (error) {
-    settleActionAttempt('not_sent');
-    if (error instanceof WindowsShowDataError) {
-      return makeTerminalError(mapShowDataErrorCode(error.code), error.code, error.message, {
-        dispatchState: 'not_sent',
-      });
+    const planErr =
+      error instanceof WindowsShowDataError
+        ? makeTerminalError(mapShowDataErrorCode(error.code), error.code, error.message, {
+            dispatchState: 'not_sent',
+          })
+        : makeTerminalError(
+            'failed',
+            'invalid_show_data_plan',
+            'The planned Windows show-data request could not be validated.',
+            { dispatchState: 'not_sent' },
+          );
+    settleActionAttempt('not_sent', planErr);
+    return planErr;
+  }
+
+  if (options.onBeforeWork) {
+    const preCheck = options.onBeforeWork();
+    if (!preCheck.ok) {
+      settleActionAttempt('not_sent');
+      return preCheck.error;
     }
-    return makeTerminalError(
-      'failed',
-      'invalid_show_data_plan',
-      'The planned Windows show-data request could not be validated.',
-      { dispatchState: 'not_sent' },
-    );
   }
 
   const showDataCommandId = (options.createCommandId ?? randomUUID)();
@@ -3105,7 +3292,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       'show_data_failed',
       'The Windows show-data command failed to execute.',
     );
-    settleActionAttempt(mapped.dispatchState, mapped.dispatchState === 'not_sent' ? undefined : mapped);
+    settleActionAttempt(mapped.dispatchState, mapped);
     return mapped;
   }
 }
@@ -3122,10 +3309,87 @@ export type SequentialWindowsAppDecisionLookupResult =
       readonly error: WindowsAppDecisionExecutionError;
     };
 
+function resolvePriorTurnRequestOutcome(
+  request: FastifyRequest,
+  expectedOrigin: WindowsTurnOrigin,
+  priorRecorded: RecordedTurnRequestOutcome,
+  liveBinding: WindowsControlV2Binding | undefined,
+): SequentialWindowsAppDecisionLookupResult {
+  const revalidated = verifyActiveOriginMatchesPrepared(
+    request,
+    expectedOrigin,
+    expectedOrigin.clientId,
+    expectedOrigin.ownerId,
+    expectedOrigin.surface,
+  );
+  if (!revalidated.ok) {
+    return { status: 'blocked', error: revalidated.error };
+  }
+  if (!doesRecordedOutcomeMatchOrigin(priorRecorded, revalidated.activeOrigin)) {
+    return {
+      status: 'blocked',
+      error: makeTerminalError(
+        'refused',
+        'originating_client_mismatch',
+        'That Windows app turn belongs to a different originating tab or grant, so it will not be replayed.',
+        { dispatchState: 'not_sent' },
+      ),
+    };
+  }
+  if (
+    priorRecorded.outcome.kind === 'control_applied' ||
+    priorRecorded.outcome.kind === 'show_data_applied'
+  ) {
+    if (
+      liveBinding &&
+      isReplayableVerifiedReceiptOutcome(
+        priorRecorded,
+        revalidated.activeOrigin,
+        liveBinding.sessionId,
+        liveBinding.revision,
+      )
+    ) {
+      return {
+        status: 'replay',
+        outcome: priorRecorded.outcome,
+        binding: liveBinding,
+      };
+    }
+    return {
+      status: 'blocked',
+      error: makeTerminalError(
+        'refused',
+        'duplicate_attempt',
+        'That Windows app turn request was already executed on an earlier session or snapshot revision and will not be repeated.',
+        { dispatchState: 'not_sent' },
+      ),
+    };
+  }
+  if (priorRecorded.outcome.kind === 'error') {
+    if (priorRecorded.outcome.dispatchState !== 'not_sent') {
+      return {
+        status: 'blocked',
+        error: makeTerminalError(
+          'refused',
+          'duplicate_attempt',
+          'That Windows app turn request was already sent or has an uncertain outcome and will not be retried.',
+          { dispatchState: priorRecorded.outcome.dispatchState },
+        ),
+      };
+    }
+    return {
+      status: 'blocked',
+      error: priorRecorded.outcome,
+    };
+  }
+  return { status: 'none' };
+}
+
 /**
  * Checks whether an identical sequential Windows v2 request can replay a verified applied receipt
  * (after revalidating authenticated owner principal and full 5-field active origin) or must be
- * blocked before calling Decision because this turn already executed or sent an action.
+ * blocked before calling Decision because this `(owner, client, turnId)` lease already attempted,
+ * refused, failed, or sent an action — including across SSE session reconnects and revision updates.
  */
 export function lookupSequentialWindowsAppDecisionOutcome(
   request: FastifyRequest,
@@ -3133,6 +3397,7 @@ export function lookupSequentialWindowsAppDecisionOutcome(
     readonly text: string;
     readonly channel: WindowsAppDecisionChannel;
     readonly voiceMode?: WindowsAppVoiceMode;
+    readonly commandTarget?: 'desktop';
     readonly turnId: string;
     readonly origin?: WindowsTurnOrigin;
     readonly turnLedger?: WindowsAppDecisionTurnLedger;
@@ -3154,26 +3419,21 @@ export function lookupSequentialWindowsAppDecisionOutcome(
     ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
     requireActiveTurn: true,
   });
-  if (!bound.ok) {
-    return { status: 'none' };
-  }
+  const liveBinding = bound.ok ? bound.value : undefined;
   const turnLedger = options.turnLedger ?? defaultWindowsAppDecisionTurnLedger;
-  const serialTurnKey = buildTurnKey(ownerOrigin.origin.ownerId, ownerOrigin.origin.clientId, options.turnId);
-  const coalesceKey = buildRequestCoalesceKey(
-    serialTurnKey,
+  const leaseTurnKey = buildTurnKey(ownerOrigin.origin.ownerId, ownerOrigin.origin.clientId, options.turnId);
+  const requestOutcomeKey = buildTurnRequestOutcomeKey(
     options.channel,
     options.voiceMode,
     hashSha256(options.text),
-  );
-  const sessionTurnKey = buildTurnKey(ownerOrigin.origin.ownerId, bound.value.sessionId, options.turnId);
-  const sequentialRecordKey = buildSequentialRequestRecordKey(
-    coalesceKey,
-    bound.value.sessionId,
-    bound.value.revision,
+    options.commandTarget,
   );
   const nowMs = resolveConsistentNowMs(options, broker, turnLedger);
-  const priorRecorded = turnLedger.getAttemptedRequestOutcome(sessionTurnKey, sequentialRecordKey, nowMs);
+  const priorRecorded = turnLedger.getAttemptedRequestOutcome(leaseTurnKey, requestOutcomeKey, nowMs);
   if (priorRecorded) {
+    return resolvePriorTurnRequestOutcome(request, ownerOrigin.origin, priorRecorded, liveBinding);
+  }
+  if (turnLedger.hasAnyTerminalAction(leaseTurnKey, nowMs)) {
     const revalidated = verifyActiveOriginMatchesPrepared(
       request,
       ownerOrigin.origin,
@@ -3184,48 +3444,6 @@ export function lookupSequentialWindowsAppDecisionOutcome(
     if (!revalidated.ok) {
       return { status: 'blocked', error: revalidated.error };
     }
-    if (!doesRecordedOutcomeMatchOrigin(priorRecorded, revalidated.activeOrigin)) {
-      return {
-        status: 'blocked',
-        error: makeTerminalError(
-          'refused',
-          'originating_client_mismatch',
-          'That Windows app turn belongs to a different originating tab or grant, so it will not be replayed.',
-          { dispatchState: 'not_sent' },
-        ),
-      };
-    }
-    if (
-      isReplayableVerifiedReceiptOutcome(
-        priorRecorded,
-        revalidated.activeOrigin,
-        bound.value.sessionId,
-        bound.value.revision,
-      ) &&
-      (priorRecorded.outcome.kind === 'control_applied' || priorRecorded.outcome.kind === 'show_data_applied')
-    ) {
-      return {
-        status: 'replay',
-        outcome: priorRecorded.outcome,
-        binding: bound.value,
-      };
-    }
-    return {
-      status: 'blocked',
-      error: makeTerminalError(
-        'refused',
-        'duplicate_attempt',
-        'That Windows app turn request was already sent or has an uncertain outcome and will not be retried.',
-        {
-          dispatchState:
-            priorRecorded.outcome.kind === 'error' && priorRecorded.outcome.dispatchState !== 'not_sent'
-              ? priorRecorded.outcome.dispatchState
-              : 'not_sent',
-        },
-      ),
-    };
-  }
-  if (turnLedger.hasAnyTerminalAction(sessionTurnKey, nowMs)) {
     return {
       status: 'blocked',
       error: makeTerminalError(
@@ -3237,6 +3455,56 @@ export function lookupSequentialWindowsAppDecisionOutcome(
     };
   }
   return { status: 'none' };
+}
+
+/**
+ * Records a pre-execution terminal failure (such as Decision budget timeout, transport failure, or
+ * invalid answer before `executeWindowsAppDecisionOutcome` runs) in the per-turn ledger so replays
+ * of the same `(ownerId, clientId, turnId, channel, voiceMode, rawTextHash)` after a reconnect or
+ * revision bump are deduped BEFORE sending another Decision request.
+ */
+export function recordFailedWindowsAppDecisionTurnAttempt(
+  request: FastifyRequest,
+  options: {
+    readonly text: string;
+    readonly channel: WindowsAppDecisionChannel;
+    readonly voiceMode?: WindowsAppVoiceMode;
+    readonly commandTarget?: 'desktop';
+    readonly turnId: string;
+    readonly origin?: WindowsTurnOrigin;
+    readonly turnLedger?: WindowsAppDecisionTurnLedger;
+    readonly now?: () => Date;
+  },
+  error: WindowsAppDecisionExecutionError,
+): void {
+  if (!shouldRecordAttemptedOutcome(error)) return;
+  const ownerOrigin = resolveAuthenticatedOwnerOrigin(request, options.origin);
+  if (!ownerOrigin.ok) return;
+  const broker = request.server.workspaceCommands;
+  const turnLedger = options.turnLedger ?? defaultWindowsAppDecisionTurnLedger;
+  const leaseTurnKey = buildTurnKey(ownerOrigin.origin.ownerId, ownerOrigin.origin.clientId, options.turnId);
+  const requestOutcomeKey = buildTurnRequestOutcomeKey(
+    options.channel,
+    options.voiceMode,
+    hashSha256(options.text),
+    options.commandTarget,
+  );
+  const nowMs = resolveConsistentNowMs(options, broker, turnLedger);
+  safeRecordAttemptedRequestOutcome(
+    turnLedger,
+    leaseTurnKey,
+    requestOutcomeKey,
+    {
+      outcome: error,
+      ownerId: ownerOrigin.origin.ownerId,
+      clientId: ownerOrigin.origin.clientId,
+      sessionId: ownerOrigin.origin.clientId,
+      originSurface: ownerOrigin.origin.surface,
+      ...(ownerOrigin.origin.tabId !== undefined ? { originTabId: ownerOrigin.origin.tabId } : {}),
+      ...(ownerOrigin.origin.grant !== undefined ? { originGrant: ownerOrigin.origin.grant } : {}),
+    },
+    nowMs,
+  );
 }
 
 export interface RunWindowsAppDecisionTurnResult<TRequest extends ReflexDecisionRequestShape> {
@@ -3480,10 +3748,21 @@ export async function runWindowsAppDecisionTurn<TRequest extends ReflexDecisionR
   const turnLedger = options.turnLedger ?? defaultWindowsAppDecisionTurnLedger;
   const broker = request.server.workspaceCommands;
   const rawTextHash = hashSha256(options.text);
-  // Key serialization and concurrent coalescing by (owner, client, turnId) BEFORE binding so queued turns
-  // (e.g., overlapping Voice partial + final) bind fresh live snapshot/revision state AFTER queue delay.
-  const serialTurnKey = buildTurnKey(ownerOrigin.origin.ownerId, ownerOrigin.origin.clientId, turnId);
-  const coalesceKey = buildRequestCoalesceKey(serialTurnKey, channel, options.voiceMode, rawTextHash);
+  // Key serialization and concurrent coalescing by stable (owner, client, turnId) lease BEFORE binding so queued turns
+  // (e.g., overlapping Voice partial + final or SSE reconnect) bind fresh live snapshot/revision state AFTER queue delay.
+  // Coalesce key isolates authority, surface, tab, grant, commandTarget, and audit-store presence.
+  const leaseTurnKey = buildTurnKey(ownerOrigin.origin.ownerId, ownerOrigin.origin.clientId, turnId);
+  const coalesceKey = buildRequestCoalesceKey(
+    leaseTurnKey,
+    channel,
+    options.voiceMode,
+    rawTextHash,
+    ownerOrigin.origin,
+    buildAuthorityDigest(request),
+    options.commandTarget,
+    Boolean(request.server.toolCallStore),
+  );
+  const requestOutcomeKey = buildTurnRequestOutcomeKey(channel, options.voiceMode, rawTextHash, options.commandTarget);
 
   const runCore = async (sharedSignal: AbortSignal): Promise<RunWindowsAppDecisionTurnResult<TRequest>> => {
     if (sharedSignal.aborted) {
@@ -3532,63 +3811,31 @@ export async function runWindowsAppDecisionTurn<TRequest extends ReflexDecisionR
       });
     }
 
-    const sessionTurnKey = buildTurnKey(prepared.origin.ownerId, prepared.sessionId, prepared.turnId);
-    const preparedRevision = prepared.status === 'eligible' ? prepared.binding.revision : undefined;
-    const sequentialRecordKey = buildSequentialRequestRecordKey(coalesceKey, prepared.sessionId, preparedRevision);
     const nowMsInner = resolveConsistentNowMs(options, broker, turnLedger);
-    const priorRecorded = turnLedger.getAttemptedRequestOutcome(sessionTurnKey, sequentialRecordKey, nowMsInner);
+    const liveBinding = prepared.status === 'eligible' ? prepared.binding : undefined;
+    const priorRecorded = turnLedger.getAttemptedRequestOutcome(leaseTurnKey, requestOutcomeKey, nowMsInner);
 
     if (priorRecorded) {
-      // Revalidate active owner principal and full 5-field origin before replaying a verified receipt.
-      const revalidated = verifyActiveOriginMatchesPrepared(
-        request,
-        prepared.origin,
-        prepared.origin.clientId,
-        prepared.origin.ownerId,
-        prepared.origin.surface,
-      );
-      if (!revalidated.ok) {
-        return Object.freeze({ prepared, decisionCalls: 0, outcome: revalidated.error });
-      }
-      if (!doesRecordedOutcomeMatchOrigin(priorRecorded, revalidated.activeOrigin)) {
-        return Object.freeze({
-          prepared,
-          decisionCalls: 0,
-          outcome: makeTerminalError(
-            'refused',
-            'originating_client_mismatch',
-            'That Windows app turn belongs to a different originating tab or grant, so it will not be replayed.',
-            { dispatchState: 'not_sent' },
-          ),
-        });
-      }
-      if (isReplayableVerifiedReceiptOutcome(priorRecorded, revalidated.activeOrigin, prepared.sessionId, preparedRevision)) {
+      const resolvedPrior = resolvePriorTurnRequestOutcome(request, prepared.origin, priorRecorded, liveBinding);
+      if (resolvedPrior.status === 'replay') {
         return Object.freeze({
           prepared,
           decisionCalls: 0,
           coalesced: true,
-          outcome: priorRecorded.outcome,
+          outcome: resolvedPrior.outcome,
         });
       }
-      // Prior outcome was sent_refused or uncertain (never redispatch!).
-      return Object.freeze({
-        prepared,
-        decisionCalls: 0,
-        outcome: makeTerminalError(
-          'refused',
-          'duplicate_attempt',
-          'That Windows app turn request was already sent or has an uncertain outcome and will not be retried.',
-          {
-            dispatchState:
-              priorRecorded.outcome.kind === 'error' && priorRecorded.outcome.dispatchState !== 'not_sent'
-                ? priorRecorded.outcome.dispatchState
-                : 'not_sent',
-          },
-        ),
-      });
+      if (resolvedPrior.status === 'blocked') {
+        return Object.freeze({
+          prepared,
+          decisionCalls: 0,
+          ...(resolvedPrior.error === priorRecorded.outcome ? { coalesced: true } : {}),
+          outcome: resolvedPrior.error,
+        });
+      }
     }
 
-    if (turnLedger.hasAnyTerminalAction(sessionTurnKey, nowMsInner)) {
+    if (turnLedger.hasAnyTerminalAction(leaseTurnKey, nowMsInner)) {
       return Object.freeze({
         prepared,
         decisionCalls: 0,
@@ -3603,6 +3850,7 @@ export async function runWindowsAppDecisionTurn<TRequest extends ReflexDecisionR
 
     const sent = await invokeSingleAttemptDecisionSender(sendDecisionRequest, prepared.request, sharedSignal);
     if (!sent.ok) {
+      recordPreDispatchTurnOutcome(turnLedger, broker, options, prepared, sent.error);
       return Object.freeze({
         prepared,
         decisionCalls: sent.decisionCalls,
@@ -3630,7 +3878,7 @@ export async function runWindowsAppDecisionTurn<TRequest extends ReflexDecisionR
     | { readonly cancelled: true }
     | { readonly cancelled: false; readonly joined: boolean; readonly result: RunWindowsAppDecisionTurnResult<TRequest> };
   try {
-    joinedResult = await turnLedger.joinOrStartInFlight<TRequest>(serialTurnKey, coalesceKey, signal, runCore);
+    joinedResult = await turnLedger.joinOrStartInFlight<TRequest>(leaseTurnKey, coalesceKey, signal, runCore);
   } catch (error) {
     if (error instanceof WindowsAppTurnLedgerCapacityError) {
       const capErr = makeTerminalError('unavailable', 'turn_ledger_capacity', error.message, {

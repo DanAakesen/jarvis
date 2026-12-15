@@ -26,6 +26,7 @@ import {
   type JevFailure,
 } from './jev.js';
 import {
+  jevDecisionModel,
   resolveSingleAttemptDecisionFetch,
   type DecisionProviderId,
   type DecisionTarget,
@@ -40,6 +41,7 @@ import {
   lookupSequentialWindowsAppDecisionOutcome,
   measureDecisionRequest,
   prepareWindowsAppDecisionRequest,
+  recordFailedWindowsAppDecisionTurnAttempt,
   WindowsAppDecisionTurnLedger,
   type NativeDecisionResponseOrAnswers,
   type PreparedWindowsAppDecisionResult,
@@ -726,10 +728,88 @@ export function createJevReflexClassifier(
   resolveTarget: DecisionTargetResolver,
   fetcher: typeof fetch = fetch,
   options: JevReflexClassifierOptions = {},
+  singleAttemptFetcher?: typeof fetch,
 ): ReflexClassifier {
   const requestTimeoutMs = options.requestTimeoutMs ?? defaultRequestTimeoutMs;
   const maxRequestBytes = options.maxRequestBytes ?? maxDecisionRequestBytes;
   const maxChoices = Math.min(maxDecisionChoices, Math.max(1, Math.floor(options.maxChoices ?? maxDecisionChoices)));
+  const singleAttemptTransport = singleAttemptFetcher ?? resolveSingleAttemptDecisionFetch(fetcher);
+
+  const probeV2WithoutDecision = (
+    text: string,
+    signal: AbortSignal,
+    context: ReflexContext | undefined,
+    failure?: JevFailure,
+  ): ReflexClassification | null => {
+    const v2Context = context?.windowsV2;
+    if (!v2Context || signal.aborted) return null;
+    const v2OwnerText = v2Context.rawText ?? text;
+    const probeBase: ReflexDecisionRequestShape = {
+      model: jevDecisionModel,
+      state: { text: v2OwnerText },
+      questions: {
+        addressed: { type: 'noul', instructions: 'Is Dan directly addressing Jarvis?' },
+        intent: {
+          type: 'choice',
+          instructions: 'Classify intent.',
+          criteria: { action: 'Action.', question: 'Question.', other: 'Other.' },
+        },
+        target: {
+          type: 'choice',
+          instructions: 'Choose one route.',
+          criteria: { main_agent: 'Use the main Jarvis agent.' },
+        },
+        whole_request: {
+          type: 'noul',
+          instructions: 'Is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command?',
+        },
+        needs_confirmation: {
+          type: 'noul',
+          instructions: 'Would the requested action require explicit confirmation?',
+        },
+      },
+    };
+    const prepared = prepareWindowsAppDecisionRequest(v2Context.request, probeBase, {
+      text: v2OwnerText,
+      channel: v2Context.channel,
+      ...(v2Context.voiceMode !== undefined ? { voiceMode: v2Context.voiceMode } : {}),
+      turnId: v2Context.turnId,
+      ...(v2Context.origin !== undefined ? { origin: v2Context.origin } : {}),
+      ...(v2Context.turnLedger !== undefined ? { turnLedger: v2Context.turnLedger } : {}),
+      maxRequestBytes: Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES),
+    });
+    if (prepared.status === 'ineligible') return null;
+    if (prepared.status === 'error') {
+      return {
+        addressed: true,
+        intent: 'action',
+        confidence: 0,
+        needsConfirmation: false,
+        target: null,
+        windowsV2: {
+          prepared,
+          rawResponse: undefined,
+          metrics: prepared.metrics ?? measureDecisionRequest(probeBase),
+          providerAttempts: 0,
+        },
+      };
+    }
+    if (!failure) return null;
+    return {
+      addressed: true,
+      intent: 'action',
+      confidence: 0,
+      needsConfirmation: false,
+      target: null,
+      windowsV2: {
+        prepared,
+        rawResponse: failure,
+        metrics: prepared.metrics,
+        providerAttempts: 0,
+        failure,
+      },
+    };
+  };
 
   const decideWith = async (
     decision: DecisionTarget,
@@ -756,7 +836,8 @@ export function createJevReflexClassifier(
         Object.keys(baseSpokenState.endChoices).length > maxChoices ||
         Object.keys(baseSpokenState.separatorChoices).length > maxChoices
       )) {
-        return { failure: 'invalid_answer' };
+        return probeV2WithoutDecision(text, signal, context, tagJevFailure({ failure: 'invalid_answer' }, decision.provider) as JevFailure)
+          ?? { failure: 'invalid_answer' };
       }
       const baseLayout = buildDecisionTargetLayout(targets, hasWindowsCommands, maxChoices, baseSpokenState);
       if (!baseLayout && !context?.windowsV2) return { failure: 'invalid_answer' };
@@ -767,7 +848,7 @@ export function createJevReflexClassifier(
       const askWholeRequest = hasWindowsCommands || turnScopes.length > 0;
       const wholeRequestInstructions = turnScopes.length === 1 && !context?.windows
         ? `Looking only at state.text, is Dan's whole message only a request for Jarvis to ${turnScopes[0]}? Answer 1 only if doing exactly that leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else, such as a search, playing something, signing in, clicking or typing on a page, another website, Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it.`
-        : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task — including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single standalone command. Answer 0 if the message is a mixed request combining multiple actions, ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, Chrome or another external browser, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of a single command.';
+        : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, showing or answering a factual question from one of Jarvis\'s Windows app data views, opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task — including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single unconditional, immediate, non-negated command (or, when Windows app v2 state is provided, that single command paired only with explicitly requested separate analysis or advice on the result). Answer 0 if the message negates the action, makes it conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question outside Jarvis\'s Windows app data views, or asks for external work (email, reminders, calendar writes, memory, web search, Chrome or another external browser, or another installed PC app).';
 
       const buildRequestForLayout = (
         layout: DecisionTargetLayout,
@@ -886,7 +967,8 @@ export function createJevReflexClassifier(
       let activeDomainByGroupChoice: Readonly<Record<string, DecisionTargetDomain>> =
         effectiveInitialLayout.domainByGroupChoice;
       let activeSpokenState: SpokenDomainChoiceState | null = baseSpokenState;
-      let singleAttemptOnly = false;
+      // Scope strict single-attempt transport (1 POST, no 429 retry, no Foundry multi-host 404 loop) to Windows turns.
+      let singleAttemptOnly = hasWindowsCommands;
       let expectCompleteCommand = isStreaming;
 
       if (v2Context) {
@@ -901,7 +983,8 @@ export function createJevReflexClassifier(
           Object.keys(v2SpokenState.endChoices).length > maxChoices ||
           Object.keys(v2SpokenState.separatorChoices).length > maxChoices
         )) {
-          return { failure: 'invalid_answer' };
+          return probeV2WithoutDecision(text, signal, context, tagJevFailure({ failure: 'invalid_answer' }, decision.provider) as JevFailure)
+            ?? { failure: 'invalid_answer' };
         }
         const askV2CompleteCommand = isStreaming || v2Context.voiceMode === 'partial';
         const v2InitialLayout = buildDecisionTargetLayout(targets, hasWindowsCommands, maxChoices, v2SpokenState)
@@ -1076,9 +1159,9 @@ export function createJevReflexClassifier(
       if (Buffer.byteLength(body) > effectiveMaxRequestBytes) return v2FailureOrBare({ failure: 'invalid_answer' });
 
       if (signal.aborted) return null;
-      // Windows v2 turns use a strict single-attempt transport: never loop Microsoft Foundry hosts on 404
+      // Windows turns use a strict single-attempt transport: never loop Microsoft Foundry hosts on 404
       // and never automatically retry HTTP 429 inside a turn.
-      const effectiveFetcher = singleAttemptOnly ? resolveSingleAttemptDecisionFetch(fetcher) : fetcher;
+      const effectiveFetcher = singleAttemptOnly ? singleAttemptTransport : fetcher;
 
       let response: Response;
       try {
@@ -1141,34 +1224,35 @@ export function createJevReflexClassifier(
       const answers = record(payload?.answers);
       if (!answers) return v2FailureOrBare({ failure: 'invalid_answer' });
 
-      if (v2Prepared?.status === 'degraded') {
-        const hasBaseRouteAnswers =
-          Object.hasOwn(activeRequest.questions, 'target') &&
-          answer(answers, 'intent', 'choice') !== undefined &&
-          answer(answers, 'target', 'choice') !== undefined &&
-          answer(answers, 'needs_confirmation', 'noul') !== undefined;
-        if (!hasBaseRouteAnswers) {
-          const degradedAddressed = answer(answers, 'addressed', 'noul')?.noul;
-          const degradedComplete = expectCompleteCommand
-            ? answer(answers, 'complete_command', 'noul')?.noul
-            : undefined;
-          return {
-            addressed: validProbability(degradedAddressed) ? degradedAddressed >= reflexAddressedThreshold : true,
-            intent: 'action',
-            confidence: 1,
-            needsConfirmation: false,
-            ...(validProbability(degradedComplete)
-              ? { completeCommand: degradedComplete >= reflexCompleteCommandThreshold }
-              : {}),
-            target: null,
-            windowsV2: {
-              prepared: v2Prepared,
-              rawResponse: { answers },
-              metrics: v2Prepared.metrics,
-              providerAttempts,
-            },
-          };
+      if (v2Prepared?.status === 'degraded' && !Object.hasOwn(activeRequest.questions, 'target')) {
+        const degradedAddressed = Object.hasOwn(activeRequest.questions, 'addressed')
+          ? answer(answers, 'addressed', 'noul')?.noul
+          : undefined;
+        const degradedComplete = expectCompleteCommand
+          ? answer(answers, 'complete_command', 'noul')?.noul
+          : undefined;
+        if (
+          (Object.hasOwn(activeRequest.questions, 'addressed') && !validProbability(degradedAddressed)) ||
+          (expectCompleteCommand && !validProbability(degradedComplete))
+        ) {
+          return v2FailureOrBare({ failure: 'invalid_answer' });
         }
+        return {
+          addressed: validProbability(degradedAddressed) ? degradedAddressed >= reflexAddressedThreshold : true,
+          intent: 'action',
+          confidence: 1,
+          needsConfirmation: false,
+          ...(validProbability(degradedComplete)
+            ? { completeCommand: degradedComplete >= reflexCompleteCommandThreshold }
+            : {}),
+          target: null,
+          windowsV2: {
+            prepared: v2Prepared,
+            rawResponse: { answers },
+            metrics: v2Prepared.metrics,
+            providerAttempts,
+          },
+        };
       }
 
       const addressed = answer(answers, 'addressed', 'noul')?.noul;
@@ -1430,7 +1514,7 @@ export function createJevReflexClassifier(
           contradictedAction: selectedContradiction === 'none' ? null : selectedContradiction,
         }),
         ...(terminalCommand ? { terminalCommand } : {}),
-        ...(v2Prepared?.status === 'eligible' ? {
+        ...(v2Prepared && (v2Prepared.status === 'eligible' || v2Prepared.status === 'degraded') ? {
           windowsV2: {
             prepared: v2Prepared,
             rawResponse: { answers },
@@ -1444,14 +1528,19 @@ export function createJevReflexClassifier(
 
   return {
     async classify(text, targets, signal, context) {
-      if (typeof text !== 'string' || !text.trim() || text.length > 20_000 || signal.aborted) return null;
+      if (typeof text !== 'string' || !text.trim() || signal.aborted) return null;
+      if (text.length > 20_000) {
+        return probeV2WithoutDecision(text, signal, context);
+      }
       let decision: DecisionTarget | undefined;
       try {
         decision = await resolveTarget(signal);
       } catch {
-        return null;
+        return probeV2WithoutDecision(text, signal, context, { failure: 'network_error' });
       }
-      if (!decision) return null;
+      if (!decision) {
+        return probeV2WithoutDecision(text, signal, context, { failure: 'network_error' });
+      }
       const result = await decideWith(decision, text, targets, signal, context);
       return result === null ? null : { ...result, provider: decision.provider };
     },
@@ -1738,8 +1827,14 @@ async function recordWindowsV2Audit(
   auditArguments: Readonly<Record<string, unknown>>,
   auditResult: Readonly<Record<string, unknown>>,
   outcome: ToolCallOutcome,
+  activityStarted = false,
 ): Promise<boolean> {
-  if (!request.server.toolCallStore) return true;
+  if (!request.server.toolCallStore) {
+    if (activityStarted) {
+      request.server.jarvisActivityHub.publish({ type: 'failed', activityId, source, ...activityMessage });
+    }
+    return false;
+  }
   try {
     await request.server.toolCallStore.record({
       messageId,
@@ -1753,6 +1848,73 @@ async function recordWindowsV2Audit(
     request.server.jarvisActivityHub.publish({ type: 'failed', activityId, source, ...activityMessage });
     return false;
   }
+}
+
+function makeWindowsV2AuditUnavailableError(): WindowsAppDecisionExecutionError {
+  return {
+    kind: 'error',
+    code: 'unavailable',
+    reason: 'audit_unavailable',
+    message: 'I could not run that Windows command because audit logging is unavailable. Nothing was changed.',
+    terminal: true,
+    retryable: false,
+    fallbackToPi: false,
+    dispatchState: 'not_sent',
+    dispatched: false,
+  };
+}
+
+function makeWindowsV2FailureFromJev(failure: JevFailure['failure']): WindowsAppDecisionExecutionError {
+  if (failure === 'rate_limited') {
+    return {
+      kind: 'error',
+      code: 'unavailable',
+      reason: 'decision_rate_limited',
+      message: 'The Decision service is rate-limited right now, so I did not change anything in the Windows app.',
+      terminal: true,
+      retryable: false,
+      fallbackToPi: false,
+      dispatchState: 'not_sent',
+      dispatched: false,
+    };
+  }
+  if (failure === 'timeout') {
+    return {
+      kind: 'error',
+      code: 'unavailable',
+      reason: 'decision_timeout',
+      message: 'The Windows command timed out before completing classification, so nothing was changed.',
+      terminal: true,
+      retryable: false,
+      fallbackToPi: false,
+      dispatchState: 'not_sent',
+      dispatched: false,
+    };
+  }
+  if (failure === 'invalid_answer') {
+    return {
+      kind: 'error',
+      code: 'failed',
+      reason: 'decision_invalid_answer',
+      message: 'The Decision service returned an unusable answer for this Windows command, so nothing was changed.',
+      terminal: true,
+      retryable: false,
+      fallbackToPi: false,
+      dispatchState: 'not_sent',
+      dispatched: false,
+    };
+  }
+  return {
+    kind: 'error',
+    code: 'unavailable',
+    reason: 'decision_unavailable',
+    message: 'The Decision service is unavailable right now, so I did not change anything in the Windows app.',
+    terminal: true,
+    retryable: false,
+    fallbackToPi: false,
+    dispatchState: 'not_sent',
+    dispatched: false,
+  };
 }
 
 async function executeWindowsV2ReflexAction(
@@ -1790,6 +1952,7 @@ async function executeWindowsV2ReflexAction(
   const activityId = randomUUID();
   const activityMessage = /^[1-9][0-9]{0,18}$/.test(messageId) && BigInt(messageId) <= 9223372036854775807n
     ? { messageId } : {};
+  let activityStarted = false;
 
   let outcome: WindowsAppDecisionTurnOutcome;
   try {
@@ -1801,9 +1964,28 @@ async function executeWindowsV2ReflexAction(
       {
         timeZone: request.server.ownerTimeZone ?? 'Europe/Copenhagen',
         turnLedger: turnLedger ?? request.server.windowsAppTurnLedger,
+        onBeforeWork: () => {
+          if (!request.server.toolCallStore) {
+            return { ok: false, error: makeWindowsV2AuditUnavailableError() };
+          }
+          if (!activityStarted) {
+            activityStarted = true;
+            request.server.jarvisActivityHub.publish({
+              type: 'tool-call-started',
+              activityId,
+              source,
+              toolName: 'workspace_command',
+              ...activityMessage,
+            });
+          }
+          return { ok: true };
+        },
       },
     );
   } catch {
+    if (activityStarted) {
+      request.server.jarvisActivityHub.publish({ type: 'failed', activityId, source, ...activityMessage });
+    }
     if (signal.aborted) return { handled: true, result: null };
     return {
       handled: true,
@@ -1826,22 +2008,62 @@ async function executeWindowsV2ReflexAction(
     return { handled: true, result: null };
   }
   if (outcome.kind === 'error') {
+    const { outcome: toolOutcome, status } = windowsV2ErrorOutcomeAndStatus(outcome);
     if (outcome.dispatched) {
-      const { outcome: toolOutcome, status } = windowsV2ErrorOutcomeAndStatus(outcome);
-      await recordWindowsV2Audit(
+      const auditArgs = { redacted: true, operation: 'windows_v2', reason: outcome.reason };
+      const auditResult = { redacted: true, status, reason: outcome.reason, dispatchState: outcome.dispatchState };
+      const recorded = await recordWindowsV2Audit(
         request, messageId, source, activityId, activityMessage,
-        { redacted: true, operation: 'windows_v2', reason: outcome.reason },
-        { redacted: true, status, reason: outcome.reason, dispatchState: outcome.dispatchState },
+        auditArgs,
+        auditResult,
         toolOutcome,
+        activityStarted,
       );
+      if (!recorded) {
+        request.server.systemHealthDiagnostics.record('failed');
+        return {
+          handled: true,
+          result: {
+            tool: 'workspace_command',
+            arguments: auditArgs,
+            result: { ...auditResult, status: 'unverified' },
+            outcome: 'error',
+            terminalStatus: 'unverified',
+            reply: 'I sent that Windows command, but could not record its result, so I cannot confirm its status. I did not try again.',
+            note: `Windows v2 command (${outcome.reason}) was dispatched, but its result could not be recorded.`,
+          },
+        };
+      }
       if (toolOutcome === 'error') request.server.systemHealthDiagnostics.record('failed');
+      if (activityStarted) {
+        request.server.jarvisActivityHub.publish({
+          type: 'tool-call-finished',
+          activityId,
+          source,
+          toolName: 'workspace_command',
+          outcome: toolOutcome,
+          ...activityMessage,
+        });
+      }
+    } else if (activityStarted) {
+      request.server.jarvisActivityHub.publish({
+        type: 'tool-call-finished',
+        activityId,
+        source,
+        toolName: 'workspace_command',
+        outcome: toolOutcome,
+        ...activityMessage,
+      });
     }
     return { handled: true, result: windowsV2ErrorResult(outcome, v2.providerAttempts) };
   }
 
-  request.server.jarvisActivityHub.publish({
-    type: 'tool-call-started', activityId, source, toolName: 'workspace_command', ...activityMessage,
-  });
+  if (!activityStarted) {
+    activityStarted = true;
+    request.server.jarvisActivityHub.publish({
+      type: 'tool-call-started', activityId, source, toolName: 'workspace_command', ...activityMessage,
+    });
+  }
 
   if (outcome.kind === 'control_applied') {
     // Privacy: audit stores only redacted structural metadata, never draft text or selection match.
@@ -1859,9 +2081,10 @@ async function executeWindowsV2ReflexAction(
       ...(outcome.receipt.revision !== undefined ? { revision: outcome.receipt.revision } : {}),
     };
     const recorded = await recordWindowsV2Audit(
-      request, messageId, source, activityId, activityMessage, auditArgs, auditResult, 'ok',
+      request, messageId, source, activityId, activityMessage, auditArgs, auditResult, 'ok', activityStarted,
     );
     if (!recorded) {
+      request.server.systemHealthDiagnostics.record('failed');
       return {
         handled: true,
         result: {
@@ -1911,9 +2134,10 @@ async function executeWindowsV2ReflexAction(
     intent: outcome.intent,
   };
   const recorded = await recordWindowsV2Audit(
-    request, messageId, source, activityId, activityMessage, auditArgs, auditResult, 'ok',
+    request, messageId, source, activityId, activityMessage, auditArgs, auditResult, 'ok', activityStarted,
   );
   if (!recorded) {
+    request.server.systemHealthDiagnostics.record('failed');
     return {
       handled: true,
       result: {
@@ -1953,7 +2177,7 @@ export async function executeReflexAction(
   mode: 'partial' | 'final' | 'undo' = 'final',
   options?: { readonly turnLedger?: WindowsAppDecisionTurnLedger },
 ): Promise<ReflexActionResult | null> {
-  if (signal.aborted || !request.principal || !request.server.toolCallStore) return null;
+  if (signal.aborted || !request.principal) return null;
   if (classification?.windowsV2) {
     const v2Outcome = await executeWindowsV2ReflexAction(
       classification.windowsV2,
@@ -1964,6 +2188,7 @@ export async function executeReflexAction(
     );
     if (v2Outcome.handled) return v2Outcome.result;
   }
+  if (!request.server.toolCallStore) return null;
   const noExecTerminal = resolveWindowsNoExecTerminal(classification, signal, mode);
   if (noExecTerminal) return noExecTerminal;
   if (reflexSkipReason(classification, request, signal, mode)) return null;
@@ -2804,6 +3029,18 @@ interface InFlightReflexV2Entry {
 }
 
 const inFlightWindowsV2Turns = new WeakMap<WindowsAppDecisionTurnLedger, Map<string, InFlightReflexV2Entry>>();
+const extraWindowsTargetProviderIds = new WeakMap<WindowsCommandTargetProvider, number>();
+let nextExtraWindowsTargetProviderId = 1;
+
+function extraWindowsTargetsDigest(provider: WindowsCommandTargetProvider | undefined): string {
+  if (!provider) return '';
+  let id = extraWindowsTargetProviderIds.get(provider);
+  if (id === undefined) {
+    id = nextExtraWindowsTargetProviderId++;
+    extraWindowsTargetProviderIds.set(provider, id);
+  }
+  return `extra:${id}`;
+}
 
 function waitOnInFlightWindowsV2Entry(
   active: Map<string, InFlightReflexV2Entry>,
@@ -2814,8 +3051,9 @@ function waitOnInFlightWindowsV2Entry(
   if (waiterSignal.aborted) {
     entry.waiters = Math.max(0, entry.waiters - 1);
     if (entry.waiters === 0) {
-      entry.controller.abort();
+      // Evict BEFORE aborting so a synchronous replacement triggered on abort never joins an aborted entry.
       if (active.get(coalesceKey) === entry) active.delete(coalesceKey);
+      entry.controller.abort();
       return entry.promise;
     }
     return Promise.resolve(null);
@@ -2827,8 +3065,8 @@ function waitOnInFlightWindowsV2Entry(
       settled = true;
       entry.waiters = Math.max(0, entry.waiters - 1);
       if (entry.waiters === 0) {
-        entry.controller.abort();
         if (active.get(coalesceKey) === entry) active.delete(coalesceKey);
+        entry.controller.abort();
         entry.promise.then(resolve, reject);
         return;
       }
@@ -2868,7 +3106,7 @@ function coalesceWindowsV2Run(
     inFlightWindowsV2Turns.set(ledger, active);
   }
   const existing = active.get(coalesceKey);
-  if (existing) {
+  if (existing && !existing.controller.signal.aborted) {
     existing.waiters += 1;
     return waitOnInFlightWindowsV2Entry(active, coalesceKey, existing, waiterSignal);
   }
@@ -2880,6 +3118,37 @@ function coalesceWindowsV2Run(
   const entry: InFlightReflexV2Entry = { controller, waiters: 1, promise: run };
   active.set(coalesceKey, entry);
   return waitOnInFlightWindowsV2Entry(active, coalesceKey, entry, waiterSignal);
+}
+
+function isActiveWindowsV2Origin(
+  request: FastifyRequest,
+  origin: WindowsTurnOrigin | undefined,
+): boolean {
+  if (!origin) return false;
+  const broker = request.server.workspaceCommands;
+  if (!broker || typeof broker.bindWindowsControlV2 !== 'function') return false;
+  const bound = broker.bindWindowsControlV2(origin, { requireActiveTurn: true });
+  if (bound.ok) return true;
+  return (
+    bound.code !== 'v1_client' &&
+    bound.code !== 'missing_snapshot' &&
+    bound.code !== 'missing_origin' &&
+    bound.code !== 'non_windows_client'
+  );
+}
+
+function reflexAuthorityDigest(request: FastifyRequest): string {
+  const reqRecord = request as unknown as Record<string, unknown>;
+  const principalId =
+    typeof request.principal?.objectId === 'string' ? request.principal.objectId.toLowerCase() : '';
+  const tenantId =
+    typeof request.principal?.tenantId === 'string' ? request.principal.tenantId.toLowerCase() : '';
+  const hasAgent = reqRecord.agentPrincipal != null ? '1' : '0';
+  const hasRunner = reqRecord.runnerPrincipal != null ? '1' : '0';
+  const hasPiMcp = reqRecord.piMcpAccess === true ? '1' : '0';
+  const jarvisPi = typeof reqRecord.jarvisPi === 'string' ? reqRecord.jarvisPi : '';
+  const ownerSessionId = typeof request.ownerSession?.id === 'string' ? request.ownerSession.id : '';
+  return [principalId, tenantId, hasAgent, hasRunner, hasPiMcp, jarvisPi, ownerSessionId].join(':');
 }
 
 /**
@@ -2912,6 +3181,33 @@ export async function runReflexTurn(
     let failedProvider: DecisionProviderId | undefined;
     let decisionMs: number | undefined;
     let actionMs: number | undefined;
+    const activeV2Turn = () => windows && options.turnEnding !== false && isActiveWindowsV2Origin(request, origin);
+    const v2Channel: WindowsAppDecisionChannel = options.source === 'chat' ? 'chat' : 'voice';
+    const v2VoiceMode: WindowsAppVoiceMode | undefined = options.source === 'voice-partial'
+      ? 'partial'
+      : options.source === 'voice-final'
+        ? 'final'
+        : undefined;
+    const recordAndFailV2 = (
+      error: WindowsAppDecisionExecutionError,
+      providerAttempts: number,
+    ): ReflexActionResult => {
+      if (turnLedger && origin) {
+        recordFailedWindowsAppDecisionTurnAttempt(
+          request,
+          {
+            text: rawText,
+            channel: v2Channel,
+            ...(v2VoiceMode !== undefined ? { voiceMode: v2VoiceMode } : {}),
+            turnId,
+            origin,
+            turnLedger,
+          },
+          error,
+        );
+      }
+      return windowsV2ErrorResult(error, providerAttempts);
+    };
     try {
       const targetsStartedAt = performance.now();
       let targets: ReflexTarget[];
@@ -2923,20 +3219,28 @@ export async function runReflexTurn(
           }),
           classificationSignal,
         );
-        if (resolvedTargets === undefined) return null;
+        if (resolvedTargets === undefined) {
+          if (budgetController.signal.aborted && !runSignal.aborted && activeV2Turn()) {
+            failureReason = 'timeout';
+            action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+            return action;
+          }
+          return null;
+        }
         targets = resolvedTargets;
       } finally {
         options.onLatency?.('reflex_targets', targetsStartedAt);
       }
-      if (classificationSignal.aborted) return null;
+      if (classificationSignal.aborted) {
+        if (budgetController.signal.aborted && !runSignal.aborted && activeV2Turn()) {
+          failureReason = 'timeout';
+          action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+          return action;
+        }
+        return null;
+      }
 
       const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
-      const v2Channel: WindowsAppDecisionChannel = options.source === 'chat' ? 'chat' : 'voice';
-      const v2VoiceMode: WindowsAppVoiceMode | undefined = options.source === 'voice-partial'
-        ? 'partial'
-        : options.source === 'voice-final'
-          ? 'final'
-          : undefined;
       const windowsContext: ReflexContext | undefined = windows && options.turnEnding !== false
         ? {
           windows: { surface: origin.surface, sharedTab },
@@ -2962,6 +3266,10 @@ export async function runReflexTurn(
           turnLedger,
         });
         if (sequential.status === 'replay') {
+          if (!request.server.toolCallStore) {
+            action = windowsV2ErrorResult(makeWindowsV2AuditUnavailableError(), 0);
+            return action;
+          }
           action = formatReplayedWindowsV2ReflexResult(sequential.outcome, sequential.binding);
           return action;
         }
@@ -2973,13 +3281,22 @@ export async function runReflexTurn(
 
       const jevStartedAt = performance.now();
       attempted = true;
+      let bareFailure: JevFailure | undefined;
       try {
         const result = await raceWithAbort(
           classifier.classify(text, targets, classificationSignal, windowsContext),
           classificationSignal,
         );
-        if (result === undefined) return null;
+        if (result === undefined) {
+          if (budgetController.signal.aborted && !runSignal.aborted && activeV2Turn()) {
+            failureReason = 'timeout';
+            action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+            return action;
+          }
+          return null;
+        }
         if (isJevFailure(result)) {
+          bareFailure = result;
           failureReason = result.failure;
           failedProvider = result.provider;
         } else {
@@ -2992,7 +3309,23 @@ export async function runReflexTurn(
       } finally {
         options.onLatency?.('jev', jevStartedAt);
       }
-      if (classificationSignal.aborted) return null;
+      if (classificationSignal.aborted) {
+        if (budgetController.signal.aborted && !runSignal.aborted && activeV2Turn()) {
+          failureReason = 'timeout';
+          action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+          return action;
+        }
+        return null;
+      }
+      if (bareFailure && activeV2Turn()) {
+        action = recordAndFailV2(makeWindowsV2FailureFromJev(bareFailure.failure), 1);
+        return action;
+      }
+      if (classification === null && !runSignal.aborted && activeV2Turn()) {
+        failureReason = 'network_error';
+        action = recordAndFailV2(makeWindowsV2FailureFromJev('network_error'), 0);
+        return action;
+      }
       decisionMs = performance.now() - startedAt;
       const actionStartedAt = performance.now();
       const executionMode: 'partial' | 'final' = options.source === 'voice-partial' ? 'partial' : 'final';
@@ -3006,7 +3339,22 @@ export async function runReflexTurn(
       }
       return action;
     } catch {
-      // Reflex is best effort; the agent stream owns the response.
+      if (!runSignal.aborted && activeV2Turn()) {
+        failureReason = 'unexpected_error';
+        action = recordAndFailV2({
+          kind: 'error',
+          code: 'failed',
+          reason: 'unexpected_error',
+          message: 'The Windows app command failed unexpectedly. Nothing was retried.',
+          terminal: true,
+          retryable: false,
+          fallbackToPi: false,
+          dispatchState: 'not_sent',
+          dispatched: false,
+        }, 0);
+        return action;
+      }
+      // Reflex is best effort for legacy/non-v2 turns; the agent stream owns the response.
       return null;
     } finally {
       if (attempted) {
@@ -3020,7 +3368,20 @@ export async function runReflexTurn(
   if (windows && options.turnEnding !== false && turnLedger) {
     const serialKey = `${origin.ownerId.toLowerCase()}\u0000${origin.clientId}\u0000${turnId}`;
     const textDigest = createHash('sha256').update(rawText, 'utf8').digest('hex');
-    const coalesceKey = `${serialKey}\u0000${options.source}\u0000${textDigest}`;
+    const sharedTabId = request.sharedScreenContext?.windowsTab?.id ?? '';
+    const extraTargetsKey = extraWindowsTargetsDigest(options.extraWindowsTargets);
+    const coalesceKey = [
+      serialKey,
+      options.source,
+      textDigest,
+      reflexAuthorityDigest(request),
+      origin.surface,
+      origin.tabId ?? '',
+      origin.grant ?? '',
+      sharedTabId,
+      extraTargetsKey,
+      request.server.toolCallStore ? 'audit:1' : 'audit:0',
+    ].join('\u0000');
     return coalesceWindowsV2Run(turnLedger, coalesceKey, serialKey, signal, executeTurn);
   }
   return executeTurn(signal);

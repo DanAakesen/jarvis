@@ -3027,7 +3027,7 @@ describe('GPT-Live authoritative client events', () => {
             addressed: noulAnswer(0.99),
             intent: choiceAnswer('action', 0.99),
             target: choiceAnswer('main_agent', 0.96),
-            whole_request: noulAnswer(0.25),
+            whole_request: noulAnswer(0.96),
             complete_command: noulAnswer(0.99),
             win_app_route: choiceAnswer('control', 0.99),
             win_app_control_action: choiceAnswer('enable', 0.99),
@@ -3125,6 +3125,289 @@ describe('GPT-Live authoritative client events', () => {
       expect(workspaceCommandsSent).toHaveLength(4);
       expect(piInputs).toHaveLength(4);
       expect(c10.content).toContain('nothing was changed');
+    }, 30_000);
+
+    it('proves real /voice WebSocket relay for legacy v1, v2 degraded failure (bad JSON/404/429 -> 1 POST, 0 PI), and v2 cancellation/takeover without poisoning replacement', async () => {
+      const writes: Array<{ id: string; role: string; text: string }> = [];
+      const store = {
+        createSession: async () => ({ id: '902', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          const id = String(3000 + writes.length);
+          writes.push({ id, role: input.role, text: input.text });
+          return {
+            id,
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+          } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+      let decisionFetchCalls = 0;
+      let nextDecisionHandler: (
+        body: { questions: Record<string, { type: string }> },
+        signal?: AbortSignal | null,
+      ) => Promise<Response> | Response = () => {
+        throw new Error('Unexpected decision fetch');
+      };
+
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'microsoft',
+        getJevApiKey: async () => undefined,
+        microsoft: {
+          hosts: [
+            'https://jarvis-voice-unit.services.ai.azure.com',
+            'https://jarvis-voice-unit.cognitiveservices.azure.com',
+          ],
+          deployment: 'decision-1',
+          getToken: async () => 'foundry-token',
+        },
+        fetcher: async (_url, init) => {
+          decisionFetchCalls += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as { questions: Record<string, { type: string }> };
+          return nextDecisionHandler(body, init?.signal);
+        },
+      });
+      const reflexClassifier = createJevReflexClassifier(
+        decisions.resolve,
+        decisions.fetch,
+        undefined,
+        decisions.singleAttemptFetch,
+      );
+
+      const piInputs: ConversationAgentInput[] = [];
+      const workspaceCommandsSent: WorkspaceCommand[] = [];
+
+      // 1. Legacy v1 client on real /voice relay: Foundry multi-host 404 -> strictly 1 POST (Windows scoped), falls back to PI gracefully.
+      {
+        const v1Relay = await startRelay(
+          store,
+          {
+            async *stream(input) {
+              piInputs.push(input);
+              yield 'PI fallback voice answer.';
+            },
+          },
+          undefined,
+          {
+            reflexClassifier,
+            toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+            modules: [{ id: 'workspace-v1-voice-e2e', tools: [workspaceCommandTool], registerRoutes: async () => {} }],
+          },
+        );
+        const v1Lease = crypto.randomUUID();
+        const v1Conn = v1Relay.broker.connect(
+          v1Relay.owner,
+          (event, data) => {
+            if (event === 'workspace-command' && 'command' in data) {
+              const cmd = data.command as WorkspaceCommand;
+              workspaceCommandsSent.push(cmd);
+              setImmediate(() =>
+                v1Relay.broker.acknowledge(v1Relay.owner, v1Conn.sessionId, cmd.commandId, true, undefined, undefined, undefined, undefined, v1Lease),
+              );
+            }
+            return true;
+          },
+          false,
+          v1Lease,
+        );
+        v1Relay.broker.updateSnapshot(
+          v1Relay.owner,
+          v1Conn.sessionId,
+          {
+            contextPanelOpen: false,
+            view: { page: 'home' },
+            device: { kind: 'desktop' },
+            windows: [],
+            controlContext: {
+              revision: 'v1-rev-1',
+              surface: 'home',
+              targets: [{ ref: 'btn_focus', label: 'Focus', actions: ['select'] }],
+              recent: [],
+            },
+          },
+          v1Lease,
+        );
+        v1Relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+        v1Relay.browser.send(
+          JSON.stringify({
+            type: 'jarvis.voice.input_audio.append',
+            audio: 'AAE=',
+            windowsOrigin: { sessionId: v1Conn.sessionId, surface: 'desktop' },
+          }),
+        );
+        await until(() => v1Relay.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'v1 voice audio forwarded');
+
+        nextDecisionHandler = () => new Response('not found', { status: 404 });
+        const sendV1 = (event: Record<string, unknown>) => v1Relay.upstreamSockets[0]!.send(JSON.stringify(event));
+        sendV1({ type: 'session.input_transcript.delta', event_id: 'ev-v1-1', delta: 'Tell me a quick fact', start_ms: 0, end_ms: 100 });
+        sendV1({ type: 'session.delegation.created', event_id: 'del-v1-1', offset_ms: 100, delegation: { id: 'del-v1-404', target: 'client' } });
+        await until(() => v1Relay.upstreamEvents.some((e) => e.type === 'session.commentary.append'), 'v1 commentary');
+        const v1Res = v1Relay.upstreamEvents.filter((e) => e.type === 'session.commentary.append').at(-1) as { content: string };
+        expect(decisionFetchCalls).toBe(1);
+        expect(piInputs).toHaveLength(1);
+        expect(v1Res.content).toBe('PI fallback voice answer.');
+      }
+
+      // 2–4. v2 client on real /voice relay: degraded failure (bad JSON, Foundry multi-host 404) + real delegation cancellation/takeover.
+      const relay = await startRelay(
+        store,
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            yield 'PI fallback voice answer.';
+          },
+        },
+        undefined,
+        {
+          reflexClassifier,
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+          modules: [{ id: 'workspace-v2-voice-e2e', tools: [workspaceCommandTool], registerRoutes: async () => {} }],
+        },
+      );
+
+      const v2Lease = crypto.randomUUID();
+      const v2Conn = relay.broker.connect(
+        relay.owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            const cmd = data.command as WorkspaceCommand;
+            workspaceCommandsSent.push(cmd);
+            setImmediate(() =>
+              relay.broker.acknowledge(relay.owner, v2Conn.sessionId, cmd.commandId, true, undefined, undefined, undefined, undefined, v2Lease),
+            );
+          }
+          return true;
+        },
+        false,
+        v2Lease,
+      );
+      relay.broker.updateSnapshot(relay.owner, v2Conn.sessionId, v2Snapshot, v2Lease);
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(
+        JSON.stringify({
+          type: 'jarvis.voice.input_audio.append',
+          audio: 'AAE=',
+          windowsOrigin: { sessionId: v2Conn.sessionId, surface: 'desktop' },
+        }),
+      );
+      await until(() => relay.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'v2 voice audio forwarded');
+
+      const send = (event: Record<string, unknown>) => relay.upstreamSockets[0]!.send(JSON.stringify(event));
+      const commentary = () => relay.upstreamEvents.filter((e) => e.type === 'session.commentary.append');
+      let cursorMs = 0;
+      let eventSeq = 0;
+      const runUtterance = async (text: string, delegationId: string) => {
+        const before = commentary().length;
+        eventSeq += 1;
+        send({
+          type: 'session.input_transcript.delta',
+          event_id: `ev-e2e-${eventSeq}`,
+          delta: text,
+          start_ms: cursorMs,
+          end_ms: cursorMs + 100,
+        });
+        cursorMs += 100;
+        eventSeq += 1;
+        send({
+          type: 'session.delegation.created',
+          event_id: `del-e2e-${eventSeq}`,
+          offset_ms: cursorMs,
+          delegation: { id: delegationId, target: 'client' },
+        });
+        cursorMs += 200;
+        await until(() => commentary().length > before, `commentary for ${delegationId}`);
+        return commentary().at(-1) as { delegation_id: string; content: string };
+      };
+
+      // 2. v2 degraded oversized prompt (exceeds real 32 KiB cap for full v2 augmentation) + bad JSON -> strictly 1 POST, 0 PI fallback, explicit truthful error.
+      const longDegradedSpeech = `Turn on Dark mode ${'note '.repeat(3600)}`;
+      nextDecisionHandler = (body) => {
+        expect(Object.hasOwn(body.questions, 'win_app_route')).toBe(true);
+        expect(Object.hasOwn(body.questions, 'win_app_control_action')).toBe(false);
+        return new Response('{bad json', { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+      const degradedBadJson = await runUtterance(longDegradedSpeech, 'del-v2-degraded-json');
+      expect(decisionFetchCalls).toBe(2);
+      expect(piInputs).toHaveLength(1);
+      expect(workspaceCommandsSent).toHaveLength(0);
+      expect(degradedBadJson.content).toContain('nothing was changed');
+
+      // 3. v2 degraded Foundry multi-host 404 + 429 -> strictly 1 POST each, 0 PI fallback, explicit truthful error.
+      nextDecisionHandler = () => new Response('not found', { status: 404 });
+      const degraded404 = await runUtterance(longDegradedSpeech, 'del-v2-degraded-404');
+      expect(decisionFetchCalls).toBe(3);
+      expect(piInputs).toHaveLength(1);
+      expect(degraded404.content).toContain('nothing was changed');
+
+      nextDecisionHandler = () => new Response('rate limited', { status: 429 });
+      const degraded429 = await runUtterance(longDegradedSpeech, 'del-v2-degraded-429');
+      expect(decisionFetchCalls).toBe(4);
+      expect(piInputs).toHaveLength(1);
+      expect(degraded429.content).toContain('nothing was changed');
+
+      // 4. v2 cancellation + replacement on same relay:
+      //    First delegation starts slow Decision call; a replacement delegation with transcript aborts the first
+      //    delegation mid-flight and runs the replacement cleanly with 1 dispatch and 0 poisoning.
+      let firstDecisionStarted = false;
+      let firstAborted = false;
+      nextDecisionHandler = (_body, signal) => {
+        firstDecisionStarted = true;
+        return new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              firstAborted = true;
+              reject(new DOMException('aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+        });
+      };
+      eventSeq += 1;
+      send({
+        type: 'session.input_transcript.delta',
+        event_id: `ev-cancel-${eventSeq}`,
+        delta: 'Turn on Dark mode',
+        start_ms: cursorMs,
+        end_ms: cursorMs + 100,
+      });
+      cursorMs += 100;
+      eventSeq += 1;
+      send({
+        type: 'session.delegation.created',
+        event_id: `del-cancel-${eventSeq}`,
+        offset_ms: cursorMs,
+        delegation: { id: 'del-v2-cancel-first', target: 'client' },
+      });
+      cursorMs += 200;
+      await until(() => firstDecisionStarted, 'first v2 decision started');
+
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(
+            makeAnswers(body, {
+              addressed: noulAnswer(0.99),
+              intent: choiceAnswer('action', 0.99),
+              target: choiceAnswer('main_agent', 0.96),
+              whole_request: noulAnswer(0.99),
+              win_app_route: choiceAnswer('control', 0.99),
+              win_app_control_action: choiceAnswer('enable', 0.99),
+              win_app_control_target: choiceAnswer('t_0', 0.99),
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const replaced = await runUtterance('Turn on Dark mode', 'del-v2-replacement');
+      expect(firstAborted).toBe(true);
+      expect(replaced.delegation_id).toBe('del-v2-replacement');
+      expect(decisionFetchCalls).toBe(6);
+      expect(workspaceCommandsSent).toHaveLength(1);
+      expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'control', ref: 'dark_mode', action: 'enable' });
+      expect(piInputs).toHaveLength(1);
     }, 30_000);
   });
 });

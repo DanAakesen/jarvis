@@ -824,7 +824,7 @@ export function buildWindowsAppDecisionAugmentation(
       criteria: {
         noncommand: 'Not a Windows app v2 command (ordinary chat, pure analysis/advice without an app command, other tools, or non-v2 navigation).',
         show_data: 'Show, highlight, or answer a factual question from one of the 7 app data topics.',
-        control: 'Act on a Windows control, toggle, picker/chart item, draft edit/save, or layout edit/save.',
+        control: `Act on a Windows screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}).`,
         unsupported_app_command: 'Windows app command that is unsupported, destructive, or impossible.',
         ambiguous_app_command: 'Windows app command whose target, action, or value is ambiguous.',
       },
@@ -1392,10 +1392,13 @@ const basePartitionSentinelKeys = new Set<string>([
 ]);
 const basePartitionGroupKeyPattern = /^group_([a-z0-9_]+)$/u;
 const basePartitionGroupListPattern = /\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu;
+export const WINDOWS_APP_V2_ACTION_ENUM_TEXT = windowsControlActionsV2.join(', ');
+export const WINDOWS_APP_V2_TOPICS_ENUM_TEXT = windowsShowDataTopics.join(', ');
+
 const baseTargetV2Addendum =
-  ' Screen-control actions (controls, toggles, draft edits, save, layout) and guided data/note queries advertised in `windows_app` are outside this window, panel, navigation, and internal-browser target list; choose `main_agent` here for them instead of `windows_command_missing`, `windows_command_ambiguous`, or `windows_command_unsupported`.';
+  ` Screen-control actions (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}) and guided data/note views or factual questions (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}) advertised in \`windows_app\` are outside this window, panel, navigation, and internal-browser target list; choose \`main_agent\` here for them instead of \`windows_command_missing\`, \`windows_command_ambiguous\`, or \`windows_command_unsupported\`.`;
 const baseTargetV2NoneAddendum =
-  ' Screen-control actions (controls, toggles, draft edits, save, layout) and guided data/note queries advertised in `windows_app` are outside this window, panel, navigation, and internal-browser target list; choose `none` here for them instead of `windows_command_missing`, `windows_command_ambiguous`, or `windows_command_unsupported`.';
+  ` Screen-control actions (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}) and guided data/note views or factual questions (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}) advertised in \`windows_app\` are outside this window, panel, navigation, and internal-browser target list; choose \`none\` here for them instead of \`windows_command_missing\`, \`windows_command_ambiguous\`, or \`windows_command_unsupported\`.`;
 const baseWindowsTerminalScopeAddenda: Readonly<Record<string, string>> = Object.freeze({
   windows_command_missing:
     ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `main_agent` instead).',
@@ -1413,9 +1416,28 @@ const baseWindowsTerminalNoneScopeAddenda: Readonly<Record<string, string>> = Ob
     ' Applies only to unsupported window, panel, navigation, and internal-browser commands; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `none` instead).',
 });
 const baseWholeRequestV2Addendum =
-  ' When `text` is a single Windows screen-control or guided data/note command covered by `windows_app` with no second action or extra request left over, answer yes; answer no if any second action, follow-up question, or extra request remains.';
+  ` When \`text\` is a single unconditional, immediate, non-negated Windows app screen-control action (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}) or factual app data view/question (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}) covered by \`windows_app\` — even when absent from the base target list — answer yes if it is standalone OR paired only with explicitly requested separate analysis, advice, or recommendations on the result. Answer no if \`text\` negates the action (for example telling Jarvis not to save or change), makes it conditional or delayed/later, combines a second action, or asks for external work (email, reminders, calendar writes, memory, web search, external browser, or another installed PC app), even if analysis or advice is also requested.`;
 const baseNeedsConfirmationV2Addendum =
-  ' Reversible Windows v2 controls (activate, toggle enable/disable, staged draft/layout edits), read-only `show-data` queries, and explicit user-requested Save actions on a visible draft/layout need no extra confirmation; still answer yes for any destructive, irreversible, external, credential/permission, spending, or unrequested save action.';
+  ' Reversible Windows v2 controls (open, select, resume, activate, enable, disable, staged append/replace/grow/shrink/move-before/move-after edits), read-only `show-data` queries, and explicit user-requested save actions on a visible draft/layout need no extra confirmation; still answer yes for any destructive, irreversible, external, credential/permission, spending, or unrequested save action.';
+
+/**
+ * Aligns a base `whole_request` noul question with Windows v2 screen-control actions and factual
+ * `show-data` queries before final request byte measurement (used by both eligible and degraded v2 paths).
+ */
+export function alignWholeRequestQuestionForV2(question: unknown): unknown {
+  if (
+    isPlainRecord(question) &&
+    question.type === 'noul' &&
+    typeof question.instructions === 'string' &&
+    !question.instructions.includes(baseWholeRequestV2Addendum)
+  ) {
+    return {
+      ...question,
+      instructions: `${question.instructions}${baseWholeRequestV2Addendum}`,
+    };
+  }
+  return question;
+}
 
 function formatChoiceKeyList(keys: readonly string[]): string {
   if (keys.length === 0) return '';
@@ -1577,16 +1599,9 @@ function alignBaseQuestionsForV2(
   }
 
   const wholeRequestQuestion = baseQuestions.whole_request;
-  if (
-    isPlainRecord(wholeRequestQuestion) &&
-    wholeRequestQuestion.type === 'noul' &&
-    typeof wholeRequestQuestion.instructions === 'string' &&
-    !wholeRequestQuestion.instructions.includes(baseWholeRequestV2Addendum)
-  ) {
-    nextQuestions.whole_request = {
-      ...wholeRequestQuestion,
-      instructions: `${wholeRequestQuestion.instructions}${baseWholeRequestV2Addendum}`,
-    };
+  const alignedWholeRequest = alignWholeRequestQuestionForV2(wholeRequestQuestion);
+  if (alignedWholeRequest !== wholeRequestQuestion) {
+    nextQuestions.whole_request = alignedWholeRequest;
     changed = true;
   }
 

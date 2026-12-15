@@ -1,15 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
+import { WINDOWS_DECISION_MAX_REQUEST_BYTES } from './windows-app-decision-contract.js';
 import {
   DECISION_CHOICE_MAX_OPTIONS,
   OWNER_SPAN_MAX_TOKENS,
   WINDOWS_APP_DECISION_STATE_KEY,
   WINDOWS_APP_OPAQUE_SELECTION_REF,
+  WINDOWS_APP_V2_ACTION_ENUM_TEXT,
   WINDOWS_DRAFT_TEXT_MAX_LENGTH,
   WINDOWS_NOTE_TITLE_MAX_LENGTH,
   WINDOWS_OWNER_TEXT_MAX_CHARS,
   WINDOWS_SNAPSHOT_SELECTION_MAX_UTF8_BYTES,
   WINDOWS_STATE_PREVIEW_MAX_CHARS,
   WindowsAppDecisionBudgetError,
+  alignWholeRequestQuestionForV2,
   augmentDecisionRequest,
   buildWindowsAppDecisionAugmentation,
   decodeWindowsAppDecision,
@@ -23,6 +26,7 @@ import {
   validateWindowsControlCommandPlan,
   validateWindowsControlContextV2,
   validateWindowsShowDataCommand,
+  windowsControlActionsV2,
   type WindowsAppDecisionSnapshot,
   type WindowsControlContextV2,
 } from './windows-app-decision.js';
@@ -5493,6 +5497,127 @@ describe('windows-app-decision restored 37ee4e2e9 coverage & post-lookup show-da
         expect(partQ.criteria[termKey]).toContain('choose `none`');
         expect(partQ.criteria[termKey]).not.toContain('choose `main_agent`');
       }
+    }
+  });
+
+  it('uses actual windowsControlActionsV2 enum (no invented verbs), aligns whole_request criteria, and measures final serialized bytes AFTER instruction alignment across flat and partitioned requests', () => {
+    const snapshot = makeSnapshot();
+    const aug = buildWindowsAppDecisionAugmentation({
+      text: 'Append "Q4 ready" to draft',
+      snapshot,
+    });
+    expect(aug.eligible).toBe(true);
+    if (!aug.eligible) return;
+
+    // 1. Exact actual app action enum — zero invented clear/undo/filter/switch/toggle verbs in route or aligned base questions.
+    expect(WINDOWS_APP_V2_ACTION_ENUM_TEXT).toBe(windowsControlActionsV2.join(', '));
+    const routeQ = aug.questions.win_app_route as { instructions: string; criteria: Record<string, string> };
+    expect(routeQ.criteria.control).toContain(WINDOWS_APP_V2_ACTION_ENUM_TEXT);
+    const inventedVerbPattern = /\b(clear|undo|filter|switch|toggle)\b/i;
+
+    const buildBase = (padChars: number, partitioned: boolean) => ({
+      model: 'jev-test',
+      state: {
+        text: 'Append "Q4 ready" to draft',
+        situation: 'Direct message.',
+        pad: 'x'.repeat(padChars),
+      },
+      questions: {
+        addressed: { type: 'noul', instructions: 'Is this addressed to Jarvis?' },
+        intent: { type: 'choice', instructions: 'Classify intent.', criteria: { action: 'Action', question: 'Question' } },
+        target: {
+          type: 'choice',
+          instructions: partitioned
+            ? 'Choose matching group (group_windows, group_controls, or group_app) or windows_command_missing.'
+            : 'Choose exact advertised action or main_agent.',
+          criteria: partitioned
+            ? {
+                main_agent: 'Use main agent.',
+                windows_command_missing: 'Missing target.',
+                windows_command_ambiguous: 'Ambiguous target.',
+                windows_command_unsupported: 'Unsupported target.',
+                group_windows: 'Window commands.',
+                group_controls: 'Control commands.',
+                group_app: 'App commands.',
+              }
+            : {
+                main_agent: 'Use main agent.',
+                windows_command_missing: 'Missing target.',
+                windows_command_ambiguous: 'Ambiguous target.',
+                windows_command_unsupported: 'Unsupported target.',
+                workspace_0: 'Navigate to Today with arguments {"operation":"navigate","destination":"today"}',
+                workspace_1: 'Enable control with arguments {"operation":"control","ref":"sw_dark","action":"enable"}',
+              },
+        },
+        ...(partitioned
+          ? {
+              target_windows: {
+                type: 'choice',
+                instructions: 'Choose one window target or none.',
+                criteria: {
+                  none: 'None.',
+                  windows_command_missing: 'Missing target.',
+                  workspace_focus_1: 'Focus window with arguments {"operation":"focus","viewId":"win-1"}',
+                },
+              },
+              target_controls_1: {
+                type: 'choice',
+                instructions: 'Choose one control target or none.',
+                criteria: {
+                  none: 'None.',
+                  workspace_ctrl_1: 'Enable control with arguments {"operation":"control","ref":"sw_dark","action":"enable"}',
+                },
+              },
+              target_app: {
+                type: 'choice',
+                instructions: 'Choose one app target or none.',
+                criteria: {
+                  none: 'None.',
+                  windows_command_unsupported: 'Unsupported target.',
+                  open_web_url: 'Open https://example.org with arguments {"url":"https://example.org"}',
+                },
+              },
+            }
+          : {}),
+        whole_request: {
+          type: 'noul',
+          instructions: 'Does this request ask for only a single standalone Jarvis Windows app or internal browser command?',
+        },
+        needs_confirmation: { type: 'noul', instructions: 'Does this need confirmation?' },
+      },
+    });
+
+    for (const partitioned of [false, true]) {
+      const merged = augmentDecisionRequest(buildBase(0, partitioned), aug);
+      const wholeQ = merged.questions.whole_request as { instructions: string };
+      const targetQ = merged.questions.target as { instructions: string; criteria: Record<string, string> };
+
+      // Aligned whole_request covers v2 commands absent from base list, factual show-data, negation, conditional, delay, multi-action, external work, and permitted separate analysis.
+      expect(wholeQ.instructions).toContain(WINDOWS_APP_V2_ACTION_ENUM_TEXT);
+      expect(wholeQ.instructions).toContain('factual app data view/question');
+      expect(wholeQ.instructions).toContain('negates the action');
+      expect(wholeQ.instructions).toContain('conditional or delayed/later');
+      expect(wholeQ.instructions).toContain('external work');
+      expect(wholeQ.instructions).toContain('explicitly requested separate analysis');
+      expect(alignWholeRequestQuestionForV2(wholeQ)).toEqual(wholeQ);
+
+      // Zero invented action verbs in route control criterion or aligned base target / whole_request addenda.
+      expect(routeQ.criteria.control).not.toMatch(inventedVerbPattern);
+      expect(targetQ.instructions).not.toMatch(inventedVerbPattern);
+      expect(wholeQ.instructions).not.toMatch(inventedVerbPattern);
+
+      // Exact close-to-cap serialized byte check: instructions applied BEFORE final measurement!
+      const baseBytes = Buffer.byteLength(JSON.stringify(merged), 'utf8');
+      const headroomToExactCap = WINDOWS_DECISION_MAX_REQUEST_BYTES - baseBytes;
+      expect(headroomToExactCap).toBeGreaterThan(200);
+
+      const atCap = augmentDecisionRequest(buildBase(headroomToExactCap, partitioned), aug);
+      expect(Buffer.byteLength(JSON.stringify(atCap), 'utf8')).toBe(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+
+      // +1 byte past cap after alignment MUST throw WindowsAppDecisionBudgetError (never emit over-cap JSON).
+      expect(() => augmentDecisionRequest(buildBase(headroomToExactCap + 1, partitioned), aug)).toThrow(
+        WindowsAppDecisionBudgetError,
+      );
     }
   });
 });

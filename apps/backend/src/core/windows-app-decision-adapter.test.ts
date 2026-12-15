@@ -3186,7 +3186,7 @@ describe('windows-app-decision-adapter', () => {
             return { failure: 'rate_limited', status: 429, message: '429 rate limited' };
           },
           new AbortController().signal,
-          { text, timeZone: OWNER_ZONE },
+          { text, timeZone: OWNER_ZONE, turnId: 'turn-f5-rate-limit' },
         ),
       );
       expect(rateLimitRes.decisionCalls).toBe(1);
@@ -3212,7 +3212,7 @@ describe('windows-app-decision-adapter', () => {
             providerAttempts: 2,
           }),
           new AbortController().signal,
-          { text, timeZone: OWNER_ZONE },
+          { text, timeZone: OWNER_ZONE, turnId: 'turn-f5-multi-attempt' },
         ),
       );
       expect(multiAttemptRes.decisionCalls).toBe(2);
@@ -3229,7 +3229,7 @@ describe('windows-app-decision-adapter', () => {
           makeBaseDecisionRequest(text),
           async () => ({ answers: null as unknown as Record<string, unknown> }),
           new AbortController().signal,
-          { text, timeZone: OWNER_ZONE },
+          { text, timeZone: OWNER_ZONE, turnId: 'turn-f5-malformed' },
         ),
       );
       expect(malformedRes.outcome.kind).toBe('error');
@@ -4024,7 +4024,7 @@ describe('windows-app-decision-adapter', () => {
       expect(standalone.piInputs).toHaveLength(0);
       expect(standaloneRes.replyText).toContain('8,420');
 
-      // 2. Mixed request with explicit separate PI analysis (whole_request=0.25, win_app_pi_analysis=0.95):
+      // 2. Mixed request with explicit separate PI analysis (aligned whole_request=0.96, win_app_pi_analysis=0.95):
       // executes show-data ONCE and hands factual receipt to PI via fastPathNote without rejecting as partial_request.
       const mixed = createIntegratedWindowsPipeline({
         stepsToday: 6150,
@@ -4034,7 +4034,7 @@ describe('windows-app-decision-adapter', () => {
               makeNativeDecisionResponse(req, {
                 intent: choice('question', 0.96),
                 target: choice('main_agent', 0.96),
-                whole_request: noul(0.25),
+                whole_request: noul(0.96),
                 win_app_route: choice('show_data', 0.98),
                 win_app_data_topic: choice('steps', 0.98),
                 win_app_data_mode: choice('data', 0.98),
@@ -7630,7 +7630,7 @@ describe('windows-app-decision-adapter', () => {
           async (req) =>
             makeNativeDecisionResponse(req, {
               intent: choice('question', 0.96),
-              whole_request: noul(0.25),
+              whole_request: noul(0.96),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('steps', 0.98),
               win_app_data_mode: choice('view', 0.98),
@@ -9648,7 +9648,7 @@ describe('windows-app-decision-adapter', () => {
               addressed: noul(0.99),
               intent: choice('action', 0.99),
               target: choice('main_agent', 0.96),
-              whole_request: noul(0.25),
+              whole_request: noul(0.96),
               win_app_route: choice('control', 0.99),
               win_app_control_action: choice('enable', 0.99),
               win_app_control_target: choice('t_0', 0.99),
@@ -10671,7 +10671,7 @@ describe('windows-app-decision-adapter', () => {
             { text: 'Show chest training', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-f5-training-muscle' },
           ),
         );
-        expect(res.outcome).toMatchObject({
+        expect(res.outcome, 'training muscle mismatch').toMatchObject({
           kind: 'error',
           code: 'failed',
           reason: 'unconfirmed_receipt',
@@ -10680,6 +10680,1030 @@ describe('windows-app-decision-adapter', () => {
           fallbackToPi: false,
           dispatchState: 'uncertain',
         });
+      }
+    });
+  });
+
+  describe('02cf0ddba..7acf84af5 independent review integration fixes (Findings 1–5 + real Chat route e2e)', () => {
+    it('Finding 1 (real Chat route): enforces aligned whole_request criteria across negated save, append+email+analysis, standalone steps, normal append, and permitted data+analysis with one Decision request and zero bypass via separatePiAnalysisRequested', async () => {
+      const snapshot = makeRichV2Snapshot({ targetCount: 4, recentCount: 1 });
+      const draftTarget = { ref: 'draft_1', label: 'Weekly Draft', actions: ['append', 'replace', 'save'] as const };
+      const richSnap: WorkspaceSnapshot = {
+        ...snapshot,
+        controlContext: {
+          ...snapshot.controlContext!,
+          targets: [draftTarget, ...(snapshot.controlContext?.targets ?? [])],
+        },
+      };
+
+      const capturedRequests: Array<Record<string, unknown>> = [];
+      let nextDecisionHandler: (body: ReflexDecisionRequestShape) => Response = () => {
+        throw new Error('Decision handler not set');
+      };
+
+      const fakeFetch: typeof fetch = async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as ReflexDecisionRequestShape;
+        capturedRequests.push(body as unknown as Record<string, unknown>);
+        return nextDecisionHandler(body);
+      };
+
+      const chatConfig = loadConfig({
+        STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net',
+      });
+      const owner = chatConfig.auth.ownerObjectId;
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'jev',
+        getJevApiKey: async () => 'jev-test-tok',
+        fetcher: fakeFetch,
+      });
+      const classifier = createJevReflexClassifier(decisions.resolve, decisions.fetch, undefined, decisions.singleAttemptFetch);
+
+      const workspaceCommandsSent: WorkspaceCommand[] = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const messages: Array<{ id: string; sessionId: string; role: string; text: string; replyToTurnId?: string }> = [];
+      const store = {
+        getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
+          const msg = {
+            id: String(messages.length + 1),
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+            ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}),
+          };
+          messages.push(msg);
+          return msg;
+        },
+        getDanMessagesAfter: async () => [],
+        readRecentUserMessages: async () => [],
+      } as unknown as ConversationStore;
+      const recordedAudit: Array<Record<string, unknown>> = [];
+      const toolCallStore = {
+        record: vi.fn(async (entry: Record<string, unknown>) => {
+          recordedAudit.push(entry);
+        }),
+      } as unknown as ToolCallStore;
+      const healthTool: RegisteredTool = {
+        name: 'health_query',
+        moduleId: 'health',
+        description: 'Health query',
+        inputSchema: { type: 'object', properties: {} },
+        execute: async () => makeHealthQueryPayload([{ metric_date: new Date().toISOString().slice(0, 10), value: 7840 }]),
+      };
+      const chatAgent: ConversationAgent = {
+        async *stream(input) {
+          piInputs.push(input);
+          yield 'PI follow-up advice.';
+        },
+      };
+
+      const app = buildApp(chatConfig, createLogger({ ...chatConfig, logLevel: 'silent' } as typeof chatConfig), {
+        modules: [
+          createConversationModule(),
+          { id: 'workspace', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+          { id: 'health', tools: [healthTool], registerRoutes: async () => {} },
+        ],
+        auth: async () => ({ objectId: owner, tenantId: chatConfig.auth.tenantId, displayName: 'Owner' }),
+        conversationStore: store,
+        piAgent: chatAgent,
+        reflexClassifier: classifier,
+        ownerTimeZone: OWNER_ZONE,
+        toolCallStore,
+      });
+
+      const conn = app.workspaceCommands.connect(
+        owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            const cmd = data.command as WorkspaceCommand;
+            workspaceCommandsSent.push(cmd);
+            setImmediate(() =>
+              app.workspaceCommands.acknowledge(owner, conn.sessionId, cmd.commandId, true, undefined, undefined, undefined, undefined, CLIENT_ID),
+            );
+          }
+          return true;
+        },
+        false,
+        CLIENT_ID,
+      );
+      app.workspaceCommands.updateSnapshot(owner, conn.sessionId, richSnap, CLIENT_ID);
+
+      const sendChat = async (text: string) => {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/conversation/sessions/101/turns',
+          headers: {
+            authorization: 'Bearer a.b.c',
+            'content-type': 'application/json',
+          },
+          payload: {
+            text,
+            windowsOrigin: { sessionId: conn.sessionId, surface: 'desktop' },
+          },
+        });
+        expect(res.statusCode).toBe(200);
+        return res.body;
+      };
+
+      try {
+        // 1a. "Don't save my note, just advise me" — even if model sets win_app_pi_analysis=0.96 with whole_request=0.08,
+        //     separatePiAnalysisRequested NEVER bypasses whole_request (0 dispatches, 0 PI, 1 Decision request).
+        nextDecisionHandler = (body) => {
+          const wholeQ = body.questions.whole_request as { instructions: string };
+          expect(wholeQ.instructions).toContain('negates the action');
+          expect(wholeQ.instructions).toContain('factual app data view/question');
+          return new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice('action', 0.96),
+                target: choice('main_agent', 0.96),
+                whole_request: noul(0.08),
+                win_app_route: choice('control', 0.97),
+                win_app_control_action: choice('save', 0.97),
+                win_app_control_target: choice('t_0', 0.97),
+                win_app_explicit_save: noul(0.96),
+                win_app_pi_analysis: noul(0.96),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        };
+        const negatedBody = await sendChat("Don't save my note, just advise me");
+        expect(capturedRequests).toHaveLength(1);
+        expect(workspaceCommandsSent).toHaveLength(0);
+        expect(piInputs).toHaveLength(0);
+        expect(negatedBody).toContain('nothing was changed');
+
+        // 1b. Append + email + analysis — whole_request=0.10 + win_app_pi_analysis=0.96 MUST NOT bypass whole_request.
+        nextDecisionHandler = (body) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice('action', 0.97),
+                target: choice('main_agent', 0.96),
+                whole_request: noul(0.10),
+                win_app_route: choice('control', 0.98),
+                win_app_control_action: choice('append', 0.98),
+                win_app_control_target: choice('t_0', 0.98),
+                win_app_text_span: choice('quote_0', 0.98),
+                win_app_pi_analysis: noul(0.96),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        const compoundBody = await sendChat('Append "Q4 ready" to draft, email Alex, and advise on next steps');
+        expect(capturedRequests).toHaveLength(2);
+        expect(workspaceCommandsSent).toHaveLength(0);
+        expect(piInputs).toHaveLength(0);
+        expect(compoundBody).toContain('nothing was changed');
+
+        // 1c. Standalone factual steps question — whole_request=0.97, 1 Decision request, 1 show-data dispatch, 0 PI.
+        nextDecisionHandler = (body) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice('question', 0.98),
+                target: choice('main_agent', 0.96),
+                whole_request: noul(0.97),
+                win_app_route: choice('show_data', 0.99),
+                win_app_data_topic: choice('steps', 0.99),
+                win_app_data_mode: choice('data', 0.99),
+                win_app_data_period: choice('today', 0.99),
+                win_app_pi_analysis: noul(0.02),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        const stepsBody = await sendChat('How many steps did I take today?');
+        expect(capturedRequests).toHaveLength(3);
+        expect(workspaceCommandsSent).toHaveLength(1);
+        expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'show-data', topic: 'steps', period: 'today' });
+        expect(piInputs).toHaveLength(0);
+        expect(stepsBody).toContain('7,840');
+
+        // 1d. Normal append — whole_request=0.98, 1 Decision request, 1 control dispatch, 0 PI.
+        nextDecisionHandler = (body) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice('action', 0.99),
+                target: choice('main_agent', 0.96),
+                whole_request: noul(0.98),
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('append', 0.99),
+                win_app_control_target: choice('t_0', 0.99),
+                win_app_text_span: choice('quote_0', 0.99),
+                win_app_pi_analysis: noul(0.02),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        await sendChat('Append "Call Alex" to Weekly Draft');
+        expect(capturedRequests).toHaveLength(4);
+        expect(workspaceCommandsSent).toHaveLength(2);
+        expect(workspaceCommandsSent[1]).toMatchObject({ operation: 'control', ref: 'draft_1', action: 'append', text: 'Call Alex' });
+        expect(piInputs).toHaveLength(0);
+
+        // 1e. Permitted data + explicitly requested separate analysis — whole_request=0.97 + win_app_pi_analysis=0.96 -> 1 dispatch + 1 PI with fastPathNote.
+        nextDecisionHandler = (body) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice('question', 0.97),
+                target: choice('main_agent', 0.96),
+                whole_request: noul(0.97),
+                win_app_route: choice('show_data', 0.99),
+                win_app_data_topic: choice('steps', 0.99),
+                win_app_data_mode: choice('data', 0.99),
+                win_app_data_period: choice('today', 0.99),
+                win_app_pi_analysis: noul(0.96),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        const dataAndAdviceBody = await sendChat('Show my steps today and advise how to hit my goal');
+        expect(capturedRequests).toHaveLength(5);
+        expect(workspaceCommandsSent).toHaveLength(3);
+        expect(piInputs).toHaveLength(1);
+        expect(piInputs[0]?.fastPathNote).toContain('7,840');
+        expect(dataAndAdviceBody).toContain('PI follow-up advice.');
+        expect(recordedAudit.length).toBeGreaterThanOrEqual(3);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('Finding 2 (real provider + Chat route): enforces strictly 1 transport POST on Windows (Foundry multi-host 404, 429, bad JSON, degraded malformed base answer, budget abort) with 0 PI fallback, while preserving non-Windows retry, ordinary conversation, and legacy v1', async () => {
+      let transportPosts = 0;
+      let nextResponse: (url: string, body: ReflexDecisionRequestShape) => Promise<Response> | Response = () => {
+        throw new Error('transport handler not configured');
+      };
+
+      const chatConfig = loadConfig({
+        STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net',
+      });
+      const owner = chatConfig.auth.ownerObjectId;
+
+      // Real Microsoft Foundry endpoint with multi-host candidates (*.services.ai.azure.com -> *.cognitiveservices.azure.com).
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'microsoft',
+        getJevApiKey: async () => undefined,
+        microsoft: {
+          hosts: [
+            'https://jarvis-unit.services.ai.azure.com',
+            'https://jarvis-unit.cognitiveservices.azure.com',
+          ],
+          deployment: 'decision-1',
+          getToken: async () => 'foundry-token',
+        },
+        fetcher: async (input, init) => {
+          transportPosts += 1;
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          const body = JSON.parse(String(init?.body ?? '{}')) as ReflexDecisionRequestShape;
+          return nextResponse(url, body);
+        },
+      });
+      const classifier = createJevReflexClassifier(
+        decisions.resolve,
+        decisions.fetch,
+        undefined,
+        decisions.singleAttemptFetch,
+      );
+
+      // 2a. Non-Windows turn preserves legacy Foundry multi-host 404 fallback (>1 transport attempt).
+      const safePingTool: RegisteredTool = {
+        name: 'safe_ping',
+        moduleId: 'ping',
+        description: 'Ping status',
+        inputSchema: { type: 'object', properties: {} },
+        reflexSafe: true,
+        execute: async () => ({ ok: true }),
+      };
+      const nonWindowsTargets: ReflexTarget[] = [
+        {
+          choice: 'target_0',
+          tool: safePingTool,
+          arguments: {},
+        },
+      ];
+      nextResponse = () => new Response('not found', { status: 404 });
+      const nonWinBefore = transportPosts;
+      await classifier.classify('Ping status', nonWindowsTargets, new AbortController().signal);
+      expect(transportPosts - nonWinBefore).toBeGreaterThan(1);
+
+      // Now run real Chat route with both a v2 client and a legacy v1 client.
+      const sentCommands: WorkspaceCommand[] = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const messages: Array<{ id: string; sessionId: string; role: string; text: string; replyToTurnId?: string }> = [];
+      const store = {
+        getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
+          const msg = {
+            id: String(messages.length + 1),
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+            ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}),
+          };
+          messages.push(msg);
+          return msg;
+        },
+        getDanMessagesAfter: async () => [],
+        readRecentUserMessages: async () => [],
+      } as unknown as ConversationStore;
+      const chatAgent: ConversationAgent = {
+        async *stream(input) {
+          piInputs.push(input);
+          yield 'PI ordinary reply.';
+        },
+      };
+      const app = buildApp(chatConfig, createLogger({ ...chatConfig, logLevel: 'silent' } as typeof chatConfig), {
+        modules: [
+          createConversationModule(),
+          { id: 'workspace', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+        ],
+        auth: async () => ({ objectId: owner, tenantId: chatConfig.auth.tenantId, displayName: 'Owner' }),
+        conversationStore: store,
+        piAgent: chatAgent,
+        reflexClassifier: classifier,
+        ownerTimeZone: OWNER_ZONE,
+        toolCallStore: { record: vi.fn(async () => undefined) } as unknown as ToolCallStore,
+      });
+      const v2Conn = app.workspaceCommands.connect(
+        owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            const cmd = data.command as WorkspaceCommand;
+            sentCommands.push(cmd);
+            setImmediate(() =>
+              app.workspaceCommands.acknowledge(owner, v2Conn.sessionId, cmd.commandId, true, undefined, undefined, undefined, undefined, CLIENT_ID),
+            );
+          }
+          return true;
+        },
+        false,
+        CLIENT_ID,
+      );
+      const v2Snap = makeRichV2Snapshot({ targetCount: 4, recentCount: 1 });
+      app.workspaceCommands.updateSnapshot(owner, v2Conn.sessionId, v2Snap, CLIENT_ID);
+
+      const v1ClientId = '22222222-2222-4222-8222-222222222222';
+      const v1Conn = app.workspaceCommands.connect(
+        owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            const cmd = data.command as WorkspaceCommand;
+            sentCommands.push(cmd);
+            setImmediate(() =>
+              app.workspaceCommands.acknowledge(owner, v1Conn.sessionId, cmd.commandId, true, undefined, undefined, undefined, undefined, v1ClientId),
+            );
+          }
+          return true;
+        },
+        false,
+        v1ClientId,
+      );
+      app.workspaceCommands.updateSnapshot(owner, v1Conn.sessionId, makeV1Snapshot(), v1ClientId);
+
+      const sendTurn = async (text: string, conn: { sessionId: string }) => {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/conversation/sessions/102/turns',
+          headers: {
+            authorization: 'Bearer a.b.c',
+            'content-type': 'application/json',
+          },
+          payload: {
+            text,
+            windowsOrigin: { sessionId: conn.sessionId, surface: 'desktop' },
+          },
+        });
+        expect(res.statusCode).toBe(200);
+        return res.body;
+      };
+
+      try {
+        // 2b. Foundry multi-host 404 on eligible v2 turn -> EXACTLY 1 transport POST, 0 PI, explicit truthful reply.
+        transportPosts = 0;
+        nextResponse = (_url, body) => {
+          expect(Object.hasOwn(body.questions, 'win_app_control_action')).toBe(true);
+          return new Response('not found', { status: 404 });
+        };
+        const body404 = await sendTurn('Enable Dark mode', v2Conn);
+        expect(transportPosts).toBe(1);
+        expect(piInputs).toHaveLength(0);
+        expect(sentCommands).toHaveLength(0);
+        expect(body404).toContain('nothing was changed');
+
+        // 2c. HTTP 429 on v2 turn -> EXACTLY 1 transport POST, 0 PI, explicit truthful reply.
+        transportPosts = 0;
+        nextResponse = () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } });
+        const body429 = await sendTurn('Enable Dark mode', v2Conn);
+        expect(transportPosts).toBe(1);
+        expect(piInputs).toHaveLength(0);
+        expect(body429.toLowerCase()).toContain('rate limited');
+
+        // 2d. Bad JSON on v2 turn -> EXACTLY 1 transport POST, 0 PI, explicit truthful reply.
+        transportPosts = 0;
+        nextResponse = () => new Response('{not valid json', { status: 200, headers: { 'content-type': 'application/json' } });
+        const bodyBadJson = await sendTurn('Enable Dark mode', v2Conn);
+        expect(transportPosts).toBe(1);
+        expect(piInputs).toHaveLength(0);
+        expect(bodyBadJson).toContain('nothing was changed');
+
+        // 2e. Degraded v2 (request exceeds default 32 KiB cap for full v2 augmentation -> degraded route) with malformed base answer -> 1 POST, 0 PI, explicit truthful error.
+        const longDegradedText = `Enable Dark mode ${'note '.repeat(3600)}`;
+        transportPosts = 0;
+        nextResponse = (_url, body) => {
+          expect(Object.hasOwn(body.questions, 'win_app_route')).toBe(true);
+          expect(Object.hasOwn(body.questions, 'win_app_control_action')).toBe(false);
+          return new Response(
+            JSON.stringify({
+              answers: {
+                addressed: { type: 'noul', noul: 0.99 },
+                intent: { type: 'choice', choice: 'action', confidence: 0.99 },
+                target: { type: 'choice', choice: 'not_a_real_choice', confidence: 0.99 },
+                whole_request: { type: 'noul', noul: 'bad_type' },
+                win_app_route: { type: 'choice', choice: 'control', confidence: 0.99 },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        };
+        const bodyDegradedBad = await sendTurn(longDegradedText, v2Conn);
+        expect(transportPosts).toBe(1);
+        expect(piInputs).toHaveLength(0);
+        expect(bodyDegradedBad).toContain('nothing was changed');
+
+        // 2f. Budget abort on active v2 origin (`runReflexTurn` with 25ms budget and slow provider) -> 1 POST, explicit truthful error (NEVER falls through to PI).
+        transportPosts = 0;
+        nextResponse = () =>
+          new Promise<Response>(() => {
+            // intentionally never resolves before budget abort
+          });
+        const v2Req = {
+          id: 'req-budget-abort',
+          principal: { objectId: owner, tenantId: chatConfig.auth.tenantId, displayName: 'Owner' },
+          routeOptions: { url: '/conversation/sessions/:sessionId/turns' },
+          log: { info: () => {}, warn: () => {}, error: () => {} },
+          server: app,
+        } as unknown as FastifyRequest;
+        const budgetRes = await windowsTurn.run(
+          { ownerId: owner, surface: 'desktop', clientId: CLIENT_ID },
+          () =>
+            runReflexTurn(
+              v2Req,
+              classifier,
+              'Enable Dark mode',
+              '9026',
+              new AbortController().signal,
+              { source: 'chat', budgetMs: 25 },
+            ),
+        );
+        expect(transportPosts).toBe(1);
+        expect(budgetRes).not.toBeNull();
+        expect(budgetRes?.terminalStatus).toBe('failed');
+        expect(budgetRes?.reply).toContain('nothing was changed');
+
+        // 2g. Positively classified ordinary conversation on v2 -> reaches PI cleanly (1 POST, 1 PI input, 0 dispatches).
+        transportPosts = 0;
+        nextResponse = (_url, body) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice('question', 0.98),
+                target: choice('main_agent', 0.99),
+                whole_request: noul(0.99),
+                win_app_route: choice('noncommand', 0.99),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        const bodyChat = await sendTurn('What is the capital of Denmark?', v2Conn);
+        expect(transportPosts).toBe(1);
+        expect(piInputs).toHaveLength(1);
+        expect(bodyChat).toContain('PI ordinary reply.');
+
+        // 2h. Legacy v1 client preserves normal fallback to PI on Decision 404 failure (1 POST, PI runs).
+        transportPosts = 0;
+        nextResponse = () => new Response('not found', { status: 404 });
+        const bodyV1 = await sendTurn('Tell me a joke', v1Conn);
+        expect(transportPosts).toBe(1);
+        expect(piInputs).toHaveLength(2);
+        expect(bodyV1).toContain('PI ordinary reply.');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('Finding 3: prevents first-caller abort from poisoning concurrent replacement, isolates coalescing across origin/audit changes, and dedups failed/refused/degraded/applied replays across SSE reconnect and revision bump BEFORE Decision', async () => {
+      // 3a. First caller abort on same Voice group/requestKey does NOT poison synchronous replacement.
+      {
+        const ledger = new WindowsAppDecisionTurnLedger();
+        const harness = createTestHarness();
+        let calls = 0;
+        const firstController = new AbortController();
+        const replacementController = new AbortController();
+        let releaseSecond!: () => void;
+        const secondGate = new Promise<void>((resolve) => {
+          releaseSecond = resolve;
+        });
+
+        let firstStarted!: () => void;
+        const firstStartedPromise = new Promise<void>((resolve) => {
+          firstStarted = resolve;
+        });
+        let replacementPromise!: Promise<Awaited<ReturnType<typeof runWindowsAppDecisionTurn>>>;
+
+        const firstPromise = windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target 1'),
+            async (req, sharedSignal) => {
+              calls += 1;
+              firstStarted();
+              return new Promise((resolve) => {
+                sharedSignal.addEventListener(
+                  'abort',
+                  () => {
+                    // Trigger synchronous replacement immediately when first caller aborts.
+                    replacementPromise = windowsTurn.run(harness.origin, () =>
+                      runWindowsAppDecisionTurn(
+                        harness.request,
+                        makeBaseDecisionRequest('Enable Target 1'),
+                        async (req2, sig2) => {
+                          calls += 1;
+                          expect(sig2.aborted).toBe(false);
+                          await secondGate;
+                          expect(sig2.aborted).toBe(false);
+                          return makeNativeDecisionResponse(req2, {
+                            win_app_route: choice('control', 0.99),
+                            win_app_control_action: choice('enable', 0.99),
+                            win_app_control_target: choice('t_0', 0.99),
+                          });
+                        },
+                        replacementController.signal,
+                        {
+                          text: 'Enable Target 1',
+                          timeZone: OWNER_ZONE,
+                          channel: 'voice',
+                          voiceMode: 'final',
+                          turnId: 'voice-group-1',
+                          turnLedger: ledger,
+                        },
+                      ),
+                    );
+                    resolve({ failure: 'aborted', message: 'aborted' });
+                  },
+                  { once: true },
+                );
+              });
+            },
+            firstController.signal,
+            {
+              text: 'Enable Target 1',
+              timeZone: OWNER_ZONE,
+              channel: 'voice',
+              voiceMode: 'final',
+              turnId: 'voice-group-1',
+              turnLedger: ledger,
+            },
+          ),
+        );
+
+        await firstStartedPromise;
+        firstController.abort();
+        const firstRes = await firstPromise;
+        expect(firstRes.outcome).toMatchObject({ kind: 'error', reason: 'cancelled', dispatchState: 'not_sent' });
+        releaseSecond();
+        const secondRes = await replacementPromise;
+        expect(calls).toBe(2);
+        expect(secondRes.outcome.kind).toBe('control_applied');
+        expect(harness.sentCommands).toHaveLength(1);
+      }
+
+      // 3b. No coalescing across surface / grant / audit-store differences.
+      {
+        const ledger = new WindowsAppDecisionTurnLedger();
+        const harness = createTestHarness();
+        let releaseGate!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        let calls = 0;
+
+        const p1 = windowsTurn.run({ ...harness.origin, surface: 'desktop' }, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Show my steps today'),
+            async (req) => {
+              calls += 1;
+              await gate;
+              return makeNativeDecisionResponse(req, {
+                win_app_route: choice('show_data', 0.99),
+                win_app_data_topic: choice('steps', 0.99),
+                win_app_data_mode: choice('view', 0.99),
+                win_app_data_period: choice('today', 0.99),
+              });
+            },
+            new AbortController().signal,
+            { text: 'Show my steps today', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-iso', turnLedger: ledger },
+          ),
+        );
+
+        const noAuditReq = Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+          server: { ...harness.request.server, toolCallStore: undefined },
+        }) as FastifyRequest;
+        const p2 = windowsTurn.run({ ...harness.origin, surface: 'browser', tabId: 'tab-9', grant: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }, () =>
+          runWindowsAppDecisionTurn(
+            noAuditReq,
+            makeBaseDecisionRequest('Show my steps today'),
+            async (req) => {
+              calls += 1;
+              return makeNativeDecisionResponse(req, {
+                win_app_route: choice('noncommand', 0.99),
+              });
+            },
+            new AbortController().signal,
+            { text: 'Show my steps today', timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-iso', turnLedger: ledger },
+          ),
+        );
+
+        releaseGate();
+        const [r1, r2] = await Promise.all([p1, p2]);
+        expect(r1.outcome.kind).toBe('show_data_applied');
+        // Different surface/tab/grant/audit did NOT join p1's in-flight entry (ran independently with zero shared result).
+        expect(r2.outcome.kind).toBe('noncommand');
+        expect(r2.outcome).not.toEqual(r1.outcome);
+        expect(calls).toBe(2);
+      }
+
+      // 3c. Failed replay (pre-dispatch refusal AND degraded error AND dispatched sent_refused) deduped BEFORE Decision
+      //     even after same-lease SSE reconnect (`sess-1` -> `sess-2`) and snapshot revision bump (`rev-1` -> `rev-2`),
+      //     while a separate legitimate new turnId still runs cleanly.
+      {
+        const ledger = new WindowsAppDecisionTurnLedger();
+        const harness = createTestHarness({ snapshot: makeRichV2Snapshot({ revision: 'rev-1', targetCount: 4, recentCount: 1 }) });
+        let decisionCalls = 0;
+
+        // First: pre-dispatch refusal (`partial_request`) on turn-refusal.
+        const firstRefusal = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target 1 and email Alex'),
+            async (req) => {
+              decisionCalls += 1;
+              return makeNativeDecisionResponse(req, {
+                whole_request: noul(0.05),
+                win_app_route: choice('control', 0.98),
+                win_app_control_action: choice('enable', 0.98),
+                win_app_control_target: choice('t_0', 0.98),
+              });
+            },
+            new AbortController().signal,
+            {
+              text: 'Enable Target 1 and email Alex',
+              timeZone: OWNER_ZONE,
+              channel: 'chat',
+              turnId: 'turn-refusal',
+              turnLedger: ledger,
+            },
+          ),
+        );
+        expect(decisionCalls).toBe(1);
+        expect(firstRefusal.outcome).toMatchObject({ kind: 'error', reason: 'partial_request', dispatchState: 'not_sent' });
+
+        // Reconnect same client lease on a NEW SSE sessionId + NEW revision `rev-2`.
+        harness.broker.disconnect(OWNER_ID, harness.sessionId);
+        const conn2 = harness.broker.connect(
+          OWNER_ID,
+          (event, data) => {
+            if (event === 'workspace-command' && 'command' in data) {
+              const cmd = data.command as WorkspaceCommand;
+              harness.sentCommands.push(cmd);
+              setImmediate(() =>
+                harness.broker.acknowledge(OWNER_ID, conn2.sessionId, cmd.commandId, true, undefined, undefined, undefined, undefined, CLIENT_ID),
+              );
+            }
+            return true;
+          },
+          false,
+          CLIENT_ID,
+        );
+        harness.broker.updateSnapshot(OWNER_ID, conn2.sessionId, makeRichV2Snapshot({ revision: 'rev-2', targetCount: 4, recentCount: 1 }), CLIENT_ID);
+        const reconnectedOrigin: WindowsTurnOrigin = { ...harness.origin };
+
+        const replayRefusal = await windowsTurn.run(reconnectedOrigin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target 1 and email Alex'),
+            async () => {
+              decisionCalls += 1;
+              throw new Error('Decision must NOT be called on replayed refused turn');
+            },
+            new AbortController().signal,
+            {
+              text: 'Enable Target 1 and email Alex',
+              timeZone: OWNER_ZONE,
+              channel: 'chat',
+              turnId: 'turn-refusal',
+              turnLedger: ledger,
+            },
+          ),
+        );
+        expect(decisionCalls).toBe(1);
+        expect(replayRefusal.outcome).toMatchObject({ kind: 'error', reason: 'partial_request', dispatchState: 'not_sent' });
+
+        // Legitimate NEW turnId on reconnected session runs cleanly and dispatches once.
+        const freshTurn = await windowsTurn.run(reconnectedOrigin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest('Enable Target 1'),
+            async (req) => {
+              decisionCalls += 1;
+              return makeNativeDecisionResponse(req, {
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('enable', 0.99),
+                win_app_control_target: choice('t_0', 0.99),
+              });
+            },
+            new AbortController().signal,
+            {
+              text: 'Enable Target 1',
+              timeZone: OWNER_ZONE,
+              channel: 'chat',
+              turnId: 'turn-fresh-new',
+              turnLedger: ledger,
+            },
+          ),
+        );
+        expect(decisionCalls).toBe(2);
+        expect(freshTurn.outcome.kind).toBe('control_applied');
+        expect(harness.sentCommands).toHaveLength(1);
+      }
+    });
+
+    it('Finding 4: requires toolCallStore before any read or dispatch, publishes tool-call-started before work with matching terminal activity (no private text), and reports truthful unverified status on audit failures including dispatched refusals', async () => {
+      // 4a. Absent toolCallStore -> fails closed BEFORE any data read or broker dispatch (0 reads, 0 dispatches, 0 started activities).
+      {
+        const harness = createTestHarness();
+        let healthReads = 0;
+        const activities: Array<{ type: string; [key: string]: unknown }> = [];
+        const healthTool: RegisteredTool = {
+          name: 'health_query',
+          moduleId: 'health',
+          description: 'Health query',
+          inputSchema: { type: 'object', properties: {} },
+          execute: async () => {
+            healthReads += 1;
+            return makeHealthQueryPayload([{ metric_date: '2026-04-20', value: 5000 }]);
+          },
+        };
+        const noAuditServer = {
+          ...harness.request.server,
+          ownerTimeZone: OWNER_ZONE,
+          toolCallStore: undefined,
+          windowsAppTurnLedger: new WindowsAppDecisionTurnLedger(),
+          jarvisActivityHub: {
+            publish: (event: { type: string; [key: string]: unknown }) => {
+              activities.push(event);
+            },
+          },
+          systemHealthDiagnostics: { record: vi.fn() },
+          jarvisTools: {
+            list: () => [workspaceCommandTool, healthTool],
+            get: (name: string) =>
+              name === 'workspace_command'
+                ? workspaceCommandTool
+                : name === 'health_query'
+                  ? healthTool
+                  : undefined,
+          },
+        };
+        const noAuditReq = {
+          ...harness.request,
+          routeOptions: { url: '/conversation/sessions/:sessionId/turns' },
+          log: { info: () => {}, warn: () => {}, error: () => {} },
+          server: noAuditServer,
+        } as unknown as FastifyRequest;
+
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_u, init) => {
+            const body = JSON.parse(String(init?.body ?? '{}')) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(
+                makeNativeDecisionResponse(body, {
+                  addressed: noul(0.99),
+                  intent: choice('question', 0.98),
+                  target: choice('main_agent', 0.96),
+                  whole_request: noul(0.98),
+                  win_app_route: choice('show_data', 0.99),
+                  win_app_data_topic: choice('steps', 0.99),
+                  win_app_data_mode: choice('data', 0.99),
+                  win_app_data_period: choice('today', 0.99),
+                }),
+              ),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(
+            noAuditReq,
+            classifier,
+            'How many steps today?',
+            '9041',
+            new AbortController().signal,
+            { source: 'chat', budgetMs: 2_000 },
+          ),
+        );
+        expect(healthReads).toBe(0);
+        expect(harness.sentCommands).toHaveLength(0);
+        expect(activities.filter((a) => a.type === 'tool-call-started')).toHaveLength(0);
+        expect(res).toMatchObject({
+          outcome: 'error',
+          terminalStatus: 'failed',
+        });
+        expect(res?.reply).toContain('audit');
+      }
+
+      // 4b. Throwing toolCallStore on applied AND on dispatched refusal (`sent_refused`):
+      //     tool-call-started published BEFORE dispatch, matching terminal `failed` published (no private text),
+      //     and returns truthful `terminalStatus: 'unverified'` (never hides audit failure behind clean refusal!).
+      for (const mode of ['applied', 'refused'] as const) {
+        const secretPayload = 'PRIVATE_SECRET_NOTE_PAYLOAD_42';
+        const timeline: string[] = [];
+        const activities: Array<Record<string, unknown>> = [];
+        const harness = createTestHarness();
+        const origDispatch = harness.broker.dispatchWindowsControlV2.bind(harness.broker);
+        vi.spyOn(harness.broker, 'dispatchWindowsControlV2').mockImplementation(async (binding, cmd, signal, opts) => {
+          timeline.push('dispatch');
+          if (mode === 'refused') {
+            return {
+              commandId: 'cmd-refused-audit',
+              applied: false,
+              outcome: 'refused',
+              reason: 'target_disabled',
+              sessionId: binding.sessionId,
+              clientId: binding.clientId,
+              commandDigest: 'a'.repeat(64),
+            };
+          }
+          return origDispatch(binding, cmd, signal, opts);
+        });
+
+        const throwingStore = {
+          record: vi.fn(async () => {
+            timeline.push('audit-throw');
+            throw new Error('SQL write unavailable');
+          }),
+        } as unknown as ToolCallStore;
+        const throwingReq = {
+          ...harness.request,
+          routeOptions: { url: '/conversation/sessions/:sessionId/turns' },
+          log: { info: () => {}, warn: () => {}, error: () => {} },
+          server: {
+            ...harness.request.server,
+            ownerTimeZone: OWNER_ZONE,
+            toolCallStore: throwingStore,
+            windowsAppTurnLedger: new WindowsAppDecisionTurnLedger(),
+            jarvisActivityHub: {
+              publish: (event: Record<string, unknown>) => {
+                timeline.push(`activity:${String(event.type)}`);
+                activities.push(event);
+              },
+            },
+            systemHealthDiagnostics: { record: vi.fn() },
+            jarvisTools: {
+              list: () => [workspaceCommandTool],
+              get: (name: string) => (name === 'workspace_command' ? workspaceCommandTool : undefined),
+            },
+          },
+        } as unknown as FastifyRequest;
+
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_u, init) => {
+            const body = JSON.parse(String(init?.body ?? '{}')) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(
+                makeNativeDecisionResponse(body, {
+                  addressed: noul(0.99),
+                  intent: choice('action', 0.99),
+                  target: choice('main_agent', 0.96),
+                  whole_request: noul(0.99),
+                  win_app_route: choice('control', 0.99),
+                  win_app_control_action: choice('append', 0.99),
+                  win_app_control_target: choice('t_1', 0.99),
+                  win_app_text_span: choice('quote_0', 0.99),
+                }),
+              ),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+
+        const res = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(
+            throwingReq,
+            classifier,
+            `Append "${secretPayload}" to Reply draft to Alex`,
+            mode === 'applied' ? '9042' : '9043',
+            new AbortController().signal,
+            { source: 'chat', budgetMs: 2_000 },
+          ),
+        );
+
+        expect(timeline[0], mode).toBe('activity:tool-call-started');
+        expect(timeline.indexOf('activity:tool-call-started'), mode).toBeLessThan(timeline.indexOf('dispatch'));
+        expect(timeline.at(-1), mode).toBe('activity:failed');
+        expect(activities[0]?.activityId, mode).toBe(activities.at(-1)?.activityId);
+        expect(JSON.stringify(activities), mode).not.toContain(secretPayload);
+        expect(res, mode).toMatchObject({
+          outcome: 'error',
+          terminalStatus: 'unverified',
+        });
+        expect(res?.reply, mode).not.toContain(secretPayload);
+        expect(res?.reply?.toLowerCase(), mode).toContain('record');
+      }
+    });
+
+    it('Finding 5 (degraded path): aligns whole_request instructions and uses actual app action enum (no invented verbs) BEFORE final serialized byte measurement close to cap', () => {
+      const harness = createTestHarness();
+      const baseWithPad = (padChars: number): ReflexDecisionRequestShape => ({
+        model: 'jev-test',
+        state: {
+          text: 'Enable Target 1',
+          situation: 'Direct message.',
+          pad: 'p'.repeat(padChars),
+        },
+        questions: {
+          addressed: { type: 'noul', instructions: 'Is this addressed to Jarvis?' },
+          intent: { type: 'choice', instructions: 'Classify intent.', criteria: { action: 'Action', question: 'Question' } },
+          target: {
+            type: 'choice',
+            instructions: 'Choose exact advertised action or main_agent.',
+            criteria: { main_agent: 'Use main agent.' },
+          },
+          whole_request: {
+            type: 'noul',
+            instructions: 'Does this request ask for only a single standalone Jarvis Windows app or internal browser command?',
+          },
+        },
+      });
+
+      // Force degraded via maxRequestBytes tight enough to reject full v2 augmentation while allowing degraded request.
+      const probeDegraded = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, baseWithPad(0), {
+          text: 'Enable Target 1',
+          maxRequestBytes: 2_600,
+        }),
+      );
+      expect(probeDegraded.status).toBe('degraded');
+      if (probeDegraded.status !== 'degraded' || !probeDegraded.decisionRequest) return;
+
+      const degradedRoute = probeDegraded.decisionRequest.questions.win_app_route as { criteria: Record<string, string> };
+      const degradedWhole = probeDegraded.decisionRequest.questions.whole_request as { instructions: string };
+      expect(degradedRoute.criteria.control).not.toMatch(/\b(clear|undo|filter|switch|toggle)\b/i);
+      expect(degradedWhole.instructions).toContain('negates the action');
+      expect(degradedWhole.instructions).toContain('explicitly requested separate analysis');
+
+      const exactDegradedBytes = measureDecisionRequest(probeDegraded.decisionRequest).bytes;
+      expect(probeDegraded.metrics?.bytes).toBe(exactDegradedBytes);
+
+      // Exact cap fits cleanly; 1 byte over cap drops decisionRequest cleanly instead of exceeding cap!
+      const fitAtCap = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, baseWithPad(0), {
+          text: 'Enable Target 1',
+          maxRequestBytes: exactDegradedBytes,
+        }),
+      );
+      expect(fitAtCap.status).toBe('degraded');
+      if (fitAtCap.status === 'degraded') {
+        expect(fitAtCap.decisionRequest).toBeDefined();
+        expect(measureDecisionRequest(fitAtCap.decisionRequest!).bytes).toBe(exactDegradedBytes);
+      }
+
+      const overByOne = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, baseWithPad(0), {
+          text: 'Enable Target 1',
+          maxRequestBytes: exactDegradedBytes - 1,
+        }),
+      );
+      expect(overByOne.status).toBe('degraded');
+      if (overByOne.status === 'degraded') {
+        expect(overByOne.decisionRequest).toBeUndefined();
       }
     });
   });
