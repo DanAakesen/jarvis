@@ -524,5 +524,243 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         editedDraft.replace(with: "Newer message typed while away")
         XCTAssertFalse(editedDraft.restore(submitted, revision: editedConsumedRevision))
         XCTAssertEqual(editedDraft.text, "Newer message typed while away")
+
+        // 6. Missing session, empty payload without attachments, or truncated page not reaching prior watermark -> .unknown.
+        XCTAssertEqual(
+            unrelatedSessionPage.dispatchedSubmissionStatus(
+                sessionID: nil,
+                submittedText: submitted,
+                priorMessageIDs: priorIDs
+            ),
+            .unknown
+        )
+        XCTAssertEqual(
+            completePage.dispatchedSubmissionStatus(
+                sessionID: "12",
+                submittedText: "   ",
+                submittedAttachmentCount: 0,
+                priorMessageIDs: priorIDs
+            ),
+            .unknown
+        )
+        let truncatedPayload = try JSONSerialization.data(withJSONObject: [
+            "messages": [
+                makeRow("90", sessionID: "99", role: "dan", text: "Other session burst"),
+                makeRow("91", sessionID: "99", role: "jarvis", text: "Other reply", replyToTurnID: "90"),
+            ],
+            "nextCursor": "cursor-older",
+        ])
+        let truncatedPage = try JSONDecoder().decode(ChatHistoryPage.self, from: truncatedPayload)
+        XCTAssertEqual(
+            truncatedPage.dispatchedSubmissionStatus(
+                sessionID: "12",
+                submittedText: submitted,
+                priorMessageIDs: priorIDs
+            ),
+            .unknown,
+            "A truncated page that did not reach priorMessageIDs cannot prove the turn is absent"
+        )
+    }
+
+    @MainActor
+    func testDispatchedSubmissionReconcilerOfflineToResumeUnrelatedRowsAndPendingOwnerRow() async throws {
+        func makePage(_ rows: [[String: Any]], nextCursor: String? = nil) throws -> ChatHistoryPage {
+            var payload: [String: Any] = ["messages": rows]
+            if let nextCursor { payload["nextCursor"] = nextCursor }
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return try JSONDecoder().decode(ChatHistoryPage.self, from: data)
+        }
+        func makeRow(
+            _ id: String,
+            sessionID: String,
+            channel: String = "chat",
+            role: String,
+            text: String,
+            interrupted: Bool = false,
+            replyToTurnID: String? = nil,
+            attachments: [[String: Any]] = []
+        ) -> [String: Any] {
+            var item: [String: Any] = [
+                "id": id,
+                "sessionId": sessionID,
+                "channel": channel,
+                "language": "en",
+                "role": role,
+                "text": text,
+                "at": "2026-11-22T12:00:00Z",
+                "interrupted": interrupted,
+                "toolCalls": [],
+                "attachments": attachments,
+            ]
+            item["replyToTurnId"] = replyToTurnID
+            return item
+        }
+
+        let submitted = "Check my flight status"
+        let pending = PendingDispatchedSubmissionDescriptor(
+            sessionID: "12",
+            text: submitted,
+            attachmentCount: 0,
+            priorMessageIDs: ["10", "11"]
+        )
+        var ledger = ChatTurnRecoveryLedger<PendingDispatchedSubmissionDescriptor>(initialEpoch: 1)
+        XCTAssertTrue(ledger.markPendingSubmission(sessionID: "12", payload: pending, epoch: 1))
+
+        // Step 1: Offline active-turn lookup fails -> .unknown, history is NOT fetched, recovery stays preserved.
+        var historyReads = 0
+        var recordedSessionLookups: [String?] = []
+        let offlineActiveResult = await ChatDispatchedSubmissionReconciler.reconcile(
+            pending: ledger.pendingSubmission,
+            fallbackSessionID: ledger.pendingSubmissionSessionID,
+            isSending: { false },
+            isSuspended: { false },
+            reattachActiveTurn: { session in
+                recordedSessionLookups.append(session)
+                return .lookupFailed
+            },
+            fetchHistory: {
+                historyReads += 1
+                return nil
+            }
+        )
+        XCTAssertEqual(offlineActiveResult, .unknown)
+        XCTAssertEqual(recordedSessionLookups, ["12"])
+        XCTAssertEqual(historyReads, 0)
+        XCTAssertTrue(ledger.hasPendingSubmissionRecovery)
+
+        // Step 2: Active-turn lookup succeeds (.noActiveTurn), but history fetch fails -> .unknown, recovery preserved.
+        let offlineHistoryResult = await ChatDispatchedSubmissionReconciler.reconcile(
+            pending: ledger.pendingSubmission,
+            fallbackSessionID: ledger.pendingSubmissionSessionID,
+            isSending: { false },
+            isSuspended: { false },
+            reattachActiveTurn: { _ in .noActiveTurn },
+            fetchHistory: {
+                historyReads += 1
+                return nil
+            }
+        )
+        XCTAssertEqual(offlineHistoryResult, .unknown)
+        XCTAssertEqual(historyReads, 1)
+        XCTAssertTrue(ledger.hasPendingSubmissionRecovery)
+
+        // Step 3: Resume sees Voice row, other-session row with identical text, an unrelated same-session Jarvis reply
+        // (replyToTurnId "10" and nil), AND our owner-only submitted row "42" without its linked reply -> .pendingReply("42").
+        let ownerOnlyWithNoisePage = try makePage([
+            makeRow("10", sessionID: "12", role: "dan", text: "Earlier prompt"),
+            makeRow("11", sessionID: "12", role: "jarvis", text: "Earlier answer", replyToTurnID: "10"),
+            makeRow("30", sessionID: "voice-1", channel: "voice", role: "dan", text: submitted),
+            makeRow("31", sessionID: "voice-1", channel: "voice", role: "jarvis", text: "Voice answer", replyToTurnID: "30"),
+            makeRow("35", sessionID: "99", role: "dan", text: submitted),
+            makeRow("36", sessionID: "99", role: "jarvis", text: "Different session answer", replyToTurnID: "35"),
+            makeRow("40", sessionID: "12", role: "jarvis", text: "Proactive or unrelated notice", replyToTurnID: nil),
+            makeRow("41", sessionID: "12", role: "jarvis", text: "Follow-up to prior turn", replyToTurnID: "10"),
+            makeRow("42", sessionID: "12", role: "dan", text: submitted),
+        ])
+        let pendingOwnerResult = await ChatDispatchedSubmissionReconciler.reconcile(
+            pending: ledger.pendingSubmission,
+            fallbackSessionID: ledger.pendingSubmissionSessionID,
+            isSending: { false },
+            isSuspended: { false },
+            reattachActiveTurn: { _ in .noActiveTurn },
+            fetchHistory: { ownerOnlyWithNoisePage }
+        )
+        XCTAssertEqual(pendingOwnerResult, .pendingReply(userMessageID: "42"))
+        XCTAssertFalse(
+            ownerOnlyWithNoisePage.confirmsReply(toTurn: "42", inSession: "12"),
+            "Unrelated same-session Jarvis rows must not dismiss an unanswered owner turn"
+        )
+        // Recovery remains preserved while owner row awaits its linked reply.
+        XCTAssertTrue(ledger.hasPendingSubmissionRecovery)
+
+        // Step 4: Subsequent history refresh delivers the linked Jarvis reply for turn "42" in session "12" -> confirmedComplete.
+        let confirmedPage = try makePage([
+            makeRow("10", sessionID: "12", role: "dan", text: "Earlier prompt"),
+            makeRow("42", sessionID: "12", role: "dan", text: submitted),
+            makeRow("45", sessionID: "12", role: "jarvis", text: "Flight SK1415 is on time.", replyToTurnID: "42"),
+        ])
+        let confirmedResult = await ChatDispatchedSubmissionReconciler.reconcile(
+            pending: ledger.pendingSubmission,
+            fallbackSessionID: ledger.pendingSubmissionSessionID,
+            isSending: { false },
+            isSuspended: { false },
+            reattachActiveTurn: { _ in .noActiveTurn },
+            fetchHistory: { confirmedPage }
+        )
+        XCTAssertEqual(confirmedResult, .confirmedComplete(userMessageID: "42"))
+        XCTAssertTrue(ledger.clearPendingSubmission(epoch: 1))
+        XCTAssertFalse(ledger.hasPendingSubmissionRecovery)
+    }
+
+    @MainActor
+    func testDispatchedSubmissionReconcilerAbsentWithUnrelatedRowsRetainsUnsentText() async throws {
+        func makePage(_ rows: [[String: Any]]) throws -> ChatHistoryPage {
+            let data = try JSONSerialization.data(withJSONObject: ["messages": rows])
+            return try JSONDecoder().decode(ChatHistoryPage.self, from: data)
+        }
+        func makeRow(
+            _ id: String,
+            sessionID: String,
+            channel: String = "chat",
+            role: String,
+            text: String,
+            replyToTurnID: String? = nil
+        ) -> [String: Any] {
+            var item: [String: Any] = [
+                "id": id,
+                "sessionId": sessionID,
+                "channel": channel,
+                "language": "en",
+                "role": role,
+                "text": text,
+                "at": "2026-11-22T12:00:00Z",
+                "interrupted": false,
+                "toolCalls": [],
+                "attachments": [],
+            ]
+            item["replyToTurnId"] = replyToTurnID
+            return item
+        }
+
+        let submitted = "Draft my note"
+        let pending = PendingDispatchedSubmissionDescriptor(
+            sessionID: "12",
+            text: submitted,
+            attachmentCount: 0,
+            priorMessageIDs: ["10"]
+        )
+        // Only Voice, different-session, and unrelated same-session rows exist after prior watermark "10".
+        let absentPage = try makePage([
+            makeRow("10", sessionID: "12", role: "dan", text: "Earlier"),
+            makeRow("20", sessionID: "voice-9", channel: "voice", role: "dan", text: submitted),
+            makeRow("21", sessionID: "99", role: "dan", text: submitted),
+            makeRow("22", sessionID: "12", role: "jarvis", text: "Proactive alert", replyToTurnID: nil),
+        ])
+
+        var draft = ComposerDraft()
+        draft.replace(with: submitted)
+        _ = draft.consume()
+        let consumedRevision = draft.revision
+
+        let result = await ChatDispatchedSubmissionReconciler.reconcile(
+            pending: pending,
+            fallbackSessionID: "12",
+            isSending: { false },
+            isSuspended: { false },
+            reattachActiveTurn: { target in
+                // Another session has an active turn, but strict session isolation returns .noActiveTurn.
+                let selected = ActiveChatTurnSelection.select(
+                    turns: [ActiveChatTurn(sessionId: "99", messageId: "21")],
+                    forSessionID: target
+                )
+                return selected == nil ? .noActiveTurn : .attached
+            },
+            fetchHistory: { absentPage }
+        )
+
+        XCTAssertEqual(result, .absent)
+        // Untouched draft retains the unsent text without any automatic resubmission.
+        XCTAssertTrue(draft.restore(submitted, revision: consumedRevision))
+        XCTAssertEqual(draft.text, submitted)
     }
 }

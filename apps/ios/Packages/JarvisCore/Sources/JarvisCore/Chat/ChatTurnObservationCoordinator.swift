@@ -308,7 +308,7 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
     public mutating func reconcileHistoryConfirmation(page: ChatHistoryPage) -> ActiveChatTurn? {
         guard let remembered = rememberedTurn,
               activeToken == nil,
-              page.confirmsReply(toTurn: remembered.messageId) else {
+              page.confirmsReply(toTurn: remembered.messageId, inSession: remembered.sessionId) else {
             return nil
         }
         rememberedTurn = nil
@@ -451,3 +451,91 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
 
 extension ChatTurnRecoveryLedger: Equatable where PendingPayload: Equatable {}
 extension ChatTurnRecoveryLedger: Sendable where PendingPayload: Sendable {}
+
+public enum ChatActiveTurnReattachOutcome: Equatable, Sendable {
+    case attached
+    case busy
+    case noActiveTurn
+    case lookupFailed
+}
+
+public struct PendingDispatchedSubmissionDescriptor: Equatable, Sendable {
+    public let sessionID: String?
+    public let text: String
+    public let attachmentCount: Int
+    public let priorMessageIDs: Set<String>
+
+    public init(
+        sessionID: String?,
+        text: String,
+        attachmentCount: Int = 0,
+        priorMessageIDs: Set<String>
+    ) {
+        self.sessionID = sessionID
+        self.text = text
+        self.attachmentCount = attachmentCount
+        self.priorMessageIDs = priorMessageIDs
+    }
+}
+
+public enum ChatDispatchedSubmissionReconciliation: Equatable, Sendable {
+    case reattached
+    case deferred
+    case confirmedComplete(userMessageID: String)
+    case pendingReply(userMessageID: String)
+    case unknown
+    case absent
+}
+
+/// Shared async reconciliation seam used by `JarvisChatModel` after an ambiguous post-dispatch transport drop.
+/// Checks active turns first for the exact submission session, then reconciles against unified history only when
+/// active-turn lookup definitively reports no active turn. Failed active-turn or history reads, missing positive
+/// correlation, and truncated pages all yield `.unknown` so pending recovery stays intact without auto-resubmission.
+public enum ChatDispatchedSubmissionReconciler {
+    @MainActor
+    public static func reconcile(
+        pending: PendingDispatchedSubmissionDescriptor?,
+        fallbackSessionID: String?,
+        isSending: @MainActor () -> Bool,
+        isSuspended: @MainActor () -> Bool,
+        reattachActiveTurn: @MainActor (_ targetSessionID: String?) async -> ChatActiveTurnReattachOutcome,
+        fetchHistory: @MainActor () async -> ChatHistoryPage?
+    ) async -> ChatDispatchedSubmissionReconciliation {
+        guard !isSuspended() else { return .deferred }
+        let targetSessionID = pending?.sessionID ?? fallbackSessionID
+        let outcome = await reattachActiveTurn(targetSessionID)
+        guard !Task.isCancelled, !isSuspended() else { return .deferred }
+        switch outcome {
+        case .attached:
+            return .reattached
+        case .busy:
+            return isSending() ? .reattached : .deferred
+        case .lookupFailed:
+            return .unknown
+        case .noActiveTurn:
+            if isSending() { return .reattached }
+        }
+        guard let page = await fetchHistory() else {
+            return .unknown
+        }
+        guard !Task.isCancelled, !isSuspended() else { return .deferred }
+        guard let pending else {
+            return .unknown
+        }
+        switch page.dispatchedSubmissionStatus(
+            sessionID: targetSessionID,
+            submittedText: pending.text,
+            submittedAttachmentCount: pending.attachmentCount,
+            priorMessageIDs: pending.priorMessageIDs
+        ) {
+        case .confirmedComplete(let messageID):
+            return .confirmedComplete(userMessageID: messageID)
+        case .acceptedWithoutReply(let messageID):
+            return .pendingReply(userMessageID: messageID)
+        case .unknown:
+            return .unknown
+        case .absent:
+            return .absent
+        }
+    }
+}

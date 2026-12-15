@@ -1053,6 +1053,7 @@ final class JarvisChatModel: ObservableObject {
     func dismissTurnNotice() {
         unconfirmedTurnID = nil
         turnNotice = nil
+        clearPendingSubmissionRecovery()
         if actionError == nil {
             failedTurn = nil
         }
@@ -1712,62 +1713,58 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
-    private enum ActiveTurnReattachOutcome {
-        case attached
-        case noActiveTurn
-        case lookupFailed
-    }
-
     /// Reconciles an ambiguous transport drop after `POST /turns` was dispatched by checking active turns and history
-    /// for the exact submission session. Never automatically reposts and never clobbers a newer draft.
+    /// for the exact submission session via `ChatDispatchedSubmissionReconciler`. Never automatically reposts,
+    /// preserves recovery across offline/failed reads and unanswered owner rows, and never clobbers a newer draft.
     private func resolvePendingDispatchedSubmissionIfNeeded() async {
         guard !lifecycle.isObservationSuspended else { return }
         adoptSharedTurnRecovery()
         let pending = pendingDispatchedSubmission ?? turnRecovery?.pendingSubmission(epoch: sessionEpoch)
-        let targetSessionID = pending?.sessionID ?? lifecycle.pendingSubmissionSessionID ?? sessionID
-        let outcome = await reattachActiveTurnIfNeeded(preferredSessionID: targetSessionID)
-        guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return }
-        if outcome == .attached || lifecycle.isSending {
+        let descriptor = pending.map {
+            PendingDispatchedSubmissionDescriptor(
+                sessionID: $0.sessionID,
+                text: $0.text,
+                attachmentCount: $0.attachments.count,
+                priorMessageIDs: $0.priorServerMessageIDs
+            )
+        }
+        let reconciliation = await ChatDispatchedSubmissionReconciler.reconcile(
+            pending: descriptor,
+            fallbackSessionID: lifecycle.pendingSubmissionSessionID ?? sessionID,
+            isSending: { self.lifecycle.isSending },
+            isSuspended: { self.lifecycle.isObservationSuspended },
+            reattachActiveTurn: { targetSessionID in
+                await self.reattachActiveTurnIfNeeded(preferredSessionID: targetSessionID)
+            },
+            fetchHistory: {
+                await self.refreshHistory(.afterTurn)
+            }
+        )
+        switch reconciliation {
+        case .deferred:
+            return
+        case .reattached, .confirmedComplete:
             clearPendingSubmissionRecovery()
             failedTurn = nil
             dismissTurnNotice()
-            return
-        }
-        if outcome == .lookupFailed {
-            // Active-turn lookup failed (for example still offline): keep pending recovery for the next activation
-            // and surface uncertainty without offering retry yet.
+        case .pendingReply(let messageID):
+            // Owner row is saved without a linked reply yet: keep recovery pending without offering resubmission.
             actionError = nil
-            failedTurn = nil
-            turnNotice = chatCopy(.turnUnconfirmed)
-            return
-        }
-        let page = await refreshHistory(.afterTurn)
-        guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return }
-        guard let page else {
-            failedTurn = nil
-            turnNotice = chatCopy(.turnUnconfirmed)
-            return
-        }
-        guard let pending else {
-            clearPendingSubmissionRecovery()
-            turnNotice = chatCopy(.turnUnconfirmed)
-            return
-        }
-        switch page.dispatchedSubmissionStatus(
-            sessionID: targetSessionID,
-            submittedText: pending.text,
-            priorMessageIDs: pending.priorServerMessageIDs
-        ) {
-        case .confirmedComplete:
-            clearPendingSubmissionRecovery()
-            failedTurn = nil
-            dismissTurnNotice()
-        case .acceptedWithoutReply(let messageID):
-            clearPendingSubmissionRecovery()
             failedTurn = nil
             unconfirmedTurnID = messageID
             turnNotice = chatCopy(.turnUnconfirmed)
+        case .unknown:
+            // Failed read or no positive correlation: keep recovery pending for the next activation without retry.
+            actionError = nil
+            failedTurn = nil
+            turnNotice = chatCopy(.turnUnconfirmed)
         case .absent:
+            guard let pending else {
+                actionError = nil
+                failedTurn = nil
+                turnNotice = chatCopy(.turnUnconfirmed)
+                return
+            }
             clearPendingSubmissionRecovery()
             var failed = FailedTurn(
                 text: pending.text,
@@ -1833,7 +1830,7 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private func resolveUnconfirmedTurn(_ turn: ActiveChatTurn, shouldDiscoverActive: Bool) async {
-        if await refreshHistoryConfirmingTurn(turn.messageId) {
+        if await refreshHistoryConfirmingTurn(turn.messageId, sessionID: turn.sessionId) {
             dismissTurnNotice()
             return
         }
@@ -1847,13 +1844,13 @@ final class JarvisChatModel: ObservableObject {
         turnNotice = chatCopy(.turnUnconfirmed)
     }
 
-    private func refreshHistoryConfirmingTurn(_ turnID: String) async -> Bool {
+    private func refreshHistoryConfirmingTurn(_ turnID: String, sessionID: String) async -> Bool {
         if let page = await refreshHistory(.afterTurn) {
-            return page.confirmsReply(toTurn: turnID)
+            return page.confirmsReply(toTurn: turnID, inSession: sessionID)
         }
         guard let client, !Task.isCancelled else { return false }
         guard let page = try? await client.history() else { return false }
-        if page.confirmsReply(toTurn: turnID) {
+        if page.confirmsReply(toTurn: turnID, inSession: sessionID) {
             apply(page, replacing: false, voiceOnly: false)
             return true
         }
@@ -1861,9 +1858,11 @@ final class JarvisChatModel: ObservableObject {
     }
 
     @discardableResult
-    private func reattachActiveTurnIfNeeded(preferredSessionID: String? = nil) async -> ActiveTurnReattachOutcome {
+    private func reattachActiveTurnIfNeeded(preferredSessionID: String? = nil) async -> ChatActiveTurnReattachOutcome {
         guard let client else { return .noActiveTurn }
         adoptSharedTurnRecovery()
+        if lifecycle.isSending { return .attached }
+        if lifecycle.isLookingUpActiveTurn || lifecycle.isObservationSuspended { return .busy }
         let candidate = lifecycle.beginActiveTurnLookup()
         guard candidate != .none else { return lifecycle.isSending ? .attached : .noActiveTurn }
         defer { lifecycle.endActiveTurnLookup() }
@@ -2118,7 +2117,12 @@ final class JarvisChatModel: ObservableObject {
         if let confirmed = lifecycle.reconcileHistoryConfirmation(page: page) {
             turnRecovery?.clearRememberedTurn(matching: confirmed, epoch: sessionEpoch)
         }
-        if let unconfirmedTurnID, page.confirmsReply(toTurn: unconfirmedTurnID) {
+        if let unconfirmedTurnID,
+           page.confirmsReply(
+               toTurn: unconfirmedTurnID,
+               inSession: pendingDispatchedSubmission?.sessionID ?? lifecycle.pendingSubmissionSessionID ?? sessionID
+           ) {
+            clearPendingSubmissionRecovery()
             dismissTurnNotice()
         }
         // One visible conversation, with transport-specific session IDs kept

@@ -229,38 +229,61 @@ public struct ChatHistoryPage: Codable, Equatable, Sendable {
     public enum DispatchedSubmissionStatus: Equatable, Sendable {
         case confirmedComplete(userMessageID: String)
         case acceptedWithoutReply(userMessageID: String)
+        case unknown
         case absent
     }
 
     public let messages: [ChatHistoryMessage]
     public let nextCursor: String?
 
-    public func confirmsReply(toTurn messageID: String) -> Bool {
+    public func confirmsReply(toTurn messageID: String, inSession sessionID: String? = nil) -> Bool {
         messages.contains {
-            $0.channel == .chat && $0.role == .jarvis && !$0.interrupted && $0.replyToTurnId == messageID
+            $0.channel == .chat &&
+                (sessionID == nil || $0.sessionId == sessionID) &&
+                $0.role == .jarvis &&
+                !$0.interrupted &&
+                $0.replyToTurnId == messageID
         }
     }
 
     /// Reconciles whether an unacknowledged `POST /turns` actually landed on the server in `sessionID`.
-    /// When `sessionID` is known, messages from other sessions are ignored.
+    /// Requires a known non-empty Chat `sessionID` and positive content correlation (exact trimmed text and, when
+    /// attachments were submitted, matching attachment count). Ignores Voice, proactive/other channels, other sessions,
+    /// and pre-existing `priorMessageIDs`. Returns `.unknown` whenever absence cannot be proved (missing session,
+    /// no positive correlation key, or a truncated page that did not reach `priorMessageIDs`).
     public func dispatchedSubmissionStatus(
         sessionID: String?,
         submittedText: String,
+        submittedAttachmentCount: Int = 0,
         priorMessageIDs: Set<String>
     ) -> DispatchedSubmissionStatus {
+        guard let sessionID, !sessionID.isEmpty else {
+            return .unknown
+        }
         let normalizedTarget = submittedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedTarget.isEmpty || submittedAttachmentCount > 0 else {
+            return .unknown
+        }
         let ordered = ChatHistoryOrdering.ordered(messages.filter { message in
-            message.channel == .chat &&
-                (sessionID == nil || message.sessionId == sessionID)
+            message.channel == .chat && message.sessionId == sessionID
         })
         let matchedRequest = ordered.last { message in
-            message.role == .dan &&
-                !priorMessageIDs.contains(message.id) &&
-                (normalizedTarget.isEmpty ||
-                    message.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedTarget)
+            guard message.role == .dan, !priorMessageIDs.contains(message.id) else {
+                return false
+            }
+            let textMatches = message.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedTarget
+            guard textMatches else { return false }
+            if submittedAttachmentCount > 0 {
+                return message.attachments.count == submittedAttachmentCount
+            }
+            return true
         }
-        guard let matchedRequest else { return .absent }
-        if confirmsReply(toTurn: matchedRequest.id) {
+        guard let matchedRequest else {
+            let reachedPriorWatermark = nextCursor == nil ||
+                (!priorMessageIDs.isEmpty && messages.contains { priorMessageIDs.contains($0.id) })
+            return reachedPriorWatermark ? .absent : .unknown
+        }
+        if confirmsReply(toTurn: matchedRequest.id, inSession: sessionID) {
             return .confirmedComplete(userMessageID: matchedRequest.id)
         }
         return .acceptedWithoutReply(userMessageID: matchedRequest.id)
