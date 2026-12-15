@@ -799,15 +799,15 @@ export function buildWindowsAppDecisionAugmentation(
     [Q_DATA_PERIOD]: {
       type: 'choice',
       instructions:
-        'For non-note app data topics (steps, sleep, training, tasks, calendar, usage), pick the requested period (or follow-up on `windows_app.recent_context.last_data_topic`), `other_period` for any other period, or `none` if omitted. For note requests, choose `none` unless an unsupported period (like week or month) was requested.',
+        'Using `text` and `windows_app.recent_context.last_data_topic` (for follow-ups that omit the topic), classify the requested time period for non-note app data (`steps`, `sleep`, `training`, `tasks`, `calendar`, `usage`). Apply each topic\'s exact period meaning and never substitute a rolling window for a calendar/month-to-date window or vice versa: `calendar` uses calendar week (Monday–Sunday) and current calendar month (rolling next/past 7 or 30 days on `calendar` must be `other_period`); health (`steps`, `sleep`, `training`) uses rolling 7 days (`week`) and rolling 30 days (`month`); `usage` uses rolling 7 days (`week`) and current calendar month / month-to-date (`month`), so last/past 30 days of `usage` must be `other_period`. Choose `none` when no period is specified (including omitted `sleep` period, which defaults in code without substitution). For `note` requests, choose `none` unless an unsupported period (such as week or month) was requested.',
       criteria: {
-        none: 'No period specified.',
+        none: 'No period specified in `text` (including omitted `sleep` period, or a `note` request without an unsupported period).',
         today: 'Today.',
         tomorrow: 'Tomorrow.',
-        week: 'This week / 7 days (Monday–Sunday on calendar).',
-        month: 'This month / 30 days (calendar month on calendar).',
-        last_month: 'Last / previous month.',
-        other_period: 'Another specific period (e.g. yesterday on non-note, last week, custom range).',
+        week: 'Calendar: current calendar week (Monday–Sunday; never rolling next/past 7 days). Health (`steps`, `sleep`, `training`) and `usage`: rolling 7 days or this week.',
+        month: 'Calendar: current calendar month (never rolling next/past 30 days). `usage`: current calendar month / month-to-date (never last/past 30 days). Health (`steps`, `sleep`, `training`): rolling 30 days or this month.',
+        last_month: 'Last / previous calendar month.',
+        other_period: 'Any unsupported or mismatched period (e.g. last/past 30 days of `usage`, rolling next/past 7 or 30 days on `calendar`, yesterday on non-note, last week, custom dates or ranges).',
       },
     },
     [Q_DATA_FILTER]: {
