@@ -996,6 +996,7 @@ export function createGoogleModule(
               return { ...eventSummary(event, timeZone), ...(workMirror !== undefined ? { workMirror } : {}) };
             }),
             truncated: result.events.length > maxResults,
+            ...(result.complete ? {} : { partial: true }),
           };
         } catch (error) { googleFailure(error); }
       },

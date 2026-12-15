@@ -2379,8 +2379,11 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       readonly timeZone?: string;
       readonly primaryEvents: readonly Record<string, unknown>[];
       readonly secondaryEvents?: readonly Record<string, unknown>[];
+      readonly failCalendarList?: GoogleApiError;
+      readonly failSecondary?: GoogleApiError;
     }) {
       const requestedPaths: string[] = [];
+      const observedResults: Array<Record<string, unknown>> = [];
       const googleClient: GoogleApiClient = {
         calendarProviders: [],
         async request(_api, path, { signal }) {
@@ -2389,6 +2392,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
           const params = new URLSearchParams(queryString);
           requestedPaths.push(basePath!);
           if (basePath === '/users/me/calendarList') {
+            if (options.failCalendarList) throw options.failCalendarList;
             return { items: ownedCalendars };
           }
           if (basePath === '/calendars/primary/events') {
@@ -2401,6 +2405,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
               : { items };
           }
           if (basePath === '/calendars/fixture%40group.calendar.google.com/events') {
+            if (options.failSecondary) throw options.failSecondary;
             const secondary = options.secondaryEvents ?? [];
             const pageSize = Math.min(100, Number(params.get('maxResults') ?? '100'));
             const startIndex = Number(params.get('pageToken') ?? '0');
@@ -2417,9 +2422,24 @@ describe('Windows show-data server-only adapter (#2563)', () => {
         timeZone: options.timeZone ?? 'Europe/Copenhagen',
         now: options.now,
       });
+      const tools = googleModule.tools.map((tool) =>
+        tool.name !== 'calendar_list_events'
+          ? tool
+          : {
+            ...tool,
+            async execute(args: Record<string, unknown>, req: FastifyRequest, signal: AbortSignal) {
+              const out = await tool.execute(args, req, signal);
+              if (typeof out === 'object' && out !== null) {
+                observedResults.push(out as Record<string, unknown>);
+              }
+              return out;
+            },
+          },
+      );
       return {
-        tools: googleModule.tools,
+        tools,
         requestedPaths,
+        observedResults,
       };
     }
 
@@ -2511,6 +2531,11 @@ describe('Windows show-data server-only adapter (#2563)', () => {
         ),
       );
       expect(cappedRes.receipt.applied).toBe(true);
+      expect(cappedSetup.observedResults).toHaveLength(1);
+      expect(cappedSetup.observedResults[0]).toMatchObject({ truncated: true });
+      expect('partial' in cappedSetup.observedResults[0]!).toBe(false);
+      expect(normalSetup.observedResults).toHaveLength(1);
+      expect('partial' in normalSetup.observedResults[0]!).toBe(false);
       expect(cappedRes.answer).toContain('At least 100 personal calendar events for today (2026-04-19):');
       expect(cappedRes.answer).toContain('(list truncated)');
       expect(cappedRes.answer).toContain('19 April 2026 at 06:00 Synthetic Slot 1');
@@ -2519,6 +2544,125 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       expect(cappedHarness.otherSent).toHaveLength(0);
       expect((cappedHarness.sent[0]!.data as { command: Record<string, unknown> }).command).toEqual({
         commandId: 'cmd-cal-list-capped',
+        operation: 'show-data',
+        topic: 'calendar',
+        period: 'today',
+      });
+
+      // 3. Incomplete personalRange emits partial:true through real createGoogleModule and stops with zero sends
+      //    across empty, nonempty, and nonempty + maxResults-truncated reads (paired 02b68b225 + 0042742b2).
+      const incompleteCases: Array<{
+        readonly label: string;
+        readonly primaryEvents: readonly Record<string, unknown>[];
+        readonly failCalendarList?: GoogleApiError;
+        readonly failSecondary?: GoogleApiError;
+        readonly expectedCount: number;
+        readonly expectedTruncated: boolean;
+      }> = [
+        {
+          label: 'empty-secondary-403',
+          primaryEvents: [],
+          failSecondary: new GoogleApiError('forbidden', 403),
+          expectedCount: 0,
+          expectedTruncated: false,
+        },
+        {
+          label: 'nonempty-secondary-404',
+          primaryEvents: [
+            {
+              id: 'evt-partial-1',
+              summary: 'Morning briefing',
+              start: { dateTime: '2026-04-19T09:00:00+02:00' },
+              end: { dateTime: '2026-04-19T09:30:00+02:00' },
+            },
+          ],
+          failSecondary: new GoogleApiError('not-found', 404),
+          expectedCount: 1,
+          expectedTruncated: false,
+        },
+        {
+          label: 'nonempty-and-truncated-secondary-404',
+          primaryEvents: manyEvents,
+          failSecondary: new GoogleApiError('not-found', 404),
+          expectedCount: 100,
+          expectedTruncated: true,
+        },
+        {
+          label: 'nonempty-and-truncated-calendarList-403',
+          primaryEvents: manyEvents,
+          failCalendarList: new GoogleApiError('forbidden', 403),
+          expectedCount: 100,
+          expectedTruncated: true,
+        },
+      ];
+      for (const tc of incompleteCases) {
+        const partialSetup = makeRealCalendarListTools({
+          now: () => new Date(fixedNow),
+          primaryEvents: tc.primaryEvents,
+          ...(tc.failCalendarList ? { failCalendarList: tc.failCalendarList } : {}),
+          ...(tc.failSecondary ? { failSecondary: tc.failSecondary } : {}),
+        });
+        const partialHarness = createCrossModuleHarness({
+          initialNowMs: fixedNow,
+          tools: partialSetup.tools,
+          autoAck: (broker, sessionId, commandId) => {
+            broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+          },
+        });
+        let caught: unknown;
+        try {
+          await windowsTurn.run(partialHarness.origin, () =>
+            resolveAndDispatchWindowsShowData(
+              partialHarness.request,
+              { topic: 'calendar', period: 'today', intent: 'data' },
+              new AbortController().signal,
+              { timeZone: 'Europe/Copenhagen', createCommandId: () => `cmd-cal-partial-${tc.label}` },
+            ),
+          );
+        } catch (err) {
+          caught = err;
+        }
+        expect(partialSetup.observedResults, tc.label).toHaveLength(1);
+        expect(partialSetup.observedResults[0], tc.label).toMatchObject({
+          partial: true,
+          truncated: tc.expectedTruncated,
+        });
+        expect((partialSetup.observedResults[0]!.events as unknown[]).length, tc.label).toBe(tc.expectedCount);
+        expect(caught, tc.label).toBeInstanceOf(WindowsShowDataError);
+        expect((caught as WindowsShowDataError).code, tc.label).toBe('upstream_unavailable');
+        expect((caught as WindowsShowDataError).message, tc.label).toContain('incomplete');
+        expect(partialHarness.sent, `${tc.label}:zero-sends`).toHaveLength(0);
+        expect(partialHarness.otherSent, `${tc.label}:zero-other-sends`).toHaveLength(0);
+      }
+
+      // 4. Ordinary view intent dispatches show-data to the originating client with zero calendar data reads.
+      const viewSetup = makeRealCalendarListTools({
+        now: () => new Date(fixedNow),
+        primaryEvents: [],
+        failCalendarList: new GoogleApiError('forbidden', 403),
+      });
+      const viewHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: viewSetup.tools,
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const viewRes = await windowsTurn.run(viewHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          viewHarness.request,
+          { topic: 'calendar', period: 'today', intent: 'view' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-cal-view-noread' },
+        ),
+      );
+      expect(viewRes.receipt.applied).toBe(true);
+      expect(viewSetup.requestedPaths).toHaveLength(0);
+      expect(viewSetup.observedResults).toHaveLength(0);
+      expect(viewHarness.sent).toHaveLength(1);
+      expect(viewHarness.otherSent).toHaveLength(0);
+      expect((viewHarness.sent[0]!.data as { command: Record<string, unknown> }).command).toEqual({
+        commandId: 'cmd-cal-view-noread',
         operation: 'show-data',
         topic: 'calendar',
         period: 'today',

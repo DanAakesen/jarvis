@@ -1719,7 +1719,7 @@ async function resolveCalendar(
     if (!isPlainRecord(raw) || !Array.isArray(raw.slots)) {
       throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot service returned an invalid payload.', { topic: 'calendar' });
     }
-    if (raw.truncated === true || raw.partial === true) {
+    if (raw.truncated === true || raw.partial === true || raw.complete === false) {
       throw new WindowsShowDataError('upstream_unavailable', 'Calendar free-slot data was incomplete.', { topic: 'calendar' });
     }
     if (raw.durationMinutes !== undefined && raw.durationMinutes !== minimumMinutes) {
@@ -1839,6 +1839,13 @@ async function resolveCalendar(
   );
   if (!isPlainRecord(raw) || !Array.isArray(raw.events)) {
     throw new WindowsShowDataError('upstream_unavailable', 'Calendar events service returned an invalid payload.', { topic: 'calendar' });
+  }
+  if (raw.partial === true || raw.complete === false) {
+    throw new WindowsShowDataError(
+      'upstream_unavailable',
+      'Personal calendar coverage was incomplete.',
+      { topic: 'calendar' },
+    );
   }
   if (raw.timeZone !== undefined) {
     if (typeof raw.timeZone !== 'string' || !raw.timeZone.trim()) {
