@@ -14,6 +14,7 @@ import { ToolFailure, ToolRefusal, type JarvisTool, type RegisteredTool, type To
 import { GoogleApiError, type GoogleApiClient } from '../google/api-client.js';
 import { createGoogleModule } from '../google/tools.js';
 import { calendarDiscovery, type CalendarProvider } from '../proactive/sources/calendar-reader.js';
+import { VaultHistoryAuthorizationError, type VaultNoteHistoryReader } from '../vault/index.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { WindowsV2Refusal, WorkspaceCommandBroker } from './workspace-commands.js';
 import { WindowsShowDataError } from './windows-show-data.js';
@@ -99,6 +100,10 @@ function createCrossModuleHarness(options: {
   readonly initialNowMs?: number;
   readonly snapshot?: WorkspaceSnapshot;
   readonly tools?: readonly JarvisTool[];
+  readonly routes?: readonly string[];
+  readonly vaultNoteHistory?: VaultNoteHistoryReader;
+  readonly ownerObjectId?: string | null;
+  readonly principal?: { readonly objectId: string; readonly tenantId?: string } | null;
   readonly inject?: (req: { method?: string; url: string; headers?: Record<string, string> }) => Promise<{ statusCode: number; body: unknown }> | { statusCode: number; body: unknown };
   readonly autoAck?: (broker: WorkspaceCommandBroker, sessionId: string, commandId: string) => void;
   readonly agentPrincipal?: { readonly kind: string; readonly objectId?: string };
@@ -153,17 +158,21 @@ function createCrossModuleHarness(options: {
     return { statusCode: result.statusCode, json: () => result.body };
   });
 
+  const allowedRoutes = new Set(options.routes ?? ['/notes']);
   const request = {
     headers: { authorization: 'Bearer owner-test-token' },
-    principal: options.agentPrincipal
-      ? undefined
-      : { objectId: OWNER_ID, tenantId: 'tenant-1', scopes: [], roles: [], appId: 'app-1' },
+    principal: options.principal !== undefined
+      ? (options.principal ?? undefined)
+      : options.agentPrincipal
+        ? undefined
+        : { objectId: OWNER_ID, tenantId: 'tenant-1', scopes: [], roles: [], appId: 'app-1' },
     ...(options.agentPrincipal ? { agentPrincipal: options.agentPrincipal } : {}),
     server: {
-      ownerObjectId: OWNER_ID,
+      ownerObjectId: options.ownerObjectId === null ? undefined : (options.ownerObjectId ?? OWNER_ID),
       workspaceCommands: broker,
       jarvisTools: registry,
-      hasRoute: ({ url }: { method: string; url: string }) => url === '/notes',
+      ...(options.vaultNoteHistory ? { vaultNoteHistory: options.vaultNoteHistory } : {}),
+      hasRoute: ({ url }: { method: string; url: string }) => allowedRoutes.has(url),
       inject: injectSpy,
     },
   } as unknown as FastifyRequest;
@@ -187,6 +196,7 @@ function createCrossModuleHarness(options: {
 describe('Windows show-data server-only adapter (#2563)', () => {
   it('resolves free day slots, validates with shared isWorkspaceCommand, dispatches once, and requires applied receipt before returning answer', async () => {
     const freeSlotsSpy = vi.fn(async () => ({
+      timeZone: 'Europe/Copenhagen',
       durationMinutes: 60,
       slots: [
         { start: '2026-04-19T08:00:00.000Z', end: '2026-04-19T10:30:00.000Z' },
@@ -291,6 +301,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
   it('handles spring-forward 23h DST, fall-back 25h DST, and verified empty availability through shared contract validation', async () => {
     // Spring-forward in Europe/Copenhagen: 2026-03-29 (23 hours: 2026-03-28T23:00:00.000Z -> 2026-03-29T22:00:00.000Z)
     const springTool = vi.fn(async () => ({
+      timeZone: 'Europe/Copenhagen',
       durationMinutes: 30,
       slots: [{ start: '2026-03-29T08:00:00.000Z', end: '2026-03-29T09:00:00.000Z' }],
     }));
@@ -323,6 +334,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
 
     // Fall-back in Europe/Copenhagen: 2026-10-25 (25 hours: 2026-10-24T22:00:00.000Z -> 2026-10-25T23:00:00.000Z) with verified empty slots []
     const autumnEmptyTool = vi.fn(async () => ({
+      timeZone: 'Europe/Copenhagen',
       durationMinutes: 45,
       slots: [],
     }));
@@ -526,7 +538,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       }),
       WINDOWS_CLIENT_ID,
     )).toBe(true);
-    resolveSlots({ durationMinutes: 30, slots: [] });
+    resolveSlots({ timeZone: 'Europe/Copenhagen', durationMinutes: 30, slots: [] });
 
     await expect(pending).rejects.toBeInstanceOf(ToolRefusal);
     expect(midDropHarness.sent).toHaveLength(0);
@@ -561,7 +573,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       makeV2Snapshot({ revision: 'rev-2' }),
       WINDOWS_CLIENT_ID,
     )).toBe(true);
-    finishRead({ durationMinutes: 30, slots: [] });
+    finishRead({ timeZone: 'Europe/Copenhagen', durationMinutes: 30, slots: [] });
 
     await expect(pendingStale).rejects.toBeInstanceOf(ToolRefusal);
     expect(staleHarness.sent).toHaveLength(0);
@@ -605,7 +617,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       makeV2Snapshot({ revision: 'rev-1' }),
       WINDOWS_CLIENT_ID,
     )).toBe(true);
-    finishReconnectRead({ durationMinutes: 30, slots: [] });
+    finishReconnectRead({ timeZone: 'Europe/Copenhagen', durationMinutes: 30, slots: [] });
 
     await expect(pendingReconnect).rejects.toBeInstanceOf(ToolRefusal);
     expect(reconnectHarness.sent).toHaveLength(0);
@@ -634,7 +646,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     );
     await ttlStarted;
     ttlHarness.setNowMs(ttlHarness.getNowMs() + 10_000);
-    finishTtlRead({ durationMinutes: 30, slots: [] });
+    finishTtlRead({ timeZone: 'Europe/Copenhagen', durationMinutes: 30, slots: [] });
 
     await expect(pendingTtl).rejects.toBeInstanceOf(ToolRefusal);
     expect(ttlHarness.sent).toHaveLength(0);
@@ -698,7 +710,14 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     const seenRequests: FastifyRequest[] = [];
     const healthSpy = vi.fn(async (_args: Record<string, unknown>, req: FastifyRequest) => {
       seenRequests.push(req);
-      return { items: [{ metric_date: '2026-04-19', value: 7400 }], total: 1, limit: 200, offset: 0, hasMore: false };
+      return {
+        status: 'available',
+        items: [{ metric_date: '2026-04-19', value: 7400 }],
+        total: 1,
+        limit: 200,
+        offset: 0,
+        coverage: { hasMore: false },
+      };
     });
     const chatHarness = createCrossModuleHarness({
       initialNowMs: Date.parse('2026-04-19T08:00:00.000Z'),
@@ -732,6 +751,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     const voiceSlotsSpy = vi.fn(async (_args: Record<string, unknown>, req: FastifyRequest) => {
       voiceSeenRequests.push(req);
       return {
+        timeZone: 'Europe/Copenhagen',
         durationMinutes: 15,
         slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }],
       };
@@ -823,11 +843,13 @@ describe('Windows show-data server-only adapter (#2563)', () => {
 
   it('preserves generic view when period is omitted if supported and refuses unsupported data defaults with zero silent substitution', async () => {
     // 1. Generic view with omitted period against topic advertised without periods (and with non-default periods) dispatches without period.
+    const vaultSearchSpy = vi.fn(async () => ({ items: [] }));
     const tasksOnlyHarness = createCrossModuleHarness({
       snapshot: makeV2Snapshot({
         showData: [{ topic: 'tasks' }],
       }),
-      tools: [makeTool('vault_search', vi.fn(async () => ({ items: [] })))],
+      routes: ['/notes', '/vault/tasks'],
+      tools: [makeTool('vault_search', vaultSearchSpy)],
       autoAck: (broker, sessionId, commandId) => {
         broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
       },
@@ -841,6 +863,8 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       ),
     );
     expect(genericTasksResult.receipt.applied).toBe(true);
+    expect(vaultSearchSpy).not.toHaveBeenCalled();
+    expect(tasksOnlyHarness.injectSpy).not.toHaveBeenCalled();
     const genericCommand = (tasksOnlyHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
     expect(genericCommand).toEqual({
       commandId: 'cmd-generic-tasks-1',
@@ -851,7 +875,11 @@ describe('Windows show-data server-only adapter (#2563)', () => {
 
     // 2. Unsupported data defaults (steps default 'today' when only 'month' or no periods advertised; sleep default 'week' when only 'month' advertised)
     //    must fail closed BEFORE any data lookup with ZERO silent substitution or dispatch.
-    const healthSpy = vi.fn(async () => ({ items: [{ metric_date: '2026-04-19', value: 5000 }] }));
+    const healthSpy = vi.fn(async () => ({
+      status: 'available',
+      items: [{ metric_date: '2026-04-19', value: 5000 }],
+      coverage: { hasMore: false },
+    }));
     for (const [showData, req] of [
       [[{ topic: 'steps', periods: ['month'] }], { topic: 'steps', intent: 'data' }],
       [[{ topic: 'steps' }], { topic: 'steps', intent: 'data' }],
@@ -879,6 +907,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
   it('keeps 15-minute minimum with explicit label for unspecified personal free slots and rejects sub-15, partial, and unavailable data with zero dispatch', async () => {
     // 1. Unspecified durationMinutes enforces 15-minute minimum and returns explicit personal-calendar + minimum-length label.
     const freeSlotsSpy = vi.fn(async () => ({
+      timeZone: 'Europe/Copenhagen',
       durationMinutes: 15,
       slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T09:30:00.000Z' }],
     }));
@@ -996,6 +1025,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     const trainingSpy = vi.fn(async () => ({
       items: [{
         gymDay: '2026-04-18',
+        startedAt: '2026-04-18T10:00:00.000Z',
         title: 'Upper Body',
         muscleGroups: ['Chest'],
       }],
@@ -1429,6 +1459,323 @@ describe('Windows show-data server-only adapter (#2563)', () => {
           ],
         },
       });
+    });
+  });
+
+  describe('domain correctness integration (history-backed yesterday note, incomplete data, timezone, abort, missing owner)', () => {
+    it('resolves yesterday note from authoritative vaultNoteHistory without sync-time substitution and refuses incomplete, missing, unauthorized, or model-supplied paths with zero dispatch', async () => {
+      const fixedNow = Date.parse('2026-04-19T09:00:00.000Z');
+      // 1. Unique history-backed note from yesterday (Europe/Copenhagen 2026-04-18 = 2026-04-17T22:00Z..2026-04-18T22:00Z).
+      const editedNotesSpy = vi.fn(async (_req: FastifyRequest, startUtc: Date, endUtcExclusive: Date) => {
+        expect(startUtc.toISOString()).toBe('2026-04-17T22:00:00.000Z');
+        expect(endUtcExclusive.toISOString()).toBe('2026-04-18T22:00:00.000Z');
+        return {
+          status: 'ok' as const,
+          notes: [{ path: 'Personal/Journal/2026-04-18.md', title: '2026-04-18' }],
+        };
+      });
+      const vaultSearchSpy = vi.fn(async () => ({ items: [] }));
+      const okHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        vaultNoteHistory: { editedNotesInRange: editedNotesSpy },
+        tools: [makeTool('vault_search', vaultSearchSpy)],
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+
+      const okResult = await windowsTurn.run(okHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          okHarness.request,
+          { topic: 'note', period: 'yesterday', intent: 'view' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-yesterday-history-1' },
+        ),
+      );
+      expect(editedNotesSpy).toHaveBeenCalledTimes(1);
+      expect(okHarness.injectSpy).not.toHaveBeenCalled();
+      expect(vaultSearchSpy).not.toHaveBeenCalled();
+      expect(okResult.receipt.applied).toBe(true);
+      const wireCmd = (okHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
+      expect(isWorkspaceCommand(wireCmd)).toBe(true);
+      expect(wireCmd).toEqual({
+        commandId: 'cmd-yesterday-history-1',
+        operation: 'show-data',
+        topic: 'note',
+        notePath: 'Personal/Journal/2026-04-18.md',
+      });
+
+      // 2. Incomplete commit history fails closed with zero dispatch and zero /notes sync-time fallback.
+      const incompleteHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        vaultNoteHistory: {
+          editedNotesInRange: vi.fn(async () => ({
+            status: 'incomplete' as const,
+            reason: 'history_page_limit_exceeded' as const,
+          })),
+        },
+        inject: () => ({
+          statusCode: 200,
+          body: { notes: [{ path: 'Personal/WrongSyncFallback.md', title: 'Wrong', updatedAt: '2026-04-18T12:00:00.000Z' }], hasMore: false },
+        }),
+      });
+      await expect(windowsTurn.run(incompleteHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          incompleteHarness.request,
+          { topic: 'note', period: 'yesterday', intent: 'view' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
+      );
+      expect(incompleteHarness.injectSpy).not.toHaveBeenCalled();
+      expect(incompleteHarness.sent).toHaveLength(0);
+
+      // 3. Missing vaultNoteHistory service fails closed with zero dispatch and zero /notes fallback.
+      const missingHistoryHarness = createCrossModuleHarness({ initialNowMs: fixedNow });
+      await expect(windowsTurn.run(missingHistoryHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          missingHistoryHarness.request,
+          { topic: 'note', period: 'yesterday', intent: 'view' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsShowDataError && error.code === 'capability_unavailable',
+      );
+      expect(missingHistoryHarness.injectSpy).not.toHaveBeenCalled();
+      expect(missingHistoryHarness.sent).toHaveLength(0);
+
+      // 4. VaultHistoryAuthorizationError maps to unauthorized with zero dispatch.
+      const deniedHistoryHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        vaultNoteHistory: {
+          editedNotesInRange: vi.fn(async () => {
+            throw new VaultHistoryAuthorizationError();
+          }),
+        },
+      });
+      await expect(windowsTurn.run(deniedHistoryHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          deniedHistoryHarness.request,
+          { topic: 'note', period: 'yesterday', intent: 'view' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsShowDataError && error.code === 'unauthorized',
+      );
+      expect(deniedHistoryHarness.sent).toHaveLength(0);
+
+      // 5. Model-supplied notePath alongside period:'yesterday' is rejected before any history call or dispatch.
+      const guardSpy = vi.fn(async () => ({ status: 'ok' as const, notes: [] }));
+      const forgedPathHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        vaultNoteHistory: { editedNotesInRange: guardSpy },
+      });
+      await expect(windowsTurn.run(forgedPathHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          forgedPathHarness.request,
+          { topic: 'note', period: 'yesterday', notePath: 'Personal/Forged.md' } as never,
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsShowDataError && error.code === 'invalid_request',
+      );
+      expect(guardSpy).not.toHaveBeenCalled();
+      expect(forgedPathHarness.sent).toHaveLength(0);
+    });
+
+    it('refuses incomplete health coverage, truncated calendar events, and mismatched calendar timezone before dispatch', async () => {
+      const fixedNow = Date.parse('2026-04-19T08:00:00.000Z');
+
+      // 1. Health partial coverage without continuation cursor & detailMetricsTruncated fail closed with zero dispatch.
+      for (const payload of [
+        {
+          status: 'partial',
+          items: [{ metric_date: '2026-04-19', value: 4200 }],
+          total: 1,
+          limit: 100,
+          offset: 0,
+          coverage: { hasMore: false },
+        },
+        {
+          status: 'available',
+          items: [{ metric_date: '2026-04-19', value: 4200 }],
+          total: 1,
+          limit: 100,
+          offset: 0,
+          coverage: { hasMore: false, detailMetricsTruncated: true },
+        },
+      ]) {
+        const h = createCrossModuleHarness({
+          initialNowMs: fixedNow,
+          tools: [makeTool('health_query', vi.fn(async () => payload))],
+        });
+        await expect(windowsTurn.run(h.origin, () =>
+          resolveAndDispatchWindowsShowData(
+            h.request,
+            { topic: 'steps', period: 'today', intent: 'data' },
+            new AbortController().signal,
+            { timeZone: 'Europe/Copenhagen' },
+          ),
+        )).rejects.toSatisfy((error: unknown) =>
+          error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
+        );
+        expect(h.sent).toHaveLength(0);
+      }
+
+      // 2. Calendar free-slot service returning mismatched timeZone fails closed before dispatch.
+      const wrongZoneHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: [makeTool('calendar_find_free_slots', vi.fn(async () => ({
+          timeZone: 'UTC',
+          durationMinutes: 30,
+          slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }],
+        })))],
+      });
+      await expect(windowsTurn.run(wrongZoneHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          wrongZoneHarness.request,
+          { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 30 },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
+      );
+      expect(wrongZoneHarness.sent).toHaveLength(0);
+
+      // 3. Calendar list events uses subject (not summary) and refuses mismatched timezone or truncated-empty responses before dispatch.
+      const listOkHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: [makeTool('calendar_list_events', vi.fn(async () => ({
+          timeZone: 'Europe/Copenhagen',
+          truncated: false,
+          events: [{
+            subject: 'Dentist appointment',
+            start: '2026-04-19T10:00:00+02:00',
+            end: '2026-04-19T11:00:00+02:00',
+          }],
+        })))],
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const listOk = await windowsTurn.run(listOkHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          listOkHarness.request,
+          { topic: 'calendar', period: 'today', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-cal-subject-1' },
+        ),
+      );
+      expect(listOk.receipt.applied).toBe(true);
+      expect(listOk.answer).toContain('Dentist appointment');
+
+      for (const badEventsPayload of [
+        { timeZone: 'Europe/Copenhagen', truncated: true, events: [] },
+        { timeZone: 'UTC', truncated: false, events: [{ subject: 'Dentist appointment', start: '2026-04-19T08:00:00Z' }] },
+      ]) {
+        const badEventsHarness = createCrossModuleHarness({
+          initialNowMs: fixedNow,
+          tools: [makeTool('calendar_list_events', vi.fn(async () => badEventsPayload))],
+        });
+        await expect(windowsTurn.run(badEventsHarness.origin, () =>
+          resolveAndDispatchWindowsShowData(
+            badEventsHarness.request,
+            { topic: 'calendar', period: 'today', intent: 'data' },
+            new AbortController().signal,
+            { timeZone: 'Europe/Copenhagen' },
+          ),
+        )).rejects.toSatisfy((error: unknown) =>
+          error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
+        );
+        expect(badEventsHarness.sent).toHaveLength(0);
+      }
+    });
+
+    it('stops before dispatch on pre-aborted or mid-lookup aborted signals and rejects missing owner configuration', async () => {
+      const fixedNow = Date.parse('2026-04-19T08:00:00.000Z');
+
+      // 1. Pre-aborted signal performs zero lookup and zero dispatch.
+      const preAbortedController = new AbortController();
+      preAbortedController.abort();
+      const untouchedSpy = vi.fn(async () => ({ status: 'ok' as const, notes: [] }));
+      const preAbortHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        vaultNoteHistory: { editedNotesInRange: untouchedSpy },
+      });
+      await expect(windowsTurn.run(preAbortHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          preAbortHarness.request,
+          { topic: 'note', period: 'yesterday', intent: 'view' },
+          preAbortedController.signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toBeInstanceOf(ToolFailure);
+      expect(untouchedSpy).not.toHaveBeenCalled();
+      expect(preAbortHarness.sent).toHaveLength(0);
+
+      // 2. Signal aborted while vaultNoteHistory lookup is in flight refuses with zero dispatch.
+      const midController = new AbortController();
+      let markStarted!: () => void;
+      const lookupStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+      const midAbortHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        vaultNoteHistory: {
+          editedNotesInRange: vi.fn(async (_req, _s, _e, sig) => {
+            markStarted();
+            return await new Promise((_resolve, reject) => {
+              sig.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+            });
+          }),
+        },
+      });
+      const pendingAbort = windowsTurn.run(midAbortHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          midAbortHarness.request,
+          { topic: 'note', period: 'yesterday', intent: 'view' },
+          midController.signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      );
+      await lookupStarted;
+      midController.abort();
+      await expect(pendingAbort).rejects.toSatisfy((error: unknown) =>
+        (error instanceof WindowsShowDataError && error.code === 'aborted') || error instanceof ToolFailure,
+      );
+      expect(midAbortHarness.sent).toHaveLength(0);
+
+      // 3. Missing owner principal, mismatched principal, and missing server.ownerObjectId fail closed before any data lookup or dispatch.
+      const guardHealthSpy = vi.fn(async () => ({
+        status: 'available',
+        items: [{ metric_date: '2026-04-19', value: 1234 }],
+        coverage: { hasMore: false },
+      }));
+      for (const harnessOpts of [
+        { principal: null },
+        { principal: { objectId: '99999999-9999-4999-8999-999999999999', tenantId: 'other' } },
+        { ownerObjectId: null },
+      ]) {
+        const missingOwnerHarness = createCrossModuleHarness({
+          initialNowMs: fixedNow,
+          tools: [makeTool('health_query', guardHealthSpy)],
+          ...harnessOpts,
+        });
+        await expect(windowsTurn.run(missingOwnerHarness.origin, () =>
+          resolveAndDispatchWindowsShowData(
+            missingOwnerHarness.request,
+            { topic: 'steps', period: 'today', intent: 'data' },
+            new AbortController().signal,
+            { timeZone: 'Europe/Copenhagen' },
+          ),
+        )).rejects.toBeInstanceOf(ToolRefusal);
+        expect(missingOwnerHarness.sent).toHaveLength(0);
+      }
+      expect(guardHealthSpy).not.toHaveBeenCalled();
     });
   });
 });

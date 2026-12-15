@@ -26,6 +26,7 @@ import {
 } from './windows-app-decision.js';
 import { createWorkspaceReflexTargets, type ReflexTarget } from './reflex.js';
 import { ToolFailure, type RegisteredTool } from './tool-registry.js';
+import { type VaultNoteHistoryReader } from '../vault/index.js';
 import { WindowsShowDataError } from './windows-show-data.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
@@ -233,6 +234,7 @@ function createTestHarness(options?: {
   readonly freeSlotsError?: Error;
   readonly onFreeSlotsCall?: () => Promise<void> | void;
   readonly notesSearchResult?: unknown;
+  readonly vaultNoteHistory?: VaultNoteHistoryReader;
 }): TestHarness {
   let nowMs = options?.initialNowMs ?? Date.parse('2026-03-29T10:00:00.000Z');
   const broker = new WorkspaceCommandBroker(() => nowMs);
@@ -302,11 +304,12 @@ function createTestHarness(options?: {
           toolCalls.push({ name: 'health_query', args, request: req });
           if (options?.healthError) throw options.healthError;
           return options?.healthResult ?? {
+            status: 'available',
             items: [{ metric_date: '2026-03-29', value: 9420 }],
             total: 1,
             limit: 200,
             offset: 0,
-            hasMore: false,
+            coverage: { hasMore: false },
           };
         },
       },
@@ -320,11 +323,13 @@ function createTestHarness(options?: {
             items: [
               {
                 gymDay: '2026-03-26',
+                startedAt: '2026-03-26T10:00:00.000Z',
                 durationMinutes: 55,
                 muscleGroups: ['chest'],
               },
               {
                 gymDay: '2026-03-22',
+                startedAt: '2026-03-22T10:00:00.000Z',
                 durationMinutes: 50,
                 muscleGroups: ['chest'],
               },
@@ -372,7 +377,8 @@ function createTestHarness(options?: {
         list: () => [],
         get: (name: string) => tools.get(name),
       },
-      hasRoute: ({ url }: { method: string; url: string }) => url === '/notes',
+      ...(options?.vaultNoteHistory ? { vaultNoteHistory: options.vaultNoteHistory } : {}),
+      hasRoute: ({ url }: { method: string; url: string }) => url === '/notes' || url === '/vault/tasks',
       inject: async (opts: { method: string; url: string }) => {
         injectCalls.push(`${opts.method} ${opts.url}`);
         return {
@@ -1074,20 +1080,15 @@ describe('windows-app-decision-adapter', () => {
       });
     });
 
-    it('resolves yesterday note via server-side date lookup and training muscle via real muscle:true capability in both view and data modes', async () => {
-      // 1) Yesterday note -> server resolves authoritative notePath from /notes
+    it('resolves yesterday note via server-side commit history lookup and training muscle via real muscle:true capability in both view and data modes', async () => {
+      // 1) Yesterday note -> server resolves authoritative notePath from app.vaultNoteHistory (never /notes sync-time fallback)
+      const noteHistorySpy = vi.fn(async () => ({
+        status: 'ok' as const,
+        notes: [{ path: 'Personal/Daily/2026-03-28.md', title: '2026-03-28' }],
+      }));
       const noteHarness = createTestHarness({
         initialNowMs: Date.parse('2026-03-29T10:00:00.000Z'),
-        notesSearchResult: {
-          hasMore: false,
-          notes: [
-            {
-              path: 'Personal/Daily/2026-03-28.md',
-              title: '2026-03-28',
-              updatedAt: '2026-03-28T19:00:00.000Z',
-            },
-          ],
-        },
+        vaultNoteHistory: { editedNotesInRange: noteHistorySpy },
       });
       const yesterdayText = 'Open my note from yesterday';
       const noteRes = await windowsTurn.run(noteHarness.origin, () =>
@@ -1106,6 +1107,8 @@ describe('windows-app-decision-adapter', () => {
         ),
       );
       expect(noteRes.outcome.kind).toBe('show_data_applied');
+      expect(noteHistorySpy).toHaveBeenCalledTimes(1);
+      expect(noteHarness.injectCalls).toHaveLength(0);
       expect(noteHarness.sentCommands).toEqual([
         {
           commandId: 'cmd-note-yesterday-1',
