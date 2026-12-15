@@ -1736,6 +1736,29 @@ describe('GPT-Live authoritative client events', () => {
       expect(browserDoCalls).toBe(1);
       expect(piOrigins[6]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
       expect(inputs[6]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 8: same-client SSE reconnect (`connection` closes, new SSE `connection2` connects with the same
+      // `windowsClientId` and posts snapshot) preserves the unchanged Voice tab grant (`grant3` on `tab2`) cleanly
+      // without revoking it, and delivers the next shared browser turn to `connection2`.
+      connection.close();
+      const connection2 = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection2.sessionId, {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: tab1, title: 'Tab 1' }, { viewId: tab2, title: 'Tab 2' }],
+        contextPanelOpen: true,
+      }, lease);
+      expect(await sendUpdate(12, { sessionId: connection2.sessionId, surface: 'browser', tabId: tab2 }, grant3))
+        .toMatchObject({ revision: 12, applied: true });
+      expect(relay.broker.windowsBrowser.isRevoked(grant3)).toBe(false);
+      say(relay, 'reconnect-shared-in', 'Scroll down', 1600, 1700);
+      await until(() => heard(relay, 'Scroll down'), 'utterance after same-client SSE reconnect');
+      delegate(relay, 'reconnect-shared', 1700);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'reconnect-shared'),
+        'reconnected SSE preserves unchanged grant3');
+      expect(commentary(relay).find(e => e.delegation_id === 'reconnect-shared')?.content)
+        .toBe('Scrolled down on the shared browser page.');
+      expect(browserDoCalls).toBe(2);
+      expect(seenToolOrigins[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab2, grant: grant3 });
     }, 30_000);
 
     it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {

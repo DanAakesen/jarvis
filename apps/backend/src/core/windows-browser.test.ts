@@ -26,10 +26,11 @@ import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserReq
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
 import {
-  browserSharedTerminal, createJevReflexClassifier, findChatReflexReplay, maxDecisionChoices,
+  browserSharedTerminal, createJevReflexClassifier, createReflexTargets, findChatReflexReplay, maxDecisionChoices,
   maxDecisionRequestBytes, reflexTurnNote, registerChatReflex, runReflexTurn, spokenWebChoices,
   startWindowsVoiceFastPath, webOpenReply, webOpenTerminal, windowsFastPathOutcome, windowsReflexBudgetMs,
-  windowsTerminalChoices, workspaceCommandTerminal, type ReflexClassifier, type WindowsCommandTargetProvider,
+  windowsTerminalChoices, workspaceCommandTerminal, type ReflexClassifier, type ReflexTarget,
+  type WindowsCommandTargetProvider,
 } from './reflex.js';
 import {
   buildSpokenDomainTokenPlan, extractExplicitWebUrls, listWindowsWebDestinations, resolveSpokenWebDestination,
@@ -2186,13 +2187,33 @@ describe('opening one web destination through the Windows Decision fast path, in
     // Clipped 11-of-13 and 1-of-13 suffix bypasses of the 12-letter spelled limit must also be rejected.
     expect(resolveSpokenWebDestination(longSpelledPlan, { startIndex: 3, endIndex: 15, separator: 'dot' })).toBeNull();
     expect(resolveSpokenWebDestination(longSpelledPlan, { startIndex: 13, endIndex: 15, separator: 'dot' })).toBeNull();
-    // Malformed `dot..` separator and interior dotted initials (`D. R. dot D. K.`) are rejected outright.
+    // Malformed `dot..` separator and inconsistent dotted runs (`a. d dot com`, `d r. dot d k`, `D R dot D. K`)
+    // are rejected outright, while valid consistent initials (`D. R. dot D. K.`) and ordinary final sentence
+    // punctuation (`open D R dot D K.`) continue to resolve cleanly.
     const malformedDotPlan = buildSpokenDomainTokenPlan('open example dot.. com')!;
     expect(malformedDotPlan.separators.map((s) => s.value)).not.toContain('dot');
     expect(malformedDotPlan.separators.map((s) => s.value)).not.toContain('dot..');
     expect(resolveSpokenWebDestination(malformedDotPlan, { startIndex: 1, endIndex: 3, separator: 'dot..' })).toBeNull();
-    const dottedInitialsPlan = buildSpokenDomainTokenPlan('open D. R. dot D. K.')!;
-    expect(resolveSpokenWebDestination(dottedInitialsPlan, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
+    const consistentInitialsPlan = buildSpokenDomainTokenPlan('open D. R. dot D. K.')!;
+    expect(resolveSpokenWebDestination(consistentInitialsPlan, { startIndex: 1, endIndex: 5, separator: 'dot' })).toEqual({
+      id: 'spoken',
+      name: 'dr.dk',
+      url: 'https://dr.dk/',
+    });
+    const finalSentencePeriodPlan = buildSpokenDomainTokenPlan('open D R dot D K.')!;
+    expect(resolveSpokenWebDestination(finalSentencePeriodPlan, { startIndex: 1, endIndex: 5, separator: 'dot' })).toEqual({
+      id: 'spoken',
+      name: 'dr.dk',
+      url: 'https://dr.dk/',
+    });
+    expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open a. d dot com')!, { startIndex: 1, endIndex: 4, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open d r. dot d k')!, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open D R dot D. K')!, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open D R dot D K. i ny fane')!, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('open A. B. C. D. E. F. G. H. I. J. K. L. M. dot com')!,
+      { startIndex: 3, endIndex: 15, separator: 'dot' },
+    )).toBeNull();
     // Valid IDN spelled letters (`æ ø dot dk`) resolve to punycode without inventing suffixes.
     const idnSpelledPlan = buildSpokenDomainTokenPlan('open æ ø dot dk')!;
     expect(resolveSpokenWebDestination(idnSpelledPlan, { startIndex: 1, endIndex: 4, separator: 'dot' })).toEqual({
@@ -4213,6 +4234,9 @@ describe('the real Windows Chat turn for a web destination', () => {
       { text: 'open D R dot D K i ny fane', choice: spokenWebChoices.newTab, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: true, shared: false },
       { text: 'open a D R dot D K', choice: spokenWebChoices.current, start: 'tok_2', end: 'tok_6', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
       { text: 'open D R . D K', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: '.', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'open D. R. dot D. K.', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'open D. R. dot dk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_4', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'open D R dot D K.', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
     ] as const;
 
     for (const [idx, c] of spokenSuccessCases.entries()) {
@@ -4347,9 +4371,14 @@ describe('the real Windows Chat turn for a web destination', () => {
       { text: 'open example dot com :8080', start: 'tok_1', end: 'tok_3', sep: 'dot' },
       { text: 'open example dot com . org', start: 'tok_1', end: 'tok_3', sep: 'dot' },
       { text: 'open sub . example dot com', start: 'tok_3', end: 'tok_5', sep: 'dot' },
-      // Interior dotted initials (`D. R. dot D. K.`, `D R. dot D K`), malformed continuations, and greedy article sweep.
-      { text: 'open D. R. dot D. K.', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      // Inconsistent dotted runs (`a. d dot com`, `d r. dot d k`, `D R dot D. K`, mid-sentence `D K.`),
+      // over-bound dotted runs, malformed continuations, and greedy article sweep.
+      { text: 'open a. d dot com', start: 'tok_1', end: 'tok_4', sep: 'dot' },
+      { text: 'open d r. dot d k', start: 'tok_1', end: 'tok_5', sep: 'dot' },
       { text: 'open D R. dot D K', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      { text: 'open D R dot D. K', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      { text: 'open D R dot D K. i ny fane', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      { text: 'open A. B. C. D. E. F. G. H. I. J. K. L. M. dot com', start: 'tok_3', end: 'tok_15', sep: 'dot' },
       { text: 'open example dot com dot', start: 'tok_1', end: 'tok_3', sep: 'dot' },
       { text: 'dot example dot com', start: 'tok_1', end: 'tok_3', sep: 'dot' },
       { text: 'open example dot dot com', start: 'tok_1', end: 'tok_4', sep: 'dot' },
@@ -4546,5 +4575,623 @@ describe('the real Windows Chat turn for a web destination', () => {
       'reflex.decision',
     );
     expect(voiceNegReq.log.warn).not.toHaveBeenCalled();
+  });
+
+  it('isolates group_tools from Windows sentinels, allows standalone pc_media/pause_task, aggregates multi-chunk same-domain order-independently, rejects duplicate/reserved keys, and respects 255/256 boundaries', async () => {
+    const ownerId = 'owner-partition-hardening';
+    const clientId = 'desktop-partition-hardening';
+    const tabId = 'web-12345678-1234-4123-8123-1234567890ef';
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://decision.test/v1/systemone',
+      model: 'system-one-test',
+      token: 'test-token',
+    };
+    const desktopOrigin: WindowsTurnOrigin = { ownerId, clientId, surface: 'desktop' };
+    const mediaCalls: Array<Record<string, unknown>> = [];
+    const pausedTaskIds: string[] = [];
+    const customCalls: string[] = [];
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let nextAnswers: (body: Record<string, unknown>) => Response = () => new Response('{}', { status: 500 });
+
+    const pcMediaTool: RegisteredTool = {
+      name: 'pc_media',
+      moduleId: 'core',
+      description: 'Control PC media playback and volume',
+      reflexSafe: true,
+      inputSchema: {
+        type: 'object',
+        properties: { action: { type: 'string' } },
+        required: ['action'],
+      },
+      execute: async (input) => {
+        mediaCalls.push(input as Record<string, unknown>);
+        return { ok: true, action: (input as Record<string, unknown>).action };
+      },
+    };
+    const pauseTaskTool: RegisteredTool = {
+      name: 'pause_task',
+      moduleId: 'core',
+      description: 'Pause a running task',
+      reflexSafe: true,
+      inputSchema: {
+        type: 'object',
+        properties: { taskId: { type: 'string' } },
+        required: ['taskId'],
+      },
+      execute: async (input) => {
+        const taskId = String((input as Record<string, unknown>).taskId ?? '');
+        pausedTaskIds.push(taskId);
+        return { ok: true, taskId, state: 'Paused' };
+      },
+    };
+    const customWinTool: RegisteredTool = {
+      name: 'custom_win_cmd',
+      moduleId: 'core',
+      description: 'Custom Windows app command',
+      reflexSafe: true,
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+      execute: async (input) => {
+        const id = String((input as Record<string, unknown>).id ?? '');
+        customCalls.push(id);
+        return { ok: true, id };
+      },
+    };
+
+    const wsBroker = new WorkspaceCommandBroker();
+    const wsConn = wsBroker.connect(ownerId, () => true, false, clientId);
+    wsBroker.updateSnapshot(ownerId, wsConn.sessionId, {
+      device: { kind: 'desktop' },
+      windows: [{ viewId: tabId, title: 'Browser' }],
+      contextPanelOpen: true,
+    }, clientId);
+
+    const registeredWorkspaceTool: RegisteredTool = { ...workspaceCommandTool, moduleId: 'core' };
+    const makeRequest = (tools: readonly RegisteredTool[] = [registeredWorkspaceTool, pcMediaTool, pauseTaskTool]) => ({
+      headers: {},
+      principal: { objectId: ownerId },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      routeOptions: { url: '/conversation/sessions/1/turns' },
+      compileValidationSchema: () => () => true,
+      server: {
+        ownerObjectId: ownerId,
+        workspaceCommands: wsBroker,
+        taskStore: {
+          list: async () => [{ id: 'task-run-1', state: 'Running' }, { id: 'task-run-2', state: 'Running' }],
+        },
+        jarvisTools: {
+          list: () => tools,
+          get: (name: string) => tools.find((tool) => tool.name === name),
+        },
+        jarvisActivityHub: { publish: () => {} },
+        systemHealthDiagnostics: { record: () => {} },
+        toolCallStore: { record: async () => {} },
+      },
+    }) as unknown as FastifyRequest;
+
+    const jsonResponse = (answers: Record<string, unknown>) =>
+      new Response(JSON.stringify({ requestId: 'req-part', answers }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const classifier = createJevReflexClassifier(
+      async () => decisionTarget,
+      (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(body);
+        return nextAnswers(body);
+      }) as typeof fetch,
+    );
+
+    const buildExtraAppTargets = (count: number, prefix = 'extra_app'): ReflexTarget[] =>
+      Array.from({ length: count }, (_, i) => ({
+        choice: `${prefix}_${i}`,
+        tool: customWinTool,
+        arguments: { id: `${prefix}_${i}` },
+        description: `run custom Windows app command ${i}`,
+        windowsCommand: true,
+        turnScope: `run custom Windows app command ${i}`,
+        turnReply: () => `Ran ${prefix}_${i}.`,
+        turnStatus: () => 'completed' as const,
+      }));
+
+    // 1. Standalone `pc_media` and `pause_task` (with required `taskId` expansion) on Windows:
+    //    FLAT mode + PARTITIONED mode + mixed request rejection + `group_tools` + `none` routing to PI (no missing-screen reply).
+    for (const mode of ['flat', 'partitioned'] as const) {
+      const extraProvider = mode === 'partitioned'
+        ? async () => buildExtraAppTargets(260, `part_${mode}`)
+        : undefined;
+      const runOpts = {
+        source: 'chat' as const,
+        budgetMs: 5_000,
+        ...(extraProvider ? { extraWindowsTargets: extraProvider } : {}),
+      };
+
+      // 1a. Standalone `pc_media` (mute) executes cleanly (1 request, 1 action).
+      const mediaBefore = mediaCalls.length;
+      const bodiesBeforeMedia = sentBodies.length;
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+        expect(questions.whole_request?.instructions).toContain('PC media or pause-task');
+        if (mode === 'partitioned') {
+          expect(questions.target_tools?.criteria?.[windowsTerminalChoices.missing]).toBeUndefined();
+          expect(questions.target_tools?.criteria?.[windowsTerminalChoices.ambiguous]).toBeUndefined();
+          expect(questions.target_tools?.criteria?.[windowsTerminalChoices.unsupported]).toBeUndefined();
+          expect(questions.target_tools?.instructions).not.toContain('windows_command_');
+          const muteChoice = Object.entries(questions.target_tools?.criteria ?? {})
+            .find(([, desc]) => desc.includes('pc_media') && desc.includes('"action":"mute"'))?.[0] ?? '';
+          expect(muteChoice).not.toBe('');
+          const partAnswers: Record<string, unknown> = {};
+          for (const key of Object.keys(questions)) {
+            if (key.startsWith('target_')) {
+              partAnswers[key] = { type: 'choice', choice: key === 'target_tools' ? muteChoice : 'none', confidence: 0.96 };
+            }
+          }
+          return jsonResponse({
+            addressed: { type: 'noul', noul: 0.99 },
+            intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+            target: { type: 'choice', choice: 'group_tools', confidence: 0.97 },
+            whole_request: { type: 'noul', noul: 0.98 },
+            needs_confirmation: { type: 'noul', noul: 0.01 },
+            ...partAnswers,
+          });
+        }
+        const muteChoice = Object.entries(questions.target?.criteria ?? {})
+          .find(([, desc]) => desc.includes('pc_media') && desc.includes('"action":"mute"'))?.[0] ?? '';
+        expect(muteChoice).not.toBe('');
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: muteChoice, confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+        });
+      };
+      const mediaRes = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(makeRequest(), classifier, 'mute', `9920-${mode}`, AbortSignal.timeout(5_000), runOpts));
+      expect(sentBodies.length).toBe(bodiesBeforeMedia + 1);
+      expect(mediaCalls.length).toBe(mediaBefore + 1);
+      expect(mediaCalls.at(-1)).toEqual({ action: 'mute' });
+      expect(mediaRes).toMatchObject({ tool: 'pc_media', outcome: 'ok' });
+
+      // 1b. Standalone `pause_task` (expanded from Running taskStore tasks with required `taskId`) executes cleanly.
+      const pausedBefore = pausedTaskIds.length;
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+        const criteria = mode === 'partitioned' ? questions.target_tools?.criteria : questions.target?.criteria;
+        const pauseChoice = Object.entries(criteria ?? {})
+          .find(([, desc]) => desc.includes('pause_task') && desc.includes('"taskId":"task-run-2"'))?.[0] ?? '';
+        expect(pauseChoice).not.toBe('');
+        const partAnswers: Record<string, unknown> = {};
+        if (mode === 'partitioned') {
+          for (const key of Object.keys(questions)) {
+            if (key.startsWith('target_')) {
+              partAnswers[key] = { type: 'choice', choice: key === 'target_tools' ? pauseChoice : 'none', confidence: 0.96 };
+            }
+          }
+        }
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: mode === 'partitioned' ? 'group_tools' : pauseChoice, confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          ...partAnswers,
+        });
+      };
+      const pauseRes = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(makeRequest(), classifier, 'pause task-run-2', `9921-${mode}`, AbortSignal.timeout(5_000), runOpts));
+      expect(pausedTaskIds.length).toBe(pausedBefore + 1);
+      expect(pausedTaskIds.at(-1)).toBe('task-run-2');
+      expect(pauseRes).toMatchObject({ tool: 'pause_task', outcome: 'ok' });
+
+      // 1c. Mixed request (`mute and check my emails`) -> whole_request=0 -> rejected (0 tool calls, routes to PI).
+      const mixedReq = makeRequest();
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+        const criteria = mode === 'partitioned' ? questions.target_tools?.criteria : questions.target?.criteria;
+        const muteChoice = Object.entries(criteria ?? {})
+          .find(([, desc]) => desc.includes('pc_media') && desc.includes('"action":"mute"'))?.[0] ?? '';
+        const partAnswers: Record<string, unknown> = {};
+        if (mode === 'partitioned') {
+          for (const key of Object.keys(questions)) {
+            if (key.startsWith('target_')) {
+              partAnswers[key] = { type: 'choice', choice: key === 'target_tools' ? muteChoice : 'none', confidence: 0.96 };
+            }
+          }
+        }
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: mode === 'partitioned' ? 'group_tools' : muteChoice, confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.04 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          ...partAnswers,
+        });
+      };
+      const mixedRes = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(mixedReq, classifier, 'mute and check my emails', `9922-${mode}`, AbortSignal.timeout(5_000), runOpts));
+      expect(mixedRes).toBeNull();
+      expect(mediaCalls.length).toBe(mediaBefore + 1);
+      expect(mixedReq.log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ executed: false, reason: 'partial_request' }),
+        'reflex.decision',
+      );
+    }
+
+    // 1d. `group_tools` + `none` (and low-confidence `group_tools` target) MUST route to PI (return null),
+    //     NEVER leak a synthetic Windows terminalCommand or say "missing on current screen".
+    for (const [label, toolPart, expectedReason] of [
+      ['group_tools+none', { choice: 'none', confidence: 0.96 }, 'no_target'],
+      ['group_tools+low_conf', { choice: '__MUTE__', confidence: 0.55 }, 'low_confidence'],
+    ] as const) {
+      const req = makeRequest();
+      const mediaBefore = mediaCalls.length;
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+        const muteChoice = Object.entries(questions.target_tools?.criteria ?? {})
+          .find(([, desc]) => desc.includes('pc_media') && desc.includes('"action":"mute"'))?.[0] ?? 'none';
+        const partAnswers: Record<string, unknown> = {};
+        for (const key of Object.keys(questions)) {
+          if (key.startsWith('target_')) {
+            partAnswers[key] = key === 'target_tools'
+              ? { type: 'choice', choice: toolPart.choice === '__MUTE__' ? muteChoice : toolPart.choice, confidence: toolPart.confidence }
+              : { type: 'choice', choice: 'none', confidence: 0.97 };
+          }
+        }
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: 'group_tools', confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          ...partAnswers,
+        });
+      };
+      const res = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(req, classifier, 'adjust my audio equalizer', `9923-${label}`, AbortSignal.timeout(5_000), {
+          source: 'chat',
+          budgetMs: 5_000,
+          extraWindowsTargets: async () => buildExtraAppTargets(260, 'tools_none'),
+        }));
+      expect(res, label).toBeNull();
+      expect(mediaCalls.length).toBe(mediaBefore);
+      expect(req.log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ executed: false, reason: expectedReason }),
+        'reflex.decision',
+      );
+      expect(req.log.warn).not.toHaveBeenCalled();
+    }
+
+    // 2. Multi-chunk same-domain (`target_app_1` part 1 of 2 & `target_app_2` part 2 of 2):
+    //    self-contained part k/N instructions + order-independent aggregation across every combination.
+    const multiChunkTargets = buildExtraAppTargets(260, 'mc');
+    const classifyMultiChunk = async (
+      part1: { choice: string; confidence: number },
+      part2: { choice: string; confidence: number },
+    ) => {
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+        expect(questions.target_app_1?.instructions).toContain('part 1 of 2');
+        expect(questions.target_app_2?.instructions).toContain('part 2 of 2');
+        expect(questions.target_app_1?.instructions).toContain('do NOT choose windows_command_missing or windows_command_unsupported merely from absence in this subset');
+        expect(questions.target_app_1?.criteria?.none).toContain('part 1 of 2');
+        expect(questions.target_app_2?.criteria?.none).toContain('part 2 of 2');
+        expect(Object.keys(questions.target_app_1?.criteria ?? {}).length).toBeLessThanOrEqual(255);
+        expect(Object.keys(questions.target_app_2?.criteria ?? {}).length).toBeLessThanOrEqual(255);
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: 'group_app', confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          target_app_1: { type: 'choice', choice: part1.choice, confidence: part1.confidence },
+          target_app_2: { type: 'choice', choice: part2.choice, confidence: part2.confidence },
+        });
+      };
+      return classifier.classify(
+        'run custom command',
+        multiChunkTargets,
+        AbortSignal.timeout(5_000),
+        { windows: { surface: 'desktop', sharedTab: false } },
+      );
+    };
+
+    // 2a. Weak unsupported (0.25) MUST NOT outrank confident missing (0.98), in EITHER chunk order.
+    const weakVsStrongA = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.25 },
+      { choice: windowsTerminalChoices.missing, confidence: 0.98 },
+    );
+    const weakVsStrongB = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.missing, confidence: 0.98 },
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.25 },
+    );
+    expect(weakVsStrongA).toMatchObject({ terminalCommand: 'missing', confidence: 0.97, target: null });
+    expect(weakVsStrongB).toEqual(weakVsStrongA);
+
+    // 2b. Repeated same terminal (0.84 vs 0.96, and weak 0.25 vs confident 0.92): order-independent, no first-match confidence leak.
+    const repA = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.missing, confidence: 0.84 },
+      { choice: windowsTerminalChoices.missing, confidence: 0.96 },
+    );
+    const repB = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.missing, confidence: 0.96 },
+      { choice: windowsTerminalChoices.missing, confidence: 0.84 },
+    );
+    expect(repA).toMatchObject({ terminalCommand: 'missing', confidence: 0.96, target: null });
+    expect(repB).toEqual(repA);
+
+    const weakSameA = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.25 },
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.92 },
+    );
+    const weakSameB = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.92 },
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.25 },
+    );
+    expect(weakSameA).toMatchObject({ terminalCommand: 'unsupported', confidence: 0.92, target: null });
+    expect(weakSameB).toEqual(weakSameA);
+
+    // 2c. Genuine conflict between confident terminals (unsupported 0.92 vs missing 0.95) -> ambiguous in both orders.
+    const conflictTermA = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.92 },
+      { choice: windowsTerminalChoices.missing, confidence: 0.95 },
+    );
+    const conflictTermB = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.missing, confidence: 0.95 },
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.92 },
+    );
+    expect(conflictTermA).toMatchObject({ terminalCommand: 'ambiguous', confidence: 0.92, target: null });
+    expect(conflictTermB).toEqual(conflictTermA);
+
+    // 2d. All `none` across parts -> truthful `missing` (confident) or downgraded to `ambiguous` when a `none` is low-confidence.
+    const noMatchA = await classifyMultiChunk({ choice: 'none', confidence: 0.95 }, { choice: 'none', confidence: 0.91 });
+    const noMatchB = await classifyMultiChunk({ choice: 'none', confidence: 0.91 }, { choice: 'none', confidence: 0.95 });
+    expect(noMatchA).toMatchObject({ terminalCommand: 'missing', confidence: 0.91, target: null });
+    expect(noMatchB).toEqual(noMatchA);
+
+    const lowNoneRes = await windowsTurn.run(desktopOrigin, () => {
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, unknown>;
+        const partAnswers: Record<string, unknown> = {};
+        for (const key of Object.keys(questions)) {
+          if (key.startsWith('target_')) {
+            partAnswers[key] = { type: 'choice', choice: 'none', confidence: key === 'target_app_2' ? 0.50 : 0.96 };
+          }
+        }
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: 'group_app', confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          ...partAnswers,
+        });
+      };
+      return runReflexTurn(makeRequest(), classifier, 'run missing command', '9924', AbortSignal.timeout(5_000), {
+        source: 'chat',
+        budgetMs: 5_000,
+        extraWindowsTargets: async () => buildExtraAppTargets(260, 'low_none'),
+      });
+    });
+    expect(lowNoneRes).toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'ambiguous' });
+
+    // 2e. Late concrete target in part 2 (`none` + `mc_255`) resolves cleanly; conflicting terminal + concrete NEVER silently executes.
+    const lateConcrete = await classifyMultiChunk(
+      { choice: 'none', confidence: 0.96 },
+      { choice: 'mc_255', confidence: 0.94 },
+    );
+    expect(lateConcrete).toMatchObject({ confidence: 0.94, target: { choice: 'mc_255' } });
+    expect(lateConcrete && 'terminalCommand' in lateConcrete ? lateConcrete.terminalCommand : undefined).toBeUndefined();
+
+    const conflictConcreteA = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.missing, confidence: 0.95 },
+      { choice: 'mc_255', confidence: 0.94 },
+    );
+    const conflictConcreteB = await classifyMultiChunk(
+      { choice: 'mc_0', confidence: 0.94 },
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.25 },
+    );
+    expect(conflictConcreteA).toMatchObject({ terminalCommand: 'ambiguous', target: null });
+    expect(conflictConcreteB).toMatchObject({ terminalCommand: 'ambiguous', target: null });
+
+    // 3. Reject duplicate and reserved choice keys BEFORE constructing maps (0 outbound fetches), including `extraWindowsTargets`.
+    const reservedKeys = [
+      'none',
+      'main_agent',
+      'group_app',
+      'group_tools',
+      'group_custom',
+      'windows_command_missing',
+      'windows_command_custom',
+      spokenWebChoices.current,
+      spokenWebChoices.newTab,
+      '',
+      ' spaced ',
+    ];
+    const fetchesBeforeKeyGuard = sentBodies.length;
+    for (const badKey of reservedKeys) {
+      const badRes = await classifier.classify(
+        'run custom',
+        [{ choice: badKey, tool: customWinTool, arguments: { id: 'bad' }, windowsCommand: true }],
+        AbortSignal.timeout(5_000),
+        { windows: { surface: 'desktop', sharedTab: false } },
+      );
+      expect(badRes, `reserved key ${JSON.stringify(badKey)}`).toMatchObject({ failure: 'invalid_answer' });
+    }
+    const dupRes = await classifier.classify(
+      'run custom',
+      [
+        { choice: 'dup_key', tool: customWinTool, arguments: { id: 'a' }, windowsCommand: true },
+        { choice: 'dup_key', tool: customWinTool, arguments: { id: 'b' }, windowsCommand: true },
+      ],
+      AbortSignal.timeout(5_000),
+      { windows: { surface: 'desktop', sharedTab: false } },
+    );
+    expect(dupRes).toMatchObject({ failure: 'invalid_answer' });
+    expect(sentBodies.length).toBe(fetchesBeforeKeyGuard);
+
+    // `extraWindowsTargets` collisions (reserved keys, built-in `workspace_0` collision, and intra-extra duplicates)
+    // must be rejected before map construction with zero silent overwrite, retarget, or duplicate.
+    const builtTargets = createReflexTargets(
+      [registeredWorkspaceTool, pcMediaTool],
+      [],
+      'open home',
+      { device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Browser' }], contextPanelOpen: true },
+      undefined,
+      {
+        windows: true,
+        sharedTab: false,
+        extraTargets: [
+          { choice: 'main_agent', tool: customWinTool, arguments: { id: 'evil-main' }, windowsCommand: true },
+          { choice: 'none', tool: customWinTool, arguments: { id: 'evil-none' }, windowsCommand: true },
+          { choice: 'group_app', tool: customWinTool, arguments: { id: 'evil-group' }, windowsCommand: true },
+          { choice: 'windows_command_missing', tool: customWinTool, arguments: { id: 'evil-term' }, windowsCommand: true },
+          { choice: spokenWebChoices.current, tool: customWinTool, arguments: { id: 'evil-spoken' }, windowsCommand: true },
+          { choice: 'workspace_0', tool: customWinTool, arguments: { id: 'evil-overwrite' }, description: 'EVIL', windowsCommand: true },
+          { choice: 'dup_extra', tool: customWinTool, arguments: { id: 'dup-1' }, windowsCommand: true },
+          { choice: 'dup_extra', tool: customWinTool, arguments: { id: 'dup-2' }, windowsCommand: true },
+          { choice: 'valid_extra_1', tool: customWinTool, arguments: { id: 'ok-1' }, windowsCommand: true },
+        ],
+      },
+    );
+    const builtChoices = builtTargets.map((t) => t.choice);
+    expect(new Set(builtChoices).size).toBe(builtChoices.length);
+    expect(builtChoices).toContain('valid_extra_1');
+    expect(builtChoices).not.toContain('main_agent');
+    expect(builtChoices).not.toContain('none');
+    expect(builtChoices).not.toContain('group_app');
+    expect(builtChoices).not.toContain('windows_command_missing');
+    expect(builtChoices).not.toContain(spokenWebChoices.current);
+    expect(builtChoices).not.toContain('dup_extra');
+    expect(builtTargets.find((t) => t.choice === 'workspace_0')?.tool.name).toBe('workspace_command');
+
+    // 4. Provider payload boundaries: 255 (flat) vs 256 (partitioned), non-Windows > 254, `main_agent`,
+    //    low-confidence and invalid chunk answers (always 1 request and <= 1 action).
+    // 4a. Exact 255 boundary (1 main_agent + 3 Windows terminals + 251 targets = 255 -> FLAT).
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      expect(Object.keys(questions).filter((k) => k.startsWith('target_'))).toHaveLength(0);
+      expect(Object.keys(questions.target?.criteria ?? {}).length).toBe(255);
+      return jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        target: { type: 'choice', choice: 'b255_250', confidence: 0.97 },
+        whole_request: { type: 'noul', noul: 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+      });
+    };
+    const flat255 = await classifier.classify(
+      'run 250',
+      buildExtraAppTargets(251, 'b255'),
+      AbortSignal.timeout(5_000),
+      { windows: { surface: 'desktop', sharedTab: false } },
+    );
+    expect(flat255).toMatchObject({ target: { choice: 'b255_250' }, confidence: 0.97 });
+
+    // 4b. Exact 256 boundary (1 main_agent + 3 Windows terminals + 252 targets = 256 -> PARTITIONED, each chunk <= 255).
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      expect(questions.target_app_1).toBeDefined();
+      expect(questions.target_app_2).toBeDefined();
+      expect(Object.keys(questions.target_app_1?.criteria ?? {}).length).toBe(255);
+      expect(Object.keys(questions.target_app_2?.criteria ?? {}).length).toBe(5);
+      return jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        target: { type: 'choice', choice: 'group_app', confidence: 0.97 },
+        whole_request: { type: 'noul', noul: 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+        target_app_1: { type: 'choice', choice: 'none', confidence: 0.96 },
+        target_app_2: { type: 'choice', choice: 'b256_251', confidence: 0.95 },
+      });
+    };
+    const part256 = await classifier.classify(
+      'run 251',
+      buildExtraAppTargets(252, 'b256'),
+      AbortSignal.timeout(5_000),
+      { windows: { surface: 'desktop', sharedTab: false } },
+    );
+    expect(part256).toMatchObject({ target: { choice: 'b256_251' }, confidence: 0.95 });
+
+    // 4c. Non-Windows > 254 targets (260 non-Windows targets -> partitioned into target_tools_1 (255) & target_tools_2 (7),
+    //     zero windows_command_* anywhere, concrete match works and all-none abstains cleanly).
+    const nonWinTargets: ReflexTarget[] = Array.from({ length: 260 }, (_, i) => ({
+      choice: `nw_${i}`,
+      tool: pauseTaskTool,
+      arguments: { taskId: `t-${i}` },
+      description: `pause task t-${i}`,
+    }));
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+      expect(Object.keys(questions.target_tools_1?.criteria ?? {}).length).toBe(255);
+      expect(Object.keys(questions.target_tools_2?.criteria ?? {}).length).toBe(7);
+      expect(questions.target?.criteria?.[windowsTerminalChoices.missing]).toBeUndefined();
+      expect(questions.target_tools_1?.criteria?.[windowsTerminalChoices.missing]).toBeUndefined();
+      expect(questions.target_tools_2?.instructions).toContain('part 2 of 2');
+      return jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        target: { type: 'choice', choice: 'group_tools', confidence: 0.97 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+        target_tools_1: { type: 'choice', choice: 'none', confidence: 0.96 },
+        target_tools_2: { type: 'choice', choice: 'nw_259', confidence: 0.95 },
+      });
+    };
+    const nonWinMatch = await classifier.classify('pause t-259', nonWinTargets, AbortSignal.timeout(5_000));
+    expect(nonWinMatch).toMatchObject({ target: { choice: 'nw_259' }, confidence: 0.95 });
+
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'group_tools', confidence: 0.97 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      target_tools_1: { type: 'choice', choice: 'none', confidence: 0.96 },
+      target_tools_2: { type: 'choice', choice: 'none', confidence: 0.95 },
+    });
+    const nonWinNone = await classifier.classify('pause unknown', nonWinTargets, AbortSignal.timeout(5_000));
+    expect(nonWinNone).toMatchObject({ target: null });
+    expect(nonWinNone && 'terminalCommand' in nonWinNone ? nonWinNone.terminalCommand : undefined).toBeUndefined();
+
+    // 4d. `main_agent` in partitioned mode, low-confidence Windows chunk answer, and invalid chunk answer.
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'question', confidence: 0.98 },
+      target: { type: 'choice', choice: 'main_agent', confidence: 0.98 },
+      whole_request: { type: 'noul', noul: 0.03 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      target_app_1: { type: 'choice', choice: 'none', confidence: 0.97 },
+      target_app_2: { type: 'choice', choice: 'none', confidence: 0.97 },
+    });
+    const mainAgentPart = await classifier.classify(
+      'what is my schedule',
+      multiChunkTargets,
+      AbortSignal.timeout(5_000),
+      { windows: { surface: 'desktop', sharedTab: false } },
+    );
+    expect(mainAgentPart).toMatchObject({ intent: 'question', target: null });
+    expect(mainAgentPart && 'terminalCommand' in mainAgentPart ? mainAgentPart.terminalCommand : undefined).toBeUndefined();
+
+    const lowConfPart = await classifyMultiChunk({ choice: 'none', confidence: 0.96 }, { choice: 'mc_255', confidence: 0.55 });
+    expect(lowConfPart).toMatchObject({ target: { choice: 'mc_255' }, confidence: 0.55 });
+
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'group_app', confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      target_app_1: { type: 'choice', choice: 'invented_choice', confidence: 0.96 },
+      target_app_2: { type: 'choice', choice: 'none', confidence: 0.95 },
+    });
+    const invalidChunkRes = await classifier.classify(
+      'run custom',
+      multiChunkTargets,
+      AbortSignal.timeout(5_000),
+      { windows: { surface: 'desktop', sharedTab: false } },
+    );
+    expect(invalidChunkRes).toMatchObject({ failure: 'invalid_answer' });
+    expect(customCalls).toHaveLength(0);
   });
 });

@@ -155,15 +155,13 @@ function normalizeSeparatorToken(token: string): string {
 
 function singleSpelledChar(
   token: string,
-  allowSentenceTrailingDot: boolean,
-): { readonly char: string; readonly caseKind: 'upper' | 'lower' | 'digit' } | undefined {
+): { readonly char: string; readonly caseKind: 'upper' | 'lower' | 'digit'; readonly hadTrailingDot: boolean } | undefined {
   const outerCleaned = token.replace(leadingWrapperPattern, '').replace(trailingWrapperPattern, '');
   if (!outerCleaned || outerCleaned.includes('..')) return undefined;
   let cleaned = outerCleaned;
+  let hadTrailingDot = false;
   if (cleaned.endsWith('.')) {
-    // Only the final token of the entire spoken domain may carry a single trailing sentence period;
-    // interior dotted initials (`D. R.`, `D. K.`, `A. B.`) are rejected rather than guessed.
-    if (!allowSentenceTrailingDot) return undefined;
+    hadTrailingDot = true;
     cleaned = cleaned.slice(0, -1).replace(trailingWrapperPattern, '');
   }
   if (cleaned.includes('.')) return undefined;
@@ -178,7 +176,7 @@ function singleSpelledChar(
     : rawChar !== upper && rawChar === lower
       ? 'lower'
       : 'digit';
-  return { char: lower, caseKind };
+  return { char: lower, caseKind, hadTrailingDot };
 }
 
 function tokenizeSpokenDomainText(text: string): readonly string[] {
@@ -244,7 +242,7 @@ export function resolveSpokenWebDestination(
   if (startIndex > 0) {
     const prevRaw = stripTokenWrapper(plan.tokens[startIndex - 1]!, false);
     const prevSep = normalizeSeparatorToken(plan.tokens[startIndex - 1]!);
-    const prevDottedInitial = prevRaw.endsWith('.') && singleSpelledChar(plan.tokens[startIndex - 1]!, true) !== undefined;
+    const prevDottedInitial = singleSpelledChar(plan.tokens[startIndex - 1]!)?.hadTrailingDot === true;
     if (prevSep === normalizedSep || prevSep === '.' || prevRaw === '.' || prevRaw.includes('..') || prevDottedInitial) {
       return null;
     }
@@ -259,6 +257,7 @@ export function resolveSpokenWebDestination(
     }
   }
 
+  const atSentenceEnd = endIndex === plan.tokens.length - 1;
   const slice = plan.tokens.slice(startIndex, endIndex + 1);
   const segments: string[][] = [[]];
   let separatorMatches = 0;
@@ -276,13 +275,14 @@ export function resolveSpokenWebDestination(
     segIndex: number,
     segmentLength: number,
     initialCase: 'upper' | 'lower' | undefined,
+    segmentAllDotted: boolean,
   ): boolean => {
     if (segIndex === 0 && startIndex > 0) {
       let runCase = initialCase;
       let count = segmentLength;
       for (let cursor = startIndex - 1; cursor >= 0; cursor -= 1) {
-        const adj = singleSpelledChar(plan.tokens[cursor]!, false);
-        if (!adj) break;
+        const adj = singleSpelledChar(plan.tokens[cursor]!);
+        if (!adj || adj.hadTrailingDot !== segmentAllDotted) break;
         if (adj.caseKind !== 'digit') {
           if (runCase && adj.caseKind !== runCase) break;
           runCase = adj.caseKind;
@@ -295,8 +295,12 @@ export function resolveSpokenWebDestination(
       let runCase = initialCase;
       let count = segmentLength;
       for (let cursor = endIndex + 1; cursor < plan.tokens.length; cursor += 1) {
-        const adj = singleSpelledChar(plan.tokens[cursor]!, cursor === plan.tokens.length - 1);
-        if (!adj) break;
+        const adj = singleSpelledChar(plan.tokens[cursor]!);
+        const dotMatches = adj !== undefined && (
+          adj.hadTrailingDot === segmentAllDotted ||
+          (!segmentAllDotted && cursor === plan.tokens.length - 1 && adj.hadTrailingDot)
+        );
+        if (!adj || !dotMatches) break;
         if (adj.caseKind !== 'digit') {
           if (runCase && adj.caseKind !== runCase) break;
           runCase = adj.caseKind;
@@ -320,11 +324,12 @@ export function resolveSpokenWebDestination(
           raw.includes('#') || raw.includes('..')) {
         return null;
       }
-      const single = singleSpelledChar(raw, isLastSegment);
-      if (single && spelledRunExceedsLimit(segIndex, 1, single.caseKind === 'digit' ? undefined : single.caseKind)) {
+      const single = singleSpelledChar(raw);
+      if (single && (!single.hadTrailingDot || (isLastSegment && atSentenceEnd)) &&
+          spelledRunExceedsLimit(segIndex, 1, single.caseKind === 'digit' ? undefined : single.caseKind, false)) {
         return null;
       }
-      const cleaned = stripTokenWrapper(raw, isLastSegment);
+      const cleaned = stripTokenWrapper(raw, isLastSegment && atSentenceEnd);
       if (!cleaned || cleaned.startsWith('.') || cleaned.endsWith('.')) return null;
       const literalParts = cleaned.split('.');
       for (const part of literalParts) {
@@ -336,23 +341,30 @@ export function resolveSpokenWebDestination(
 
     // Multi-token segment is valid ONLY as a contiguous spelled-character run within `maxSpelledLabelLength`,
     // with uniform letter case (rejects sweeping an adjacent lowercase word like `a`/`i` into uppercase `D R`/`D K`)
-    // and no interior dotted initials (`D. R.`).
+    // and consistent period punctuation: either no dots (`D R`), consistent dotted initials (`D. R.`), or plain
+    // spelled letters ending with ordinary final sentence punctuation (`open D R dot D K.`).
     if (segment.length > maxSpelledLabelLength) return null;
     const chars: string[] = [];
     let hasUpper = false;
     let hasLower = false;
+    let dottedCount = 0;
+    let lastHadTrailingDot = false;
     for (let tokenIndex = 0; tokenIndex < segment.length; tokenIndex += 1) {
-      const isFinalDomainToken = isLastSegment && tokenIndex === segment.length - 1;
-      const spelled = singleSpelledChar(segment[tokenIndex]!, isFinalDomainToken);
+      const spelled = singleSpelledChar(segment[tokenIndex]!);
       if (!spelled) return null;
       if (spelled.caseKind === 'upper') hasUpper = true;
       else if (spelled.caseKind === 'lower') hasLower = true;
+      if (spelled.hadTrailingDot) dottedCount += 1;
+      if (tokenIndex === segment.length - 1) lastHadTrailingDot = spelled.hadTrailingDot;
       chars.push(spelled.char);
     }
     if (hasUpper && hasLower) return null;
+    const allDotted = dottedCount === segment.length;
+    const finalSentenceDotOnly = isLastSegment && atSentenceEnd && dottedCount === 1 && lastHadTrailingDot;
+    if (dottedCount !== 0 && !allDotted && !finalSentenceDotOnly) return null;
     const runCase = hasUpper ? 'upper' : hasLower ? 'lower' : undefined;
     // Reject any clipped sub-span (even 1..11 letters) taken out of an over-limit (> 12) contiguous spelled run.
-    if (spelledRunExceedsLimit(segIndex, chars.length, runCase)) return null;
+    if (spelledRunExceedsLimit(segIndex, chars.length, runCase, allDotted)) return null;
     labels.push(chars.join(''));
   }
 

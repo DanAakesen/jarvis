@@ -380,20 +380,47 @@ function classifyDecisionTargetDomain(target: ReflexTarget): DecisionTargetDomai
   return 'tools';
 }
 
-function decisionPartitionInstructions(domain: DecisionTargetDomain, hasWindowsCommands: boolean): string {
+function isReservedDecisionChoice(choice: string): boolean {
+  return !choice ||
+    choice.trim() !== choice ||
+    choice === 'none' ||
+    choice === 'main_agent' ||
+    choice.startsWith('group_') ||
+    choice.startsWith('windows_command_') ||
+    choice === spokenWebChoices.current ||
+    choice === spokenWebChoices.newTab;
+}
+
+function decisionPartitionInstructions(
+  domain: DecisionTargetDomain,
+  includeWindowsSentinels: boolean,
+  chunkIndex: number,
+  chunkCount: number,
+): string {
   const scope = domain === 'windows'
     ? 'open Jarvis workspace window commands (show, focus, minimise, restore, close, resize)'
     : domain === 'controls'
       ? 'active-screen visible and recently viewed item/control commands (open, select, resume; count ordinals such as "the second one" and relative references such as "the note below that" after a "(selected)" item strictly in listed display order for the requested action)'
       : domain === 'app'
         ? 'Jarvis app navigation, settings, layout, context panel, internal browser destinations/shared tab actions, and extra Jarvis Windows app commands (an explicit request for the Chat page means the full Chat page control, never side/split Chat or the context panel unless explicitly asked; Search uses its listed Search rail select control)'
-        : 'safe PC and task utility tool actions';
-  return hasWindowsCommands
-    ? `Looking only at state.text, state.windows_surface, and state.windows_tab_shared, evaluate only ${scope}. ` +
+        : 'safe PC and task utility tool actions (such as PC media controls or pausing a running task)';
+  const partPrefix = chunkCount > 1
+    ? `This question lists only part ${chunkIndex + 1} of ${chunkCount} of the ${domain} targets; other targets in this category are listed in other parts. `
+    : '';
+  if (!includeWindowsSentinels) {
+    return `${partPrefix}Looking only at state.text, evaluate only the ${scope} listed in this ${chunkCount > 1 ? 'part' : 'category'}. ` +
+      `Choose one exact listed target if it completely matches Dan's request; otherwise choose none${chunkCount > 1 ? ' (including when the requested target is simply not listed in this part)' : ''}.`;
+  }
+  if (chunkCount > 1) {
+    return `${partPrefix}Looking only at state.text, state.windows_surface, and state.windows_tab_shared, evaluate only the ${scope} listed in this part. ` +
       'Choose one exact listed target if it completely matches Dan\'s request; never substitute a different target. ' +
-      'If Dan\'s request is in this category but cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination). ' +
-      'Choose none if Dan\'s request is ordinary conversation, external work, or belongs to a different category.'
-    : `Looking only at state.text, evaluate only ${scope}. Choose one exact listed target if it completely matches Dan's request; otherwise choose none.`;
+      'Choose none when the requested target is simply not listed in this part, belongs to another part or category, or is ordinary conversation/external work; do NOT choose windows_command_missing or windows_command_unsupported merely from absence in this subset. ' +
+      'Choose windows_command_ambiguous only when multiple targets listed in this part match Dan\'s request, or windows_command_unsupported only when the request itself is clearly unsupported by state.windows_surface or state.windows_tab_shared (such as the internal browser on the compact widget or acting on an unshared tab).';
+  }
+  return `Looking only at state.text, state.windows_surface, and state.windows_tab_shared, evaluate only ${scope}. ` +
+    'Choose one exact listed target if it completely matches Dan\'s request; never substitute a different target. ' +
+    'If Dan\'s request is in this category but cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination). ' +
+    'Choose none if Dan\'s request is ordinary conversation, external work, or belongs to a different category.';
 }
 
 function terminalReasonFromChoice(choice: string): WindowsCommandNoExecReason | undefined {
@@ -449,8 +476,13 @@ export function createJevReflexClassifier(
           spokenSeparatorById.set(sep.id, sep.value);
         }
       }
+      const seenTargetChoices = new Set<string>();
       const targetEntries: DecisionTargetEntry[] = [];
       for (const target of targets) {
+        if (isReservedDecisionChoice(target.choice) || seenTargetChoices.has(target.choice)) {
+          return { failure: 'invalid_answer' };
+        }
+        seenTargetChoices.add(target.choice);
         // The command ID is minted per choice and means nothing to Decision; leave it out of every choice.
         targetEntries.push({
           choice: target.choice,
@@ -492,36 +524,53 @@ export function createJevReflexClassifier(
 
       if (flatChoiceCount <= maxChoices) {
         for (const entry of targetEntries) {
+          if (Object.hasOwn(choices, entry.choice)) return { failure: 'invalid_answer' };
           choices[entry.choice] = entry.description;
         }
       } else {
-        const groupOverhead = 1 + Object.keys(terminalCriteria).length;
-        const maxPerPartition = maxChoices - groupOverhead;
-        if (maxPerPartition < 1) return { failure: 'invalid_answer' };
         for (const domain of decisionDomainOrder) {
           const domainEntries = targetEntries.filter((entry) => entry.domain === domain);
           if (domainEntries.length === 0) continue;
           const groupChoice = decisionDomainGroupChoice[domain];
+          if (Object.hasOwn(choices, groupChoice)) return { failure: 'invalid_answer' };
           choices[groupChoice] = decisionDomainGroupDescription[domain];
           domainByGroupChoice.set(groupChoice, domain);
+          // Never attach Windows terminal sentinels to ordinary/non-app utility tool partitions (`group_tools`).
+          const includeWindowsSentinels = hasWindowsCommands && domain !== 'tools';
+          const groupOverhead = 1 + (includeWindowsSentinels ? Object.keys(terminalCriteria).length : 0);
+          const maxPerPartition = maxChoices - groupOverhead;
+          if (maxPerPartition < 1) return { failure: 'invalid_answer' };
           const chunkCount = Math.ceil(domainEntries.length / maxPerPartition);
           for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
             const chunk = domainEntries.slice(chunkIndex * maxPerPartition, (chunkIndex + 1) * maxPerPartition);
             const questionKey = chunkCount === 1
               ? `target_${domain}`
               : `target_${domain}_${chunkIndex + 1}`;
+            const partTerminalCriteria: Record<string, string> = !includeWindowsSentinels ? {}
+              : chunkCount === 1 ? terminalCriteria
+                : {
+                  [windowsTerminalChoices.missing]:
+                    `Never choose this merely because a target is absent from part ${chunkIndex + 1} of ${chunkCount} (choose none for absence in this subset). Choose only if the request explicitly targets an impossible item that cannot exist in any part.`,
+                  [windowsTerminalChoices.ambiguous]:
+                    `Dan gave a Windows app or internal browser command that is ambiguous among multiple targets listed in part ${chunkIndex + 1} of ${chunkCount}.`,
+                  [windowsTerminalChoices.unsupported]:
+                    `Never choose this merely because a target is absent from part ${chunkIndex + 1} of ${chunkCount} (choose none for absence in this subset). Choose only if the request itself is unsupported by state.windows_surface or state.windows_tab_shared.`,
+                };
             const criteria: Record<string, string> = {
-              none: 'Dan\'s request does not match any listed action in this category (it is ordinary conversation, external work, or belongs to a different category).',
-              ...terminalCriteria,
+              none: chunkCount > 1
+                ? `No listed action in part ${chunkIndex + 1} of ${chunkCount} matches Dan's request (the requested target is simply not listed in this part, belongs to another part or category, or is ordinary conversation/external work).`
+                : 'Dan\'s request does not match any listed action in this category (it is ordinary conversation, external work, or belongs to a different category).',
+              ...partTerminalCriteria,
             };
             for (const entry of chunk) {
+              if (Object.hasOwn(criteria, entry.choice)) return { failure: 'invalid_answer' };
               criteria[entry.choice] = entry.description;
             }
             partitions.push({
               questionKey,
               domain,
               criteria,
-              instructions: decisionPartitionInstructions(domain, hasWindowsCommands),
+              instructions: decisionPartitionInstructions(domain, includeWindowsSentinels, chunkIndex, chunkCount),
             });
           }
         }
@@ -547,15 +596,16 @@ export function createJevReflexClassifier(
       const askWholeRequest = hasWindowsCommands || turnScopes.length > 0;
       const wholeRequestInstructions = turnScopes.length === 1 && !context?.windows
         ? `Looking only at state.text, is Dan's whole message only a request for Jarvis to ${turnScopes[0]}? Answer 1 only if doing exactly that leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else, such as a search, playing something, signing in, clicking or typing on a page, another website, Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it.`
-        : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, or acting on the internal browser tab — including a standalone command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that standalone app or browser command. Answer 0 if the message is ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, Chrome or another external browser, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of an app or browser command.';
+        : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task — including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single standalone command. Answer 0 if the message is a mixed request combining multiple actions, ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, Chrome or another external browser, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of a single command.';
       const targetInstructions = isPartitioned
         ? (hasWindowsCommands
           ? 'Choose one exact route category for Dan\'s request. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options, external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or Chrome/external browser), or any request that includes separately requested analysis beyond app data. ' +
-            'For a Windows app or internal browser command, choose the matching group_* category (group_windows, group_controls, group_app, or group_tools). If the command cannot match any category cleanly, choose windows_command_missing, windows_command_ambiguous, or windows_command_unsupported instead of main_agent.'
+            'For a Jarvis Windows app or internal browser command, choose the matching Windows category (group_windows, group_controls, or group_app), or if it cannot match cleanly choose windows_command_missing, windows_command_ambiguous, or windows_command_unsupported instead of main_agent. ' +
+            'For an eligible safe PC media or pause-task utility command, choose group_tools (never use windows_command_* for non-app utility actions; choose main_agent if no safe utility action applies).'
           : 'Choose one exact route category for Dan\'s request. Use main_agent unless Dan\'s request completely matches one safe action category (group_*).')
         : (hasWindowsCommands
           ? 'Choose one exact route. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or Chrome/external browser), or any request that includes separately requested analysis beyond app data. ' +
-            'For a Windows app or internal browser command, choose the one exact matching listed target. Never substitute a different target. If it is a Windows app or internal browser command that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination) instead of main_agent. ' +
+            'For a Windows app, internal browser, or eligible safe PC media/pause-task command, choose the one exact matching listed target. Never substitute a different target. Only for a Windows app or internal browser command that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination) instead of main_agent; for non-app utility actions that do not match, choose main_agent. ' +
             'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
             'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches or nothing is below the selected item, choose windows_command_missing; if ambiguous, choose windows_command_ambiguous.'
           : 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. ' +
@@ -781,30 +831,67 @@ export function createJevReflexClassifier(
         }
         const selectedDomain = domainByGroupChoice.get(choice);
         if (selectedDomain) {
+          const domainIsWindows = hasWindowsCommands && selectedDomain !== 'tools';
           const domainResults = partitionResults.filter((item) => item.partition.domain === selectedDomain);
-          const otherConcrete = partitionResults.some((item) =>
+          const otherConcreteItems = partitionResults.filter((item) =>
             item.partition.domain !== selectedDomain &&
             item.isConcrete &&
             item.confidence >= jevChoiceConfidenceThreshold);
           const concreteInDomain = domainResults.filter((item) => item.isConcrete);
-          const ambiguousInDomain = domainResults.some((item) =>
-            item.terminal === 'ambiguous' && item.confidence >= jevChoiceConfidenceThreshold);
-          if (otherConcrete || ambiguousInDomain || concreteInDomain.length > 1) {
+          const terminalsInDomain = domainIsWindows
+            ? domainResults.filter((item) => item.terminal !== undefined)
+            : [];
+          const confidentTerminals = terminalsInDomain.filter((item) => item.confidence >= jevChoiceConfidenceThreshold);
+          const weakTerminals = terminalsInDomain.filter((item) => item.confidence < jevChoiceConfidenceThreshold);
+          const confidentAmbiguous = confidentTerminals.filter((item) => item.terminal === 'ambiguous');
+
+          if (otherConcreteItems.length > 0 || concreteInDomain.length > 1 || confidentAmbiguous.length > 0) {
             resolvedChoice = undefined;
-            terminalCommand = hasWindowsCommands ? 'ambiguous' : undefined;
+            terminalCommand = domainIsWindows ? 'ambiguous' : undefined;
+            const conflictScores = [
+              ...otherConcreteItems.map((item) => item.confidence),
+              ...concreteInDomain.map((item) => item.confidence),
+              ...confidentAmbiguous.map((item) => item.confidence),
+            ];
+            if (conflictScores.length > 0) confidence = Math.min(confidence, ...conflictScores);
           } else if (concreteInDomain.length === 1) {
             const picked = concreteInDomain[0]!;
-            resolvedChoice = picked.choice;
-            confidence = Math.min(confidence, picked.confidence);
+            if (domainIsWindows && terminalsInDomain.length > 0) {
+              // Genuine conflict between a concrete target in one part and a terminal sentinel in another part: never silently execute.
+              resolvedChoice = undefined;
+              terminalCommand = 'ambiguous';
+              confidence = Math.min(confidence, picked.confidence, ...terminalsInDomain.map((item) => item.confidence));
+            } else {
+              resolvedChoice = picked.choice;
+              confidence = Math.min(confidence, picked.confidence);
+            }
           } else {
             resolvedChoice = undefined;
-            if (hasWindowsCommands) {
-              const terminalPriority: readonly WindowsCommandNoExecReason[] = ['ambiguous', 'unsupported', 'missing'];
-              const pickedTerminal = terminalPriority.find((reason) =>
-                domainResults.some((item) => item.terminal === reason));
-              terminalCommand = pickedTerminal ?? 'missing';
-              const terminalMatch = domainResults.find((item) => item.terminal === pickedTerminal);
-              if (terminalMatch) confidence = Math.min(confidence, terminalMatch.confidence);
+            if (!domainIsWindows) {
+              terminalCommand = undefined;
+              if (domainResults.length > 0) {
+                confidence = Math.min(confidence, ...domainResults.map((item) => item.confidence));
+              }
+            } else if (confidentTerminals.length > 0) {
+              const distinctReasons = new Set(confidentTerminals.map((item) => item.terminal!));
+              if (distinctReasons.size === 1) {
+                terminalCommand = [...distinctReasons][0]!;
+                confidence = Math.min(confidence, Math.max(...confidentTerminals.map((item) => item.confidence)));
+              } else {
+                // Confident disagreement between different terminal reasons across chunks -> ambiguous.
+                terminalCommand = 'ambiguous';
+                confidence = Math.min(confidence, ...confidentTerminals.map((item) => item.confidence));
+              }
+            } else if (weakTerminals.length > 0) {
+              // Weak (< threshold) terminal answers cannot truthfully claim missing or unsupported.
+              terminalCommand = 'ambiguous';
+              confidence = Math.min(confidence, Math.max(...weakTerminals.map((item) => item.confidence)));
+            } else {
+              // Every part of this Windows domain returned `none`: truthful no-match across all parts.
+              terminalCommand = 'missing';
+              if (domainResults.length > 0) {
+                confidence = Math.min(confidence, ...domainResults.map((item) => item.confidence));
+              }
             }
           }
         } else {
@@ -1786,7 +1873,20 @@ export function createReflexTargets(
     }
   }
   if (windows?.extraTargets && windows.extraTargets.length > 0) {
-    targets.push(...windows.extraTargets);
+    const existingChoices = new Set(targets.map((target) => target.choice));
+    const extraCounts = new Map<string, number>();
+    for (const extra of windows.extraTargets) {
+      extraCounts.set(extra.choice, (extraCounts.get(extra.choice) ?? 0) + 1);
+    }
+    for (const extra of windows.extraTargets) {
+      if (isReservedDecisionChoice(extra.choice) ||
+          existingChoices.has(extra.choice) ||
+          (extraCounts.get(extra.choice) ?? 0) > 1) {
+        continue;
+      }
+      existingChoices.add(extra.choice);
+      targets.push(extra);
+    }
   }
   return targets;
 }
