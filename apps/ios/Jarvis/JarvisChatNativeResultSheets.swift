@@ -80,7 +80,7 @@ struct JarvisChatTaskResultSheet: View {
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
             HStack {
                 Text("Task")
-                    .jarvisType(.h2)
+                    .jarvisType(.title)
                     .foregroundStyle(design.palette.ink)
                 Spacer(minLength: 0)
                 JarvisSheetCloseButton(title: copy[.close], action: onClose)
@@ -256,7 +256,7 @@ struct JarvisChatCalendarResultSheet: View {
     private var headerBar: some View {
         HStack {
             Text(link.events.count == 1 ? "Event" : "Events")
-                .jarvisType(.h2)
+                .jarvisType(.title)
                 .foregroundStyle(design.palette.ink)
             Spacer(minLength: 0)
             JarvisSheetCloseButton(title: "Close", action: onClose)
@@ -507,7 +507,7 @@ struct JarvisChatTrainingResultSheet: View {
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
             HStack {
                 Text("Training")
-                    .jarvisType(.h2)
+                    .jarvisType(.title)
                     .foregroundStyle(design.palette.ink)
                 Spacer(minLength: 0)
                 JarvisSheetCloseButton(title: "Close", action: onClose)
@@ -667,8 +667,8 @@ struct JarvisChatTrainingResultSheet: View {
             entries: entries,
             today: selectedEndDay,
             count: weekCount,
-            gymTarget: targets?.gymSessionsPerWeek,
-            runTarget: targets?.runSessionsPerWeek
+            gymTarget: targets?.targets.gymSessionsPerWeek,
+            runTarget: targets?.targets.runSessionsPerWeek
         )
         let todayDay = JarvisHealthPeriod.make(.today).endDate
 
@@ -847,7 +847,7 @@ struct JarvisChatTrainingResultSheet: View {
             return
         }
         do {
-            let query = JarvisHealthQuery(source: .workouts, period: period, limit: 500)
+            let query = try JarvisHealthQuery(source: .workouts, period: period, limit: 500)
             async let workoutsTask = healthClient.queryAll(query)
             async let manualTask: [JarvisGymLogEntry]? = try? await JarvisManualWorkoutSource(client: healthClient).entries(since: boundsStart)
             async let targetsTask: JarvisHealthTargets? = try? await healthClient.trainingTargets()
@@ -1055,7 +1055,7 @@ struct JarvisChatCostResultSheet: View {
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
             HStack(alignment: .center, spacing: theme.spacing.small) {
                 Text(link.source == .usage ? "Estimated usage" : "Azure billing")
-                    .jarvisType(.h2)
+                    .jarvisType(.title)
                     .foregroundStyle(design.palette.ink)
                 JarvisInlineTag(
                     title: link.source == .usage ? "Estimate" : "Actual billing",
