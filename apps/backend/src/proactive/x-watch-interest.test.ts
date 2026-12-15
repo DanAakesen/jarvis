@@ -93,4 +93,87 @@ describe('X interest matching', () => {
     const excludedRules = [...desiredWatchRules({ watches: [excluded] }).values()];
     expect(matchWatchPost({ ...providerCandidate, text: providerCandidate.text + ' Disconnections are reported.' }, excludedRules)).toBeNull();
   });
+  it('keeps personal relevance rationale and filler out of public X topic queries while preserving the subject', () => {
+    const variants = [
+      'Azure Foundry news and its relevance for my project',
+      'Azure Foundry news and its relevans for my project',
+      'Azure Foundry news relevant to our work',
+      'Azure Foundry news and its relevance for my personal assistant',
+      'Azure Foundry news and its relevance for my Jarvis project',
+      'Azure Foundry news and what it means for my setup',
+      'Azure Foundry news and how it affects our backend',
+      'Azure Foundry news because I use it in my project',
+      'Relevance of Azure Foundry news for my project',
+      'Azure Foundry news (relevant to our work)',
+      'Azure Foundry news for my project',
+      'Azure Foundry nyheder og deres relevans for mit projekt',
+      'Azure Foundry news, and its relevance for my project',
+    ];
+    for (const interest of variants) {
+      const compiled = compileWatchInterests(interest);
+      expect(compiled, interest).toHaveLength(1);
+      expect(compiled[0]!.query, interest).toBe('"azure" "foundry"');
+      expect(compiled[0]!.matches('Azure Foundry released a new agent runtime today.'), interest).toBe(true);
+      expect(compiled[0]!.matches('Foundry coffee shop opened today.'), interest).toBe(false);
+      expect(compiled[0]!.matches('Azure Functions shipped a new runtime.'), interest).toBe(false);
+    }
+
+    const watch = {
+      id: 'foundry', handle: null,
+      interest: 'Azure Foundry news and its relevance for my project',
+      enabled: true, delivery: 'push' as const,
+    };
+    const rules = desiredWatchRules({ watches: [watch] });
+    expect([...rules.keys()]).toEqual(['"azure" "foundry" -is:retweet']);
+    expect(matchWatchPost({
+      id: '201', authorId: '44', createdAt: '2026-12-15T10:00:00Z',
+      text: 'Azure Foundry launched updated model evaluation today.',
+    }, [...rules.values()])).toMatchObject({ watchIds: ['foundry'], push: true, reset: false });
+  });
+  it('preserves quoted literals, exclusions, multiword subjects, public subtopics and AND/OR alongside relevance wording', () => {
+    const quoted = compileXInterest('"Relevant to our work" podcast');
+    expect(quoted?.query).toBe('"relevant to our work" "podcast"');
+    expect(quoted?.matches('New Relevant to our work podcast episode.')).toBe(true);
+
+    const quotedSubject = compileXInterest('"Azure Foundry" news and its relevance for my project but not hiring');
+    expect(quotedSubject?.query).toBe('"azure foundry" -"hiring"');
+    expect(quotedSubject?.matches('Azure Foundry shipped a new SDK.')).toBe(true);
+    expect(quotedSubject?.matches('Azure Foundry is hiring engineers.')).toBe(false);
+
+    const sharedOr = compileXInterest('OpenAI or Anthropic model releases relevant to our work');
+    expect(sharedOr?.query.match(/"release"/gu)).toHaveLength(2);
+    expect(sharedOr?.query).not.toMatch(/"relevant"|"work"/u);
+    expect(sharedOr?.matches('Anthropic released a model')).toBe(true);
+    expect(sharedOr?.matches('OpenAI ordered pizza')).toBe(false);
+
+    const separateOr = compileXInterest('Azure Foundry news relevant to my project or Copilot Studio releases');
+    expect(separateOr?.query).toContain('"azure" "foundry"');
+    expect(separateOr?.query).toContain('"copilot" "studio"');
+    expect(separateOr?.query).not.toMatch(/"project"|"relevant"/u);
+    expect(separateOr?.matches('Azure Foundry shipped an update.')).toBe(true);
+    expect(separateOr?.matches('Copilot Studio launched voice agents.')).toBe(true);
+
+    const ownerOr = compileXInterest('Azure Foundry news and its relevance for my project or my work');
+    expect(ownerOr?.query).toBe('"azure" "foundry"');
+
+    // Public subtopics and owned products must not be stripped into overbroad matches.
+    const publicSubtopic = compileXInterest('OpenAI news relevant to Codex');
+    expect(publicSubtopic?.query).toBe('"openai" "codex"');
+    expect(publicSubtopic?.matches('OpenAI released a new Codex agent.')).toBe(true);
+    expect(publicSubtopic?.matches('OpenAI announced office expansion.')).toBe(false);
+
+    const ownedProduct = compileXInterest('CarPlay updates for my Tesla');
+    expect(ownedProduct?.query).toBe('"carplay" "tesla"');
+
+    const uppercaseAcronyms = compileXInterest('IT security news relevant to US');
+    expect(uppercaseAcronyms?.query).toBe('"security" "us" "it"');
+
+    const multiword = compileXInterest('Azure AI Foundry project SDK releases');
+    expect(multiword?.query).toBe('"azure" "foundry" "project"');
+
+    // Never turn a purely vague/personal description into a catch-all.
+    expect(compileXInterest('anything relevant to my project')).toBeNull();
+    expect(compileXInterest('news and its relevance for my project')).toBeNull();
+    expect(compileWatchInterests('relevant to our work')).toEqual([]);
+  });
 });
