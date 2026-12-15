@@ -22,6 +22,7 @@ import type { DecisionProviderId, DecisionTarget, DecisionTargetResolver } from 
 import { withConfirmationTurn } from './owner-interactions.js';
 import { sharedVoiceTab, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import {
+  DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
   executeWindowsAppDecisionOutcome,
   measureDecisionRequest,
   prepareWindowsAppDecisionRequest,
@@ -42,8 +43,202 @@ const defaultRequestTimeoutMs = 1_200;
 const maxResponseBytes = 256 * 1024;
 /** Upper bound on Decision request body size (matches browser-agent.ts and pc-act.ts). */
 export const maxDecisionRequestBytes = 512 * 1024;
-/** Upper bound on Decision `target` choice count per request (accommodates 40 visible + 32 windows + 10 recent + web + nav). */
-export const maxDecisionChoices = 450;
+/** Upper bound on Decision Choice options per question (System One schema max is 255). */
+export const maxDecisionChoices = 255;
+/** Maximum parallel target-partition questions added when a turn has more than `maxDecisionChoices` targets. */
+const maxDecisionTargetPartitions = 12;
+
+type DecisionTargetDomain = 'windows' | 'controls' | 'app' | 'tools';
+
+interface DecisionTargetPartition {
+  readonly key: string;
+  readonly domain: DecisionTargetDomain;
+  readonly criteria: Record<string, string>;
+}
+
+interface DecisionTargetLayout {
+  readonly targetChoices: Record<string, string>;
+  readonly targetInstructions: string;
+  readonly partitions: readonly DecisionTargetPartition[];
+  readonly domainByGroupChoice: Readonly<Record<string, DecisionTargetDomain>>;
+}
+
+const decisionTargetDomainOrder: readonly DecisionTargetDomain[] = ['windows', 'controls', 'app', 'tools'];
+
+const decisionTargetGroupMeta: Readonly<
+  Record<DecisionTargetDomain, { readonly choice: string; readonly description: string; readonly label: string }>
+> = {
+  windows: {
+    choice: 'group_windows',
+    description: 'Window management command (show, focus, minimise, restore, close, or resize a Jarvis workspace window).',
+    label: 'window management',
+  },
+  controls: {
+    choice: 'group_controls',
+    description: 'Jarvis screen control command (activate, toggle, open, select, or resume a listed visible or recent control/item).',
+    label: 'screen control',
+  },
+  app: {
+    choice: 'group_app',
+    description: 'Jarvis app navigation, panel, layout, settings, or internal browser command (opening a website/URL or acting on the shared browser tab).',
+    label: 'app navigation, panel, layout, settings, or internal browser',
+  },
+  tools: {
+    choice: 'group_tools',
+    description: 'Other listed safe Jarvis tool action.',
+    label: 'other safe tool',
+  },
+};
+
+const windowManageOps = new Set(['show', 'focus', 'minimise', 'restore', 'close', 'resize']);
+
+function classifyDecisionTargetDomain(target: ReflexTarget): DecisionTargetDomain {
+  if (target.tool.name === 'workspace_command') {
+    const op = target.arguments.operation;
+    if (op === 'control') return 'controls';
+    if (typeof op === 'string' && windowManageOps.has(op)) return 'windows';
+    return 'app';
+  }
+  if (target.tool.name === 'browser_do' || target.windowsCommand === true) return 'app';
+  return 'tools';
+}
+
+function formatDecisionGroupList(groups: readonly string[]): string {
+  if (groups.length === 0) return '';
+  if (groups.length === 1) return groups[0]!;
+  if (groups.length === 2) return `${groups[0]} or ${groups[1]}`;
+  return `${groups.slice(0, -1).join(', ')}, or ${groups[groups.length - 1]}`;
+}
+
+function buildDecisionTerminalCriteria(hasWindowsCommands: boolean): Record<string, string> {
+  if (!hasWindowsCommands) return {};
+  return {
+    [windowsTerminalChoices.missing]:
+      'Dan gave a Windows app or internal browser command targeting a specific item, ordinal, relative item (such as "below that"), window, or control that is not present among the listed choices.',
+    [windowsTerminalChoices.ambiguous]:
+      'Dan gave a Windows app or internal browser command whose target is ambiguous among multiple listed controls, items, tabs, destinations, or options.',
+    [windowsTerminalChoices.unsupported]:
+      'Dan gave a Windows app or internal browser command that this screen, mode, or capability does not support (such as using the internal browser on the compact widget, acting on an unshared internal browser tab, opening an invalid or unverified destination, or requesting a page or action not offered here).',
+  };
+}
+
+function buildDecisionTargetLayout(
+  targets: readonly ReflexTarget[],
+  hasWindowsCommands: boolean,
+  maxChoices: number,
+): DecisionTargetLayout | null {
+  const terminalCriteria = buildDecisionTerminalCriteria(hasWindowsCommands);
+  const terminalCount = Object.keys(terminalCriteria).length;
+  const targetEntries: Array<readonly [string, string]> = targets.map((target) => [
+    target.choice,
+    `${target.description ?? target.tool.name} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`,
+  ]);
+  const flatChoiceCount = 1 + terminalCount + targetEntries.length;
+
+  const flatTargetInstructions = hasWindowsCommands
+    ? 'Choose one exact route. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or Chrome/external browser), or any request that includes separately requested analysis beyond app data. ' +
+      'For a Windows app or internal browser command, choose the one exact matching listed target. Never substitute a different target. If it is a Windows app or internal browser command that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination) instead of main_agent. ' +
+      'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
+      'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches or nothing is below the selected item, choose windows_command_missing; if ambiguous, choose windows_command_ambiguous.'
+    : 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. ' +
+      'If Dan only asks to list, read, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), use main_agent. ' +
+      'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
+      'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches, nothing is below the selected item, or the reference is ambiguous, use main_agent.';
+
+  if (flatChoiceCount <= maxChoices) {
+    const targetChoices: Record<string, string> = {
+      main_agent: 'Use the main Jarvis agent.',
+      ...terminalCriteria,
+    };
+    for (const [choiceKey, description] of targetEntries) {
+      targetChoices[choiceKey] = description;
+    }
+    return {
+      targetChoices,
+      targetInstructions: flatTargetInstructions,
+      partitions: [],
+      domainByGroupChoice: {},
+    };
+  }
+
+  // Provider Choice criteria cap is 255 options. Partition large target sets by domain (and into
+  // <= 255-option chunks when a single domain exceeds the cap) so one Decision request handles all
+  // targets without dropping or re-querying.
+  const maxPerPartition = maxChoices - (1 + terminalCount);
+  if (maxPerPartition < 1) return null;
+
+  const grouped: Record<DecisionTargetDomain, Array<readonly [string, string]>> = {
+    windows: [],
+    controls: [],
+    app: [],
+    tools: [],
+  };
+  for (let i = 0; i < targets.length; i += 1) {
+    grouped[classifyDecisionTargetDomain(targets[i]!)].push(targetEntries[i]!);
+  }
+
+  const targetChoices: Record<string, string> = {
+    main_agent: 'Use the main Jarvis agent.',
+    ...terminalCriteria,
+  };
+  const partitions: DecisionTargetPartition[] = [];
+  const domainByGroupChoice: Record<string, DecisionTargetDomain> = {};
+
+  for (const domain of decisionTargetDomainOrder) {
+    const list = grouped[domain];
+    if (list.length === 0) continue;
+    const meta = decisionTargetGroupMeta[domain];
+    targetChoices[meta.choice] = meta.description;
+    domainByGroupChoice[meta.choice] = domain;
+    const chunkCount = Math.ceil(list.length / maxPerPartition);
+    for (let c = 0; c < chunkCount; c += 1) {
+      const slice = list.slice(c * maxPerPartition, (c + 1) * maxPerPartition);
+      const partCriteria: Record<string, string> = {
+        none: 'No target in this group matches the request.',
+        ...terminalCriteria,
+      };
+      for (const [choiceKey, description] of slice) {
+        partCriteria[choiceKey] = description;
+      }
+      partitions.push({
+        key: chunkCount === 1 ? `target_${domain}` : `target_${domain}_${c + 1}`,
+        domain,
+        criteria: partCriteria,
+      });
+    }
+  }
+
+  if (partitions.length > maxDecisionTargetPartitions || Object.keys(targetChoices).length > maxChoices) {
+    return null;
+  }
+
+  const activeGroupList = formatDecisionGroupList(Object.keys(domainByGroupChoice));
+  const groupClause = activeGroupList ? ` (${activeGroupList})` : '';
+  const partitionedTargetInstructions = hasWindowsCommands
+    ? `Choose the high-level route group. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options, external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or Chrome/external browser), or any request that includes separately requested analysis beyond app data. ` +
+      `For a Windows app or internal browser command, choose the matching command group${groupClause}, or choose windows_command_missing / windows_command_ambiguous / windows_command_unsupported if the command clearly cannot match any group.`
+    : `Choose the matching safe action group${groupClause}, or main_agent for ordinary conversation or requests to list, read, or describe visible options.`;
+
+  return {
+    targetChoices,
+    targetInstructions: partitionedTargetInstructions,
+    partitions,
+    domainByGroupChoice,
+  };
+}
+
+function buildDecisionPartitionInstructions(
+  partition: DecisionTargetPartition,
+  hasWindowsCommands: boolean,
+): string {
+  const label = decisionTargetGroupMeta[partition.domain].label;
+  return hasWindowsCommands
+    ? `Choose the one exact ${label} target in this group that matches Dan's command, or none if Dan's request is not for a target in this group. Never substitute a different target. ` +
+      'If Dan gave a command clearly meant for this group that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination). ' +
+      'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
+      'For an ordinal or relative reference after a "(selected)" item, count only listed items with the requested action in display order as their descriptions number them.'
+    : `Choose the one exact ${label} target in this group that completely matches Dan's request, or none if no target in this group matches.`;
+}
 
 export interface JevReflexClassifierOptions {
   readonly requestTimeoutMs?: number;
@@ -368,7 +563,7 @@ export function createJevReflexClassifier(
 ): ReflexClassifier {
   const requestTimeoutMs = options.requestTimeoutMs ?? defaultRequestTimeoutMs;
   const maxRequestBytes = options.maxRequestBytes ?? maxDecisionRequestBytes;
-  const maxChoices = options.maxChoices ?? maxDecisionChoices;
+  const maxChoices = Math.min(maxDecisionChoices, Math.max(1, Math.floor(options.maxChoices ?? maxDecisionChoices)));
 
   const decideWith = async (
     decision: DecisionTarget,
@@ -384,20 +579,9 @@ export function createJevReflexClassifier(
       const hasWindowsCommands = context?.windows !== undefined ||
         targets.some((target) => target.windowsCommand === true);
       const isStreaming = context?.executed !== undefined;
-      const choices: Record<string, string> = { main_agent: 'Use the main Jarvis agent.' };
-      if (hasWindowsCommands) {
-        choices[windowsTerminalChoices.missing] =
-          'Dan gave a Windows app or internal browser command targeting a specific item, ordinal, relative item (such as "below that"), window, or control that is not present among the listed choices.';
-        choices[windowsTerminalChoices.ambiguous] =
-          'Dan gave a Windows app or internal browser command whose target is ambiguous among multiple listed controls, items, tabs, destinations, or options.';
-        choices[windowsTerminalChoices.unsupported] =
-          'Dan gave a Windows app or internal browser command that this screen, mode, or capability does not support (such as using the internal browser on the compact widget, acting on an unshared internal browser tab, opening an invalid or unverified destination, or requesting a page or action not offered here).';
-      }
-      for (const target of targets) {
-        // The command ID is minted per choice and means nothing to Decision; leave it out of every choice.
-        choices[target.choice] = `${target.description ?? target.tool.name} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`;
-      }
-      if (!context?.windowsV2 && Object.keys(choices).length > maxChoices) return { failure: 'invalid_answer' };
+      const baseLayout = buildDecisionTargetLayout(targets, hasWindowsCommands, maxChoices);
+      if (!baseLayout && !context?.windowsV2) return { failure: 'invalid_answer' };
+
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       // System One questions execute independently against shared `state` only — never reference `target` or "listed choices".
       const turnScopes = targets.flatMap(({ turnReply, turnScope }) => turnReply && turnScope ? [turnScope] : []);
@@ -405,51 +589,56 @@ export function createJevReflexClassifier(
       const wholeRequestInstructions = turnScopes.length === 1 && !context?.windows
         ? `Looking only at state.text, is Dan's whole message only a request for Jarvis to ${turnScopes[0]}? Answer 1 only if doing exactly that leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else, such as a search, playing something, signing in, clicking or typing on a page, another website, Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it.`
         : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, or acting on the internal browser tab — including a standalone command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that standalone app or browser command. Answer 0 if the message is ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, Chrome or another external browser, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of an app or browser command.';
-      const targetInstructions = hasWindowsCommands
-        ? 'Choose one exact route. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or Chrome/external browser), or any request that includes separately requested analysis beyond app data. ' +
-          'For a Windows app or internal browser command, choose the one exact matching listed target. Never substitute a different target. If it is a Windows app or internal browser command that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination) instead of main_agent. ' +
-          'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
-          'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches or nothing is below the selected item, choose windows_command_missing; if ambiguous, choose windows_command_ambiguous.'
-        : 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. ' +
-          'If Dan only asks to list, read, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), use main_agent. ' +
-          'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
-          'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches, nothing is below the selected item, or the reference is ambiguous, use main_agent.';
-      const questions: Record<string, unknown> = {
-        addressed: {
-          type: 'noul',
-          instructions: 'Is Dan directly addressing Jarvis with this turn? Natural spoken continuations or brief acknowledgements followed by a request in this active chat or voice session are addressed to Jarvis.',
-        },
-        intent: {
-          type: 'choice',
-          instructions: 'Classify the requested intent.',
-          criteria: {
-            action: 'Dan asks Jarvis to perform an action.',
-            question: 'Dan asks Jarvis for information or an answer.',
-            other: 'No clear request is present.',
-          },
-        },
-        target: {
-          type: 'choice',
-          instructions: targetInstructions,
-          criteria: choices,
-        },
-        ...(askWholeRequest ? {
-          whole_request: {
+
+      const buildRequestForLayout = (
+        layout: DecisionTargetLayout,
+        stateText: string,
+        includeVoiceCompleteCommand: boolean,
+      ): ReflexDecisionRequestShape => {
+        const questions: Record<string, unknown> = {
+          addressed: {
             type: 'noul',
-            instructions: wholeRequestInstructions,
+            instructions: 'Is Dan directly addressing Jarvis with this turn? Natural spoken continuations or brief acknowledgements followed by a request in this active chat or voice session are addressed to Jarvis.',
           },
-        } : {}),
-        needs_confirmation: {
-          type: 'noul',
-          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, opening, selecting or resuming an item its screen lists, opening a web address Dan wrote or spoke or a listed website in the internal browser, and non-destructive navigation/scroll/read/click/type actions on a shared internal browser tab are reversible and need no confirmation.',
-        },
-      };
-      if (isStreaming) {
-        questions.complete_command = {
-          type: 'noul',
-          instructions: 'Does the latest stable transcript contain a new, complete command not already listed as executed?',
+          intent: {
+            type: 'choice',
+            instructions: 'Classify the requested intent.',
+            criteria: {
+              action: 'Dan asks Jarvis to perform an action.',
+              question: 'Dan asks Jarvis for information or an answer.',
+              other: 'No clear request is present.',
+            },
+          },
+          target: {
+            type: 'choice',
+            instructions: layout.targetInstructions,
+            criteria: layout.targetChoices,
+          },
+          ...(askWholeRequest ? {
+            whole_request: {
+              type: 'noul',
+              instructions: wholeRequestInstructions,
+            },
+          } : {}),
+          needs_confirmation: {
+            type: 'noul',
+            instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, opening, selecting or resuming an item its screen lists, opening a web address Dan wrote or spoke or a listed website in the internal browser, and non-destructive navigation/scroll/read/click/type actions on a shared internal browser tab are reversible and need no confirmation.',
+          },
         };
-        if (context?.final && context.executed!.length > 0) {
+        for (const partition of layout.partitions) {
+          questions[partition.key] = {
+            type: 'choice',
+            instructions: buildDecisionPartitionInstructions(partition, hasWindowsCommands),
+            criteria: partition.criteria,
+          };
+        }
+        if (isStreaming || includeVoiceCompleteCommand) {
+          questions.complete_command = {
+            type: 'noul',
+            instructions: 'Does the latest stable transcript contain a new, complete command not already listed as executed?',
+          };
+        }
+        if (isStreaming && context?.final && context.executed!.length > 0) {
           const contradictedActionChoices: Record<string, string> = {
             none: 'No listed executed action is explicitly contradicted.',
           };
@@ -462,50 +651,50 @@ export function createJevReflexClassifier(
             criteria: contradictedActionChoices,
           };
         }
-      }
-      const baseRequest: ReflexDecisionRequestShape = {
-        model,
-        state: {
-          text: text.trim(),
-          // Without this, Jev judged every voice turn as "not addressed" (L105).
-          situation: 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, so his requests—including brief acknowledgements or continuations—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.',
-          ...(isStreaming ? { already_executed: context!.executed!.slice(-8) } : {}),
-          ...(context?.windows ? { windows_surface: context.windows.surface, windows_tab_shared: context.windows.sharedTab } : {}),
-        },
-        questions,
+        return {
+          model,
+          state: {
+            text: stateText,
+            // Without this, Jev judged every voice turn as "not addressed" (L105).
+            situation: 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, so his requests—including brief acknowledgements or continuations—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.',
+            ...(isStreaming ? { already_executed: context!.executed!.slice(-8) } : {}),
+            ...(context?.windows ? { windows_surface: context.windows.surface, windows_tab_shared: context.windows.sharedTab } : {}),
+          },
+          questions,
+        };
       };
+
+      const placeholderLayout: DecisionTargetLayout = {
+        targetChoices: {
+          main_agent: 'Use the main Jarvis agent.',
+          ...buildDecisionTerminalCriteria(hasWindowsCommands),
+        },
+        targetInstructions: 'Choose one exact route.',
+        partitions: [],
+        domainByGroupChoice: {},
+      };
+      const effectiveInitialLayout = baseLayout ?? placeholderLayout;
+      const baseRequest = buildRequestForLayout(effectiveInitialLayout, text.trim(), false);
 
       const v2Context = context?.windowsV2;
       let v2Prepared: PreparedWindowsAppDecisionResult<ReflexDecisionRequestShape> | undefined;
       let activeRequest: ReflexDecisionRequestShape = baseRequest;
       let activeTargets: readonly ReflexTarget[] = targets;
-      let activeChoices: Record<string, string> = choices;
+      let activeChoices: Record<string, string> = effectiveInitialLayout.targetChoices;
+      let activePartitions: readonly DecisionTargetPartition[] = effectiveInitialLayout.partitions;
+      let activeDomainByGroupChoice: Readonly<Record<string, DecisionTargetDomain>> =
+        effectiveInitialLayout.domainByGroupChoice;
       let singleAttemptOnly = false;
       let expectCompleteCommand = isStreaming;
 
       if (v2Context) {
         const v2OwnerText = v2Context.rawText ?? text;
-        const v2BaseState: Record<string, unknown> = {
-          ...baseRequest.state,
-          text: v2OwnerText,
-        };
-        const v2CandidateBaseRequest: ReflexDecisionRequestShape =
-          v2Context.channel === 'voice' && !Object.hasOwn(baseRequest.questions, 'complete_command')
-            ? {
-              ...baseRequest,
-              state: v2BaseState,
-              questions: {
-                ...baseRequest.questions,
-                complete_command: {
-                  type: 'noul',
-                  instructions: 'Does the latest stable transcript contain a new, complete command not already listed as executed?',
-                },
-              },
-            }
-            : {
-              ...baseRequest,
-              state: v2BaseState,
-            };
+        const v2CandidateBaseRequest = buildRequestForLayout(
+          effectiveInitialLayout,
+          v2OwnerText,
+          v2Context.channel === 'voice',
+        );
+        let rebuiltV2Layout: DecisionTargetLayout | undefined;
 
         v2Prepared = prepareWindowsAppDecisionRequest(v2Context.request, v2CandidateBaseRequest, {
           text: v2OwnerText,
@@ -513,7 +702,21 @@ export function createJevReflexClassifier(
           ...(v2Context.voiceMode !== undefined ? { voiceMode: v2Context.voiceMode } : {}),
           turnId: v2Context.turnId,
           origin: v2Context.origin,
+          maxRequestBytes: Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES),
           baseTargets: targets,
+          // Deduplicate v1 control/show-data targets BEFORE partitioning on eligible v2 turns only so
+          // eligible turns collapse to flat when <= 255 or partition cleanly without phantom groups,
+          // while ineligible v1 turns keep their untouched `#2553` layout.
+          rebuildBaseRequestForTargets: (deduplicatedTargets) => {
+            const rebuilt = buildDecisionTargetLayout(
+              deduplicatedTargets as readonly ReflexTarget[],
+              hasWindowsCommands,
+              maxChoices,
+            );
+            if (!rebuilt) return null;
+            rebuiltV2Layout = rebuilt;
+            return buildRequestForLayout(rebuilt, v2OwnerText, v2Context.channel === 'voice');
+          },
         });
 
         if (v2Prepared.status === 'error') {
@@ -533,18 +736,37 @@ export function createJevReflexClassifier(
         if (v2Prepared.status === 'eligible') {
           activeRequest = v2Prepared.request;
           activeTargets = (v2Prepared.deduplicatedBaseTargets ?? targets) as readonly ReflexTarget[];
+          const chosenLayout = rebuiltV2Layout ?? effectiveInitialLayout;
           const strippedCriteria = record(record(activeRequest.questions.target)?.criteria);
           activeChoices = strippedCriteria
             ? Object.fromEntries(
               Object.entries(strippedCriteria).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
             )
-            : choices;
+            : chosenLayout.targetChoices;
+          activePartitions = chosenLayout.partitions.flatMap((partition) => {
+            const partCriteria = record(record(activeRequest.questions[partition.key])?.criteria);
+            if (!partCriteria) return [];
+            return [{
+              key: partition.key,
+              domain: partition.domain,
+              criteria: Object.fromEntries(
+                Object.entries(partCriteria).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+              ),
+            }];
+          });
+          activeDomainByGroupChoice = Object.fromEntries(
+            Object.entries(chosenLayout.domainByGroupChoice).filter(([groupKey]) => Object.hasOwn(activeChoices, groupKey)),
+          );
           singleAttemptOnly = true;
           expectCompleteCommand = isStreaming || v2Context.channel === 'voice';
         } else if (v2Prepared.status === 'degraded') {
           activeRequest = v2Prepared.request;
+          activePartitions = [];
+          activeDomainByGroupChoice = {};
           singleAttemptOnly = true;
           expectCompleteCommand = v2Context.channel === 'voice';
+        } else if (!baseLayout) {
+          return { failure: 'invalid_answer' };
         }
       }
 
@@ -683,18 +905,70 @@ export function createJevReflexClassifier(
         selectedContradiction = 'none';
       }
       const completeCommandScore = validProbability(completeCommand) ? completeCommand : undefined;
-      const terminalCommand: WindowsCommandNoExecReason | undefined =
+      let resolvedChoice: string | undefined = choice;
+      let resolvedConfidence = routeConfidence;
+      let terminalCommand: WindowsCommandNoExecReason | undefined =
         choice === windowsTerminalChoices.missing ? 'missing'
           : choice === windowsTerminalChoices.ambiguous ? 'ambiguous'
             : choice === windowsTerminalChoices.unsupported ? 'unsupported'
               : undefined;
-      const target = choice === 'main_agent' || terminalCommand !== undefined
+
+      if (activePartitions.length > 0) {
+        const partitionSelections: Array<{
+          readonly domain: DecisionTargetDomain;
+          readonly choice: string;
+          readonly confidence: number;
+        }> = [];
+        for (const partition of activePartitions) {
+          const partAnswer = answer(answers, partition.key, 'choice');
+          const partChoice = partAnswer?.choice;
+          const partConfidence = partAnswer?.confidence;
+          if (typeof partChoice !== 'string' || !Object.hasOwn(partition.criteria, partChoice) ||
+              !validProbability(partConfidence)) {
+            return { failure: 'invalid_answer' };
+          }
+          partitionSelections.push({ domain: partition.domain, choice: partChoice, confidence: partConfidence });
+        }
+        const selectedDomain = activeDomainByGroupChoice[choice];
+        if (selectedDomain) {
+          const isTerminal = (candidate: string): boolean =>
+            candidate === windowsTerminalChoices.missing ||
+            candidate === windowsTerminalChoices.ambiguous ||
+            candidate === windowsTerminalChoices.unsupported;
+          const inDomain = partitionSelections.filter((p) => p.domain === selectedDomain);
+          const concreteInDomain = inDomain.filter((p) => p.choice !== 'none' && !isTerminal(p.choice));
+          const otherConcrete = partitionSelections.some(
+            (p) => p.domain !== selectedDomain && p.choice !== 'none' && !isTerminal(p.choice) && p.confidence >= jevChoiceConfidenceThreshold,
+          );
+          const ambiguousInDomain = inDomain.some(
+            (p) => p.choice === windowsTerminalChoices.ambiguous && p.confidence >= jevChoiceConfidenceThreshold,
+          );
+          if (otherConcrete || ambiguousInDomain || concreteInDomain.length > 1) {
+            resolvedChoice = undefined;
+            terminalCommand = hasWindowsCommands ? 'ambiguous' : undefined;
+          } else if (concreteInDomain.length === 1) {
+            const picked = concreteInDomain[0]!;
+            resolvedChoice = picked.choice;
+            resolvedConfidence = Math.min(routeConfidence, picked.confidence);
+          } else {
+            resolvedChoice = undefined;
+            if (hasWindowsCommands) {
+              const terminalPriority: readonly WindowsCommandNoExecReason[] = ['ambiguous', 'unsupported', 'missing'];
+              terminalCommand = terminalPriority.find((reason) =>
+                inDomain.some((p) => p.choice === windowsTerminalChoices[reason]),
+              ) ?? 'missing';
+            }
+          }
+        }
+      }
+
+      const target = !resolvedChoice || resolvedChoice === 'main_agent' || terminalCommand !== undefined
         ? null
-        : activeTargets.find((item) => item.choice === choice) ?? null;
+        : activeTargets.find((item) => item.choice === resolvedChoice) ?? null;
       return {
         addressed: addressed >= reflexAddressedThreshold,
         intent,
-        confidence: Math.min(intentAnswer.confidence, routeConfidence),
+        confidence: Math.min(intentAnswer.confidence, resolvedConfidence),
         needsConfirmation: confirmation >= reflexConfirmationThreshold,
         ...(completeCommandScore === undefined ? {} : { completeCommand: completeCommandScore >= reflexCompleteCommandThreshold }),
         ...(validProbability(wholeRequest) ? {

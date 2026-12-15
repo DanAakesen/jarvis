@@ -3457,36 +3457,43 @@ describe('the real Windows Chat turn for a web destination', () => {
     const desktopOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'desktop' };
     const sharedOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'browser', tabId, grant };
 
-    // 1. Typed bare domain (`dr.dk`) + max 40 visible + 32 windows + 10 recent: single Decision call, within choice & byte caps.
-    nextAnswers = () => jsonResponse({
+    const partitionedAnswers = (
+      targetChoice: string,
+      selected: Readonly<Record<string, string>>,
+      wholeRequestScore = 0.98,
+    ) => jsonResponse({
       addressed: { type: 'noul', noul: 0.99 },
       intent: { type: 'choice', choice: 'action', confidence: 0.98 },
-      target: { type: 'choice', choice: 'open_web_url', confidence: 0.97 },
-      whole_request: { type: 'noul', noul: 0.98 },
+      target: { type: 'choice', choice: targetChoice, confidence: 0.97 },
+      target_windows: { type: 'choice', choice: selected.target_windows ?? 'none', confidence: 0.97 },
+      target_controls: { type: 'choice', choice: selected.target_controls ?? 'none', confidence: 0.97 },
+      target_app: { type: 'choice', choice: selected.target_app ?? 'none', confidence: 0.97 },
+      whole_request: { type: 'noul', noul: wholeRequestScore },
       needs_confirmation: { type: 'noul', noul: 0.01 },
     });
+
+    // 1. Typed bare domain (`dr.dk`) + max 40 visible + 32 windows + 10 recent: single partitioned Decision call, every Choice <= 255.
+    nextAnswers = () => partitionedAnswers('group_app', { target_app: 'open_web_url' });
     const bareRes = await windowsTurn.run(desktopOrigin, () =>
       runReflexTurn(makeRequest(), classifier, 'dr.dk', '99001', AbortSignal.timeout(5_000), { source: 'chat', budgetMs: windowsReflexBudgetMs }));
     expect(bareRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened dr.dk.' });
     expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://dr.dk/', url: 'https://dr.dk/' });
     const maxBody = sentBodies.at(-1)!;
-    const maxQuestions = maxBody.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
-    const offeredChoices = Object.keys(maxQuestions.target!.criteria!);
-    expect(offeredChoices.length).toBeGreaterThan(300);
-    expect(offeredChoices.length).toBeLessThanOrEqual(maxDecisionChoices);
+    const maxQuestions = maxBody.questions as Record<string, { type?: string; instructions?: string; criteria?: Record<string, string> }>;
+    const choiceQuestions = Object.values(maxQuestions).filter((q) => q.type === 'choice' && q.criteria);
+    for (const q of choiceQuestions) {
+      expect(Object.keys(q.criteria!).length).toBeLessThanOrEqual(maxDecisionChoices);
+    }
+    const partitionKeys = Object.keys(maxQuestions).filter((k) => k.startsWith('target_'));
+    const totalPartitionTargets = partitionKeys.reduce((sum, k) => sum + Object.keys(maxQuestions[k]!.criteria!).length, 0);
+    expect(totalPartitionTargets).toBeGreaterThan(300);
     expect(Buffer.byteLength(JSON.stringify(maxBody))).toBeLessThanOrEqual(maxDecisionRequestBytes);
     // Independent System One `whole_request` question reads only shared `state`, never references sibling `target` choices.
     expect(maxQuestions.whole_request?.instructions).not.toMatch(/listed choices|target criteria|target question|you chose/iu);
     expect(maxQuestions.whole_request?.instructions).toMatch(/missing, ambiguous, or unsupported/iu);
 
     // 2. Spoken domain (`open D R dot D K in a new tab`): opens explicit new unshared tab (`newTab: true`, no blind grant).
-    nextAnswers = () => jsonResponse({
-      addressed: { type: 'noul', noul: 0.99 },
-      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
-      target: { type: 'choice', choice: 'open_web_url_new_tab', confidence: 0.96 },
-      whole_request: { type: 'noul', noul: 0.97 },
-      needs_confirmation: { type: 'noul', noul: 0.01 },
-    });
+    nextAnswers = () => partitionedAnswers('group_app', { target_app: 'open_web_url_new_tab' }, 0.97);
     const spokenRes = await windowsTurn.run(desktopOrigin, () =>
       runReflexTurn(makeRequest(), classifier, 'open D R dot D K in a new tab', '99002', AbortSignal.timeout(5_000), { source: 'voice-final', budgetMs: windowsReflexBudgetMs }));
     expect(spokenRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened dr.dk in a new tab.' });
@@ -3494,13 +3501,7 @@ describe('the real Windows Chat turn for a web destination', () => {
 
     // 3. Uncertain whole_request score (0.5) on a Windows command resolves as terminal `ambiguous` (no PI fallback, 0 dispatches).
     const beforeUncertain = panelCalls.length;
-    nextAnswers = () => jsonResponse({
-      addressed: { type: 'noul', noul: 0.99 },
-      intent: { type: 'choice', choice: 'action', confidence: 0.97 },
-      target: { type: 'choice', choice: windowsTerminalChoices.missing, confidence: 0.95 },
-      whole_request: { type: 'noul', noul: 0.5 },
-      needs_confirmation: { type: 'noul', noul: 0.01 },
-    });
+    nextAnswers = () => partitionedAnswers(windowsTerminalChoices.missing, {}, 0.5);
     const uncertainRes = await windowsTurn.run(desktopOrigin, () =>
       runReflexTurn(makeRequest(), classifier, 'open the missing draft', '99003', AbortSignal.timeout(5_000), { source: 'chat', budgetMs: windowsReflexBudgetMs }));
     expect(uncertainRes).toMatchObject({
@@ -3512,26 +3513,14 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(panelCalls).toHaveLength(beforeUncertain);
 
     // 4. Confident separate analysis (`whole_request: 0.04`) and ordinary conversation (`main_agent`) return null so PI handles them.
-    nextAnswers = () => jsonResponse({
-      addressed: { type: 'noul', noul: 0.99 },
-      intent: { type: 'choice', choice: 'action', confidence: 0.97 },
-      target: { type: 'choice', choice: 'open_web_url', confidence: 0.96 },
-      whole_request: { type: 'noul', noul: 0.04 },
-      needs_confirmation: { type: 'noul', noul: 0.01 },
-    });
+    nextAnswers = () => partitionedAnswers('group_app', { target_app: 'open_web_url' }, 0.04);
     const analysisRes = await windowsTurn.run(desktopOrigin, () =>
       runReflexTurn(makeRequest(), classifier, 'open dr.dk and summarize the news', '99004', AbortSignal.timeout(5_000), { source: 'chat', budgetMs: windowsReflexBudgetMs }));
     expect(analysisRes).toBeNull();
     expect(panelCalls).toHaveLength(beforeUncertain);
 
     // 5. Real shared-page BrowserTaskResult: server-authored reply never echoes untrusted page text from result/observed.
-    nextAnswers = () => jsonResponse({
-      addressed: { type: 'noul', noul: 0.99 },
-      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
-      target: { type: 'choice', choice: 'browser_shared_page', confidence: 0.97 },
-      whole_request: { type: 'noul', noul: 0.98 },
-      needs_confirmation: { type: 'noul', noul: 0.01 },
-    });
+    nextAnswers = () => partitionedAnswers('group_app', { target_app: 'browser_shared_page' });
     const sharedRes = await windowsTurn.run(sharedOrigin, () =>
       runReflexTurn(makeRequest({ shared: true }), classifier, 'Click the button', '99005', AbortSignal.timeout(5_000), { source: 'chat', budgetMs: windowsReflexBudgetMs }));
     expect(sharedRes).toMatchObject({

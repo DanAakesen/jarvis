@@ -1372,8 +1372,18 @@ export interface ReflexDecisionRequestShape {
 }
 
 const baseWorkspaceV2OperationPattern = /"operation"\s*:\s*"(?:control|show-data)"/u;
+const basePartitionSentinelKeys = new Set<string>([
+  'none',
+  'windows_command_missing',
+  'windows_command_ambiguous',
+  'windows_command_unsupported',
+]);
+const basePartitionGroupKeyPattern = /^group_([a-z0-9_]+)$/u;
+const basePartitionGroupListPattern = /\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu;
 const baseTargetV2Addendum =
   ' Screen-control actions (controls, toggles, draft edits, save, layout) and guided data/note queries advertised in `windows_app` are outside this window, panel, navigation, and internal-browser target list; choose `main_agent` here for them instead of `windows_command_missing`, `windows_command_ambiguous`, or `windows_command_unsupported`.';
+const baseTargetV2NoneAddendum =
+  ' Screen-control actions (controls, toggles, draft edits, save, layout) and guided data/note queries advertised in `windows_app` are outside this window, panel, navigation, and internal-browser target list; choose `none` here for them instead of `windows_command_missing`, `windows_command_ambiguous`, or `windows_command_unsupported`.';
 const baseWindowsTerminalScopeAddenda: Readonly<Record<string, string>> = Object.freeze({
   windows_command_missing:
     ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `main_agent` instead).',
@@ -1382,10 +1392,54 @@ const baseWindowsTerminalScopeAddenda: Readonly<Record<string, string>> = Object
   windows_command_unsupported:
     ' Applies only to unsupported window, panel, navigation, and internal-browser commands; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `main_agent` instead).',
 });
+const baseWindowsTerminalNoneScopeAddenda: Readonly<Record<string, string>> = Object.freeze({
+  windows_command_missing:
+    ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `none` instead).',
+  windows_command_ambiguous:
+    ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `none` instead).',
+  windows_command_unsupported:
+    ' Applies only to unsupported window, panel, navigation, and internal-browser commands; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `none` instead).',
+});
 const baseWholeRequestV2Addendum =
   ' When `text` is a single Windows screen-control or guided data/note command covered by `windows_app` with no second action or extra request left over, answer yes; answer no if any second action, follow-up question, or extra request remains.';
 const baseNeedsConfirmationV2Addendum =
   ' Reversible Windows v2 controls (activate, toggle enable/disable, staged draft/layout edits), read-only `show-data` queries, and explicit user-requested Save actions on a visible draft/layout need no extra confirmation; still answer yes for any destructive, irreversible, external, credential/permission, spending, or unrequested save action.';
+
+function formatChoiceKeyList(keys: readonly string[]): string {
+  if (keys.length === 0) return '';
+  if (keys.length === 1) return keys[0]!;
+  if (keys.length === 2) return `${keys[0]} or ${keys[1]}`;
+  return `${keys.slice(0, -1).join(', ')}, or ${keys[keys.length - 1]}`;
+}
+
+function hasSurvivingPartitionQuestion(
+  questions: Readonly<Record<string, unknown>>,
+  domain: string,
+): boolean {
+  const exactKey = `target_${domain}`;
+  const numberedPrefix = `${exactKey}_`;
+  for (const [key, value] of Object.entries(questions)) {
+    if (!isPlainRecord(value) || value.type !== 'choice' || !isPlainRecord(value.criteria)) {
+      continue;
+    }
+    if (key === exactKey) return true;
+    if (key.startsWith(numberedPrefix) && /^\d+$/u.test(key.slice(numberedPrefix.length))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function rewritePrunedGroupInstructions(
+  instructions: string,
+  survivingGroups: readonly string[],
+): string {
+  if (survivingGroups.length === 0) {
+    return instructions.replace(/\s*\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu, '');
+  }
+  const replacement = `(${formatChoiceKeyList(survivingGroups)})`;
+  return instructions.replace(basePartitionGroupListPattern, replacement);
+}
 
 function alignBaseQuestionsForV2(
   baseQuestions: Readonly<Record<string, unknown>>,
@@ -1398,6 +1452,13 @@ function alignBaseQuestionsForV2(
     if (!isPlainRecord(baseQuestion) || baseQuestion.type !== 'choice' || !isPlainRecord(baseQuestion.criteria)) {
       continue;
     }
+    const usesNoneSentinel =
+      Object.hasOwn(baseQuestion.criteria, 'none') && !Object.hasOwn(baseQuestion.criteria, 'main_agent');
+    const terminalAddenda = usesNoneSentinel
+      ? baseWindowsTerminalNoneScopeAddenda
+      : baseWindowsTerminalScopeAddenda;
+    const targetAddendum = usesNoneSentinel ? baseTargetV2NoneAddendum : baseTargetV2Addendum;
+
     const filteredCriteria: Record<string, unknown> = {};
     let criteriaChanged = false;
     let strippedV2ControlOrData = false;
@@ -1412,7 +1473,7 @@ function alignBaseQuestionsForV2(
         strippedV2ControlOrData = true;
         continue;
       }
-      const terminalAddendum = baseWindowsTerminalScopeAddenda[choiceKey];
+      const terminalAddendum = terminalAddenda[choiceKey];
       if (terminalAddendum && typeof description === 'string') {
         hasWindowsTerminalChoice = true;
         if (!description.includes(terminalAddendum)) {
@@ -1424,9 +1485,12 @@ function alignBaseQuestionsForV2(
       filteredCriteria[choiceKey] = description;
     }
 
-    const remainingCount = Object.keys(filteredCriteria).length;
-    if (questionKey !== 'target' && strippedV2ControlOrData && remainingCount === 0) {
-      // Omit a factored base Choice question that only held v1 control/show-data entries now owned by v2.
+    const remainingKeys = Object.keys(filteredCriteria);
+    const remainingCount = remainingKeys.length;
+    const concreteRemainingCount = remainingKeys.filter((key) => !basePartitionSentinelKeys.has(key)).length;
+    if (questionKey !== 'target' && strippedV2ControlOrData && concreteRemainingCount === 0) {
+      // Omit a partitioned/factored base Choice question that only held v1 control/show-data entries
+      // (plus any partition sentinels such as `none` and `windows_command_*`) now owned by v2.
       delete nextQuestions[questionKey];
       changed = true;
       continue;
@@ -1441,8 +1505,8 @@ function alignBaseQuestionsForV2(
     const shouldScopeInstructions =
       questionKey === 'target' || strippedV2ControlOrData || hasWindowsTerminalChoice;
     const existingInstructions = typeof baseQuestion.instructions === 'string' ? baseQuestion.instructions : '';
-    const updatedInstructions = shouldScopeInstructions && !existingInstructions.includes(baseTargetV2Addendum)
-      ? `${existingInstructions}${baseTargetV2Addendum}`
+    const updatedInstructions = shouldScopeInstructions && !existingInstructions.includes(targetAddendum)
+      ? `${existingInstructions}${targetAddendum}`
       : existingInstructions;
 
     if (criteriaChanged || updatedInstructions !== existingInstructions) {
@@ -1450,6 +1514,40 @@ function alignBaseQuestionsForV2(
         ...baseQuestion,
         ...(updatedInstructions ? { instructions: updatedInstructions } : {}),
         criteria: filteredCriteria,
+      };
+      changed = true;
+    }
+  }
+
+  // Prune any phantom `group_<domain>` choice from `questions.target` whose partition questions
+  // were all emptied and removed by v2 deduplication (e.g. `group_controls` after stripping v1 controls).
+  const targetQuestion = nextQuestions.target;
+  if (isPlainRecord(targetQuestion) && targetQuestion.type === 'choice' && isPlainRecord(targetQuestion.criteria)) {
+    const survivingGroups: string[] = [];
+    const prunedGroups: string[] = [];
+    const nextTargetCriteria: Record<string, unknown> = {};
+    for (const [choiceKey, description] of Object.entries(targetQuestion.criteria)) {
+      const groupMatch = basePartitionGroupKeyPattern.exec(choiceKey);
+      if (groupMatch) {
+        const domain = groupMatch[1]!;
+        if (hasSurvivingPartitionQuestion(nextQuestions, domain)) {
+          survivingGroups.push(choiceKey);
+          nextTargetCriteria[choiceKey] = description;
+        } else {
+          prunedGroups.push(choiceKey);
+        }
+        continue;
+      }
+      nextTargetCriteria[choiceKey] = description;
+    }
+    if (prunedGroups.length > 0) {
+      const targetInstructions = typeof targetQuestion.instructions === 'string'
+        ? rewritePrunedGroupInstructions(targetQuestion.instructions, survivingGroups)
+        : undefined;
+      nextQuestions.target = {
+        ...targetQuestion,
+        ...(targetInstructions !== undefined ? { instructions: targetInstructions } : {}),
+        criteria: nextTargetCriteria,
       };
       changed = true;
     }

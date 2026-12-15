@@ -3599,5 +3599,122 @@ describe('windows-app-decision restored 37ee4e2e9 coverage & post-lookup show-da
       }).ok,
     ).toBe(false);
   });
+
+  it('prunes sentinel-only #2553 target_controls chunks, removes phantom group_controls from target criteria/instructions, and scopes partition terminals with none instead of main_agent', () => {
+    const snapshot = makeSnapshot();
+    const aug = buildWindowsAppDecisionAugmentation({
+      text: 'Enable Focus mode',
+      snapshot,
+    });
+    expect(aug.eligible).toBe(true);
+    if (!aug.eligible) return;
+
+    const terminalCriteria = {
+      windows_command_missing: 'Missing window or control.',
+      windows_command_ambiguous: 'Ambiguous window or control.',
+      windows_command_unsupported: 'Unsupported window or control.',
+    };
+    const partitionedBaseRequest = {
+      model: 'jev-test',
+      state: { text: 'Enable Focus mode', situation: 'Direct message.' },
+      questions: {
+        addressed: { type: 'noul', instructions: 'Is this addressed to Jarvis?' },
+        intent: { type: 'choice', instructions: 'Classify intent.', criteria: { action: 'Action', question: 'Question', other: 'Other' } },
+        target: {
+          type: 'choice',
+          instructions:
+            'For a Windows app or internal browser command, choose the matching command group (group_windows, group_controls, group_app, or group_tools), or choose windows_command_missing.',
+          criteria: {
+            main_agent: 'Use the main Jarvis agent.',
+            ...terminalCriteria,
+            group_windows: 'Window management command.',
+            group_controls: 'Jarvis screen control command.',
+            group_app: 'App navigation or browser command.',
+            group_tools: 'Other safe tool action.',
+          },
+        },
+        target_windows: {
+          type: 'choice',
+          instructions: 'Choose one window target or none.',
+          criteria: {
+            none: 'No target in this group matches.',
+            ...terminalCriteria,
+            workspace_focus_1: 'Focus window with arguments {"operation":"focus","viewId":"win-1"}',
+          },
+        },
+        target_controls_1: {
+          type: 'choice',
+          instructions: 'Choose one screen control target or none.',
+          criteria: {
+            none: 'No target in this group matches.',
+            ...terminalCriteria,
+            workspace_ctrl_1: 'Enable control with arguments {"operation":"control","ref":"toggle_focus","action":"enable"}',
+          },
+        },
+        target_controls_2: {
+          type: 'choice',
+          instructions: 'Choose one screen control target or none.',
+          criteria: {
+            none: 'No target in this group matches.',
+            ...terminalCriteria,
+            workspace_ctrl_2: 'Activate back with arguments {"operation":"control","ref":"btn_back","action":"activate"}',
+          },
+        },
+        target_app: {
+          type: 'choice',
+          instructions: 'Choose one app or browser target or none.',
+          criteria: {
+            none: 'No target in this group matches.',
+            ...terminalCriteria,
+            workspace_show_steps: 'Show steps with arguments {"operation":"show-data","topic":"steps"}',
+            open_web_url: 'Open https://example.org/docs with arguments {"url":"https://example.org/docs"}',
+          },
+        },
+        target_tools: {
+          type: 'choice',
+          instructions: 'Choose one safe tool target or none.',
+          criteria: {
+            none: 'No target in this group matches.',
+            ...terminalCriteria,
+            safe_extra_1: 'Run safe tool with arguments {"id":1}',
+          },
+        },
+        whole_request: { type: 'noul', instructions: 'Is this one standalone command?' },
+        needs_confirmation: { type: 'noul', instructions: 'Does this need confirmation?' },
+      },
+    };
+
+    const merged = augmentDecisionRequest(partitionedBaseRequest, aug);
+
+    // Emptied sentinel-only control chunks are deleted completely (no zombie chunks).
+    expect(Object.hasOwn(merged.questions, 'target_controls_1')).toBe(false);
+    expect(Object.hasOwn(merged.questions, 'target_controls_2')).toBe(false);
+
+    // Phantom group_controls is pruned from target criteria AND target instructions.
+    const targetQ = merged.questions.target as { instructions: string; criteria: Record<string, string> };
+    expect(Object.hasOwn(targetQ.criteria, 'group_controls')).toBe(false);
+    expect(Object.hasOwn(targetQ.criteria, 'group_windows')).toBe(true);
+    expect(Object.hasOwn(targetQ.criteria, 'group_app')).toBe(true);
+    expect(Object.hasOwn(targetQ.criteria, 'group_tools')).toBe(true);
+    expect(targetQ.instructions).not.toContain('group_controls');
+    expect(targetQ.instructions).toContain('(group_windows, group_app, or group_tools)');
+    expect(targetQ.instructions).toContain('choose `main_agent`');
+    expect(targetQ.criteria.windows_command_missing).toContain('choose `main_agent`');
+
+    // Surviving partition chunks keep non-v2 choices, strip v1 show-data, and scope terminals to `none` (never `main_agent`).
+    const appQ = merged.questions.target_app as { instructions: string; criteria: Record<string, string> };
+    expect(Object.hasOwn(appQ.criteria, 'workspace_show_steps')).toBe(false);
+    expect(Object.hasOwn(appQ.criteria, 'open_web_url')).toBe(true);
+    for (const partKey of ['target_windows', 'target_app', 'target_tools'] as const) {
+      const partQ = merged.questions[partKey] as { instructions: string; criteria: Record<string, string> };
+      expect(Object.keys(partQ.criteria).length).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
+      expect(partQ.instructions).toContain('choose `none`');
+      expect(partQ.instructions).not.toContain('choose `main_agent`');
+      for (const termKey of ['windows_command_missing', 'windows_command_ambiguous', 'windows_command_unsupported'] as const) {
+        expect(partQ.criteria[termKey]).toContain('choose `none`');
+        expect(partQ.criteria[termKey]).not.toContain('choose `main_agent`');
+      }
+    }
+  });
 });
 

@@ -113,7 +113,9 @@ export interface WindowsAppDecisionRequestMetrics {
   readonly deduplicatedV1ControlTargets: number;
 }
 
-export interface WindowsAppDecisionPreparationOptions {
+export interface WindowsAppDecisionPreparationOptions<
+  TRequest extends ReflexDecisionRequestShape = ReflexDecisionRequestShape,
+> {
   readonly text: string;
   readonly channel?: WindowsAppDecisionChannel;
   /** Required when `channel === 'voice'`; must be omitted for `channel === 'chat'`. */
@@ -137,6 +139,16 @@ export interface WindowsAppDecisionPreparationOptions {
    * stays aligned with merged criteria while preserving PC, navigation/window, and browser targets.
    */
   readonly baseTargets?: readonly WindowsAppBaseReflexTarget[];
+  /**
+   * Optional callback invoked ONLY after v2 eligibility is confirmed and duplicate v1 control/show-data
+   * targets have been stripped from `baseTargets`. Lets callers such as `core/reflex.ts` deduplicate
+   * before target partitioning so eligible v2 turns stay flat when <= 255 or partition cleanly with no
+   * phantom groups, while ineligible v1 turns keep their full untouched base layout.
+   * Return `null` when even deduplicated targets exceed provider choice/partition limits.
+   */
+  readonly rebuildBaseRequestForTargets?: (
+    deduplicatedTargets: readonly WindowsAppBaseReflexTarget[],
+  ) => TRequest | null;
 }
 
 export type WindowsAppDecisionIneligibleReason =
@@ -615,6 +627,54 @@ export function stripDuplicateV1ControlTargets<TTarget extends WindowsAppBaseRef
   });
 }
 
+const BASE_PARTITION_SENTINEL_KEYS = new Set<string>([
+  'none',
+  'windows_command_missing',
+  'windows_command_ambiguous',
+  'windows_command_unsupported',
+]);
+const BASE_NON_TARGET_CHOICE_KEYS = new Set<string>([
+  'main_agent',
+  ...BASE_PARTITION_SENTINEL_KEYS,
+]);
+const BASE_PARTITION_GROUP_KEY_PATTERN = /^group_([a-z0-9_]+)$/u;
+const BASE_PARTITION_GROUP_LIST_PATTERN = /\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu;
+
+function formatAdapterGroupList(keys: readonly string[]): string {
+  if (keys.length === 0) return '';
+  if (keys.length === 1) return keys[0]!;
+  if (keys.length === 2) return `${keys[0]} or ${keys[1]}`;
+  return `${keys.slice(0, -1).join(', ')}, or ${keys[keys.length - 1]}`;
+}
+
+function hasSurvivingBasePartition(
+  questions: Readonly<Record<string, unknown>>,
+  domain: string,
+): boolean {
+  const exactKey = `target_${domain}`;
+  const numberedPrefix = `${exactKey}_`;
+  for (const [key, value] of Object.entries(questions)) {
+    if (!isPlainRecord(value) || value.type !== 'choice' || !isPlainRecord(value.criteria)) {
+      continue;
+    }
+    if (key === exactKey) return true;
+    if (key.startsWith(numberedPrefix) && /^\d+$/u.test(key.slice(numberedPrefix.length))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function rewriteAdapterPrunedGroupInstructions(
+  instructions: string,
+  survivingGroups: readonly string[],
+): string {
+  if (survivingGroups.length === 0) {
+    return instructions.replace(/\s*\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu, '');
+  }
+  return instructions.replace(BASE_PARTITION_GROUP_LIST_PATTERN, `(${formatAdapterGroupList(survivingGroups)})`);
+}
+
 function collectBaseChoiceKeys(
   questions: Readonly<Record<string, unknown>>,
   baseQuestionKeys: ReadonlySet<string>,
@@ -626,6 +686,9 @@ function collectBaseChoiceKeys(
       continue;
     }
     for (const choiceKey of Object.keys(question.criteria)) {
+      if (BASE_NON_TARGET_CHOICE_KEYS.has(choiceKey) || BASE_PARTITION_GROUP_KEY_PATTERN.test(choiceKey)) {
+        continue;
+      }
       keys.add(choiceKey);
     }
   }
@@ -655,13 +718,47 @@ function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionReq
     }
     if (!questionChanged) continue;
     changed = true;
-    if (questionKey !== 'target' && Object.keys(filteredCriteria).length === 0) {
+    const concreteRemainingCount = Object.keys(filteredCriteria).filter(
+      (key) => !BASE_PARTITION_SENTINEL_KEYS.has(key),
+    ).length;
+    if (questionKey !== 'target' && concreteRemainingCount === 0) {
       delete nextQuestions[questionKey];
     } else {
       nextQuestions[questionKey] = {
         ...question,
         criteria: filteredCriteria,
       };
+    }
+  }
+  const targetQuestion = nextQuestions.target;
+  if (isPlainRecord(targetQuestion) && targetQuestion.type === 'choice' && isPlainRecord(targetQuestion.criteria)) {
+    const survivingGroups: string[] = [];
+    const prunedGroups: string[] = [];
+    const nextTargetCriteria: Record<string, unknown> = {};
+    for (const [choiceKey, description] of Object.entries(targetQuestion.criteria)) {
+      const groupMatch = BASE_PARTITION_GROUP_KEY_PATTERN.exec(choiceKey);
+      if (groupMatch) {
+        const domain = groupMatch[1]!;
+        if (hasSurvivingBasePartition(nextQuestions, domain)) {
+          survivingGroups.push(choiceKey);
+          nextTargetCriteria[choiceKey] = description;
+        } else {
+          prunedGroups.push(choiceKey);
+        }
+        continue;
+      }
+      nextTargetCriteria[choiceKey] = description;
+    }
+    if (prunedGroups.length > 0) {
+      const targetInstructions = typeof targetQuestion.instructions === 'string'
+        ? rewriteAdapterPrunedGroupInstructions(targetQuestion.instructions, survivingGroups)
+        : undefined;
+      nextQuestions.target = {
+        ...targetQuestion,
+        ...(targetInstructions !== undefined ? { instructions: targetInstructions } : {}),
+        criteria: nextTargetCriteria,
+      };
+      changed = true;
     }
   }
   if (!changed) return baseRequest;
@@ -671,7 +768,7 @@ function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionReq
   };
 }
 
-function countBaseTargetChoiceOptions(
+function countConcreteBaseTargetChoiceOptions(
   questions: Readonly<Record<string, unknown>>,
   baseQuestionKeys?: ReadonlySet<string>,
 ): number {
@@ -680,7 +777,12 @@ function countBaseTargetChoiceOptions(
     if (key === 'intent') continue;
     if (baseQuestionKeys && !baseQuestionKeys.has(key)) continue;
     if (isPlainRecord(question) && question.type === 'choice' && isPlainRecord(question.criteria)) {
-      count += Object.keys(question.criteria).length;
+      for (const choiceKey of Object.keys(question.criteria)) {
+        if (BASE_NON_TARGET_CHOICE_KEYS.has(choiceKey) || BASE_PARTITION_GROUP_KEY_PATTERN.test(choiceKey)) {
+          continue;
+        }
+        count += 1;
+      }
     }
   }
   return count;
@@ -1323,7 +1425,7 @@ function isDegradableBrokerCode(code: WindowsV2ErrorCode): boolean {
 export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecisionRequestShape>(
   request: FastifyRequest,
   baseRequest: TRequest,
-  options: WindowsAppDecisionPreparationOptions,
+  options: WindowsAppDecisionPreparationOptions<TRequest>,
 ): PreparedWindowsAppDecisionResult<TRequest> {
   const baseMetrics = measureDecisionRequest(baseRequest);
   const maxRequestBytes = options.maxRequestBytes ?? DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES;
@@ -1580,9 +1682,11 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     }
   }
 
-  const baseQuestionKeys = new Set(Object.keys(baseRequest.questions));
-  const baseChoiceKeysBefore = collectBaseChoiceKeys(baseRequest.questions, baseQuestionKeys);
-  const baseTargetChoicesBefore = countBaseTargetChoiceOptions(baseRequest.questions, baseQuestionKeys);
+  const initialBaseQuestionKeys = new Set(Object.keys(baseRequest.questions));
+  const initialConcreteChoicesBefore = countConcreteBaseTargetChoiceOptions(
+    baseRequest.questions,
+    initialBaseQuestionKeys,
+  );
 
   let deduplicatedBaseTargets: readonly WindowsAppBaseReflexTarget[] | undefined;
   let deduplicatedCount = 0;
@@ -1591,8 +1695,30 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     const stripped = stripDuplicateV1ControlTargets(options.baseTargets, bound.value.controlContext);
     deduplicatedBaseTargets = stripped.targets;
     deduplicatedCount = stripped.removedCount;
-    effectiveBaseRequest = removeChoicesFromBaseDecisionRequest(baseRequest, stripped.removedChoices);
+    if (options.rebuildBaseRequestForTargets) {
+      const rebuilt = options.rebuildBaseRequestForTargets(deduplicatedBaseTargets);
+      if (!rebuilt) {
+        return {
+          status: 'error',
+          error: makeTerminalError(
+            'failed',
+            'decision_choice_limit_exceeded',
+            'The combined Windows screen Decision request exceeded the provider choice limit, so nothing was changed.',
+          ),
+          metrics: baseMetrics,
+        };
+      }
+      effectiveBaseRequest = rebuilt;
+    } else {
+      effectiveBaseRequest = removeChoicesFromBaseDecisionRequest(baseRequest, stripped.removedChoices);
+    }
   }
+
+  const effectiveBaseQuestionKeys = new Set(Object.keys(effectiveBaseRequest.questions));
+  const effectiveBaseChoiceKeysBefore = collectBaseChoiceKeys(
+    effectiveBaseRequest.questions,
+    effectiveBaseQuestionKeys,
+  );
 
   let mergedRequest: TRequest;
   try {
@@ -1612,11 +1738,11 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     };
   }
 
-  // Align deduplicatedBaseTargets with any additional base choices stripped by augmentDecisionRequest.
-  if (deduplicatedBaseTargets !== undefined && baseChoiceKeysBefore.size > 0) {
-    const mergedBaseChoiceKeys = collectBaseChoiceKeys(mergedRequest.questions, baseQuestionKeys);
+  // Align deduplicatedBaseTargets with any additional concrete base choices stripped by augmentDecisionRequest.
+  if (deduplicatedBaseTargets !== undefined && effectiveBaseChoiceKeysBefore.size > 0) {
+    const mergedBaseChoiceKeys = collectBaseChoiceKeys(mergedRequest.questions, effectiveBaseQuestionKeys);
     const removedByMerge = new Set<string>();
-    for (const choiceKey of baseChoiceKeysBefore) {
+    for (const choiceKey of effectiveBaseChoiceKeysBefore) {
       if (!mergedBaseChoiceKeys.has(choiceKey)) {
         removedByMerge.add(choiceKey);
       }
@@ -1629,8 +1755,13 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     }
   }
 
-  const mergedTargetChoicesAfter = countBaseTargetChoiceOptions(mergedRequest.questions, baseQuestionKeys);
-  const totalDeduplicated = Math.max(deduplicatedCount, Math.max(0, baseTargetChoicesBefore - mergedTargetChoicesAfter));
+  const mergedConcreteChoicesAfter = countConcreteBaseTargetChoiceOptions(
+    mergedRequest.questions,
+    effectiveBaseQuestionKeys,
+  );
+  const totalDeduplicated = options.baseTargets !== undefined
+    ? deduplicatedCount
+    : Math.max(0, initialConcreteChoicesBefore - mergedConcreteChoicesAfter);
 
   const metrics = measureDecisionRequest(mergedRequest, baseMetrics.baseBytes, totalDeduplicated);
   if (metrics.augmentedBytes > maxRequestBytes) {
@@ -2399,7 +2530,7 @@ export async function runWindowsAppDecisionTurn<TRequest extends ReflexDecisionR
   baseRequest: TRequest,
   sendDecisionRequest: DecisionRequestSender<TRequest>,
   signal: AbortSignal,
-  options: WindowsAppDecisionPreparationOptions & WindowsAppDecisionExecuteOptions,
+  options: WindowsAppDecisionPreparationOptions<TRequest> & WindowsAppDecisionExecuteOptions,
 ): Promise<RunWindowsAppDecisionTurnResult<TRequest>> {
   const baseMetrics = measureDecisionRequest(baseRequest);
   if (signal.aborted) {

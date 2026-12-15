@@ -7369,5 +7369,502 @@ describe('windows-app-decision-adapter', () => {
         expect(truncatedHealthRes.outcome.dispatchState).toBe('not_sent');
       }
     });
+
+    it('handles both flat and #2553-partitioned merged payloads with active v2 + large request (dedup before partitioning, partitioned extra targets, genuine v1 fallback, ambiguity, unlisted controls, late window/browser, valid v2 selection, <=255 with sentinels, shared byte budget, 1 Decision, <=1 action)', async () => {
+      const busyV2Targets: WorkspaceControlTargetEntry[] = Array.from({ length: 40 }, (_, i) => ({
+        ref: `vis_${String(i + 1).padStart(2, '0')}`,
+        label: `Visible Control ${String(i + 1).padStart(2, '0')}`,
+        actions: ['activate', 'enable', 'disable'],
+        checked: false,
+      }));
+      const busyV1Targets: WorkspaceControlTargetEntry[] = Array.from({ length: 40 }, (_, i) => ({
+        ref: `vis_${String(i + 1).padStart(2, '0')}`,
+        label: `Visible Control ${String(i + 1).padStart(2, '0')}`,
+        actions: ['open', 'select', 'resume'],
+      }));
+      const busyRecent: WorkspaceControlTargetEntry[] = Array.from({ length: 10 }, (_, i) => ({
+        ref: `rec_${String(i + 1).padStart(2, '0')}`,
+        label: `Recent Item ${String(i + 1).padStart(2, '0')}`,
+        actions: ['open', 'select', 'resume'],
+      }));
+      const busyWindows: WorkspaceSnapshot['windows'] = Array.from({ length: 32 }, (_, i) => ({
+        viewId: `win-${String(i + 1).padStart(2, '0')}`,
+        title: `Busy Window ${i + 1}`,
+        state: i % 3 === 0 ? 'minimised' : 'open',
+        front: i === 0,
+      }));
+      const richV2Snapshot: WorkspaceSnapshot = {
+        contextPanelOpen: true,
+        view: { page: 'notes' },
+        device: { kind: 'desktop' },
+        windows: busyWindows,
+        controlContext: {
+          version: 2,
+          revision: 'rev-part-2553',
+          surface: 'notes',
+          targets: busyV2Targets,
+          recent: busyRecent,
+          showData: [...fullShowDataCapabilities],
+        },
+      };
+      // Genuine v1 client snapshot (no `version: 2`) on the exact same busy screen.
+      const legacyV1Snapshot: WorkspaceSnapshot = {
+        contextPanelOpen: true,
+        view: { page: 'notes' },
+        device: { kind: 'desktop' },
+        windows: busyWindows,
+        controlContext: {
+          revision: 'rev-v1-2553',
+          surface: 'notes',
+          targets: busyV1Targets,
+          recent: busyRecent,
+        },
+      };
+      expect(isWorkspaceSnapshot(richV2Snapshot)).toBe(true);
+      expect(isWorkspaceSnapshot(legacyV1Snapshot)).toBe(true);
+
+      const assertAllChoiceQuestionsWithin255 = (body: ReflexDecisionRequestShape, label: string): void => {
+        for (const [qKey, qVal] of Object.entries(body.questions)) {
+          if (typeof qVal === 'object' && qVal !== null && (qVal as { type?: unknown }).type === 'choice') {
+            const criteria = (qVal as { criteria: Record<string, string> }).criteria;
+            expect(Object.keys(criteria).length, `${label}:${qKey}`).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
+          }
+        }
+      };
+
+      const makePartitionedTurnSetup = (
+        snapshot: WorkspaceSnapshot,
+        extraToolCount: number,
+      ) => {
+        const harness = createTestHarness({ snapshot });
+        const browserCalls: Array<Record<string, unknown>> = [];
+        const extraToolCalls: Array<{ readonly name: string; readonly args: Record<string, unknown> }> = [];
+
+        const extraTools: RegisteredTool[] = Array.from({ length: extraToolCount }, (_, i) => {
+          const name = `safe_extra_tool_${String(i + 1).padStart(3, '0')}`;
+          return {
+            name,
+            moduleId: 'extra',
+            description: `Run safe extra tool ${i + 1}`,
+            inputSchema: { type: 'object', properties: {} },
+            reflexSafe: true,
+            execute: async (args) => {
+              const record = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
+              extraToolCalls.push({ name, args: record });
+              return { ok: true, id: i + 1 };
+            },
+          };
+        });
+        const browserTool: RegisteredTool = {
+          name: 'browser_do',
+          moduleId: 'browser',
+          description: 'Control shared browser tab or open website',
+          inputSchema: { type: 'object', properties: { goal: { type: 'string' }, url: { type: 'string' } } },
+          reflexSafe: true,
+          execute: async (args) => {
+            const record = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
+            browserCalls.push(record);
+            return { status: 'completed', navigated: true, url: record.url };
+          },
+        };
+        const registeredTools: readonly RegisteredTool[] = [
+          { ...workspaceCommandTool, moduleId: 'core' },
+          browserTool,
+          ...extraTools,
+        ];
+        const toolMap = new Map<string, RegisteredTool>(registeredTools.map((t) => [t.name, t]));
+        const fullRequest = Object.assign(Object.create(Object.getPrototypeOf(harness.request)), harness.request, {
+          routeOptions: { url: '/chat' },
+          compileValidationSchema: () => () => true,
+          log: {
+            info: vi.fn(),
+            warn: vi.fn(),
+            error: vi.fn(),
+            debug: vi.fn(),
+            trace: vi.fn(),
+            fatal: vi.fn(),
+          },
+          server: Object.assign(Object.create(Object.getPrototypeOf(harness.request.server)), harness.request.server, {
+            jarvisTools: {
+              list: () => registeredTools,
+              get: (name: string) => toolMap.get(name),
+            },
+            jarvisActivityHub: { publish: vi.fn() },
+            systemHealthDiagnostics: { record: vi.fn() },
+          }),
+        }) as FastifyRequest;
+
+        return { harness, fullRequest, browserCalls, extraToolCalls };
+      };
+
+      // 1. Flat merged payload after dedup-before-partitioning:
+      //    Raw #2553 base targets exceed 300 (would partition on v1), but stripping 150 v1 controls
+      //    for eligible v2 drops surviving targets <= 255 -> single FLAT `questions.target` with ZERO partitions/groups.
+      {
+        const { harness, fullRequest, browserCalls, extraToolCalls } = makePartitionedTurnSetup(richV2Snapshot, 0);
+        let decisionCalls = 0;
+        let capturedBody: ReflexDecisionRequestShape | undefined;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            decisionCalls += 1;
+            capturedBody = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(capturedBody, {
+                whole_request: noul(0.99),
+                target: choice('main_agent', 0.98),
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('enable', 0.99),
+                win_app_control_target: choice('t_0', 0.99),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(fullRequest, classifier, 'Enable Visible Control 01', 'part-flat-1', new AbortController().signal, {
+            source: 'chat',
+            budgetMs: 5_000,
+            turnId: 'turn-part-flat-1',
+          }),
+        );
+        expect(decisionCalls).toBe(1);
+        expect(capturedBody).toBeDefined();
+        assertAllChoiceQuestionsWithin255(capturedBody!, 'flat-after-dedup');
+        expect(Buffer.byteLength(JSON.stringify(capturedBody!), 'utf8')).toBeLessThanOrEqual(
+          DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
+        );
+        // Collapsed cleanly to flat `target` (zero `target_*` partition questions, zero `group_*` choices).
+        expect(Object.keys(capturedBody!.questions).filter((k) => k.startsWith('target_'))).toEqual([]);
+        const flatTargetCriteria = (capturedBody!.questions.target as { criteria: Record<string, string> }).criteria;
+        expect(Object.keys(flatTargetCriteria).filter((k) => k.startsWith('group_'))).toEqual([]);
+        expect(res?.terminalStatus).toBe('completed');
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(harness.sentCommands[0]).toMatchObject({ operation: 'control', ref: 'vis_01', action: 'enable' });
+        expect(browserCalls).toHaveLength(0);
+        expect(extraToolCalls).toHaveLength(0);
+      }
+
+      // 2. Partitioned merged payload with active v2 + large #2553 request + 270 partitioned extra targets
+      //    (forces `target_windows`, `target_app`, `target_tools_1`, `target_tools_2` with NO `group_controls` or `target_controls`).
+      const runPartitionedV2Case = async (
+        label: string,
+        prompt: string,
+        turnId: string,
+        buildOverrides: (body: ReflexDecisionRequestShape) => Record<string, unknown>,
+      ) => {
+        const setup = makePartitionedTurnSetup(richV2Snapshot, 270);
+        let decisionCalls = 0;
+        let capturedBody: ReflexDecisionRequestShape | undefined;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            decisionCalls += 1;
+            capturedBody = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(capturedBody, buildOverrides(capturedBody))),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(setup.harness.origin, () =>
+          runReflexTurn(setup.fullRequest, classifier, prompt, `msg-${turnId}`, new AbortController().signal, {
+            source: 'chat',
+            budgetMs: 5_000,
+            turnId,
+          }),
+        );
+        expect(decisionCalls, label).toBe(1);
+        expect(capturedBody, label).toBeDefined();
+        assertAllChoiceQuestionsWithin255(capturedBody!, label);
+        expect(Buffer.byteLength(JSON.stringify(capturedBody!), 'utf8'), `${label}:bytes`).toBeLessThanOrEqual(
+          DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
+        );
+
+        // Verify exact partition structure: NO phantom `group_controls`, NO zombie `target_controls*`,
+        // numbered `target_tools_1` + `target_tools_2` present, every chunk has `none` + 3 terminals scoped to `none`.
+        const targetQ = capturedBody!.questions.target as { instructions: string; criteria: Record<string, string> };
+        expect(Object.hasOwn(targetQ.criteria, 'group_controls'), `${label}:no-phantom-group_controls`).toBe(false);
+        expect(targetQ.instructions, `${label}:no-group_controls-in-instructions`).not.toContain('group_controls');
+        expect(Object.hasOwn(targetQ.criteria, 'group_windows'), `${label}:group_windows`).toBe(true);
+        expect(Object.hasOwn(targetQ.criteria, 'group_app'), `${label}:group_app`).toBe(true);
+        expect(Object.hasOwn(targetQ.criteria, 'group_tools'), `${label}:group_tools`).toBe(true);
+        expect(
+          Object.keys(capturedBody!.questions).filter((k) => k.startsWith('target_controls')),
+          `${label}:no-zombie-target_controls`,
+        ).toEqual([]);
+        expect(Object.hasOwn(capturedBody!.questions, 'target_windows'), `${label}:target_windows`).toBe(true);
+        expect(Object.hasOwn(capturedBody!.questions, 'target_app'), `${label}:target_app`).toBe(true);
+        expect(Object.hasOwn(capturedBody!.questions, 'target_tools_1'), `${label}:target_tools_1`).toBe(true);
+        expect(Object.hasOwn(capturedBody!.questions, 'target_tools_2'), `${label}:target_tools_2`).toBe(true);
+        for (const pKey of ['target_windows', 'target_app', 'target_tools_1', 'target_tools_2'] as const) {
+          const pQ = capturedBody!.questions[pKey] as { instructions: string; criteria: Record<string, string> };
+          expect(Object.hasOwn(pQ.criteria, 'none'), `${label}:${pKey}:none`).toBe(true);
+          expect(Object.hasOwn(pQ.criteria, 'windows_command_missing'), `${label}:${pKey}:missing`).toBe(true);
+          expect(Object.hasOwn(pQ.criteria, 'windows_command_ambiguous'), `${label}:${pKey}:ambiguous`).toBe(true);
+          expect(Object.hasOwn(pQ.criteria, 'windows_command_unsupported'), `${label}:${pKey}:unsupported`).toBe(true);
+          expect(pQ.instructions, `${label}:${pKey}:none-scope`).toContain('choose `none`');
+          expect(pQ.instructions, `${label}:${pKey}:no-main_agent`).not.toContain('choose `main_agent`');
+        }
+        return { ...setup, res, capturedBody: capturedBody! };
+      };
+
+      // 2a. Valid v2 selection on partitioned merged payload (even when base target answers windows_command_missing): 1 Decision, 1 v2 action.
+      {
+        const out = await runPartitionedV2Case(
+          'partitioned-valid-v2',
+          'Enable Visible Control 01',
+          'turn-part-v2-ok',
+          () => ({
+            whole_request: noul(0.99),
+            target: choice('windows_command_missing', 0.95),
+            win_app_route: choice('control', 0.99),
+            win_app_control_action: choice('enable', 0.99),
+            win_app_control_target: choice('t_0', 0.99),
+          }),
+        );
+        expect(out.res?.terminalStatus).toBe('completed');
+        expect(out.harness.sentCommands).toHaveLength(1);
+        expect(out.harness.sentCommands[0]).toMatchObject({ operation: 'control', ref: 'vis_01', action: 'enable' });
+        expect(out.browserCalls).toHaveLength(0);
+        expect(out.extraToolCalls).toHaveLength(0);
+      }
+
+      // 2b. Late window target (32nd window `win-32` in `target_windows`) with v2 noncommand: 1 Decision, 1 window action.
+      {
+        const out = await runPartitionedV2Case(
+          'partitioned-late-window',
+          'Focus Busy Window 32',
+          'turn-part-late-win',
+          (body) => {
+            const winCriteria = (body.questions.target_windows as { criteria: Record<string, string> }).criteria;
+            const win32Choice = Object.entries(winCriteria).find(([, desc]) =>
+              desc.includes('"operation":"focus"') && desc.includes('"viewId":"win-32"'),
+            )?.[0];
+            expect(win32Choice).toBeDefined();
+            return {
+              whole_request: noul(0.99),
+              target: choice('group_windows', 0.98),
+              target_windows: choice(win32Choice!, 0.98),
+              win_app_route: choice('noncommand', 0.97),
+              win_app_pi_analysis: noul(0.02),
+            };
+          },
+        );
+        expect(out.res?.terminalStatus).toBe('completed');
+        expect(out.harness.sentCommands).toHaveLength(1);
+        expect(out.harness.sentCommands[0]).toMatchObject({ operation: 'focus', viewId: 'win-32' });
+        expect(out.browserCalls).toHaveLength(0);
+        expect(out.extraToolCalls).toHaveLength(0);
+      }
+
+      // 2c. Late browser destination (`open_web_url` in `target_app`) with v2 noncommand: 1 Decision, 1 browser action.
+      {
+        const out = await runPartitionedV2Case(
+          'partitioned-late-browser',
+          'Open https://example.org/docs',
+          'turn-part-late-browser',
+          () => ({
+            whole_request: noul(0.99),
+            target: choice('group_app', 0.98),
+            target_app: choice('open_web_url', 0.98),
+            win_app_route: choice('noncommand', 0.97),
+            win_app_pi_analysis: noul(0.02),
+          }),
+        );
+        expect(out.res?.terminalStatus).toBe('completed');
+        expect(out.browserCalls).toEqual([{ goal: 'Open https://example.org/docs', url: 'https://example.org/docs' }]);
+        expect(out.harness.sentCommands).toHaveLength(0);
+        expect(out.extraToolCalls).toHaveLength(0);
+      }
+
+      // 2d. Late partitioned extra tool target past option #255 (in `target_tools_2`) with v2 noncommand: 1 Decision, 1 tool action.
+      {
+        let tool270Choice: string | undefined;
+        const out = await runPartitionedV2Case(
+          'partitioned-late-extra-tool',
+          'Run safe extra tool 270',
+          'turn-part-late-tool',
+          (body) => {
+            const t2Criteria = (body.questions.target_tools_2 as { criteria: Record<string, string> }).criteria;
+            tool270Choice = Object.entries(t2Criteria).find(([, desc]) =>
+              desc.startsWith('safe_extra_tool_270 '),
+            )?.[0];
+            return {
+              whole_request: noul(0.99),
+              target: choice('group_tools', 0.98),
+              target_tools_2: choice(tool270Choice ?? 'none', 0.98),
+              win_app_route: choice('noncommand', 0.97),
+              win_app_pi_analysis: noul(0.02),
+            };
+          },
+        );
+        expect(tool270Choice).toBeDefined();
+        expect(out.res?.tool).toBe('safe_extra_tool_270');
+        expect(out.extraToolCalls).toHaveLength(1);
+        expect(out.extraToolCalls[0]?.name).toBe('safe_extra_tool_270');
+        expect(out.harness.sentCommands).toHaveLength(0);
+        expect(out.browserCalls).toHaveLength(0);
+      }
+
+      // 2e. Ambiguity across numbered chunks (`target_tools_1` AND `target_tools_2` both pick concrete targets): 1 Decision, 0 actions, terminal ambiguous.
+      {
+        let tool001Choice: string | undefined;
+        let tool270Choice: string | undefined;
+        const out = await runPartitionedV2Case(
+          'partitioned-chunk-ambiguity',
+          'Run one of the extra tools',
+          'turn-part-ambig-chunk',
+          (body) => {
+            const t1Criteria = (body.questions.target_tools_1 as { criteria: Record<string, string> }).criteria;
+            const t2Criteria = (body.questions.target_tools_2 as { criteria: Record<string, string> }).criteria;
+            tool001Choice = Object.entries(t1Criteria).find(([, desc]) =>
+              desc.startsWith('safe_extra_tool_001 '),
+            )?.[0];
+            tool270Choice = Object.entries(t2Criteria).find(([, desc]) =>
+              desc.startsWith('safe_extra_tool_270 '),
+            )?.[0];
+            return {
+              whole_request: noul(0.99),
+              target: choice('group_tools', 0.98),
+              target_tools_1: choice(tool001Choice ?? 'none', 0.95),
+              target_tools_2: choice(tool270Choice ?? 'none', 0.94),
+              win_app_route: choice('noncommand', 0.97),
+              win_app_pi_analysis: noul(0.02),
+            };
+          },
+        );
+        expect(tool001Choice).toBeDefined();
+        expect(tool270Choice).toBeDefined();
+        expect(out.res).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          terminalStatus: 'ambiguous',
+        });
+        expect(out.harness.sentCommands).toHaveLength(0);
+        expect(out.browserCalls).toHaveLength(0);
+        expect(out.extraToolCalls).toHaveLength(0);
+      }
+
+      // 2f. Unlisted control on partitioned merged payload: 1 Decision, 0 actions, terminal missing (`unlisted_control`).
+      {
+        const out = await runPartitionedV2Case(
+          'partitioned-unlisted-control',
+          'Enable Warp Drive switch',
+          'turn-part-unlisted',
+          () => ({
+            whole_request: noul(0.99),
+            target: choice('main_agent', 0.96),
+            win_app_route: choice('control', 0.99),
+            win_app_control_action: choice('enable', 0.98),
+            win_app_control_target: choice('unlisted', 0.99),
+          }),
+        );
+        expect(out.res).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'error',
+          terminalStatus: 'missing',
+          arguments: expect.objectContaining({ reason: 'target_not_advertised' }),
+        });
+        expect(out.harness.sentCommands).toHaveLength(0);
+        expect(out.browserCalls).toHaveLength(0);
+        expect(out.extraToolCalls).toHaveLength(0);
+      }
+
+      // 3. Genuine v1 fallback on the EXACT same large #2553 request (legacy v1 client without version:2):
+      //    v2 is ineligible, `rebuildBaseRequestForTargets` is NOT called, full `#2553` partitioning
+      //    preserves `group_controls` + `target_controls`, and a selected v1 control dispatches ONCE.
+      {
+        const { harness, fullRequest, browserCalls, extraToolCalls } = makePartitionedTurnSetup(legacyV1Snapshot, 270);
+        let decisionCalls = 0;
+        let capturedBody: ReflexDecisionRequestShape | undefined;
+        let openVis01: string | undefined;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            decisionCalls += 1;
+            capturedBody = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            const ctrlCriteria = (capturedBody.questions.target_controls as { criteria: Record<string, string> }).criteria;
+            openVis01 = Object.entries(ctrlCriteria).find(([, desc]) =>
+              desc.includes('"operation":"control"') && desc.includes('"ref":"vis_01"') && desc.includes('"action":"open"'),
+            )?.[0];
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(capturedBody, {
+                whole_request: noul(0.99),
+                target: choice('group_controls', 0.98),
+                target_controls: choice(openVis01 ?? 'none', 0.98),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const res = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(fullRequest, classifier, 'Open Visible Control 01', 'part-v1-fallback', new AbortController().signal, {
+            source: 'chat',
+            budgetMs: 5_000,
+            turnId: 'turn-part-v1-fallback',
+          }),
+        );
+        expect(openVis01).toBeDefined();
+        expect(decisionCalls).toBe(1);
+        expect(capturedBody).toBeDefined();
+        assertAllChoiceQuestionsWithin255(capturedBody!, 'genuine-v1-fallback');
+        const v1TargetCriteria = (capturedBody!.questions.target as { criteria: Record<string, string> }).criteria;
+        expect(Object.hasOwn(v1TargetCriteria, 'group_controls')).toBe(true);
+        expect(Object.hasOwn(capturedBody!.questions, 'target_controls')).toBe(true);
+        expect(Object.hasOwn(capturedBody!.questions, 'win_app_route')).toBe(false);
+        expect(res?.terminalStatus).toBe('completed');
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(harness.sentCommands[0]).toMatchObject({ operation: 'control', ref: 'vis_01', action: 'open' });
+        expect(browserCalls).toHaveLength(0);
+        expect(extraToolCalls).toHaveLength(0);
+      }
+
+      // 4. Shared byte budget enforcement: when a tighter caller `maxRequestBytes` is smaller than the
+      //    merged partitioned payload, `reflex.ts` forwards the shared cap so v2 degrades cleanly within
+      //    the cap in 1 Decision call and dispatches ZERO actions.
+      {
+        const { harness, fullRequest, browserCalls, extraToolCalls } = makePartitionedTurnSetup(richV2Snapshot, 270);
+        const tightCapBytes = 12_000;
+        let decisionCalls = 0;
+        let capturedBody: ReflexDecisionRequestShape | undefined;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://api.typesafe.ai/v1/systemone', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            decisionCalls += 1;
+            capturedBody = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(capturedBody, {
+                win_app_route: choice('control', 0.99),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+          { maxRequestBytes: tightCapBytes },
+        );
+        const res = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(fullRequest, classifier, 'Enable Visible Control 01', 'part-tight-bytes', new AbortController().signal, {
+            source: 'chat',
+            budgetMs: 5_000,
+            turnId: 'turn-part-tight-bytes',
+          }),
+        );
+        expect(decisionCalls).toBe(1);
+        expect(capturedBody).toBeDefined();
+        expect(Buffer.byteLength(JSON.stringify(capturedBody!), 'utf8')).toBeLessThanOrEqual(tightCapBytes);
+        expect(Object.hasOwn(capturedBody!.questions, 'win_app_route')).toBe(true);
+        expect(Object.hasOwn(capturedBody!.questions, 'target')).toBe(false);
+        expect(Object.keys(capturedBody!.questions).filter((k) => k.startsWith('target_'))).toEqual([]);
+        expect(res).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'error',
+          terminalStatus: 'failed',
+          arguments: expect.objectContaining({ reason: 'decision_request_too_large' }),
+        });
+        expect(harness.sentCommands).toHaveLength(0);
+        expect(browserCalls).toHaveLength(0);
+        expect(extraToolCalls).toHaveLength(0);
+      }
+    });
   });
 });
