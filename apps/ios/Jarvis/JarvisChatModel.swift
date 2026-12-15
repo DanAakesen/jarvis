@@ -1360,9 +1360,9 @@ final class JarvisChatModel: ObservableObject {
         for await _ in refreshes {
             guard !Task.isCancelled else { return }
             // One read per batch; keep a trailing invalidation if anything changed during it.
-            async let history: Void = refreshHistory(.liveUpdate)
+            async let history = refreshHistory(.liveUpdate)
             await refreshActivity()
-            await history
+            _ = await history
             do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
         }
     }
