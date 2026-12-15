@@ -549,6 +549,11 @@ export function createJevReflexClassifier(
       }
 
       if (Object.keys(activeChoices).length > maxChoices) return { failure: 'invalid_answer' };
+      for (const question of Object.values(activeRequest.questions)) {
+        const q = record(question);
+        const qCriteria = q?.type === 'choice' ? record(q.criteria) : undefined;
+        if (qCriteria && Object.keys(qCriteria).length > maxChoices) return { failure: 'invalid_answer' };
+      }
       const body = JSON.stringify(activeRequest);
       if (Buffer.byteLength(body) > maxRequestBytes) return { failure: 'invalid_answer' };
 

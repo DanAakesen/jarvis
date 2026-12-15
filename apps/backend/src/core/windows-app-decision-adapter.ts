@@ -622,30 +622,53 @@ function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionReq
   removedChoices: ReadonlySet<string>,
 ): TRequest {
   if (removedChoices.size === 0) return baseRequest;
-  const targetQuestion = baseRequest.questions.target;
-  if (!isPlainRecord(targetQuestion) || targetQuestion.type !== 'choice' || !isPlainRecord(targetQuestion.criteria)) {
-    return baseRequest;
-  }
-  const filteredCriteria: Record<string, unknown> = {};
+  const nextQuestions: Record<string, unknown> = { ...baseRequest.questions };
   let changed = false;
-  for (const [choice, description] of Object.entries(targetQuestion.criteria)) {
-    if (removedChoices.has(choice)) {
-      changed = true;
+  for (const [questionKey, question] of Object.entries(baseRequest.questions)) {
+    if (questionKey === 'intent') continue;
+    if (!isPlainRecord(question) || question.type !== 'choice' || !isPlainRecord(question.criteria)) {
       continue;
     }
-    filteredCriteria[choice] = description;
+    const filteredCriteria: Record<string, unknown> = {};
+    let questionChanged = false;
+    for (const [choice, description] of Object.entries(question.criteria)) {
+      if (removedChoices.has(choice)) {
+        questionChanged = true;
+        continue;
+      }
+      filteredCriteria[choice] = description;
+    }
+    if (!questionChanged) continue;
+    changed = true;
+    if (questionKey !== 'target' && Object.keys(filteredCriteria).length === 0) {
+      delete nextQuestions[questionKey];
+    } else {
+      nextQuestions[questionKey] = {
+        ...question,
+        criteria: filteredCriteria,
+      };
+    }
   }
   if (!changed) return baseRequest;
   return {
     ...baseRequest,
-    questions: {
-      ...baseRequest.questions,
-      target: {
-        ...targetQuestion,
-        criteria: filteredCriteria,
-      },
-    },
+    questions: nextQuestions,
   };
+}
+
+function countBaseTargetChoiceOptions(
+  questions: Readonly<Record<string, unknown>>,
+  baseQuestionKeys?: ReadonlySet<string>,
+): number {
+  let count = 0;
+  for (const [key, question] of Object.entries(questions)) {
+    if (key === 'intent') continue;
+    if (baseQuestionKeys && !baseQuestionKeys.has(key)) continue;
+    if (isPlainRecord(question) && question.type === 'choice' && isPlainRecord(question.criteria)) {
+      count += Object.keys(question.criteria).length;
+    }
+  }
+  return count;
 }
 
 /**
@@ -1445,12 +1468,8 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     return { status: 'ineligible', reason, request: baseRequest, metrics: baseMetrics };
   }
 
-  const baseTargetChoicesBefore =
-    isPlainRecord(baseRequest.questions.target) &&
-    baseRequest.questions.target.type === 'choice' &&
-    isPlainRecord(baseRequest.questions.target.criteria)
-      ? Object.keys(baseRequest.questions.target.criteria).length
-      : 0;
+  const baseQuestionKeys = new Set(Object.keys(baseRequest.questions));
+  const baseTargetChoicesBefore = countBaseTargetChoiceOptions(baseRequest.questions, baseQuestionKeys);
 
   let deduplicatedBaseTargets: readonly WindowsAppBaseReflexTarget[] | undefined;
   let deduplicatedCount = 0;
@@ -1484,12 +1503,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     };
   }
 
-  const mergedTargetChoicesAfter =
-    isPlainRecord(mergedRequest.questions.target) &&
-    mergedRequest.questions.target.type === 'choice' &&
-    isPlainRecord(mergedRequest.questions.target.criteria)
-      ? Object.keys(mergedRequest.questions.target.criteria).length
-      : 0;
+  const mergedTargetChoicesAfter = countBaseTargetChoiceOptions(mergedRequest.questions, baseQuestionKeys);
   const totalDeduplicated = Math.max(deduplicatedCount, Math.max(0, baseTargetChoicesBefore - mergedTargetChoicesAfter));
 
   const metrics = measureDecisionRequest(mergedRequest, baseMetrics.baseBytes, totalDeduplicated);

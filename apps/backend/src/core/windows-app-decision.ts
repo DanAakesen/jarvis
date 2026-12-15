@@ -1391,42 +1391,62 @@ function alignBaseQuestionsForV2(
   let changed = false;
   const nextQuestions: Record<string, unknown> = { ...baseQuestions };
 
-  const targetQuestion = baseQuestions.target;
-  if (isPlainRecord(targetQuestion) && targetQuestion.type === 'choice' && isPlainRecord(targetQuestion.criteria)) {
+  for (const [questionKey, baseQuestion] of Object.entries(baseQuestions)) {
+    if (questionKey === 'intent') continue;
+    if (!isPlainRecord(baseQuestion) || baseQuestion.type !== 'choice' || !isPlainRecord(baseQuestion.criteria)) {
+      continue;
+    }
     const filteredCriteria: Record<string, unknown> = {};
     let criteriaChanged = false;
-    for (const [key, description] of Object.entries(targetQuestion.criteria)) {
+    let strippedV2ControlOrData = false;
+    let hasWindowsTerminalChoice = false;
+    for (const [choiceKey, description] of Object.entries(baseQuestion.criteria)) {
       if (
-        key.startsWith('workspace_') &&
+        choiceKey.startsWith('workspace_') &&
         typeof description === 'string' &&
         baseWorkspaceV2OperationPattern.test(description)
       ) {
         criteriaChanged = true;
+        strippedV2ControlOrData = true;
         continue;
       }
-      const terminalAddendum = baseWindowsTerminalScopeAddenda[key];
-      if (terminalAddendum && typeof description === 'string' && !description.includes(terminalAddendum)) {
-        filteredCriteria[key] = `${description}${terminalAddendum}`;
-        criteriaChanged = true;
-        continue;
+      const terminalAddendum = baseWindowsTerminalScopeAddenda[choiceKey];
+      if (terminalAddendum && typeof description === 'string') {
+        hasWindowsTerminalChoice = true;
+        if (!description.includes(terminalAddendum)) {
+          filteredCriteria[choiceKey] = `${description}${terminalAddendum}`;
+          criteriaChanged = true;
+          continue;
+        }
       }
-      filteredCriteria[key] = description;
+      filteredCriteria[choiceKey] = description;
     }
+
     const remainingCount = Object.keys(filteredCriteria).length;
+    if (questionKey !== 'target' && strippedV2ControlOrData && remainingCount === 0) {
+      // Omit a factored base Choice question that only held v1 control/show-data entries now owned by v2.
+      delete nextQuestions[questionKey];
+      changed = true;
+      continue;
+    }
     if (remainingCount > DECISION_CHOICE_MAX_OPTIONS) {
       throw new WindowsAppDecisionBudgetError(
         'choice_option_limit_exceeded',
-        `Base target choice question still exceeds Decision provider limit after v2 deduplication (${remainingCount} > ${DECISION_CHOICE_MAX_OPTIONS}).`,
+        `Base choice question "${questionKey}" still exceeds Decision provider limit after v2 deduplication (${remainingCount} > ${DECISION_CHOICE_MAX_OPTIONS}).`,
       );
     }
-    const existingInstructions = typeof targetQuestion.instructions === 'string' ? targetQuestion.instructions : '';
-    const updatedInstructions = existingInstructions.includes(baseTargetV2Addendum)
-      ? existingInstructions
-      : `${existingInstructions}${baseTargetV2Addendum}`;
+
+    const shouldScopeInstructions =
+      questionKey === 'target' || strippedV2ControlOrData || hasWindowsTerminalChoice;
+    const existingInstructions = typeof baseQuestion.instructions === 'string' ? baseQuestion.instructions : '';
+    const updatedInstructions = shouldScopeInstructions && !existingInstructions.includes(baseTargetV2Addendum)
+      ? `${existingInstructions}${baseTargetV2Addendum}`
+      : existingInstructions;
+
     if (criteriaChanged || updatedInstructions !== existingInstructions) {
-      nextQuestions.target = {
-        ...targetQuestion,
-        instructions: updatedInstructions,
+      nextQuestions[questionKey] = {
+        ...baseQuestion,
+        ...(updatedInstructions ? { instructions: updatedInstructions } : {}),
         criteria: filteredCriteria,
       };
       changed = true;
@@ -1469,8 +1489,8 @@ function alignBaseQuestionsForV2(
  * - Sends the validated raw `augmentation.ownerText` ONCE at `state.text` (<= 20,000 chars) so
  *   `windows_app.owner_spans` offsets align with `state.text` even when `#2553` `reflex.ts` trimmed
  *   `baseRequest.state.text`, and refuses any unrelated or non-string `state.text` mismatch.
- * - Deduplicates overlapping v1 `"operation":"control"` / `"show-data"` entries from base
- *   `questions.target.criteria`, scopes base `windows_command_missing/ambiguous/unsupported`
+ * - Deduplicates overlapping v1 `"operation":"control"` / `"show-data"` entries from base `target`
+ *   and any factored base `Choice` questions, scopes base `windows_command_missing/ambiguous/unsupported`
  *   choices to remaining window/panel/navigation/browser commands, preserves base instructions,
  *   and aligns `whole_request` and `needs_confirmation` in self-contained parallel wording.
  * - Fails explicitly (`WindowsAppDecisionBudgetError`) if any choice question exceeds 255 options
