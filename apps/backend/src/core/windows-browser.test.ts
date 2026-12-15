@@ -2200,6 +2200,51 @@ describe('opening one web destination through the Windows Decision fast path, in
     expect(extractExplicitWebUrls('https://example.みんな')).toEqual([
       { id: 'url', name: 'example.xn--q9jyb4c', url: 'https://example.xn--q9jyb4c/' },
     ]);
+    expect(extractExplicitWebUrls('https://example.みんな/パス?q=東京#見出し')).toEqual([
+      {
+        id: 'url',
+        name: 'example.xn--q9jyb4c',
+        url: 'https://example.xn--q9jyb4c/%E3%83%91%E3%82%B9?q=%E6%9D%B1%E4%BA%AC#%E8%A6%8B%E5%87%BA%E3%81%97',
+      },
+    ]);
+    expect(extractExplicitWebUrls('www.example.org/パス?q=東京#見出し')).toEqual([
+      {
+        id: 'url',
+        name: 'example.org',
+        url: 'https://www.example.org/%E3%83%91%E3%82%B9?q=%E6%9D%B1%E4%BA%AC#%E8%A6%8B%E5%87%BA%E3%81%97',
+      },
+    ]);
+    expect(extractExplicitWebUrls('開いてhttps://example.org')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    expect(extractExplicitWebUrls('https://日本語.jpを開いて')).toEqual([
+      { id: 'url', name: 'xn--wgv71a119e.jp', url: 'https://xn--wgv71a119e.jp/' },
+    ]);
+    // Mixed-script scheme / www-with-path URLs never offer truncated wrong hosts before non-space script + ASCII continuations.
+    expect(extractExplicitWebUrls('https://www.drドットdkを開いて')).toEqual([]);
+    expect(extractExplicitWebUrls('https://bbc.coドットukを開いて')).toEqual([]);
+    expect(extractExplicitWebUrls('www.bbc.coドットuk/news')).toEqual([]);
+    expect(extractExplicitWebUrls('bbc.coドットukを開いて')).toEqual([]);
+    // Ordinary sentence-ending / wrapper punctuation around bare domains is preserved while spaced `.` and malformed separators stay rejected.
+    expect(extractExplicitWebUrls('Open dr.dk.')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('Open example.org.')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    expect(extractExplicitWebUrls('Open "dr.dk".')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('Open dr.dk. Please.')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('Hey Jarvis. dr.dk')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('Open dr.dk . com')).toEqual([]);
+    expect(extractExplicitWebUrls('Open dr.dk .org')).toEqual([]);
+    expect(extractExplicitWebUrls('Open dr.dk..')).toEqual([]);
+    expect(extractExplicitWebUrls('Open "dr.dk".com')).toEqual([]);
     // Malformed explicit URLs are still claimed and rejected so bare-domain scanning never leaks fragments.
     expect(extractExplicitWebUrls(
       'https://user:pass@example.org https://example.org.. https://example.org.123 https://example.org:abc',
@@ -2323,6 +2368,31 @@ describe('opening one web destination through the Windows Decision fast path, in
       buildSpokenDomainTokenPlan('Open news dot bbc.co.uk?')!,
       { startIndex: 1, endIndex: 3, separator: 'dot' },
     )).toEqual({ id: 'spoken', name: 'news.bbc.co.uk', url: 'https://news.bbc.co.uk/' });
+    // Spelled multi-token labels enforce the same interior-punctuation and split-continuation guards as single-token labels.
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open D R dot D K: 8080')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open D R dot D K? lang=da')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open D R: dot D K')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open D R? dot D K')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Can you open D R dot D K?')!,
+      { startIndex: 3, endIndex: 7, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'dr.dk', url: 'https://dr.dk/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open D R dot D K: now')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'dr.dk', url: 'https://dr.dk/' });
     expect(resolveSpokenWebDestination(
       buildSpokenDomainTokenPlan('Open example dot org: now')!,
       { startIndex: 1, endIndex: 3, separator: 'dot' },
@@ -5681,6 +5751,289 @@ describe('the real Windows Chat turn for a web destination', () => {
         expect(wwwCjkRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened dr.dk in a new tab.' });
         expect(panelCalls.length).toBe(beforeCalls + 1);
         expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://www.dr.dk/', url: 'https://www.dr.dk/', newTab: true, originGrant: sharedGrant });
+      }
+    }
+  });
+
+  it('handles bare sentence punctuation, mixed-script truncation refusals, and spelled multi-token punctuation/continuations across Chat and Voice in flat and partitioned modes', async () => {
+    const ownerId = 'owner-address-three-fixes';
+    const clientId = 'desktop-address-three-fixes';
+    const sharedTabId = 'web-12345678-1234-4123-8123-1234567890fb';
+    const sharedGrant = '42345678-1234-4123-8123-1234567890fb';
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://jev.invalid/decide',
+      model: 'jev',
+      token: 'tok',
+    };
+    const jsonResponse = (answers: Record<string, unknown>) =>
+      new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const panelCalls: Array<{ goal: string; url?: string; newTab?: boolean; originGrant?: string | undefined }> = [];
+    const browserTool: RegisteredTool = {
+      name: 'browser_do',
+      moduleId: 'core',
+      description: 'Open or act on a web page in the Windows browser panel',
+      inputSchema: { type: 'object', properties: { goal: { type: 'string' }, url: { type: 'string' }, newTab: { type: 'boolean' } }, required: ['goal'] },
+      reflexSafe: true,
+      execute: async (rawArgs) => {
+        const args = rawArgs as { goal: string; url?: string; newTab?: boolean };
+        panelCalls.push({ ...args, originGrant: windowsTurn.getStore()?.grant });
+        return {
+          status: 'completed',
+          acted: false,
+          navigated: true,
+          browser: 'internal browser',
+          tabId: args.newTab ? 'web-fresh-tab' : sharedTabId,
+          steps: 1,
+          result: `Opened ${args.url ?? 'https://example.org/'}`,
+        };
+      },
+    };
+    const fillerTools: RegisteredTool[] = Array.from({ length: 256 }, (_, i) => ({
+      name: `pad_tool_${i}`,
+      moduleId: 'core',
+      description: `Padding tool ${i}`,
+      inputSchema: { type: 'object', properties: {} },
+      reflexSafe: true,
+      execute: async () => ({ status: 'completed' }),
+    }));
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let nextAnswers: (body: Record<string, unknown>) => Response = () => jsonResponse({});
+    const classifier = createJevReflexClassifier(async () => decisionTarget, (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      sentBodies.push(body);
+      return nextAnswers(body);
+    }) as typeof fetch);
+
+    const makeRequest = (mode: 'flat' | 'partitioned', channel: 'chat' | 'voice'): FastifyRequest => {
+      const tools = mode === 'partitioned' ? [browserTool, ...fillerTools] : [browserTool];
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      return ({
+        principal: { objectId: ownerId, name: 'Dan' },
+        sharedScreenContext: channel === 'chat' ? { windowsTab: { id: sharedTabId, grant: sharedGrant } } : undefined,
+        routeOptions: { url: channel === 'voice' ? '/voice/relay' : '/chat' },
+        compileValidationSchema: () => () => true,
+        log: { info: vi.fn(), warn: vi.fn() },
+        server: {
+          ownerObjectId: ownerId,
+          workspaceCommands: {
+            snapshot: () => undefined,
+            hasSession: () => false,
+            hasDesktopSession: () => false,
+          },
+          jarvisTools: {
+            list: () => tools,
+            get: (name: string) => byName.get(name),
+          },
+          jarvisActivityHub: { publish: () => {} },
+          systemHealthDiagnostics: { record: () => {} },
+          toolCallStore: { record: async () => {} },
+        },
+      }) as unknown as FastifyRequest;
+    };
+
+    const sharedOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'browser', tabId: sharedTabId, grant: sharedGrant };
+    const findSep = (body: Record<string, unknown>, literal: string) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      return Object.entries(questions.spoken_domain_separator?.criteria ?? {})
+        .find(([k, label]) => k !== 'none' && label === `Separator token "${literal}"`)?.[0];
+    };
+    const allCriteria = (body: Record<string, unknown>): Record<string, string> => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      const merged: Record<string, string> = {};
+      for (const q of Object.values(questions)) {
+        for (const [k, v] of Object.entries(q.criteria ?? {})) merged[k] = v;
+      }
+      return merged;
+    };
+    const buildAnswers = (
+      body: Record<string, unknown>,
+      mode: 'flat' | 'partitioned',
+      targetChoice: string,
+      spoken?: { start: string; end: string; sep: string },
+    ) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      const answers: Record<string, unknown> = {
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        whole_request: { type: 'noul', noul: 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+      };
+      if (mode === 'flat') {
+        expect(Object.keys(questions).filter((k) => k.startsWith('target_'))).toHaveLength(0);
+        answers.target = { type: 'choice', choice: targetChoice, confidence: 0.97 };
+      } else {
+        const partKeys = Object.keys(questions).filter((k) => k.startsWith('target_'));
+        expect(partKeys.length).toBeGreaterThanOrEqual(2);
+        if (targetChoice.startsWith('windows_command_')) {
+          answers.target = { type: 'choice', choice: targetChoice, confidence: 0.97 };
+          for (const key of partKeys) answers[key] = { type: 'choice', choice: 'none', confidence: 0.97 };
+        } else {
+          answers.target = { type: 'choice', choice: 'group_app', confidence: 0.97 };
+          for (const key of partKeys) {
+            const hasChoice = Object.hasOwn(questions[key]?.criteria ?? {}, targetChoice);
+            answers[key] = { type: 'choice', choice: hasChoice ? targetChoice : 'none', confidence: 0.97 };
+          }
+        }
+      }
+      if (questions.spoken_domain_start) {
+        answers.spoken_domain_start = { type: 'choice', choice: spoken?.start ?? 'none', confidence: 0.99 };
+        answers.spoken_domain_end = { type: 'choice', choice: spoken?.end ?? 'none', confidence: 0.99 };
+        answers.spoken_domain_separator = { type: 'choice', choice: spoken?.sep ?? 'none', confidence: 0.99 };
+      }
+      return jsonResponse(answers);
+    };
+
+    const runTurn = async (
+      channel: 'chat' | 'voice',
+      mode: 'flat' | 'partitioned',
+      text: string,
+      messageId: string,
+    ) => {
+      if (channel === 'chat') {
+        const res = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(makeRequest(mode, 'chat'), classifier, text, messageId, AbortSignal.timeout(5_000), {
+            source: 'chat',
+            budgetMs: 5_000,
+          }));
+        return { terminalStatus: res?.terminalStatus, reply: res?.reply, outcome: res?.outcome, raw: res };
+      }
+      const res = await startWindowsVoiceFastPath(
+        makeRequest(mode, 'voice'),
+        classifier,
+        text,
+        messageId,
+        sharedOrigin,
+        AbortSignal.timeout(5_000),
+      );
+      return { terminalStatus: res.terminalStatus, reply: res.reply, outcome: res.terminalStatus === 'completed' ? 'executed' : 'refused', raw: res };
+    };
+
+    for (const channel of ['chat', 'voice'] as const) {
+      for (const mode of ['flat', 'partitioned'] as const) {
+        // 1. Ordinary bare domains with sentence punctuation or quotes are offered and dispatched once to the exact host.
+        for (const [label, text, expectedUrl] of [
+          ['period', 'Open dr.dk.', 'https://dr.dk/'],
+          ['quoted-period', 'Open "dr.dk".', 'https://dr.dk/'],
+          ['mid-sentence', 'Open dr.dk. Please.', 'https://dr.dk/'],
+          ['after-greeting', 'Hey Jarvis. dr.dk', 'https://dr.dk/'],
+        ] as const) {
+          const beforeCalls = panelCalls.length;
+          const beforeFetches = sentBodies.length;
+          nextAnswers = (body) => {
+            const criteria = allCriteria(body);
+            expect(criteria.open_web_url, `${channel}/${mode}/${label}`).toContain(expectedUrl);
+            return buildAnswers(body, mode, 'open_web_url');
+          };
+          const out = await runTurn(channel, mode, text, `9950-${channel}-${mode}-${label}`);
+          expect(sentBodies.length, `${channel}/${mode}/${label}`).toBe(beforeFetches + 1);
+          expect(out.terminalStatus, `${channel}/${mode}/${label}`).toBe('completed');
+          expect(panelCalls.length, `${channel}/${mode}/${label}`).toBe(beforeCalls + 1);
+          expect(panelCalls.at(-1), `${channel}/${mode}/${label}`).toEqual({
+            goal: `Open ${expectedUrl}`,
+            url: expectedUrl,
+            originGrant: sharedGrant,
+          });
+        }
+
+        // 2. Mixed-script scheme / www-with-path URLs (with all-none spoken answers or no plan) and malformed dot
+        //    separators never offer a truncated wrong host and resolve to explicit terminal refusal with 0 dispatches
+        //    and no PI retry; legitimate Japanese/IDN/Unicode URLs still open once.
+        const filler33 = Array.from({ length: 33 }, (_, i) => `pad${i}`).join(' ');
+        for (const [label, text, expectNoPlan] of [
+          ['scheme-www-cjk', 'https://www.drドットdkを開いて', false],
+          ['scheme-bbc-cjk', 'https://bbc.coドットukを開いて', false],
+          ['www-path-cjk', 'www.bbc.coドットuk/news', false],
+          ['scheme-bbc-cjk-no-plan', `${filler33} https://bbc.coドットukを開いて`, true],
+          ['www-path-cjk-no-plan', `${filler33} www.bbc.coドットuk/news`, true],
+          ['malformed-dot-double', 'news dot.. bbc.co.uk', true],
+          ['malformed-dot-single', 'news dot. bbc.co.uk', true],
+        ] as const) {
+          const beforeCalls = panelCalls.length;
+          const beforeFetches = sentBodies.length;
+          nextAnswers = (body) => {
+            const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+            if (expectNoPlan) expect(questions.spoken_domain_start, `${channel}/${mode}/${label}`).toBeUndefined();
+            const criteria = allCriteria(body);
+            expect(Object.keys(criteria).filter((k) => k.startsWith('open_web_url')), `${channel}/${mode}/${label}`).toEqual([]);
+            return buildAnswers(body, mode, windowsTerminalChoices.unsupported);
+          };
+          const out = await runTurn(channel, mode, text, `9951-${channel}-${mode}-${label}`);
+          expect(sentBodies.length, `${channel}/${mode}/${label}`).toBe(beforeFetches + 1);
+          expect(out.outcome, `${channel}/${mode}/${label}`).toBe('refused');
+          expect(out.terminalStatus, `${channel}/${mode}/${label}`).toBe('unsupported');
+          expect(out.reply, `${channel}/${mode}/${label}`).toBeTruthy();
+          expect(panelCalls.length, `${channel}/${mode}/${label}`).toBe(beforeCalls);
+        }
+
+        for (const [label, text, expectedUrl] of [
+          ['jp-prefix', '開いてhttps://example.org', 'https://example.org/'],
+          ['idn-unicode-path', 'https://example.みんな/パス?q=東京#見出し', 'https://example.xn--q9jyb4c/%E3%83%91%E3%82%B9?q=%E6%9D%B1%E4%BA%AC#%E8%A6%8B%E5%87%BA%E3%81%97'],
+        ] as const) {
+          const beforeCalls = panelCalls.length;
+          const beforeFetches = sentBodies.length;
+          nextAnswers = (body) => {
+            const criteria = allCriteria(body);
+            expect(criteria.open_web_url, `${channel}/${mode}/${label}`).toContain(expectedUrl);
+            return buildAnswers(body, mode, 'open_web_url');
+          };
+          const out = await runTurn(channel, mode, text, `9952-${channel}-${mode}-${label}`);
+          expect(sentBodies.length, `${channel}/${mode}/${label}`).toBe(beforeFetches + 1);
+          expect(out.terminalStatus, `${channel}/${mode}/${label}`).toBe('completed');
+          expect(panelCalls.length, `${channel}/${mode}/${label}`).toBe(beforeCalls + 1);
+          expect(panelCalls.at(-1), `${channel}/${mode}/${label}`).toEqual({
+            goal: `Open ${expectedUrl}`,
+            url: expectedUrl,
+            originGrant: sharedGrant,
+          });
+        }
+
+        // 3. Spelled multi-token punctuation/continuation rejections never open dr.dk (terminal refusal, 0 dispatches, no PI retry),
+        //    while ordinary question punctuation (`Can you open D R dot D K?`) opens https://dr.dk/ once.
+        for (const [label, text] of [
+          ['port-split', 'Open D R dot D K: 8080'],
+          ['query-split', 'Open D R dot D K? lang=da'],
+          ['interior-colon', 'Open D R: dot D K'],
+          ['interior-question', 'Open D R? dot D K'],
+        ] as const) {
+          const beforeCalls = panelCalls.length;
+          const beforeFetches = sentBodies.length;
+          nextAnswers = (body) => {
+            const criteria = allCriteria(body);
+            expect(Object.keys(criteria).filter((k) => k.startsWith('open_web_url')), `${channel}/${mode}/${label}`).toEqual([]);
+            return buildAnswers(body, mode, spokenWebChoices.current, {
+              start: 'tok_1',
+              end: 'tok_5',
+              sep: findSep(body, 'dot') ?? 'none',
+            });
+          };
+          const out = await runTurn(channel, mode, text, `9953-${channel}-${mode}-${label}`);
+          expect(sentBodies.length, `${channel}/${mode}/${label}`).toBe(beforeFetches + 1);
+          expect(out.outcome, `${channel}/${mode}/${label}`).toBe('refused');
+          expect(out.terminalStatus, `${channel}/${mode}/${label}`).toBe('unsupported');
+          expect(out.reply, `${channel}/${mode}/${label}`).toBeTruthy();
+          expect(panelCalls.length, `${channel}/${mode}/${label}`).toBe(beforeCalls);
+        }
+
+        {
+          const beforeCalls = panelCalls.length;
+          const beforeFetches = sentBodies.length;
+          nextAnswers = (body) => buildAnswers(body, mode, spokenWebChoices.newTab, {
+            start: 'tok_3',
+            end: 'tok_7',
+            sep: findSep(body, 'dot') ?? 'none',
+          });
+          const out = await runTurn(channel, mode, 'Can you open D R dot D K?', `9954-${channel}-${mode}`);
+          expect(sentBodies.length, `${channel}/${mode}/spelled-question`).toBe(beforeFetches + 1);
+          expect(out.terminalStatus, `${channel}/${mode}/spelled-question`).toBe('completed');
+          expect(panelCalls.length, `${channel}/${mode}/spelled-question`).toBe(beforeCalls + 1);
+          expect(panelCalls.at(-1), `${channel}/${mode}/spelled-question`).toEqual({
+            goal: 'Open https://dr.dk/',
+            url: 'https://dr.dk/',
+            newTab: true,
+            originGrant: sharedGrant,
+          });
+        }
       }
     }
   });
