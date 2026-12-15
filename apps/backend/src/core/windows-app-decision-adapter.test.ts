@@ -399,10 +399,22 @@ function createTestHarness(options?: {
           if (options?.freeSlotsError) throw options.freeSlotsError;
           return options?.freeSlotsResult ?? {
             timeZone: OWNER_ZONE,
+            durationMinutes: typeof args.durationMinutes === 'number' ? args.durationMinutes : 15,
             slots: [
-              { start: '2026-03-29T08:00:00.000Z', end: '2026-03-29T09:30:00.000Z', minutes: 90 },
-              { start: '2026-03-29T12:00:00.000Z', end: '2026-03-29T13:00:00.000Z', minutes: 60 },
+              {
+                start: '2026-03-29T08:00:00.000Z',
+                end: '2026-03-29T09:30:00.000Z',
+                startLocal: '2026-03-29 10:00',
+                endLocal: '2026-03-29 11:30',
+              },
+              {
+                start: '2026-03-29T12:00:00.000Z',
+                end: '2026-03-29T13:00:00.000Z',
+                startLocal: '2026-03-29 14:00',
+                endLocal: '2026-03-29 15:00',
+              },
             ],
+            truncated: false,
           };
         },
       },
@@ -2144,37 +2156,203 @@ describe('windows-app-decision-adapter', () => {
       ]);
       expect('period' in genericTasksHarness.sentCommands[0]!).toBe(false);
 
-      // Data query with omitted period whose default ('today') is NOT advertised (only 'month' advertised) -> ZERO silent substitution, ZERO tool call, ZERO dispatch.
-      const unsupportedDefaultHarness = createTestHarness({
-        snapshot: makeRichV2Snapshot({
-          showData: [{ topic: 'steps', periods: ['month'] }],
-        }),
+      // 4b. Real combined Decision -> resolver -> broker for defaulted topics (steps default 'today', sleep default 'month')
+      //     against restricted snapshots:
+      //     - Omitted-period view succeeds when the topic's default period is the sole advertised period and preserves omitted period on the actual wire (zero health reads).
+      for (const [label, showData, topic, promptText] of [
+        ['steps-today-only-view', [{ topic: 'steps', periods: ['today'] }], 'steps', 'Show my steps'],
+        ['sleep-month-only-view', [{ topic: 'sleep', periods: ['month'] }], 'sleep', 'Show my sleep'],
+      ] as const) {
+        const h = createTestHarness({
+          snapshot: makeRichV2Snapshot({ showData: [...showData] }),
+        });
+        const res = await windowsTurn.run(h.origin, () =>
+          runWindowsAppDecisionTurn(
+            h.request,
+            makeBaseDecisionRequest(promptText),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                intent: choice('action', 0.97),
+                win_app_route: choice('show_data', 0.98),
+                win_app_data_topic: choice(topic, 0.98),
+                win_app_data_mode: choice('view', 0.98),
+                win_app_data_period: choice('none', 0.97),
+              }),
+            new AbortController().signal,
+            { text: promptText, timeZone: OWNER_ZONE, createCommandId: () => `cmd-${label}` },
+          ),
+        );
+        expect(res.outcome.kind, label).toBe('show_data_applied');
+        expect(h.toolCalls, label).toHaveLength(0);
+        expect(h.sentCommands, label).toEqual([
+          { commandId: `cmd-${label}`, operation: 'show-data', topic },
+        ]);
+        expect('period' in h.sentCommands[0]!, label).toBe(false);
+      }
+
+      //     - Sleep data request with omitted period SUCCEEDS on month-only capability (default 'month' advertised), reading health once and dispatching period: 'month'.
+      const sleepMonthDataHarness = createTestHarness({
+        initialNowMs: Date.parse('2026-04-19T08:00:00.000Z'),
+        snapshot: makeRichV2Snapshot({ showData: [{ topic: 'sleep', periods: ['month'] }] }),
+        healthResult: {
+          status: 'available',
+          items: [
+            { metric_date: '2026-04-18', value: 450 },
+            { metric_date: '2026-04-19', value: 480 },
+          ],
+          total: 2,
+          limit: 200,
+          offset: 0,
+          coverage: { hasMore: false },
+        },
       });
-      const omittedStepsQueryText = 'How are my steps looking?';
-      const unsupportedDefaultRes = await windowsTurn.run(unsupportedDefaultHarness.origin, () =>
+      const sleepDefaultQuery = 'How has my sleep been?';
+      const sleepMonthDataRes = await windowsTurn.run(sleepMonthDataHarness.origin, () =>
         runWindowsAppDecisionTurn(
-          unsupportedDefaultHarness.request,
-          makeBaseDecisionRequest(omittedStepsQueryText),
+          sleepMonthDataHarness.request,
+          makeBaseDecisionRequest(sleepDefaultQuery),
           async (req) =>
             makeNativeDecisionResponse(req, {
               intent: choice('question', 0.98),
               win_app_route: choice('show_data', 0.98),
-              win_app_data_topic: choice('steps', 0.98),
+              win_app_data_topic: choice('sleep', 0.98),
               win_app_data_mode: choice('data', 0.98),
+              win_app_data_period: choice('none', 0.97),
             }),
           new AbortController().signal,
-          { text: omittedStepsQueryText, timeZone: OWNER_ZONE },
+          { text: sleepDefaultQuery, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-sleep-month-data' },
         ),
       );
-      expect(unsupportedDefaultRes.outcome.kind).toBe('error');
-      if (unsupportedDefaultRes.outcome.kind === 'error') {
-        expect(unsupportedDefaultRes.outcome.code).toBe('unsupported');
-        expect(unsupportedDefaultRes.outcome.terminal).toBe(true);
-        expect(unsupportedDefaultRes.outcome.dispatched).toBe(false);
-        expect(unsupportedDefaultRes.outcome.fallbackToPi).toBe(false);
+      expect(sleepMonthDataRes.outcome.kind).toBe('show_data_applied');
+      expect(sleepMonthDataHarness.toolCalls).toHaveLength(1);
+      expect(sleepMonthDataHarness.sentCommands).toEqual([
+        { commandId: 'cmd-sleep-month-data', operation: 'show-data', topic: 'sleep', period: 'month' },
+      ]);
+
+      //     - Data requests with omitted period whose default is NOT advertised (steps on month-only/omitted; sleep on week-only/omitted)
+      //       fail closed BEFORE any read with ZERO silent substitution, ZERO retries, and ZERO dispatch.
+      for (const [label, showData, topic, promptText] of [
+        ['steps-month-only-data', [{ topic: 'steps', periods: ['month'] }], 'steps', 'How are my steps looking?'],
+        ['steps-omitted-periods-data', [{ topic: 'steps' }], 'steps', 'How are my steps looking?'],
+        ['sleep-week-only-data', [{ topic: 'sleep', periods: ['week'] }], 'sleep', 'How has my sleep been?'],
+        ['sleep-omitted-periods-data', [{ topic: 'sleep' }], 'sleep', 'How has my sleep been?'],
+      ] as const) {
+        const h = createTestHarness({
+          snapshot: makeRichV2Snapshot({ showData: [...showData] }),
+        });
+        const res = await windowsTurn.run(h.origin, () =>
+          runWindowsAppDecisionTurn(
+            h.request,
+            makeBaseDecisionRequest(promptText),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                intent: choice('question', 0.98),
+                win_app_route: choice('show_data', 0.98),
+                win_app_data_topic: choice(topic, 0.98),
+                win_app_data_mode: choice('data', 0.98),
+                win_app_data_period: choice('none', 0.97),
+              }),
+            new AbortController().signal,
+            { text: promptText, timeZone: OWNER_ZONE },
+          ),
+        );
+        expect(res.outcome.kind, label).toBe('error');
+        if (res.outcome.kind === 'error') {
+          expect(res.outcome.code, label).toBe('unsupported');
+          expect(res.outcome.reason, label).toBe('period_not_advertised');
+          expect(res.outcome.terminal, label).toBe(true);
+          expect(res.outcome.dispatched, label).toBe(false);
+          expect(res.outcome.fallbackToPi, label).toBe(false);
+        }
+        expect(h.toolCalls, label).toHaveLength(0);
+        expect(h.sentCommands, label).toHaveLength(0);
       }
-      expect(unsupportedDefaultHarness.toolCalls).toHaveLength(0);
-      expect(unsupportedDefaultHarness.sentCommands).toHaveLength(0);
+
+      //     - Under the current planner contract (windows-app-decision.ts validates default periods unconditionally),
+      //       omitted-period views on unadvertised-default snapshots also refuse cleanly before reads/dispatch (no silent substitution).
+      for (const [label, showData, topic, promptText] of [
+        ['steps-month-only-view-planner-contract', [{ topic: 'steps', periods: ['month'] }], 'steps', 'Show my steps'],
+        ['sleep-week-only-view-planner-contract', [{ topic: 'sleep', periods: ['week'] }], 'sleep', 'Show my sleep'],
+        ['sleep-omitted-periods-view-planner-contract', [{ topic: 'sleep' }], 'sleep', 'Show my sleep'],
+      ] as const) {
+        const h = createTestHarness({
+          snapshot: makeRichV2Snapshot({ showData: [...showData] }),
+        });
+        const res = await windowsTurn.run(h.origin, () =>
+          runWindowsAppDecisionTurn(
+            h.request,
+            makeBaseDecisionRequest(promptText),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                intent: choice('action', 0.97),
+                win_app_route: choice('show_data', 0.98),
+                win_app_data_topic: choice(topic, 0.98),
+                win_app_data_mode: choice('view', 0.98),
+                win_app_data_period: choice('none', 0.97),
+              }),
+            new AbortController().signal,
+            { text: promptText, timeZone: OWNER_ZONE },
+          ),
+        );
+        expect(res.outcome.kind, label).toBe('error');
+        if (res.outcome.kind === 'error') {
+          expect(res.outcome.code, label).toBe('unsupported');
+          expect(res.outcome.reason, label).toBe('period_not_advertised');
+          expect(res.outcome.dispatched, label).toBe(false);
+          expect(res.outcome.fallbackToPi, label).toBe(false);
+        }
+        expect(h.toolCalls, label).toHaveLength(0);
+        expect(h.sentCommands, label).toHaveLength(0);
+      }
+
+      // 5. Missing or mismatched calendar_find_free_slots timeZone refuses cleanly with zero dispatch, zero retries, and zero substitute.
+      for (const [label, freeSlotsResult] of [
+        [
+          'missing-timeZone',
+          {
+            durationMinutes: 15,
+            slots: [{ start: '2026-03-29T08:00:00.000Z', end: '2026-03-29T09:00:00.000Z' }],
+            truncated: false,
+          },
+        ],
+        [
+          'wrong-timeZone',
+          {
+            timeZone: 'America/New_York',
+            durationMinutes: 15,
+            slots: [{ start: '2026-03-29T08:00:00.000Z', end: '2026-03-29T09:00:00.000Z' }],
+            truncated: false,
+          },
+        ],
+      ] as const) {
+        const tzHarness = createTestHarness({ freeSlotsResult });
+        const tzRes = await windowsTurn.run(tzHarness.origin, () =>
+          runWindowsAppDecisionTurn(
+            tzHarness.request,
+            makeBaseDecisionRequest(freeText),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                intent: choice('question', 0.98),
+                win_app_route: choice('show_data', 0.98),
+                win_app_data_topic: choice('calendar', 0.98),
+                win_app_data_mode: choice('data', 0.98),
+                win_app_data_period: choice('today', 0.97),
+                win_app_data_filter: choice('free', 0.97),
+              }),
+            new AbortController().signal,
+            { text: freeText, timeZone: OWNER_ZONE },
+          ),
+        );
+        expect(tzRes.outcome.kind, label).toBe('error');
+        if (tzRes.outcome.kind === 'error') {
+          expect(tzRes.outcome.code, label).toBe('unavailable');
+          expect(tzRes.outcome.terminal, label).toBe(true);
+          expect(tzRes.outcome.dispatched, label).toBe(false);
+          expect(tzRes.outcome.fallbackToPi, label).toBe(false);
+        }
+        expect(tzHarness.toolCalls, label).toHaveLength(1);
+        expect(tzHarness.sentCommands, label).toHaveLength(0);
+      }
     });
   });
 

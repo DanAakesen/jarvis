@@ -757,7 +757,13 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       return {
         timeZone: 'Europe/Copenhagen',
         durationMinutes: 15,
-        slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }],
+        slots: [{
+          start: '2026-04-19T09:00:00.000Z',
+          end: '2026-04-19T10:00:00.000Z',
+          startLocal: '2026-04-19 11:00',
+          endLocal: '2026-04-19 12:00',
+        }],
+        truncated: false,
       };
     });
     const voiceHarness = createCrossModuleHarness({
@@ -877,7 +883,85 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     });
     expect('period' in genericCommand).toBe(false);
 
-    // 2. Unsupported data defaults (steps default 'today' when only 'month' or no periods advertised; sleep default 'month' when only 'week' advertised)
+    // 1b. Generic omitted-period views for defaulted topics (steps default 'today', sleep default 'month')
+    //     succeed against restricted snapshots (non-default period only or no periods advertised) with ZERO reads and no period on the wire.
+    const viewHealthSpy = vi.fn(async () => ({
+      status: 'available',
+      items: [{ metric_date: '2026-04-19', value: 7.4 }],
+      coverage: { hasMore: false },
+    }));
+    for (const [label, showData, topic] of [
+      ['steps-month-only', [{ topic: 'steps', periods: ['month'] }], 'steps'],
+      ['steps-omitted-periods', [{ topic: 'steps' }], 'steps'],
+      ['sleep-month-only', [{ topic: 'sleep', periods: ['month'] }], 'sleep'],
+      ['sleep-week-only', [{ topic: 'sleep', periods: ['week'] }], 'sleep'],
+      ['sleep-omitted-periods', [{ topic: 'sleep' }], 'sleep'],
+    ] as const) {
+      const h = createCrossModuleHarness({
+        snapshot: makeV2Snapshot({ showData: [...showData] }),
+        tools: [makeTool('health_query', viewHealthSpy)],
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const res = await windowsTurn.run(h.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          h.request,
+          { topic, intent: 'view' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => `cmd-view-${label}` },
+        ),
+      );
+      expect(res.receipt.applied, label).toBe(true);
+      const wire = (h.sent[0]!.data as { command: Record<string, unknown> }).command;
+      expect(wire, label).toEqual({
+        commandId: `cmd-view-${label}`,
+        operation: 'show-data',
+        topic,
+      });
+      expect('period' in wire, label).toBe(false);
+    }
+    expect(viewHealthSpy).not.toHaveBeenCalled();
+
+    // 2. Sleep data default ('month') SUCCEEDS on month-only capability (reads health once and dispatches period: 'month').
+    const sleepMonthSpy = vi.fn(async () => ({
+      status: 'available',
+      items: [
+        { metric_date: '2026-04-18', value: 450 },
+        { metric_date: '2026-04-19', value: 480 },
+      ],
+      total: 2,
+      limit: 200,
+      offset: 0,
+      coverage: { hasMore: false },
+    }));
+    const sleepMonthHarness = createCrossModuleHarness({
+      initialNowMs: Date.parse('2026-04-19T08:00:00.000Z'),
+      snapshot: makeV2Snapshot({ showData: [{ topic: 'sleep', periods: ['month'] }] }),
+      tools: [makeTool('health_query', sleepMonthSpy)],
+      autoAck: (broker, sessionId, commandId) => {
+        broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+      },
+    });
+    const sleepMonthResult = await windowsTurn.run(sleepMonthHarness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        sleepMonthHarness.request,
+        { topic: 'sleep', intent: 'data' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-sleep-default-month' },
+      ),
+    );
+    expect(sleepMonthResult.receipt.applied).toBe(true);
+    expect(sleepMonthSpy).toHaveBeenCalledTimes(1);
+    expect((sleepMonthHarness.sent[0]!.data as { command: Record<string, unknown> }).command).toEqual({
+      commandId: 'cmd-sleep-default-month',
+      operation: 'show-data',
+      topic: 'sleep',
+      period: 'month',
+    });
+
+    // 3. Unsupported data defaults (steps default 'today' when only 'month' or no periods advertised;
+    //    sleep default 'month' when only 'week' or no periods advertised)
     //    must fail closed BEFORE any data lookup with ZERO silent substitution or dispatch.
     const healthSpy = vi.fn(async () => ({
       status: 'available',
@@ -888,6 +972,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       [[{ topic: 'steps', periods: ['month'] }], { topic: 'steps', intent: 'data' }],
       [[{ topic: 'steps' }], { topic: 'steps', intent: 'data' }],
       [[{ topic: 'sleep', periods: ['week'] }], { topic: 'sleep', intent: 'data' }],
+      [[{ topic: 'sleep' }], { topic: 'sleep', intent: 'data' }],
     ] as const) {
       const h = createCrossModuleHarness({
         snapshot: makeV2Snapshot({ showData: [...showData] }),
@@ -908,12 +993,18 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     expect(healthSpy).not.toHaveBeenCalled();
   });
 
-  it('keeps 15-minute minimum with explicit label for unspecified personal free slots and rejects sub-15, partial, and unavailable data with zero dispatch', async () => {
+  it('keeps 15-minute minimum with explicit label for unspecified personal free slots and rejects sub-15, partial, missing/wrong timeZone, and unavailable data with zero dispatch', async () => {
     // 1. Unspecified durationMinutes enforces 15-minute minimum and returns explicit personal-calendar + minimum-length label.
     const freeSlotsSpy = vi.fn(async () => ({
       timeZone: 'Europe/Copenhagen',
       durationMinutes: 15,
-      slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T09:30:00.000Z' }],
+      slots: [{
+        start: '2026-04-19T09:00:00.000Z',
+        end: '2026-04-19T09:30:00.000Z',
+        startLocal: '2026-04-19 11:00',
+        endLocal: '2026-04-19 11:30',
+      }],
+      truncated: false,
     }));
     const minHarness = createCrossModuleHarness({
       initialNowMs: Date.parse('2026-04-19T07:00:00.000Z'),
@@ -964,12 +1055,49 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     expect(sub15Spy).not.toHaveBeenCalled();
     expect(sub15Harness.sent).toHaveLength(0);
 
-    // 3. Partial, truncated, and unavailable upstream data fail closed with zero dispatch or substitute.
-    for (const toolImpl of [
-      vi.fn(async () => ({ durationMinutes: 15, partial: true, slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }] })),
-      vi.fn(async () => ({ durationMinutes: 15, truncated: true, slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }] })),
-      vi.fn(async () => { throw new ToolFailure('Calendar backend unreachable.'); }),
-    ]) {
+    // 3. Partial, truncated, missing/wrong timeZone, and unavailable upstream data fail closed with zero dispatch, zero retries, and zero substitute.
+    for (const [label, toolImpl] of [
+      [
+        'partial',
+        vi.fn(async () => ({
+          timeZone: 'Europe/Copenhagen',
+          durationMinutes: 15,
+          partial: true,
+          truncated: false,
+          slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }],
+        })),
+      ],
+      [
+        'truncated',
+        vi.fn(async () => ({
+          timeZone: 'Europe/Copenhagen',
+          durationMinutes: 15,
+          truncated: true,
+          slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }],
+        })),
+      ],
+      [
+        'missing-timeZone',
+        vi.fn(async () => ({
+          durationMinutes: 15,
+          truncated: false,
+          slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }],
+        })),
+      ],
+      [
+        'wrong-timeZone',
+        vi.fn(async () => ({
+          timeZone: 'America/New_York',
+          durationMinutes: 15,
+          truncated: false,
+          slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }],
+        })),
+      ],
+      [
+        'upstream-failure',
+        vi.fn(async () => { throw new ToolFailure('Calendar backend unreachable.'); }),
+      ],
+    ] as const) {
       const failHarness = createCrossModuleHarness({
         initialNowMs: Date.parse('2026-04-19T07:00:00.000Z'),
         tools: [makeTool('calendar_find_free_slots', toolImpl)],
@@ -981,10 +1109,11 @@ describe('Windows show-data server-only adapter (#2563)', () => {
           new AbortController().signal,
           { timeZone: 'Europe/Copenhagen' },
         ),
-      )).rejects.toSatisfy((error: unknown) =>
+      ), label).rejects.toSatisfy((error: unknown) =>
         error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
       );
-      expect(failHarness.sent).toHaveLength(0);
+      expect(toolImpl, label).toHaveBeenCalledTimes(1);
+      expect(failHarness.sent, label).toHaveLength(0);
     }
   });
 

@@ -1330,10 +1330,11 @@ describe('Windows control v2 broker (#2563)', () => {
       await expect(pending).resolves.toMatchObject({ applied: true, topic: req.topic });
     }
 
-    // Explicit unadvertised default period ('today' for steps when only 'month' advertised; 'week' for sleep when no periods advertised) is refused.
+    // Explicit unadvertised default period ('today' for steps when only 'month' advertised; 'month' for sleep when no periods advertised) is refused.
     const sentBefore = sent.length;
     for (const req of [
       { topic: 'steps' as const, period: 'today' as const },
+      { topic: 'sleep' as const, period: 'month' as const },
       { topic: 'sleep' as const, period: 'week' as const },
     ]) {
       const precheck = broker.precheckWindowsShowDataV2(bound.value, req);
