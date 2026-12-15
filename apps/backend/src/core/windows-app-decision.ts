@@ -215,6 +215,7 @@ export type WindowsAppDecisionErrorReason =
   | 'unknown_choice_value'
   | 'invalid_span_bounds'
   | 'text_span_exceeds_bound'
+  | 'ambiguous_quoted_text'
   | 'ambiguous_request'
   | 'low_route_confidence'
   | 'low_choice_confidence'
@@ -1314,6 +1315,7 @@ export function buildWindowsAppDecisionAugmentation(
               line: t.lineStart,
             })),
             ...(ownerSpans.tokensTruncated ? { tokens_truncated: true } : {}),
+            ...(ownerSpans.quotedAmbiguous ? { quotes_ambiguous: true } : {}),
             ...(ownerSpans.quotedTruncated ? { quotes_truncated: true } : {}),
             ...(hasDraftTextCapability && ownerSpans.blocksTruncated ? { blocks_truncated: true } : {}),
             ...(ownerSpans.tailsTruncated ? { tails_truncated: true } : {}),
@@ -1618,6 +1620,15 @@ export function computeWindowsAppCommandFingerprint(
   return hash.digest('hex');
 }
 
+function isPeriodAdvertised(
+  advertised: WindowsShowDataCapability,
+  period: WindowsShowDataPeriod,
+): boolean {
+  if (advertised.topic === 'note') return false;
+  const periods: readonly WindowsShowDataPeriod[] | undefined = advertised.periods;
+  return periods !== undefined && periods.includes(period);
+}
+
 function getEffectiveShowDataPeriod(request: WindowsDataRequest): WindowsShowDataPeriod | undefined {
   if (request.topic === 'note') return undefined;
   if (request.topic === 'tasks') return request.filter === 'overdue' ? undefined : request.period;
@@ -1786,7 +1797,7 @@ export function validateWindowsAppPlanAgainstSnapshot(
     return null;
   }
 
-  if (effectivePeriod !== undefined && advertised.topic !== 'note' && !advertised.periods?.includes(effectivePeriod)) {
+  if (effectivePeriod !== undefined && !isPeriodAdvertised(advertised, effectivePeriod)) {
     return terminalError('stale', 'show_data_missing_in_current_snapshot', 'That period is no longer advertised.');
   }
   if (plan.request.topic === 'tasks') {
@@ -1813,48 +1824,6 @@ interface ResolvedSpan {
   readonly start?: number;
   readonly end?: number;
   readonly fromOwnerText: boolean;
-}
-
-const enclosingDelimiterPairs: Readonly<Record<string, string>> = Object.freeze({
-  '(': ')',
-  '[': ']',
-  '{': '}',
-  '（': '）',
-  '「': '」',
-  '『': '』',
-  '【': '】',
-});
-const closingDelimiterSet = new Set(Object.values(enclosingDelimiterPairs));
-
-function hasUnclosedEnclosingDelimiter(text: string): boolean {
-  const stack: string[] = [];
-  for (const ch of text) {
-    const expectedClose = enclosingDelimiterPairs[ch];
-    if (expectedClose !== undefined) {
-      stack.push(expectedClose);
-    } else if (closingDelimiterSet.has(ch)) {
-      if (stack.length > 0 && stack[stack.length - 1] === ch) {
-        stack.pop();
-      }
-    }
-  }
-  return stack.length > 0;
-}
-
-function isCleanCompleteBoundaryAtTruncation(selectedText: string, endTokenText: string, rest: string): boolean {
-  if (hasUnclosedEnclosingDelimiter(selectedText)) return false;
-  if (rest.length === 0) return true;
-  // Clean line break separating an explicit payload ending at `tok_47` from later prose.
-  if (/^[ \t]*(?:\r\n|\r|\n)/u.test(rest)) return true;
-  // Single ASCII sentence terminator immediately after `endToken`, not ellipsis/decimal and not followed by a symbol/emoji.
-  if (/^[.!?;](?:$|\s+(?!\p{S}))/u.test(rest)) return true;
-  // Fullwidth CJK sentence terminator immediately after `endToken`, not followed by an attached symbol/emoji.
-  if (/^[。！？；](?:$|\s*(?!\p{S}))/u.test(rest)) return true;
-  // `endToken` itself is a sentence terminator followed by whitespace before separate non-symbol prose.
-  if (/^[.!?;。！？；]$/u.test(endTokenText) && (/^\s*$/u.test(rest) || /^\s+(?!\p{S})\S/u.test(rest))) {
-    return true;
-  }
-  return false;
 }
 
 function resolveTokenRangeSpan(
@@ -1904,13 +1873,15 @@ function resolveTokenRangeSpan(
   const startOffset = startToken.start;
   const endOffset = endToken.end;
   const selectedText = spans.sourceText.slice(startOffset, endOffset);
-  // Allow a complete deliberate selection ending at the last indexed token when followed by a clean
-  // sentence or line boundary before separate prose, while rejecting clipped or ambiguous boundaries
-  // (including continuing words, unclosed brackets, or attached/trailing currency symbols and emoji).
+  // When tokens are truncated and the selected end is the last indexed token (`tok_47`),
+  // never infer completeness from newlines or punctuation: reject if any non-whitespace
+  // remains beyond `endOffset` so trailing punctuation, symbols, or continuation lines
+  // can never be silently dropped. Complete payloads past the token window must be selected
+  // via an exact `quote_*`, `tail_*`, or `block_*` span.
   if (
     spans.tokensTruncated &&
     endIdx === spans.tokens.length - 1 &&
-    !isCleanCompleteBoundaryAtTruncation(selectedText, endToken.text, spans.sourceText.slice(endOffset))
+    /\S/u.test(spans.sourceText.slice(endOffset))
   ) {
     return {
       ok: false,
@@ -2219,6 +2190,13 @@ function decodeShowDataPlan(
       }
       request = Object.freeze({ topic: 'note', period: 'yesterday', intent });
     } else {
+      if (augmentation.ownerSpans.quotedAmbiguous && !noteMode.startsWith('block_')) {
+        return terminalError(
+          'ambiguous',
+          'ambiguous_quoted_text',
+          'The straight quotes and measurement marks in that message are ambiguous. Please escape inner quotes or clarify the note title.',
+        );
+      }
       if (rawPeriod !== 'none') {
         return terminalError(
           'unsupported',
@@ -2389,7 +2367,7 @@ function decodeShowDataPlan(
         );
       }
       const candidatePeriod = rawPeriod as WindowsShowDataPeriod;
-      if (!advertised.periods?.includes(candidatePeriod)) {
+      if (!isPeriodAdvertised(advertised, candidatePeriod)) {
         return terminalError(
           'unsupported',
           'period_not_advertised',
@@ -2402,7 +2380,7 @@ function decodeShowDataPlan(
       // period (e.g. Sleep -> rolling 30-day `month`), so that default must be advertised.
       // Pure `intent: 'view'` leaves omitted periods undefined without forcing a default.
       const defaultPeriod = windowsDefaultPeriodByTopic[nonNoteTopic];
-      if (defaultPeriod !== undefined && !advertised.periods?.includes(defaultPeriod)) {
+      if (defaultPeriod !== undefined && !isPeriodAdvertised(advertised, defaultPeriod)) {
         return terminalError(
           'unsupported',
           'period_not_advertised',
@@ -2709,6 +2687,13 @@ function decodeControlPlan(
     const textSpanRes = readRequiredChoice(answers, augmentation.questions, Q_TEXT_SPAN, thresholds);
     if (!textSpanRes.ok) return textSpanRes.error;
     const textSpanChoice = textSpanRes.answer.choice;
+    if (augmentation.ownerSpans.quotedAmbiguous && !textSpanChoice.startsWith('block_')) {
+      return terminalError(
+        'ambiguous',
+        'ambiguous_quoted_text',
+        'The straight quotes and measurement marks in that message are ambiguous. Please escape inner quotes or place the text on its own line.',
+      );
+    }
     if (textSpanChoice === 'none') {
       return terminalError('ambiguous', 'missing_text_payload', 'Please provide the exact text to write to the draft.');
     }
@@ -2748,6 +2733,18 @@ function decodeControlPlan(
       const matchSourceRes = readRequiredChoice(answers, augmentation.questions, Q_MATCH_SOURCE, thresholds);
       if (!matchSourceRes.ok) return matchSourceRes.error;
       const source = matchSourceRes.answer.choice;
+      if (
+        augmentation.ownerSpans.quotedAmbiguous &&
+        source !== 'snapshot_selection' &&
+        source !== 'missing_selection' &&
+        !source.startsWith('block_')
+      ) {
+        return terminalError(
+          'ambiguous',
+          'ambiguous_quoted_text',
+          'The straight quotes and measurement marks in that message are ambiguous. Please escape inner quotes or place the text on its own line.',
+        );
+      }
       if (source === 'none') {
         return terminalError('ambiguous', 'missing_match_payload', 'Please specify the exact text in the draft to replace.');
       }

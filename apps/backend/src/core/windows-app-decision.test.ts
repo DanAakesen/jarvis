@@ -953,15 +953,16 @@ describe('windows-app-decision raw owner text fidelity & no silent clipping (Rev
       },
     });
 
-    // 2. Complete span ending on the exact last indexed token followed only by trailing punctuation (`!`) succeeds!
+    // 2. Exact 48-token boundary (tokensTruncated === false) succeeds; trailing `!` past tok_47 (tokensTruncated === true) rejects without dropping `!`.
     const exactBoundaryWords = Array.from({ length: OWNER_SPAN_MAX_TOKENS }, (_, i) => `w${i}`);
-    const boundaryMsg = `${exactBoundaryWords.join(' ')}!`;
-    const boundaryAug = buildWindowsAppDecisionAugmentation({ text: boundaryMsg, snapshot });
-    expect(boundaryAug.eligible).toBe(true);
-    if (boundaryAug.eligible && boundaryAug.ownerSpans) {
-      expect(boundaryAug.ownerSpans.tokens.length).toBe(OWNER_SPAN_MAX_TOKENS);
-      const boundaryPlan = decodeWindowsAppDecision(
-        boundaryAug,
+    const exactBoundaryMsg = `${exactBoundaryWords.join(' ')}   `;
+    const exactBoundaryAug = buildWindowsAppDecisionAugmentation({ text: exactBoundaryMsg, snapshot });
+    expect(exactBoundaryAug.eligible).toBe(true);
+    if (exactBoundaryAug.eligible && exactBoundaryAug.ownerSpans) {
+      expect(exactBoundaryAug.ownerSpans.tokens.length).toBe(OWNER_SPAN_MAX_TOKENS);
+      expect(exactBoundaryAug.ownerSpans.tokensTruncated).toBe(false);
+      const exactBoundaryPlan = decodeWindowsAppDecision(
+        exactBoundaryAug,
         baseAnswers({
           win_app_route: choice('control'),
           win_app_control_target: choice('t_4'),
@@ -971,9 +972,33 @@ describe('windows-app-decision raw owner text fidelity & no silent clipping (Rev
           win_app_text_end: choice(`tok_${OWNER_SPAN_MAX_TOKENS - 1}`),
         }),
       );
-      expect(boundaryPlan).toMatchObject({
+      expect(exactBoundaryPlan).toMatchObject({
         kind: 'control',
         command: { action: 'append', text: `w${OWNER_SPAN_MAX_TOKENS - 2} w${OWNER_SPAN_MAX_TOKENS - 1}` },
+      });
+    }
+    const truncatedPunctMsg = `${exactBoundaryWords.join(' ')}!`;
+    const truncatedPunctAug = buildWindowsAppDecisionAugmentation({ text: truncatedPunctMsg, snapshot });
+    expect(truncatedPunctAug.eligible).toBe(true);
+    if (truncatedPunctAug.eligible && truncatedPunctAug.ownerSpans) {
+      expect(truncatedPunctAug.ownerSpans.tokens.length).toBe(OWNER_SPAN_MAX_TOKENS);
+      expect(truncatedPunctAug.ownerSpans.tokensTruncated).toBe(true);
+      const truncatedPunctPlan = decodeWindowsAppDecision(
+        truncatedPunctAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice(`tok_${OWNER_SPAN_MAX_TOKENS - 2}`),
+          win_app_text_end: choice(`tok_${OWNER_SPAN_MAX_TOKENS - 1}`),
+        }),
+      );
+      expect(truncatedPunctPlan).toMatchObject({
+        kind: 'error',
+        code: 'unsupported',
+        reason: 'text_span_exceeds_bound',
+        fallbackToPi: false,
       });
     }
 
@@ -2127,11 +2152,102 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       { text: 'Replace "10"–"12"', expectedQuotes: ['10', '12'] },
       { text: 'The screen is 10" wide, replace "old" with "new"', expectedQuotes: ['old', 'new'] },
       { text: "Replace 'foo'–'bar' in Dan's draft", expectedQuotes: ['foo', 'bar'] },
+      // Review repros: never merge a close with the next opener and handle closing brackets ) ] } properly.
+      { text: 'Replace "10" with "(a) 12" monitor"', expectedQuotes: ['10', '(a) 12" monitor'] },
+      { text: 'Replace "10" with "明日の12"画面"', expectedQuotes: ['10', '明日の12"画面'] },
+      { text: 'Replace "10" with "明日の予定" for 12" screen', expectedQuotes: ['10', '明日の予定'] },
+      { text: 'Replace "a 10" (wide)" with "b 12" (tall)"', expectedQuotes: ['a 10" (wide)', 'b 12" (tall)'] },
+      { text: 'Replace "a 10" [wide]" with "b 12" {tall}"', expectedQuotes: ['a 10" [wide]', 'b 12" {tall}'] },
+      { text: 'Replace "(a)" with "[b]"', expectedQuotes: ['(a)', '[b]'] },
+      { text: 'Replace ")" with "]"', expectedQuotes: [')', ']'] },
+      { text: 'Append "Say \\"hi\\" to Dan"', expectedQuotes: ['Say "hi" to Dan'] },
+      { text: 'Replace "10" with "12\\" monitor"', expectedQuotes: ['10', '12" monitor'] },
+      { text: 'Append "Say \\"10\\""', expectedQuotes: ['Say "10"'] },
     ];
 
     for (const tc of cases) {
       const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.text).toBe(false);
       expect(spans.quoted.map((q) => q.text), tc.text).toEqual(tc.expectedQuotes);
+    }
+
+    // End-to-end exact replace decoding on the unambiguous review repros (no implicit save).
+    const snapshot = makeSnapshot();
+    const exactReproDecodes: Array<{ readonly text: string; readonly match: string; readonly replacement: string }> = [
+      { text: 'Replace "10" with "(a) 12" monitor"', match: '10', replacement: '(a) 12" monitor' },
+      { text: 'Replace "10" with "明日の12"画面"', match: '10', replacement: '明日の12"画面' },
+      { text: 'Replace "a 10" (wide)" with "b 12" (tall)"', match: 'a 10" (wide)', replacement: 'b 12" (tall)' },
+    ];
+    for (const tc of exactReproDecodes) {
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      const plan = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('quote_0'),
+          win_app_text_span: choice('quote_1'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(plan, tc.text).toMatchObject({
+        kind: 'control',
+        command: { action: 'replace', match: tc.match, text: tc.replacement },
+      });
+    }
+
+    // Structurally ambiguous straight-quote / digit-inch-mark inputs MUST NOT emit merged or partial
+    // spans and MUST explicitly decline without edit, save, or PI fallback.
+    const ambiguousInputs = [
+      'Replace "10" with 12" monitor',
+      'Append "10" x 12"',
+      'Replace "foo" with "bar',
+    ];
+    for (const ambiguousText of ambiguousInputs) {
+      const spans = extractOwnerTextSpans(ambiguousText);
+      expect(spans.quotedAmbiguous, ambiguousText).toBe(true);
+      expect(spans.quoted, ambiguousText).toEqual([]);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: ambiguousText, snapshot });
+      const tokenRangeDecline = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('owner_span'),
+          win_app_match_start: choice('tok_1'),
+          win_app_match_end: choice('tok_2'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_4'),
+          win_app_text_end: choice('tok_5'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(tokenRangeDecline, ambiguousText).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+
+      const noneDecline = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('none'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(noneDecline, ambiguousText).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
     }
   });
 
@@ -2216,88 +2332,243 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
     }
   });
 
-  it('supports complete deliberate tok_47 selection before separate prose while rejecting clipped boundaries and attached currency/emoji', () => {
-    const snapshot = makeSnapshot();
+  it('rejects any non-whitespace past tok_47 when tokensTruncated across append, replace text/match, and note title, while allowing exact full spans and quote/tail/block payloads', () => {
+    const snapshot = makeSnapshot(makeRichV2Context(), [
+      { viewId: 'notes_editor', title: 'Draft', front: true, selection: 'selected_target' },
+    ]);
     const pad45 = Array.from({ length: 45 }, (_, i) => `p${i + 1}`).join(' ');
+    const pad44 = Array.from({ length: 44 }, (_, i) => `p${i + 1}`).join(' ');
 
-    // 1. Deliberate complete selection ending at tok_47 followed by sentence break + separate prose -> SUCCEEDS.
-    const sentenceBreakText = `Append ${pad45} final_a final_b. Also please check my reminders tomorrow morning`;
-    const sentenceSpans = extractOwnerTextSpans(sentenceBreakText);
-    expect(sentenceSpans.tokensTruncated).toBe(true);
-    expect(sentenceSpans.tokens[47]?.text).toBe('final_b');
-    const sentenceAug = buildWindowsAppDecisionAugmentation({ text: sentenceBreakText, snapshot });
-    const sentencePlan = decodeWindowsAppDecision(
-      sentenceAug,
-      baseAnswers({
-        win_app_route: choice('control'),
-        win_app_control_target: choice('t_4'),
-        win_app_control_action: choice('append'),
-        win_app_text_span: choice('token_range'),
-        win_app_text_start: choice('tok_46'),
-        win_app_text_end: choice('tok_47'),
-      }),
-    );
-    expect(sentencePlan).toMatchObject({
-      kind: 'control',
-      command: { action: 'append', text: 'final_a final_b' },
-    });
-
-    // 2. Deliberate complete selection ending at tok_47 followed by newline + separate prose -> SUCCEEDS.
-    const newlineBreakText = `Append ${pad45} final_a final_b\nAlso check my calendar later`;
-    const newlineSpans = extractOwnerTextSpans(newlineBreakText);
-    expect(newlineSpans.tokensTruncated).toBe(true);
-    expect(newlineSpans.tokens[47]?.text).toBe('final_b');
-    const newlineAug = buildWindowsAppDecisionAugmentation({ text: newlineBreakText, snapshot });
-    const newlinePlan = decodeWindowsAppDecision(
-      newlineAug,
-      baseAnswers({
-        win_app_route: choice('control'),
-        win_app_control_target: choice('t_4'),
-        win_app_control_action: choice('append'),
-        win_app_text_span: choice('token_range'),
-        win_app_text_start: choice('tok_46'),
-        win_app_text_end: choice('tok_47'),
-      }),
-    );
-    expect(newlinePlan).toMatchObject({
-      kind: 'control',
-      command: { action: 'append', text: 'final_a final_b' },
-    });
-
-    // 3. Clipped or ambiguous boundaries at tok_47 (including trailing/attached €, emoji, continuing word, unclosed paren, comma) -> REJECTED.
-    const clippedCases = [
-      `Append ${pad45} total 50 €`,
-      `Append ${pad45} total 50. €`,
-      `Append ${pad45} status done 🎯`,
-      `Append ${pad45} status done! 🎯`,
-      `Append ${pad45} final_a final_b word48 word49`,
-      `Append ${pad45} (10 min)`,
-      `Append ${pad45} value 10.5 kg`,
-      `Append ${pad45} status done... maybe`,
-      `Append ${pad45} apples, pears, bananas`,
-      `Append ${pad45} price (50) €`,
+    // 1. Forced tok_47 boundary with ANY non-whitespace remaining MUST reject with text_span_exceeds_bound
+    //    (never infer completeness from newline, CRLF, ASCII sentence punctuation, or CJK punctuation).
+    const forcedTok47AppendCases: Array<{ readonly text: string; readonly expectedTok47: string }> = [
+      { text: `Append ${pad45} line1_a line1_end\nline2 continuation`, expectedTok47: 'line1_end' },
+      { text: `Append ${pad45} line1_a line1_end\r\n€50`, expectedTok47: 'line1_end' },
+      { text: `Append ${pad45} start_one end_one. Second sentence of note`, expectedTok47: 'end_one' },
+      { text: `Append ${pad45} Q4 Goals?`, expectedTok47: 'Goals' },
+      { text: `Append ${pad45} status Done!`, expectedTok47: 'Done' },
+      { text: `Append ${pad45} メモ 明日の予定。`, expectedTok47: '明日の予定' },
+      { text: `Append ${pad45} メモ 完了！`, expectedTok47: '完了' },
+      { text: `Append ${pad45} メモ 確認？`, expectedTok47: '確認' },
+      { text: `Append ${pad45} メモ 明日の予定。\n次の行`, expectedTok47: '明日の予定' },
+      { text: `Append ${pad45} メモ 明日の予定。 次の行`, expectedTok47: '明日の予定' },
+      { text: `Append ${pad45} total 50 €`, expectedTok47: '50' },
+      { text: `Append ${pad45} total 50. €`, expectedTok47: '50' },
+      { text: `Append ${pad45} status done 🎯`, expectedTok47: 'done' },
+      { text: `Append ${pad45} status done! 🎯`, expectedTok47: 'done' },
+      { text: `Append ${pad45} final_a final_b word48 word49`, expectedTok47: 'final_b' },
+      { text: `Append ${pad45} (10 min)`, expectedTok47: '10' },
+      { text: `Append ${pad45} value 10.5 kg`, expectedTok47: '10.5' },
+      { text: `Append ${pad45} status done... maybe`, expectedTok47: 'done' },
+      { text: `Append ${pad45} apples, pears, bananas`, expectedTok47: ',' },
+      { text: `Append ${pad45} price (50) €`, expectedTok47: '(' },
     ];
-    for (const clippedText of clippedCases) {
-      const spans = extractOwnerTextSpans(clippedText);
-      expect(spans.tokensTruncated, clippedText).toBe(true);
-      const clippedAug = buildWindowsAppDecisionAugmentation({ text: clippedText, snapshot });
+    for (const tc of forcedTok47AppendCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.tokensTruncated, tc.text).toBe(true);
+      expect(spans.tokens[47]?.text, tc.text).toBe(tc.expectedTok47);
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
       const err = decodeWindowsAppDecision(
-        clippedAug,
+        aug,
         baseAnswers({
           win_app_route: choice('control'),
           win_app_control_target: choice('t_4'),
           win_app_control_action: choice('append'),
           win_app_text_span: choice('token_range'),
-          win_app_text_start: choice('tok_45'),
+          win_app_text_start: choice('tok_46'),
           win_app_text_end: choice('tok_47'),
+          win_app_explicit_save: noul(0.05),
         }),
       );
-      expect(err, clippedText).toMatchObject({
+      expect(err, tc.text).toMatchObject({
         kind: 'error',
         code: 'unsupported',
         reason: 'text_span_exceeds_bound',
+        fallbackToPi: false,
       });
     }
+
+    // 2. Same strict tok_47 guard for `replace` text (matching snapshot selection).
+    for (const replaceTextCase of [
+      `Replace ${pad45} line1_a line1_end\nline2 continuation`,
+      `Replace ${pad45} line1_a line1_end\r\n€50`,
+      `Replace ${pad45} start_one end_one. Second sentence of note`,
+      `Replace ${pad45} status Done!`,
+      `Replace ${pad45} メモ 明日の予定。`,
+    ]) {
+      const spans = extractOwnerTextSpans(replaceTextCase);
+      expect(spans.tokensTruncated, replaceTextCase).toBe(true);
+      const aug = buildWindowsAppDecisionAugmentation({ text: replaceTextCase, snapshot });
+      const err = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('snapshot_selection'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_46'),
+          win_app_text_end: choice('tok_47'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(err, replaceTextCase).toMatchObject({
+        kind: 'error',
+        code: 'unsupported',
+        reason: 'text_span_exceeds_bound',
+        fallbackToPi: false,
+      });
+    }
+
+    // 3. Same strict tok_47 guard for `replace` match (`owner_span` ending at tok_47).
+    const pad42 = Array.from({ length: 42 }, (_, i) => `p${i + 1}`).join(' ');
+    for (const replaceMatchCase of [
+      `Replace "new" for ${pad42} Q4 Goals?`,
+      `Replace "new" for ${pad42} start_one end_one. Second sentence of note`,
+      `Replace "new" for ${pad42} メモ 明日の予定。`,
+    ]) {
+      const spans = extractOwnerTextSpans(replaceMatchCase);
+      expect(spans.tokensTruncated, replaceMatchCase).toBe(true);
+      const aug = buildWindowsAppDecisionAugmentation({ text: replaceMatchCase, snapshot });
+      const err = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_text_span: choice('quote_0'),
+          win_app_match_source: choice('owner_span'),
+          win_app_match_start: choice('tok_46'),
+          win_app_match_end: choice('tok_47'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(err, replaceMatchCase).toMatchObject({
+        kind: 'error',
+        code: 'unsupported',
+        reason: 'text_span_exceeds_bound',
+        fallbackToPi: false,
+      });
+    }
+
+    // 4. Same strict tok_47 guard for `note` title (`title_span` ending at tok_47).
+    for (const noteTitleCase of [
+      `Open ${pad45} Q4 Goals?`,
+      `Open ${pad45} status Done!`,
+      `Open ${pad45} メモ 明日の予定。`,
+      `Open ${pad45} line1_a line1_end\nline2 continuation`,
+    ]) {
+      const spans = extractOwnerTextSpans(noteTitleCase);
+      expect(spans.tokensTruncated, noteTitleCase).toBe(true);
+      const aug = buildWindowsAppDecisionAugmentation({ text: noteTitleCase, snapshot });
+      const err = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('note'),
+          win_app_data_mode: choice('view'),
+          win_app_note_mode: choice('title_span'),
+          win_app_note_title_start: choice('tok_46'),
+          win_app_note_title_end: choice('tok_47'),
+        }),
+      );
+      expect(err, noteTitleCase).toMatchObject({
+        kind: 'error',
+        code: 'unsupported',
+        reason: 'text_span_exceeds_bound',
+        fallbackToPi: false,
+      });
+    }
+
+    // 5. Deliberate exact full spans SUCCEED without losing punctuation, symbols, or continuation lines:
+    //    (a) Exact 48-token message (tokensTruncated === false, tok_47 === '?' with only trailing whitespace).
+    const exact48Text = `Open ${pad44} Q4 Goals?   `;
+    const exact48Spans = extractOwnerTextSpans(exact48Text);
+    expect(exact48Spans.tokensTruncated).toBe(false);
+    expect(exact48Spans.tokens).toHaveLength(48);
+    expect(exact48Spans.tokens[47]?.text).toBe('?');
+    const exact48NoteAug = buildWindowsAppDecisionAugmentation({ text: exact48Text, snapshot });
+    expect(
+      decodeWindowsAppDecision(
+        exact48NoteAug,
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('note'),
+          win_app_data_mode: choice('view'),
+          win_app_note_mode: choice('title_span'),
+          win_app_note_title_start: choice('tok_45'),
+          win_app_note_title_end: choice('tok_47'),
+        }),
+      ),
+    ).toMatchObject({
+      kind: 'show-data',
+      request: { topic: 'note', noteTitle: 'Q4 Goals?', intent: 'view' },
+    });
+
+    //    (b) Complete multiline block (`block_0`) past tok_47 preserves CRLF + €50 verbatim.
+    const blockPayloadText = `Append ${pad45} line1_a\r\nline1_end\r\n€50`;
+    const blockSpans = extractOwnerTextSpans(blockPayloadText);
+    expect(blockSpans.tokensTruncated).toBe(true);
+    expect(blockSpans.blocks[0]?.text).toBe('line1_end\r\n€50');
+    const blockAug = buildWindowsAppDecisionAugmentation({ text: blockPayloadText, snapshot });
+    expect(
+      decodeWindowsAppDecision(
+        blockAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('block_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      ),
+    ).toMatchObject({
+      kind: 'control',
+      command: { action: 'append', text: 'line1_end\r\n€50' },
+    });
+
+    //    (c) Complete quote (`quote_0`) past tok_47 preserves final `?` / CJK `。` verbatim for note title & replace match.
+    const quotedNoteText = `Open ${pad45} "Q4 Goals?"`;
+    const quotedNoteSpans = extractOwnerTextSpans(quotedNoteText);
+    expect(quotedNoteSpans.tokensTruncated).toBe(true);
+    expect(quotedNoteSpans.quoted[0]?.text).toBe('Q4 Goals?');
+    const quotedNoteAug = buildWindowsAppDecisionAugmentation({ text: quotedNoteText, snapshot });
+    expect(
+      decodeWindowsAppDecision(
+        quotedNoteAug,
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('note'),
+          win_app_data_mode: choice('view'),
+          win_app_note_mode: choice('quote_0'),
+        }),
+      ),
+    ).toMatchObject({
+      kind: 'show-data',
+      request: { topic: 'note', noteTitle: 'Q4 Goals?', intent: 'view' },
+    });
+
+    //    (d) Complete tail (`tail_0`) past tok_47 preserves final `!` verbatim for append.
+    const tailText = `Append ${pad45}: Done!`;
+    const tailSpans = extractOwnerTextSpans(tailText);
+    expect(tailSpans.tokensTruncated).toBe(true);
+    expect(tailSpans.tails[0]?.text).toBe('Done!');
+    const tailAug = buildWindowsAppDecisionAugmentation({ text: tailText, snapshot });
+    expect(
+      decodeWindowsAppDecision(
+        tailAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('tail_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      ),
+    ).toMatchObject({
+      kind: 'control',
+      command: { action: 'append', text: 'Done!' },
+    });
   });
 
   it('uses workspaceWireCommandProblems for internal wire validation without model-surface leakage', () => {
