@@ -457,6 +457,7 @@ export function createPiMcpRoutes(options: {
     }
     if (name.startsWith('health_')) return ['health'];
     if (name.startsWith('vault_task_')) return ['todos'];
+    if (name === 'vault_search' && args.kind === 'tasks') return ['todos'];
     if (name === 'vault_search' || name === 'vault_read') return ['notes'];
     const factoryTools = [
       'get_work_status', 'list_projects', 'update_project', 'archive_project', 'list_tasks', 'get_task',

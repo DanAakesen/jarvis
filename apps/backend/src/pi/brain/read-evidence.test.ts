@@ -47,4 +47,30 @@ describe('citations of records read during a wake', () => {
     expect(brain.evidence).toHaveLength(4);
     expect(brain.evidence?.map(entry => entry.verifiedAt)).toEqual([at(2), at(3), at(4), at(5)].map(value => value.toISOString()));
   });
+
+  it('issues todos evidence for vault_search task results and skips redacted or credential-marked tasks (#2584)', () => {
+    const brain = run();
+    const out = withWakeReadEvidence(brain, 'vault_search', {
+      readAt: '2026-11-16T09:58:00.000Z',
+      items: [
+        { id: 'Personal/Tasks.md:12', path: 'Personal/Tasks.md', line: 12, text: 'Book bicycle brake inspection', version: 'sha-task-1', done: false },
+        { id: 'Personal/Tasks.md:13', path: 'Personal/Tasks.md', line: 13, text: '[redacted]', version: 'sha-task-2', done: false },
+        { id: 'Personal/Tasks.md:14', path: 'Personal/Tasks.md', line: 14, text: 'API token=ghp_123456789012345678901234567890123456', version: 'sha-task-3', done: false },
+      ],
+    }, at(0)) as { items: Array<{ evidence?: { source: string; ref: string; label: string } }> };
+
+    expect(out.items[0]?.evidence).toMatchObject({
+      source: 'todos',
+      label: 'Book bicycle brake inspection',
+    });
+    expect(out.items[0]?.evidence?.ref).toMatch(/^vault-task:[0-9a-f]{64}$/u);
+    expect(out.items[1]?.evidence).toBeUndefined();
+    expect(out.items[2]?.evidence).toBeUndefined();
+    expect(brain.evidence).toHaveLength(1);
+    expect(brain.basis?.get('Personal/Tasks.md:12')).toMatchObject({
+      source: 'todos',
+      identity: 'Personal/Tasks.md:12',
+      version: 'sha-task-1',
+    });
+  });
 });

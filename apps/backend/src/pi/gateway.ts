@@ -1348,7 +1348,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         notes.push(`[Attachment id=${attachment.id} name=${JSON.stringify(attachment.name)} (${attachment.contentType})]`);
       }
     }
-    if (input.proactiveContext) notes.push(`[Jarvis recently told Dan this, and he may be replying to it]\n${input.proactiveContext}`);
+    if (input.proactiveContext) {
+      const voicePrivacy = channel === 'voice'
+        ? ` On Voice${carPlay ? '/CarPlay' : ''}, use this context to resolve and act on Dan’s reply without volunteering sensitive private mail, health, financial or note details aloud unless Dan explicitly asks.`
+        : '';
+      notes.push(`[Jarvis recently told Dan this, and he may be replying to it.${voicePrivacy}]\n${input.proactiveContext}`);
+    }
     if (input.screenContext) notes.push(`[Shared screen context: ${JSON.stringify(input.screenContext)}]`);
 
     let grant: PiTurnGrant | undefined;
@@ -1473,6 +1478,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           sessionId: input.sessionId,
           messageId: input.messageId,
           carPlay,
+          proactiveContext: input.proactiveContext,
           situation: activation.situation,
           vaultContext,
           localState: continuityLocal,

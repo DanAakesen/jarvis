@@ -14,7 +14,7 @@ export function formatLocalTime(now: Date, timeZone: string): string {
 }
 
 export const personalContextNote =
-  '[For this request, including in an ongoing conversation, resolve references to Dan’s preferences, plans, people, projects and previous decisions before advising. Use relevant saved matches. If context is missing, find and use memory_search for preferences, conversation_search for earlier discussion, or vault_search and vault_read for notes and commitments. Refresh live facts when needed. Ask only for what remains unclear.]';
+  '[For this request, including in an ongoing conversation, resolve references to Dan’s preferences, plans, people, projects and previous decisions before advising. Use relevant saved matches. If context is missing, find and use memory_search for preferences, conversation_search for earlier discussion, or vault_search and vault_read for notes and commitments. Refresh live facts when needed. When Dan explicitly confirms the outcome of an unambiguous linked open task, verify one fresh exact open match with vault_search (kind "tasks", state "open"), close it once via vault_task_complete and report the persisted receipt; mere acknowledgement, identity, receipt, mail alone, or unclear/stale/multiple/partial matches are not completion (clarify or offer instead), and never replay after an unknown outcome. Ask only for what remains unclear.]';
 
 export const chatSteeringNote = '[Chat follow-up to the active request. Apply this addition or correction in context and carry forward completed work.]';
 
