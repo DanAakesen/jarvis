@@ -546,7 +546,11 @@ struct JarvisChatTrainingResultSheet: View {
             .accessibilityIdentifier("chat.native.training.error")
         case .loaded(let allSessions, let targets, let supportsSamples):
             let inRange = allSessions.filter { $0.day >= selectedStartDay && $0.day <= selectedEndDay }
+            let countedInRange = inRange.filter { $0.kind.isCountedWorkout }
             let filtered = applyFilter(to: inRange)
+            let chartSessions = filter == .activities
+                ? countedInRange
+                : filtered.filter { $0.kind.isCountedWorkout }
             let rangeDays = Self.days(from: selectedStartDay, through: selectedEndDay)
             ScrollView {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
@@ -559,8 +563,8 @@ struct JarvisChatTrainingResultSheet: View {
                         )
                     }
                     filtersPanel
-                    chartPanel(sessions: filtered, rangeDays: rangeDays, targets: targets)
-                    sessionsPanel(sessions: filtered, totalInRange: inRange.count, supportsSamples: supportsSamples)
+                    chartPanel(sessions: chartSessions, rangeDays: rangeDays, targets: targets)
+                    sessionsPanel(sessions: filtered, totalCountedInRange: countedInRange.count, supportsSamples: supportsSamples)
                 }
             }
         }
@@ -623,7 +627,7 @@ struct JarvisChatTrainingResultSheet: View {
                                 title: option.title,
                                 isOn: filter == option,
                                 isLarge: false,
-                                identifier: "chat.native.training.filter.\(option.id)"
+                                identifier: option.accessibilityIdentifier(prefix: "chat.native.training.filter")
                             ) {
                                 filter = option
                             }
@@ -696,11 +700,14 @@ struct JarvisChatTrainingResultSheet: View {
 
     private func sessionsPanel(
         sessions: [JarvisHealthSession],
-        totalInRange: Int,
+        totalCountedInRange: Int,
         supportsSamples: Bool
     ) -> some View {
         let palette = design.palette
-        return JarvisPanel(title: "Sessions", subtitle: "\(sessions.count) of \(totalInRange)") {
+        let subtitle = filter == .activities
+            ? "\(sessions.count) \(sessions.count == 1 ? "activity" : "activities")"
+            : "\(sessions.count) of \(totalCountedInRange)"
+        return JarvisPanel(title: "Sessions", subtitle: subtitle) {
             if sessions.isEmpty {
                 JarvisEmptyState(
                     title: "No sessions match",
@@ -814,9 +821,10 @@ struct JarvisChatTrainingResultSheet: View {
 
     private func applyFilter(to sessions: [JarvisHealthSession]) -> [JarvisHealthSession] {
         switch filter {
-        case .all: return sessions
+        case .all: return sessions.filter { $0.kind.isCountedWorkout }
         case .gym: return sessions.filter { $0.kind == .gym }
         case .run: return sessions.filter { $0.kind == .run }
+        case .activities: return sessions.filter { !$0.kind.isCountedWorkout }
         case .group(let group): return sessions.filter { $0.muscleGroups.contains(group) }
         }
     }
@@ -884,10 +892,17 @@ struct JarvisChatTrainingResultSheet: View {
         }
         var identities: [JarvisHealthWorkoutIdentity?] = result.map { row in
             guard let start = instant(row["start_at"]?.stringValue) else { return nil }
+            let kind = JarvisHealthLogic.workoutKind(
+                type: row["workout_type"]?.stringValue,
+                session: row["session"]?.stringValue,
+                isManual: row["manual_workout_id"]?.stringValue != nil
+            )
             return JarvisHealthWorkoutIdentity(
                 id: row["id"]?.stringValue,
                 start: start,
-                kind: JarvisHealthLogic.workoutKind(row["workout_type"]?.stringValue)
+                kind: kind,
+                source: row["manual_workout_id"] == nil ? .healthKit : .manual,
+                healthKitID: row["healthkit_id"]?.stringValue ?? (row["manual_workout_id"] == nil ? row["id"]?.stringValue : nil)
             )
         }
         for entry in manual {
@@ -895,10 +910,25 @@ struct JarvisChatTrainingResultSheet: View {
             let identity = JarvisHealthWorkoutIdentity(
                 id: entry.healthKitID ?? manualID,
                 start: entry.performedAt,
-                kind: JarvisHealthLogic.workoutKind(entry.workoutType),
-                source: .manual
+                kind: entry.workoutKind,
+                source: .manual,
+                healthKitID: entry.healthKitID
             )
-            if let index = identities.firstIndex(where: { $0?.matches(identity) == true }) {
+            let matchedIndex: Int?
+            if let hkID = entry.healthKitID?.lowercased(),
+               let exact = identities.indices.first(where: { identities[$0]?.healthKitID?.lowercased() == hkID }) {
+                matchedIndex = exact
+            } else {
+                let candidates = identities.indices.filter { index in
+                    guard let existing = identities[index], existing.matches(identity) else { return false }
+                    return result[index]["manual_workout_id"] == nil
+                }
+                matchedIndex = candidates.min {
+                    abs((identities[$0]?.start ?? .distantPast).timeIntervalSince(entry.performedAt))
+                        < abs((identities[$1]?.start ?? .distantPast).timeIntervalSince(entry.performedAt))
+                }
+            }
+            if let index = matchedIndex {
                 result[index]["manual_workout_id"] = .string(manualID)
                 result[index]["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
                 if let minutes = entry.manualDurationMinutes {
@@ -909,6 +939,7 @@ struct JarvisChatTrainingResultSheet: View {
                 var row: [String: JSONValue] = [
                     "id": .string(manualID),
                     "workout_type": .string(entry.workoutType),
+                    "session": .string(entry.session.rawValue.capitalized),
                     "start_at": .string(formatter.string(from: entry.performedAt)),
                     "duration_seconds": .number(entry.durationMinutes * 60),
                     "manual_workout_id": .string(manualID),

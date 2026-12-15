@@ -72,11 +72,9 @@ struct JarvisHealthKitWorkoutSource: JarvisGymLogStore {
 
     static func session(_ type: HKWorkoutActivityType) -> JarvisGymSessionType {
         switch type {
-        case .traditionalStrengthTraining, .functionalStrengthTraining, .coreTraining, .flexibility:
+        case .traditionalStrengthTraining, .functionalStrengthTraining:
             .strength
-        case .running, .walking, .hiking, .cycling, .swimming, .rowing, .elliptical, .stairClimbing,
-             .highIntensityIntervalTraining, .mixedCardio, .jumpRope, .crossTraining, .cardioDance,
-             .handCycling, .wheelchairWalkPace, .wheelchairRunPace, .stairs, .stepTraining:
+        case .running:
             .cardio
         default:
             .other

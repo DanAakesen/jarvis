@@ -691,14 +691,44 @@ struct JarvisHealthArea: View {
         }
         var identities = data.workouts.items.map { row -> JarvisHealthWorkoutIdentity? in
             guard let start = instant(row["start_at"]?.stringValue) else { return nil }
-            return JarvisHealthWorkoutIdentity(id: row["id"]?.stringValue, start: start,
-                kind: JarvisHealthLogic.workoutKind(row["workout_type"]?.stringValue))
+            let kind = JarvisHealthLogic.workoutKind(
+                type: row["workout_type"]?.stringValue,
+                session: row["session"]?.stringValue,
+                isManual: row["manual_workout_id"]?.stringValue != nil
+            )
+            return JarvisHealthWorkoutIdentity(
+                id: row["id"]?.stringValue,
+                start: start,
+                kind: kind,
+                source: row["manual_workout_id"] == nil ? .healthKit : .manual,
+                healthKitID: row["healthkit_id"]?.stringValue ?? (row["manual_workout_id"] == nil ? row["id"]?.stringValue : nil)
+            )
         }
         for entry in workouts {
             let raw = entry.workoutType
-            let identity = JarvisHealthWorkoutIdentity(id: entry.healthKitID ?? entry.manualWorkoutID, start: entry.performedAt,
-                kind: JarvisHealthLogic.workoutKind(raw), source: entry.manualWorkoutID == nil ? .healthKit : .manual)
-            if let index = identities.firstIndex(where: { $0?.matches(identity) == true }) {
+            let identity = JarvisHealthWorkoutIdentity(
+                id: entry.healthKitID ?? entry.manualWorkoutID,
+                start: entry.performedAt,
+                kind: entry.workoutKind,
+                source: entry.manualWorkoutID == nil ? .healthKit : .manual,
+                healthKitID: entry.healthKitID
+            )
+            let matchedIndex: Int?
+            if let hkID = entry.healthKitID?.lowercased(),
+               let exact = identities.indices.first(where: { identities[$0]?.healthKitID?.lowercased() == hkID }) {
+                matchedIndex = exact
+            } else {
+                let candidates = identities.indices.filter { index in
+                    guard let existing = identities[index], existing.matches(identity) else { return false }
+                    if entry.manualWorkoutID != nil, data.workouts.items[index]["manual_workout_id"] != nil { return false }
+                    return true
+                }
+                matchedIndex = candidates.min {
+                    abs((identities[$0]?.start ?? .distantPast).timeIntervalSince(entry.performedAt))
+                        < abs((identities[$1]?.start ?? .distantPast).timeIntervalSince(entry.performedAt))
+                }
+            }
+            if let index = matchedIndex {
                 if let id = entry.healthKitID { data.workouts.items[index]["healthkit_id"] = .string(id) }
                 if data.workouts.items[index]["duration_seconds"]?.numberValue == nil, entry.durationMinutes > 0 {
                     data.workouts.items[index]["duration_seconds"] = .number(entry.durationMinutes * 60)

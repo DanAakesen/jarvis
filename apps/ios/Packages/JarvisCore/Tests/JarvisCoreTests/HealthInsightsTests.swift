@@ -22,21 +22,74 @@ final class HealthInsightsTests: XCTestCase {
         XCTAssertEqual(weeks[1].difference, -9_900)
     }
 
-    func testTrainingWeeksCountTargetsAndTheRunOfFinishedWeeks() {
+    func testTrainingWeeksCountTargetsAndTheRunOfFinishedWeeks() throws {
         let entries = [
             JarvisTrainingEntry(day: "2026-10-12", kind: .gym, minutes: 50),
             JarvisTrainingEntry(day: "2026-10-13", kind: .run, minutes: 30),
             JarvisTrainingEntry(day: "2026-10-19", kind: .gym, minutes: 40),
             JarvisTrainingEntry(day: "2026-10-20", kind: .run, minutes: 30),
             JarvisTrainingEntry(day: "2026-10-27", kind: .gym, minutes: 45),
+            JarvisTrainingEntry(day: "2026-10-27", kind: .other, minutes: 60),
         ]
         let weeks = JarvisTrainingWeeks.weeks(entries: entries, today: "2026-10-28", count: 3, gymTarget: 1, runTarget: 1)
         XCTAssertEqual(weeks.map(\.isOnTarget), [true, true, false])
         XCTAssertTrue(weeks[2].isCurrent)
         XCTAssertEqual(JarvisTrainingWeeks.currentRun(in: weeks), 2)
-        XCTAssertEqual(weeks[2].minutes, 45)
+        XCTAssertEqual(weeks[2].minutes, 45, "walks and other activities never add to workout minutes")
+        let window = try XCTUnwrap(JarvisHealthWindow(weeks: 1, today: "2026-10-28"))
+        let rolling = JarvisTrainingWeeks.rolling(entries: entries, window: window, gymTarget: 1, runTarget: 1)
+        XCTAssertEqual(rolling.first?.gym, 1)
+        XCTAssertEqual(rolling.first?.runs, 0)
+        XCTAssertEqual(rolling.first?.minutes, 45)
         let none = JarvisTrainingWeeks.weeks(entries: entries, today: "2026-10-28", count: 3, gymTarget: nil, runTarget: nil)
         XCTAssertFalse(none.contains { $0.isOnTarget })
+    }
+
+    func testWorkoutKindCountsOnlyGymStrengthAndRuns() {
+        for gym in [
+            "gym", "strength", "strength_training", "traditional_strength_training",
+            "functional_strength_training", "traditional_strenght_training", "weight_training",
+            "20", "50", "healthkit_20", "healthkit_50", "HKWorkoutActivityType(rawValue: 50)",
+            "HKWorkoutActivityType(rawValue: 20)", "chest", "back", "arms", "legs",
+            "chest_triceps_core", "back_biceps_core", "arms_shoulders", "legs_core",
+        ] {
+            XCTAssertEqual(JarvisHealthLogic.workoutKind(gym), .gym, gym)
+            XCTAssertTrue(JarvisHealthLogic.isCountedWorkout(gym), gym)
+        }
+        for run in [
+            "run", "runs", "running", "outdoor_run", "outdoor_running",
+            "indoor_run", "indoor_running", "trail_run", "trail_running",
+            "treadmill", "treadmill_run", "treadmill_running",
+            "37", "healthkit_37", "HKWorkoutActivityType(rawValue: 37)",
+        ] {
+            XCTAssertEqual(JarvisHealthLogic.workoutKind(run), .run, run)
+            XCTAssertTrue(JarvisHealthLogic.isCountedWorkout(run), run)
+            XCTAssertEqual(JarvisHealthLocalization.workoutName(run, language: .en), "Running", run)
+        }
+        for excluded in [
+            "walking", "walk", "outdoor_walk", "52", "healthkit_52", "HKWorkoutActivityType(rawValue: 52)",
+            "cycling", "13", "swimming", "46", "hiking", "yoga", "cardio", "mixed_cardio",
+            "high_intensity_interval_training", "hiit", "63", "healthkit_63", "HKWorkoutActivityType(rawValue: 63)",
+            "cross_training", "11", "healthkit_11", "HKWorkoutActivityType(rawValue: 11)",
+            "core_training", "59", "healthkit_59", "HKWorkoutActivityType(rawValue: 59)",
+            "flexibility", "other", "",
+        ] {
+            XCTAssertEqual(JarvisHealthLogic.workoutKind(excluded), .other, excluded)
+            XCTAssertFalse(JarvisHealthLogic.isCountedWorkout(excluded), excluded)
+        }
+        // Manual gym split (including core) counts as gym; standalone HealthKit core or manual cardio alone does not.
+        XCTAssertEqual(
+            JarvisHealthLogic.workoutKind(type: "other", session: nil, muscleGroups: [.core], isManual: true),
+            .gym
+        )
+        XCTAssertEqual(
+            JarvisHealthLogic.workoutKind(type: "core_training", session: nil, muscleGroups: [], isManual: false),
+            .other
+        )
+        XCTAssertEqual(
+            JarvisHealthLogic.workoutKind(type: "other", session: "cardio", muscleGroups: [.cardio], isManual: true),
+            .other
+        )
     }
 
     func testLiftRecordsMarkGainOverEarlierBestAndStrengthComparesNinetyDaysBack() throws {

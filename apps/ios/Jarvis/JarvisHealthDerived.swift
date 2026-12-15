@@ -13,8 +13,10 @@ final class JarvisHealthDerived {
     /// Hours asleep by the night's `sleep_date`.
     let sleepHours: [String: Double]
     let latestNight: JarvisHealthSleepNight?
-    /// Workouts newest first.
+    /// All recorded activities newest first.
     let sessions: [JarvisHealthSession]
+    /// Counted workouts (gym and runs only) newest first.
+    let countedSessions: [JarvisHealthSession]
     let loggedDays: Set<String>
     let kcal: [String: Double]
     let protein: [String: Double]
@@ -43,7 +45,8 @@ final class JarvisHealthDerived {
         sleepHours = nights.compactMapValues(\.total)
         latestNight = nights.values.max { $0.date < $1.date }
         sessions = JarvisHealthSeries.sessions(snapshot.data.workouts.items, language: snapshot.language)
-        entries = JarvisHealthSeries.trainingEntries(sessions)
+        countedSessions = sessions.filter { $0.kind.isCountedWorkout }
+        entries = JarvisHealthSeries.trainingEntries(countedSessions)
         loggedDays = JarvisHealthSeries.loggedDays(snapshot.data.nutritionDays.items)
         kcal = JarvisHealthNutritionDays.values(from: snapshot.data.nutritionDays.items, nutrient: .kcal)
         protein = JarvisHealthNutritionDays.values(from: snapshot.data.nutritionDays.items, nutrient: .protein)
@@ -97,10 +100,16 @@ final class JarvisHealthDerived {
         return value
     }
 
-    /// Workouts inside the period, newest first.
+    /// All recorded activities inside the period, newest first.
     func sessions(in span: JarvisHealthSpan) -> [JarvisHealthSession] {
         guard let window = window(span) else { return sessions }
         return sessions.filter { window.contains($0.day) }
+    }
+
+    /// Counted workouts (gym and runs only) inside the period, newest first.
+    func countedSessions(in span: JarvisHealthSpan) -> [JarvisHealthSession] {
+        guard let window = window(span) else { return countedSessions }
+        return countedSessions.filter { window.contains($0.day) }
     }
 
     func steps(_ span: JarvisHealthSpan) -> JarvisHealthStepsPeriod? {

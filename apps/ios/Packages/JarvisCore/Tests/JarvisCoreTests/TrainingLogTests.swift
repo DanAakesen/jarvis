@@ -86,6 +86,71 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [], sessionType: .other), .other)
     }
 
+    private struct StaticGymLogStore: JarvisGymLogStore {
+        let items: [JarvisGymLogEntry]
+        func entries(since: Date) async throws -> [JarvisGymLogEntry] { items }
+    }
+
+    func testWalkAloneIsZeroWorkoutsAndMergedGymPlusRunCountsAsTwoOnOneDay() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let formatter = ISO8601DateFormatter()
+        let morningWalk = try XCTUnwrap(formatter.date(from: "2026-10-28T07:30:00Z"))
+        let strengthManual = try XCTUnwrap(formatter.date(from: "2026-10-28T10:00:00Z"))
+        let strengthHK = try XCTUnwrap(formatter.date(from: "2026-10-28T10:12:00Z"))
+        let eveningRun = try XCTUnwrap(formatter.date(from: "2026-10-28T18:00:00Z"))
+        let now = try XCTUnwrap(formatter.date(from: "2026-10-28T20:00:00Z"))
+
+        let walk = JarvisGymLogEntry(
+            performedAt: morningWalk, session: .other, durationMinutes: 35, activeKilocalories: 160,
+            healthKitID: "hk-walk", healthActivity: "walking"
+        )
+        XCTAssertFalse(walk.isCountedWorkout)
+        XCTAssertEqual(JarvisTodayActivity.countedEntriesInRange([walk], range: .week, now: now, calendar: calendar).count, 0)
+        XCTAssertEqual(JarvisTodayActivity.workoutCounts([walk], range: .week, now: now, calendar: calendar), [:])
+
+        let manualGym = JarvisGymLogEntry(
+            performedAt: strengthManual, session: .chest, muscleGroups: [.chest], durationMinutes: 45,
+            manualWorkoutID: "manual-1", manualDurationMinutes: 45
+        )
+        let syncedStrength = JarvisGymLogEntry(
+            performedAt: strengthHK, session: .strength, durationMinutes: 48, activeKilocalories: 310,
+            healthKitID: "hk-strength", healthActivity: "traditional_strength_training"
+        )
+        let run = JarvisGymLogEntry(
+            performedAt: eveningRun, session: .cardio, durationMinutes: 30, activeKilocalories: 340,
+            healthKitID: "hk-run", healthActivity: "running"
+        )
+        let local = JarvisCombinedGymLogStore(
+            primary: StaticGymLogStore(items: [manualGym]),
+            others: [StaticGymLogStore(items: [walk, syncedStrength, run])]
+        )
+        let combined = JarvisCombinedGymLogStore(
+            primary: local,
+            others: [StaticGymLogStore(items: [walk, syncedStrength, run])]
+        )
+        let all = try await combined.entries(since: morningWalk.addingTimeInterval(-3600))
+        // Raw walk stays in entries, while manual+HealthKit strength merges once without double counting.
+        XCTAssertEqual(all.count, 3)
+        let counted = JarvisTodayActivity.countedEntriesInRange(all, range: .week, now: now, calendar: calendar)
+        XCTAssertEqual(counted.count, 2)
+        XCTAssertEqual(Set(counted.map { calendar.startOfDay(for: $0.performedAt) }).count, 1)
+        let counts = JarvisTodayActivity.workoutCounts(all, range: .week, now: now, calendar: calendar)
+        XCTAssertEqual(counts[.chest], 1)
+        XCTAssertEqual(counts[.cardio], 1)
+        XCTAssertNil(counts[.other])
+
+        // Non-workout activities never merge across manual and HealthKit by time, while same-healthKitID rows still match.
+        let manualCardio = JarvisHealthWorkoutIdentity(id: "m-cardio", start: morningWalk, kind: .other, source: .manual)
+        let hkWalk = JarvisHealthWorkoutIdentity(id: "hk-walk", start: morningWalk, kind: .other, source: .healthKit)
+        XCTAssertFalse(manualCardio.matches(hkWalk))
+        let mergedManual = JarvisHealthWorkoutIdentity(
+            id: "manual-1", start: strengthManual, kind: .gym, source: .manual, healthKitID: "hk-strength"
+        )
+        let hkStrength = JarvisHealthWorkoutIdentity(id: "hk-strength", start: strengthHK, kind: .gym, source: .healthKit)
+        XCTAssertTrue(mergedManual.matches(hkStrength))
+    }
+
     func testEmptiedMinutesSendNullAndAnUntouchedFieldSendsNothing() throws {
         func object(_ edit: JarvisWorkoutEdit) throws -> [String: Any] {
             try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(edit)) as? [String: Any])

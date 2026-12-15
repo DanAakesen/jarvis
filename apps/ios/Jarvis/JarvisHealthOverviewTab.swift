@@ -364,7 +364,7 @@ struct JarvisHealthOverviewTab: View {
 
     // MARK: Training
 
-    private var sessions: [JarvisHealthSession] { derived.sessions }
+    private var sessions: [JarvisHealthSession] { derived.countedSessions }
     private var weekSessions: [JarvisHealthSession] {
         guard let first = week.first else { return [] }
         return sessions.filter { $0.day >= first && $0.day <= today }
@@ -378,7 +378,7 @@ struct JarvisHealthOverviewTab: View {
 
     private var workoutsKnown: Bool { data.workouts.state == .available || data.workouts.state == .empty }
 
-    private var trainingDone: Int { weekSessions.filter { $0.kind != .other }.count }
+    private var trainingDone: Int { weekSessions.count }
 
     private var trainingPace: JarvisHealthPace? {
         guard workoutsKnown else { return nil }
@@ -422,7 +422,7 @@ struct JarvisHealthOverviewTab: View {
         } content: {
             if workoutsKnown {
                 HStack(alignment: .firstTextBaseline, spacing: theme.spacing.xSmall) {
-                    Text("\(plannedSessions == nil ? list.count : trainingDone)").jarvisType(.numLG).foregroundStyle(palette.ink)
+                    Text("\(trainingDone)").jarvisType(.numLG).foregroundStyle(palette.ink)
                     Text(trainingUnit(count: list.count, minutes: minutes)).jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
                 }
                 JarvisSessionStrip(days: week.enumerated().map { index, day -> JarvisSessionStrip.Day in
@@ -435,7 +435,7 @@ struct JarvisHealthOverviewTab: View {
                                                   blocks: Array(blocks))
                 }, summary: trainingSummary(list))
                 if !kinds.isEmpty {
-                    JarvisLegend(items: [JarvisHealthLogic.WorkoutKind.gym, .run, .other].filter(kinds.contains).map { kind in
+                    JarvisLegend(items: [JarvisHealthLogic.WorkoutKind.gym, .run].filter(kinds.contains).map { kind in
                         JarvisLegendItem(id: blockTitle(kind), title: blockTitle(kind), value: nil, color: blockColor(kind).fill)
                     })
                 }

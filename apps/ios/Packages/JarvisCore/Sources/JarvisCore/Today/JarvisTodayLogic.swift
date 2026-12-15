@@ -127,7 +127,7 @@ public enum JarvisTodayActivity {
         return steps.hourly.prefix(currentHour + 1).reduce(0, +)
     }
 
-    /// Counts of workouts per session type for the days in the range, including today.
+    /// Counts of workouts per session type for the days in the range, including today (gym and runs only).
     public static func workoutCounts(
         _ entries: [JarvisGymLogEntry],
         range: JarvisTodayRange,
@@ -135,13 +135,23 @@ public enum JarvisTodayActivity {
         calendar: Calendar = .current
     ) -> [JarvisGymSessionType: Int] {
         var counts: [JarvisGymSessionType: Int] = [:]
-        for entry in entriesInRange(entries, range: range, now: now, calendar: calendar) {
+        for entry in countedEntriesInRange(entries, range: range, now: now, calendar: calendar) {
             counts[entry.session, default: 0] += 1
         }
         return counts
     }
 
-    /// The workouts performed on the days in the range, including today.
+    /// Counted workouts (gym and runs only) performed on the days in the range, including today.
+    public static func countedEntriesInRange(
+        _ entries: [JarvisGymLogEntry],
+        range: JarvisTodayRange,
+        now: Date,
+        calendar: Calendar = .current
+    ) -> [JarvisGymLogEntry] {
+        entriesInRange(entries, range: range, now: now, calendar: calendar).filter(\.isCountedWorkout)
+    }
+
+    /// All recorded activities performed on the days in the range, including today.
     public static func entriesInRange(
         _ entries: [JarvisGymLogEntry],
         range: JarvisTodayRange,

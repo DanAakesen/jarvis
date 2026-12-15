@@ -153,24 +153,29 @@ public enum JarvisHealthLocalization {
         let normalized = JarvisHealthLogic.normalizedWorkoutType(value)
         let key: JarvisHealthLocalizationKey
         switch normalized {
-        case "50", "healthkit50", "traditionalstrengthtraining": key = .workoutTraditionalStrength
-        case "20", "healthkit20", "functionalstrengthtraining": key = .workoutFunctionalStrength
-        case "59", "healthkit59", "coretraining": key = .workoutCore
-        case "11", "healthkit11", "crosstraining": key = .workoutCrossTraining
-        case "63", "healthkit63", "highintensityintervaltraining", "hiit": key = .workoutHIIT
-        case "37", "healthkit37", "running", "run": key = .workoutRunning
-        case "walk", "walking", "52", "healthkit52": key = .workoutWalking
-        case "cycling": key = .workoutCycling
-        case "swimming": key = .workoutSwimming
-        case "hiking": key = .workoutHiking
-        case "yoga": key = .workoutYoga
-        case "rowing": key = .workoutRowing
-        case "elliptical": key = .workoutElliptical
-        case "stairclimbing", "stairs", "steptraining": key = .workoutStairClimbing
-        case "flexibility": key = .workoutFlexibility
-        case "mixedcardio": key = .workoutMixedCardio
-        case "jumprope": key = .workoutJumpRope
-        case "gym", "strengthtraining": key = .gym
+        case "50", "healthkit50", "rawvalue50", "traditionalstrengthtraining": key = .workoutTraditionalStrength
+        case "20", "healthkit20", "rawvalue20", "functionalstrengthtraining": key = .workoutFunctionalStrength
+        case "59", "healthkit59", "rawvalue59", "coretraining": key = .workoutCore
+        case "11", "healthkit11", "rawvalue11", "crosstraining": key = .workoutCrossTraining
+        case "63", "healthkit63", "rawvalue63", "highintensityintervaltraining", "hiit": key = .workoutHIIT
+        case "37", "healthkit37", "rawvalue37", "running", "run", "runs",
+             "outdoorrun", "outdoorrunning", "indoorrun", "indoorrunning",
+             "trailrun", "trailrunning", "treadmill", "treadmillrun", "treadmillrunning":
+            key = .workoutRunning
+        case "walk", "walking", "outdoorwalk", "outdoorwalking", "indoorwalk", "indoorwalking",
+             "52", "healthkit52", "rawvalue52":
+            key = .workoutWalking
+        case "cycling", "13", "healthkit13", "rawvalue13": key = .workoutCycling
+        case "swimming", "46", "healthkit46", "rawvalue46": key = .workoutSwimming
+        case "hiking", "24", "healthkit24", "rawvalue24": key = .workoutHiking
+        case "yoga", "57", "healthkit57", "rawvalue57": key = .workoutYoga
+        case "rowing", "35", "healthkit35", "rawvalue35": key = .workoutRowing
+        case "elliptical", "16", "healthkit16", "rawvalue16": key = .workoutElliptical
+        case "stairclimbing", "stairs", "steptraining", "44", "healthkit44", "rawvalue44": key = .workoutStairClimbing
+        case "flexibility", "19", "healthkit19", "rawvalue19": key = .workoutFlexibility
+        case "mixedcardio", "73", "healthkit73", "rawvalue73": key = .workoutMixedCardio
+        case "jumprope", "65", "healthkit65", "rawvalue65": key = .workoutJumpRope
+        case "gym", "strength", "strengthtraining", "weighttraining": key = .gym
         default: key = .workout
         }
         return string(key, language: language)

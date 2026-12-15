@@ -53,14 +53,20 @@ public struct WatchHomeSummary: Equatable, Sendable {
         return "\(count)\(isLowerBound ? "+" : "") tasks late"
     }
 
-    /// Minutes of training in the 7 days up to `now`, from the iPhone's workout rows (`start_at` or `workout_date`,
-    /// `duration_seconds`). Nil when no row in range has a duration, so the card shows no total rather than 0.
+    /// Minutes of counted training (gym and runs) in the 7 days up to `now`, from the iPhone's workout rows
+    /// (`workout_type`, `start_at` or `workout_date`, `duration_seconds`). Nil when no counted workout in range has a
+    /// duration, so the card shows no total rather than 0.
     public static func trainingMinutes(_ rows: [[String: JSONValue]], now: Date, calendar: Calendar = .current) -> Int? {
         let since = now.addingTimeInterval(-7 * 24 * 3600)
         var seconds = 0.0
         var found = false
         for row in rows {
-            guard case .number(let duration)? = row["duration_seconds"], duration.isFinite, duration > 0,
+            guard JarvisHealthLogic.workoutKind(
+                type: row["workout_type"]?.stringValue,
+                session: row["session"]?.stringValue,
+                isManual: row["manual_workout_id"]?.stringValue != nil
+            ).isCountedWorkout,
+                  case .number(let duration)? = row["duration_seconds"], duration.isFinite, duration > 0,
                   let date = workoutDate(row, calendar: calendar),
                   date >= since, date <= now.addingTimeInterval(60) else { continue }
             seconds += duration

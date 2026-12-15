@@ -148,7 +148,12 @@ struct JarvisHealthCards<Lifts: View>: View {
     }
     private func workoutRows(in window: JarvisHealthPeriod) -> [[String: JSONValue]] {
         data.workouts.items.filter { row in
-            day(row).map { (window.startDate...window.endDate).contains($0) } ?? false
+            guard JarvisHealthLogic.workoutKind(
+                type: row["workout_type"]?.stringValue,
+                session: row["session"]?.stringValue,
+                isManual: row["manual_workout_id"]?.stringValue != nil
+            ).isCountedWorkout else { return false }
+            return day(row).map { (window.startDate...window.endDate).contains($0) } ?? false
         }
     }
 

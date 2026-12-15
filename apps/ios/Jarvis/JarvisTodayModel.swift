@@ -107,7 +107,7 @@ final class JarvisTodayModel: ObservableObject {
         return JarvisHealthLogic.sessionTarget(gym + run, days: activity.range.dayCount)
     }
     var periodWorkouts: [JarvisGymLogEntry] {
-        JarvisTodayActivity.entriesInRange(workouts.value ?? [], range: activity.range, now: now, calendar: timeCalendar)
+        JarvisTodayActivity.countedEntriesInRange(workouts.value ?? [], range: activity.range, now: now, calendar: timeCalendar)
             .sorted { $0.performedAt > $1.performedAt }
     }
 

@@ -134,7 +134,7 @@ public struct JarvisTrainingWeek: Equatable, Identifiable, Sendable {
     public let weekStart: String
     public let gym: Int
     public let runs: Int
-    /// All recorded minutes, including workouts that are neither gym nor run.
+    /// Recorded workout minutes (gym and run only; other activities are excluded).
     public let minutes: Double
     public let gymMinutes: Double
     public let runMinutes: Double
@@ -152,7 +152,6 @@ public enum JarvisTrainingWeeks {
         guard count > 0, let current = JarvisHealthDays.weekStart(of: today) else { return [] }
         var gym: [String: Int] = [:]
         var runs: [String: Int] = [:]
-        var minutes: [String: Double] = [:]
         var gymMinutes: [String: Double] = [:]
         var runMinutes: [String: Double] = [:]
         for entry in entries {
@@ -167,7 +166,6 @@ public enum JarvisTrainingWeeks {
                 runMinutes[week, default: 0] += recorded
             case .other: break
             }
-            minutes[week, default: 0] += recorded
         }
         let hasTarget = (gymTarget ?? 0) > 0 || (runTarget ?? 0) > 0
         var result: [JarvisTrainingWeek] = []
@@ -175,9 +173,11 @@ public enum JarvisTrainingWeeks {
             guard let start = JarvisHealthDays.adding(-7 * back, to: current) else { continue }
             let gymCount = gym[start] ?? 0
             let runCount = runs[start] ?? 0
+            let gymMin = gymMinutes[start] ?? 0
+            let runMin = runMinutes[start] ?? 0
             let onTarget = hasTarget && Double(gymCount) >= (gymTarget ?? 0) && Double(runCount) >= (runTarget ?? 0)
-            result.append(JarvisTrainingWeek(weekStart: start, gym: gymCount, runs: runCount, minutes: minutes[start] ?? 0,
-                                             gymMinutes: gymMinutes[start] ?? 0, runMinutes: runMinutes[start] ?? 0,
+            result.append(JarvisTrainingWeek(weekStart: start, gym: gymCount, runs: runCount, minutes: gymMin + runMin,
+                                             gymMinutes: gymMin, runMinutes: runMin,
                                              isOnTarget: onTarget, isCurrent: back == 0))
         }
         return result
@@ -191,15 +191,17 @@ public enum JarvisTrainingWeeks {
         let hasTarget = (gymTarget ?? 0) > 0 || (runTarget ?? 0) > 0
         return window.buckets(.week).map { bucket in
             let inside = entries.filter { bucket.contains($0.day) }
-            func minutes(_ kind: JarvisHealthLogic.WorkoutKind?) -> Double {
-                inside.filter { kind == nil || $0.kind == kind }
+            func minutes(_ kind: JarvisHealthLogic.WorkoutKind) -> Double {
+                inside.filter { $0.kind == kind }
                     .reduce(0) { $0 + ($1.minutes.isFinite && $1.minutes > 0 ? $1.minutes : 0) }
             }
             let gym = inside.filter { $0.kind == .gym }.count
             let runs = inside.filter { $0.kind == .run }.count
+            let gymMin = minutes(.gym)
+            let runMin = minutes(.run)
             let onTarget = hasTarget && Double(gym) >= (gymTarget ?? 0) && Double(runs) >= (runTarget ?? 0)
-            return JarvisTrainingWeek(weekStart: bucket.start, gym: gym, runs: runs, minutes: minutes(nil),
-                                      gymMinutes: minutes(.gym), runMinutes: minutes(.run),
+            return JarvisTrainingWeek(weekStart: bucket.start, gym: gym, runs: runs, minutes: gymMin + runMin,
+                                      gymMinutes: gymMin, runMinutes: runMin,
                                       isOnTarget: onTarget, isCurrent: window.isInProgress(bucket))
         }
     }

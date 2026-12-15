@@ -194,7 +194,11 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
         return Double(data.workouts.items.filter { row in
             let date = date(row["workout_date"]) ?? date(row["start_at"])
             guard let date, date >= period.startDate, date <= period.endDate else { return false }
-            return JarvisHealthLogic.workoutKind(row["workout_type"]?.stringValue) == kind
+            return JarvisHealthLogic.workoutKind(
+                type: row["workout_type"]?.stringValue,
+                session: row["session"]?.stringValue,
+                isManual: row["manual_workout_id"]?.stringValue != nil
+            ) == kind
         }.count)
     }
 }
@@ -251,6 +255,11 @@ struct JarvisHealthSessionsSection: View {
 
     private var recentSessions: [[String: JSONValue]] {
         read.items.filter { row in
+            guard JarvisHealthLogic.workoutKind(
+                type: row["workout_type"]?.stringValue,
+                session: row["session"]?.stringValue,
+                isManual: row["manual_workout_id"]?.stringValue != nil
+            ).isCountedWorkout else { return false }
             let day = date(row["workout_date"]) ?? date(row["start_at"])
             return day.map { $0 >= period.startDate && $0 <= period.endDate } == true
         }

@@ -124,21 +124,60 @@ public enum JarvisHealthLogic {
 
     public static func workoutKind(_ value: String?) -> WorkoutKind {
         // Older sync versions encoded the Objective-C enum's debug description instead of its activity name.
-        let raw = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let numeric = raw.replacingOccurrences(of: #"^HKWorkoutActivityType\(rawValue: ([0-9]+)\)$"#,
-                                               with: "$1", options: .regularExpression)
-        if let code = UInt(numeric) {
-            if [20, 50, 11, 59, 63].contains(code) { return .gym }
-            if code == 37 { return .run }
-        }
         let normalized = normalizedWorkoutType(value)
-        if ["healthkit20", "healthkit50", "healthkit11", "healthkit59", "healthkit63"].contains(normalized) { return .gym }
-        if normalized == "healthkit37" { return .run }
-        if ["gym", "strengthtraining", "traditionalstrengthtraining", "functionalstrengthtraining",
-            "highintensityintervaltraining", "hiit", "crosstraining", "coretraining"].contains(normalized) {
+        let codeText: String
+        if normalized.hasPrefix("healthkit") {
+            codeText = String(normalized.dropFirst("healthkit".count))
+        } else if normalized.hasPrefix("rawvalue") {
+            codeText = String(normalized.dropFirst("rawvalue".count))
+        } else {
+            codeText = normalized
+        }
+        if let code = UInt(codeText) {
+            if code == 20 || code == 50 { return .gym }
+            if code == 37 { return .run }
+            return .other
+        }
+        if [
+            "gym", "strength", "strengthtraining",
+            "traditionalstrengthtraining", "functionalstrengthtraining", "weighttraining",
+            "chest", "back", "arms", "legs",
+            "chesttricepscore", "backbicepscore", "armsshoulders", "legscore"
+        ].contains(normalized) {
             return .gym
         }
-        if ["run", "running"].contains(normalized) { return .run }
+        if [
+            "run", "runs", "running",
+            "outdoorrun", "outdoorrunning", "indoorrun", "indoorrunning",
+            "trailrun", "trailrunning",
+            "treadmill", "treadmillrun", "treadmillrunning"
+        ].contains(normalized) {
+            return .run
+        }
+        return .other
+    }
+
+    public static func isCountedWorkout(_ value: String?) -> Bool {
+        workoutKind(value).isCountedWorkout
+    }
+
+    /// Classifies a workout row using its activity type plus explicit manual gym split metadata when present.
+    /// Standalone HealthKit activities (walking, HIIT, cross/core training, generic cardio, ...) stay `.other`.
+    public static func workoutKind(
+        type: String?,
+        session: String? = nil,
+        muscleGroups: [JarvisMuscleGroup] = [],
+        isManual: Bool = false
+    ) -> WorkoutKind {
+        let primary = workoutKind(type)
+        if primary.isCountedWorkout { return primary }
+        if isManual && muscleGroups.contains(where: { $0 != .cardio }) { return .gym }
+        if let session, let parsed = JarvisGymSessionType(rawValue: session.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            switch parsed {
+            case .chest, .back, .arms, .legs, .strength: return .gym
+            case .cardio, .other: break
+            }
+        }
         return .other
     }
 
@@ -213,6 +252,9 @@ public enum JarvisHealthLogic {
         case gym
         case run
         case other
+
+        /// Only gym (strength) and running sessions count as workouts.
+        public var isCountedWorkout: Bool { self != .other }
     }
 
     public enum BodyMetric: Sendable {
@@ -228,16 +270,31 @@ public struct JarvisHealthWorkoutIdentity: Sendable {
     public enum Source: Sendable { case healthKit, manual }
     public let source: Source
     public let id: String?
+    public let healthKitID: String?
     public let start: Date
     public let kind: JarvisHealthLogic.WorkoutKind
 
-    public init(id: String?, start: Date, kind: JarvisHealthLogic.WorkoutKind, source: Source = .healthKit) {
+    public init(
+        id: String?,
+        start: Date,
+        kind: JarvisHealthLogic.WorkoutKind,
+        source: Source = .healthKit,
+        healthKitID: String? = nil
+    ) {
         self.source = source
-        self.id = id; self.start = start; self.kind = kind
+        self.id = id
+        self.healthKitID = healthKitID ?? (source == .healthKit ? id : nil)
+        self.start = start
+        self.kind = kind
     }
 
     public func matches(_ other: Self) -> Bool {
+        if let healthKitID, let otherHealthKitID = other.healthKitID {
+            return healthKitID.lowercased() == otherHealthKitID.lowercased()
+        }
         if source == other.source, let id, let otherID = other.id { return id.lowercased() == otherID.lowercased() }
+        // Non-workout activities (walks, generic cardio, ...) never merge across manual and HealthKit by time.
+        if source != other.source, !kind.isCountedWorkout { return false }
         guard kind == other.kind else { return false }
         return abs(start.timeIntervalSince(other.start)) < (kind == .gym ? 7200 : 90)
     }

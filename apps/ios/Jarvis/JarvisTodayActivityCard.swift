@@ -147,7 +147,7 @@ struct JarvisTodayActivityCard: View {
         let section = model.workouts
         let entries = section.value
         let week = entries.map {
-            JarvisTodayActivity.entriesInRange($0, range: .week, now: model.now, calendar: JarvisHealthSyncWindow.calendar)
+            JarvisTodayActivity.countedEntriesInRange($0, range: .week, now: model.now, calendar: JarvisHealthSyncWindow.calendar)
         }
         return JarvisKpiTile(
             label: copy(.vitalTraining), systemImage: "dumbbell",
@@ -155,7 +155,7 @@ struct JarvisTodayActivityCard: View {
             unit: week == nil ? nil : copy(.thisWeek)
         ) {
             if let entries {
-                JarvisHomeSparkBars(values: weekBars(entries), height: JarvisHomeMetrics.sparkTrainingHeight)
+                JarvisHomeSparkBars(values: weekBars(entries.filter(\.isCountedWorkout)), height: JarvisHomeMetrics.sparkTrainingHeight)
             } else {
                 missingFoot(section.isLoading, section.failure, copy(.vitalTraining))
             }

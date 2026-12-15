@@ -84,6 +84,18 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
         }
     }
 
+    public var workoutKind: JarvisHealthLogic.WorkoutKind {
+        JarvisHealthLogic.workoutKind(
+            type: workoutType,
+            session: session.rawValue,
+            muscleGroups: muscleGroups,
+            isManual: manualWorkoutID != nil
+        )
+    }
+
+    /// Only gym (strength / manual gym splits) and running sessions count as workouts.
+    public var isCountedWorkout: Bool { workoutKind.isCountedWorkout }
+
     public init(
         performedAt: Date,
         session: JarvisGymSessionType,
@@ -136,11 +148,12 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
         self.others = others
     }
 
-    /// A Health workout matches a saved log of the same session. A Health strength workout has no muscle group, so it
-    /// matches any saved log that is not cardio.
+    /// A Health workout matches a saved log of the same counted session. A Health strength workout has no muscle group,
+    /// so it matches any saved gym split. Non-workout activities (walks, yoga, ...) never merge by time alone.
     static func sameWorkout(_ saved: JarvisGymSessionType, _ health: JarvisGymSessionType) -> Bool {
+        if saved == .other || health == .other { return false }
         if saved == health { return true }
-        return health == .strength && saved != .cardio && saved != .other
+        return health == .strength && saved != .cardio
     }
 
     public func entries(since: Date) async throws -> [JarvisGymLogEntry] {

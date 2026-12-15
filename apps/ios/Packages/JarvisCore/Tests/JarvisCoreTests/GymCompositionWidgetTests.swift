@@ -3,7 +3,7 @@ import XCTest
 @testable import JarvisCore
 
 final class GymCompositionWidgetTests: XCTestCase {
-    func testRollingActivityUsesLocalCalendarDaysAndAllWorkoutKinds() throws {
+    func testRollingActivityUsesLocalCalendarDaysAndCountedWorkoutsOnly() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
         let formatter = ISO8601DateFormatter()
@@ -13,9 +13,10 @@ final class GymCompositionWidgetTests: XCTestCase {
         let today = calendar.startOfDay(for: now)
         let workouts: [JarvisWidgetWorkout] = [
             .init(date: first.addingTimeInterval(-1), kind: .run, calories: 900),
-            .init(date: first, kind: .other, calories: 100.4),
+            .init(date: first, kind: .run, calories: 100.4),
+            .init(date: first.addingTimeInterval(3600), kind: .other, calories: 220),
             .init(date: try date("2026-10-26T17:00:00Z"), kind: .lift, calories: 150.4),
-            .init(date: now.addingTimeInterval(60), kind: .other, calories: 800)
+            .init(date: now.addingTimeInterval(60), kind: .run, calories: 800)
         ]
         let data = JarvisWidgetBuilder.gym(now: now, calendar: calendar, dailySteps: [first: 500, today: 0],
                                           workouts: workouts, stepGoal: 6000, liftTarget: 4, runTarget: 1)
@@ -42,7 +43,10 @@ final class GymCompositionWidgetTests: XCTestCase {
             JarvisWidgetBuilder.gym(now: now, calendar: calendar, dailySteps: [previous: 4000], workouts: workouts,
                                     stepGoal: 6000, liftTarget: 4, runTarget: 1)
         }
-        let mixed = gym([.init(date: previous, kind: .other), .init(date: today, kind: .run, calories: 150)])
+        let walkOnly = gym([.init(date: previous, kind: .other, calories: 120)])
+        XCTAssertEqual(walkOnly.rollingActivity(at: now, calendar: calendar),
+                       .init(dailySteps: [nil, nil, nil, nil, nil, 4000, nil], workouts: 0, workoutKcal: 0))
+        let mixed = gym([.init(date: previous, kind: .lift), .init(date: previous, kind: .other), .init(date: today, kind: .run, calories: 150)])
         XCTAssertEqual(mixed.rollingActivity(at: now, calendar: calendar)?.workouts, 2)
         XCTAssertNil(mixed.rollingActivity(at: now, calendar: calendar)?.workoutKcal)
         XCTAssertEqual(gym([]).rollingActivity(at: now, calendar: calendar)?.workoutKcal, 0)
@@ -89,7 +93,7 @@ final class GymCompositionWidgetTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(percentages.first).value, 25, accuracy: 0.00001)
     }
 
-    func testDailyActivityIncludesOtherWorkoutKindsAndRollsOverAtMidnight() throws {
+    func testDailyActivityExcludesOtherWorkoutKindsAndRollsOverAtMidnight() throws {
         let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-29T23:55:00Z"))
         var calendar = Calendar(identifier: .iso8601)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
@@ -99,13 +103,14 @@ final class GymCompositionWidgetTests: XCTestCase {
                                     workouts: workouts, stepGoal: 6000, liftTarget: 4, runTarget: 1)
         }
         let lift = JarvisWidgetWorkout(date: today, kind: .lift, calories: 180)
-        let swimming = JarvisWidgetWorkout(date: now, kind: .other, calories: 75)
+        let walking = JarvisWidgetWorkout(date: now, kind: .other, calories: 75)
         let yesterday = JarvisWidgetWorkout(date: today.addingTimeInterval(-1), kind: .run, calories: 100)
-        let data = gym([lift, swimming, yesterday])
-        XCTAssertEqual(data.dayActivity, .init(steps: 4200, workouts: 2, workoutKcal: 255))
+        let data = gym([lift, walking, yesterday])
+        XCTAssertEqual(data.dayActivity, .init(steps: 4200, workouts: 1, workoutKcal: 180))
         XCTAssertEqual(data.liftsDone, 1)
+        XCTAssertEqual(gym([walking]).dayActivity, .init(steps: 4200, workouts: 0, workoutKcal: 0))
         XCTAssertEqual(gym([]).dayActivity?.workoutKcal, 0)
-        XCTAssertNil(gym([lift, .init(date: now, kind: .other)]).dayActivity?.workoutKcal)
+        XCTAssertNil(gym([lift, .init(date: now, kind: .run)]).dayActivity?.workoutKcal)
 
         let snapshot = JarvisWidgetSnapshot(gym: .init(status: .ok, value: data))
         let plan = JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: .gym, now: now, calendar: calendar)

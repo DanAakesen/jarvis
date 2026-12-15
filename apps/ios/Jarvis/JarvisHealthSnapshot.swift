@@ -172,10 +172,16 @@ enum JarvisHealthSeries {
             } else {
                 groups = []
             }
+            let kind = JarvisHealthLogic.workoutKind(
+                type: row["workout_type"]?.stringValue,
+                session: row["session"]?.stringValue,
+                muscleGroups: groups,
+                isManual: row["manual_workout_id"]?.stringValue != nil
+            )
             return JarvisHealthSession(
                 id: id, row: row, day: day, start: start,
                 name: workoutName(row, language: language),
-                kind: JarvisHealthLogic.workoutKind(row["workout_type"]?.stringValue),
+                kind: kind,
                 minutes: row["duration_seconds"]?.numberValue.map { $0 / 60 },
                 averageHeartRate: row["avg_heart_rate"]?.numberValue, kcal: workoutKcal(row),
                 muscleGroups: groups, manualID: row["manual_workout_id"]?.stringValue,

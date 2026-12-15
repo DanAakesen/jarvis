@@ -59,7 +59,7 @@ public enum JarvisWidgetBuilder {
             calories: Int(thisWeek.reduce(0) { $0 + ($1.calories ?? 0) }.rounded()),
             weeks: weeks
         )
-        let recent = workouts.filter { $0.date >= (days.first ?? today) && $0.date <= now }
+        let recent = training.filter { $0.date >= (days.first ?? today) && $0.date <= now }
         let byDay = Dictionary(grouping: recent) { calendar.startOfDay(for: $0.date) }
         data.activityDays = days.map { day in
             let sessions = byDay[day] ?? []

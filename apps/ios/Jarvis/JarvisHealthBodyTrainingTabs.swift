@@ -133,7 +133,7 @@ struct JarvisHealthBodyTab: View {
 /// The Training tab's choices. The page owns them so they survive a switch of tab.
 struct JarvisHealthTrainingState {
     enum Filter: Hashable, Identifiable {
-        case all, gym, run
+        case all, gym, run, activities
         case group(JarvisMuscleGroup)
 
         var id: String {
@@ -141,6 +141,7 @@ struct JarvisHealthTrainingState {
             case .all: "all"
             case .gym: "gym"
             case .run: "run"
+            case .activities: "activities"
             case .group(let group): "group.\(group.rawValue)"
             }
         }
@@ -150,11 +151,19 @@ struct JarvisHealthTrainingState {
             case .all: "All"
             case .gym: "Gym"
             case .run: "Run"
+            case .activities: "Activities"
             case .group(let group): group.title
             }
         }
 
-        static let options: [Filter] = [.all, .gym, .run] + JarvisMuscleGroup.allCases.map(Filter.group)
+        func accessibilityIdentifier(prefix: String) -> String {
+            switch self {
+            case .activities: ""
+            default: "\(prefix).\(id)"
+            }
+        }
+
+        static let options: [Filter] = [.all, .gym, .run] + JarvisMuscleGroup.allCases.map(Filter.group) + [.activities]
     }
 
     var filter = Filter.all
@@ -185,7 +194,7 @@ struct JarvisHealthTrainingTab: View {
     private var weekCount: Int { span.weeks ?? 52 }
 
     private var read: JarvisHealthRead { snapshot.data.workouts }
-    private var sessions: [JarvisHealthSession] { derived.sessions }
+    private var countedSessions: [JarvisHealthSession] { derived.countedSessions }
     private var targets: JarvisHealthTargets.Values? { snapshot.data.trainingTargets?.targets }
     private var weeks: [JarvisTrainingWeek] { derived.trainingWeeks(span) }
     /// Each week's last day by its first, read from the period's own days.
@@ -209,7 +218,7 @@ struct JarvisHealthTrainingTab: View {
             recordsPanel.jarvisTypeBoundary()
         }
         .onChange(of: records.map(\.entry.id)) { _, _ in openSwipe?.wrappedValue = nil }
-        .onChange(of: sessions.map(\.id)) { _, _ in openSwipe?.wrappedValue = nil }
+        .onChange(of: derived.sessions.map(\.id)) { _, _ in openSwipe?.wrappedValue = nil }
     }
 
     /// Entries kept on this iPhone: never counted as saved, sent once with their own key.
@@ -311,7 +320,7 @@ struct JarvisHealthTrainingTab: View {
         let ends = weekEnds
         return JarvisPanel(title: "Against target") {
             Text(targetText).jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-            if sessions.isEmpty {
+            if countedSessions.isEmpty {
                 JarvisHealthReadStatus(read: read, emptyText: "No workouts recorded yet.", language: snapshot.language, retry: actions.retry)
             } else {
                 VStack(spacing: 0) {
@@ -352,10 +361,10 @@ struct JarvisHealthTrainingTab: View {
         let palette = design.palette
         // Rates are per finished week: the week holding today is still running, so it never pulls them down.
         let finished = weeks.filter { !$0.isCurrent }
-        let list = windowSessions
+        let list = windowCountedSessions
         let totalMinutes = weeks.reduce(0) { $0 + $1.minutes }
         return JarvisPanel(title: "Training time", subtitle: span.periodTitle) {
-            if sessions.isEmpty {
+            if countedSessions.isEmpty {
                 JarvisHealthNote(text: "Training time appears once a workout is recorded.")
             } else {
                 if weekCount == 1 {
@@ -363,8 +372,7 @@ struct JarvisHealthTrainingTab: View {
                     JarvisLegend(items: [
                         JarvisLegendItem(id: "gym", title: "Gym", value: nil, color: palette.accent),
                         JarvisLegendItem(id: "run", title: "Run", value: nil, color: palette.accent2),
-                    ] + (list.contains { $0.kind == .other }
-                        ? [JarvisLegendItem(id: "other", title: "Other", value: nil, color: palette.data4)] : []))
+                    ])
                 } else {
                     JarvisTrainingBars(weeks: weeks)
                     JarvisLegend(items: [
@@ -396,11 +404,11 @@ struct JarvisHealthTrainingTab: View {
         return facts
     }
 
-    /// The last seven days' sessions, one block each on its day.
+    /// The last seven days' counted workouts, one block each on its day.
     private var weekStrip: some View {
         let palette = design.palette
         let days = derived.window(span)?.days ?? []
-        let list = windowSessions
+        let list = windowCountedSessions
         return JarvisSessionStrip(days: days.map { day -> JarvisSessionStrip.Day in
             let blocks = list.filter { $0.day == day }.reversed().map { session -> JarvisSessionStrip.Block in
                 switch session.kind {
@@ -413,14 +421,18 @@ struct JarvisHealthTrainingTab: View {
         }, summary: "\(list.count) \(list.count == 1 ? "session" : "sessions") in the last 7 days")
     }
 
-    /// Only the sessions inside the period.
+    /// All recorded activities inside the period (including raw activities like walks).
     private var windowSessions: [JarvisHealthSession] { derived.sessions(in: span) }
+
+    /// Counted workouts (gym and runs only) inside the period.
+    private var windowCountedSessions: [JarvisHealthSession] { derived.countedSessions(in: span) }
 
     private var filtered: [JarvisHealthSession] {
         switch state.filter {
-        case .all: return windowSessions
-        case .gym: return windowSessions.filter { $0.kind == .gym }
-        case .run: return windowSessions.filter { $0.kind == .run }
+        case .all: return windowCountedSessions
+        case .gym: return windowCountedSessions.filter { $0.kind == .gym }
+        case .run: return windowCountedSessions.filter { $0.kind == .run }
+        case .activities: return windowSessions.filter { !$0.kind.isCountedWorkout }
         case .group(let group):
             // Older workouts are not all loaded, so a result there would look complete and not be.
             guard let from = snapshot.savedWorkoutsFrom else { return windowSessions.filter { $0.muscleGroups.contains(group) } }
@@ -431,7 +443,10 @@ struct JarvisHealthTrainingTab: View {
     private var sessionsPanel: some View {
         let palette = design.palette
         let list = filtered
-        return JarvisPanel(title: "Sessions", subtitle: "\(windowSessions.count) in the \(span.periodTitle.lowercased())") {
+        let subtitle = state.filter == .activities
+            ? "\(list.count) \(list.count == 1 ? "activity" : "activities") in the \(span.periodTitle.lowercased())"
+            : "\(windowCountedSessions.count) in the \(span.periodTitle.lowercased())"
+        return JarvisPanel(title: "Sessions", subtitle: subtitle) {
             if let from = snapshot.savedWorkoutsFrom {
                 JarvisHealthNote(text: "Not all older saved workouts are shown. Muscle groups, editing and the muscle-group filter cover workouts since \(format.day(from)) only.")
                     .accessibilityIdentifier("health.sessions.coverage")
@@ -439,7 +454,12 @@ struct JarvisHealthTrainingTab: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: theme.spacing.small) {
                     ForEach(Filter.options) { option in
-                        JarvisChip(title: option.title, isOn: state.filter == option, isLarge: false, identifier: "health.sessions.\(option.id)") {
+                        JarvisChip(
+                            title: option.title,
+                            isOn: state.filter == option,
+                            isLarge: false,
+                            identifier: option.accessibilityIdentifier(prefix: "health.sessions")
+                        ) {
                             state.filter = option
                             state.visibleSessions = 10
                         }
@@ -447,7 +467,12 @@ struct JarvisHealthTrainingTab: View {
                 }
             }
             if list.isEmpty {
-                JarvisHealthReadStatus(read: read, emptyText: "No sessions of this kind.", language: snapshot.language, retry: actions.retry)
+                JarvisHealthReadStatus(
+                    read: read,
+                    emptyText: state.filter == .activities ? "No other activities in this period." : "No sessions of this kind.",
+                    language: snapshot.language,
+                    retry: actions.retry
+                )
             } else {
                 VStack(spacing: 0) {
                     JarvisHealthTableRow {
