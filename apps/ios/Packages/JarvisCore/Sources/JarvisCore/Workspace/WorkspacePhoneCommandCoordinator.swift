@@ -54,15 +54,37 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
     }
 
     public private(set) var isBackgrounded = false
+    public private(set) var isLocked = false
     public private(set) var pendingCommands: [String: PendingPhoneCommand] = [:]
     public private(set) var inFlightAcknowledgements: [String: PendingPhoneCommand] = [:]
     private var settledCommands: [String: Int64] = [:]
+
+    /// True only when the app is neither backgrounded nor behind the lock cover.
+    public var phoneLookupsAvailable: Bool {
+        !isBackgrounded && !isLocked
+    }
 
     public var hasInFlightAcknowledgements: Bool {
         !inFlightAcknowledgements.isEmpty
     }
 
     public init() {}
+
+    /// Builds the device capability snapshot that matches what the phone can actually execute right now.
+    /// Keeps `kind == .phone` so Voice/CarPlay and non-location workspace commands stay connected, while disabling
+    /// phone-only Apple Maps and precise-location flags whenever the app is backgrounded, locked, or inactive so the
+    /// server picks server-capable lookups up front instead of routing to the phone first.
+    public func deviceCapabilities(label: String = "iPhone", isAppActive: Bool) -> WorkspaceDevice {
+        let lookupsAvailable = phoneLookupsAvailable && isAppActive
+        return WorkspaceDevice(
+            kind: .phone,
+            label: label,
+            appleMaps: lookupsAvailable,
+            appleMapsNearby: lookupsAvailable,
+            appleMapsNearest: lookupsAvailable,
+            preciseLocation: lookupsAvailable
+        )
+    }
 
     public mutating func begin(
         command: WorkspaceCommand,
@@ -88,7 +110,7 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
             expiresAtMilliseconds: expiresAtMilliseconds,
             sessionId: sessionId
         )
-        if isBackgrounded || !isAppActive {
+        if !phoneLookupsAvailable || !isAppActive {
             settledCommands[id] = expiresAtMilliseconds
             inFlightAcknowledgements[id] = pending
             return .refuseImmediately(pending, reason: pending.inactiveRefusalReason)
@@ -141,12 +163,30 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
         isBackgrounded = false
     }
 
+    /// Updates lock-cover state. Locking drains unexpired in-flight phone commands for explicit refusal without
+    /// closing an active Voice `/now/events` connection.
+    public mutating func setLocked(_ locked: Bool, nowMilliseconds: Int64) -> [PendingPhoneCommand] {
+        isLocked = locked
+        guard locked else { return [] }
+        pruneSettled(nowMilliseconds: nowMilliseconds)
+        let drained = pendingCommands.values
+            .filter { $0.expiresAtMilliseconds > nowMilliseconds }
+            .sorted { $0.commandId < $1.commandId }
+        for command in drained {
+            settledCommands[command.commandId] = command.expiresAtMilliseconds
+            inFlightAcknowledgements[command.commandId] = command
+        }
+        pendingCommands.removeAll()
+        return drained
+    }
+
     public mutating func connectionInterrupted() {
         pendingCommands.removeAll()
     }
 
     public mutating func reset() {
         isBackgrounded = false
+        isLocked = false
         pendingCommands.removeAll()
         inFlightAcknowledgements.removeAll()
         settledCommands.removeAll()

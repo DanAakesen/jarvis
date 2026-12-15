@@ -500,6 +500,75 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         XCTAssertTrue(state.leaseEnded)
         hungAckGate.open()
     }
+
+    func testPhoneCommandCoordinatorCapabilitiesTrackBackgroundLockAndActiveState() {
+        var coordinator = WorkspacePhoneCommandCoordinator()
+        let now: Int64 = 1_700_000_000_000
+        let expires = now + 20_000
+
+        // Active, unlocked foreground advertises full phone lookup capabilities.
+        let activeCaps = coordinator.deviceCapabilities(isAppActive: true)
+        XCTAssertEqual(activeCaps.kind, .phone)
+        XCTAssertEqual(activeCaps.appleMaps, true)
+        XCTAssertEqual(activeCaps.appleMapsNearby, true)
+        XCTAssertEqual(activeCaps.appleMapsNearest, true)
+        XCTAssertEqual(activeCaps.preciseLocation, true)
+
+        // Inactive app (e.g. cover/transition) disables lookup flags and refuses immediately without prompting.
+        let inactiveCaps = coordinator.deviceCapabilities(isAppActive: false)
+        XCTAssertEqual(inactiveCaps.kind, .phone)
+        XCTAssertEqual(inactiveCaps.appleMaps, false)
+        XCTAssertEqual(inactiveCaps.appleMapsNearby, false)
+        XCTAssertEqual(inactiveCaps.appleMapsNearest, false)
+        XCTAssertEqual(inactiveCaps.preciseLocation, false)
+
+        // Background Voice/CarPlay keeps kind == .phone but advertises all four phone lookup flags as false.
+        _ = coordinator.suspendForBackground(nowMilliseconds: now)
+        let backgroundCaps = coordinator.deviceCapabilities(isAppActive: true)
+        XCTAssertEqual(backgroundCaps.kind, .phone)
+        XCTAssertEqual(backgroundCaps.appleMaps, false)
+        XCTAssertEqual(backgroundCaps.appleMapsNearby, false)
+        XCTAssertEqual(backgroundCaps.appleMapsNearest, false)
+        XCTAssertEqual(backgroundCaps.preciseLocation, false)
+
+        // Locking while backgrounded keeps capabilities false; resuming while still locked keeps them false.
+        _ = coordinator.setLocked(true, nowMilliseconds: now + 100)
+        coordinator.resumeFromBackground()
+        let lockedForegroundCaps = coordinator.deviceCapabilities(isAppActive: true)
+        XCTAssertEqual(lockedForegroundCaps.kind, .phone)
+        XCTAssertEqual(lockedForegroundCaps.appleMaps, false)
+        XCTAssertEqual(lockedForegroundCaps.appleMapsNearby, false)
+        XCTAssertEqual(lockedForegroundCaps.appleMapsNearest, false)
+        XCTAssertEqual(lockedForegroundCaps.preciseLocation, false)
+
+        // Phone lookups arriving while locked are refused immediately (never starting CoreLocation/MapKit).
+        let lockedCmd = WorkspaceCommand(commandId: "loc-locked", operation: "current-location", fields: ["target": .string("phone")])
+        let expectedLocked = PendingPhoneCommand(commandId: "loc-locked", kind: .currentLocation, expiresAtMilliseconds: expires)
+        XCTAssertEqual(
+            coordinator.begin(command: lockedCmd, expiresAtMilliseconds: expires, nowMilliseconds: now + 200, isAppActive: true),
+            .refuseImmediately(expectedLocked, reason: expectedLocked.inactiveRefusalReason)
+        )
+        coordinator.finishAcknowledgement(commandId: "loc-locked")
+
+        // Unlocking in foreground restores all four lookup flags, and locking again drains any active lookup.
+        XCTAssertTrue(coordinator.setLocked(false, nowMilliseconds: now + 300).isEmpty)
+        let restoredCaps = coordinator.deviceCapabilities(isAppActive: true)
+        XCTAssertEqual(restoredCaps.appleMaps, true)
+        XCTAssertEqual(restoredCaps.appleMapsNearby, true)
+        XCTAssertEqual(restoredCaps.appleMapsNearest, true)
+        XCTAssertEqual(restoredCaps.preciseLocation, true)
+
+        let mapCmd = WorkspaceCommand(commandId: "map-lock-drain", operation: "apple-maps", fields: ["query": .string("coffee")])
+        let expectedMap = PendingPhoneCommand(commandId: "map-lock-drain", kind: .appleMaps, expiresAtMilliseconds: expires)
+        XCTAssertEqual(
+            coordinator.begin(command: mapCmd, expiresAtMilliseconds: expires, nowMilliseconds: now + 400, isAppActive: true),
+            .startLookup(expectedMap)
+        )
+        XCTAssertEqual(coordinator.setLocked(true, nowMilliseconds: now + 500), [expectedMap])
+        XCTAssertTrue(coordinator.hasInFlightAcknowledgements)
+        coordinator.finishAcknowledgement(commandId: "map-lock-drain")
+        XCTAssertFalse(coordinator.hasInFlightAcknowledgements)
+    }
 }
 
 @MainActor

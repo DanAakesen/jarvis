@@ -4,6 +4,7 @@ import UIKit
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
     @AppStorage("jarvis.appTheme") private var storedTheme = "system"
     @EnvironmentObject private var navigation: JarvisNavigationModel
     @StateObject private var workspaceRuntime: WorkspaceRuntime
@@ -379,10 +380,14 @@ struct ContentView: View {
                         shell.query = String(argument.dropFirst("--screenshot-search=".count))
                     }
 #endif
+                    workspaceRuntime.setLocked(backgroundPaused)
                     if scenePhase == .background {
                         workspaceRuntime.suspendForBackground(keepStreamOpen: voiceModel.isSessionActive)
                     }
                     await workspaceRuntime.run()
+                }
+                .onChange(of: backgroundPaused) { _, paused in
+                    workspaceRuntime.setLocked(paused)
                 }
                 .onChange(of: voiceModel.returnToChatRequested, initial: true) { _, _ in
                     returnToChatAfterVoiceIfNeeded()
@@ -391,7 +396,9 @@ struct ContentView: View {
                     if wasActive && !isActive && !voiceModel.showsConnectionRecovery {
                         workspaceRuntime.endVoiceVisuals()
                     }
-                    if wasActive && !isActive && scenePhase == .background {
+                    if !wasActive && isActive && scenePhase == .background {
+                        workspaceRuntime.suspendForBackground(keepStreamOpen: true)
+                    } else if wasActive && !isActive && scenePhase == .background {
                         workspaceRuntime.suspendForBackground(keepStreamOpen: false)
                     }
                 }

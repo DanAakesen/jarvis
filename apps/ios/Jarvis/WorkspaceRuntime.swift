@@ -104,7 +104,8 @@ final class WorkspaceRuntime: ObservableObject {
         }
     }
 
-    /// Refuses any in-flight foreground phone-dependent commands (`current-location`, `apple-maps`) and waits
+    /// Refuses any in-flight foreground phone-dependent commands (`current-location`, `apple-maps`), republishes
+    /// downgraded phone-lookup capabilities when keeping `/now/events` open for background Voice/CarPlay, and waits
     /// (bounded) for all claimed, drained, and immediate-refusal acknowledgements before pausing `/now/events`
     /// on backgrounding, so the backend receives a clean refusal rather than `outcomeUnknown`.
     func suspendForBackground(keepStreamOpen: Bool) {
@@ -123,18 +124,85 @@ final class WorkspaceRuntime: ObservableObject {
                 phoneCommands.finishAcknowledgement(commandId: command.commandId)
             }
         }
-        guard suspensionCoordinator.hasInFlightAcknowledgements || phoneCommands.hasInFlightAcknowledgements else {
+        if keepStreamOpen {
+            startStreamIfNeeded()
+        }
+        let republishCapabilities: (@MainActor @Sendable () async -> Void)?
+        if keepStreamOpen, let sessionToRepublish = activeSessionID, workspaceClient != nil {
+            republishCapabilities = { [weak self] in
+                guard let self else { return }
+                try? await self.registerCurrentSnapshot(sessionId: sessionToRepublish)
+            }
+        } else {
+            republishCapabilities = nil
+        }
+        guard republishCapabilities != nil ||
+                suspensionCoordinator.hasInFlightAcknowledgements ||
+                phoneCommands.hasInFlightAcknowledgements else {
             if !keepStreamOpen { stopStream() }
             return
         }
-        startIndependentBackgroundSuspension(name: "jarvis.workspace.background.refuse")
+        startIndependentBackgroundSuspension(
+            name: "jarvis.workspace.background.refuse",
+            extraWork: republishCapabilities
+        )
+    }
+
+    func setLocked(_ locked: Bool) {
+        let nowMilliseconds = Int64(Date().timeIntervalSince1970 * 1_000)
+        let wasLocked = phoneCommands.isLocked
+        let pending = phoneCommands.setLocked(locked, nowMilliseconds: nowMilliseconds)
+        for command in pending {
+            deviceLookups.removeValue(forKey: command.commandId)?.cancel()
+        }
+        if let workspaceClient {
+            for command in pending {
+                trackPhoneRefusal(command, reason: command.inactiveRefusalReason, using: workspaceClient)
+            }
+        } else {
+            for command in pending {
+                phoneCommands.finishAcknowledgement(commandId: command.commandId)
+            }
+        }
+        guard locked != wasLocked || !pending.isEmpty else { return }
+        guard let sessionToRepublish = activeSessionID, workspaceClient != nil else { return }
+        if locked || phoneCommands.isBackgrounded || !pending.isEmpty {
+            startIndependentBackgroundSuspension(
+                name: "jarvis.workspace.lock.capabilities",
+                extraWork: { [weak self] in
+                    guard let self else { return }
+                    try? await self.registerCurrentSnapshot(sessionId: sessionToRepublish)
+                }
+            )
+        } else {
+            republishCapabilitiesInForeground(sessionId: sessionToRepublish)
+        }
     }
 
     func resumeFromBackground() {
         keepStreamOpenInBackground = false
         phoneCommands.resumeFromBackground()
         suspensionCoordinator.markForegroundResumed()
-        startStreamIfNeeded()
+        if streamTask == nil {
+            startStreamIfNeeded()
+        } else if let sessionToRepublish = activeSessionID {
+            republishCapabilitiesInForeground(sessionId: sessionToRepublish, isAppActive: true)
+        }
+    }
+
+    private func republishCapabilitiesInForeground(sessionId: String, isAppActive: Bool? = nil) {
+        let generation = sessionGeneration
+        Task { [weak self] in
+            guard let self, generation == self.sessionGeneration else { return }
+            do {
+                try await self.registerCurrentSnapshot(sessionId: sessionId, isAppActive: isAppActive)
+                guard generation == self.sessionGeneration else { return }
+                self.connectionStatus = .connected
+            } catch {
+                guard generation == self.sessionGeneration else { return }
+                self.updateConnectionStatus(for: error, sessionId: sessionId)
+            }
+        }
     }
 
     private func startStreamIfNeeded() {
@@ -539,7 +607,7 @@ final class WorkspaceRuntime: ObservableObject {
                         )
                         return
                     }
-                    guard UIApplication.shared.applicationState == .active else {
+                    guard UIApplication.shared.applicationState == .active && phoneCommands.phoneLookupsAvailable else {
                         try await acknowledgePhoneCommand(
                             id: id,
                             expiresAt: expiresAt,
@@ -670,14 +738,14 @@ final class WorkspaceRuntime: ObservableObject {
             return
         }
         let inactiveReason = WorkspacePhoneCommandKind.currentLocation.inactiveRefusalReason
-        guard UIApplication.shared.applicationState == .active else {
+        guard UIApplication.shared.applicationState == .active && phoneCommands.phoneLookupsAvailable else {
             try await refuse(inactiveReason)
             return
         }
         do {
             let fix = try await JarvisPreciseLocation().currentLocationAnswer()
             try Task.checkCancellation()
-            guard UIApplication.shared.applicationState == .active else {
+            guard UIApplication.shared.applicationState == .active && phoneCommands.phoneLookupsAvailable else {
                 try await refuse(inactiveReason)
                 return
             }
@@ -808,7 +876,7 @@ final class WorkspaceRuntime: ObservableObject {
         }
     }
 
-    private func registerCurrentSnapshot(sessionId: String? = nil) async throws {
+    private func registerCurrentSnapshot(sessionId: String? = nil, isAppActive: Bool? = nil) async throws {
         guard let workspaceClient else { return }
         let entries = voiceVisuals?.entries ?? [presentedView].compactMap { $0 }
         // Snapshots accept 32 windows. Include the selection and its neighbours in a long call.
@@ -817,11 +885,15 @@ final class WorkspaceRuntime: ObservableObject {
         let windows = entries.dropFirst(start).prefix(32).map {
             WorkspaceWindow(viewId: $0.viewId, title: workspaceTitle(for: $0.view), front: $0.viewId == presentedView?.viewId)
         }
+        let device = phoneCommands.deviceCapabilities(
+            label: "iPhone",
+            isAppActive: isAppActive ?? (UIApplication.shared.applicationState == .active)
+        )
         try await workspaceClient.register(
             WorkspaceSnapshot(
                 windows: windows,
                 contextPanelOpen: false,
-                device: WorkspaceDevice(kind: .phone, label: "iPhone", appleMaps: true, appleMapsNearby: true, appleMapsNearest: true, preciseLocation: true)
+                device: device
             ),
             sessionId: sessionId
         )
