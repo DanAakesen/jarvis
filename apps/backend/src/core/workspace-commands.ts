@@ -49,14 +49,64 @@ import {
   type WindowsV2WireCommand,
 } from './workspace-control-v2.js';
 
+/** Structured delivery state for version 2 Windows broker dispatch outcomes (never inferred from prose). */
+export type WindowsV2DispatchState = 'not_sent' | 'sent_refused' | 'uncertain';
+
+/** Structured reason code for version 2 Windows dispatch failures across pre-send, post-delivery refusal, and uncertain ack stages. */
+export type WindowsV2DispatchReason =
+  | 'cancelled_before_send'
+  | 'frame_too_large'
+  | 'frame_rejected'
+  | 'client_refused'
+  | 'client_error'
+  | 'ack_timeout'
+  | 'cancelled_after_send'
+  | 'disconnected_before_ack'
+  | 'unconfirmed_receipt';
+
 /** Structured refusal thrown by version 2 Windows broker dispatch so callers can map exact failure codes without message parsing. */
 export class WindowsV2Refusal extends ToolRefusal {
   readonly v2Code: WindowsV2ErrorCode;
+  readonly dispatchState = 'not_sent' as const;
 
   constructor(code: WindowsV2ErrorCode, message: string) {
     super(message);
     this.name = 'WindowsV2Refusal';
     this.v2Code = code;
+  }
+}
+
+/**
+ * Structured refusal thrown when a version 2 command WAS delivered to the originating Windows session
+ * and the client explicitly acknowledged `applied: false` with `outcome: 'refused'`.
+ * Extends `ToolRefusal` for backward compatibility while exposing `dispatchState: 'sent_refused'`.
+ */
+export class WindowsV2ClientRefusal extends ToolRefusal {
+  readonly dispatchState = 'sent_refused' as const;
+  readonly dispatchReason = 'client_refused' as const;
+
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+/**
+ * Structured failure thrown for version 2 broker dispatch lifecycle errors (pre-send abort/oversize/reject,
+ * post-send client `outcome: 'error'`, or post-send timeout/abort/disconnect with `outcomeUnknown: true`).
+ * Preserves `name = 'ToolFailure'` and `instanceof ToolFailure` while exposing exact `dispatchState`.
+ */
+export class WindowsV2DispatchError extends ToolFailure {
+  readonly dispatchState: WindowsV2DispatchState;
+  readonly dispatchReason: WindowsV2DispatchReason;
+
+  constructor(
+    dispatchState: WindowsV2DispatchState,
+    dispatchReason: WindowsV2DispatchReason,
+    message: string,
+  ) {
+    super(message, dispatchState === 'uncertain' ? { outcomeUnknown: true } : {});
+    this.dispatchState = dispatchState;
+    this.dispatchReason = dispatchReason;
   }
 }
 
@@ -93,6 +143,7 @@ interface CommandRecord {
   view?: { viewId: string; view: GeneratedView };
   readonly fingerprint: string;
   readonly noReplay?: true;
+  readonly v2?: true;
   readonly receiptKind: 'map' | 'location' | undefined;
   readonly htmlView?: { viewId: string; artifactId: string };
   /** Every tab the command was delivered to; the first tab that applies it settles the command. */
@@ -619,6 +670,66 @@ export class WorkspaceCommandBroker {
     return this.now();
   }
 
+  private checkActiveWindowsTurnForOrigin(
+    origin: WindowsTurnOrigin | undefined,
+    requireActiveTurn: boolean | undefined,
+  ): WindowsV2Result<void> {
+    const activeOrigin = windowsTurn.getStore();
+    if (!activeOrigin) {
+      if (requireActiveTurn) {
+        return {
+          ok: false,
+          code: 'missing_origin',
+          reason: 'Only an active authenticated Windows turn can access version 2 workspace control state.',
+        };
+      }
+      return { ok: true, value: undefined };
+    }
+    if (
+      origin &&
+      (activeOrigin.ownerId !== origin.ownerId ||
+        activeOrigin.clientId !== origin.clientId ||
+        activeOrigin.surface !== origin.surface ||
+        activeOrigin.tabId !== origin.tabId)
+    ) {
+      return {
+        ok: false,
+        code: 'origin_disconnected',
+        reason: 'The requested Windows origin does not match the active Windows turn, so nothing was read or changed.',
+      };
+    }
+    return { ok: true, value: undefined };
+  }
+
+  private checkActiveWindowsTurnForBinding(
+    binding: WindowsControlV2Binding,
+    requireActiveTurn: boolean | undefined,
+  ): WindowsV2Result<void> {
+    const activeOrigin = windowsTurn.getStore();
+    if (!activeOrigin) {
+      if (requireActiveTurn) {
+        return {
+          ok: false,
+          code: 'missing_origin',
+          reason: 'Only an active authenticated Windows turn can access version 2 workspace control state.',
+        };
+      }
+      return { ok: true, value: undefined };
+    }
+    if (
+      activeOrigin.ownerId !== binding.ownerId ||
+      activeOrigin.clientId !== binding.clientId ||
+      activeOrigin.surface !== binding.originSurface
+    ) {
+      return {
+        ok: false,
+        code: 'origin_disconnected',
+        reason: 'The version 2 binding does not match the active Windows turn origin, so nothing was changed.',
+      };
+    }
+    return { ok: true, value: undefined };
+  }
+
   /**
    * Server-only version 2 Windows control binding (#2563). Pins the authenticated originating Windows
    * connection, its exact SSE session ID, and its current v2 control-context revision before async lookups.
@@ -627,6 +738,8 @@ export class WorkspaceCommandBroker {
     origin: WindowsTurnOrigin | undefined,
     options?: WindowsControlV2BindOptions,
   ): WindowsV2Result<WindowsControlV2Binding> {
+    const turnCheck = this.checkActiveWindowsTurnForOrigin(origin, options?.requireActiveTurn);
+    if (!turnCheck.ok) return turnCheck;
     const ownerConnections = origin ? this.connections.get(origin.ownerId)?.values() ?? [] : [];
     return bindWindowsControlV2FromConnections(ownerConnections, origin, this.now(), options);
   }
@@ -639,6 +752,8 @@ export class WorkspaceCommandBroker {
     binding: WindowsControlV2Binding,
     options?: WindowsControlV2ValidationOptions,
   ): WindowsV2Result<WorkspaceControlContextV2> {
+    const turnCheck = this.checkActiveWindowsTurnForBinding(binding, options?.requireActiveTurn);
+    if (!turnCheck.ok) return turnCheck;
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     return readBoundWindowsControlV2ContextFromConnections(ownerConnections, binding, this.now(), options);
   }
@@ -651,6 +766,8 @@ export class WorkspaceCommandBroker {
     binding: WindowsControlV2Binding,
     options?: WindowsControlV2ValidationOptions,
   ): WindowsV2Result<WorkspaceSnapshot> {
+    const turnCheck = this.checkActiveWindowsTurnForBinding(binding, options?.requireActiveTurn);
+    if (!turnCheck.ok) return turnCheck;
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     return readBoundWindowsControlV2SnapshotFromConnections(ownerConnections, binding, this.now(), options);
   }
@@ -661,6 +778,8 @@ export class WorkspaceCommandBroker {
     request: WindowsControlV2Request,
     options?: WindowsControlV2ValidationOptions,
   ): WindowsV2Result<void> {
+    const turnCheck = this.checkActiveWindowsTurnForBinding(binding, options?.requireActiveTurn);
+    if (!turnCheck.ok) return turnCheck;
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     const built = buildValidatedWindowsControlV2Command(ownerConnections, binding, request, this.now(), options);
     return built.ok ? { ok: true, value: undefined } : built;
@@ -675,6 +794,8 @@ export class WorkspaceCommandBroker {
     request: WindowsShowDataV2PrecheckRequest,
     options?: WindowsControlV2ValidationOptions,
   ): WindowsV2Result<void> {
+    const turnCheck = this.checkActiveWindowsTurnForBinding(binding, options?.requireActiveTurn);
+    if (!turnCheck.ok) return turnCheck;
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     const checked = precheckWindowsShowDataV2Request(ownerConnections, binding, request, this.now(), options);
     return checked.ok ? { ok: true, value: undefined } : checked;
@@ -686,6 +807,8 @@ export class WorkspaceCommandBroker {
     request: WindowsShowDataV2Request,
     options?: WindowsControlV2ValidationOptions,
   ): WindowsV2Result<void> {
+    const turnCheck = this.checkActiveWindowsTurnForBinding(binding, options?.requireActiveTurn);
+    if (!turnCheck.ok) return turnCheck;
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     const built = buildValidatedWindowsShowDataV2Command(ownerConnections, binding, request, this.now(), options);
     return built.ok ? { ok: true, value: undefined } : built;
@@ -711,6 +834,7 @@ export class WorkspaceCommandBroker {
     return {
       applied: true,
       commandId: command.commandId,
+      ownerId: binding.ownerId,
       operation: 'control',
       action: command.action,
       revision: command.revision,
@@ -740,6 +864,7 @@ export class WorkspaceCommandBroker {
     return {
       applied: true,
       commandId: command.commandId,
+      ownerId: binding.ownerId,
       operation: 'show-data',
       topic: command.topic,
       ...('period' in command && command.period !== undefined ? { period: command.period } : {}),
@@ -776,7 +901,7 @@ export class WorkspaceCommandBroker {
   ): Promise<void> {
     this.assertActiveWindowsTurnMatches(binding);
     if (signal.aborted) {
-      throw new ToolFailure('Workspace command was cancelled.');
+      throw new WindowsV2DispatchError('not_sent', 'cancelled_before_send', 'Workspace command was cancelled.');
     }
     const ownerConnections = this.connections.get(binding.ownerId);
     const connection = ownerConnections?.get(binding.sessionId);
@@ -818,12 +943,19 @@ export class WorkspaceCommandBroker {
       ownerRecords.delete(oldestSettled);
     }
 
+    const expiresAt = this.now() + commandTimeoutMs;
+    const frame = JSON.stringify({ command, expiresAt });
+    if (Buffer.byteLength(frame) > 300 * 1024) {
+      throw new WindowsV2DispatchError('not_sent', 'frame_too_large', 'The workspace could not accept the command for delivery.');
+    }
+
     let resolve!: (result?: AppleMapsReceipt) => void;
     let reject!: (error: Error) => void;
     const promise = new Promise<AppleMapsReceipt | undefined>((accept, decline) => { resolve = accept; reject = decline; });
     const record: CommandRecord = {
       fingerprint: v2RecordSignature(command, binding.sessionId),
       noReplay: true,
+      v2: true,
       receiptKind: undefined,
       sessionIds: new Set([binding.sessionId]),
       declined: new Map(),
@@ -845,32 +977,43 @@ export class WorkspaceCommandBroker {
       signal.removeEventListener('abort', onAbort);
       record.reject(error);
     };
+
+    if (!connection.send('workspace-command', { command, expiresAt })) {
+      settleError(
+        new WindowsV2DispatchError('not_sent', 'frame_rejected', 'The workspace could not accept the command for delivery.'),
+        'error',
+      );
+      await promise;
+      return;
+    }
+
     onAbort = () => {
       if (record.state !== 'pending') return;
       this.connections.get(binding.ownerId)?.get(binding.sessionId)?.send('workspace-cancel', { commandId: command.commandId });
-      settleError(new ToolFailure('Workspace command was cancelled; the client may already have applied it.', { outcomeUnknown: true }), 'error');
+      settleError(
+        new WindowsV2DispatchError(
+          'uncertain',
+          'cancelled_after_send',
+          'Workspace command was cancelled; the client may already have applied it.',
+        ),
+        'error',
+      );
     };
 
     record.abort = onAbort;
     record.timer = setTimeout(() => {
       settleError(
-        new ToolFailure('The workspace did not acknowledge the command within 10 seconds; it may already have been applied.', { outcomeUnknown: true }),
+        new WindowsV2DispatchError(
+          'uncertain',
+          'ack_timeout',
+          'The workspace did not acknowledge the command within 10 seconds; it may already have been applied.',
+        ),
         'error',
       );
     }, commandTimeoutMs);
     signal.addEventListener('abort', onAbort, { once: true });
 
-    const expiresAt = this.now() + commandTimeoutMs;
-    const frame = JSON.stringify({ command, expiresAt });
-    if (Buffer.byteLength(frame) > 300 * 1024) {
-      settleError(new ToolFailure('The workspace could not accept the command for delivery.'), 'error');
-      await this.waitFor(promise, signal);
-      return;
-    }
-    if (!connection.send('workspace-command', { command, expiresAt })) {
-      this.decline(record, binding.sessionId, 'error', 'The workspace could not accept the command for delivery.');
-    }
-    await this.waitFor(promise, signal);
+    await this.waitForV2(promise, signal);
   }
 
   mapReady(owner:string,lookupId:string){
@@ -964,6 +1107,16 @@ export class WorkspaceCommandBroker {
     record.state = refusal ? 'refused' : 'error';
     clearTimeout(record.timer);
     if (record.abort) record.signal.removeEventListener('abort', record.abort);
+    if (record.v2) {
+      if (refusal) {
+        record.reject(new WindowsV2ClientRefusal(refusal.reason));
+      } else if (mayHaveApplied) {
+        record.reject(new WindowsV2DispatchError('uncertain', 'disconnected_before_ack', reason));
+      } else {
+        record.reject(new WindowsV2DispatchError('sent_refused', 'client_error', reason));
+      }
+      return;
+    }
     record.reject(refusal ? new ToolRefusal(refusal.reason) : new ToolFailure(reason, mayHaveApplied ? { outcomeUnknown: true } : {}));
   }
 
@@ -975,6 +1128,34 @@ export class WorkspaceCommandBroker {
       this.decline(record, sessionId, 'error',
         'The active workspace disconnected before acknowledging the command; it may already have been applied.', true);
     }
+  }
+  private waitForV2<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) {
+      return Promise.reject(
+        new WindowsV2DispatchError(
+          'uncertain',
+          'cancelled_after_send',
+          'Workspace command was cancelled; the client may already have applied it.',
+        ),
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        signal.removeEventListener('abort', onAbort);
+        reject(
+          new WindowsV2DispatchError(
+            'uncertain',
+            'cancelled_after_send',
+            'Workspace command was cancelled; the client may already have applied it.',
+          ),
+        );
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        (error: unknown) => { signal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
   }
   private waitFor<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
     if (signal.aborted) return Promise.reject(new ToolFailure('Workspace command was cancelled.'));

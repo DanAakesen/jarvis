@@ -11,6 +11,7 @@ import {
   type WorkspaceSnapshot,
 } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal, type JarvisTool, type RegisteredTool, type ToolRegistry } from './tool-registry.js';
+import { runModelToolCall } from './tool-origin.js';
 import { GoogleApiError, type GoogleApiClient } from '../google/api-client.js';
 import { createGoogleModule } from '../google/tools.js';
 import { calendarDiscovery, type CalendarProvider } from '../proactive/sources/calendar-reader.js';
@@ -252,6 +253,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     expect(result.receipt).toEqual({
       applied: true,
       commandId: 'cmd-free-today-1',
+      ownerId: OWNER_ID,
       operation: 'show-data',
       topic: 'calendar',
       period: 'today',
@@ -416,6 +418,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     expect(result.receipt).toEqual({
       applied: true,
       commandId: 'cmd-note-1',
+      ownerId: OWNER_ID,
       operation: 'show-data',
       topic: 'note',
       sessionId: harness.conn.sessionId,
@@ -1310,6 +1313,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       expect(busyResult.receipt).toEqual({
         applied: true,
         commandId: 'cmd-real-busy-0',
+        ownerId: OWNER_ID,
         operation: 'show-data',
         topic: 'calendar',
         period: 'today',
@@ -1776,6 +1780,114 @@ describe('Windows show-data server-only adapter (#2563)', () => {
         expect(missingOwnerHarness.sent).toHaveLength(0);
       }
       expect(guardHealthSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects smoke, agent/wake, tool-call, invalid options.target, post-async principal/origin drift, and unconfirmed receipts (withholding answer)', async () => {
+      const fixedNow = Date.parse('2026-04-19T08:00:00.000Z');
+      const healthSpy = vi.fn(async () => ({
+        status: 'available',
+        items: [{ metric_date: '2026-04-19', value: 5100 }],
+        coverage: { hasMore: false },
+      }));
+
+      // 1. Smoke headers, smoke route, jarvisPi, and runModelToolCall (isJarvisToolCall) all fail closed before data lookup.
+      const baseHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: [makeTool('health_query', healthSpy)],
+      });
+      const blockedRequests: FastifyRequest[] = [
+        Object.assign(Object.create(baseHarness.request) as FastifyRequest, {
+          headers: { 'x-jarvis-smoke': '1' },
+        }),
+        Object.assign(Object.create(baseHarness.request) as FastifyRequest, {
+          routeOptions: { url: '/api/smoke/voice' },
+        }),
+        Object.assign(Object.create(baseHarness.request) as FastifyRequest, {
+          jarvisPi: { kind: 'wake' },
+        }),
+      ];
+      for (const req of blockedRequests) {
+        await expect(windowsTurn.run(baseHarness.origin, () =>
+          resolveAndDispatchWindowsShowData(
+            req,
+            { topic: 'steps', period: 'today', intent: 'data' },
+            new AbortController().signal,
+            { timeZone: 'Europe/Copenhagen' },
+          ),
+        )).rejects.toBeInstanceOf(ToolRefusal);
+      }
+      await expect(windowsTurn.run(baseHarness.origin, () =>
+        runModelToolCall(baseHarness.request, () =>
+          resolveAndDispatchWindowsShowData(
+            baseHarness.request,
+            { topic: 'steps', period: 'today', intent: 'data' },
+            new AbortController().signal,
+            { timeZone: 'Europe/Copenhagen' },
+          ),
+        ),
+      )).rejects.toBeInstanceOf(ToolRefusal);
+      expect(healthSpy).not.toHaveBeenCalled();
+      expect(baseHarness.sent).toHaveLength(0);
+
+      // 2. Invalid options.target fails closed before data lookup or dispatch.
+      await expect(windowsTurn.run(baseHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          baseHarness.request,
+          { topic: 'steps', period: 'today', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', target: 'bogus_target' as unknown as 'desktop' },
+        ),
+      )).rejects.toBeInstanceOf(ToolRefusal);
+      expect(healthSpy).not.toHaveBeenCalled();
+      expect(baseHarness.sent).toHaveLength(0);
+
+      // 3. Principal mutating during async data lookup is caught on post-async recheck before dispatch.
+      const driftHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: [makeTool('health_query', async () => {
+          (driftHarness.request as unknown as { principal: unknown }).principal = {
+            objectId: '99999999-9999-4999-8999-999999999999',
+            tenantId: 'other',
+          };
+          return {
+            status: 'available',
+            items: [{ metric_date: '2026-04-19', value: 5100 }],
+            coverage: { hasMore: false },
+          };
+        })],
+      });
+      await expect(windowsTurn.run(driftHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          driftHarness.request,
+          { topic: 'steps', period: 'today', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toBeInstanceOf(ToolRefusal);
+      expect(driftHarness.sent).toHaveLength(0);
+
+      // 4. Forged/mismatched broker receipt (wrong commandId or wrong ownerId) throws ToolFailure and withholds answer.
+      const forgedHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: [makeTool('health_query', healthSpy)],
+      });
+      vi.spyOn(forgedHarness.broker, 'dispatchWindowsShowDataV2').mockResolvedValueOnce({
+        applied: true,
+        commandId: 'cmd-wrong-id',
+        ownerId: OWNER_ID,
+        operation: 'show-data',
+        topic: 'steps',
+        period: 'today',
+        sessionId: forgedHarness.sessionId,
+      });
+      await expect(windowsTurn.run(forgedHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          forgedHarness.request,
+          { topic: 'steps', period: 'today', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-expected-id' },
+        ),
+      )).rejects.toBeInstanceOf(ToolFailure);
     });
   });
 });

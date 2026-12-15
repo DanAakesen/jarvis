@@ -97,12 +97,16 @@ export interface WindowsControlV2BindOptions {
   readonly expectedSessionId?: string;
   readonly maxSnapshotAgeMs?: number;
   readonly maxBindingAgeMs?: number;
+  /** When true, broker guards require an active matching `windowsTurn` AsyncLocalStorage store even for bind/read calls. */
+  readonly requireActiveTurn?: boolean;
 }
 
 export interface WindowsControlV2ValidationOptions {
   readonly maxSnapshotAgeMs?: number;
   readonly maxBindingAgeMs?: number;
   readonly expectedTimeZone?: string;
+  /** When true, broker guards require an active matching `windowsTurn` AsyncLocalStorage store before reading or validating. */
+  readonly requireActiveTurn?: boolean;
 }
 
 export interface TrustedWindowsNotePath {
@@ -288,6 +292,7 @@ export type WindowsV2Result<T> =
 export interface WindowsControlV2Receipt {
   readonly applied: true;
   readonly commandId: string;
+  readonly ownerId: string;
   readonly operation: 'control';
   readonly action: WorkspaceControlAction;
   readonly revision: string;
@@ -298,6 +303,7 @@ export interface WindowsControlV2Receipt {
 export interface WindowsShowDataV2Receipt {
   readonly applied: true;
   readonly commandId: string;
+  readonly ownerId: string;
   readonly operation: 'show-data';
   readonly topic: WorkspaceShowDataTopic;
   readonly period?: WorkspaceShowDataPeriod;

@@ -10,6 +10,7 @@ import {
 } from '@jarvis/contracts';
 import {
   DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
+  WindowsAppDecisionTurnLedger,
   bridgeShowDataPlanToResolverRequest,
   executeWindowsAppDecisionOutcome,
   measureDecisionRequest,
@@ -18,6 +19,7 @@ import {
   stripDuplicateV1ControlTargets,
 } from './windows-app-decision-adapter.js';
 import {
+  DECISION_CHOICE_MAX_OPTIONS,
   WINDOWS_APP_DECISION_QUESTION_PREFIX,
   WINDOWS_APP_DECISION_STATE_KEY,
   WINDOWS_APP_OPAQUE_SELECTION_REF,
@@ -25,6 +27,7 @@ import {
   type WindowsAppShowDataPlanOutcome,
 } from './windows-app-decision.js';
 import { createWorkspaceReflexTargets, type ReflexTarget } from './reflex.js';
+import { runModelToolCall } from './tool-origin.js';
 import { ToolFailure, type RegisteredTool } from './tool-registry.js';
 import { type VaultNoteHistoryReader } from '../vault/index.js';
 import { WindowsShowDataError } from './windows-show-data.js';
@@ -484,9 +487,9 @@ describe('windows-app-decision-adapter', () => {
       expect(duplicateLegacyPrep.status).toBe('eligible');
       if (cleanPrep.status !== 'eligible' || duplicateLegacyPrep.status !== 'eligible') return;
 
-      // Every choice question stays within the Decision provider 64-option ceiling.
-      expect(cleanPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
-      expect(duplicateLegacyPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
+      // Every choice question stays within the real Decision choice-option cap (DECISION_CHOICE_MAX_OPTIONS = 255).
+      expect(cleanPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
+      expect(duplicateLegacyPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
       // Both fit well under the default 160 KiB bound, and omitting duplicate legacy v1 control targets saves substantial bytes.
       expect(cleanPrep.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
       expect(duplicateLegacyPrep.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
@@ -497,11 +500,26 @@ describe('windows-app-decision-adapter', () => {
       const remeasured = measureDecisionRequest(cleanPrep.request, cleanPrep.metrics.baseBytes);
       expect(remeasured.augmentedBytes).toBe(Buffer.byteLength(JSON.stringify(cleanPrep.request), 'utf8'));
 
-      // Tight ceiling fails closed BEFORE any Decision provider call.
-      const tooLarge = windowsTurn.run(harness.origin, () =>
+      // Tight ceiling downgrades full screen augmentation to a single minimal route classification so ordinary questions stay usable.
+      const degradedTooLarge = windowsTurn.run(harness.origin, () =>
         prepareWindowsAppDecisionRequest(harness.request, baseWithoutLegacyControls, {
           text,
           maxRequestBytes: 4096,
+        }),
+      );
+      expect(degradedTooLarge.status).toBe('degraded');
+      if (degradedTooLarge.status === 'degraded') {
+        expect(degradedTooLarge.degradedReason).toBe('decision_request_too_large');
+        expect(degradedTooLarge.degradedError.code).toBe('failed');
+        expect(degradedTooLarge.metrics.augmentedBytes).toBeLessThanOrEqual(4096);
+        expect(Object.keys(degradedTooLarge.request.questions)).toContain('win_app_route');
+      }
+
+      // When even the minimal route classification exceeds the ceiling, fail closed BEFORE any Decision provider call.
+      const tooLarge = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, baseWithoutLegacyControls, {
+          text,
+          maxRequestBytes: 128,
         }),
       );
       expect(tooLarge.status).toBe('error');
@@ -511,6 +529,7 @@ describe('windows-app-decision-adapter', () => {
         expect(tooLarge.error.terminal).toBe(true);
         expect(tooLarge.error.retryable).toBe(false);
         expect(tooLarge.error.fallbackToPi).toBe(false);
+        expect(tooLarge.error.dispatchState).toBe('not_sent');
       }
     });
 
@@ -1873,9 +1892,10 @@ describe('windows-app-decision-adapter', () => {
       const voiceRes = await windowsTurn.run(voiceHarness.origin, () =>
         runWindowsAppDecisionTurn(
           voiceWrapped,
-          makeBaseDecisionRequest(freeText),
+          makeBaseDecisionRequest(freeText, { voice: true }),
           async (req) =>
             makeNativeDecisionResponse(req, {
+              complete_command: noul(0.98),
               intent: choice('question', 0.98),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('calendar', 0.98),
@@ -1884,7 +1904,7 @@ describe('windows-app-decision-adapter', () => {
               win_app_data_filter: choice('free', 0.97),
             }),
           new AbortController().signal,
-          { text: freeText, channel: 'voice', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-voice-1' },
+          { text: freeText, channel: 'voice', voiceMode: 'final', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-voice-1' },
         ),
       );
       expect(voiceRes.outcome.kind).toBe('show_data_applied');
@@ -2109,6 +2129,814 @@ describe('windows-app-decision-adapter', () => {
       }
       expect(unsupportedDefaultHarness.toolCalls).toHaveLength(0);
       expect(unsupportedDefaultHarness.sentCommands).toHaveLength(0);
+    });
+  });
+
+  describe('independent review remediation (Findings 1–6)', () => {
+    it('Finding 1: rejects cross-user, no-origin, agent/wake, smoke, tool-call, and post-async principal/client switches', async () => {
+      const text = 'Turn on Dark mode';
+
+      // 1. No active Windows turn origin -> ineligible at prepare time, zero augmentation.
+      const noOriginHarness = createTestHarness();
+      const noOriginPrep = prepareWindowsAppDecisionRequest(noOriginHarness.request, makeBaseDecisionRequest(text), { text });
+      expect(noOriginPrep.status).toBe('ineligible');
+      if (noOriginPrep.status === 'ineligible') expect(noOriginPrep.reason).toBe('missing_origin');
+
+      // 2. Cross-user principal (ownerId mismatch) -> ineligible at prepare time; rejected at execute time.
+      const crossUserHarness = createTestHarness();
+      const otherUserReq = Object.assign(Object.create(crossUserHarness.request) as FastifyRequest, {
+        principal: { objectId: '99999999-9999-4999-8999-999999999999', tenantId: 'other' },
+      });
+      const crossUserPrep = windowsTurn.run(crossUserHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(otherUserReq, makeBaseDecisionRequest(text), { text }),
+      );
+      expect(crossUserPrep.status).toBe('ineligible');
+      if (crossUserPrep.status === 'ineligible') expect(crossUserPrep.reason).toBe('unauthorized');
+
+      // 3. Agent/wake (jarvisPi), smoke headers/route, and runModelToolCall (isJarvisToolCall) are rejected at prepare time.
+      const blockedReqs: FastifyRequest[] = [
+        Object.assign(Object.create(crossUserHarness.request) as FastifyRequest, { jarvisPi: { kind: 'wake' } }),
+        Object.assign(Object.create(crossUserHarness.request) as FastifyRequest, { headers: { 'x-jarvis-smoke': 'true' } }),
+        Object.assign(Object.create(crossUserHarness.request) as FastifyRequest, { routeOptions: { url: '/smoke/chat' } }),
+      ];
+      for (const req of blockedReqs) {
+        const res = windowsTurn.run(crossUserHarness.origin, () =>
+          prepareWindowsAppDecisionRequest(req, makeBaseDecisionRequest(text), { text }),
+        );
+        expect(res.status).toBe('ineligible');
+        if (res.status === 'ineligible') expect(res.reason).toBe('unauthorized');
+      }
+      const modelToolPrep = await windowsTurn.run(crossUserHarness.origin, () =>
+        runModelToolCall(crossUserHarness.request, async () =>
+          prepareWindowsAppDecisionRequest(crossUserHarness.request, makeBaseDecisionRequest(text), { text }),
+        ),
+      );
+      expect(modelToolPrep.status).toBe('ineligible');
+      if (modelToolPrep.status === 'ineligible') expect(modelToolPrep.reason).toBe('unauthorized');
+
+      // 4. Execute-time live activeOrigin.clientId check catches a different client (never self-comparing prepared.binding.clientId).
+      const switchHarness = createTestHarness();
+      const prepared = windowsTurn.run(switchHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(switchHarness.request, makeBaseDecisionRequest(text), { text }),
+      );
+      expect(prepared.status).toBe('eligible');
+      if (prepared.status !== 'eligible') return;
+      const otherClientOrigin: WindowsTurnOrigin = {
+        ownerId: OWNER_ID,
+        clientId: '22222222-2222-4222-8222-222222222222',
+        surface: 'desktop',
+      };
+      const switchOutcome = await windowsTurn.run(otherClientOrigin, () =>
+        executeWindowsAppDecisionOutcome(
+          switchHarness.request,
+          prepared,
+          makeNativeDecisionResponse(prepared.request, {
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('enable', 0.97),
+            win_app_control_target: choice('t_0', 0.97),
+          }),
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(switchOutcome.kind).toBe('error');
+      if (switchOutcome.kind === 'error') {
+        expect(switchOutcome.code).toBe('refused');
+        expect(switchOutcome.reason).toBe('originating_client_mismatch');
+        expect(switchOutcome.dispatchState).toBe('not_sent');
+      }
+      expect(switchHarness.sentCommands).toHaveLength(0);
+
+      // 5. Post-async principal switch during provider call fails closed before any dispatch.
+      const asyncSwitchHarness = createTestHarness();
+      const mutableReq = Object.assign(Object.create(asyncSwitchHarness.request) as FastifyRequest, {
+        principal: { objectId: OWNER_ID, tenantId: 't-1' },
+      });
+      const asyncSwitchRes = await windowsTurn.run(asyncSwitchHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          mutableReq,
+          makeBaseDecisionRequest(text),
+          async (req) => {
+            (mutableReq as unknown as { principal: unknown }).principal = {
+              objectId: '99999999-9999-4999-8999-999999999999',
+              tenantId: 'other',
+            };
+            return makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('enable', 0.97),
+              win_app_control_target: choice('t_0', 0.97),
+            });
+          },
+          new AbortController().signal,
+          { text, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(asyncSwitchRes.outcome.kind).toBe('error');
+      if (asyncSwitchRes.outcome.kind === 'error') {
+        expect(asyncSwitchRes.outcome.reason).toBe('unauthorized');
+        expect(asyncSwitchRes.outcome.dispatchState).toBe('not_sent');
+      }
+      expect(asyncSwitchHarness.sentCommands).toHaveLength(0);
+    });
+
+    it('Finding 2: enforces turn ledger across rev-1 -> rev-2, coalesces concurrent identical calls, allows intentional new turns, and enforces Voice partial/final rules', async () => {
+      const ledger = new WindowsAppDecisionTurnLedger();
+      const appendText = 'Add "Follow up Friday" to the draft';
+
+      // 1. Append once on rev-1 with turnId='turn-1', then advance snapshot to rev-2 and retry same turnId='turn-1' -> suppressed (zero second provider/dispatch).
+      const harness = createTestHarness({
+        snapshot: makeRichV2Snapshot({ revision: 'rev-1', includeDraftWindow: true }),
+      });
+      const senderSpy = vi.fn(async (req: ReflexDecisionRequestShape) =>
+        makeNativeDecisionResponse(req, {
+          win_app_route: choice('control', 0.98),
+          win_app_control_action: choice('append', 0.98),
+          win_app_control_target: choice('t_1', 0.98),
+          win_app_text_span: choice('quote_0', 0.98),
+          win_app_explicit_save: noul(0.02),
+        }),
+      );
+      const firstAppend = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest(appendText), senderSpy, new AbortController().signal, {
+          text: appendText,
+          turnId: 'turn-1',
+          turnLedger: ledger,
+          timeZone: OWNER_ZONE,
+          createCommandId: () => 'cmd-append-1',
+        }),
+      );
+      expect(firstAppend.decisionCalls).toBe(1);
+      expect(firstAppend.outcome.kind).toBe('control_applied');
+      expect(harness.sentCommands).toHaveLength(1);
+
+      expect(
+        harness.broker.updateSnapshot(OWNER_ID, harness.sessionId, makeRichV2Snapshot({ revision: 'rev-2', includeDraftWindow: true }), CLIENT_ID),
+      ).toBe(true);
+      const replayOnRev2 = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest(appendText), senderSpy, new AbortController().signal, {
+          text: appendText,
+          turnId: 'turn-1',
+          turnLedger: ledger,
+          timeZone: OWNER_ZONE,
+          createCommandId: () => 'cmd-append-2',
+        }),
+      );
+      expect(replayOnRev2.decisionCalls).toBe(0);
+      expect(replayOnRev2.outcome.kind).toBe('error');
+      if (replayOnRev2.outcome.kind === 'error') {
+        expect(replayOnRev2.outcome.reason).toBe('duplicate_attempt');
+        expect(replayOnRev2.outcome.dispatchState).toBe('not_sent');
+      }
+      expect(senderSpy).toHaveBeenCalledTimes(1);
+      expect(harness.sentCommands).toHaveLength(1);
+
+      // 2. Intentional identical new turn (turnId='turn-2') succeeds normally.
+      const intentionalNewTurn = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest(appendText), senderSpy, new AbortController().signal, {
+          text: appendText,
+          turnId: 'turn-2',
+          turnLedger: ledger,
+          timeZone: OWNER_ZONE,
+          createCommandId: () => 'cmd-append-3',
+        }),
+      );
+      expect(intentionalNewTurn.decisionCalls).toBe(1);
+      expect(intentionalNewTurn.outcome.kind).toBe('control_applied');
+      expect(harness.sentCommands).toHaveLength(2);
+
+      // 3. Concurrent identical calls coalesce before provider (only 1 provider call, 1 dispatch).
+      let releaseProvider!: () => void;
+      const providerGate = new Promise<void>((resolve) => { releaseProvider = resolve; });
+      const coalescedSender = vi.fn(async (req: ReflexDecisionRequestShape) => {
+        await providerGate;
+        return makeNativeDecisionResponse(req, {
+          win_app_route: choice('control', 0.98),
+          win_app_control_action: choice('append', 0.98),
+          win_app_control_target: choice('t_1', 0.98),
+          win_app_text_span: choice('quote_0', 0.98),
+          win_app_explicit_save: noul(0.02),
+        });
+      });
+      const p1 = windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest(appendText), coalescedSender, new AbortController().signal, {
+          text: appendText,
+          turnId: 'turn-concurrent',
+          turnLedger: ledger,
+          timeZone: OWNER_ZONE,
+          createCommandId: () => 'cmd-conc-1',
+        }),
+      );
+      const p2 = windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest(appendText), coalescedSender, new AbortController().signal, {
+          text: appendText,
+          turnId: 'turn-concurrent',
+          turnLedger: ledger,
+          timeZone: OWNER_ZONE,
+          createCommandId: () => 'cmd-conc-2',
+        }),
+      );
+      releaseProvider();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(coalescedSender).toHaveBeenCalledTimes(1);
+      expect(r1.decisionCalls + r2.decisionCalls).toBe(1);
+      expect(r1.coalesced || r2.coalesced).toBe(true);
+      expect(r1.outcome.kind).toBe('control_applied');
+      expect(r2.outcome.kind).toBe('control_applied');
+      expect(harness.sentCommands).toHaveLength(3);
+
+      // 4. Voice channel requires explicit voiceMode ('partial' | 'final').
+      const missingVoiceMode = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, makeBaseDecisionRequest(appendText, { voice: true }), {
+          text: appendText,
+          channel: 'voice',
+        }),
+      );
+      expect(missingVoiceMode.status).toBe('error');
+      if (missingVoiceMode.status === 'error') {
+        expect(missingVoiceMode.error.reason).toBe('missing_voice_mode');
+      }
+
+      // 5. Voice partial defers speculative append/save WITHOUT poisoning subsequent Voice final on the same turnId.
+      const voicePartial = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(appendText, { voice: true }),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              complete_command: noul(0.96),
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('append', 0.98),
+              win_app_control_target: choice('t_1', 0.98),
+              win_app_text_span: choice('quote_0', 0.98),
+            }),
+          new AbortController().signal,
+          {
+            text: appendText,
+            channel: 'voice',
+            voiceMode: 'partial',
+            turnId: 'voice-turn-1',
+            turnLedger: ledger,
+            timeZone: OWNER_ZONE,
+          },
+        ),
+      );
+      expect(voicePartial.outcome.kind).toBe('deferred_partial');
+      expect(harness.sentCommands).toHaveLength(3);
+
+      const voiceFinal = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(appendText, { voice: true }),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              complete_command: noul(0.98),
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('append', 0.98),
+              win_app_control_target: choice('t_1', 0.98),
+              win_app_text_span: choice('quote_0', 0.98),
+              win_app_explicit_save: noul(0.02),
+            }),
+          new AbortController().signal,
+          {
+            text: appendText,
+            channel: 'voice',
+            voiceMode: 'final',
+            turnId: 'voice-turn-1',
+            turnLedger: ledger,
+            timeZone: OWNER_ZONE,
+            createCommandId: () => 'cmd-voice-final-1',
+          },
+        ),
+      );
+      expect(voiceFinal.outcome.kind).toBe('control_applied');
+      expect(harness.sentCommands).toHaveLength(4);
+
+      // 6a. Voice partial with low complete_command defers without dispatch or PI fallback.
+      const basePartialIncomplete = makeBaseDecisionRequest(appendText, { voice: true });
+      const partialIncompleteRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          basePartialIncomplete,
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('append', 0.98),
+              win_app_control_target: choice('t_1', 0.98),
+              win_app_text_span: choice('quote_0', 0.98),
+              complete_command: noul(0.4),
+            }),
+          new AbortController().signal,
+          {
+            text: appendText,
+            channel: 'voice',
+            voiceMode: 'partial',
+            turnId: 'voice-af10-partial-incomplete',
+            turnLedger: ledger,
+            timeZone: OWNER_ZONE,
+          },
+        ),
+      );
+      expect(partialIncompleteRes.outcome).toEqual({
+        kind: 'deferred_partial',
+        reason: 'incomplete_voice_command',
+        dispatched: false,
+        dispatchState: 'not_sent',
+        fallbackToPi: false,
+      });
+
+      // 6b. Voice final with low complete_command does not dispatch (noncommand per af1044f43).
+      const baseFinalIncomplete = makeBaseDecisionRequest(appendText, { voice: true });
+      const finalIncompleteRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          baseFinalIncomplete,
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('append', 0.98),
+              win_app_control_target: choice('t_1', 0.98),
+              win_app_text_span: choice('quote_0', 0.98),
+              complete_command: noul(0.4),
+            }),
+          new AbortController().signal,
+          {
+            text: appendText,
+            channel: 'voice',
+            voiceMode: 'final',
+            turnId: 'voice-af10-final-incomplete',
+            turnLedger: ledger,
+            timeZone: OWNER_ZONE,
+          },
+        ),
+      );
+      expect(finalIncompleteRes.outcome).toEqual({
+        kind: 'noncommand',
+        reason: 'incomplete_voice_command',
+        dispatched: false,
+        fallbackToPi: true,
+      });
+
+      // 6c. Voice final stops on contradicted action or partial-only whole_request (af1044f43 rules).
+      for (const [label, extraAnswers, expectedReason] of [
+        ['contradicted', { complete_command: noul(0.98), contradicted_action: choice('prior_act', 0.94) }, 'contradicted_by_final_transcript'],
+        ['whole_request', { complete_command: noul(0.98), whole_request: noul(0.35) }, 'partial_request'],
+      ] as const) {
+        const baseVoice = makeBaseDecisionRequest(appendText, { voice: true });
+        if (label === 'contradicted') {
+          baseVoice.questions.contradicted_action = {
+            type: 'choice',
+            question: 'Contradicted?',
+            criteria: { none: 'No contradiction', prior_act: 'Contradicted prior action' },
+          };
+        }
+        if (label === 'whole_request') {
+          baseVoice.questions.whole_request = { type: 'noul', question: 'Whole request satisfied?' };
+        }
+        const res = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            baseVoice,
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('control', 0.98),
+                win_app_control_action: choice('append', 0.98),
+                win_app_control_target: choice('t_1', 0.98),
+                win_app_text_span: choice('quote_0', 0.98),
+                ...extraAnswers,
+              }),
+            new AbortController().signal,
+            {
+              text: appendText,
+              channel: 'voice',
+              voiceMode: 'final',
+              turnId: `voice-af10-${label}`,
+              turnLedger: ledger,
+              timeZone: OWNER_ZONE,
+            },
+          ),
+        );
+        expect(res.outcome.kind).toBe('error');
+        if (res.outcome.kind === 'error') {
+          expect(res.outcome.reason).toBe(expectedReason);
+          expect(res.outcome.dispatchState).toBe('not_sent');
+          expect(res.outcome.fallbackToPi).toBe(false);
+        }
+      }
+      expect(harness.sentCommands).toHaveLength(4);
+    });
+
+    it('Finding 3: reports structured dispatchState across not_sent / sent_refused / uncertain, verifies control and show-data receipts, and rejects invalid commandTarget', async () => {
+      const toggleText = 'Turn on Dark mode';
+
+      // 1. Invalid commandTarget -> refused before provider/dispatch.
+      const badTargetHarness = createTestHarness();
+      const badTargetRes = await windowsTurn.run(badTargetHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          badTargetHarness.request,
+          makeBaseDecisionRequest(toggleText),
+          async (req) => makeNativeDecisionResponse(req, {}),
+          new AbortController().signal,
+          { text: toggleText, commandTarget: 'bogus_target' as unknown as 'desktop', timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(badTargetRes.decisionCalls).toBe(0);
+      expect(badTargetRes.outcome.kind).toBe('error');
+      if (badTargetRes.outcome.kind === 'error') {
+        expect(badTargetRes.outcome.reason).toBe('invalid_control_target');
+        expect(badTargetRes.outcome.dispatchState).toBe('not_sent');
+      }
+
+      // 2. Client declines applied:false after delivery -> sent_refused (dispatched: true).
+      const refusedHarness = createTestHarness();
+      refusedHarness.setAutoAck('decline');
+      const refusedRes = await windowsTurn.run(refusedHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          refusedHarness.request,
+          makeBaseDecisionRequest(toggleText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('enable', 0.97),
+              win_app_control_target: choice('t_0', 0.97),
+            }),
+          new AbortController().signal,
+          { text: toggleText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-refused-1' },
+        ),
+      );
+      expect(refusedRes.outcome.kind).toBe('error');
+      if (refusedRes.outcome.kind === 'error') {
+        expect(refusedRes.outcome.code).toBe('refused');
+        expect(refusedRes.outcome.dispatchState).toBe('sent_refused');
+        expect(refusedRes.outcome.dispatched).toBe(true);
+      }
+
+      // 3. Delayed/no ack followed by post-send abort -> uncertain (dispatched: true, fallbackToPi: false).
+      const uncertainHarness = createTestHarness();
+      uncertainHarness.setAutoAck('none');
+      const postSendAbort = new AbortController();
+      const pendingUncertain = windowsTurn.run(uncertainHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          uncertainHarness.request,
+          makeBaseDecisionRequest(toggleText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('enable', 0.97),
+              win_app_control_target: choice('t_0', 0.97),
+            }),
+          postSendAbort.signal,
+          { text: toggleText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-uncertain-1' },
+        ),
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(uncertainHarness.sentCommands).toHaveLength(1);
+      postSendAbort.abort();
+      const uncertainRes = await pendingUncertain;
+      expect(uncertainRes.outcome.kind).toBe('error');
+      if (uncertainRes.outcome.kind === 'error') {
+        expect(uncertainRes.outcome.dispatchState).toBe('uncertain');
+        expect(uncertainRes.outcome.dispatched).toBe(true);
+        expect(uncertainRes.outcome.fallbackToPi).toBe(false);
+      }
+
+      // 4. Forged/mismatched control receipt -> error (receipt_mismatch), never control_applied.
+      const forgedCtrlHarness = createTestHarness();
+      vi.spyOn(forgedCtrlHarness.broker, 'dispatchWindowsControlV2').mockResolvedValueOnce({
+        applied: true,
+        commandId: 'cmd-wrong-ctrl',
+        ownerId: OWNER_ID,
+        operation: 'control',
+        revision: 'rev-1',
+        action: 'enable',
+        ref: 'toggle_dark',
+        sessionId: forgedCtrlHarness.sessionId,
+      });
+      const forgedCtrlRes = await windowsTurn.run(forgedCtrlHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          forgedCtrlHarness.request,
+          makeBaseDecisionRequest(toggleText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('enable', 0.97),
+              win_app_control_target: choice('t_0', 0.97),
+            }),
+          new AbortController().signal,
+          { text: toggleText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-expected-ctrl' },
+        ),
+      );
+      expect(forgedCtrlRes.outcome.kind).toBe('error');
+      if (forgedCtrlRes.outcome.kind === 'error') {
+        expect(forgedCtrlRes.outcome.reason).toBe('unconfirmed_receipt');
+        expect(forgedCtrlRes.outcome.dispatchState).toBe('uncertain');
+      }
+
+      // 5. Forged/mismatched show-data receipt -> error, withholds answer.
+      const forgedDataHarness = createTestHarness();
+      vi.spyOn(forgedDataHarness.broker, 'dispatchWindowsShowDataV2').mockResolvedValueOnce({
+        applied: true,
+        commandId: 'cmd-wrong-data',
+        ownerId: OWNER_ID,
+        operation: 'show-data',
+        topic: 'steps',
+        period: 'today',
+        sessionId: forgedDataHarness.sessionId,
+      });
+      const stepsText = 'How many steps today?';
+      const forgedDataRes = await windowsTurn.run(forgedDataHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          forgedDataHarness.request,
+          makeBaseDecisionRequest(stepsText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('steps', 0.98),
+              win_app_data_mode: choice('data', 0.98),
+              win_app_data_period: choice('today', 0.97),
+            }),
+          new AbortController().signal,
+          { text: stepsText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-expected-data' },
+        ),
+      );
+      expect(forgedDataRes.outcome.kind).toBe('error');
+      expect('answer' in forgedDataRes.outcome).toBe(false);
+    });
+
+    it('Finding 4: keeps ordinary unrelated questions usable during stale/disconnected Windows state while stopping app commands explicitly', async () => {
+      const startMs = Date.parse('2026-03-29T09:00:00.000Z');
+      const staleHarness = createTestHarness({ initialNowMs: startMs });
+      // Advance clock past DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS (30 min) -> stale binding.
+      staleHarness.setNow(startMs + 35 * 60_000);
+
+      // 1. Ordinary unrelated question with high-confidence noncommand -> fallbackToPi: true in ONE fast request.
+      const chatText = 'What is the capital of Denmark?';
+      const chatRes = await windowsTurn.run(staleHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          staleHarness.request,
+          makeBaseDecisionRequest(chatText),
+          async (req) => {
+            expect(Object.keys(req.questions)).toContain('win_app_route');
+            return {
+              answers: {
+                addressed: noul(0.99),
+                intent: choice('question', 0.98),
+                target: choice('main_agent', 0.98),
+                needs_confirmation: noul(0.01),
+                win_app_route: choice('noncommand', 0.97, { noncommand: 0.97, control: 0.02, show_data: 0.01 }),
+              },
+            };
+          },
+          new AbortController().signal,
+          { text: chatText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(chatRes.prepared.status).toBe('degraded');
+      expect(chatRes.decisionCalls).toBe(1);
+      expect(chatRes.outcome).toEqual({
+        kind: 'noncommand',
+        reason: 'ordinary_conversation_while_degraded',
+        dispatched: false,
+        fallbackToPi: true,
+      });
+
+      // 2. App command on stale Windows state -> explicit terminal stale error, ZERO PI fallback, ZERO second call.
+      const appText = 'Turn on Dark mode';
+      const appRes = await windowsTurn.run(staleHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          staleHarness.request,
+          makeBaseDecisionRequest(appText),
+          async () => ({
+            answers: {
+              addressed: noul(0.99),
+              intent: choice('action', 0.96),
+              target: choice('main_agent', 0.95),
+              needs_confirmation: noul(0.01),
+              win_app_route: choice('control', 0.95),
+            },
+          }),
+          new AbortController().signal,
+          { text: appText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(appRes.decisionCalls).toBe(1);
+      expect(appRes.outcome.kind).toBe('error');
+      if (appRes.outcome.kind === 'error') {
+        expect(appRes.outcome.code).toBe('stale');
+        expect(appRes.outcome.fallbackToPi).toBe(false);
+        expect(appRes.outcome.dispatchState).toBe('not_sent');
+      }
+
+      // 3. Disconnected Windows client with uncertain route -> explicit terminal unavailable error, ZERO PI fallback.
+      const discHarness = createTestHarness();
+      discHarness.broker.disconnect(OWNER_ID, discHarness.sessionId);
+      const discRes = await windowsTurn.run(discHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          discHarness.request,
+          makeBaseDecisionRequest(appText),
+          async () => ({
+            answers: {
+              addressed: noul(0.99),
+              intent: choice('action', 0.8),
+              target: choice('main_agent', 0.8),
+              needs_confirmation: noul(0.01),
+              win_app_route: choice('noncommand', 0.55, { noncommand: 0.55, control: 0.3, show_data: 0.15 }),
+            },
+          }),
+          new AbortController().signal,
+          { text: appText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(discRes.prepared.status).toBe('degraded');
+      expect(discRes.decisionCalls).toBe(1);
+      expect(discRes.outcome.kind).toBe('error');
+      if (discRes.outcome.kind === 'error') {
+        expect(discRes.outcome.code).toBe('stale');
+        expect(discRes.outcome.reason).toBe('origin_disconnected');
+        expect(discRes.outcome.fallbackToPi).toBe(false);
+        expect(discRes.outcome.dispatchState).toBe('not_sent');
+      }
+      expect(discHarness.sentCommands).toHaveLength(0);
+    });
+
+    it('Finding 5: returns typed outcomes for pre-provider abort, JevFailure, malformed reply, multi-attempt sender, and low-confidence base intent', async () => {
+      const harness = createTestHarness();
+      const text = 'Show my steps today';
+
+      // 1. Pre-aborted signal before provider -> decisionCalls: 0, typed error.
+      const preAbort = new AbortController();
+      preAbort.abort();
+      const untouchedSender = vi.fn(async (req: ReflexDecisionRequestShape) => makeNativeDecisionResponse(req, {}));
+      const abortRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(harness.request, makeBaseDecisionRequest(text), untouchedSender, preAbort.signal, {
+          text,
+          timeZone: OWNER_ZONE,
+        }),
+      );
+      expect(untouchedSender).not.toHaveBeenCalled();
+      expect(abortRes.decisionCalls).toBe(0);
+      expect(abortRes.outcome.kind).toBe('error');
+      if (abortRes.outcome.kind === 'error') {
+        expect(abortRes.outcome.reason).toBe('cancelled');
+        expect(abortRes.outcome.dispatchState).toBe('not_sent');
+      }
+
+      // 2. Provider returns typed JevFailure(rate_limited) -> typed unavailable error with single attempt.
+      const rateLimitRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(text),
+          async (_req, _sig, ctx) => {
+            expect(ctx.maxAttempts).toBe(1);
+            return { failure: 'rate_limited', status: 429, message: '429 rate limited' };
+          },
+          new AbortController().signal,
+          { text, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(rateLimitRes.decisionCalls).toBe(1);
+      expect(rateLimitRes.outcome.kind).toBe('error');
+      if (rateLimitRes.outcome.kind === 'error') {
+        expect(rateLimitRes.outcome.code).toBe('unavailable');
+        expect(rateLimitRes.outcome.reason).toBe('decision_rate_limited');
+        expect(rateLimitRes.outcome.fallbackToPi).toBe(false);
+      }
+
+      // 3. Sender reporting providerAttempts > 1 is refused before any execution.
+      const multiAttemptRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(text),
+          async (req) => ({
+            response: makeNativeDecisionResponse(req, {
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('steps', 0.98),
+              win_app_data_mode: choice('view', 0.98),
+              win_app_data_period: choice('today', 0.97),
+            }),
+            providerAttempts: 2,
+          }),
+          new AbortController().signal,
+          { text, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(multiAttemptRes.decisionCalls).toBe(2);
+      expect(multiAttemptRes.outcome.kind).toBe('error');
+      if (multiAttemptRes.outcome.kind === 'error') {
+        expect(multiAttemptRes.outcome.reason).toBe('multiple_decision_attempts');
+        expect(multiAttemptRes.outcome.dispatchState).toBe('not_sent');
+      }
+
+      // 4. Malformed provider reply ({ answers: null }) -> typed decision_invalid_answer error.
+      const malformedRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(text),
+          async () => ({ answers: null as unknown as Record<string, unknown> }),
+          new AbortController().signal,
+          { text, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(malformedRes.outcome.kind).toBe('error');
+      if (malformedRes.outcome.kind === 'error') {
+        expect(malformedRes.outcome.reason).toBe('decision_invalid_answer');
+        expect(malformedRes.outcome.fallbackToPi).toBe(false);
+      }
+
+      // 5. Low-confidence base intent='question' MUST NOT upgrade view into a data read (stays view-only, zero tool calls).
+      const lowIntentHarness = createTestHarness();
+      const lowIntentRes = await windowsTurn.run(lowIntentHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          lowIntentHarness.request,
+          makeBaseDecisionRequest(text),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.55, { question: 0.55, action: 0.45 }),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('steps', 0.98),
+              win_app_data_mode: choice('view', 0.97),
+              win_app_data_period: choice('today', 0.97),
+              win_app_pi_analysis: noul(0.05),
+            }),
+          new AbortController().signal,
+          { text, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-low-intent-view' },
+        ),
+      );
+      expect(lowIntentRes.outcome.kind).toBe('show_data_applied');
+      if (lowIntentRes.outcome.kind === 'show_data_applied') {
+        expect(lowIntentRes.outcome.intent).toBe('view');
+        expect(lowIntentRes.outcome.mixedAnswerAndShow).toBe(false);
+      }
+      expect(lowIntentHarness.toolCalls).toHaveLength(0);
+      expect(lowIntentHarness.sentCommands).toHaveLength(1);
+    });
+
+    it('Finding 6: verifies real budget and DECISION_CHOICE_MAX_OPTIONS cap with long prompts and real #2553 reflex shapes while keeping selection and augmentation internals out of payload', () => {
+      const longDraft = `Draft body: ${'lorem ipsum '.repeat(120)}`;
+      const secretSelection = 'PRIVATE_SELECTED_PARAGRAPH_4412';
+      const longPrompt = `Replace the selected paragraph with "${'Updated release note sentence. '.repeat(120)}"`;
+      const snapshot = makeRichV2Snapshot({
+        revision: 'rev-long',
+        targetCount: 40,
+        recentCount: 10,
+        includeDraftWindow: true,
+        draftBody: longDraft,
+        draftSelection: secretSelection,
+      });
+      const harness = createTestHarness({ snapshot });
+
+      // Build real #2553 createWorkspaceReflexTargets shape alongside the v2 snapshot.
+      const dummyWorkspaceTool = {
+        name: 'workspace_command',
+        description: 'Workspace command tool',
+        inputSchema: { type: 'object' },
+        handler: async () => ({}),
+      } as unknown as RegisteredTool;
+      const realReflexTargets = createWorkspaceReflexTargets(dummyWorkspaceTool, snapshot, { windows: true });
+      const baseTargetCriteria: Record<string, string> = {
+        main_agent: 'Use the main Jarvis agent.',
+        ...Object.fromEntries(realReflexTargets.map((t) => [t.choice, t.description ?? t.choice])),
+      };
+      const baseReq: ReflexDecisionRequestShape = {
+        state: {
+          text: longPrompt,
+          workspace_revision: snapshot.controlContext!.revision,
+        },
+        questions: {
+          addressed: { type: 'noul', question: 'Addressed?' },
+          intent: { type: 'choice', question: 'Intent?', criteria: { action: 'Action', question: 'Question' } },
+          target: { type: 'choice', question: 'Target?', criteria: baseTargetCriteria },
+          needs_confirmation: { type: 'noul', question: 'Confirmation?' },
+        },
+      };
+
+      const prepared = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, baseReq, { text: longPrompt }),
+      );
+      expect(prepared.status).toBe('eligible');
+      if (prepared.status !== 'eligible') return;
+
+      expect(prepared.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
+      expect(prepared.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
+      // Duplicate #2553 v1 control targets are stripped from base `target` criteria while preserving `main_agent` and navigation.
+      expect(Object.keys(prepared.request.questions.target!.criteria!)).toContain('main_agent');
+      expect(Object.keys(prepared.request.questions.target!.criteria!).some((k) => k.startsWith('workspace_control_'))).toBe(false);
+
+      // Serialized provider payload must NEVER contain raw selection text, raw draft body, or server-only augmentation internals.
+      const wireJson = JSON.stringify(prepared.request);
+      expect(wireJson).not.toContain(secretSelection);
+      expect(wireJson).not.toContain('lorem ipsum');
+      expect(wireJson).toContain(WINDOWS_APP_OPAQUE_SELECTION_REF);
+      for (const internalKey of [
+        '"ownerText"',
+        '"snapshotSelection"',
+        '"targetBindings"',
+        '"relativeTargetBindings"',
+        '"ownerSpans"',
+        '"originatingClientId"',
+      ]) {
+        expect(wireJson).not.toContain(internalKey);
+      }
     });
   });
 });

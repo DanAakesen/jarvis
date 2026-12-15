@@ -4,7 +4,7 @@ import type { WorkspaceCalendarAvailability, WorkspaceCommand, WorkspaceControlC
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
-import { WindowsV2Refusal, WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
+import { WindowsV2ClientRefusal, WindowsV2DispatchError, WindowsV2Refusal, WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
 import {
   createTrustedCalendarAvailability,
   createTrustedWindowsNotePath,
@@ -1209,5 +1209,160 @@ describe('Windows control v2 broker (#2563)', () => {
       )).rejects.toMatchObject({ v2Code: 'capability_unavailable' });
     }
     expect(sent).toHaveLength(sentBefore);
+  });
+
+  it('distinguishes structured dispatch states: not_sent, sent_refused, and uncertain (timeout/abort/disconnect), and enforces active turn matching', async () => {
+    const { broker, clientId, origin, conn, sent } = createHarness();
+    const bound = broker.bindWindowsControlV2(origin);
+    expect(bound.ok).toBe(true);
+    if (!bound.ok) return;
+
+    // 1. Pre-send abort -> not_sent, zero wire frames.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(windowsTurn.run(origin, () =>
+      broker.dispatchWindowsControlV2(
+        bound.value,
+        { revision: 'rev-1', ref: 'tg-focus', action: 'enable' },
+        preAborted.signal,
+      ),
+    )).rejects.toSatisfy((error: unknown) =>
+      error instanceof WindowsV2DispatchError &&
+      error.dispatchState === 'not_sent' &&
+      error.dispatchReason === 'cancelled_before_send',
+    );
+    expect(sent).toHaveLength(0);
+
+    // 2. Missing active Windows turn (no windowsTurn.run) -> refused before send.
+    await expect(
+      broker.dispatchWindowsControlV2(
+        bound.value,
+        { revision: 'rev-1', ref: 'tg-focus', action: 'enable' },
+        new AbortController().signal,
+      ),
+    ).rejects.toSatisfy((error: unknown) =>
+      error instanceof WindowsV2Refusal &&
+      error.v2Code === 'missing_origin' &&
+      error.dispatchState === 'not_sent',
+    );
+    expect(sent).toHaveLength(0);
+
+    // 3. Mismatched active Windows turn clientId -> refused before send.
+    const otherOrigin: WindowsTurnOrigin = { ownerId: owner, clientId: randomUUID(), surface: 'desktop' };
+    await expect(windowsTurn.run(otherOrigin, () =>
+      broker.dispatchWindowsControlV2(
+        bound.value,
+        { revision: 'rev-1', ref: 'tg-focus', action: 'enable' },
+        new AbortController().signal,
+      ),
+    )).rejects.toSatisfy((error: unknown) =>
+      error instanceof WindowsV2Refusal &&
+      error.v2Code === 'origin_disconnected' &&
+      error.dispatchState === 'not_sent',
+    );
+    expect(sent).toHaveLength(0);
+
+    // 4. Client rejects applied:false after delivery -> WindowsV2ClientRefusal with dispatchState='sent_refused'.
+    const refusePending = windowsTurn.run(origin, () =>
+      broker.dispatchWindowsControlV2(
+        bound.value,
+        { revision: 'rev-1', ref: 'tg-focus', action: 'enable' },
+        new AbortController().signal,
+      ),
+    );
+    expect(sent).toHaveLength(1);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, false, 'control locked', undefined, undefined, undefined, clientId);
+    await expect(refusePending).rejects.toSatisfy((error: unknown) =>
+      error instanceof WindowsV2ClientRefusal &&
+      error.dispatchState === 'sent_refused',
+    );
+
+    // 5. Post-send abort before ack -> WindowsV2DispatchError with dispatchState='uncertain'.
+    const postAbort = new AbortController();
+    const uncertainAbortPending = windowsTurn.run(origin, () =>
+      broker.dispatchWindowsControlV2(
+        bound.value,
+        { revision: 'rev-1', ref: 'tg-focus', action: 'enable' },
+        postAbort.signal,
+      ),
+    );
+    expect(sent).toHaveLength(2);
+    postAbort.abort();
+    await expect(uncertainAbortPending).rejects.toSatisfy((error: unknown) =>
+      error instanceof WindowsV2DispatchError &&
+      error.dispatchState === 'uncertain' &&
+      error.dispatchReason === 'cancelled_after_send',
+    );
+
+    // 6. Delayed/no ack until timeout -> WindowsV2DispatchError with dispatchState='uncertain'.
+    vi.useFakeTimers();
+    try {
+      const timeoutBroker = new WorkspaceCommandBroker();
+      const timeoutSent: Array<{ commandId?: string }> = [];
+      const timeoutConn = timeoutBroker.connect(owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          timeoutSent.push({ commandId: (data.command as { commandId?: string }).commandId });
+        }
+        return true;
+      }, false, clientId);
+      timeoutBroker.updateSnapshot(owner, timeoutConn.sessionId, v2Snapshot(), clientId);
+      const timeoutBound = timeoutBroker.bindWindowsControlV2(origin);
+      expect(timeoutBound.ok).toBe(true);
+      if (!timeoutBound.ok) return;
+
+      const timeoutPending = windowsTurn.run(origin, () =>
+        timeoutBroker.dispatchWindowsControlV2(
+          timeoutBound.value,
+          { revision: 'rev-1', ref: 'tg-focus', action: 'enable' },
+          new AbortController().signal,
+        ),
+      );
+      expect(timeoutSent).toHaveLength(1);
+      const assertion = expect(timeoutPending).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsV2DispatchError &&
+        error.dispatchState === 'uncertain' &&
+        error.dispatchReason === 'ack_timeout',
+      );
+      await vi.advanceTimersByTimeAsync(15_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 7. Rejected frame from send callback returning false -> not_sent.
+    const dropBroker = new WorkspaceCommandBroker();
+    const dropConn = dropBroker.connect(owner, () => false, false, clientId);
+    dropBroker.updateSnapshot(owner, dropConn.sessionId, v2Snapshot(), clientId);
+    const dropBound = dropBroker.bindWindowsControlV2(origin);
+    expect(dropBound.ok).toBe(true);
+    if (!dropBound.ok) return;
+    await expect(windowsTurn.run(origin, () =>
+      dropBroker.dispatchWindowsControlV2(
+        dropBound.value,
+        { revision: 'rev-1', ref: 'tg-focus', action: 'enable' },
+        new AbortController().signal,
+      ),
+    )).rejects.toSatisfy((error: unknown) =>
+      error instanceof WindowsV2DispatchError &&
+      error.dispatchState === 'not_sent' &&
+      error.dispatchReason === 'frame_rejected',
+    );
+
+    // 8. Receipts include verified ownerId alongside commandId and sessionId.
+    const okPending = windowsTurn.run(origin, () =>
+      broker.dispatchWindowsControlV2(
+        bound.value,
+        { revision: 'rev-1', ref: 'tg-focus', action: 'enable' },
+        new AbortController().signal,
+      ),
+    );
+    const lastId = sent[sent.length - 1]!.commandId!;
+    broker.acknowledge(owner, conn.sessionId, lastId, true, undefined, undefined, undefined, undefined, clientId);
+    await expect(okPending).resolves.toMatchObject({
+      applied: true,
+      commandId: lastId,
+      ownerId: owner,
+      sessionId: conn.sessionId,
+    });
   });
 });

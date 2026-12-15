@@ -7,9 +7,10 @@ import {
   type WorkspaceControlContext,
   type WorkspaceSnapshot,
 } from '@jarvis/contracts';
-import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { ToolRefusal } from './tool-registry.js';
+import { isJarvisToolCall } from './tool-origin.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
-import { WindowsV2Refusal } from './workspace-commands.js';
+import { WindowsV2DispatchError, WindowsV2Refusal } from './workspace-commands.js';
 import {
   WindowsShowDataError,
   assertSnapshotSupportsShowData,
@@ -51,9 +52,30 @@ export interface WindowsShowDataAdapterResult {
   readonly answer: string;
 }
 
+function hasPresentHeaderValue(
+  headers: FastifyRequest['headers'] | undefined,
+  name: string,
+): boolean {
+  const raw = headers?.[name];
+  if (typeof raw === 'string') return raw.trim().length > 0;
+  if (Array.isArray(raw)) return raw.some((item) => typeof item === 'string' && item.trim().length > 0);
+  return false;
+}
+
+function hasTruthySmokeHeader(headers: FastifyRequest['headers'] | undefined): boolean {
+  if (hasPresentHeaderValue(headers, 'x-jarvis-smoke-approval')) return true;
+  const raw = headers?.['x-jarvis-smoke'];
+  const values = typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw : [];
+  return values.some((value) => {
+    const normalized = value.trim().toLowerCase();
+    return normalized === 'true' || normalized === '1' || normalized === 'yes';
+  });
+}
+
 /**
  * Verifies that `request` carries a real authenticated owner principal (Chat HTTP or Voice WebSocket)
- * matching `request.server.ownerObjectId` and `origin.ownerId`, with no agent or service principal flags.
+ * matching `request.server.ownerObjectId` and `origin.ownerId`, with no agent, wake, PI MCP, model-tool-call,
+ * smoke, or service principal flags.
  * Never synthesizes or infers an owner principal from `agentPrincipal` or `origin.ownerId`.
  */
 export function hasAuthenticatedOwnerPrincipal(
@@ -61,7 +83,7 @@ export function hasAuthenticatedOwnerPrincipal(
   origin: Pick<WindowsTurnOrigin, 'ownerId'>,
 ): boolean {
   const ownerObjectId = request.server?.ownerObjectId;
-  if (!ownerObjectId) return false;
+  if (typeof ownerObjectId !== 'string' || !ownerObjectId.trim()) return false;
   if (
     request.agentPrincipal ||
     request.nutritionExportPrincipal ||
@@ -71,12 +93,19 @@ export function hasAuthenticatedOwnerPrincipal(
     request.deployPrincipal ||
     request.healthConnectorPrincipal ||
     request.piMcpAccess ||
-    request.jarvisPi === 'wake'
+    request.jarvisPi !== undefined ||
+    isJarvisToolCall(request) ||
+    hasTruthySmokeHeader(request.headers) ||
+    hasPresentHeaderValue(request.headers, 'x-jarvis-pi')
   ) {
     return false;
   }
+  const routeUrl = request.routeOptions?.url;
+  if (typeof routeUrl === 'string' && /(?:^|\/)smoke(?:\/|$)/i.test(routeUrl)) {
+    return false;
+  }
   const principal = request.principal;
-  if (!principal || typeof principal.objectId !== 'string' || !principal.objectId) {
+  if (!principal || typeof principal.objectId !== 'string' || !principal.objectId.trim()) {
     return false;
   }
   return (
@@ -273,16 +302,38 @@ function toTrustedBrokerShowDataRequest(
   }
 }
 
+function isConfirmedShowDataReceipt(
+  receipt: WindowsShowDataV2Receipt | undefined,
+  binding: { readonly ownerId: string; readonly sessionId: string },
+  expectedCommandId: string,
+  expectedRequest: WindowsShowDataV2Request,
+): receipt is WindowsShowDataV2Receipt {
+  if (!receipt || receipt.applied !== true) return false;
+  if (receipt.commandId !== expectedCommandId) return false;
+  if (receipt.ownerId !== binding.ownerId) return false;
+  if (receipt.sessionId !== binding.sessionId) return false;
+  if (receipt.operation !== 'show-data') return false;
+  if (receipt.topic !== expectedRequest.topic) return false;
+  const expectedPeriod = 'period' in expectedRequest ? expectedRequest.period : undefined;
+  const expectedScope = 'scope' in expectedRequest ? expectedRequest.scope : undefined;
+  const expectedFilter = 'filter' in expectedRequest ? expectedRequest.filter : undefined;
+  if (receipt.period !== expectedPeriod) return false;
+  if (receipt.scope !== expectedScope) return false;
+  if (receipt.filter !== expectedFilter) return false;
+  return true;
+}
+
 /**
  * Server-only adapter wiring `resolveWindowsShowData` to `WorkspaceCommandBroker` (#2563).
  *
  * Enforces:
- * 1. Authenticated originating owner Windows turn (never PI or non-Windows).
+ * 1. Authenticated originating owner Windows turn (never PI, agent, wake, model tool call, smoke, or non-Windows).
  * 2. Live v2 Windows snapshot with real `showData` capabilities BEFORE any data access.
  * 3. Authoritative server resolution with explicit owner `timeZone` and live v2 `snapshot`.
- * 4. Post-async recheck of client, session, freshness, revision, and `assertSnapshotSupportsShowData` on fresh context.
+ * 4. Post-async recheck of active turn, authenticated owner principal, client, session, freshness, revision,
+ *    and `assertSnapshotSupportsShowData` on fresh context.
  * 5. Fresh `commandId`, shared `@jarvis/contracts` `isWorkspaceCommand` verification, single bound dispatch with no replay/fallback,
- *    and confirmed `applied: true` receipt from the exact originating session before returning `{ receipt, answer }`.
+ *    and confirmed `applied: true` receipt matching commandId, owner, session, and topic before returning `{ receipt, answer }`.
  */
 export async function resolveAndDispatchWindowsShowData(
   request: FastifyRequest,
@@ -291,7 +342,15 @@ export async function resolveAndDispatchWindowsShowData(
   options: WindowsShowDataAdapterOptions,
 ): Promise<WindowsShowDataAdapterResult> {
   if (signal.aborted) {
-    throw new ToolFailure('Workspace command was cancelled.');
+    throw new WindowsV2DispatchError('not_sent', 'cancelled_before_send', 'Workspace command was cancelled.');
+  }
+
+  const rawTarget = (options as { readonly target?: unknown }).target;
+  if (rawTarget !== undefined && rawTarget !== 'desktop') {
+    throw new WindowsV2Refusal(
+      'invalid_command',
+      'The Windows show-data target must be desktop when specified, so nothing was shown.',
+    );
   }
 
   let actualOwnerZone: string;
@@ -312,7 +371,9 @@ export async function resolveAndDispatchWindowsShowData(
   if (
     activeOrigin.ownerId !== origin.ownerId ||
     activeOrigin.clientId !== origin.clientId ||
-    activeOrigin.surface !== origin.surface
+    activeOrigin.surface !== origin.surface ||
+    activeOrigin.tabId !== origin.tabId ||
+    activeOrigin.grant !== origin.grant
   ) {
     throw new WindowsV2Refusal(
       'origin_disconnected',
@@ -337,6 +398,7 @@ export async function resolveAndDispatchWindowsShowData(
 
   // Bind originating authenticated Windows client and require live v2 + real showData BEFORE any data access.
   const bound = broker.bindWindowsControlV2(origin, {
+    requireActiveTurn: true,
     ...(options.expectedSessionId !== undefined ? { expectedSessionId: options.expectedSessionId } : {}),
     ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
   });
@@ -347,10 +409,10 @@ export async function resolveAndDispatchWindowsShowData(
   if (options.expectedRevision !== undefined && binding.revision !== options.expectedRevision) {
     throw new WindowsV2Refusal('stale_revision', 'The Windows screen changed since it was read, so nothing was shown.');
   }
-  const liveInitial = broker.readBoundWindowsControlV2Snapshot(
-    binding,
-    options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : undefined,
-  );
+  const liveInitial = broker.readBoundWindowsControlV2Snapshot(binding, {
+    requireActiveTurn: true,
+    ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
+  });
   if (!liveInitial.ok) {
     throw new WindowsV2Refusal(liveInitial.code, liveInitial.reason);
   }
@@ -362,11 +424,10 @@ export async function resolveAndDispatchWindowsShowData(
     );
   }
 
-  const precheck = broker.precheckWindowsShowDataV2(
-    binding,
-    toBrokerPrecheckRequest(validatedInput),
-    options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : undefined,
-  );
+  const precheck = broker.precheckWindowsShowDataV2(binding, toBrokerPrecheckRequest(validatedInput), {
+    requireActiveTurn: true,
+    ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
+  });
   if (!precheck.ok) {
     throw new WindowsV2Refusal(precheck.code, precheck.reason);
   }
@@ -379,14 +440,38 @@ export async function resolveAndDispatchWindowsShowData(
   });
 
   if (signal.aborted) {
-    throw new ToolFailure('Workspace command was cancelled.');
+    throw new WindowsV2DispatchError('not_sent', 'cancelled_before_send', 'Workspace command was cancelled.');
+  }
+
+  // Recheck active Windows turn origin and authenticated owner principal after async resolution before dispatch.
+  const postAsyncOrigin = windowsTurn.getStore();
+  if (!postAsyncOrigin) {
+    throw new WindowsV2Refusal(
+      'missing_origin',
+      'Only an active authenticated Windows turn can dispatch version 2 show-data commands.',
+    );
+  }
+  if (
+    postAsyncOrigin.ownerId !== binding.ownerId ||
+    postAsyncOrigin.clientId !== binding.clientId ||
+    postAsyncOrigin.surface !== binding.originSurface ||
+    postAsyncOrigin.tabId !== activeOrigin.tabId ||
+    postAsyncOrigin.grant !== activeOrigin.grant
+  ) {
+    throw new WindowsV2Refusal(
+      'origin_disconnected',
+      'The originating Windows turn changed while data was loading, so nothing was shown.',
+    );
+  }
+  if (!hasAuthenticatedOwnerPrincipal(request, postAsyncOrigin)) {
+    throw new ToolRefusal('Version 2 Windows show-data requires an authenticated owner turn, so nothing was shown.');
   }
 
   // Recheck exact originating client, SSE session, freshness, version 2, and revision on the fresh live snapshot after async resolution.
-  const fresh = broker.readBoundWindowsControlV2Snapshot(
-    binding,
-    options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : undefined,
-  );
+  const fresh = broker.readBoundWindowsControlV2Snapshot(binding, {
+    requireActiveTurn: true,
+    ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
+  });
   if (!fresh.ok) {
     throw new WindowsV2Refusal(fresh.code, fresh.reason);
   }
@@ -436,9 +521,18 @@ export async function resolveAndDispatchWindowsShowData(
 
   // Single-session dispatch with no replay/fallback; throws unless exact originating session confirms applied receipt.
   const receipt = await broker.dispatchWindowsShowDataV2(binding, trustedRequest, signal, {
+    requireActiveTurn: true,
     ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
     expectedTimeZone: actualOwnerZone,
   });
+
+  if (!isConfirmedShowDataReceipt(receipt, binding, commandId, trustedRequest)) {
+    throw new WindowsV2DispatchError(
+      'uncertain',
+      'unconfirmed_receipt',
+      'The originating Windows app did not confirm showing that data, so the answer was withheld.',
+    );
+  }
 
   return {
     receipt,
