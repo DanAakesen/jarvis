@@ -2,6 +2,7 @@ import sql from 'mssql';
 import type { MemoryStore } from '../../database/memory-store.js';
 import { databaseReadRequest } from '../../database/wake-retry.js';
 import { HealthReadModel } from '../../health/health/read-model.js';
+import { classifyManualWorkout, classifySyncedWorkout } from '../../health/health/workout-type.js';
 import { TrainingTargetsStore } from '../../health/training/targets-store.js';
 import type { StoredTrainingTargets } from '../../health/training/targets.js';
 import { NutritionStore } from '../../health/nutrition/store.js';
@@ -40,24 +41,64 @@ function fact(source: SourceId, identity: string, value: unknown, at: string, pe
     ...(personal ? { taskScope: 'personal' as const } : {}) };
 }
 
-/** Keep distinct HealthKit IDs; reconcile manual gym sessions using the app's two-hour match. */
+const workoutMatchWindowMs = 2 * 3_600_000;
+
+/** Filter today's recorded and manual rows to counted gym sessions and runs for proactive workout facts. */
+export function todayCountedWorkouts(today: string, workouts: Row[], manual: Row[]) {
+  const onToday = (value: unknown) => {
+    const valueAt = stamp(value);
+    return valueAt !== null && dayKey(new Date(valueAt)) === today;
+  };
+  const recordedWorkouts = [...new Map(workouts.map(row => [String(row.id), row])).values()]
+    .filter(row => onToday(row.start_at) && classifySyncedWorkout(row.workout_type, row.activity_identifier) !== null)
+    .map(row => ({
+      id: row.id, type: row.workout_type ?? row.activity_identifier, start: row.start_at,
+    }));
+  const manualWorkouts = manual
+    .filter(row => onToday(row.startedAt) && classifyManualWorkout({
+      sessionType: row.sessionType,
+      muscleGroups: Array.isArray(row.muscleGroups) ? row.muscleGroups : undefined,
+      title: row.title,
+    }) !== null)
+    .map(row => ({
+      id: row.id, type: row.sessionType, start: row.startedAt,
+    }));
+  return { recordedWorkouts, manualWorkouts };
+}
+
+/** Keep distinct HealthKit IDs; reconcile manual gym/run sessions using the app's two-hour match. */
 export function trainingProgress(now: Date, targets: StoredTrainingTargets, workouts: Row[], manual: Row[], steps: Row[], complete: boolean) {
   const { today, weekStart } = contextWindow(now);
-  const category = (value: unknown): 'gym' | 'run' | null => {
-    const text = String(value).toLowerCase();
-    return /running|\brun\b/.test(text) ? 'run' : /strength|gym|chest|back_biceps|arms_shoulders|legs_core/.test(text) ? 'gym' : null;
-  };
   const entries = [...new Map(workouts.map(row => [String(row.id), row])).values()]
     .flatMap(row => {
-      const start = stamp(row.start_at); const kind = category(row.workout_type ?? row.activity_identifier);
-      return start && kind ? [{ start, kind }] : [];
+      const start = stamp(row.start_at);
+      const kind = classifySyncedWorkout(row.workout_type, row.activity_identifier);
+      return start && kind ? [{ start, ms: Date.parse(start), kind }] : [];
     });
-  const manualOnly = manual.flatMap(row => {
-    const start = stamp(row.startedAt); const kind = category(row.sessionType);
-    if (!start || !kind || entries.some(entry => entry.kind === kind && Math.abs(Date.parse(entry.start) - Date.parse(start)) <= 2 * 3600000)) return [];
-    return [{ start, kind }];
+  const manualEntries = manual.flatMap(row => {
+    const start = stamp(row.startedAt);
+    const kind = classifyManualWorkout({
+      sessionType: row.sessionType,
+      muscleGroups: Array.isArray(row.muscleGroups) ? row.muscleGroups : undefined,
+      title: row.title,
+    });
+    return start && kind ? [{ start, ms: Date.parse(start), kind }] : [];
   });
-  const current = [...entries, ...manualOnly].filter(row => dayKey(new Date(row.start)) >= weekStart && Date.parse(row.start) <= now.getTime());
+  const usedManual = new Set<(typeof manualEntries)[number]>();
+  for (const entry of entries) {
+    let nearest: (typeof manualEntries)[number] | undefined;
+    let distance = Number.POSITIVE_INFINITY;
+    for (const candidate of manualEntries) {
+      const delta = Math.abs(candidate.ms - entry.ms);
+      if (!usedManual.has(candidate) && candidate.kind === entry.kind && delta <= workoutMatchWindowMs && delta < distance) {
+        nearest = candidate;
+        distance = delta;
+      }
+    }
+    if (nearest) usedManual.add(nearest);
+  }
+  const manualOnly = manualEntries.filter(candidate => !usedManual.has(candidate));
+  const current = [...entries, ...manualOnly].filter(row => dayKey(new Date(row.start)) >= weekStart && row.ms <= now.getTime());
   const latestSteps = steps.find(row => date(row.metric_date) === today && number(row.value) !== null);
   const progress = (actual: number | null, target: number | null) => ({ actual, target,
     percent: actual !== null && target !== null && target > 0 ? Math.round(actual / target * 1000) / 10 : null,
@@ -122,16 +163,7 @@ export function createContextSources(dependencies: ContextDependencies): Proacti
       for (const row of metrics.items) {
         const key = String(row.metric_name); const values = grouped.get(key) ?? []; values.push(row); grouped.set(key, values);
       }
-      const onToday = (value: unknown) => {
-        const at = stamp(value);
-        return at !== null && dayKey(new Date(at)) === today;
-      };
-      const recordedWorkouts = workouts.items.filter(row => onToday(row.start_at)).map(row => ({
-        id: row.id, type: row.workout_type ?? row.activity_identifier, start: row.start_at,
-      }));
-      const manualWorkouts = manual.items.filter(row => onToday(row.startedAt)).map(row => ({
-        id: row.id, type: row.sessionType, start: row.startedAt,
-      }));
+      const { recordedWorkouts, manualWorkouts } = todayCountedWorkouts(today, workouts.items, manual.items);
       return [fact('health', 'training:progress', trainingProgress(now, targets, workouts.items, manual.items, steps,
         !workouts.truncated && manual.items.length < 100 && !metrics.truncated), at),
         ...((recordedWorkouts.length || manualWorkouts.length) ? [fact('health', `training:workouts:${today}`, {

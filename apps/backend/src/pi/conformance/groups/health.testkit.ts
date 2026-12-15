@@ -287,7 +287,7 @@ export const healthGroup: GroupFactory = (context): ConformanceGroup => {
     health_summary: [
       query('today and the week', { operation: 'get_health_summary' }, (result) => {
         expect(result.status).toBe('available');
-        expect(result.rolling7.workoutCount).toBe(3);
+        expect(result.rolling7.workoutCount).toBe(2);
         expect(result.targets.targets).toMatchObject({ gymSessionsPerWeek: 3 });
       }),
       query('history for the last week', { operation: 'get_health_history', startDate: weekAgo, endDate: day, limit: 50 }, (result) => {

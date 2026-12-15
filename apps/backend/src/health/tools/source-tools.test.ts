@@ -36,3 +36,42 @@ describe('set_meal_preference', () => {
     expect(nutrition.feedback).toHaveBeenCalledWith('meal:oatmeal', 'like', expect.any(AbortSignal), 0n);
   });
 });
+
+describe('health_summary workoutCount', () => {
+  it('counts only gym sessions and runs in rolling7.workoutCount while preserving raw workouts', async () => {
+    const weeklyRows = [
+      { id: 'w-walk', workout_type: 'walking', activity_identifier: 'HKWorkoutActivityType(rawValue: 52)' },
+      { id: 'w-cycle', workout_type: 'cycling', activity_identifier: '13' },
+      { id: 'w-hiit', workout_type: 'high_intensity_interval_training', activity_identifier: '63' },
+      { id: 'w-gym', workout_type: 'traditional_strength_training', activity_identifier: '50' },
+      { id: 'w-run', workout_type: 'running', activity_identifier: '37' },
+    ];
+    const healthModel = {
+      history: vi.fn(async (kind: string, query: { startDate?: string }) => {
+        if (kind === 'workouts' && query.startDate === '2026-11-15') {
+          return { items: weeklyRows, truncated: false, hasMore: false, nextCursor: null };
+        }
+        return { items: [], truncated: false, hasMore: false, nextCursor: null };
+      }),
+      sync: vi.fn(async () => ({ feeds: [], heartbeat: null, inbox: null })),
+    };
+    const tools = healthSourceTools(
+      { health: () => healthModel as never } as unknown as HealthData,
+      () => ({}) as never,
+      (() => ({})) as never,
+      () => Date.parse('2026-11-21T12:00:00Z'),
+    );
+    const request = {
+      agentPrincipal: { kind: 'jarvis-agent' },
+      server: { ownerObjectId: owner },
+    } as unknown as FastifyRequest;
+
+    const result = await tools.find((tool) => tool.name === 'health_summary')!
+      .execute({ operation: 'get_health_summary' }, request, signal()) as {
+        rolling7: { workouts: unknown[]; workoutCount: number | null };
+      };
+
+    expect(result.rolling7.workouts).toHaveLength(5);
+    expect(result.rolling7.workoutCount).toBe(2);
+  });
+});

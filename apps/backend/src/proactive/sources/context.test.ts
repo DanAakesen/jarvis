@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { MemoryRecord } from '../../database/memory-store.js';
 import { defaultProactiveSettings } from '../store.js';
-import { createContextSources } from './context.js';
+import { createContextSources, todayCountedWorkouts, trainingProgress } from './context.js';
 
 const at = new Date('2026-11-20T05:00:00.000Z');
 
@@ -45,5 +45,74 @@ describe('proactive Personal Memory source', () => {
     expect(result.facts[0]?.text).toContain('afternoon appointments');
     expect(JSON.stringify(result.facts)).not.toContain('api_token');
     expect(JSON.stringify(result.facts)).not.toContain('bearerToken');
+  });
+});
+
+describe('proactive narrow workout counting', () => {
+  const targets = {
+    targets: {
+      gymSessionsPerWeek: 3,
+      runsPerWeek: 2,
+      dailyStepsTarget: 10_000,
+    },
+    updatedAt: '2026-11-16T08:00:00.000Z',
+  };
+  const now = new Date('2026-11-20T18:00:00.000Z');
+
+  it('counts only gym and run workouts in weekly training progress and deduplicates manual + synced within two hours', () => {
+    const workouts = [
+      // Non-counted activities must not increment gym or run progress
+      { id: 'w-walk', workout_type: 'Outdoor Walk', start_at: '2026-11-16T08:00:00.000Z' },
+      { id: 'w-cycle', workout_type: 'Cycling', start_at: '2026-11-17T08:00:00.000Z' },
+      { id: 'w-hiit', workout_type: 'High Intensity Interval Training', start_at: '2026-11-18T08:00:00.000Z' },
+      { id: 'w-core', workout_type: 'Core Training', start_at: '2026-11-18T09:00:00.000Z' },
+      // Counted synced gym (matches manual gym within 2h => counts once)
+      { id: 'w-gym-1', workout_type: 'HKWorkoutActivityType(rawValue: 50)', start_at: '2026-11-19T16:15:00.000Z' },
+      // Counted synced treadmill run
+      { id: 'w-run-1', workout_type: 'Treadmill', start_at: '2026-11-20T07:00:00.000Z' },
+    ];
+    const manual = [
+      // Deduplicates against w-gym-1
+      { id: 'm-gym-1', sessionType: 'strength', muscleGroups: ['Chest', 'Triceps'], startedAt: '2026-11-19T16:00:00.000Z' },
+      // Distinct manual gym session counts
+      { id: 'm-gym-2', sessionType: 'other', muscleGroups: ['Back'], startedAt: '2026-11-20T11:00:00.000Z' },
+      // Generic manual cardio and non-gym other entry are excluded
+      { id: 'm-cardio', sessionType: 'cardio', muscleGroups: ['Cardio'], title: null, startedAt: '2026-11-20T12:00:00.000Z' },
+      { id: 'm-walk', sessionType: 'other', muscleGroups: [], title: 'Walk', startedAt: '2026-11-20T13:00:00.000Z' },
+    ];
+
+    const progress = trainingProgress(now, targets, workouts, manual, [], true);
+    expect(progress.gym.actual).toBe(2);
+    expect(progress.run.actual).toBe(1);
+  });
+
+  it('emits only counted gym sessions and runs for today training:workouts facts', () => {
+    const today = '2026-11-20';
+    const result = todayCountedWorkouts(
+      today,
+      [
+        { id: 'w-walk', workout_type: 'walking', start_at: '2026-11-20T08:00:00.000Z' },
+        { id: 'w-hiit', workout_type: 'high_intensity_interval_training', start_at: '2026-11-20T09:00:00.000Z' },
+        { id: 'w-run', workout_type: 'Treadmill Running', start_at: '2026-11-20T10:00:00.000Z' },
+      ],
+      [
+        { id: 'm-cardio', sessionType: 'cardio', muscleGroups: ['Cardio'], title: null, startedAt: '2026-11-20T11:00:00.000Z' },
+        { id: 'm-gym', sessionType: 'other', muscleGroups: ['Quads', 'Hamstrings'], startedAt: '2026-11-20T12:00:00.000Z' },
+      ],
+    );
+    expect(result.recordedWorkouts).toEqual([
+      { id: 'w-run', type: 'Treadmill Running', start: '2026-11-20T10:00:00.000Z' },
+    ]);
+    expect(result.manualWorkouts).toEqual([
+      { id: 'm-gym', type: 'other', start: '2026-11-20T12:00:00.000Z' },
+    ]);
+
+    const walkOnly = todayCountedWorkouts(
+      today,
+      [{ id: 'w-walk-only', workout_type: 'Outdoor Walk', start_at: '2026-11-20T08:00:00.000Z' }],
+      [{ id: 'm-cardio-only', sessionType: 'cardio', startedAt: '2026-11-20T09:00:00.000Z' }],
+    );
+    expect(walkOnly.recordedWorkouts).toEqual([]);
+    expect(walkOnly.manualWorkouts).toEqual([]);
   });
 });

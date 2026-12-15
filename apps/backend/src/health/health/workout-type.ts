@@ -1,7 +1,16 @@
 /**
- * Normalises Apple Health workout_type spellings on read so every client receives one canonical
- * snake_case identifier without rewriting stored rows in daily.health_workouts.
+ * Normalises Apple Health workout_type spellings on read and provides the single shared narrow
+ * classifier for counted workouts (gym sessions and actual runs only) without rewriting stored rows
+ * in daily.health_workouts.
  */
+
+export type CountedWorkoutCategory = 'gym' | 'run';
+
+export interface ManualWorkoutClassificationInput {
+  readonly sessionType?: unknown;
+  readonly muscleGroups?: readonly unknown[] | null | undefined;
+  readonly title?: unknown;
+}
 
 const canonicalWorkoutTypes: Readonly<Record<string, string>> = {
   // Strength & conditioning
@@ -10,6 +19,10 @@ const canonicalWorkoutTypes: Readonly<Record<string, string>> = {
   strengthtraining: 'traditional_strength_training',
   strength: 'traditional_strength_training',
   gym: 'traditional_strength_training',
+  gymworkout: 'traditional_strength_training',
+  gymsession: 'traditional_strength_training',
+  weighttraining: 'traditional_strength_training',
+  weightlifting: 'traditional_strength_training',
   '20': 'functional_strength_training',
   functionalstrengthtraining: 'functional_strength_training',
   '59': 'core_training',
@@ -25,9 +38,16 @@ const canonicalWorkoutTypes: Readonly<Record<string, string>> = {
   running: 'running',
   run: 'running',
   outdoorrun: 'running',
+  outdoorrunning: 'running',
   indoorrun: 'running',
+  indoorrunning: 'running',
   trailrun: 'running',
+  trailrunning: 'running',
+  trackrun: 'running',
+  trackrunning: 'running',
   treadmill: 'running',
+  treadmillrun: 'running',
+  treadmillrunning: 'running',
   '52': 'walking',
   walking: 'walking',
   walk: 'walking',
@@ -88,13 +108,22 @@ const canonicalWorkoutTypes: Readonly<Record<string, string>> = {
   other: 'other',
 };
 
-const strengthWorkoutTypes = new Set([
+const countedGymAppleTypes = new Set([
   'traditional_strength_training',
   'functional_strength_training',
-  'core_training',
-  'cross_training',
-  'high_intensity_interval_training',
 ]);
+
+const countedManualGymSessionTypes = new Set([
+  'strength',
+  'gym',
+  'chest_triceps_core',
+  'back_biceps_core',
+  'arms_shoulders',
+  'legs_core',
+]);
+
+const manualRunTitlePattern = /(?:^|[^\p{L}\p{N}])(?:running|run|treadmill|løb|løbetur)(?:$|[^\p{L}\p{N}])/iu;
+const manualGymTitlePattern = /(?:^|[^\p{L}\p{N}])(?:gym|strength|weight\s*training|weightlifting|styrke|styrketræning)(?:$|[^\p{L}\p{N}])/iu;
 
 function fallbackSnakeCase(trimmed: string): string {
   const stripped = trimmed.replace(/^HKWorkoutActivityType(?=[A-Z])/u, '');
@@ -108,6 +137,11 @@ function fallbackSnakeCase(trimmed: string): string {
 
 /** Return the canonical snake_case Apple Health workout type for a stored workout_type value. */
 export function normalizeAppleWorkoutType(value: unknown): string | null {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    const key = String(Math.trunc(value));
+    return canonicalWorkoutTypes[key] ?? key;
+  }
   if (typeof value !== 'string') return value === null || value === undefined ? null : String(value);
   const trimmed = value.trim();
   if (!trimmed) return null;
@@ -115,16 +149,71 @@ export function normalizeAppleWorkoutType(value: unknown): string | null {
     .toLowerCase()
     .replace(/^hkworkoutactivitytype/u, '')
     .replace(/[^a-z0-9]/gu, '')
-    .replace(/^(?:rawvalue|healthkit)(\d+)$/u, '$1')
+    .replace(/^(?:init)?(?:rawvalue|healthkit)(\d+)$/u, '$1')
     .replaceAll('strenght', 'strength');
   return canonicalWorkoutTypes[compact] ?? fallbackSnakeCase(trimmed);
 }
 
+function classifyAppleWorkoutValue(value: unknown): CountedWorkoutCategory | null {
+  const normalized = normalizeAppleWorkoutType(value);
+  if (!normalized) return null;
+  if (countedGymAppleTypes.has(normalized)) return 'gym';
+  if (normalized === 'running') return 'run';
+  return null;
+}
+
+/** Classify a synced Apple Health workout as a counted gym session, counted run, or excluded (null). */
+export function classifySyncedWorkout(
+  workoutType: unknown,
+  activityIdentifier?: unknown,
+): CountedWorkoutCategory | null {
+  return classifyAppleWorkoutValue(workoutType) ?? classifyAppleWorkoutValue(activityIdentifier);
+}
+
+function classifyManualTitle(title: unknown): CountedWorkoutCategory | null {
+  if (typeof title !== 'string') return null;
+  const trimmed = title.trim();
+  if (!trimmed) return null;
+  const exact = classifyAppleWorkoutValue(trimmed);
+  if (exact) return exact;
+  const repaired = trimmed.replaceAll(/strenght/giu, 'strength');
+  if (manualRunTitlePattern.test(repaired)) return 'run';
+  if (manualGymTitlePattern.test(repaired)) return 'gym';
+  return null;
+}
+
+/** Classify a manual training log entry as a counted gym session, counted run, or excluded (null). */
+export function classifyManualWorkout(
+  input: ManualWorkoutClassificationInput,
+): CountedWorkoutCategory | null {
+  let cardioOnlyMuscleGroup = false;
+  if (Array.isArray(input.muscleGroups) && input.muscleGroups.length > 0) {
+    const normalizedGroups = input.muscleGroups
+      .filter((group): group is string => typeof group === 'string')
+      .map(group => group.trim().toLowerCase())
+      .filter(Boolean);
+    if (normalizedGroups.some(group => group !== 'cardio')) return 'gym';
+    cardioOnlyMuscleGroup = normalizedGroups.length > 0;
+  }
+
+  const sessionType = typeof input.sessionType === 'string' ? input.sessionType.trim().toLowerCase() : '';
+  if (countedManualGymSessionTypes.has(sessionType)) return 'gym';
+
+  if (cardioOnlyMuscleGroup || sessionType === 'cardio') {
+    return classifyManualTitle(input.title) === 'run' ? 'run' : null;
+  }
+
+  if (sessionType && sessionType !== 'other') {
+    return classifyAppleWorkoutValue(sessionType);
+  }
+
+  return classifyManualTitle(input.title);
+}
+
 /** Classify a normalised Apple Health workout type for monthly training deduplication. */
 export function appleWorkoutGroup(value: unknown): 'strength' | 'cardio' | 'other' {
-  const normalized = normalizeAppleWorkoutType(value);
-  if (!normalized) return 'other';
-  if (strengthWorkoutTypes.has(normalized)) return 'strength';
-  if (normalized === 'running') return 'cardio';
+  const category = classifySyncedWorkout(value);
+  if (category === 'gym') return 'strength';
+  if (category === 'run') return 'cardio';
   return 'other';
 }
