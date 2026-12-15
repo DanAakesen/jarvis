@@ -14,6 +14,7 @@ import {
   buildWindowsAppDecisionAugmentation,
   decodeWindowsAppDecision,
   extractOwnerTextSpans,
+  isSpanSafeUnderQuoteAmbiguity,
   isValidWindowsFreeDurationMinutes,
   isWindowsControlContextV2,
   normalizeWindowsNoteTitle,
@@ -2489,6 +2490,374 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         });
       }
     }
+  });
+
+  it('preserves exact trailing spaces/open brackets before punctuation (including CJK) and curly quotes enclosing straight double quotes', () => {
+    const snapshot = makeSnapshot();
+
+    const singleAppendCases: readonly { readonly text: string; readonly expected: string }[] = [
+      { text: 'Append "TODO: ".', expected: 'TODO: ' },
+      { text: 'Append "(".', expected: '(' },
+      { text: 'Append "TODO: "。', expected: 'TODO: ' },
+      { text: 'Append "("。', expected: '(' },
+      { text: 'メモに"TODO: "を追加', expected: 'TODO: ' },
+      { text: 'メモに"("を追加', expected: '(' },
+      { text: 'Append “Use " for inches”', expected: 'Use " for inches' },
+      { text: 'Append „Use " for inches“', expected: 'Use " for inches' },
+    ];
+
+    for (const tc of singleAppendCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.text).toBe(false);
+      expect(
+        spans.quoted.map((q) => q.text),
+        tc.text,
+      ).toEqual([tc.expected]);
+      expect(
+        tc.text.slice(spans.quoted[0]!.start, spans.quoted[0]!.end),
+        tc.text,
+      ).toBe(tc.expected);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.text).toBe(true);
+      if (!aug.eligible) continue;
+      const res = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('quote_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(res, tc.text).toMatchObject({
+        kind: 'control',
+        command: { action: 'append', text: tc.expected },
+      });
+    }
+
+    const replacePairCases: readonly {
+      readonly text: string;
+      readonly expectedMatch: string;
+      readonly expectedText: string;
+    }[] = [
+      { text: 'Replace "TODO: " with "DONE: ".', expectedMatch: 'TODO: ', expectedText: 'DONE: ' },
+      { text: 'Replace "foo ", "bar"', expectedMatch: 'foo ', expectedText: 'bar' },
+      { text: 'Replace "foo "→"bar"', expectedMatch: 'foo ', expectedText: 'bar' },
+      { text: 'Replace "(", "["', expectedMatch: '(', expectedText: '[' },
+      { text: 'Replace "("→"["', expectedMatch: '(', expectedText: '[' },
+      { text: 'Replace "foo "、"bar"', expectedMatch: 'foo ', expectedText: 'bar' },
+      { text: 'Replace "foo "：「bar」', expectedMatch: 'foo ', expectedText: 'bar' },
+      { text: 'Replace “old "” with “new "”', expectedMatch: 'old "', expectedText: 'new "' },
+    ];
+
+    for (const tc of replacePairCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.text).toBe(false);
+      expect(
+        spans.quoted.map((q) => q.text),
+        tc.text,
+      ).toEqual([tc.expectedMatch, tc.expectedText]);
+      expect(
+        tc.text.slice(spans.quoted[0]!.start, spans.quoted[0]!.end),
+        tc.text,
+      ).toBe(tc.expectedMatch);
+      expect(
+        tc.text.slice(spans.quoted[1]!.start, spans.quoted[1]!.end),
+        tc.text,
+      ).toBe(tc.expectedText);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.text).toBe(true);
+      if (!aug.eligible) continue;
+      const res = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('quote_0'),
+          win_app_text_span: choice('quote_1'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(res, tc.text).toMatchObject({
+        kind: 'control',
+        command: {
+          action: 'replace',
+          match: tc.expectedMatch,
+          text: tc.expectedText,
+        },
+      });
+    }
+
+    // Curly quotes enclosing a literal straight double quote as a note title
+    const openCurly = 'Open “"”';
+    const openSpans = extractOwnerTextSpans(openCurly);
+    expect(openSpans.quotedAmbiguous).toBe(false);
+    expect(openSpans.quoted.map((q) => q.text)).toEqual(['"']);
+    const openAug = buildWindowsAppDecisionAugmentation({ text: openCurly, snapshot });
+    expect(openAug.eligible).toBe(true);
+    if (openAug.eligible) {
+      const openRes = decodeWindowsAppDecision(
+        openAug,
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('note'),
+          win_app_data_mode: choice('view'),
+          win_app_note_mode: choice('quote_0'),
+        }),
+      );
+      expect(openRes).toMatchObject({
+        kind: 'show-data',
+        request: { topic: 'note', noteTitle: '"', intent: 'view' },
+      });
+    }
+  });
+
+  it('rejects missing-closer three-quote unbalanced pairs as ambiguous_quoted_text without token bypass while keeping balanced counterparts exact', () => {
+    const snapshot = makeSnapshot();
+
+    const pairedCases: readonly {
+      readonly balanced: string;
+      readonly unclosed: string;
+      readonly expectedMatch: string;
+      readonly expectedText: string;
+    }[] = [
+      {
+        balanced: 'Replace "10"–"(a) 12"',
+        unclosed: 'Replace "10"–"(a) 12',
+        expectedMatch: '10',
+        expectedText: '(a) 12',
+      },
+      {
+        balanced: 'Replace "10"→"明日の12"',
+        unclosed: 'Replace "10"→"明日の12',
+        expectedMatch: '10',
+        expectedText: '明日の12',
+      },
+      {
+        balanced: 'Replace "10":"(a) 12"',
+        unclosed: 'Replace "10":"(a) 12',
+        expectedMatch: '10',
+        expectedText: '(a) 12',
+      },
+      {
+        balanced: 'Replace "10"🎯"明日の12"',
+        unclosed: 'Replace "10"🎯"明日の12',
+        expectedMatch: '10',
+        expectedText: '明日の12',
+      },
+      {
+        balanced: 'Replace "10"–"-5"',
+        unclosed: 'Replace "10"–"-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
+      {
+        balanced: 'Replace "10" with "-5"',
+        unclosed: 'Replace "10" with "-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
+      {
+        balanced: 'Replace "10" with ".5"',
+        unclosed: 'Replace "10" with ".5',
+        expectedMatch: '10',
+        expectedText: '.5',
+      },
+      {
+        balanced: 'Replace "10" with ", 12"',
+        unclosed: 'Replace "10" with ", 12',
+        expectedMatch: '10',
+        expectedText: ', 12',
+      },
+      {
+        balanced: 'Replace "10" with "(a) 12"',
+        unclosed: 'Replace "10" with "(a) 12',
+        expectedMatch: '10',
+        expectedText: '(a) 12',
+      },
+      {
+        balanced: 'Replace "10" with "明日の12"',
+        unclosed: 'Replace "10" with "明日の12',
+        expectedMatch: '10',
+        expectedText: '明日の12',
+      },
+    ];
+
+    for (const tc of pairedCases) {
+      // Balanced pair: exact spans, exact UTF-16 offsets, exact replace_draft decode
+      const balSpans = extractOwnerTextSpans(tc.balanced);
+      expect(balSpans.quotedAmbiguous, tc.balanced).toBe(false);
+      expect(
+        balSpans.quoted.map((q) => q.text),
+        tc.balanced,
+      ).toEqual([tc.expectedMatch, tc.expectedText]);
+      expect(
+        tc.balanced.slice(balSpans.quoted[0]!.start, balSpans.quoted[0]!.end),
+        tc.balanced,
+      ).toBe(tc.expectedMatch);
+      expect(
+        tc.balanced.slice(balSpans.quoted[1]!.start, balSpans.quoted[1]!.end),
+        tc.balanced,
+      ).toBe(tc.expectedText);
+
+      const balAug = buildWindowsAppDecisionAugmentation({ text: tc.balanced, snapshot });
+      expect(balAug.eligible, tc.balanced).toBe(true);
+      if (balAug.eligible) {
+        const balRes = decodeWindowsAppDecision(
+          balAug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('replace'),
+            win_app_match_source: choice('quote_0'),
+            win_app_text_span: choice('quote_1'),
+            win_app_explicit_save: noul(0.05),
+          }),
+        );
+        expect(balRes, tc.balanced).toMatchObject({
+          kind: 'control',
+          command: {
+            action: 'replace',
+            match: tc.expectedMatch,
+            text: tc.expectedText,
+          },
+        });
+      }
+
+      // Missing 4th quote: MUST NOT fabricate a merged span, MUST refuse both quote and token-range paths without save or PI fallback
+      const unSpans = extractOwnerTextSpans(tc.unclosed);
+      expect(unSpans.quotedAmbiguous, tc.unclosed).toBe(true);
+      expect(unSpans.quoted, tc.unclosed).toEqual([]);
+
+      const unAug = buildWindowsAppDecisionAugmentation({ text: tc.unclosed, snapshot });
+      expect(unAug.eligible, tc.unclosed).toBe(true);
+      if (!unAug.eligible) continue;
+
+      const replaceTokenRes = decodeWindowsAppDecision(
+        unAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('owner_span'),
+          win_app_match_start: choice('tok_1'),
+          win_app_match_end: choice('tok_2'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_2'),
+          win_app_text_end: choice('tok_3'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(replaceTokenRes, `${tc.unclosed} (replace token_range)`).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+
+      const appendTokenRes = decodeWindowsAppDecision(
+        unAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_1'),
+          win_app_text_end: choice('tok_3'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(appendTokenRes, `${tc.unclosed} (append token_range)`).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+    }
+  });
+
+  it('bounds quote resolution work deterministically to O(n) at max owner text length across repeated openers and prefix checks', () => {
+    const maxLen = WINDOWS_OWNER_TEXT_MAX_CHARS;
+    // Strict linear ceiling: forward scan + backward closer-linking + O(n) jump table + O(m) DP + O(m) trace
+    const maxAllowedSteps = maxLen * 7 + 64;
+
+    const repeatedOpenerCases: readonly {
+      readonly label: string;
+      readonly text: string;
+      readonly expectedStart: number;
+      readonly expectedEnd: number;
+    }[] = [
+      {
+        label: 'CJK corner brackets',
+        text: `${'「'.repeat(maxLen - 1)}」`,
+        expectedStart: 1,
+        expectedEnd: maxLen - 1,
+      },
+      {
+        label: 'curly double quotes',
+        text: `${'“'.repeat(maxLen - 1)}”`,
+        expectedStart: 1,
+        expectedEnd: maxLen - 1,
+      },
+      {
+        label: 'low-9 curly quotes',
+        text: `${'„'.repeat(maxLen - 1)}”`,
+        expectedStart: 1,
+        expectedEnd: maxLen - 1,
+      },
+      {
+        label: 'guillemets',
+        text: `${'«'.repeat(maxLen - 1)}»`,
+        expectedStart: 1,
+        expectedEnd: maxLen - 1,
+      },
+      {
+        label: 'word-boundary single quotes',
+        text: `${" 'a".repeat(6_666)}'`,
+        expectedStart: 2,
+        expectedEnd: 6_666 * 3,
+      },
+      {
+        label: 'escaped single quotes inside single-quoted span',
+        text: `'a${"\\'".repeat(9_990)}'`,
+        expectedStart: 1,
+        expectedEnd: 2 + 9_990 * 2,
+      },
+    ];
+
+    for (const tc of repeatedOpenerCases) {
+      expect(tc.text.length, tc.label).toBeLessThanOrEqual(maxLen);
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.label).toBe(false);
+      expect(spans.quoted.length, tc.label).toBe(1);
+      expect(spans.quoted[0]?.start, tc.label).toBe(tc.expectedStart);
+      expect(spans.quoted[0]?.end, tc.label).toBe(tc.expectedEnd);
+      expect(spans.quoteScanSteps, tc.label).toBeGreaterThan(0);
+      expect(spans.quoteScanSteps, tc.label).toBeLessThanOrEqual(maxAllowedSteps);
+    }
+
+    // Prefix checks in isSpanSafeUnderQuoteAmbiguity with thousands of openers before a clean line break
+    const prefixFastPathText = `${'「'.repeat(9_990)}」\nUse " for inches`;
+    const fastSpans = extractOwnerTextSpans(prefixFastPathText);
+    expect(fastSpans.quotedAmbiguous).toBe(true);
+    expect(fastSpans.quoteScanSteps).toBeLessThanOrEqual(maxAllowedSteps);
+    expect(fastSpans.blocks.length).toBeGreaterThanOrEqual(1);
+    const fastBlock = fastSpans.blocks.find((b) => b.lineStart === 2);
+    expect(fastBlock).toBeDefined();
+    expect(isSpanSafeUnderQuoteAmbiguity(fastSpans, fastBlock!)).toBe(true);
+
+    // Prefix check that genuinely rescans a prefix containing a balanced straight quote after many curly openers
+    const prefixRescanText = `${'“'.repeat(9_980)}” "ok"\nUse " for inches`;
+    const rescanSpans = extractOwnerTextSpans(prefixRescanText);
+    expect(rescanSpans.quotedAmbiguous).toBe(true);
+    expect(rescanSpans.quoteScanSteps).toBeLessThanOrEqual(maxAllowedSteps);
+    const rescanBlock = rescanSpans.blocks.find((b) => b.lineStart === 2);
+    expect(rescanBlock).toBeDefined();
+    expect(isSpanSafeUnderQuoteAmbiguity(rescanSpans, rescanBlock!)).toBe(true);
   });
 
   it('aligns actual #2553 reflex base questions (terminal choices, whole_request, needs_confirmation) with self-contained parallel wording', () => {

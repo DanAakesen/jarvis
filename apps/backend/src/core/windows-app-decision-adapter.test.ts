@@ -5895,7 +5895,7 @@ describe('windows-app-decision-adapter', () => {
       expect(JSON.stringify(absentTurnBody)).not.toContain(secretSelection);
     });
 
-    it('stops ambiguous quoted measurements and clipped tok_47 before lookup, dispatch, save, retry, or PI fallback while keeping Replace "10" with "-5", literal quote content, and valid titles working across Chat and Voice (d300fa7ef + 12584898)', async () => {
+    it('stops ambiguous quoted measurements, missing-closer 3-quote pairs, and clipped tok_47 before lookup, dispatch, save, retry, or PI fallback while keeping Replace "10" with "-5", trailing-whitespace/bracket edits before punctuation, literal quote content, and valid titles working across Chat and Voice without leaking internal metadata (d300fa7ef + 12584898 + 32eccf809)', async () => {
       const pad45 = Array.from({ length: 45 }, (_, i) => `p${i + 1}`).join(' ');
       const pad44 = Array.from({ length: 44 }, (_, i) => `p${i + 1}`).join(' ');
       const draftSnapshot = (): WorkspaceSnapshot => ({
@@ -6255,16 +6255,54 @@ describe('windows-app-decision-adapter', () => {
         });
       }
 
-      // 3d. Valid negative-number quote pair `Replace "10" with "-5"` dispatches verbatim in both Chat and Voice without implicit Save (12584898).
+      const allowedOwnerSpansKeys = new Set([
+        'spans',
+        'tokens',
+        'tokens_truncated',
+        'quotes_ambiguous',
+        'quotes_truncated',
+        'blocks_truncated',
+        'tails_truncated',
+      ]);
+      const forbiddenInternalMetadataKeys = [
+        'quoteScanSteps',
+        'quote_scan_steps',
+        'scanSteps',
+        'firstTopLevelStraightQuoteOffset',
+        'first_top_level_straight_quote_offset',
+        'quotedAmbiguous',
+        'quotedTruncated',
+        'blocksTruncated',
+        'tailsTruncated',
+        'tokensTruncated',
+        'totalTokens',
+      ] as const;
+      const assertNoInternalOwnerSpanMetadata = (body: ReflexDecisionRequestShape | undefined, label: string): void => {
+        expect(body, `${label}:capturedBody`).toBeDefined();
+        const serialized = JSON.stringify(body);
+        for (const forbidden of forbiddenInternalMetadataKeys) {
+          expect(serialized, `${label}:no-${forbidden}`).not.toContain(forbidden);
+        }
+        const winApp = (body!.state as { readonly windows_app?: { readonly owner_spans?: Record<string, unknown> } })
+          .windows_app;
+        expect(winApp?.owner_spans, `${label}:owner_spans`).toBeDefined();
+        for (const key of Object.keys(winApp!.owner_spans!)) {
+          expect(allowedOwnerSpansKeys.has(key), `${label}:unexpected-owner_spans-key:${key}`).toBe(true);
+        }
+      };
+
+      // 3d. Valid negative-number quote pair `Replace "10" with "-5"` dispatches verbatim in both Chat and Voice without implicit Save (12584898 + 32eccf809).
       for (const source of reflexChannels) {
         const text = 'Replace "10" with "-5"';
         const harness = createTestHarness({ snapshot: draftSnapshot() });
         let decisionCalls = 0;
+        let capturedBody: ReflexDecisionRequestShape | undefined;
         const classifier = createJevReflexClassifier(
           async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
           async (_url, init) => {
             decisionCalls += 1;
             const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            capturedBody = body;
             return new Response(
               JSON.stringify(makeNativeDecisionResponse(body, {
                 ...(source === 'voice-final' ? { complete_command: noul(0.99) } : {}),
@@ -6292,6 +6330,7 @@ describe('windows-app-decision-adapter', () => {
           ),
         );
         expect(decisionCalls, source).toBe(1);
+        assertNoInternalOwnerSpanMetadata(capturedBody, `neg-replace:${source}`);
         expect(action, source).not.toBeNull();
         expect(action, source).toMatchObject({
           tool: 'workspace_command',
@@ -6393,6 +6432,238 @@ describe('windows-app-decision-adapter', () => {
             `${tc.label}:${source}:no-implicit-save`,
           ).toBe(false);
         }
+      }
+
+      // 3f. Exact trailing-whitespace and bracket edits before ASCII and CJK punctuation dispatch verbatim across Chat and Voice with zero implicit save and zero internal metadata in outbound Decision (32eccf809).
+      const trailingPunctuationCases: Array<
+        | {
+            readonly label: string;
+            readonly action: 'append';
+            readonly text: string;
+            readonly expectedText: string;
+          }
+        | {
+            readonly label: string;
+            readonly action: 'replace';
+            readonly text: string;
+            readonly expectedMatch: string;
+            readonly expectedText: string;
+          }
+      > = [
+        { label: 'append-space-period', action: 'append', text: 'Append "TODO: ".', expectedText: 'TODO: ' },
+        { label: 'append-open-paren-period', action: 'append', text: 'Append "(".', expectedText: '(' },
+        { label: 'append-space-cjk-period', action: 'append', text: 'Append "TODO: "。', expectedText: 'TODO: ' },
+        {
+          label: 'replace-space-period',
+          action: 'replace',
+          text: 'Replace "TODO: " with "DONE: ".',
+          expectedMatch: 'TODO: ',
+          expectedText: 'DONE: ',
+        },
+        {
+          label: 'replace-brackets-comma',
+          action: 'replace',
+          text: 'Replace "(", "["',
+          expectedMatch: '(',
+          expectedText: '[',
+        },
+      ];
+      for (const tc of trailingPunctuationCases) {
+        for (const source of reflexChannels) {
+          const harness = createTestHarness({ snapshot: draftSnapshot() });
+          let decisionCalls = 0;
+          let capturedBody: ReflexDecisionRequestShape | undefined;
+          const classifier = createJevReflexClassifier(
+            async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+            async (_url, init) => {
+              decisionCalls += 1;
+              const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+              capturedBody = body;
+              return new Response(
+                JSON.stringify(
+                  makeNativeDecisionResponse(body, {
+                    ...(source === 'voice-final' ? { complete_command: noul(0.99) } : {}),
+                    target: choice('windows_command_missing', 0.99),
+                    whole_request: noul(0.99),
+                    win_app_route: choice('control', 0.99),
+                    win_app_control_target: choice('t_1', 0.99),
+                    win_app_control_action: choice(tc.action, 0.99),
+                    ...(tc.action === 'replace'
+                      ? {
+                          win_app_match_source: choice('quote_0', 0.99),
+                          win_app_text_span: choice('quote_1', 0.99),
+                        }
+                      : {
+                          win_app_text_span: choice('quote_0', 0.99),
+                        }),
+                    win_app_explicit_save: noul(0.05),
+                  }),
+                ),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            },
+          );
+          const action = await windowsTurn.run(harness.origin, () =>
+            runReflexTurn(
+              makeReflexRequest(harness, source),
+              classifier,
+              tc.text,
+              `msg-32eccf809-${tc.label}-${source}`,
+              new AbortController().signal,
+              {
+                source,
+                budgetMs: 5_000,
+                turnEnding: true,
+                turnId: `turn-32eccf809-${tc.label}-${source}`,
+                rawText: tc.text,
+              },
+            ),
+          );
+          expect(decisionCalls, `${tc.label}:${source}`).toBe(1);
+          assertNoInternalOwnerSpanMetadata(capturedBody, `${tc.label}:${source}`);
+          expect(action, `${tc.label}:${source}`).toMatchObject({
+            tool: 'workspace_command',
+            outcome: 'ok',
+          });
+          expect(harness.toolCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.injectCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.sentCommands, `${tc.label}:${source}`).toHaveLength(1);
+          expect(harness.sentCommands[0], `${tc.label}:${source}`).toMatchObject(
+            tc.action === 'replace'
+              ? {
+                  operation: 'control',
+                  ref: 'draft_body',
+                  action: 'replace',
+                  match: tc.expectedMatch,
+                  text: tc.expectedText,
+                }
+              : {
+                  operation: 'control',
+                  ref: 'draft_body',
+                  action: 'append',
+                  text: tc.expectedText,
+                },
+          );
+          expect(
+            harness.sentCommands.some((cmd) => cmd.operation === 'control' && cmd.action === 'save'),
+            `${tc.label}:${source}:no-implicit-save`,
+          ).toBe(false);
+        }
+      }
+
+      // 3g. Missing-closer three-quote negative replacement (`Replace "10" with "-5`) refuses with `ambiguous_quoted_text`
+      //     (even if Decision attempts token-range bypass) with ZERO action, ZERO save, ZERO lookup, ZERO PI fallback,
+      //     and ZERO internal metadata (`quoteScanSteps`, etc.) in outbound Decision across Chat and Voice (32eccf809).
+      {
+        const missingCloserText = 'Replace "10" with "-5';
+        for (const source of reflexChannels) {
+          const harness = createTestHarness({ snapshot: draftSnapshot() });
+          let decisionCalls = 0;
+          let capturedBody: ReflexDecisionRequestShape | undefined;
+          const classifier = createJevReflexClassifier(
+            async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+            async (_url, init) => {
+              decisionCalls += 1;
+              const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+              capturedBody = body;
+              return new Response(
+                JSON.stringify(
+                  makeNativeDecisionResponse(body, {
+                    ...(source === 'voice-final' ? { complete_command: noul(0.99) } : {}),
+                    target: choice('windows_command_missing', 0.99),
+                    whole_request: noul(0.99),
+                    win_app_route: choice('control', 0.99),
+                    win_app_control_target: choice('t_1', 0.99),
+                    win_app_control_action: choice('replace', 0.99),
+                    // Attempt token bypass on unclosed 3-quote input — must still fail closed.
+                    win_app_match_source: choice('owner_span', 0.99),
+                    win_app_match_start: choice('tok_1', 0.99),
+                    win_app_match_end: choice('tok_1', 0.99),
+                    win_app_text_span: choice('token_range', 0.99),
+                    win_app_text_start: choice('tok_3', 0.99),
+                    win_app_text_end: choice('tok_3', 0.99),
+                    win_app_explicit_save: noul(0.05),
+                  }),
+                ),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            },
+          );
+          const action = await windowsTurn.run(harness.origin, () =>
+            runReflexTurn(
+              makeReflexRequest(harness, source),
+              classifier,
+              missingCloserText,
+              `msg-32eccf809-missing-closer-${source}`,
+              new AbortController().signal,
+              {
+                source,
+                budgetMs: 5_000,
+                turnEnding: true,
+                turnId: `turn-32eccf809-missing-closer-${source}`,
+                rawText: missingCloserText,
+              },
+            ),
+          );
+          expect(decisionCalls, `missing-closer:${source}`).toBe(1);
+          assertNoInternalOwnerSpanMetadata(capturedBody, `missing-closer:${source}`);
+          const ownerSpansOut = (
+            capturedBody!.state as { readonly windows_app?: { readonly owner_spans?: { readonly quotes_ambiguous?: boolean } } }
+          ).windows_app?.owner_spans;
+          expect(ownerSpansOut?.quotes_ambiguous, `missing-closer:${source}:quotes_ambiguous`).toBe(true);
+          expect(action, `missing-closer:${source}`).not.toBeNull();
+          expect(action, `missing-closer:${source}`).toMatchObject({
+            tool: 'windows_command',
+            outcome: 'refused',
+            terminalStatus: 'ambiguous',
+            arguments: expect.objectContaining({ redacted: true, status: 'refused', reason: 'ambiguous_quoted_text' }),
+          });
+          expect(harness.toolCalls, `missing-closer:${source}`).toHaveLength(0);
+          expect(harness.injectCalls, `missing-closer:${source}`).toHaveLength(0);
+          expect(harness.sentCommands, `missing-closer:${source}`).toHaveLength(0);
+        }
+
+        // Direct adapter check confirming `fallbackToPi: false`, `terminal: true`, `retryable: false`, `dispatchState: 'not_sent'`.
+        const directHarness = createTestHarness({ snapshot: draftSnapshot() });
+        let directCapturedReq: ReflexDecisionRequestShape | undefined;
+        const directResult = await windowsTurn.run(directHarness.origin, () =>
+          runWindowsAppDecisionTurn(
+            directHarness.request,
+            makeBaseDecisionRequest(missingCloserText),
+            async (req) => {
+              directCapturedReq = req;
+              return makeNativeDecisionResponse(req, {
+                win_app_route: choice('control', 0.99),
+                win_app_control_target: choice('t_1', 0.99),
+                win_app_control_action: choice('replace', 0.99),
+                win_app_match_source: choice('owner_span', 0.99),
+                win_app_match_start: choice('tok_1', 0.99),
+                win_app_match_end: choice('tok_1', 0.99),
+                win_app_text_span: choice('token_range', 0.99),
+                win_app_text_start: choice('tok_3', 0.99),
+                win_app_text_end: choice('tok_3', 0.99),
+                win_app_explicit_save: noul(0.05),
+              });
+            },
+            new AbortController().signal,
+            { text: missingCloserText, timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-32eccf809-missing-closer-direct' },
+          ),
+        );
+        expect(directResult.decisionCalls).toBe(1);
+        assertNoInternalOwnerSpanMetadata(directCapturedReq, 'missing-closer:direct');
+        expect(directResult.outcome).toMatchObject({
+          kind: 'error',
+          code: 'ambiguous',
+          reason: 'ambiguous_quoted_text',
+          terminal: true,
+          retryable: false,
+          fallbackToPi: false,
+          dispatchState: 'not_sent',
+          dispatched: false,
+        });
+        expect(directHarness.toolCalls).toHaveLength(0);
+        expect(directHarness.injectCalls).toHaveLength(0);
+        expect(directHarness.sentCommands).toHaveLength(0);
       }
     });
   });
