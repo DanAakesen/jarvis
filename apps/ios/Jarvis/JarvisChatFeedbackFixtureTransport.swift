@@ -61,12 +61,20 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         var continuation: AsyncThrowingStream<Data, any Error>.Continuation?
     }
 
+    private enum DelayedAckCommand {
+        case ack
+        case ackAndComplete
+    }
+
     let base: any HTTPTransport
     private var history: [[String: Any]] = []
     private var recoverableTurn: SyntheticRecoverableTurn?
     private var pendingDelayedAck: PendingDelayedAck?
+    private var pendingDelayedAckCommand: DelayedAckCommand?
+    private var completeOnDetachSubscriberID: UUID?
     private var activeUserMessageID: String = "42"
     private var postTurnCount = 0
+    private var reattach404Count = 0
     private var listeners: [UUID: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
     private var activity: [[String: Any]] = []
     private var language = "en"
@@ -111,6 +119,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             return try json(upload, status: 201)
         case "/api/conversation/history":
             seedHistoryIfNeeded()
+            if reattach404Count > 0 {
+                postDarwinNotification("com.jarvis.uitests.bg-tool-history-after-404")
+            }
             if ProcessInfo.processInfo.arguments.contains("--ui-test-chat-paged") {
                 return try pagedHistoryResponse(for: request.url)
             }
@@ -217,6 +228,15 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
                 )
                 continuation.onTermination = { _ in
                     Task { await self.handleDelayedAckStreamTermination(subscriberID) }
+                }
+            }
+            if let queued = pendingDelayedAckCommand {
+                pendingDelayedAckCommand = nil
+                switch queued {
+                case .ack:
+                    deliverDelayedAck()
+                case .ackAndComplete:
+                    deliverDelayedAckAndComplete()
                 }
             }
             return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
@@ -530,19 +550,36 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
     }
 
     private func deliverDelayedAckAndComplete() {
-        deliverDelayedAck()
-        advanceBackgroundToolTurn()
-        completeBackgroundToolTurn()
+        guard let pending = pendingDelayedAck else {
+            pendingDelayedAckCommand = .ackAndComplete
+            return
+        }
+        guard pending.continuation != nil else { return }
+        completeOnDetachSubscriberID = pending.subscriberID
+        _ = deliverDelayedAckInternal(pending)
     }
 
     private func completeAndEvictBackgroundToolTurn() {
-        advanceBackgroundToolTurn()
-        completeBackgroundToolTurn()
+        guard recoverableTurn?.isActive == true else { return }
+        advanceBackgroundToolTurn(notifyDone: false)
+        completeBackgroundToolTurn(notifyDone: false)
         evictRecoverableTurn()
+        if recoverableTurn == nil {
+            postDarwinNotification("com.jarvis.uitests.bg-tool-complete-and-evict.done")
+        }
     }
 
     private func deliverDelayedAck() {
-        guard let pending = pendingDelayedAck else { return }
+        guard let pending = pendingDelayedAck else {
+            pendingDelayedAckCommand = .ack
+            return
+        }
+        if deliverDelayedAckInternal(pending) {
+            postDarwinNotification("com.jarvis.uitests.bg-tool-ack.done")
+        }
+    }
+
+    private func deliverDelayedAckInternal(_ pending: PendingDelayedAck) -> Bool {
         pendingDelayedAck = nil
         history.append(pending.saved)
         var subscribers: [UUID: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
@@ -559,6 +596,7 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             frames: pending.initialFrames,
             subscribers: subscribers
         )
+        return true
     }
 
     private func handleDelayedAckStreamTermination(_ id: UUID) {
@@ -566,9 +604,17 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             pendingDelayedAck?.continuation = nil
         }
         removeTurnSubscriber(id)
+        if completeOnDetachSubscriberID == id {
+            completeOnDetachSubscriberID = nil
+            advanceBackgroundToolTurn(notifyDone: false)
+            completeBackgroundToolTurn(notifyDone: false)
+            if recoverableTurn?.isActive == false {
+                postDarwinNotification("com.jarvis.uitests.bg-tool-ack-and-complete.done")
+            }
+        }
     }
 
-    private func advanceBackgroundToolTurn() {
+    private func advanceBackgroundToolTurn(notifyDone: Bool = true) {
         guard recoverableTurn?.isActive == true else { return }
         broadcastTurnFrame(event("tool_activity", [
             "type": "tool-call-finished",
@@ -586,9 +632,12 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             "toolName": "synthetic_background_verify",
         ]))
         broadcastTurnFrame(event("commentary", ["text": "Offscreen tool step 2 running while away."]))
+        if notifyDone {
+            postDarwinNotification("com.jarvis.uitests.bg-tool-advance.done")
+        }
     }
 
-    private func completeBackgroundToolTurn() {
+    private func completeBackgroundToolTurn(notifyDone: Bool = true) {
         guard recoverableTurn?.isActive == true else { return }
         broadcastTurnFrame(event("tool_activity", [
             "type": "tool-call-finished",
@@ -610,6 +659,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         broadcastTurnFrame(event("delta", ["text": replyText]))
         broadcastTurnFrame(event("done", saved))
         completeRecoverableTurn()
+        if notifyDone {
+            postDarwinNotification("com.jarvis.uitests.bg-tool-complete.done")
+        }
     }
 
     private func evictRecoverableTurn() {
@@ -633,8 +685,10 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
 
     private func reattachRecoverableTurnStream(messageID: String) throws -> HTTPStreamResponse {
         guard let existing = recoverableTurn, existing.messageID == messageID else {
+            reattach404Count += 1
+            postDarwinNotification("com.jarvis.uitests.bg-tool-reattach-404")
             let errorData = try JSONSerialization.data(withJSONObject: [
-                "error": ["code": "turn_not_found", "message": "Turn not found"],
+                "error": "Chat turn not found",
             ])
             let body = AsyncThrowingStream<Data, any Error> { continuation in
                 continuation.yield(errorData)
@@ -744,6 +798,13 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
     }
 
     private func removeListener(_ id: UUID) { listeners[id] = nil }
+    private func postDarwinNotification(_ name: String) {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(rawValue: name as CFString),
+            nil, nil, true
+        )
+    }
     private func json(_ body: [String: Any], status: Int = 200) throws -> HTTPResponse {
         HTTPResponse(statusCode: status, body: try JSONSerialization.data(withJSONObject: body))
     }

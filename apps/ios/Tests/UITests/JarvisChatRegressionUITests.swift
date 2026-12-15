@@ -338,7 +338,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             waitUntil(timeout: 6) { self.app.state != .runningForeground },
             "App did not enter background after pressing Home"
         )
-        postDarwinNotification("com.jarvis.uitests.bg-tool-advance")
+        postDarwinNotificationAndWait("com.jarvis.uitests.bg-tool-advance")
         app.activate()
         XCTAssertTrue(
             waitUntil(timeout: 8) { self.app.state == .runningForeground },
@@ -360,7 +360,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             waitUntil(timeout: 6) { self.app.state != .runningForeground },
             "App did not enter background on second Home press"
         )
-        postDarwinNotification("com.jarvis.uitests.bg-tool-complete")
+        postDarwinNotificationAndWait("com.jarvis.uitests.bg-tool-complete")
         app.activate()
         XCTAssertTrue(
             waitUntil(timeout: 8) { self.app.state == .runningForeground },
@@ -444,7 +444,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             waitUntil(timeout: 6) { self.app.state != .runningForeground },
             "App did not enter background while on Today tab"
         )
-        postDarwinNotification("com.jarvis.uitests.bg-tool-advance")
+        postDarwinNotificationAndWait("com.jarvis.uitests.bg-tool-advance")
         app.activate()
         XCTAssertTrue(
             waitUntil(timeout: 8) { self.app.state == .runningForeground },
@@ -501,7 +501,12 @@ final class JarvisChatRegressionUITests: XCTestCase {
             waitUntil(timeout: 6) { self.app.state != .runningForeground },
             "App did not enter background before delayed ack"
         )
-        postDarwinNotification("com.jarvis.uitests.bg-tool-ack-and-complete")
+        postDarwinNotificationAndWait("com.jarvis.uitests.bg-tool-ack-and-complete")
+        XCTAssertNotEqual(
+            self.app.state,
+            .runningForeground,
+            "Delayed ack detach and offscreen completion did not finish while app remained offscreen"
+        )
         app.activate()
         XCTAssertTrue(
             waitUntil(timeout: 8) { self.app.state == .runningForeground },
@@ -589,7 +594,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         recreatedInput.typeText(XCUIKeyboardKey.delete.rawValue)
 
         // Release delayed ack: recreated Chat must immediately reattach mid-tool without waiting for SSE completion.
-        postDarwinNotification("com.jarvis.uitests.bg-tool-ack")
+        postDarwinNotificationAndWait("com.jarvis.uitests.bg-tool-ack")
         XCTAssertTrue(
             waitUntil(timeout: 8) { stopButton.exists && stopButton.isEnabled },
             "Recreated Chat did not reattach immediately after delayed pre-ack arrived"
@@ -605,12 +610,26 @@ final class JarvisChatRegressionUITests: XCTestCase {
             _ = waitUntil(timeout: 4) { !self.hasKeyboardFocus(recreatedInput) }
         }
 
-        // Leave Chat again, finish offscreen, and evict the server turn so reattach hits 404 turn_not_found.
+        // Leave Chat again, finish offscreen, and evict the server turn so reattach hits 404 Chat turn not found.
         todayTab.tap()
         XCTAssertTrue(waitUntil(timeout: 6) { !dock.exists }, "Chat did not unmount before eviction")
-        postDarwinNotification("com.jarvis.uitests.bg-tool-complete-and-evict")
+        postDarwinNotificationAndWait("com.jarvis.uitests.bg-tool-complete-and-evict")
+
+        let reattach404 = observeDarwinNotificationOnce("com.jarvis.uitests.bg-tool-reattach-404")
+        let historyAfter404 = observeDarwinNotificationOnce("com.jarvis.uitests.bg-tool-history-after-404")
         chatTab.tap()
         XCTAssertTrue(dock.waitForExistence(timeout: 8), "Chat dock did not return after eviction")
+        let recoveryOrder = XCTWaiter.wait(
+            for: [reattach404.expectation, historyAfter404.expectation],
+            timeout: 10,
+            enforceOrder: true
+        )
+        withExtendedLifetime((reattach404.token, historyAfter404.token)) {}
+        XCTAssertEqual(
+            recoveryOrder,
+            .completed,
+            "Returning to Chat did not perform GET /events 404 followed by GET /history reconciliation"
+        )
 
         let finalReply = reply(id: "45")
         XCTAssertTrue(
@@ -963,6 +982,36 @@ final class JarvisChatRegressionUITests: XCTestCase {
         )
     }
 
+    private func observeDarwinNotificationOnce(
+        _ name: String
+    ) -> (expectation: XCTestExpectation, token: UITestDarwinObserver) {
+        let expectation = XCTestExpectation(description: "Darwin notification \(name)")
+        let token = UITestDarwinObserver(name: name) {
+            expectation.fulfill()
+        }
+        return (expectation, token)
+    }
+
+    private func postDarwinNotificationAndWait(
+        _ name: String,
+        timeout: TimeInterval = 8,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let doneName = "\(name).done"
+        let (expectation, token) = observeDarwinNotificationOnce(doneName)
+        postDarwinNotification(name)
+        let result = XCTWaiter.wait(for: [expectation], timeout: timeout)
+        withExtendedLifetime(token) {}
+        XCTAssertEqual(
+            result,
+            .completed,
+            "Timed out waiting for fixture confirmation \(doneName)",
+            file: file,
+            line: line
+        )
+    }
+
     private func waitUntil(timeout: TimeInterval, predicate: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -970,5 +1019,42 @@ final class JarvisChatRegressionUITests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         }
         return predicate()
+    }
+}
+
+private final class UITestDarwinObserver: @unchecked Sendable {
+    private let name: String
+    private let lock = NSLock()
+    private var handler: (@Sendable () -> Void)?
+
+    init(name: String, handler: @escaping @Sendable () -> Void) {
+        self.name = name
+        self.handler = handler
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                Unmanaged<UITestDarwinObserver>.fromOpaque(observer)
+                    .takeUnretainedValue().fireOnce()
+            },
+            name as CFString, nil, .deliverImmediately
+        )
+    }
+
+    private func fireOnce() {
+        lock.lock()
+        let action = handler
+        handler = nil
+        lock.unlock()
+        action?()
+    }
+
+    deinit {
+        CFNotificationCenterRemoveObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            CFNotificationName(rawValue: name as CFString), nil
+        )
     }
 }

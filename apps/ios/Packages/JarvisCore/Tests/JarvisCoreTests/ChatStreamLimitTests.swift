@@ -128,6 +128,25 @@ final class ChatStreamLimitTests: XCTestCase {
         XCTAssertTrue(calls.contains("GET /api/conversation/sessions/12/turns/430/events"))
     }
 
+    func testReattachTurn404WithServerErrorBodyMapsToTurnNotFound() async throws {
+        let transport = EvictedTurnTransport()
+        let client = try JarvisChatClient(client: JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+            transport: transport,
+            tokenStore: FixtureTokenStore(),
+            accessTokenProvider: FixtureTokenProvider()
+        ))
+
+        do {
+            _ = try await client.reattachTurn(sessionId: "12", messageId: "430")
+            XCTFail("Expected 404 Chat turn not found to throw JarvisChatClientError.turnNotFound")
+        } catch let error as JarvisChatClientError {
+            XCTAssertEqual(error, .turnNotFound)
+        }
+        let calls = await transport.calls
+        XCTAssertEqual(calls, ["GET /api/conversation/sessions/12/turns/430/events"])
+    }
+
     private func receive(_ body: Data) async throws -> [ChatEvent] {
         let client = try JarvisClient(
             configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
@@ -217,6 +236,24 @@ private actor OffscreenToolTransport: HTTPTransport {
             continuation.finish()
         }
         return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
+    }
+}
+
+private actor EvictedTurnTransport: HTTPTransport {
+    private(set) var calls: [String] = []
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        calls.append("\(request.method) \(request.url.path)")
+        return HTTPResponse(statusCode: 200, body: Data(#"{"messages":[]}"#.utf8))
+    }
+
+    func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+        calls.append("\(request.method) \(request.url.path)")
+        let body = AsyncThrowingStream<Data, any Error> { continuation in
+            continuation.yield(Data(#"{"error":"Chat turn not found"}"#.utf8))
+            continuation.finish()
+        }
+        return HTTPStreamResponse(statusCode: 404, headers: ["content-type": "application/json"], body: body)
     }
 }
 
