@@ -499,7 +499,12 @@ struct VoiceScreenView: View {
                 tone: model.isCaptionsEnabled ? .on : .normal,
                 isEnabled: live,
                 identifier: "voice.captions"
-            ) { model.toggleCaptions() }
+            ) {
+                if !model.isCaptionsEnabled && expandedWindow {
+                    expandedWindow = false
+                }
+                model.toggleCaptions()
+            }
             .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
             .allowsHitTesting(!fixtureMode || allowsFixtureCaptionsToggle)
 

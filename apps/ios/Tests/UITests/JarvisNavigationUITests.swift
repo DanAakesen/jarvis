@@ -1870,11 +1870,7 @@ final class JarvisNavigationUITests: XCTestCase {
                     safeBottom: safeBottom
                 )
             }
-            _ = waitUntil(timeout: 0.4) {
-                guard row.exists else { return false }
-                let frame = row.frame
-                return unobstructedTapPoint(for: frame) != nil && row.isHittable
-            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
         }
 
         let finalExists = row.exists

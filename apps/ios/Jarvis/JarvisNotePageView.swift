@@ -555,38 +555,44 @@ struct JarvisNotePageFooter: View {
     var onSave: (() -> Void)?
 
     var body: some View {
-        if isFinding {
-            JarvisNoteFindBar(
-                copy: copy, query: $findQuery, position: findPosition, total: findTotal,
-                focus: focus, onStep: onStepFind, onClose: onCloseFind
-            )
-        } else if showsKeyboardBar {
-            JarvisNoteKeyboardBar(
-                layout: tools, lit: litTools,
-                showsSaveAction: showsSaveAction, saveTitle: copy.save,
-                isSaving: isSaving, isSaveDisabled: isSaveDisabled,
-                onTool: onTool, onCustomise: onCustomiseTools,
-                onHide: onHideKeyboard, onSave: onSave
-            )
-        } else {
-            JarvisNoteActionBar(
-                copy: copy, noteTitle: noteTitle, backTitle: backTitle, tools: tools, litTools: litTools,
-                isPinned: isPinned, hasBaseline: hasBaseline, closing: closing,
-                isHeld: isHeld, draftStored: draftStored, linkedCount: linkedCount,
-                showsSaveAction: showsSaveAction, isSaving: isSaving, isSaveDisabled: isSaveDisabled,
-                confirmingDiscard: $confirmingDiscard, confirmingDelete: $confirmingDelete,
-                onClose: onClose, onTool: onTool, onCustomiseTools: onCustomiseTools,
-                onTogglePin: onTogglePin, onFind: onFind, onLinkedNotes: onLinkedNotes,
-                onRename: onRename, onMove: onMove, onDuplicate: onDuplicate,
-                onProperties: onProperties, onRetryRefused: onRetryRefused,
-                onDiscard: onDiscard, onDelete: onDelete, onSave: onSave
-            )
+        Group {
+            if isFinding {
+                JarvisNoteFindBar(
+                    copy: copy, query: $findQuery, position: findPosition, total: findTotal,
+                    focus: focus, onStep: onStepFind, onClose: onCloseFind
+                )
+            } else if showsKeyboardBar {
+                JarvisNoteKeyboardBar(
+                    layout: tools, lit: litTools,
+                    showsSaveAction: showsSaveAction, saveTitle: copy.save,
+                    isSaving: isSaving, isSaveDisabled: isSaveDisabled,
+                    onTool: onTool, onCustomise: onCustomiseTools,
+                    onHide: onHideKeyboard, onSave: onSave
+                )
+            } else {
+                JarvisNoteActionBar(
+                    copy: copy, noteTitle: noteTitle, backTitle: backTitle, tools: tools, litTools: litTools,
+                    isPinned: isPinned, hasBaseline: hasBaseline, closing: closing,
+                    isHeld: isHeld, draftStored: draftStored, linkedCount: linkedCount,
+                    showsSaveAction: showsSaveAction, isSaving: isSaving, isSaveDisabled: isSaveDisabled,
+                    confirmingDiscard: $confirmingDiscard, confirmingDelete: $confirmingDelete,
+                    onClose: onClose, onTool: onTool, onCustomiseTools: onCustomiseTools,
+                    onTogglePin: onTogglePin, onFind: onFind, onLinkedNotes: onLinkedNotes,
+                    onRename: onRename, onMove: onMove, onDuplicate: onDuplicate,
+                    onProperties: onProperties, onRetryRefused: onRetryRefused,
+                    onDiscard: onDiscard, onDelete: onDelete, onSave: onSave
+                )
+            }
         }
+        // Solid surface (matching `JarvisNotesArea+Chrome`), so body text scrolling beneath the open-note action,
+        // keyboard and find bars cannot be read through the tools in light or dark themes.
+        .environment(\.jarvisFloatingBarOpaque, true)
     }
 }
 
-/// The keyboard-down open-note footer: floating Back on the left beside the single frosted bar holding the scrolling
-/// formatting strip, Pin and More, plus an optional explicit Save button when an explicit-save route has unsaved edits.
+/// The keyboard-down open-note footer: floating Back on the left beside the single solid floating bar holding the
+/// scrolling formatting strip, Pin and More, plus an optional explicit Save button when an explicit-save route has
+/// unsaved edits.
 struct JarvisNoteActionBar: View {
     let copy: JarvisNotesCopy
     let noteTitle: String
