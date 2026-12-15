@@ -5895,7 +5895,7 @@ describe('windows-app-decision-adapter', () => {
       expect(JSON.stringify(absentTurnBody)).not.toContain(secretSelection);
     });
 
-    it('stops ambiguous quoted measurements and clipped tok_47 before lookup, dispatch, save, retry, or PI fallback while keeping exact complete text and valid titles working (d300fa7ef)', async () => {
+    it('stops ambiguous quoted measurements and clipped tok_47 before lookup, dispatch, save, retry, or PI fallback while keeping Replace "10" with "-5", literal quote content, and valid titles working across Chat and Voice (d300fa7ef + 12584898)', async () => {
       const pad45 = Array.from({ length: 45 }, (_, i) => `p${i + 1}`).join(' ');
       const pad44 = Array.from({ length: 44 }, (_, i) => `p${i + 1}`).join(' ');
       const draftSnapshot = (): WorkspaceSnapshot => ({
@@ -5904,18 +5904,22 @@ describe('windows-app-decision-adapter', () => {
           { viewId: 'notes_editor', title: 'Reply draft to Alex', state: 'open', front: true, selection: 'selected_target' },
         ],
       });
-      const makeReflexRequest = (harness: ReturnType<typeof createTestHarness>): FastifyRequest =>
+      const makeReflexRequest = (
+        harness: ReturnType<typeof createTestHarness>,
+        source: 'chat' | 'voice-final' = 'chat',
+      ): FastifyRequest =>
         Object.assign(Object.create(harness.request), {
           log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-          routeOptions: { url: '/chat' },
+          routeOptions: { url: source === 'chat' ? '/chat' : '/voice' },
           server: Object.assign(Object.create(harness.request.server), {
             jarvisActivityHub: { publish: vi.fn() },
             systemHealthDiagnostics: { record: vi.fn() },
           }),
         }) as FastifyRequest;
+      const reflexChannels = ['chat', 'voice-final'] as const;
 
-      // 1a. Ambiguous quoted measurement in control (`replace`) stops through runReflexTurn before lookup, dispatch, save, retry, or PI fallback.
-      {
+      // 1a. Ambiguous quoted measurement in control (`replace`) stops through runReflexTurn (Chat + Voice) before lookup, dispatch, save, retry, or PI fallback.
+      for (const source of reflexChannels) {
         const text = 'Replace "10" with 12" private_monitor_secret';
         const harness = createTestHarness({ snapshot: draftSnapshot() });
         let decisionCalls = 0;
@@ -5926,6 +5930,7 @@ describe('windows-app-decision-adapter', () => {
             const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
             return new Response(
               JSON.stringify(makeNativeDecisionResponse(body, {
+                ...(source === 'voice-final' ? { complete_command: noul(0.99) } : {}),
                 target: choice('windows_command_missing', 0.99),
                 whole_request: noul(0.99),
                 win_app_route: choice('control', 0.99),
@@ -5941,17 +5946,17 @@ describe('windows-app-decision-adapter', () => {
         );
         const action = await windowsTurn.run(harness.origin, () =>
           runReflexTurn(
-            makeReflexRequest(harness),
+            makeReflexRequest(harness, source),
             classifier,
             text,
-            'msg-d300-ambig-ctrl',
+            `msg-d300-ambig-ctrl-${source}`,
             new AbortController().signal,
-            { source: 'chat', budgetMs: 5_000, turnEnding: true, turnId: 'turn-d300-ambig-ctrl', rawText: text },
+            { source, budgetMs: 5_000, turnEnding: true, turnId: `turn-d300-ambig-ctrl-${source}`, rawText: text },
           ),
         );
-        expect(decisionCalls).toBe(1);
-        expect(action).not.toBeNull();
-        expect(action).toMatchObject({
+        expect(decisionCalls, source).toBe(1);
+        expect(action, source).not.toBeNull();
+        expect(action, source).toMatchObject({
           tool: 'windows_command',
           outcome: 'refused',
           terminalStatus: 'ambiguous',
@@ -5963,13 +5968,13 @@ describe('windows-app-decision-adapter', () => {
             dispatched: false,
           }),
         });
-        expect(harness.toolCalls).toHaveLength(0);
-        expect(harness.injectCalls).toHaveLength(0);
-        expect(harness.sentCommands).toHaveLength(0);
+        expect(harness.toolCalls, source).toHaveLength(0);
+        expect(harness.injectCalls, source).toHaveLength(0);
+        expect(harness.sentCommands, source).toHaveLength(0);
         const serialized = JSON.stringify(action);
-        expect(serialized).not.toContain('private_monitor_secret');
-        expect(serialized).not.toContain('10"');
-        expect(serialized).not.toContain('12"');
+        expect(serialized, source).not.toContain('private_monitor_secret');
+        expect(serialized, source).not.toContain('10"');
+        expect(serialized, source).not.toContain('12"');
       }
 
       // 1b. Ambiguous quoted measurement in note title (`show-data`) stops before /notes lookup, dispatch, retry, or PI fallback.
@@ -6014,8 +6019,8 @@ describe('windows-app-decision-adapter', () => {
         }
       }
 
-      // 2a. Clipped tok_47 with trailing punctuation (`append`) stops through runReflexTurn before lookup, dispatch, save, retry, or PI fallback.
-      {
+      // 2a. Clipped tok_47 with trailing punctuation (`append`) stops through runReflexTurn (Chat + Voice) before lookup, dispatch, save, retry, or PI fallback.
+      for (const source of reflexChannels) {
         const text = `Append ${pad45} status PrivateDone!`;
         const harness = createTestHarness({ snapshot: draftSnapshot() });
         let decisionCalls = 0;
@@ -6026,6 +6031,7 @@ describe('windows-app-decision-adapter', () => {
             const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
             return new Response(
               JSON.stringify(makeNativeDecisionResponse(body, {
+                ...(source === 'voice-final' ? { complete_command: noul(0.99) } : {}),
                 target: choice('windows_command_missing', 0.99),
                 whole_request: noul(0.99),
                 win_app_route: choice('control', 0.99),
@@ -6042,17 +6048,17 @@ describe('windows-app-decision-adapter', () => {
         );
         const action = await windowsTurn.run(harness.origin, () =>
           runReflexTurn(
-            makeReflexRequest(harness),
+            makeReflexRequest(harness, source),
             classifier,
             text,
-            'msg-d300-tok47-punct',
+            `msg-d300-tok47-punct-${source}`,
             new AbortController().signal,
-            { source: 'chat', budgetMs: 5_000, turnEnding: true, turnId: 'turn-d300-tok47-punct', rawText: text },
+            { source, budgetMs: 5_000, turnEnding: true, turnId: `turn-d300-tok47-punct-${source}`, rawText: text },
           ),
         );
-        expect(decisionCalls).toBe(1);
-        expect(action).not.toBeNull();
-        expect(action).toMatchObject({
+        expect(decisionCalls, source).toBe(1);
+        expect(action, source).not.toBeNull();
+        expect(action, source).toMatchObject({
           tool: 'windows_command',
           outcome: 'refused',
           terminalStatus: 'unsupported',
@@ -6064,12 +6070,12 @@ describe('windows-app-decision-adapter', () => {
             dispatched: false,
           }),
         });
-        expect(harness.toolCalls).toHaveLength(0);
-        expect(harness.injectCalls).toHaveLength(0);
-        expect(harness.sentCommands).toHaveLength(0);
+        expect(harness.toolCalls, source).toHaveLength(0);
+        expect(harness.injectCalls, source).toHaveLength(0);
+        expect(harness.sentCommands, source).toHaveLength(0);
         const serialized = JSON.stringify(action);
-        expect(serialized).not.toContain('PrivateDone');
-        expect(serialized).not.toContain('p45');
+        expect(serialized, source).not.toContain('PrivateDone');
+        expect(serialized, source).not.toContain('p45');
       }
 
       // 2b. Clipped tok_47 with multiline continuation (`show-data` note title) stops before /notes lookup, dispatch, retry, or PI fallback.
@@ -6247,6 +6253,146 @@ describe('windows-app-decision-adapter', () => {
           topic: 'note',
           notePath: 'Personal/q4-goals.md',
         });
+      }
+
+      // 3d. Valid negative-number quote pair `Replace "10" with "-5"` dispatches verbatim in both Chat and Voice without implicit Save (12584898).
+      for (const source of reflexChannels) {
+        const text = 'Replace "10" with "-5"';
+        const harness = createTestHarness({ snapshot: draftSnapshot() });
+        let decisionCalls = 0;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            decisionCalls += 1;
+            const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(body, {
+                ...(source === 'voice-final' ? { complete_command: noul(0.99) } : {}),
+                target: choice('windows_command_missing', 0.99),
+                whole_request: noul(0.99),
+                win_app_route: choice('control', 0.99),
+                win_app_control_target: choice('t_1', 0.99),
+                win_app_control_action: choice('replace', 0.99),
+                win_app_match_source: choice('quote_0', 0.99),
+                win_app_text_span: choice('quote_1', 0.99),
+                win_app_explicit_save: noul(0.05),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const action = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(
+            makeReflexRequest(harness, source),
+            classifier,
+            text,
+            `msg-12584898-neg-replace-${source}`,
+            new AbortController().signal,
+            { source, budgetMs: 5_000, turnEnding: true, turnId: `turn-12584898-neg-replace-${source}`, rawText: text },
+          ),
+        );
+        expect(decisionCalls, source).toBe(1);
+        expect(action, source).not.toBeNull();
+        expect(action, source).toMatchObject({
+          tool: 'workspace_command',
+          outcome: 'ok',
+        });
+        expect(harness.toolCalls, source).toHaveLength(0);
+        expect(harness.injectCalls, source).toHaveLength(0);
+        expect(harness.sentCommands, source).toHaveLength(1);
+        expect(harness.sentCommands[0], source).toMatchObject({
+          operation: 'control',
+          ref: 'draft_body',
+          action: 'replace',
+          match: '10',
+          text: '-5',
+        });
+        expect(
+          harness.sentCommands.some((cmd) => cmd.operation === 'control' && cmd.action === 'save'),
+          `${source}:no-implicit-save`,
+        ).toBe(false);
+      }
+
+      // 3e. Valid literal quotation mark as exact content (`Append: Use " for inches` via clean colon tail and ``Append `"` `` via quote_0) dispatches verbatim in both Chat and Voice without implicit Save (12584898).
+      const literalQuoteCases: Array<{
+        readonly label: string;
+        readonly text: string;
+        readonly spanChoice: 'tail_0' | 'quote_0';
+        readonly expectedText: string;
+      }> = [
+        {
+          label: 'colon-tail-literal-quote',
+          text: 'Append: Use " for inches',
+          spanChoice: 'tail_0',
+          expectedText: 'Use " for inches',
+        },
+        {
+          label: 'backtick-lone-quote',
+          text: 'Append `"`',
+          spanChoice: 'quote_0',
+          expectedText: '"',
+        },
+      ];
+      for (const tc of literalQuoteCases) {
+        for (const source of reflexChannels) {
+          const harness = createTestHarness({ snapshot: draftSnapshot() });
+          let decisionCalls = 0;
+          const classifier = createJevReflexClassifier(
+            async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+            async (_url, init) => {
+              decisionCalls += 1;
+              const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+              return new Response(
+                JSON.stringify(makeNativeDecisionResponse(body, {
+                  ...(source === 'voice-final' ? { complete_command: noul(0.99) } : {}),
+                  target: choice('windows_command_missing', 0.99),
+                  whole_request: noul(0.99),
+                  win_app_route: choice('control', 0.99),
+                  win_app_control_target: choice('t_1', 0.99),
+                  win_app_control_action: choice('append', 0.99),
+                  win_app_text_span: choice(tc.spanChoice, 0.99),
+                  win_app_explicit_save: noul(0.05),
+                })),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            },
+          );
+          const action = await windowsTurn.run(harness.origin, () =>
+            runReflexTurn(
+              makeReflexRequest(harness, source),
+              classifier,
+              tc.text,
+              `msg-12584898-${tc.label}-${source}`,
+              new AbortController().signal,
+              {
+                source,
+                budgetMs: 5_000,
+                turnEnding: true,
+                turnId: `turn-12584898-${tc.label}-${source}`,
+                rawText: tc.text,
+              },
+            ),
+          );
+          expect(decisionCalls, `${tc.label}:${source}`).toBe(1);
+          expect(action, `${tc.label}:${source}`).not.toBeNull();
+          expect(action, `${tc.label}:${source}`).toMatchObject({
+            tool: 'workspace_command',
+            outcome: 'ok',
+          });
+          expect(harness.toolCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.injectCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.sentCommands, `${tc.label}:${source}`).toHaveLength(1);
+          expect(harness.sentCommands[0], `${tc.label}:${source}`).toMatchObject({
+            operation: 'control',
+            ref: 'draft_body',
+            action: 'append',
+            text: tc.expectedText,
+          });
+          expect(
+            harness.sentCommands.some((cmd) => cmd.operation === 'control' && cmd.action === 'save'),
+            `${tc.label}:${source}:no-implicit-save`,
+          ).toBe(false);
+        }
       }
     });
   });
