@@ -432,9 +432,11 @@ function registerVoiceRoute(
       }
       // Completion describes the audio stream, not whether Chat history has been written.
       if (sessionId && group.delegationId === null && group.text.trim()) {
-        greetingContinuity?.recordDirectVoiceSpeech(sessionId, group.text, {
-          isGreeting: persistedOutputGroups === 0,
-        });
+        if (!startupGreeting.onRenderedSpeech(sessionId, group.text, terminal)) {
+          greetingContinuity?.recordDirectVoiceSpeech(sessionId, group.text, {
+            isGreeting: persistedOutputGroups === 0 && !group.answers,
+          });
+        }
       }
       void persistOutput(group);
     };
@@ -491,7 +493,7 @@ function registerVoiceRoute(
     };
 
     const ensureOutputGroup = (delegationId = lastCommentaryDelegation) => {
-      startupGreeting.cancel();
+      startupGreeting.cancelPendingSend();
       if (activeOutput && !activeOutput.completed) return activeOutput;
       clearInputWait();
       const owner = currentInput ?? pendingDelegationGroup;
@@ -525,17 +527,17 @@ function registerVoiceRoute(
       commentaryAudioTimer = undefined;
     };
 
-    const sendCommentary = (text: string, delegationId: string | null) => {
-      if (!providerReady || controller.signal.aborted || !termination.isActive) return;
+    const sendCommentary = (text: string, delegationId: string | null): boolean => {
+      if (!providerReady || controller.signal.aborted || !termination.isActive) return false;
       const parts = commentaryParts(text);
-      if (parts.length === 0) return;
+      if (parts.length === 0) return false;
       lastCommentaryDelegation = delegationId;
       for (const content of parts) {
         if (!sendUpstream({
           type: 'session.commentary.append',
           delegation_id: delegationId,
           content,
-        })) return;
+        })) return false;
       }
       if (delegationId !== null) {
         // PI has handed off its words, but GPT-Live hasn't started voicing them yet.
@@ -547,12 +549,14 @@ function registerVoiceRoute(
         commentaryAudioTimer.unref();
         refreshActivity('commentary_sent');
       }
+      return true;
     };
 
     const startupGreeting = createVoiceStartupGreeting({
       enabled: startupGreetingEnabled,
       continuity: greetingContinuity,
       language,
+      carPlay: () => carPlay,
       signal: controller.signal,
       canSpeak: () => providerReady && !piBusy && !activeOutput && !currentInput && !latestInput && termination.isActive,
       speak: (text) => sendCommentary(text, null),
@@ -624,7 +628,7 @@ function registerVoiceRoute(
     };
 
     const newInputGroup = (): InputGroup => {
-      startupGreeting.cancel();
+      startupGreeting.onOwnerInput();
       if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
       lastCommentaryDelegation = null;
       if (seenDelegations.size >= MAX_TRANSCRIPTS_PER_SESSION) {

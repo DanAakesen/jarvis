@@ -10,6 +10,7 @@ import { createOwnerGreetingContinuity, type OwnerGreetingContinuity } from '../
 import type { PiSituationView } from '../pi/situation.js';
 import type { PiVoiceAgent } from './pi-voice.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
+import { createVoiceStartupGreeting } from './startup-greeting.js';
 import { createVirtualClock, settle } from './virtual-clock.testkit.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
@@ -77,17 +78,36 @@ function makeMemoryStore(): ConversationStore {
 function freshSituation(): PiSituationView {
   return {
     asOf: '2026-04-15T07:30:00Z',
-    source: 'stored',
+    updatedAt: '2026-04-15T07:30:00Z',
     revision: 1,
+    hash: 'sha-voice-test',
+    policyRevision: 'pol-1',
     freshSources: ['calendar'],
     staleSources: [],
+    missingSources: [],
     disabledSources: [],
-    watchWarning: undefined,
+    lastActivation: null,
     state: {
       summary: 'Design review at 10:00',
-      facts: [{ id: 'cal-1', source: 'calendar', text: 'Design review at 10:00', observedAt: '2026-04-15T07:00:00Z', stale: false }],
+      summaryRefIds: ['ref-cal-1'],
+      refs: [{
+        id: 'ref-cal-1',
+        source: 'calendar',
+        identity: 'cal:design-review',
+        label: 'Design review',
+        observedAt: '2026-04-15T07:00:00Z',
+        expiresAt: '2026-04-15T12:00:00Z',
+      }],
+      facts: [{
+        id: 'cal-1',
+        source: 'calendar',
+        refIds: ['ref-cal-1'],
+        text: 'Design review at 10:00',
+        observedAt: '2026-04-15T07:00:00Z',
+        expiresAt: '2026-04-15T12:00:00Z',
+        stale: false,
+      }],
       followUps: [],
-      sources: {},
     },
   };
 }
@@ -173,11 +193,12 @@ async function openVoiceHarness(options: {
 }
 
 describe('voice startup greeting and direct-speech continuity', () => {
-  it('sends one protocol-strict session.commentary.append (delegation_id null) when enabled, and stays silent when disabled', async () => {
+  it('sends protocol-strict commentary when enabled and confirms continuity only after actual rendered transcript (never on unrendered or failed send)', async () => {
+    const situation = freshSituation();
     const continuity = createOwnerGreetingContinuity({
       timeZone: 'Europe/Copenhagen',
       now: () => new Date('2026-04-15T06:30:00Z'),
-      situation: { read: async () => freshSituation() },
+      situation: { read: async () => situation },
     });
 
     const disabled = await openVoiceHarness({ continuity, startupGreetingEnabled: false });
@@ -197,29 +218,81 @@ describe('voice startup greeting and direct-speech continuity', () => {
     }
     const combined = commentaries.map((e) => String(e.content)).join('');
     expect(combined).toContain('Design review at 10:00');
-  });
 
-  it('cancels startup greeting immediately when the owner speaks first', async () => {
-    let releaseSituation!: (view: PiSituationView) => void;
-    const slowContinuity = createOwnerGreetingContinuity({
+    // Sending commentary alone must NOT mark the greeting delivered before GPT-Live actually renders output.
+    const beforeRenderChat = continuity.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-before-render',
+      messageId: 'm-before',
+      situation,
+    });
+    expect(beforeRenderChat.notes.join('\n')).not.toContain('already greeted Dan on voice');
+
+    // Once GPT-Live renders and completes the opening transcript, continuity records the actual rendered text.
+    enabled.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.output_transcript.delta',
+      event_id: 'evt-rendered-1',
+      delta: 'Good morning Dan. Design review at 10:00. Want help prepping?',
+    }));
+    await until(
+      () => enabled.clientEvents.some((e) => e.type === 'jarvis.voice.response.completed'),
+      'rendered greeting completion',
+    );
+
+    const afterRenderChat = continuity.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-after-render',
+      messageId: 'm-after',
+      situation,
+    });
+    expect(afterRenderChat.notes.join('\n')).toContain('already greeted Dan on voice');
+
+    // Failed upstream send must also leave continuity untouched.
+    const failedContinuity = createOwnerGreetingContinuity({
       timeZone: 'Europe/Copenhagen',
       now: () => new Date('2026-04-15T06:30:00Z'),
-      situation: {
-        read: () => new Promise<PiSituationView>((resolve) => {
-          releaseSituation = resolve;
-        }),
-      },
+      situation: { read: async () => situation },
+    });
+    const ac = new AbortController();
+    const ctrl = createVoiceStartupGreeting({
+      enabled: true,
+      continuity: failedContinuity,
+      language: 'en',
+      signal: ac.signal,
+      canSpeak: () => true,
+      speak: () => false,
+    });
+    ctrl.onSessionStarted('voice-failed');
+    await settle(liveSockets);
+    expect(ctrl.onRenderedSpeech('voice-failed', 'Unrelated output', 'completed')).toBe(false);
+    const afterFailed = failedContinuity.buildPiTurnNotes({
+      channel: 'chat',
+      sessionId: 'chat-after-fail',
+      messageId: 'm-fail',
+      situation,
+    });
+    expect(afterFailed.notes.join('\n')).not.toContain('already greeted Dan on voice');
+  });
+
+  it('cancels startup greeting immediately when the owner speaks first even if non-abortable reads never resolve', async () => {
+    const never = <T>() => new Promise<T>(() => {});
+    const hangingContinuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      startupTimeoutMs: 40,
+      situation: { read: async () => freshSituation() },
+      nowFeed: { read: () => never() },
+      conversationStore: { getHistory: () => never() },
     });
 
-    const harness = await openVoiceHarness({ continuity: slowContinuity, startupGreetingEnabled: true });
-    // Owner starts speaking immediately before the local state read resolves.
-    harness.upstreamSockets[0].send(JSON.stringify({
+    const harness = await openVoiceHarness({ continuity: hangingContinuity, startupGreetingEnabled: true });
+    // Owner starts speaking immediately while non-abortable reads are pending.
+    harness.upstreamSockets[0]!.send(JSON.stringify({
       type: 'session.input_transcript.delta',
       event_id: 'evt-in-1',
       delta: 'Check the weather in Copenhagen',
     }));
-    await settle(liveSockets);
-    releaseSituation(freshSituation());
+    await new Promise((resolve) => setTimeout(resolve, 60));
     await settle(liveSockets);
 
     expect(
@@ -227,7 +300,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
     ).toHaveLength(0);
   });
 
-  it('records direct GPT-Live speech synchronously so an immediate indirect reply ("You tell me") carries continuity to PI with raw text intact', async () => {
+  it('records direct GPT-Live speech synchronously so an immediate indirect reply ("You tell me") binds to that question without duplicating opening briefing bloat', async () => {
     const situation = freshSituation();
     const continuity = createOwnerGreetingContinuity({
       timeZone: 'Europe/Copenhagen',
@@ -237,7 +310,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
 
     const harness = await openVoiceHarness({ continuity, startupGreetingEnabled: false });
     // GPT-Live greets Dan directly with an open agenda question (no delegation).
-    harness.upstreamSockets[0].send(JSON.stringify({
+    harness.upstreamSockets[0]!.send(JSON.stringify({
       type: 'session.output_transcript.delta',
       event_id: 'evt-out-1',
       delta: 'Morning Dan, what would you like to tackle first today?',
@@ -245,14 +318,14 @@ describe('voice startup greeting and direct-speech continuity', () => {
     await settle(liveSockets);
 
     // Dan interrupts immediately (well before the 600ms quiet persistence flush) with an indirect reply.
-    harness.upstreamSockets[0].send(JSON.stringify({
+    harness.upstreamSockets[0]!.send(JSON.stringify({
       type: 'session.input_transcript.delta',
       event_id: 'evt-in-2',
       delta: 'You tell me',
       start_ms: 0,
       end_ms: 100,
     }));
-    harness.upstreamSockets[0].send(JSON.stringify({
+    harness.upstreamSockets[0]!.send(JSON.stringify({
       type: 'session.delegation.created',
       event_id: 'evt-del-1',
       offset_ms: 100,
@@ -261,19 +334,19 @@ describe('voice startup greeting and direct-speech continuity', () => {
 
     await until(() => harness.receivedPiTurns.length === 1, 'delegated PI turn');
     // Raw owner turn is preserved verbatim.
-    expect(harness.receivedPiTurns[0].text).toBe('You tell me');
+    expect(harness.receivedPiTurns[0]!.text).toBe('You tell me');
 
-    // Shared continuity already captured the direct Voice utterance synchronously before SQL flush.
+    // Shared continuity carries the exact preceding opening question without re-injecting a heavy opening briefing block.
     const localState = await continuity.readLocalState(new AbortController().signal);
     const turn = continuity.buildPiTurnNotes({
       channel: 'voice',
-      sessionId: harness.receivedPiTurns[0].sessionId,
-      messageId: harness.receivedPiTurns[0].messageId,
+      sessionId: harness.receivedPiTurns[0]!.sessionId,
+      messageId: harness.receivedPiTurns[0]!.messageId,
       situation,
       localState,
     });
     expect(turn.hasPrecedingJarvisTurn).toBe(true);
     expect(turn.notes.join('\n')).toContain('Morning Dan, what would you like to tackle first today?');
-    expect(turn.notes.join('\n')).toContain('Design review at 10:00');
+    expect(turn.notes.join('\n')).not.toContain('[Shared greeting & fresh briefing context');
   });
 });

@@ -4,7 +4,16 @@ import type { OwnerGreetingContinuity, VoiceStartupGreetingPlan } from '../pi/gr
 export interface VoiceStartupGreetingController {
   /** Called immediately when GPT-Live emits `session.started`. Never blocks or introduces artificial delay. */
   onSessionStarted(sessionId?: string): void;
-  /** Cancels any undelivered startup greeting (owner spoke, delegated, upstream already spoke, or session closed). */
+  /** Stops an unsent startup read when output begins, preserving any sent plan awaiting rendered transcript evidence. */
+  cancelPendingSend(): void;
+  /** Cancels both unsent reads and any unrendered startup commentary because Dan started speaking or delegated. */
+  onOwnerInput(): void;
+  /**
+   * Confirms startup greeting delivery using actual rendered direct Voice transcript evidence.
+   * Returns true if this rendered output satisfied a pending startup greeting.
+   */
+  onRenderedSpeech(sessionId: string, renderedText: string, terminal: 'completed' | 'cancelled'): boolean;
+  /** Cancels everything on session close or abort. */
   cancel(): void;
 }
 
@@ -12,42 +21,72 @@ export interface VoiceStartupGreetingController {
  * Coordinates one protocol-compliant opening commentary (`session.commentary.append` with `delegation_id: null`)
  * when backend Voice startup greeting is enabled alongside the live Foundry `jarvis-pi-live` instruction contract.
  * Starts the bounded local SQL briefing read in parallel with session setup so `session.started` adds zero delay,
- * and skips delivery if GPT-Live already started speaking or Dan already spoke/delegated.
+ * skips delivery if GPT-Live already started speaking or Dan already spoke/delegated, and records continuity only
+ * after actual rendered direct Voice transcript evidence arrives.
  */
 export function createVoiceStartupGreeting(options: {
   readonly enabled: boolean;
   readonly continuity?: Pick<OwnerGreetingContinuity, 'prepareVoiceStartupGreeting'> | undefined;
   readonly language: ConversationLanguage;
-  readonly carPlay?: boolean | undefined;
+  readonly carPlay?: boolean | (() => boolean) | undefined;
   readonly signal: AbortSignal;
   readonly canSpeak: () => boolean;
-  readonly speak: (text: string) => void;
+  /** Sends commentary upstream and returns true only if all frames were accepted for transmission. */
+  readonly speak: (text: string) => boolean;
   readonly log?: (event: string, fields: Record<string, unknown>) => void;
 }): VoiceStartupGreetingController {
   if (!options.enabled || !options.continuity) {
-    return { onSessionStarted: () => {}, cancel: () => {} };
+    return {
+      onSessionStarted: () => {},
+      cancelPendingSend: () => {},
+      onOwnerInput: () => {},
+      onRenderedSpeech: () => false,
+      cancel: () => {},
+    };
   }
 
   const readController = new AbortController();
   const abortRead = () => readController.abort();
   options.signal.addEventListener('abort', abortRead, { once: true });
 
-  let cancelled = false;
+  const readCarPlay = (): boolean => (
+    typeof options.carPlay === 'function' ? options.carPlay() : Boolean(options.carPlay)
+  );
+
+  let sendCancelled = false;
   let ready = false;
-  let delivered = false;
-  let readySessionId: string | undefined;
+  let sent = false;
   let resolvedPlan: VoiceStartupGreetingPlan | null = null;
+  let awaitingRenderPlan: VoiceStartupGreetingPlan | null = null;
+
+  const stopRead = () => {
+    readController.abort();
+    options.signal.removeEventListener('abort', abortRead);
+  };
 
   const tryDeliver = () => {
-    if (cancelled || delivered || !ready || !resolvedPlan || options.signal.aborted) return;
+    if (sendCancelled || sent || !ready || !resolvedPlan || options.signal.aborted) return;
     if (!options.canSpeak()) {
-      cancelled = true;
+      sendCancelled = true;
       return;
     }
-    delivered = true;
     const plan = resolvedPlan;
-    options.speak(plan.text);
-    plan.markDelivered(readySessionId);
+    const text = readCarPlay() ? plan.carPlayText : plan.text;
+    if (!text.trim()) {
+      sendCancelled = true;
+      return;
+    }
+    sent = true;
+    const accepted = options.speak(text);
+    if (!accepted) {
+      options.log?.('voice.startup_greeting_send_failed', {
+        language: options.language,
+        freshness: plan.freshness,
+        deduped: plan.deduped,
+      });
+      return;
+    }
+    awaitingRenderPlan = plan;
     options.log?.('voice.startup_greeting_sent', {
       language: options.language,
       freshness: plan.freshness,
@@ -58,10 +97,10 @@ export function createVoiceStartupGreeting(options: {
 
   void options.continuity.prepareVoiceStartupGreeting({
     language: options.language,
-    carPlay: options.carPlay,
+    carPlay: readCarPlay(),
     signal: readController.signal,
   }).then((plan) => {
-    if (cancelled || options.signal.aborted) return;
+    if (sendCancelled || options.signal.aborted) return;
     resolvedPlan = plan;
     tryDeliver();
   }).catch(() => {
@@ -69,17 +108,42 @@ export function createVoiceStartupGreeting(options: {
   });
 
   return {
-    onSessionStarted(sessionId) {
-      if (cancelled || delivered || options.signal.aborted) return;
+    onSessionStarted() {
+      if (sendCancelled || sent || options.signal.aborted) return;
       ready = true;
-      readySessionId = sessionId;
       tryDeliver();
     },
+    cancelPendingSend() {
+      if (sendCancelled) return;
+      sendCancelled = true;
+      stopRead();
+    },
+    onOwnerInput() {
+      sendCancelled = true;
+      awaitingRenderPlan = null;
+      stopRead();
+    },
+    onRenderedSpeech(sessionId, renderedText, terminal) {
+      const plan = awaitingRenderPlan;
+      if (!plan) return false;
+      awaitingRenderPlan = null;
+      const trimmed = renderedText.trim();
+      if (!trimmed) return false;
+      plan.confirmRendered(sessionId, trimmed);
+      options.log?.('voice.startup_greeting_rendered', {
+        language: options.language,
+        terminal,
+        freshness: plan.freshness,
+        deduped: plan.deduped,
+        spokenItemCount: plan.spokenItemCount,
+        textLength: trimmed.length,
+      });
+      return true;
+    },
     cancel() {
-      if (cancelled) return;
-      cancelled = true;
-      readController.abort();
-      options.signal.removeEventListener('abort', abortRead);
+      sendCancelled = true;
+      awaitingRenderPlan = null;
+      stopRead();
     },
   };
 }
