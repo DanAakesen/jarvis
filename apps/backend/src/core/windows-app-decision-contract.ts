@@ -5,7 +5,7 @@ import {
   isWorkspaceControlText,
   isWorkspaceNotePath,
   workoutMuscleGroups,
-  workspaceCommandProblems,
+  workspaceWireCommandProblems,
   workspaceControlActions,
   workspaceControlExtendedActions,
   workspaceControlV1Actions,
@@ -37,7 +37,7 @@ export {
   isWorkspaceControlContext,
   isWorkspaceControlText,
   isWorkspaceNotePath,
-  workspaceCommandProblems,
+  workspaceWireCommandProblems,
 };
 
 /**
@@ -411,7 +411,7 @@ export function validateWindowsControlCommandPlan(
 
   const synthetic = { ...value, commandId: syntheticValidationCommandId };
   if (!isWorkspaceCommand(synthetic)) {
-    const firstProblem = workspaceCommandProblems(synthetic)[0];
+    const firstProblem = workspaceWireCommandProblems(synthetic)[0];
     return {
       ok: false,
       reason: firstProblem ? `invalid_control_command:${firstProblem.path}` : 'invalid_control_command',
@@ -456,7 +456,7 @@ export function validateWindowsShowDataCommand(
 
   const synthetic = { ...value, commandId: syntheticValidationCommandId };
   if (!isWorkspaceCommand(synthetic)) {
-    const firstProblem = workspaceCommandProblems(synthetic)[0];
+    const firstProblem = workspaceWireCommandProblems(synthetic)[0];
     return {
       ok: false,
       reason: firstProblem ? `invalid_show_data_command:${firstProblem.path}` : 'invalid_show_data_command',
@@ -591,14 +591,63 @@ const outerPunctuationChars = new Set([
 
 const letterOrDigitPattern = /[\p{L}\p{N}]/u;
 const digitPattern = /\p{N}/u;
+const nonSpacingScriptPattern =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+const quoteBoundaryCharPattern = /[\s\p{P}\p{S}]/u;
 
-function isWordBoundaryChar(ch: string | undefined): boolean {
-  return ch === undefined || /\s/u.test(ch) || outerPunctuationChars.has(ch);
+function isQuoteBoundaryChar(ch: string | undefined): boolean {
+  return (
+    ch === undefined ||
+    quoteBoundaryCharPattern.test(ch) ||
+    outerPunctuationChars.has(ch) ||
+    nonSpacingScriptPattern.test(ch)
+  );
 }
 
 function isStraightDoubleQuoteOpenBoundary(prev: string | undefined): boolean {
-  // Never treat a straight `"` immediately following a letter or digit (e.g. inch mark `10"`) as opening a quote.
-  return prev === undefined || !letterOrDigitPattern.test(prev);
+  // Never treat a straight `"` immediately following a spacing-script letter or digit (e.g. inch mark `10"`)
+  // as opening a quote, while allowing CJK/non-spacing scripts, whitespace, dashes, punctuation, and symbols.
+  return prev === undefined || !letterOrDigitPattern.test(prev) || nonSpacingScriptPattern.test(prev);
+}
+
+function isEmbeddedInchMarkerQuote(
+  text: string,
+  quoteIdx: number,
+  quoteChar: string,
+  allowBackslashEscape: boolean,
+): boolean {
+  if (!digitPattern.test(text[quoteIdx - 1] ?? '')) return false;
+  let firstNext = -1;
+  let remainingCount = 0;
+  let i = quoteIdx + 1;
+  while (i < text.length) {
+    const cur = text[i];
+    if (allowBackslashEscape && cur === '\\' && i + 1 < text.length) {
+      const escaped = text[i + 1];
+      if (escaped === '\\' || escaped === quoteChar) {
+        i += 2;
+        continue;
+      }
+    }
+    if (cur === quoteChar) {
+      if (firstNext === -1) firstNext = i;
+      remainingCount += 1;
+    }
+    i += 1;
+  }
+  if (firstNext === -1) return false;
+  const nextPrev = text[firstNext - 1];
+  const nextAfter = text[firstNext + 1];
+  // If the next quote cannot legally open a new quoted span (e.g. `monitor"`, `12"`), it must close this span.
+  if (!isStraightDoubleQuoteOpenBoundary(nextPrev) && isQuoteBoundaryChar(nextAfter)) {
+    return true;
+  }
+  // If closing here would leave an odd remaining quote whose first candidate is a valid closer (e.g. `"a 10" (wide)"`),
+  // treat this digit-adjacent quote as an embedded inch mark rather than emitting a partial span.
+  if (remainingCount % 2 === 1 && isQuoteBoundaryChar(nextAfter)) {
+    return true;
+  }
+  return false;
 }
 
 interface QuoteSpec {
@@ -723,7 +772,7 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
       continue;
     }
     const prevChar = ownerText[cursor - 1];
-    if (spec.boundaryMode === 'word' && !isWordBoundaryChar(prevChar)) {
+    if (spec.boundaryMode === 'word' && !isQuoteBoundaryChar(prevChar)) {
       cursor += 1;
       continue;
     }
@@ -745,14 +794,15 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
       if (current !== undefined && spec.closes.includes(current)) {
         const nextChar = ownerText[search + 1];
         if (spec.boundaryMode === 'word') {
-          if (isWordBoundaryChar(nextChar)) {
+          if (isQuoteBoundaryChar(nextChar)) {
             endIndex = search;
             break;
           }
         } else if (spec.boundaryMode === 'straight_double') {
-          // Guard against unescaped inch marks inside quotes only when followed by non-boundary word chars,
-          // while still closing cleanly at end-of-phrase/whitespace/punctuation.
-          if (isWordBoundaryChar(nextChar)) {
+          if (
+            isQuoteBoundaryChar(nextChar) &&
+            !isEmbeddedInchMarkerQuote(ownerText, search, current, spec.allowBackslashEscape)
+          ) {
             endIndex = search;
             break;
           }
@@ -804,14 +854,7 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
         blocksTruncated = true;
       }
     };
-    // Tail blocks starting from each subsequent line (handles "Append:\n\tline 1\n\tline 2")
-    for (let idx = 1; idx < lineStarts.length; idx += 1) {
-      const lineStart = lineStarts[idx];
-      if (lineStart !== undefined) {
-        addBlock(lineStart, ownerText.length);
-      }
-    }
-    // Individual lines (preserving leading tabs/spaces and exact line body)
+    const individualLines: Array<{ readonly idx: number; readonly start: number; readonly end: number }> = [];
     for (let idx = 0; idx < lineStarts.length; idx += 1) {
       const start = lineStarts[idx];
       if (start === undefined) continue;
@@ -820,7 +863,53 @@ export function extractOwnerTextSpans(ownerText: string): OwnerTextSpans {
       while (end > start && (ownerText[end - 1] === '\n' || ownerText[end - 1] === '\r')) {
         end -= 1;
       }
-      addBlock(start, end);
+      if (end > start && ownerText.slice(start, end).trim().length > 0) {
+        individualLines.push({ idx, start, end });
+      }
+    }
+
+    // Priority 1: Whole multiline payload tails (after 1-line instruction, plus after 2-line/blank preamble)
+    // so long multiline payloads are preserved verbatim without starving individual line choices.
+    if (lineStarts[1] !== undefined) {
+      addBlock(lineStarts[1], ownerText.length);
+    }
+    const firstNonBlankAfterLine0 = individualLines.find((line) => line.idx >= 1);
+    if (firstNonBlankAfterLine0 !== undefined && firstNonBlankAfterLine0.start !== lineStarts[1]) {
+      addBlock(firstNonBlankAfterLine0.start, ownerText.length);
+    }
+    if (lineStarts[2] !== undefined) {
+      addBlock(lineStarts[2], ownerText.length);
+    }
+
+    // Priority 2: Key individual lines (first payload line, last non-blank line, second payload line,
+    // line 0, then remaining individual lines) preserving exact leading tabs/spaces.
+    if (firstNonBlankAfterLine0 !== undefined) {
+      addBlock(firstNonBlankAfterLine0.start, firstNonBlankAfterLine0.end);
+    }
+    const lastNonBlankLine = individualLines[individualLines.length - 1];
+    if (lastNonBlankLine !== undefined) {
+      addBlock(lastNonBlankLine.start, lastNonBlankLine.end);
+    }
+    const secondNonBlankAfterLine0 = individualLines.find(
+      (line) => firstNonBlankAfterLine0 !== undefined && line.idx > firstNonBlankAfterLine0.idx,
+    );
+    if (secondNonBlankAfterLine0 !== undefined) {
+      addBlock(secondNonBlankAfterLine0.start, secondNonBlankAfterLine0.end);
+    }
+    const line0 = individualLines.find((line) => line.idx === 0);
+    if (line0 !== undefined) {
+      addBlock(line0.start, line0.end);
+    }
+    for (const line of individualLines) {
+      addBlock(line.start, line.end);
+    }
+
+    // Priority 3: Remaining intermediate suffix tails (only after key individual lines have been reserved).
+    for (let idx = 3; idx < lineStarts.length; idx += 1) {
+      const lineStart = lineStarts[idx];
+      if (lineStart !== undefined) {
+        addBlock(lineStart, ownerText.length);
+      }
     }
   }
 
