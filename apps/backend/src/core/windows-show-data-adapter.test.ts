@@ -21,6 +21,14 @@ import type { VaultIndexStore } from '../vault/index-store.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { validateWindowsShowDataCommand } from './windows-app-decision.js';
 import { WindowsV2DispatchError, WindowsV2Refusal, WorkspaceCommandBroker } from './workspace-commands.js';
+
+vi.mock('./windows-app-decision.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./windows-app-decision.js')>();
+  return {
+    ...actual,
+    validateWindowsShowDataCommand: vi.fn(actual.validateWindowsShowDataCommand),
+  };
+});
 import { WindowsShowDataError } from './windows-show-data.js';
 import {
   buildResolverShowDataSnapshot,
@@ -2930,6 +2938,86 @@ describe('Windows show-data server-only adapter (#2563)', () => {
           expect(abortHarness.injectSpy).not.toHaveBeenCalled();
         },
       );
+    });
+  });
+
+  describe('bf960bcb..972d2adea wire validation & wrong-target rejection in real resolveAndDispatchWindowsShowData (#2563)', () => {
+    it('rejects wrong options.target before broker bind/data lookup/send and rejects plannerWireCheck failures inside resolveAndDispatchWindowsShowData before broker dispatch', async () => {
+      const fixedNow = Date.parse('2026-04-19T08:00:00.000Z');
+
+      // 1. Wrong target values fail closed with WindowsV2Refusal('invalid_command') BEFORE bind, data read, or send.
+      for (const badTarget of ['mobile', '', null, 123]) {
+        const healthSpy = vi.fn(async () =>
+          makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 6400 }]),
+        );
+        const targetHarness = createCrossModuleHarness({
+          initialNowMs: fixedNow,
+          tools: [makeTool('health_query', healthSpy)],
+        });
+        const bindSpy = vi.spyOn(targetHarness.broker, 'bindWindowsControlV2');
+        const dispatchSpy = vi.spyOn(targetHarness.broker, 'dispatchWindowsShowDataV2');
+        await expect(windowsTurn.run(targetHarness.origin, () =>
+          resolveAndDispatchWindowsShowData(
+            targetHarness.request,
+            { topic: 'steps', period: 'today', intent: 'data' },
+            new AbortController().signal,
+            { timeZone: 'Europe/Copenhagen', target: badTarget as unknown as 'desktop' },
+          ),
+        )).rejects.toSatisfy((error: unknown) =>
+          error instanceof WindowsV2Refusal && error.v2Code === 'invalid_command',
+        );
+        expect(bindSpy, `target=${String(badTarget)}`).not.toHaveBeenCalled();
+        expect(healthSpy, `target=${String(badTarget)}`).not.toHaveBeenCalled();
+        expect(dispatchSpy, `target=${String(badTarget)}`).not.toHaveBeenCalled();
+        expect(targetHarness.sent, `target=${String(badTarget)}`).toHaveLength(0);
+        expect(targetHarness.otherSent, `target=${String(badTarget)}`).toHaveLength(0);
+      }
+
+      // 2. plannerWireCheck failure inside real resolveAndDispatchWindowsShowData throws ToolRefusal BEFORE broker.dispatchWindowsShowDataV2 sends anything.
+      const wireHealthSpy = vi.fn(async () =>
+        makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 7800 }]),
+      );
+      const wireHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: [makeTool('health_query', wireHealthSpy)],
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const dispatchSpy = vi.spyOn(wireHarness.broker, 'dispatchWindowsShowDataV2');
+      const mockedValidate = vi.mocked(validateWindowsShowDataCommand);
+      mockedValidate.mockClear();
+      mockedValidate.mockReturnValueOnce({
+        ok: false,
+        error: {
+          code: 'invalid_command',
+          reason: 'invalid_show_data_wire',
+          message: 'synthetic planner wire contract failure',
+        },
+      });
+
+      await expect(windowsTurn.run(wireHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          wireHarness.request,
+          { topic: 'steps', period: 'today', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', target: 'desktop', createCommandId: () => 'cmd-wire-reject-1' },
+        ),
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal &&
+        error.message === 'The resolved Windows show-data command failed shared wire contract validation, so nothing was shown.',
+      );
+
+      expect(mockedValidate).toHaveBeenCalledTimes(1);
+      expect(mockedValidate).toHaveBeenCalledWith({
+        target: 'desktop',
+        operation: 'show-data',
+        topic: 'steps',
+        period: 'today',
+      });
+      expect(dispatchSpy).not.toHaveBeenCalled();
+      expect(wireHarness.sent).toHaveLength(0);
+      expect(wireHarness.otherSent).toHaveLength(0);
     });
   });
 });

@@ -82,6 +82,8 @@ const DEFAULT_TURN_LEDGER_MAX_ENTRIES = 2048;
 const DEFAULT_TURN_LEDGER_MAX_ACTIONS_PER_TURN = 32;
 const DEFAULT_TURN_LEDGER_MAX_REQUEST_OUTCOMES_PER_TURN = 32;
 const DEGRADED_MAX_SITUATION_CHARS = 512;
+const CANONICAL_VOICE_ADDRESSED_SITUATION =
+  "Dan is speaking directly to Jarvis in Jarvis's own voice interface, so his requests—including brief acknowledgements or continuations—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.";
 const DEGRADED_MAX_EXECUTED_ITEMS = 8;
 const DEGRADED_MAX_EXECUTED_ITEM_CHARS = 160;
 const CANONICAL_VOICE_COMPLETE_COMMAND_QUESTION = Object.freeze({
@@ -1830,12 +1832,13 @@ function buildDegradedDecisionRequest<TRequest extends ReflexDecisionRequestShap
     criteria: { ...DEGRADED_ROUTE_CRITERIA },
   };
 
-  const preservedText = typeof baseRequest.state.text === 'string' ? baseRequest.state.text : rawText;
   const preservedState: Record<string, unknown> = {
-    text: preservedText,
+    text: rawText,
   };
   if (typeof baseRequest.state.situation === 'string' && baseRequest.state.situation.trim().length > 0) {
     preservedState.situation = baseRequest.state.situation.slice(0, DEGRADED_MAX_SITUATION_CHARS);
+  } else if (channel === 'voice' && Object.hasOwn(questions, 'addressed')) {
+    preservedState.situation = CANONICAL_VOICE_ADDRESSED_SITUATION;
   }
   if (Array.isArray(baseRequest.state.already_executed)) {
     const boundedExecuted = baseRequest.state.already_executed
@@ -1930,8 +1933,7 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
   baseTargets?: readonly WindowsAppBaseReflexTarget[],
   commandTarget?: 'desktop',
 ): PreparedWindowsAppDecisionDegraded<TRequest> | PreparedWindowsAppDecisionError {
-  const preservedText = typeof baseRequest.state.text === 'string' ? baseRequest.state.text : rawText;
-  if (rawText.length > WINDOWS_OWNER_TEXT_MAX_CHARS || preservedText.length > WINDOWS_OWNER_TEXT_MAX_CHARS) {
+  if (rawText.length > WINDOWS_OWNER_TEXT_MAX_CHARS) {
     return {
       status: 'error',
       error: makeTerminalError(
@@ -1942,6 +1944,7 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
       metrics: baseMetrics,
     };
   }
+  const effectiveMaxRequestBytes = Math.min(maxRequestBytes, WINDOWS_DECISION_MAX_REQUEST_BYTES);
   let degradedRequest = buildDegradedDecisionRequest(
     baseRequest,
     channel,
@@ -1953,7 +1956,7 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
   );
   let metrics = measureDecisionRequest(degradedRequest, baseMetrics.baseBytes, 0);
   if (
-    metrics.augmentedBytes > maxRequestBytes ||
+    metrics.augmentedBytes > effectiveMaxRequestBytes ||
     metrics.largestChoiceQuestionOptions > DECISION_CHOICE_MAX_OPTIONS
   ) {
     // Under a tight byte ceiling, drop optional non-app route tables before giving up so
@@ -1969,12 +1972,24 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
     );
     metrics = measureDecisionRequest(degradedRequest, baseMetrics.baseBytes, 0);
     if (
-      metrics.augmentedBytes > maxRequestBytes ||
+      metrics.augmentedBytes > effectiveMaxRequestBytes ||
       metrics.largestChoiceQuestionOptions > DECISION_CHOICE_MAX_OPTIONS
     ) {
+      const terminalError =
+        metrics.augmentedBytes > effectiveMaxRequestBytes
+          ? makeTerminalError(
+              'failed',
+              'decision_request_too_large',
+              'The combined Windows screen Decision request exceeded the single-request size bound, so nothing was changed.',
+            )
+          : makeTerminalError(
+              'failed',
+              'decision_choice_limit_exceeded',
+              'The combined Windows screen Decision request exceeded the provider choice-option limit, so nothing was changed.',
+            );
       return {
         status: 'error',
-        error: degradedError,
+        error: terminalError,
         metrics,
       };
     }
@@ -2018,8 +2033,8 @@ function validateStaticPreparationOptions<TRequest extends ReflexDecisionRequest
   options: WindowsAppDecisionPreparationOptions<TRequest>,
   baseMetrics: WindowsAppDecisionRequestMetrics,
 ): { ok: true; maxRequestBytes: number; channel: WindowsAppDecisionChannel } | { ok: false; result: PreparedWindowsAppDecisionError } {
-  const maxRequestBytes = options.maxRequestBytes ?? DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES;
-  if (!Number.isFinite(maxRequestBytes) || maxRequestBytes <= 0) {
+  const requestedMaxRequestBytes = options.maxRequestBytes ?? DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES;
+  if (!Number.isFinite(requestedMaxRequestBytes) || requestedMaxRequestBytes <= 0) {
     return {
       ok: false,
       result: {
@@ -2029,6 +2044,8 @@ function validateStaticPreparationOptions<TRequest extends ReflexDecisionRequest
       },
     };
   }
+  // Hard 256 KiB serialized ceiling cannot be raised by caller configuration (including degraded paths).
+  const maxRequestBytes = Math.min(requestedMaxRequestBytes, WINDOWS_DECISION_MAX_REQUEST_BYTES);
 
   const channel: WindowsAppDecisionChannel = options.channel ?? 'chat';
   if (channel !== 'chat' && channel !== 'voice') {
@@ -2236,7 +2253,16 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
         metrics: baseMetrics,
       };
     }
-    throw error;
+    return {
+      status: 'error',
+      error: makeTerminalError(
+        'failed',
+        'augmentation_failed',
+        'Preparing the Windows app Decision request failed unexpectedly, so nothing was changed.',
+        { dispatchState: 'not_sent' },
+      ),
+      metrics: baseMetrics,
+    };
   }
 
   if (!augmentation.eligible) {

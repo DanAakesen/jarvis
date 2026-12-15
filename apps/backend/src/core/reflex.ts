@@ -740,6 +740,7 @@ export function createJevReflexClassifier(
     signal: AbortSignal,
     context: ReflexContext | undefined,
     failure?: JevFailure,
+    overrideError?: WindowsAppDecisionExecutionError,
   ): ReflexClassification | null => {
     const v2Context = context?.windowsV2;
     if (!v2Context || signal.aborted) return null;
@@ -769,15 +770,44 @@ export function createJevReflexClassifier(
         },
       },
     };
-    const prepared = prepareWindowsAppDecisionRequest(v2Context.request, probeBase, {
-      text: v2OwnerText,
-      channel: v2Context.channel,
-      ...(v2Context.voiceMode !== undefined ? { voiceMode: v2Context.voiceMode } : {}),
-      turnId: v2Context.turnId,
-      ...(v2Context.origin !== undefined ? { origin: v2Context.origin } : {}),
-      ...(v2Context.turnLedger !== undefined ? { turnLedger: v2Context.turnLedger } : {}),
-      maxRequestBytes: Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES),
-    });
+    let prepared: PreparedWindowsAppDecisionResult<ReflexDecisionRequestShape>;
+    try {
+      prepared = prepareWindowsAppDecisionRequest(v2Context.request, probeBase, {
+        text: v2OwnerText,
+        channel: v2Context.channel,
+        ...(v2Context.voiceMode !== undefined ? { voiceMode: v2Context.voiceMode } : {}),
+        turnId: v2Context.turnId,
+        ...(v2Context.origin !== undefined ? { origin: v2Context.origin } : {}),
+        ...(v2Context.turnLedger !== undefined ? { turnLedger: v2Context.turnLedger } : {}),
+        maxRequestBytes: Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES),
+      });
+    } catch {
+      const fallbackError: WindowsAppDecisionExecutionError = overrideError ?? {
+        kind: 'error',
+        code: 'failed',
+        reason: 'augmentation_failed',
+        message: 'Preparing the Windows app Decision request failed unexpectedly, so nothing was changed.',
+        terminal: true,
+        retryable: false,
+        fallbackToPi: false,
+        dispatched: false,
+        dispatchState: 'not_sent',
+      };
+      const metrics = measureDecisionRequest(probeBase);
+      return {
+        addressed: true,
+        intent: 'action',
+        confidence: 0,
+        needsConfirmation: false,
+        target: null,
+        windowsV2: {
+          prepared: { status: 'error', error: fallbackError, metrics },
+          rawResponse: undefined,
+          metrics,
+          providerAttempts: 0,
+        },
+      };
+    }
     if (prepared.status === 'ineligible') return null;
     if (prepared.status === 'error') {
       return {
@@ -790,6 +820,25 @@ export function createJevReflexClassifier(
           prepared,
           rawResponse: undefined,
           metrics: prepared.metrics ?? measureDecisionRequest(probeBase),
+          providerAttempts: 0,
+        },
+      };
+    }
+    if (overrideError) {
+      return {
+        addressed: true,
+        intent: 'action',
+        confidence: 0,
+        needsConfirmation: false,
+        target: null,
+        windowsV2: {
+          prepared: {
+            status: 'error',
+            error: overrideError,
+            metrics: prepared.metrics,
+          },
+          rawResponse: undefined,
+          metrics: prepared.metrics,
           providerAttempts: 0,
         },
       };
@@ -997,29 +1046,48 @@ export function createJevReflexClassifier(
         );
         let rebuiltV2Layout: DecisionTargetLayout | undefined;
 
-        v2Prepared = prepareWindowsAppDecisionRequest(v2Context.request, v2CandidateBaseRequest, {
-          text: v2OwnerText,
-          channel: v2Context.channel,
-          ...(v2Context.voiceMode !== undefined ? { voiceMode: v2Context.voiceMode } : {}),
-          turnId: v2Context.turnId,
-          origin: v2Context.origin,
-          maxRequestBytes: Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES),
-          baseTargets: targets,
-          // Deduplicate v1 control/show-data targets BEFORE partitioning on eligible v2 turns only so
-          // eligible turns collapse to flat when <= 255 or partition cleanly without phantom groups,
-          // while ineligible v1 turns keep their untouched `#2553` layout.
-          rebuildBaseRequestForTargets: (deduplicatedTargets) => {
-            const rebuilt = buildDecisionTargetLayout(
-              deduplicatedTargets as readonly ReflexTarget[],
-              hasWindowsCommands,
-              maxChoices,
-              v2SpokenState,
-            );
-            if (!rebuilt) return null;
-            rebuiltV2Layout = rebuilt;
-            return buildRequestForLayout(rebuilt, v2OwnerText, askV2CompleteCommand, v2SpokenState);
-          },
-        });
+        try {
+          v2Prepared = prepareWindowsAppDecisionRequest(v2Context.request, v2CandidateBaseRequest, {
+            text: v2OwnerText,
+            channel: v2Context.channel,
+            ...(v2Context.voiceMode !== undefined ? { voiceMode: v2Context.voiceMode } : {}),
+            turnId: v2Context.turnId,
+            origin: v2Context.origin,
+            maxRequestBytes: Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES),
+            baseTargets: targets,
+            // Deduplicate v1 control/show-data targets BEFORE partitioning on eligible v2 turns only so
+            // eligible turns collapse to flat when <= 255 or partition cleanly without phantom groups,
+            // while ineligible v1 turns keep their untouched `#2553` layout.
+            rebuildBaseRequestForTargets: (deduplicatedTargets) => {
+              const rebuilt = buildDecisionTargetLayout(
+                deduplicatedTargets as readonly ReflexTarget[],
+                hasWindowsCommands,
+                maxChoices,
+                v2SpokenState,
+              );
+              if (!rebuilt) return null;
+              rebuiltV2Layout = rebuilt;
+              return buildRequestForLayout(rebuilt, v2OwnerText, askV2CompleteCommand, v2SpokenState);
+            },
+          });
+        } catch {
+          const fallbackMetrics = measureDecisionRequest(v2CandidateBaseRequest);
+          v2Prepared = {
+            status: 'error',
+            error: {
+              kind: 'error',
+              code: 'failed',
+              reason: 'augmentation_failed',
+              message: 'Preparing the Windows app Decision request failed unexpectedly, so nothing was changed.',
+              terminal: true,
+              retryable: false,
+              fallbackToPi: false,
+              dispatched: false,
+              dispatchState: 'not_sent',
+            },
+            metrics: fallbackMetrics,
+          };
+        }
 
         if (v2Prepared.status === 'error') {
           return {
@@ -1530,7 +1598,17 @@ export function createJevReflexClassifier(
     async classify(text, targets, signal, context) {
       if (typeof text !== 'string' || !text.trim() || signal.aborted) return null;
       if (text.length > 20_000) {
-        return probeV2WithoutDecision(text, signal, context);
+        return probeV2WithoutDecision(text, signal, context, undefined, {
+          kind: 'error',
+          code: 'unsupported',
+          reason: 'input_exceeds_decision_bound',
+          message: 'That message exceeds the maximum length supported for a single Windows app Decision request, so nothing was changed.',
+          terminal: true,
+          retryable: false,
+          fallbackToPi: false,
+          dispatched: false,
+          dispatchState: 'not_sent',
+        });
       }
       let decision: DecisionTarget | undefined;
       try {

@@ -34,7 +34,10 @@ import {
   stripDuplicateV1ControlTargets,
   type WindowsAppBaseReflexTarget,
 } from './windows-app-decision-adapter.js';
-import { WINDOWS_DECISION_MAX_REQUEST_BYTES } from './windows-app-decision-contract.js';
+import {
+  WINDOWS_DECISION_MAX_REQUEST_BYTES,
+  WINDOWS_OWNER_TEXT_MAX_CHARS,
+} from './windows-app-decision-contract.js';
 import {
   DECISION_CHOICE_MAX_OPTIONS,
   WINDOWS_APP_DECISION_QUESTION_PREFIX,
@@ -11671,18 +11674,18 @@ describe('windows-app-decision-adapter', () => {
         }),
       );
       expect(probeDegraded.status).toBe('degraded');
-      if (probeDegraded.status !== 'degraded' || !probeDegraded.decisionRequest) return;
+      if (probeDegraded.status !== 'degraded') return;
 
-      const degradedRoute = probeDegraded.decisionRequest.questions.win_app_route as { criteria: Record<string, string> };
-      const degradedWhole = probeDegraded.decisionRequest.questions.whole_request as { instructions: string };
+      const degradedRoute = probeDegraded.request.questions.win_app_route as { criteria: Record<string, string> };
+      const degradedWhole = probeDegraded.request.questions.whole_request as { instructions: string };
       expect(degradedRoute.criteria.control).not.toMatch(/\b(clear|undo|filter|switch|toggle)\b/i);
       expect(degradedWhole.instructions).toContain('negates the action');
       expect(degradedWhole.instructions).toContain('explicitly requested separate analysis');
 
-      const exactDegradedBytes = measureDecisionRequest(probeDegraded.decisionRequest).bytes;
-      expect(probeDegraded.metrics?.bytes).toBe(exactDegradedBytes);
+      const exactDegradedBytes = measureDecisionRequest(probeDegraded.request).augmentedBytes;
+      expect(probeDegraded.metrics.augmentedBytes).toBe(exactDegradedBytes);
 
-      // Exact cap fits cleanly; 1 byte over cap drops decisionRequest cleanly instead of exceeding cap!
+      // Exact cap fits cleanly; 1 byte over cap fails closed instead of exceeding cap.
       const fitAtCap = windowsTurn.run(harness.origin, () =>
         prepareWindowsAppDecisionRequest(harness.request, baseWithPad(0), {
           text: 'Enable Target 1',
@@ -11691,8 +11694,7 @@ describe('windows-app-decision-adapter', () => {
       );
       expect(fitAtCap.status).toBe('degraded');
       if (fitAtCap.status === 'degraded') {
-        expect(fitAtCap.decisionRequest).toBeDefined();
-        expect(measureDecisionRequest(fitAtCap.decisionRequest!).bytes).toBe(exactDegradedBytes);
+        expect(measureDecisionRequest(fitAtCap.request).augmentedBytes).toBe(exactDegradedBytes);
       }
 
       const overByOne = windowsTurn.run(harness.origin, () =>
@@ -11701,10 +11703,570 @@ describe('windows-app-decision-adapter', () => {
           maxRequestBytes: exactDegradedBytes - 1,
         }),
       );
-      expect(overByOne.status).toBe('degraded');
-      if (overByOne.status === 'degraded') {
-        expect(overByOne.decisionRequest).toBeUndefined();
+      expect(overByOne.status).toBe('error');
+      if (overByOne.status === 'error') {
+        expect(overByOne.error.code).toBe('failed');
+        expect(overByOne.error.reason).toBe('decision_request_too_large');
+        expect(overByOne.error.fallbackToPi).toBe(false);
+        expect(overByOne.error.dispatchState).toBe('not_sent');
       }
+    });
+  });
+
+  describe('bf960bcb..972d2adea integration regressions (#2563)', () => {
+    it('Objection 1: degraded preparation uses exact raw options.text over mismatched/trimmed base state, preserves safe Voice state.situation for addressed, keeps privacy, and enforces hard 256 KiB ceiling even when configured limit is higher', () => {
+      const harness = createTestHarness();
+      // Expire snapshot past DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS (30m) so broker bind degrades with stale_snapshot.
+      harness.setNow(Date.parse('2026-03-29T10:31:00.000Z'));
+
+      const exactRawText = '  Add "hello\r\n  world" to the draft  ';
+      const baseWithMismatchedStateAndSecrets: ReflexDecisionRequestShape = {
+        model: 'jev-test',
+        state: {
+          text: 'mismatched or trimmed text',
+          situation: '   ',
+          draftText: 'PRIVATE_DRAFT_BODY_MUST_NOT_LEAK',
+          noteBody: 'PRIVATE_NOTE_BODY_MUST_NOT_LEAK',
+          selectedText: 'PRIVATE_SELECTION_MUST_NOT_LEAK',
+          secretToken: 'SUPER_SECRET_VALUE',
+        },
+        questions: {
+          addressed: { type: 'noul', instructions: 'Is Dan directly addressing Jarvis?' },
+          intent: {
+            type: 'choice',
+            instructions: 'Classify intent.',
+            criteria: { action: 'Action', question: 'Question' },
+          },
+          target: {
+            type: 'choice',
+            instructions: 'Choose target.',
+            criteria: { main_agent: 'Main agent' },
+          },
+        },
+      };
+
+      const degradedVoice = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, baseWithMismatchedStateAndSecrets, {
+          text: exactRawText,
+          channel: 'voice',
+          voiceMode: 'final',
+          turnId: 'turn-degraded-voice-blank-situation',
+        }),
+      );
+      expect(degradedVoice.status).toBe('degraded');
+      if (degradedVoice.status !== 'degraded') return;
+      expect(degradedVoice.degradedReason).toBe('stale_snapshot');
+
+      // Uses exact raw options.text (untrimmed, preserving \r\n and surrounding spaces), never mismatched baseRequest.state.text.
+      expect(degradedVoice.request.state.text).toBe(exactRawText);
+      // Preserves required safe Voice state.situation when addressed is present even if base state omitted/blanked it.
+      expect(typeof degradedVoice.request.state.situation).toBe('string');
+      expect((degradedVoice.request.state.situation as string).trim().length).toBeGreaterThan(20);
+      expect((degradedVoice.request.state.situation as string).length).toBeLessThanOrEqual(512);
+      // Keeps privacy: no arbitrary/private baseRequest.state fields survive into degraded state.
+      const serialized = JSON.stringify(degradedVoice.request);
+      expect(serialized).not.toContain('PRIVATE_DRAFT_BODY_MUST_NOT_LEAK');
+      expect(serialized).not.toContain('PRIVATE_NOTE_BODY_MUST_NOT_LEAK');
+      expect(serialized).not.toContain('PRIVATE_SELECTION_MUST_NOT_LEAK');
+      expect(serialized).not.toContain('SUPER_SECRET_VALUE');
+      expect(Object.keys(degradedVoice.request.state).sort()).toEqual([
+        'situation',
+        'text',
+        WINDOWS_APP_DECISION_STATE_KEY,
+      ]);
+
+      // When base state provides a safe bounded Voice situation, degraded state preserves it verbatim.
+      const explicitVoiceSituation = 'Voice session on Windows desktop. Live microphone transcript.';
+      const degradedVoiceWithExplicitSituation = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(
+          harness.request,
+          {
+            ...baseWithMismatchedStateAndSecrets,
+            state: {
+              ...baseWithMismatchedStateAndSecrets.state,
+              situation: explicitVoiceSituation,
+            },
+          },
+          {
+            text: exactRawText,
+            channel: 'voice',
+            voiceMode: 'final',
+            turnId: 'turn-degraded-voice-explicit-situation',
+          },
+        ),
+      );
+      expect(degradedVoiceWithExplicitSituation.status).toBe('degraded');
+      if (degradedVoiceWithExplicitSituation.status === 'degraded') {
+        expect(degradedVoiceWithExplicitSituation.request.state.situation).toBe(explicitVoiceSituation);
+        expect(degradedVoiceWithExplicitSituation.request.state.text).toBe(exactRawText);
+        expect(JSON.stringify(degradedVoiceWithExplicitSituation.request)).not.toContain('PRIVATE_DRAFT_BODY_MUST_NOT_LEAK');
+      }
+
+      // Degraded length check uses rawText only (oversized mismatched baseRequest.state.text must not reject valid rawText).
+      const oversizedBaseText: ReflexDecisionRequestShape = {
+        ...baseWithMismatchedStateAndSecrets,
+        state: { text: 'Z'.repeat(WINDOWS_OWNER_TEXT_MAX_CHARS + 500) },
+      };
+      const degradedValidRaw = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, oversizedBaseText, {
+          text: exactRawText,
+          channel: 'voice',
+          voiceMode: 'final',
+          turnId: 'turn-degraded-voice-oversized-base-text',
+        }),
+      );
+      expect(degradedValidRaw.status).toBe('degraded');
+      if (degradedValidRaw.status === 'degraded') {
+        expect(degradedValidRaw.request.state.text).toBe(exactRawText);
+      }
+
+      // Hard 256 KiB ceiling enforced on degraded path even when caller configures maxRequestBytes: 512 KiB.
+      const oversizedDegradedBase: ReflexDecisionRequestShape = {
+        model: 'jev-test',
+        state: { text: 'trimmed' },
+        questions: {
+          addressed: { type: 'noul', instructions: 'A'.repeat(WINDOWS_DECISION_MAX_REQUEST_BYTES) },
+          intent: {
+            type: 'choice',
+            instructions: 'Classify intent.',
+            criteria: { action: 'Action', question: 'Question' },
+          },
+          target: {
+            type: 'choice',
+            instructions: 'Choose target.',
+            criteria: { main_agent: 'Main agent' },
+          },
+        },
+      };
+      const degradedOverHardCap = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, oversizedDegradedBase, {
+          text: 'Turn on Dark mode',
+          maxRequestBytes: 512 * 1024,
+        }),
+      );
+      expect(degradedOverHardCap.status).toBe('error');
+      if (degradedOverHardCap.status === 'error') {
+        expect(degradedOverHardCap.error.code).toBe('failed');
+        expect(degradedOverHardCap.error.reason).toBe('decision_request_too_large');
+        expect(degradedOverHardCap.error.terminal).toBe(true);
+        expect(degradedOverHardCap.error.fallbackToPi).toBe(false);
+        expect(degradedOverHardCap.error.dispatchState).toBe('not_sent');
+      }
+
+      // Hard 256 KiB ceiling enforced on eligible path too even when caller configures maxRequestBytes: 512 KiB.
+      const freshHarness = createTestHarness();
+      const overHardCapEligibleBase: ReflexDecisionRequestShape = {
+        ...makeBaseDecisionRequest('Turn on Dark mode'),
+        state: {
+          text: 'Turn on Dark mode',
+          extra_padding: 'P'.repeat(WINDOWS_DECISION_MAX_REQUEST_BYTES + 1024),
+        },
+      };
+      const eligibleOverHardCap = windowsTurn.run(freshHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(freshHarness.request, overHardCapEligibleBase, {
+          text: 'Turn on Dark mode',
+          maxRequestBytes: 512 * 1024,
+        }),
+      );
+      expect(eligibleOverHardCap.status).toBe('error');
+      if (eligibleOverHardCap.status === 'error') {
+        expect(eligibleOverHardCap.error.code).toBe('failed');
+        expect(eligibleOverHardCap.error.reason).toBe('decision_request_too_large');
+        expect(eligibleOverHardCap.error.fallbackToPi).toBe(false);
+        expect(eligibleOverHardCap.error.dispatchState).toBe('not_sent');
+      }
+    });
+
+    it('Objection 2: direct eligible/degraded v2 callers get truthful terminal errors (no dispatch/retry/PI) on classifier >20k early return and non-budget augmentation exceptions, while preserving ordinary conversation and legacy v1 scope', async () => {
+      const fetchCalls: string[] = [];
+      const classifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async (url) => {
+          fetchCalls.push(String(url));
+          return new Response('{}', { status: 200 });
+        },
+      );
+
+      // 1. Direct >20k classify with shorter rawText on BOTH live eligible v2 AND degraded (stale) v2 -> terminal unsupported, 0 fetches, no PI fallback.
+      for (const stale of [false, true] as const) {
+        const harness = createTestHarness();
+        if (stale) {
+          harness.setNow(Date.parse('2026-03-29T10:31:00.000Z'));
+          const staleProbe = windowsTurn.run(harness.origin, () =>
+            harness.broker.bindWindowsControlV2(harness.origin, { requireActiveTurn: true }),
+          );
+          expect(staleProbe.ok).toBe(false);
+          if (!staleProbe.ok) expect(staleProbe.code).toBe('stale_snapshot');
+        }
+        const execReq = Object.assign(Object.create(harness.request), {
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          routeOptions: { url: '/chat' },
+          server: Object.assign(Object.create(harness.request.server), {
+            jarvisActivityHub: { publish: vi.fn() },
+            systemHealthDiagnostics: { record: vi.fn() },
+            toolCallStore: { record: vi.fn(async () => undefined) },
+          }),
+        }) as FastifyRequest;
+        const text20001 = 'x'.repeat(20_001);
+        const classification = await windowsTurn.run(harness.origin, () =>
+          classifier.classify(text20001, [], new AbortController().signal, {
+            windows: { surface: harness.origin.surface, sharedTab: false },
+            windowsV2: {
+              request: execReq,
+              channel: 'chat',
+              turnId: `turn-direct-20k-${String(stale)}`,
+              origin: harness.origin,
+              rawText: 'short rawText',
+            },
+          }),
+        );
+        expect(fetchCalls, `stale=${String(stale)}`).toHaveLength(0);
+        expect(classification && 'windowsV2' in classification ? classification.windowsV2?.prepared.status : null).toBe('error');
+        expect(classification && 'windowsV2' in classification ? classification.windowsV2?.providerAttempts : -1).toBe(0);
+        const executed = await windowsTurn.run(harness.origin, () =>
+          executeReflexAction(
+            classification as Exclude<typeof classification, null | { failure: unknown }>,
+            execReq,
+            `msg-direct-20k-${String(stale)}`,
+            new AbortController().signal,
+          ),
+        );
+        expect(executed).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          terminalStatus: 'unsupported',
+          arguments: expect.objectContaining({ reason: 'input_exceeds_decision_bound' }),
+        });
+        expect(harness.sentCommands).toHaveLength(0);
+      }
+
+      // Legacy v1 client with >20k still returns null (legacy scope preserved).
+      const v1Harness = createTestHarness({
+        snapshot: {
+          windows: [],
+          device: { kind: 'desktop' },
+          contextPanelOpen: false,
+          controlContext: { version: 1, revision: 'v1-rev', surface: 'home', targets: [], recent: [] },
+        } as unknown as WorkspaceSnapshot,
+      });
+      const v1Over20k = await windowsTurn.run(v1Harness.origin, () =>
+        classifier.classify('x'.repeat(20_001), [], new AbortController().signal, {
+          windows: { surface: v1Harness.origin.surface, sharedTab: false },
+          windowsV2: {
+            request: v1Harness.request,
+            channel: 'chat',
+            turnId: 'turn-v1-20k',
+            origin: v1Harness.origin,
+            rawText: 'x'.repeat(20_001),
+          },
+        }),
+      );
+      expect(v1Over20k).toBeNull();
+      expect(fetchCalls).toHaveLength(0);
+
+      // 2. Non-budget exception inside buildWindowsAppDecisionAugmentation -> terminal failed/augmentation_failed (never throws or falls back to PI).
+      const augHarness = createTestHarness();
+      const throwingRecentContext = Object.defineProperty({}, 'selectedTargetRef', {
+        enumerable: true,
+        get() {
+          throw new TypeError('synthetic non-budget augmentation failure');
+        },
+      }) as unknown as Parameters<typeof prepareWindowsAppDecisionRequest>[2]['recentContext'];
+      const prepFailed = windowsTurn.run(augHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(augHarness.request, makeBaseDecisionRequest('Turn on Dark mode'), {
+          text: 'Turn on Dark mode',
+          recentContext: throwingRecentContext,
+        }),
+      );
+      expect(prepFailed.status).toBe('error');
+      if (prepFailed.status === 'error') {
+        expect(prepFailed.error.code).toBe('failed');
+        expect(prepFailed.error.reason).toBe('augmentation_failed');
+        expect(prepFailed.error.terminal).toBe(true);
+        expect(prepFailed.error.retryable).toBe(false);
+        expect(prepFailed.error.fallbackToPi).toBe(false);
+        expect(prepFailed.error.dispatchState).toBe('not_sent');
+      }
+
+      // Same non-budget augmentation throw through real createJevReflexClassifier + runReflexTurn -> truthful terminal error, 0 fetches, 0 dispatches, no PI fallback.
+      const turnHarness = createTestHarness();
+      const poisonedSnapshot = structuredClone(turnHarness.broker.snapshot(OWNER_ID, CLIENT_ID)!);
+      const poisonedControl = poisonedSnapshot.controlContext as unknown as Record<string, unknown>;
+      Object.defineProperty(poisonedControl, 'targets', {
+        enumerable: true,
+        get() {
+          throw new RangeError('unexpected non-budget planner throw');
+        },
+      });
+      vi.spyOn(turnHarness.broker, 'readBoundWindowsControlV2Snapshot').mockReturnValueOnce({
+        ok: true,
+        value: poisonedSnapshot,
+      });
+      const turnReq = Object.assign(Object.create(turnHarness.request), {
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        routeOptions: { url: '/chat' },
+        server: Object.assign(Object.create(turnHarness.request.server), {
+          jarvisActivityHub: { publish: vi.fn() },
+          systemHealthDiagnostics: { record: vi.fn() },
+          toolCallStore: { record: vi.fn(async () => undefined) },
+        }),
+      }) as FastifyRequest;
+      const turnResult = await windowsTurn.run(turnHarness.origin, () =>
+        runReflexTurn(turnReq, classifier, 'Turn on Dark mode', 'msg-aug-throw', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 5_000,
+          turnId: 'turn-aug-throw',
+        }),
+      );
+      expect(fetchCalls).toHaveLength(0);
+      expect(turnHarness.sentCommands).toHaveLength(0);
+      expect(turnResult).toMatchObject({
+        tool: 'windows_command',
+        outcome: 'error',
+        terminalStatus: 'failed',
+        arguments: expect.objectContaining({ reason: 'augmentation_failed' }),
+      });
+
+      // 3. Ordinary positively classified conversation on live v2 still returns null so PI handles it normally.
+      const chatHarness = createTestHarness();
+      let chatFetches = 0;
+      const convoClassifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async (_url, init) => {
+          chatFetches += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as ReflexDecisionRequestShape;
+          return new Response(
+            JSON.stringify(makeNativeDecisionResponse(body, {
+              addressed: noul(0.99),
+              intent: choice('question', 0.99),
+              target: choice('main_agent', 0.99),
+              win_app_route: choice('noncommand', 0.99),
+            })),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      );
+      const chatReq = Object.assign(Object.create(chatHarness.request), {
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        routeOptions: { url: '/chat' },
+        server: Object.assign(Object.create(chatHarness.request.server), {
+          jarvisActivityHub: { publish: vi.fn() },
+          systemHealthDiagnostics: { record: vi.fn() },
+          toolCallStore: { record: vi.fn(async () => undefined) },
+        }),
+      }) as FastifyRequest;
+      const convoResult = await windowsTurn.run(chatHarness.origin, () =>
+        runReflexTurn(chatReq, convoClassifier, 'How is the weather in Copenhagen?', 'msg-convo-ok', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 5_000,
+          turnId: 'turn-convo-ok',
+        }),
+      );
+      expect(chatFetches).toBe(1);
+      expect(convoResult).toBeNull();
+      expect(chatHarness.sentCommands).toHaveLength(0);
+    });
+
+    it('Objection 3: preserves exact untrimmed provider text and whitespace-sensitive span offsets across real integrated classifier + Chat + Voice and enforces final 256 KiB serialized ceiling', async () => {
+      const exactRaw = '  Append "first line\r\n  second line  " to the draft  ';
+      const expectedSpanText = 'first line\r\n  second line  ';
+
+      for (const source of ['chat', 'voice-final'] as const) {
+        const harness = createTestHarness({
+          snapshot: makeRichV2Snapshot({ includeDraftWindow: true, draftBody: 'Existing body' }),
+          autoAck: true,
+        });
+        const capturedRequests: ReflexDecisionRequestShape[] = [];
+        const capturedBytes: number[] = [];
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            const rawBody = String(init?.body ?? '');
+            capturedBytes.push(Buffer.byteLength(rawBody, 'utf8'));
+            const body = JSON.parse(rawBody) as ReflexDecisionRequestShape;
+            capturedRequests.push(body);
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                ...(source === 'voice-final' ? { complete_command: noul(0.99), contradicted_action: choice('none', 0.99) } : {}),
+                intent: choice('action', 0.99),
+                needs_confirmation: noul(0.02),
+                whole_request: noul(0.99),
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('append', 0.99),
+                win_app_control_target: choice('t_1', 0.99),
+                win_app_text_span: choice('quote_0', 0.99),
+                win_app_explicit_save: noul(0.02),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+          { maxRequestBytes: 512 * 1024 },
+        );
+
+        const req = Object.assign(Object.create(harness.request), {
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          routeOptions: { url: source === 'chat' ? '/chat' : '/voice' },
+          server: Object.assign(Object.create(harness.request.server), {
+            jarvisActivityHub: { publish: vi.fn() },
+            systemHealthDiagnostics: { record: vi.fn() },
+            toolCallStore: { record: vi.fn(async () => undefined) },
+          }),
+        }) as FastifyRequest;
+
+        // Pass trimmed text + exact rawText (matching real HTTP/Voice ingress) to verify untrimmed text reaches the provider.
+        const result = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(req, classifier, exactRaw.trim(), `msg-raw-${source}`, new AbortController().signal, {
+            source,
+            rawText: exactRaw,
+            budgetMs: 5_000,
+            turnId: `turn-raw-${source}`,
+          }),
+        );
+        expect(capturedRequests, source).toHaveLength(1);
+        expect(capturedBytes[0], source).toBeLessThanOrEqual(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+        expect(capturedRequests[0]!.state.text, `${source}:exact-untrimmed-text`).toBe(exactRaw);
+        const windowsAppState = capturedRequests[0]!.state[WINDOWS_APP_DECISION_STATE_KEY] as {
+          owner_spans?: {
+            spans?: Array<{ id: string; start: number; end: number }>;
+          };
+        };
+        const quote0 = windowsAppState.owner_spans?.spans?.find((span) => span.id === 'quote_0');
+        expect(quote0, `${source}:quote_0-span`).toBeDefined();
+        expect(exactRaw.slice(quote0!.start, quote0!.end), `${source}:raw-offset-alignment`).toBe(expectedSpanText);
+        expect(result?.outcome, source).toBe('ok');
+        expect(harness.sentCommands, source).toHaveLength(1);
+        expect(harness.sentCommands[0], source).toMatchObject({
+          operation: 'control',
+          ref: 'draft_body',
+          action: 'append',
+          text: expectedSpanText,
+        });
+      }
+    });
+
+    it('Objection 4: proves expectedSelectionViewId forwarding into broker.dispatchWindowsControlV2 on post-read pre-dispatch window drift while retaining earlier broker guard', async () => {
+      const makeSelSnapshot = (viewId: string): WorkspaceSnapshot => ({
+        contextPanelOpen: false,
+        view: { page: 'notes' },
+        device: { kind: 'desktop' },
+        windows: [{
+          viewId,
+          kind: 'note',
+          title: 'Active Draft',
+          front: true,
+          selection: 'TODO: follow up',
+        }],
+        controlContext: {
+          version: 2,
+          revision: 'rev-sel-race-1',
+          surface: 'notes',
+          targets: [
+            { ref: 'draft_body', label: 'Draft body', actions: ['append', 'replace', 'save'] },
+          ],
+          recent: [],
+          showData: [],
+        },
+      });
+      const replacePrompt = 'Replace the selected text with "Done"';
+
+      // A. Retain earlier broker guard: drift before execute stops at readBoundWindowsControlV2Snapshot with 0 dispatch calls.
+      const earlyHarness = createTestHarness({ snapshot: makeSelSnapshot('draft-win-a') });
+      const earlyPrepared = windowsTurn.run(earlyHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(earlyHarness.request, makeBaseDecisionRequest(replacePrompt), {
+          text: replacePrompt,
+        }),
+      );
+      expect(earlyPrepared.status).toBe('eligible');
+      if (earlyPrepared.status !== 'eligible') return;
+      earlyHarness.broker.updateSnapshot(OWNER_ID, earlyHarness.sessionId, makeSelSnapshot('draft-win-b'), CLIENT_ID);
+      const earlyDispatchSpy = vi.spyOn(earlyHarness.broker, 'dispatchWindowsControlV2');
+      const earlyOutcome = await windowsTurn.run(earlyHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(
+          earlyHarness.request,
+          earlyPrepared,
+          makeNativeDecisionResponse(earlyPrepared.request, {
+            win_app_route: choice('control', 0.99),
+            win_app_control_action: choice('replace', 0.98),
+            win_app_control_target: choice('t_0', 0.98),
+            win_app_match_source: choice('snapshot_selection', 0.98),
+            win_app_text_span: choice('quote_0', 0.98),
+            win_app_explicit_save: noul(0.05),
+          }),
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(earlyDispatchSpy).not.toHaveBeenCalled();
+      expect(earlyHarness.sentCommands).toHaveLength(0);
+      expect(earlyOutcome).toMatchObject({ kind: 'error', code: 'stale', reason: 'stale_selection', fallbackToPi: false });
+
+      // B. Targeted proof of expectedSelectionViewId forwarding:
+      //    readBoundWindowsControlV2Snapshot succeeds on draft-win-a, then onBeforeWork mutates live selection window
+      //    to draft-win-b (IDENTICAL selection text and revision) right before dispatchWindowsControlV2.
+      //    Asserts both brokerRequest.expectedSelectionViewId and options.selectionGuard.expectedSelectionViewId are forwarded
+      //    (would fail immediately if expectedSelectionViewId forwarding were removed) AND real broker rejects stale_selection.
+      const raceHarness = createTestHarness({ snapshot: makeSelSnapshot('draft-win-a') });
+      const racePrepared = windowsTurn.run(raceHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(raceHarness.request, makeBaseDecisionRequest(replacePrompt), {
+          text: replacePrompt,
+        }),
+      );
+      expect(racePrepared.status).toBe('eligible');
+      if (racePrepared.status !== 'eligible') return;
+
+      const readSpy = vi.spyOn(raceHarness.broker, 'readBoundWindowsControlV2Snapshot');
+      const dispatchSpy = vi.spyOn(raceHarness.broker, 'dispatchWindowsControlV2');
+      const raceOutcome = await windowsTurn.run(raceHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(
+          raceHarness.request,
+          racePrepared,
+          makeNativeDecisionResponse(racePrepared.request, {
+            win_app_route: choice('control', 0.99),
+            win_app_control_action: choice('replace', 0.98),
+            win_app_control_target: choice('t_0', 0.98),
+            win_app_match_source: choice('snapshot_selection', 0.98),
+            win_app_text_span: choice('quote_0', 0.98),
+            win_app_explicit_save: noul(0.05),
+          }),
+          new AbortController().signal,
+          {
+            timeZone: OWNER_ZONE,
+            onBeforeWork: () => {
+              // Simulate TOCTOU selection window drift AFTER readBoundWindowsControlV2Snapshot succeeded.
+              raceHarness.broker.updateSnapshot(OWNER_ID, raceHarness.sessionId, makeSelSnapshot('draft-win-b'), CLIENT_ID);
+              return { ok: true };
+            },
+          },
+        ),
+      );
+
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(readSpy.mock.results[0]?.value).toMatchObject({ ok: true });
+      expect(readSpy.mock.calls[0]?.[1]?.selectionGuard).toEqual({
+        expectedSelection: 'TODO: follow up',
+        expectedSelectionViewId: 'draft-win-a',
+      });
+
+      expect(dispatchSpy).toHaveBeenCalledTimes(1);
+      const forwardedRequest = dispatchSpy.mock.calls[0]![1];
+      const forwardedOptions = dispatchSpy.mock.calls[0]![3];
+      expect(Object.hasOwn(forwardedRequest, 'expectedSelectionViewId')).toBe(true);
+      expect(forwardedRequest.expectedSelection).toBe('TODO: follow up');
+      expect(forwardedRequest.expectedSelectionViewId).toBe('draft-win-a');
+      expect(forwardedOptions?.selectionGuard).toEqual({
+        expectedSelection: 'TODO: follow up',
+        expectedSelectionViewId: 'draft-win-a',
+      });
+
+      expect(raceHarness.sentCommands).toHaveLength(0);
+      expect(raceOutcome).toMatchObject({
+        kind: 'error',
+        code: 'stale',
+        reason: 'stale_selection',
+        dispatchState: 'not_sent',
+        fallbackToPi: false,
+      });
     });
   });
 });
