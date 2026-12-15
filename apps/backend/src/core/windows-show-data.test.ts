@@ -4,6 +4,8 @@ import type { FastifyRequest } from 'fastify';
 import {
   isWorkspaceControlContext,
   isWorkspaceSnapshot,
+  type UsageEntry,
+  type UsageToolCallCount,
   type WorkspaceControlContext,
   type WorkspaceSnapshot,
 } from '@jarvis/contracts';
@@ -17,11 +19,11 @@ import {
   VaultHistoryAuthorizationError,
   type VaultNoteHistoryReader,
 } from '../vault/index.js';
-import type { VaultIndexStore } from '../vault/index-store.js';
+import type { VaultIndexStore } from '../database/memory-store.js';
 import { VOICE_SUBPROTOCOL } from '../websocket.js';
 import { ToolFailure, type JarvisTool, type RegisteredTool, type ToolRegistry } from './tool-registry.js';
 import { getUsageTool, type UsageStore } from './usage.js';
-import type { UsageBilling } from './usage-billing.js';
+import type { AzureUsageResponse, UsageBilling } from './usage-billing.js';
 import {
   WindowsShowDataError,
   assertSnapshotSupportsShowData,
@@ -1032,10 +1034,13 @@ describe('windows-show-data topic resolvers', () => {
     const taskPayload = {
       items: [
         { text: 'Submit Q1 report', scope: 'work', done: false, dueDate: '2026-04-14', dueAt: null },
-        { text: 'Late yesterday deadline', scope: 'work', done: false, dueDate: '2026-04-14', dueAt: '2026-04-14T23:30:00+02:00' },
+        // Saved dueDate Apr 14 with UTC midnight Apr 15 dueAt (02:00 CEST) must remain overdue on Copenhagen Apr 15, never today.
+        { text: 'Cross-zone yesterday deadline', scope: 'work', done: false, dueDate: '2026-04-14', dueAt: '2026-04-15T00:00:00.000Z' },
         { text: 'Morning deadline', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: '2026-04-15T09:00:00+02:00' },
         { text: 'Afternoon deadline', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: '2026-04-15T16:00:00+02:00' },
         { text: 'Due today no time', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: null },
+        { text: 'Undated with stray dueAt', scope: 'work', done: false, dueDate: null, dueAt: '2026-04-14T10:00:00Z' },
+        { text: 'Invalid dueDate string', scope: 'work', done: false, dueDate: 'not-a-date', dueAt: '2026-04-14T10:00:00Z' },
         { text: 'Completed old work', scope: 'work', done: true, dueDate: '2026-04-01', dueAt: null },
         { text: 'Personal overdue', scope: 'personal', done: false, dueDate: '2026-04-10', dueAt: null },
       ],
@@ -1059,14 +1064,39 @@ describe('windows-show-data topic resolvers', () => {
     expect(injectSpy).toHaveBeenCalledTimes(1);
     expect(result.command).toEqual({ operation: 'show-data', topic: 'tasks', scope: 'work', filter: 'overdue' });
     expect(result.answer).toContain('2 overdue Work Vault tasks');
-    expect(result.answer).toContain('Submit Q1 report');
-    expect(result.answer).toContain('Late yesterday deadline');
-    // Matches Windows task-list.mjs:11,27: due today at 09:00 is "Today", not "Overdue".
+    expect(result.answer).toContain('Submit Q1 report (due 2026-04-14)');
+    expect(result.answer).toContain('Cross-zone yesterday deadline (due 2026-04-14)');
+    // Matches Windows useLibrary.ts:200 & task-list.mjs:11,27: due today at 09:00 is "Today", and missing/invalid dueDate is "No date".
     expect(result.answer).not.toContain('Morning deadline');
     expect(result.answer).not.toContain('Afternoon deadline');
     expect(result.answer).not.toContain('Due today no time');
+    expect(result.answer).not.toContain('Undated with stray dueAt');
+    expect(result.answer).not.toContain('Invalid dueDate string');
     expect(result.answer).not.toContain('Personal overdue');
     expect(logCalls).toHaveLength(0);
+
+    // Same cross-zone task (dueDate Apr 14, dueAt Apr 15 00:00Z) must NOT appear in "today" on Copenhagen Apr 15
+    const todayResult = await resolveWindowsShowData(
+      request,
+      { topic: 'tasks', period: 'today', scope: 'work' },
+      new AbortController().signal,
+      { now: fixedNow },
+    );
+    expect(todayResult.answer).toContain('3 open Work Vault tasks due today (2026-04-15)');
+    expect(todayResult.answer).toContain('Morning deadline (due 2026-04-15)');
+    expect(todayResult.answer).toContain('Afternoon deadline (due 2026-04-15)');
+    expect(todayResult.answer).toContain('Due today no time (due 2026-04-15)');
+    expect(todayResult.answer).not.toContain('Cross-zone yesterday deadline');
+    expect(todayResult.answer).not.toContain('Undated with stray dueAt');
+
+    // Unfiltered tasks preview omits "(due ...)" for missing or invalid dueDate
+    const allWorkResult = await resolveWindowsShowData(
+      request,
+      { topic: 'tasks', scope: 'work' },
+      new AbortController().signal,
+      { now: fixedNow },
+    );
+    expect(allWorkResult.answer).not.toContain('not-a-date');
 
     // No 40-result vault_search fallback when /vault/tasks route is absent
     const vaultSearchSpy = vi.fn();
@@ -1089,11 +1119,12 @@ describe('windows-show-data topic resolvers', () => {
       'upstream_unavailable',
     );
 
-    // Tasks due tomorrow scoped to Work (uses owner timezone for dueAt)
+    // Tasks due tomorrow scoped to Work: uses saved dueDate (never invents matches from dueAt when dueDate is null)
     const tomorrowPayload = {
       items: [
-        { text: 'Tomorrow morning sync', scope: 'work', done: false, dueDate: null, dueAt: '2026-04-16T08:00:00+02:00' },
-        { text: 'Late tonight UTC is tomorrow CEST', scope: 'work', done: false, dueDate: null, dueAt: '2026-04-15T22:30:00Z' },
+        { text: 'Tomorrow morning sync', scope: 'work', done: false, dueDate: '2026-04-16', dueAt: '2026-04-16T08:00:00+02:00' },
+        { text: 'Cross-zone tomorrow task', scope: 'work', done: false, dueDate: '2026-04-16', dueAt: '2026-04-17T00:30:00Z' },
+        { text: 'No dueDate only dueAt', scope: 'work', done: false, dueDate: null, dueAt: '2026-04-16T08:00:00+02:00' },
         { text: 'Due today only', scope: 'work', done: false, dueDate: '2026-04-15', dueAt: null },
         { text: 'Personal tomorrow', scope: 'personal', done: false, dueDate: '2026-04-16', dueAt: null },
       ],
@@ -1116,8 +1147,9 @@ describe('windows-show-data topic resolvers', () => {
       scope: 'work',
     });
     expect(tomorrowResult.answer).toContain('2 open Work Vault tasks due tomorrow (2026-04-16)');
-    expect(tomorrowResult.answer).toContain('Tomorrow morning sync');
-    expect(tomorrowResult.answer).toContain('Late tonight UTC is tomorrow CEST');
+    expect(tomorrowResult.answer).toContain('Tomorrow morning sync (due 2026-04-16)');
+    expect(tomorrowResult.answer).toContain('Cross-zone tomorrow task (due 2026-04-16)');
+    expect(tomorrowResult.answer).not.toContain('No dueDate only dueAt');
     expect(tomorrowResult.answer).not.toContain('Due today only');
     expect(tomorrowResult.answer).not.toContain('Personal tomorrow');
   });
@@ -1419,17 +1451,21 @@ describe('windows-show-data topic resolvers', () => {
   it('resolves usage costs with UTC vs local ranges, null currency safety, unverified/unpriced disclosure, and Copenhagen month boundary', async () => {
     const getUsage = vi.fn(async (input: unknown) => {
       expect(input).toEqual({ period: 'current_month' });
+      const unpricedToolCalls: UsageToolCallCount[] = [
+        { tool: 'search_web', count: '3', costStatus: 'unverified' },
+        { tool: 'image_generation', count: '2', costStatus: 'unverified' },
+      ];
       return {
         period: 'current_month',
         from: '2026-04-01T00:00:00.000Z',
         to: '2026-04-15T10:00:00.000Z',
         total: { dkk: 142.5, usd: 20.75, estimatedEntries: 1, unverifiedEntries: 2, costStatus: 'unverified' },
-        unpricedToolCalls: [{ tool: 'x_read', count: '3', costStatus: 'unverified' }],
+        unpricedToolCalls,
         truncated: false,
       };
     });
     const usageBilling: UsageBilling = {
-      azure: vi.fn(async (period, groupBy) => {
+      azure: vi.fn(async (period, groupBy): Promise<AzureUsageResponse> => {
         expect(period).toBe('current_month');
         expect(groupBy).toBe('service');
         return {
@@ -1477,7 +1513,7 @@ describe('windows-show-data topic resolvers', () => {
     expect(result.answer).toContain('unverified pricing');
     expect(result.answer).toContain('1 estimated entry');
     expect(result.answer).toContain('2 unverified entries');
-    expect(result.answer).toContain('3 unpriced tool calls (cost unverified)');
+    expect(result.answer).toContain('5 unpriced tool calls (cost unverified)');
     expect(result.answer).toContain('310.25 DKK');
     expect(result.answer).toContain('Europe/Copenhagen 2026-04-01 to 2026-04-15');
     expect(result.answer).toContain('2026-04-14');
@@ -1486,7 +1522,7 @@ describe('windows-show-data topic resolvers', () => {
 
     // last_month: get_usage returns exclusive UTC midnight (April 1 00:00Z); must display inclusive March 31 without spurious mismatch
     const lastMonthBilling: UsageBilling = {
-      azure: vi.fn(async (period) => {
+      azure: vi.fn(async (period): Promise<AzureUsageResponse> => {
         expect(period).toBe('last_month');
         return {
           period: 'last_month',
@@ -1503,7 +1539,7 @@ describe('windows-show-data topic resolvers', () => {
             days: 31,
             billedThrough: '2026-03-31',
             total: 290,
-            previous: null,
+            previous: { from: '2026-02-01', to: '2026-02-28', total: 260 },
             groups: [],
             groupCount: 0,
             series: [],
@@ -1544,13 +1580,13 @@ describe('windows-show-data topic resolvers', () => {
     // Copenhagen month boundary (2026-04-30T22:30:00Z is 2026-05-01 00:30 CEST) + null Azure currency (never assumes USD!)
     const boundaryNow = () => new Date('2026-04-30T22:30:00Z');
     const nullCurrencyBilling: UsageBilling = {
-      azure: vi.fn(async () => ({
-        period: 'current_month' as const,
-        groupBy: 'service' as const,
+      azure: vi.fn(async (): Promise<AzureUsageResponse> => ({
+        period: 'current_month',
+        groupBy: 'service',
         timeZone: 'Europe/Copenhagen',
         today: '2026-05-01',
         bill: {
-          status: 'ok' as const,
+          status: 'ok',
           fetchedAt: '2026-04-30T22:30:00Z',
           stale: false,
           currency: null,
@@ -1559,13 +1595,13 @@ describe('windows-show-data topic resolvers', () => {
           days: 1,
           billedThrough: null,
           total: 0,
-          previous: null,
+          previous: { from: '2026-04-01', to: '2026-04-01', total: 0 },
           groups: [],
           groupCount: 0,
           series: [],
           daily: [],
         },
-        budget: { status: 'not_connected' as const, reason: 'none', checkedAt: '2026-04-30T22:30:00Z' },
+        budget: { status: 'not_connected', reason: 'none', checkedAt: '2026-04-30T22:30:00Z' },
       })),
       github: vi.fn(async () => ({ status: 'not_connected' as const, reason: 'none', checkedAt: '' })),
       close: async () => undefined,
@@ -1592,6 +1628,63 @@ describe('windows-show-data topic resolvers', () => {
     expect(boundaryRes.answer).toContain('no billed cost recorded (currency unspecified)');
     expect(boundaryRes.answer).toContain('Ranges differ');
     expect(boundaryRes.answer).not.toContain('0.00 USD');
+
+    // Unpriced tool call summarization edge cases: mixed invalid, all-zero, fractional, unsafe int, huge COUNT_BIG, multi-group
+    const runUnpricedCase = async (unpricedToolCalls: unknown) => {
+      const { request: caseReq } = makeRequest({
+        tools: [makeTool('get_usage', async () => ({
+          period: 'current_month',
+          from: '2026-04-01T00:00:00.000Z',
+          to: '2026-04-15T10:00:00.000Z',
+          total: { dkk: 10, usd: 1.5, estimatedEntries: 0, unverifiedEntries: 0, costStatus: 'measured' },
+          unpricedToolCalls,
+          truncated: false,
+        }))],
+      });
+      return resolveWindowsShowData(
+        caseReq,
+        { topic: 'usage', period: 'month' },
+        new AbortController().signal,
+        { now: fixedNow },
+      );
+    };
+
+    const allZeroRes = await runUnpricedCase([
+      { tool: 'search_web', count: '0', costStatus: 'unverified' },
+      { tool: 'image_generation', count: 0, costStatus: 'unverified' },
+    ]);
+    expect(allZeroRes.answer).not.toContain('unpriced tool');
+
+    const mixedInvalidRes = await runUnpricedCase([
+      { tool: 'search_web', count: '3', costStatus: 'unverified' },
+      { tool: 'image_generation', count: 'bad', costStatus: 'unverified' },
+    ]);
+    expect(mixedInvalidRes.answer).toContain('2 unpriced tool groups (cost unverified)');
+    expect(mixedInvalidRes.answer).not.toContain('3 unpriced tool calls');
+
+    const fractionalRes = await runUnpricedCase([
+      { tool: 'search_web', count: 2.5, costStatus: 'unverified' },
+    ]);
+    expect(fractionalRes.answer).toContain('1 unpriced tool group (cost unverified)');
+    expect(fractionalRes.answer).not.toContain('2.5');
+    expect(fractionalRes.answer).not.toContain('unpriced tool call');
+
+    const unsafeIntRes = await runUnpricedCase([
+      { tool: 'search_web', count: Number.MAX_SAFE_INTEGER + 1, costStatus: 'unverified' },
+    ]);
+    expect(unsafeIntRes.answer).toContain('1 unpriced tool group (cost unverified)');
+
+    const hugeBigIntRes = await runUnpricedCase([
+      { tool: 'search_web', count: '9007199254740993', costStatus: 'unverified' },
+      { tool: 'image_generation', count: '2', costStatus: 'unverified' },
+    ]);
+    expect(hugeBigIntRes.answer).toContain('9007199254740995 unpriced tool calls (cost unverified)');
+
+    const multiZeroAndOneRes = await runUnpricedCase([
+      { tool: 'search_web', count: '0', costStatus: 'unverified' },
+      { tool: 'image_generation', count: '1', costStatus: 'unverified' },
+    ]);
+    expect(multiZeroAndOneRes.answer).toContain('1 unpriced tool call (cost unverified)');
 
     // Truncated get_usage must fail closed instead of returning understated totals
     const { request: truncUsageReq } = makeRequest({
@@ -1941,7 +2034,7 @@ describe('windows-show-data offline integration with real backend tools and vaul
   it('integrates with real HealthQueryService + healthQueryTool for paginated sleep and steps', async () => {
     const service = new HealthQueryService({
       health: () => ({
-        history: async (kind, range) => {
+        history: async (kind: string, range: { after?: unknown }) => {
           if (kind === 'metrics') {
             return {
               items: [
@@ -2098,25 +2191,34 @@ describe('windows-show-data offline integration with real backend tools and vaul
   });
 
   it('integrates with real getUsageTool and surfaces UTC range, estimated pricing, and unpriced tool calls', async () => {
+    const entries: UsageEntry[] = [
+      {
+        taskId: null,
+        taskTitle: null,
+        projectId: null,
+        projectName: null,
+        agent: 'jarvis',
+        source: 'jarvis_model',
+        metric: 'input_tokens',
+        quantity: 1200,
+        costUsd: 0.25,
+        costDkk: 1.75,
+        costStatus: 'estimated',
+        role: 'chat',
+        model: 'gpt-test',
+        at: '2026-04-10T10:00:00.000Z',
+        estimated: true,
+      },
+    ];
+    const toolCalls: UsageToolCallCount[] = [
+      { tool: 'search_web', count: '3', costStatus: 'unverified' },
+      { tool: 'image_generation', count: '2', costStatus: 'unverified' },
+    ];
     const usageStore: UsageStore = {
       list: async () => ({
-        entries: [
-          {
-            id: '1',
-            createdAt: '2026-04-10T10:00:00.000Z',
-            source: 'chat',
-            role: 'chat',
-            model: 'gpt-test',
-            inputTokens: 1000,
-            outputTokens: 200,
-            costUsd: 0.25,
-            costDkk: 1.75,
-            usageStatus: 'measured',
-            costStatus: 'estimated',
-          },
-        ],
+        entries,
         totalEntries: '1',
-        toolCalls: [{ tool: 'x_read', count: '3', costStatus: 'unverified' }],
+        toolCalls,
       }),
     };
     const { request } = makeRequest({
@@ -2133,7 +2235,7 @@ describe('windows-show-data offline integration with real backend tools and vaul
     expect(res.answer).toContain('1.75 DKK');
     expect(res.answer).toContain('0.25 USD');
     expect(res.answer).toContain('estimated pricing');
-    expect(res.answer).toContain('3 unpriced tool calls (cost unverified)');
+    expect(res.answer).toContain('5 unpriced tool calls (cost unverified)');
     expect(res.answer).toContain('UTC');
 
     // Real getUsageTool with last_month emits exclusive UTC midnight; resolver displays inclusive end day
@@ -2143,7 +2245,7 @@ describe('windows-show-data offline integration with real backend tools and vaul
       new AbortController().signal,
       { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
     );
-    expect(lastMonthUsage.answer).toContain('3 unpriced tool calls (cost unverified)');
+    expect(lastMonthUsage.answer).toContain('5 unpriced tool calls (cost unverified)');
     expect(lastMonthUsage.answer).toMatch(/UTC \d{4}-\d{2}-01 to \d{4}-\d{2}-(?:28|29|30|31)/u);
   });
 
@@ -2249,11 +2351,11 @@ describe('windows-show-data offline integration with real backend tools and vaul
       memoryStore: { getSourceMessage: async () => null },
     });
     await mod.synchronize(new AbortController().signal);
-    await mod.registerRoutes(app);
+    await mod.registerRoutes(app, {});
 
     try {
       const { request } = makeRequest({
-        vaultNoteHistory: app.vaultNoteHistory,
+        vaultNoteHistory: app.vaultNoteHistory ?? null,
       });
       const res = await resolveWindowsShowData(
         request,
@@ -2274,7 +2376,7 @@ describe('windows-show-data offline integration with real backend tools and vaul
       const { request: nonOwnerReq } = makeRequest({
         principal: null,
         agentPrincipal: { kind: 'jarvis-agent' },
-        vaultNoteHistory: app.vaultNoteHistory,
+        vaultNoteHistory: app.vaultNoteHistory ?? null,
       });
       await expect(
         app.vaultNoteHistory!.editedNotesInRange(
@@ -2357,9 +2459,9 @@ describe('windows-show-data offline integration with real backend tools and vaul
       app.decorate('ownerObjectId', OWNER_ID);
       const mod = createVaultModule({ client, indexStore, memoryStore: { getSourceMessage: async () => null } });
       await mod.synchronize(new AbortController().signal);
-      await mod.registerRoutes(app);
+      await mod.registerRoutes(app, {});
       try {
-        const { request } = makeRequest({ vaultNoteHistory: app.vaultNoteHistory });
+        const { request } = makeRequest({ vaultNoteHistory: app.vaultNoteHistory ?? null });
         return await resolveWindowsShowData(
           request,
           { topic: 'note', period: 'yesterday' },
