@@ -2163,13 +2163,52 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       { text: 'Append "Say \\"hi\\" to Dan"', expectedQuotes: ['Say "hi" to Dan'] },
       { text: 'Replace "10" with "12\\" monitor"', expectedQuotes: ['10', '12" monitor'] },
       { text: 'Append "Say \\"10\\""', expectedQuotes: ['Say "10"'] },
+      // Finding 2: negative-number / punctuation and prefix-punctuation quote pairs.
+      { text: 'Replace "10" with "-5"', expectedQuotes: ['10', '-5'] },
+      { text: 'Replace "10" with ".5"', expectedQuotes: ['10', '.5'] },
+      { text: 'Replace "10" with ":30"', expectedQuotes: ['10', ':30'] },
+      { text: 'Replace "10" with ", 12"', expectedQuotes: ['10', ', 12'] },
+      { text: 'Replace "10" with "—12"', expectedQuotes: ['10', '—12'] },
+      { text: 'Replace "10"–"(a) 12"', expectedQuotes: ['10', '(a) 12'] },
+      { text: 'Replace "10"→"明日の12"', expectedQuotes: ['10', '明日の12'] },
+      { text: 'Replace "10":"(a) 12"', expectedQuotes: ['10', '(a) 12'] },
+      { text: 'Replace "10"–"(a) 12" monitor"', expectedQuotes: ['10', '(a) 12" monitor'] },
+      // Finding 1: literal straight double quotes inside other delimited forms.
+      { text: 'Append \'Use " for inches\'', expectedQuotes: ['Use " for inches'] },
+      { text: 'Append `"`', expectedQuotes: ['"'] },
+      { text: 'Replace \'old "\' with \'new "\'', expectedQuotes: ['old "', 'new "'] },
+      { text: 'Open 「"」', expectedQuotes: ['"'] },
+      { text: 'Append "Use \' for feet" and \'Use " for inches\'', expectedQuotes: ["Use ' for feet", 'Use " for inches'] },
+      // Finding 4: code-point-aware neighbors around astral emoji and Han (preserving UTF-16 offsets).
+      { text: 'Append "done"🎯', expectedQuotes: ['done'] },
+      { text: 'Append 🎯"done"', expectedQuotes: ['done'] },
+      { text: 'Replace "10" with "12"🎯', expectedQuotes: ['10', '12'] },
+      { text: 'Replace "10"🎯"12"', expectedQuotes: ['10', '12'] },
+      { text: 'Append 𠀀"done"𠀀', expectedQuotes: ['done'] },
+      { text: 'Replace "10" with "𠀀12"𠀀', expectedQuotes: ['10', '𠀀12'] },
+      { text: "Append 'done'🎯", expectedQuotes: ['done'] },
     ];
 
     for (const tc of cases) {
       const spans = extractOwnerTextSpans(tc.text);
       expect(spans.quotedAmbiguous, tc.text).toBe(false);
       expect(spans.quoted.map((q) => q.text), tc.text).toEqual(tc.expectedQuotes);
+      // Verify exact UTF-16 slice offsets on every non-escaped span (especially around astral code points).
+      if (!tc.text.includes('\\')) {
+        for (const q of spans.quoted) {
+          expect(tc.text.slice(q.start, q.end), `${tc.text} [${q.start}:${q.end}]`).toBe(q.text);
+        }
+      }
     }
+
+    // Verify exact UTF-16 indices for astral Han (`𠀀`, 2 UTF-16 code units) surrounding a quote.
+    const astralHanText = 'Append 𠀀"done"𠀀';
+    const astralHanSpans = extractOwnerTextSpans(astralHanText);
+    expect(astralHanSpans.quoted[0]).toMatchObject({
+      text: 'done',
+      start: 10,
+      end: 14,
+    });
 
     // End-to-end exact replace decoding on the unambiguous review repros (no implicit save).
     const snapshot = makeSnapshot();
@@ -2177,6 +2216,17 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       { text: 'Replace "10" with "(a) 12" monitor"', match: '10', replacement: '(a) 12" monitor' },
       { text: 'Replace "10" with "明日の12"画面"', match: '10', replacement: '明日の12"画面' },
       { text: 'Replace "a 10" (wide)" with "b 12" (tall)"', match: 'a 10" (wide)', replacement: 'b 12" (tall)' },
+      { text: 'Replace "10" with "-5"', match: '10', replacement: '-5' },
+      { text: 'Replace "10" with ".5"', match: '10', replacement: '.5' },
+      { text: 'Replace "10" with ":30"', match: '10', replacement: ':30' },
+      { text: 'Replace "10" with ", 12"', match: '10', replacement: ', 12' },
+      { text: 'Replace "10" with "—12"', match: '10', replacement: '—12' },
+      { text: 'Replace "10"–"(a) 12"', match: '10', replacement: '(a) 12' },
+      { text: 'Replace "10"→"明日の12"', match: '10', replacement: '明日の12' },
+      { text: 'Replace "10":"(a) 12"', match: '10', replacement: '(a) 12' },
+      { text: 'Replace \'old "\' with \'new "\'', match: 'old "', replacement: 'new "' },
+      { text: 'Replace "10" with "12"🎯', match: '10', replacement: '12' },
+      { text: 'Replace "10" with "𠀀12"𠀀', match: '10', replacement: '𠀀12' },
     ];
     for (const tc of exactReproDecodes) {
       const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
@@ -2197,12 +2247,113 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       });
     }
 
+    // Finding 1: Exact decodes for literal `"` inside other delimited forms, colon tails, and multiline blocks.
+    const exactLiteralDoubleQuoteCases: Array<{
+      readonly text: string;
+      readonly spanChoice: string;
+      readonly expectedText: string;
+    }> = [
+      { text: 'Append \'Use " for inches\'', spanChoice: 'quote_0', expectedText: 'Use " for inches' },
+      { text: 'Append `"`', spanChoice: 'quote_0', expectedText: '"' },
+      { text: 'Append: Use " for inches', spanChoice: 'tail_0', expectedText: 'Use " for inches' },
+      { text: 'Append to draft\nUse " for inches', spanChoice: 'block_0', expectedText: 'Use " for inches' },
+      { text: 'Append "done"🎯', spanChoice: 'quote_0', expectedText: 'done' },
+    ];
+    for (const tc of exactLiteralDoubleQuoteCases) {
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      const plan = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice(tc.spanChoice),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(plan, tc.text).toMatchObject({
+        kind: 'control',
+        command: { action: 'append', text: tc.expectedText },
+      });
+    }
+
+    // Combined pre-ambiguity non-straight quote (`quote_0`) + clean colon tail (`tail_0`) for replace.
+    const mixedReplaceText = 'Replace \'old "\' with: Use " for inches';
+    const mixedReplaceAug = buildWindowsAppDecisionAugmentation({ text: mixedReplaceText, snapshot });
+    expect(
+      decodeWindowsAppDecision(
+        mixedReplaceAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('quote_0'),
+          win_app_text_span: choice('tail_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      ),
+    ).toMatchObject({
+      kind: 'control',
+      command: { action: 'replace', match: 'old "', text: 'Use " for inches' },
+    });
+
+    // Guard against token-range bypass on colon-tail text with a lone straight quote.
+    const colonTailAug = buildWindowsAppDecisionAugmentation({ text: 'Append: Use " for inches', snapshot });
+    expect(
+      decodeWindowsAppDecision(
+        colonTailAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_2'),
+          win_app_text_end: choice('tok_5'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      ),
+    ).toMatchObject({
+      kind: 'error',
+      code: 'ambiguous',
+      reason: 'ambiguous_quoted_text',
+      fallbackToPi: false,
+    });
+
+    // Exact note-title decodes with literal `"` inside other delimiters and clean colon tails.
+    const exactNoteTitleCases: Array<{
+      readonly text: string;
+      readonly modeChoice: string;
+      readonly expectedTitle: string;
+    }> = [
+      { text: 'Open 「"」', modeChoice: 'quote_0', expectedTitle: '"' },
+      { text: 'Open \'Use " for inches\'', modeChoice: 'quote_0', expectedTitle: 'Use " for inches' },
+      { text: 'Open `"`', modeChoice: 'quote_0', expectedTitle: '"' },
+      { text: 'Open note: Use " for inches', modeChoice: 'tail_0', expectedTitle: 'Use " for inches' },
+    ];
+    for (const tc of exactNoteTitleCases) {
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      const plan = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('note'),
+          win_app_data_mode: choice('view'),
+          win_app_note_mode: choice(tc.modeChoice),
+        }),
+      );
+      expect(plan, tc.text).toMatchObject({
+        kind: 'show-data',
+        request: { topic: 'note', noteTitle: tc.expectedTitle, intent: 'view' },
+      });
+    }
+
     // Structurally ambiguous straight-quote / digit-inch-mark inputs MUST NOT emit merged or partial
     // spans and MUST explicitly decline without edit, save, or PI fallback.
     const ambiguousInputs = [
       'Replace "10" with 12" monitor',
       'Append "10" x 12"',
       'Replace "foo" with "bar',
+      'Append "unclosed \'nested\' quote',
     ];
     for (const ambiguousText of ambiguousInputs) {
       const spans = extractOwnerTextSpans(ambiguousText);
@@ -2248,6 +2399,95 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         reason: 'ambiguous_quoted_text',
         fallbackToPi: false,
       });
+    }
+
+    // Post-quote tails and blocks after ambiguous straight-quote lines MUST also be refused.
+    for (const unsafeTailText of [
+      'Append "10" – 12" monitor',
+      'Replace "10" with 12" monitor: urgent',
+    ]) {
+      const aug = buildWindowsAppDecisionAugmentation({ text: unsafeTailText, snapshot });
+      expect(
+        decodeWindowsAppDecision(
+          aug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('append'),
+            win_app_text_span: choice('tail_0'),
+            win_app_explicit_save: noul(0.05),
+          }),
+        ),
+        unsafeTailText,
+      ).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+    }
+    const unsafeBlockText = 'Replace "10" with 12" monitor\nplease';
+    const unsafeBlockAug = buildWindowsAppDecisionAugmentation({ text: unsafeBlockText, snapshot });
+    for (const blockId of ['block_0', 'block_1'] as const) {
+      expect(
+        decodeWindowsAppDecision(
+          unsafeBlockAug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('append'),
+            win_app_text_span: choice(blockId),
+            win_app_explicit_save: noul(0.05),
+          }),
+        ),
+        `${unsafeBlockText} (${blockId})`,
+      ).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+    }
+
+    // Finding 5: Explicit ambiguous note title regressions (title_span, none, ambiguous, unsafe tail_0)
+    // and verification that Q_NOTE_MODE never exposes block_* options.
+    const ambiguousNoteTitleCases: Array<{
+      readonly text: string;
+      readonly modeChoices: readonly string[];
+    }> = [
+      { text: 'Open "10" and 12" note', modeChoices: ['title_span', 'none', 'ambiguous'] },
+      { text: 'Open "foo" with "bar', modeChoices: ['title_span', 'none', 'ambiguous'] },
+      { text: 'Open "10" – 12" note', modeChoices: ['title_span', 'tail_0', 'none'] },
+    ];
+    for (const tc of ambiguousNoteTitleCases) {
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible).toBe(true);
+      if (!aug.eligible) continue;
+      const noteModeQ = aug.questions.win_app_note_mode as { criteria: Record<string, string> };
+      expect(Object.keys(noteModeQ.criteria).some((k) => k.startsWith('block_'))).toBe(false);
+      for (const modeChoice of tc.modeChoices) {
+        const res = decodeWindowsAppDecision(
+          aug,
+          baseAnswers({
+            win_app_route: choice('show_data'),
+            win_app_data_topic: choice('note'),
+            win_app_data_mode: choice('view'),
+            win_app_note_mode: choice(modeChoice),
+            ...(modeChoice === 'title_span'
+              ? {
+                  win_app_note_title_start: choice('tok_1'),
+                  win_app_note_title_end: choice('tok_3'),
+                }
+              : {}),
+          }),
+        );
+        expect(res, `${tc.text} (${modeChoice})`).toMatchObject({
+          kind: 'error',
+          code: 'ambiguous',
+          reason: 'ambiguous_quoted_text',
+          fallbackToPi: false,
+        });
+      }
     }
   });
 
@@ -2389,16 +2629,43 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
     }
 
     // 2. Same strict tok_47 guard for `replace` text (matching snapshot selection).
-    for (const replaceTextCase of [
-      `Replace ${pad45} line1_a line1_end\nline2 continuation`,
-      `Replace ${pad45} line1_a line1_end\r\n€50`,
-      `Replace ${pad45} start_one end_one. Second sentence of note`,
-      `Replace ${pad45} status Done!`,
-      `Replace ${pad45} メモ 明日の予定。`,
-    ]) {
-      const spans = extractOwnerTextSpans(replaceTextCase);
-      expect(spans.tokensTruncated, replaceTextCase).toBe(true);
-      const aug = buildWindowsAppDecisionAugmentation({ text: replaceTextCase, snapshot });
+    const replaceTextCases: Array<{
+      readonly text: string;
+      readonly expectedTok47: string;
+      readonly expectedRemainder: string;
+    }> = [
+      {
+        text: `Replace ${pad45} line1_a line1_end\nline2 continuation`,
+        expectedTok47: 'line1_end',
+        expectedRemainder: '\nline2 continuation',
+      },
+      {
+        text: `Replace ${pad45} line1_a line1_end\r\n€50`,
+        expectedTok47: 'line1_end',
+        expectedRemainder: '\r\n€50',
+      },
+      {
+        text: `Replace ${pad45} start_one end_one. Second sentence of note`,
+        expectedTok47: 'end_one',
+        expectedRemainder: '. Second sentence of note',
+      },
+      {
+        text: `Replace ${pad45} status Done!`,
+        expectedTok47: 'Done',
+        expectedRemainder: '!',
+      },
+      {
+        text: `Replace ${pad45} メモ 明日の予定。`,
+        expectedTok47: '明日の予定',
+        expectedRemainder: '。',
+      },
+    ];
+    for (const tc of replaceTextCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.tokensTruncated, tc.text).toBe(true);
+      expect(spans.tokens[47]?.text, tc.text).toBe(tc.expectedTok47);
+      expect(tc.text.slice(spans.tokens[47]!.end), tc.text).toBe(tc.expectedRemainder);
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
       const err = decodeWindowsAppDecision(
         aug,
         baseAnswers({
@@ -2412,7 +2679,7 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
           win_app_explicit_save: noul(0.05),
         }),
       );
-      expect(err, replaceTextCase).toMatchObject({
+      expect(err, tc.text).toMatchObject({
         kind: 'error',
         code: 'unsupported',
         reason: 'text_span_exceeds_bound',
@@ -2421,15 +2688,41 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
     }
 
     // 3. Same strict tok_47 guard for `replace` match (`owner_span` ending at tok_47).
-    const pad42 = Array.from({ length: 42 }, (_, i) => `p${i + 1}`).join(' ');
-    for (const replaceMatchCase of [
-      `Replace "new" for ${pad42} Q4 Goals?`,
-      `Replace "new" for ${pad42} start_one end_one. Second sentence of note`,
-      `Replace "new" for ${pad42} メモ 明日の予定。`,
-    ]) {
-      const spans = extractOwnerTextSpans(replaceMatchCase);
-      expect(spans.tokensTruncated, replaceMatchCase).toBe(true);
-      const aug = buildWindowsAppDecisionAugmentation({ text: replaceMatchCase, snapshot });
+    //    `Replace "new" for` tokenizes to 5 tokens (`Replace`, `"`, `new`, `"`, `for`), so 41 pad tokens
+    //    place the 2 target words at tok_46 and tok_47 with the trailing punctuation/line strictly past tok_47.
+    const pad41 = Array.from({ length: 41 }, (_, i) => `p${i + 1}`).join(' ');
+    const replaceMatchCases: Array<{
+      readonly text: string;
+      readonly expectedTok47: string;
+      readonly expectedRemainder: string;
+    }> = [
+      {
+        text: `Replace "new" for ${pad41} Q4 Goals?`,
+        expectedTok47: 'Goals',
+        expectedRemainder: '?',
+      },
+      {
+        text: `Replace "new" for ${pad41} start_one end_one. Second sentence of note`,
+        expectedTok47: 'end_one',
+        expectedRemainder: '. Second sentence of note',
+      },
+      {
+        text: `Replace "new" for ${pad41} メモ 明日の予定。`,
+        expectedTok47: '明日の予定',
+        expectedRemainder: '。',
+      },
+      {
+        text: `Replace "new" for ${pad41} line1_a line1_end\r\n€50`,
+        expectedTok47: 'line1_end',
+        expectedRemainder: '\r\n€50',
+      },
+    ];
+    for (const tc of replaceMatchCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.tokensTruncated, tc.text).toBe(true);
+      expect(spans.tokens[47]?.text, tc.text).toBe(tc.expectedTok47);
+      expect(tc.text.slice(spans.tokens[47]!.end), tc.text).toBe(tc.expectedRemainder);
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
       const err = decodeWindowsAppDecision(
         aug,
         baseAnswers({
@@ -2443,7 +2736,7 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
           win_app_explicit_save: noul(0.05),
         }),
       );
-      expect(err, replaceMatchCase).toMatchObject({
+      expect(err, tc.text).toMatchObject({
         kind: 'error',
         code: 'unsupported',
         reason: 'text_span_exceeds_bound',
@@ -2452,15 +2745,26 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
     }
 
     // 4. Same strict tok_47 guard for `note` title (`title_span` ending at tok_47).
-    for (const noteTitleCase of [
-      `Open ${pad45} Q4 Goals?`,
-      `Open ${pad45} status Done!`,
-      `Open ${pad45} メモ 明日の予定。`,
-      `Open ${pad45} line1_a line1_end\nline2 continuation`,
-    ]) {
-      const spans = extractOwnerTextSpans(noteTitleCase);
-      expect(spans.tokensTruncated, noteTitleCase).toBe(true);
-      const aug = buildWindowsAppDecisionAugmentation({ text: noteTitleCase, snapshot });
+    const noteTitleBoundaryCases: Array<{
+      readonly text: string;
+      readonly expectedTok47: string;
+      readonly expectedRemainder: string;
+    }> = [
+      { text: `Open ${pad45} Q4 Goals?`, expectedTok47: 'Goals', expectedRemainder: '?' },
+      { text: `Open ${pad45} status Done!`, expectedTok47: 'Done', expectedRemainder: '!' },
+      { text: `Open ${pad45} メモ 明日の予定。`, expectedTok47: '明日の予定', expectedRemainder: '。' },
+      {
+        text: `Open ${pad45} line1_a line1_end\nline2 continuation`,
+        expectedTok47: 'line1_end',
+        expectedRemainder: '\nline2 continuation',
+      },
+    ];
+    for (const tc of noteTitleBoundaryCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.tokensTruncated, tc.text).toBe(true);
+      expect(spans.tokens[47]?.text, tc.text).toBe(tc.expectedTok47);
+      expect(tc.text.slice(spans.tokens[47]!.end), tc.text).toBe(tc.expectedRemainder);
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
       const err = decodeWindowsAppDecision(
         aug,
         baseAnswers({
@@ -2472,7 +2776,7 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
           win_app_note_title_end: choice('tok_47'),
         }),
       );
-      expect(err, noteTitleCase).toMatchObject({
+      expect(err, tc.text).toMatchObject({
         kind: 'error',
         code: 'unsupported',
         reason: 'text_span_exceeds_bound',

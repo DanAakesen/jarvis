@@ -14,6 +14,7 @@ import {
   WINDOWS_OWNER_TEXT_MAX_CHARS,
   extractOwnerTextSpans,
   extractRealSnapshotSelection,
+  isSpanSafeUnderQuoteAmbiguity,
   formatBoundedStatePreview,
   isLayoutWidgetEntry,
   isValidWindowsDraftText,
@@ -1910,6 +1911,21 @@ function findSpanById(spans: OwnerTextSpans, id: string): OwnerTextSpanCandidate
   return undefined;
 }
 
+function isChoiceBlockedByAmbiguousQuotes(spans: OwnerTextSpans, choiceId: string): boolean {
+  if (!spans.quotedAmbiguous) return false;
+  if (choiceId === 'snapshot_selection' || choiceId === 'missing_selection' || choiceId === 'yesterday') {
+    return false;
+  }
+  if (choiceId === 'exceeds_token_bound' || choiceId === 'exceeds_span_bound') {
+    return false;
+  }
+  const span = findSpanById(spans, choiceId);
+  if (span) {
+    return !isSpanSafeUnderQuoteAmbiguity(spans, span);
+  }
+  return true;
+}
+
 function validateDraftSpanPayload(text: string): WindowsAppDecisionError | null {
   if (text.length > WINDOWS_DRAFT_TEXT_MAX_LENGTH) {
     return terminalError(
@@ -2167,12 +2183,6 @@ function decodeShowDataPlan(
     if (!augmentation.ownerSpans || noteMode === undefined) {
       return terminalError('failed', 'invalid_answer', 'Note span context was not prepared for this request.');
     }
-    if (noteMode === 'none') {
-      return terminalError('ambiguous', 'missing_note_target', 'Please specify which note you want to open.');
-    }
-    if (noteMode === 'ambiguous') {
-      return terminalError('ambiguous', 'ambiguous_note_target', 'Which note do you want to open? I will not guess.');
-    }
     if (noteMode === 'exceeds_token_bound' || noteMode === 'exceeds_span_bound') {
       return terminalError(
         'unsupported',
@@ -2190,12 +2200,18 @@ function decodeShowDataPlan(
       }
       request = Object.freeze({ topic: 'note', period: 'yesterday', intent });
     } else {
-      if (augmentation.ownerSpans.quotedAmbiguous && !noteMode.startsWith('block_')) {
+      if (isChoiceBlockedByAmbiguousQuotes(augmentation.ownerSpans, noteMode)) {
         return terminalError(
           'ambiguous',
           'ambiguous_quoted_text',
           'The straight quotes and measurement marks in that message are ambiguous. Please escape inner quotes or clarify the note title.',
         );
+      }
+      if (noteMode === 'none') {
+        return terminalError('ambiguous', 'missing_note_target', 'Please specify which note you want to open.');
+      }
+      if (noteMode === 'ambiguous') {
+        return terminalError('ambiguous', 'ambiguous_note_target', 'Which note do you want to open? I will not guess.');
       }
       if (rawPeriod !== 'none') {
         return terminalError(
@@ -2687,7 +2703,7 @@ function decodeControlPlan(
     const textSpanRes = readRequiredChoice(answers, augmentation.questions, Q_TEXT_SPAN, thresholds);
     if (!textSpanRes.ok) return textSpanRes.error;
     const textSpanChoice = textSpanRes.answer.choice;
-    if (augmentation.ownerSpans.quotedAmbiguous && !textSpanChoice.startsWith('block_')) {
+    if (isChoiceBlockedByAmbiguousQuotes(augmentation.ownerSpans, textSpanChoice)) {
       return terminalError(
         'ambiguous',
         'ambiguous_quoted_text',
@@ -2733,12 +2749,7 @@ function decodeControlPlan(
       const matchSourceRes = readRequiredChoice(answers, augmentation.questions, Q_MATCH_SOURCE, thresholds);
       if (!matchSourceRes.ok) return matchSourceRes.error;
       const source = matchSourceRes.answer.choice;
-      if (
-        augmentation.ownerSpans.quotedAmbiguous &&
-        source !== 'snapshot_selection' &&
-        source !== 'missing_selection' &&
-        !source.startsWith('block_')
-      ) {
+      if (isChoiceBlockedByAmbiguousQuotes(augmentation.ownerSpans, source)) {
         return terminalError(
           'ambiguous',
           'ambiguous_quoted_text',
