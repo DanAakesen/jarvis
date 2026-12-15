@@ -1,6 +1,6 @@
 import { DesktopPcChannel, registerDesktopPcRoutes } from './desktop-pc.js';
 import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type SharedTabScrollState, type WindowsBrowserRequest } from './windows-browser.js';
-import { isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { assertWindowsActionsAllowed, isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { quotedTitle } from './workspace-context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifySchemaValidationError } from 'fastify';
@@ -642,6 +642,7 @@ export class WorkspaceCommandBroker {
     options?: { readonly visibleControlsOnly?: boolean },
   ): Promise<keyof typeof chatDeliveryReceipts | void> {
     if (command.operation === 'current-location') throw new ToolRefusal('Use the location tool to request a current fix.');
+    if (command.target !== 'phone') assertWindowsActionsAllowed(ownerId);
     if (isWorkspaceV2OnlyCommand(command)) {
       throw new ToolRefusal('Version 2 Windows workspace commands require the server-only bound dispatch path, so nothing was changed or shown.');
     }
@@ -713,6 +714,14 @@ export class WorkspaceCommandBroker {
     recipientsOnly?: 'browsers' | 'desktops',
     options?: { readonly visibleControlsOnly?: boolean },
   ): Promise<AppleMapsReceipt | undefined> {
+    if (
+      command.operation !== 'apple-maps' &&
+      command.operation !== 'current-location' &&
+      command.operation !== 'voice-window' &&
+      command.target !== 'phone'
+    ) {
+      assertWindowsActionsAllowed(ownerId);
+    }
     if (signal.aborted) throw new ToolFailure('Workspace command was cancelled before delivery.');
     const ownerConnections = this.connections.get(ownerId);
     if (!ownerConnections || ownerConnections.size === 0) {

@@ -14971,7 +14971,7 @@ describe('windows-app-decision-adapter', () => {
               method: 'POST',
               url: '/tools/weather',
               headers: { authorization: 'Bearer a.b.c', 'x-jarvis-message-id': input.messageId },
-              payload: { city: 'Copenhagen' },
+              payload: { city: 'Copenhagen', report: false },
             });
             expect(safeToolRes.statusCode).toBe(200);
             expect(safeToolRes.json()).toMatchObject({ tool: 'weather', outcome: 'ok', result: { summary: 'Sunny' } });

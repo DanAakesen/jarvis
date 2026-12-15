@@ -3534,14 +3534,17 @@ function coalesceWindowsV2Run(
   return waitOnInFlightWindowsV2Entry(active, coalesceKey, entry, waiterSignal);
 }
 
-function isActiveWindowsV2Origin(
+export function isActiveWindowsV2Origin(
   request: FastifyRequest,
   origin: WindowsTurnOrigin | undefined,
+  options?: { readonly requireActiveTurn?: boolean },
 ): boolean {
   if (!origin) return false;
   const broker = request.server.workspaceCommands;
   if (!broker || typeof broker.bindWindowsControlV2 !== 'function') return false;
-  const bound = broker.bindWindowsControlV2(origin, { requireActiveTurn: true });
+  const bound = broker.bindWindowsControlV2(origin, {
+    requireActiveTurn: options?.requireActiveTurn ?? true,
+  });
   if (bound.ok) return true;
   return (
     bound.code !== 'v1_client' &&

@@ -29,6 +29,8 @@ import { findChatReflexReplay } from './reflex.js';
 import {
   isWindowsActionsBlockedForMessage,
   sharedVoiceTab,
+  windowsActionsBlockedToolRefusal,
+  windowsActionsBlockedTurn,
   windowsOriginForMessage,
   windowsTurn,
 } from './windows-origin.js';
@@ -332,19 +334,11 @@ export const coreModule: BackendModule = {
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
         try {
-          if (
-            windowsActionsBlocked !== undefined &&
-            (tool.name === 'workspace_command' ||
-              tool.name === 'workspaces_open' ||
-              tool.name === 'workspaces_manage' ||
-              tool.name === 'browser_do' ||
-              tool.name === 'browser_do_shared' ||
-              tool.name.startsWith('pc_') ||
-              tool.moduleId === 'pc')
-          ) {
-            throw new ToolRefusal(
-              'Windows app, browser, and PC actions are disabled on this turn because fast command classification did not confirm a safe command. Answer conversationally or ask Dan to clarify.',
-            );
+          const blockedRefusal = windowsActionsBlocked !== undefined
+            ? windowsActionsBlockedToolRefusal(tool, request.body)
+            : undefined;
+          if (blockedRefusal) {
+            throw new ToolRefusal(blockedRefusal);
           }
           const execute = async () => phoneSessionId === undefined
             ? tool.execute(request.body, request, controller.signal)
@@ -360,8 +354,12 @@ export const coreModule: BackendModule = {
           const withNativeTurn = nativeTurnContext
             ? () => nativeResultTurn.run(nativeTurnContext, execute)
             : execute;
-          const run = isVoiceTurn
+          const withVoiceTurn = isVoiceTurn
             ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, withNativeTurn) : withNativeTurn;
+          const blockedContext = windowsActionsBlocked !== undefined
+            ? { ownerId: app.ownerObjectId, reason: windowsActionsBlocked }
+            : undefined;
+          const run = () => windowsActionsBlockedTurn.run(blockedContext, withVoiceTurn);
           result = validMessageId
             ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
             : await run();

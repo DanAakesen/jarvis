@@ -36,6 +36,7 @@ import {
 import type { ConversationAttachmentContext } from '../database/conversation-attachment-store.js';
 import {
   fastPathAnswerNote,
+  isActiveWindowsV2Origin,
   reflexTurnNote,
   registerChatReflex,
   rememberFastPathAnswer,
@@ -759,6 +760,7 @@ return {
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
         const nativeResultMessages = new Set<string>([userMessage.id]);
+        const windowsV2Active = Boolean(origin && piRequested && isActiveWindowsV2Origin(request, origin, { requireActiveTurn: false }));
         try {
           // A shared Windows tab keeps the fast path; other shared screens leave the whole turn to PI.
           const classifier = request.requireSharedScreenContext && !(origin && sharedTab)
@@ -835,6 +837,8 @@ return {
               fastPathNote = reflexTurnNote(action);
               if (action?.safeConversationOnly) {
                 safeConversationReason = action.safeConversationReason ?? 'safe_conversation';
+              } else if (windowsV2Active && action?.reply && !answered) {
+                safeConversationReason = 'unclassified_steered_followup';
               }
             }
           }
@@ -1099,7 +1103,11 @@ ${fastPathNote}` : earlierAnswer;
               turnFastPathReply = nextFollowUp.fastPathReply;
               turnFastPathAnswer = nextFollowUp.fastPathReply !== undefined ? nextFollowUp.fastPathNote : undefined;
               turnFastPathNote = nextFollowUp.fastPathReply === undefined ? nextFollowUp.fastPathNote : undefined;
-              turnSafeConversationReason = undefined;
+              turnSafeConversationReason =
+                turnSafeConversationReason ??
+                (windowsV2Active || (origin && piRequested && isActiveWindowsV2Origin(request, origin, { requireActiveTurn: false }))
+                  ? 'unclassified_steered_followup'
+                  : undefined);
               isSteering = true;
               activeTurn.roundController = null;
               continue;

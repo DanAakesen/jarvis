@@ -6,6 +6,7 @@ import type { WorkspaceSnapshot } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
+import { coreModule } from './index.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
@@ -28,8 +29,22 @@ import { confirmToolCall } from './tool-calls.js';
 import { classifyResultStatus } from '../pi/action-outcome.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
-import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
-import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import {
+  DEFAULT_CONTINUOUS_SCROLL_MAX_MS,
+  WindowsBrowserChannel,
+  type WindowsBrowserFrame,
+  type WindowsBrowserRequest,
+} from './windows-browser.js';
+import {
+  bindWindowsTurn,
+  blockWindowsActionsForTurn,
+  isWindowsActionsBlockedForMessage,
+  releaseWindowsTurn,
+  weatherReportBlockedRefusalMessage,
+  windowsActionsBlockedRefusalMessage,
+  windowsTurn,
+  type WindowsTurnOrigin,
+} from './windows-origin.js';
 import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
 import {
   browserSharedTerminal, createJevReflexClassifier, createReflexTargets, findChatReflexReplay, maxDecisionChoices,
@@ -7008,7 +7023,8 @@ describe('the real Windows Chat turn for a web destination', () => {
     }
   });
 
-  it('Item 3: POST /now/windows/browser/:id/scroll-ended clears exact active continuous scroll preserving direction, guards stale/newer/unauthenticated/ordering races, and bounds stale scroll state by TTL', async () => {
+  it('Item 3: POST /now/windows/browser/:id/scroll-ended aligns continuous-scroll lifetime to 24h watcher, keeps bare stop past 90s, cleans up immediately on end/disconnect/revoke/replace/navigation, and expires lost notifications', async () => {
+    expect(DEFAULT_CONTINUOUS_SCROLL_MAX_MS).toBe(24 * 60 * 60 * 1000);
     const owner = 'owner-scroll-ended';
     const sessionId = randomUUID();
     const otherSessionId = randomUUID();
@@ -7017,10 +7033,10 @@ describe('the real Windows Chat turn for a web destination', () => {
     const grant = randomUUID();
     let nowMs = 10_000;
 
-    // 1. Unit channel contract: exact match, ordering race before start receipt, duplicate/stale/replaced-scroll no-op, and TTL expiry.
-    const channel = new WindowsBrowserChannel({ now: () => nowMs, continuousScrollMaxMs: 30_000 });
+    // 1. Unit channel contract with default 24h watcher bound: active past 90s/120s/hours, exact scroll-ended, ordering race, stale/newer guards, and 24h expiry.
+    const channel = new WindowsBrowserChannel({ now: () => nowMs });
     const frames: WindowsBrowserFrame[] = [];
-    channel.connect(owner, sessionId, (frame) => {
+    const disconnect = channel.connect(owner, sessionId, (frame) => {
       frames.push(frame);
       return true;
     });
@@ -7041,9 +7057,23 @@ describe('the real Windows Chat turn for a web destination', () => {
     channel.receipt(owner, sessionId, frame1.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
     await start1;
     channel.recordScrollAct(owner, sessionId, tabId, grant, { mode: 'continuous', direction: 'down', scrollState: 'running' });
+
+    // Past 90s (120s and 12h): still active, same-URL snapshot keeps active, and bare stop is still reachable.
+    nowMs += 120_000;
     expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
       continuousScrollActive: true,
       lastScrollDirection: 'down',
+    });
+    channel.recordSnapshot(owner, sessionId, tabId, grant, {
+      supportsContinuousScroll: true,
+      snapshotId: 'snap-1b',
+      url: 'https://example.org/article',
+    });
+    nowMs += 12 * 60 * 60 * 1000;
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
+      continuousScrollActive: true,
+      lastScrollDirection: 'down',
+      snapshotId: 'snap-1b',
     });
 
     // Wrong owner / wrong session / wrong tab / wrong op ID -> strict no-op.
@@ -7065,7 +7095,7 @@ describe('the real Windows Chat turn for a web destination', () => {
     const start2 = channel.request(owner, sessionId, {
       kind: 'act',
       tabId,
-      input: { action: 'scroll', direction: 'up', mode: 'continuous', snapshotId: 'snap-1' },
+      input: { action: 'scroll', direction: 'up', mode: 'continuous', snapshotId: 'snap-1b' },
     }, new AbortController().signal, grant);
     const frame2 = frames.at(-1)!;
     channel.receipt(owner, sessionId, frame2.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
@@ -7077,8 +7107,8 @@ describe('the real Windows Chat turn for a web destination', () => {
       lastScrollDirection: 'up',
     });
 
-    // 1c. Bounded TTL expiry for older clients that never send scroll-ended.
-    nowMs += 30_000;
+    // 1c. Eventual 24h lost-notification expiry clears active scroll while keeping lastScrollDirection.
+    nowMs += DEFAULT_CONTINUOUS_SCROLL_MAX_MS;
     expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
       continuousScrollActive: false,
       lastScrollDirection: 'up',
@@ -7088,7 +7118,7 @@ describe('the real Windows Chat turn for a web destination', () => {
     const start3 = channel.request(owner, sessionId, {
       kind: 'act',
       tabId,
-      input: { action: 'scroll', direction: 'down', mode: 'continuous', snapshotId: 'snap-1' },
+      input: { action: 'scroll', direction: 'down', mode: 'continuous', snapshotId: 'snap-1b' },
     }, new AbortController().signal, grant);
     const frame3 = frames.at(-1)!;
     expect(channel.scrollEnded(owner, sessionId, frame3.id, tabId)).toBe(true);
@@ -7100,8 +7130,182 @@ describe('the real Windows Chat turn for a web destination', () => {
       lastScrollDirection: 'down',
     });
 
-    // 2. Real Fastify route POST /now/windows/browser/:id/scroll-ended auth, strict schema, 204 No Content, and live broker state.
-    let callerId = owner;
+    // 1e. Immediate cleanup on navigation (changed URL), revoke, and disconnect.
+    const start4 = channel.request(owner, sessionId, {
+      kind: 'act',
+      tabId,
+      input: { action: 'scroll', direction: 'down', mode: 'continuous', snapshotId: 'snap-1b' },
+    }, new AbortController().signal, grant);
+    const frame4 = frames.at(-1)!;
+    channel.receipt(owner, sessionId, frame4.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
+    await start4;
+    expect(channel.scrollState(owner, sessionId, tabId, grant)?.continuousScrollActive).toBe(true);
+    channel.recordSnapshot(owner, sessionId, tabId, grant, {
+      supportsContinuousScroll: true,
+      snapshotId: 'snap-2',
+      url: 'https://example.org/other-page',
+    });
+    expect(channel.scrollState(owner, sessionId, tabId, grant)?.continuousScrollActive).toBe(false);
+    disconnect();
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toBeUndefined();
+
+    // 2. Real Fastify route POST /now/windows/browser/:id/scroll-ended + bare stop reachable past 90s (120s) with fake clock.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-04-20T12:00:00.000Z'));
+      let callerId = owner;
+      const routeConfig = {
+        ...loadConfig({
+          AZURE_TENANT_ID: 'tenant-1',
+          AZURE_CLIENT_ID: 'client-1',
+          AZURE_OWNER_OBJECT_ID: owner,
+          AZURE_SQL_CONNECTION_STRING: '',
+          JARVIS_PI_IN_PROCESS: 'false',
+        }),
+        auth: { tenantId: 'tenant-1', clientId: 'client-1', ownerObjectId: owner, scopes: [], requiredScopes: [] },
+      };
+      const app = buildApp(routeConfig, createLogger({ ...routeConfig, logLevel: 'silent' } as unknown as typeof routeConfig), {
+        auth: async () => ({ objectId: callerId, tenantId: 'tenant-1', displayName: 'Dan' }),
+      });
+      await app.ready();
+      try {
+        const routeLease = randomUUID();
+        const routeFrames: WindowsBrowserFrame[] = [];
+        const conn = app.workspaceCommands.connect(owner, () => true, false, routeLease);
+        app.workspaceCommands.updateSnapshot(owner, conn.sessionId, {
+          device: { kind: 'desktop' },
+          windows: [{ viewId: tabId, title: 'News' }],
+          contextPanelOpen: false,
+        } as WorkspaceSnapshot, routeLease);
+        app.workspaceCommands.windowsBrowser.connect(owner, conn.sessionId, (frame) => {
+          routeFrames.push(frame);
+          return true;
+        });
+        const routeOrigin = { ownerId: owner, clientId: routeLease, surface: 'browser' as const, tabId, grant };
+        app.workspaceCommands.recordWindowsBrowserSnapshot(routeOrigin, tabId, {
+          supportsContinuousScroll: true,
+          snapshotId: 'snap-route',
+          url: 'https://example.org/news',
+        });
+        const pendingOp = app.workspaceCommands.windowsBrowser.request(
+          owner,
+          conn.sessionId,
+          { kind: 'act', tabId, input: { action: 'scroll', direction: 'down', mode: 'continuous', snapshotId: 'snap-route' } },
+          new AbortController().signal,
+          grant,
+        );
+        const actFrame = routeFrames.find((f) => f.kind === 'act')!;
+        app.workspaceCommands.windowsBrowser.receipt(owner, conn.sessionId, actFrame.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
+        await pendingOp;
+
+        // Advance past 90s (120s): continuous scroll remains active and bare stop is still reachable without re-inspecting!
+        vi.advanceTimersByTime(120_000);
+        expect(app.workspaceCommands.windowsBrowserScrollState(routeOrigin, tabId)?.continuousScrollActive).toBe(true);
+        const stopReq = {
+          server: app,
+          principal: { objectId: owner },
+          agentPrincipal: null,
+        } as unknown as FastifyRequest;
+        const stopPromise = stopSharedBrowserContinuousScroll(
+          stopReq,
+          routeOrigin,
+          new AbortController().signal,
+        );
+        const stopFrame = routeFrames.at(-1)!;
+        expect(stopFrame).toMatchObject({ kind: 'act', tabId, input: { action: 'scroll', mode: 'stop', snapshotId: 'snap-route' } });
+        app.workspaceCommands.windowsBrowser.receipt(owner, conn.sessionId, stopFrame.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'stopped' });
+        await expect(stopPromise).resolves.toMatchObject({ completed: true, outcome: 'completed', actionOutcome: 'continuous_scroll_stopped' });
+        expect(app.workspaceCommands.windowsBrowserScrollState(routeOrigin, tabId)?.continuousScrollActive).toBe(false);
+
+        // Restart continuous scroll and verify POST /now/windows/browser/:id/scroll-ended auth/schema/204 cleanup.
+        const pendingOp2 = app.workspaceCommands.windowsBrowser.request(
+          owner,
+          conn.sessionId,
+          { kind: 'act', tabId, input: { action: 'scroll', direction: 'down', mode: 'continuous', snapshotId: 'snap-route' } },
+          new AbortController().signal,
+          grant,
+        );
+        const actFrame2 = routeFrames.at(-1)!;
+        app.workspaceCommands.windowsBrowser.receipt(owner, conn.sessionId, actFrame2.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
+        await pendingOp2;
+        vi.advanceTimersByTime(120_000);
+        expect(app.workspaceCommands.windowsBrowserScrollState(routeOrigin, tabId)?.continuousScrollActive).toBe(true);
+
+        // Non-owner -> 403.
+        callerId = 'not-the-owner';
+        const forbiddenRes = await app.inject({
+          method: 'POST',
+          url: `/now/windows/browser/${actFrame2.id}/scroll-ended`,
+          headers: { authorization: 'Bearer a.b.c' },
+          payload: { sessionId: conn.sessionId, tabId },
+        });
+        expect(forbiddenRes.statusCode).toBe(403);
+
+        // Invalid UUID or unexpected property -> 400.
+        callerId = owner;
+        const badIdRes = await app.inject({
+          method: 'POST',
+          url: '/now/windows/browser/not-a-uuid/scroll-ended',
+          headers: { authorization: 'Bearer a.b.c' },
+          payload: { sessionId: conn.sessionId, tabId },
+        });
+        expect(badIdRes.statusCode).toBe(400);
+        const extraFieldRes = await app.inject({
+          method: 'POST',
+          url: `/now/windows/browser/${actFrame2.id}/scroll-ended`,
+          headers: { authorization: 'Bearer a.b.c' },
+          payload: { sessionId: conn.sessionId, tabId, extra: true },
+        });
+        expect(extraFieldRes.statusCode).toBe(400);
+
+        // Valid owner request -> 204 No Content and clears active scroll while keeping lastScrollDirection.
+        const okRes = await app.inject({
+          method: 'POST',
+          url: `/now/windows/browser/${actFrame2.id}/scroll-ended`,
+          headers: { authorization: 'Bearer a.b.c' },
+          payload: { sessionId: conn.sessionId, tabId },
+        });
+        expect(okRes.statusCode).toBe(204);
+        expect(okRes.body).toBe('');
+        expect(app.workspaceCommands.windowsBrowserScrollState(routeOrigin, tabId)).toMatchObject({
+          continuousScrollActive: false,
+          lastScrollDirection: 'down',
+        });
+
+        // Revoke grant clears state immediately.
+        app.workspaceCommands.windowsBrowser.revokeGrant(grant);
+        expect(app.workspaceCommands.windowsBrowserScrollState(routeOrigin, tabId)).toBeUndefined();
+        conn.close();
+      } finally {
+        await app.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('blocks safe-conversation Windows PI bypasses across live aliases, visual/workspace tools, Voice without Chat sink, and async dispatch boundaries while preserving reads and normal turns', async () => {
+    const owner = 'owner-safe-boundary';
+    const lease = randomUUID();
+    const tabId = `web-${randomUUID()}`;
+    const grant = randomUUID();
+    const mutations: string[] = [];
+    const desktopCommands: unknown[] = [];
+    const browserFrames: WindowsBrowserFrame[] = [];
+    const pcFrames: unknown[] = [];
+
+    const makeProbeTool = (name: string, options?: { aliases?: string[]; moduleId?: string; execute?: RegisteredTool['execute'] }): RegisteredTool => ({
+      name,
+      ...(options?.aliases ? { aliases: options.aliases } : {}),
+      moduleId: options?.moduleId ?? 'core',
+      description: `Probe ${name}`,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+      execute: options?.execute ?? (async (_request, input) => {
+        mutations.push(`${name}:${JSON.stringify(input)}`);
+        return { ok: true, tool: name };
+      }),
+    });
+
     const routeConfig = {
       ...loadConfig({
         AZURE_TENANT_ID: 'tenant-1',
@@ -7113,78 +7317,492 @@ describe('the real Windows Chat turn for a web destination', () => {
       auth: { tenantId: 'tenant-1', clientId: 'client-1', ownerObjectId: owner, scopes: [], requiredScopes: [] },
     };
     const app = buildApp(routeConfig, createLogger({ ...routeConfig, logLevel: 'silent' } as unknown as typeof routeConfig), {
-      auth: async () => ({ objectId: callerId, tenantId: 'tenant-1', displayName: 'Dan' }),
+      auth: async () => ({ objectId: owner, tenantId: 'tenant-1', displayName: 'Dan' }),
+      toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+      modules: [
+        coreModule,
+        {
+          id: 'health',
+          registerRoutes: async () => {},
+          tools: [makeProbeTool('health_show', { moduleId: 'health' })],
+        },
+        {
+          id: 'probe',
+          registerRoutes: async () => {},
+          tools: [
+            makeProbeTool('workspaces_open'),
+            makeProbeTool('folio_open'),
+            makeProbeTool('workspaces_manage'),
+            makeProbeTool('folio_manage'),
+            makeProbeTool('workspaces_search'),
+            makeProbeTool('folio_search'),
+            makeProbeTool('pin_restore'),
+            makeProbeTool('show_knowledge'),
+            makeProbeTool('create_html_view'),
+            makeProbeTool('update_html_view'),
+            makeProbeTool('image_generation'),
+            makeProbeTool('weather'),
+          makeProbeTool('nested_desktop_probe', {
+            execute: async (_input, request) => {
+              const results: string[] = [];
+              await Promise.resolve();
+              for (const attempt of [
+                {
+                  label: 'workspaceCommands.execute',
+                  run: () => request.server.workspaceCommands.execute(
+                    owner,
+                    { commandId: `cmd-nested-${randomUUID().slice(0, 8)}`, operation: 'navigate', page: 'settings' },
+                    new AbortController().signal,
+                  ),
+                },
+                {
+                  label: 'windowsBrowser.request',
+                  run: () => request.server.workspaceCommands.windowsBrowser.request(
+                    owner,
+                    conn.sessionId,
+                    { kind: 'inspect', tabId },
+                    new AbortController().signal,
+                    grant,
+                  ),
+                },
+                {
+                  label: 'desktopPc.request',
+                  run: () => request.server.workspaceCommands.desktopPc.request(
+                    'media',
+                    { action: 'play_pause' },
+                    new AbortController().signal,
+                  ),
+                },
+              ]) {
+                try {
+                  await attempt.run();
+                  results.push(`${attempt.label}:allowed`);
+                } catch (error) {
+                  results.push(`${attempt.label}:${error instanceof ToolRefusal ? 'refused' : 'other'}`);
+                }
+              }
+              return { results };
+            },
+          }),
+        ],
+      }],
     });
     await app.ready();
+    const conn = app.workspaceCommands.connect(owner, (event, data) => {
+      if (event === 'workspace-command') {
+        desktopCommands.push(data);
+        const commandId = (data as { command?: { commandId?: string } }).command?.commandId;
+        if (commandId) {
+          setImmediate(() => app.workspaceCommands.acknowledge(owner, conn.sessionId, commandId, true));
+        }
+      }
+      return true;
+    }, false, lease);
+    const disconnectBrowser = app.workspaceCommands.windowsBrowser.connect(owner, conn.sessionId, (frame) => {
+      browserFrames.push(frame);
+      if (frame.kind !== 'cancel') {
+        setImmediate(() => app.workspaceCommands.windowsBrowser.receipt(owner, conn.sessionId, frame.id, frame.tabId, true, { ok: true }));
+      }
+      return true;
+    });
+    const disconnectPc = app.workspaceCommands.desktopPc.connect(owner, conn.sessionId, (frame) => {
+      pcFrames.push(frame);
+      if (frame.event === 'pc-command') {
+        setImmediate(() => app.workspaceCommands.desktopPc.receipt(owner, conn.sessionId, frame.data.id, { type: 'result', id: frame.data.id, ok: true }));
+      }
+      return true;
+    });
+    app.workspaceCommands.desktopPc.updateStatus(owner, conn.sessionId, {
+      controlPaused: false,
+      capabilities: ['media'],
+      wakeWord: false,
+    });
+
+    const blockedMsgId = '900101';
+    const normalMsgId = '900102';
     try {
-      const routeLease = randomUUID();
-      const routeFrames: WindowsBrowserFrame[] = [];
-      const conn = app.workspaceCommands.connect(owner, () => true, false, routeLease);
-      app.workspaceCommands.windowsBrowser.connect(owner, conn.sessionId, (frame) => {
-        routeFrames.push(frame);
-        return true;
-      });
-      const routeOrigin = { ownerId: owner, clientId: routeLease, surface: 'browser' as const, tabId, grant };
-      app.workspaceCommands.recordWindowsBrowserSnapshot(routeOrigin, tabId, {
-        supportsContinuousScroll: true,
-        snapshotId: 'snap-route',
-        url: 'https://example.org/news',
-      });
-      const pendingOp = app.workspaceCommands.windowsBrowser.request(
-        owner,
-        conn.sessionId,
-        { kind: 'act', tabId, input: { action: 'scroll', direction: 'down', mode: 'continuous', snapshotId: 'snap-route' } },
-        new AbortController().signal,
-        grant,
-      );
-      await vi.waitFor(() => expect(routeFrames.some((f) => f.kind === 'act')).toBe(true));
-      const actFrame = routeFrames.find((f) => f.kind === 'act')!;
-      app.workspaceCommands.windowsBrowser.receipt(owner, conn.sessionId, actFrame.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
-      await pendingOp;
-      expect(app.workspaceCommands.windowsBrowserScrollState(routeOrigin, tabId)?.continuousScrollActive).toBe(true);
+      blockWindowsActionsForTurn(blockedMsgId, owner, 'decision_timeout');
+      const invoke = (routeName: string, messageId: string, body: Record<string, unknown> = {}, extraHeaders: Record<string, string> = {}) =>
+        app.inject({
+          method: 'POST',
+          url: `/tools/${routeName}`,
+          headers: {
+            authorization: 'Bearer a.b.c',
+            'content-type': 'application/json',
+            'x-jarvis-message-id': messageId,
+            ...extraHeaders,
+          },
+          payload: body,
+        });
 
-      // Non-owner -> 403.
-      callerId = 'not-the-owner';
-      const forbiddenRes = await app.inject({
-        method: 'POST',
-        url: `/now/windows/browser/${actFrame.id}/scroll-ended`,
-        headers: { authorization: 'Bearer a.b.c' },
-        payload: { sessionId: conn.sessionId, tabId },
-      });
-      expect(forbiddenRes.statusCode).toBe(403);
+      // Every live alias & workspace/visual tool must refuse BEFORE mutation on Chat and Voice (no Chat sink).
+      const blockedRoutes: Array<{ route: string; body?: Record<string, unknown>; headers?: Record<string, string> }> = [
+        { route: 'folio_open', body: { id: 'ws-1' } },
+        { route: 'folio_manage', body: { action: 'add' } },
+        { route: 'pin_restore', body: { id: 'pin-1' } },
+        { route: 'show_knowledge', body: { path: 'p0.md' } },
+        { route: 'create_html_view', body: { title: 'Chart', html: '<p>x</p>' } },
+        { route: 'update_html_view', body: { viewId: 'v-1', html: '<p>y</p>' } },
+        { route: 'health_show', body: { view: 'summary' } },
+        { route: 'daily_show', body: { view: 'summary' } },
+        { route: 'health_show', body: { view: 'summary' }, headers: { 'x-jarvis-pi-channel': 'voice' } },
+        { route: 'image_generation', body: { prompt: 'cat' } },
+        { route: 'weather', body: { location: 'Copenhagen' } },
+      ];
+      for (const tc of blockedRoutes) {
+        const res = await invoke(tc.route, blockedMsgId, tc.body, tc.headers);
+        expect(res.statusCode, tc.route).toBe(200);
+        expect(res.json(), tc.route).toMatchObject({
+          outcome: 'refused',
+          result: {
+            refused: tc.route === 'weather' ? weatherReportBlockedRefusalMessage : windowsActionsBlockedRefusalMessage,
+          },
+        });
+      }
+      expect(mutations).toHaveLength(0);
 
-      // Invalid UUID or unexpected property -> 400.
-      callerId = owner;
-      const badIdRes = await app.inject({
-        method: 'POST',
-        url: '/now/windows/browser/not-a-uuid/scroll-ended',
-        headers: { authorization: 'Bearer a.b.c' },
-        payload: { sessionId: conn.sessionId, tabId },
+      // Shared ALS dispatch-boundary guard blocks nested/async desktop, browser, and PC calls with zero frames sent.
+      const nestedRes = await invoke('nested_desktop_probe', blockedMsgId);
+      expect(nestedRes.statusCode).toBe(200);
+      expect(nestedRes.json()).toMatchObject({
+        outcome: 'ok',
+        result: {
+          results: [
+            'workspaceCommands.execute:refused',
+            'windowsBrowser.request:refused',
+            'desktopPc.request:refused',
+          ],
+        },
       });
-      expect(badIdRes.statusCode).toBe(400);
-      const extraFieldRes = await app.inject({
-        method: 'POST',
-        url: `/now/windows/browser/${actFrame.id}/scroll-ended`,
-        headers: { authorization: 'Bearer a.b.c' },
-        payload: { sessionId: conn.sessionId, tabId, extra: true },
-      });
-      expect(extraFieldRes.statusCode).toBe(400);
+      expect(desktopCommands).toHaveLength(0);
+      expect(browserFrames).toHaveLength(0);
+      expect(pcFrames).toHaveLength(0);
 
-      // Valid owner request -> 204 No Content and clears active scroll while keeping lastScrollDirection.
-      const okRes = await app.inject({
-        method: 'POST',
-        url: `/now/windows/browser/${actFrame.id}/scroll-ended`,
-        headers: { authorization: 'Bearer a.b.c' },
-        payload: { sessionId: conn.sessionId, tabId },
-      });
-      expect(okRes.statusCode).toBe(204);
-      expect(okRes.body).toBe('');
-      expect(app.workspaceCommands.windowsBrowserScrollState(routeOrigin, tabId)).toMatchObject({
-        continuousScrollActive: false,
-        lastScrollDirection: 'down',
-      });
-      conn.close();
+      // Ordinary read tools and weather with report: false still succeed on the blocked turn.
+      const readRes = await invoke('folio_search', blockedMsgId, { query: 'notes' });
+      expect(readRes.statusCode).toBe(200);
+      expect(readRes.json()).toMatchObject({ outcome: 'ok' });
+      const weatherReadRes = await invoke('weather', blockedMsgId, { location: 'Copenhagen', report: false });
+      expect(weatherReadRes.statusCode).toBe(200);
+      expect(weatherReadRes.json()).toMatchObject({ outcome: 'ok' });
+
+      // Opposing normal (unblocked) turn succeeds for aliases, visual tools, and direct workspace dispatch.
+      bindWindowsTurn(normalMsgId, { ownerId: owner, clientId: lease, surface: 'desktop' });
+      expect((await invoke('folio_open', normalMsgId, { id: 'ws-1' })).json()).toMatchObject({ outcome: 'ok' });
+      expect((await invoke('folio_manage', normalMsgId, { action: 'add' })).json()).toMatchObject({ outcome: 'ok' });
+      expect((await invoke('health_show', normalMsgId, { view: 'summary' })).json()).toMatchObject({ outcome: 'ok' });
+      expect((await invoke('weather', normalMsgId, { location: 'Copenhagen' })).json()).toMatchObject({ outcome: 'ok' });
+      const normalNestedRes = await invoke('nested_desktop_probe', normalMsgId);
+      expect(normalNestedRes.statusCode).toBe(200);
+      expect(normalNestedRes.json().result.results[0]).toBe('workspaceCommands.execute:allowed');
+      expect(desktopCommands).toHaveLength(1);
     } finally {
+      releaseWindowsTurn(blockedMsgId);
+      releaseWindowsTurn(normalMsgId);
+      disconnectPc();
+      disconnectBrowser();
+      conn.close();
+      await app.close();
+    }
+  });
+
+  it('preserves safe-conversation restriction across Chat /steer passes and enforces it on unclassified v2 steered follow-ups while keeping stop fast path and v1 intact', async () => {
+    const owner = randomUUID();
+    const leaseV2 = randomUUID();
+    const leaseV1 = randomUUID();
+    const tabV2 = `web-${randomUUID()}`;
+    const grantV2 = randomUUID();
+    let seq = 500000;
+    const piInputs: Array<{
+      input: ConversationAgentInput;
+      blocked: string | undefined;
+      folioOpenOutcome: string;
+    }> = [];
+    let releaseM1: (() => void) | undefined;
+    let m1StartedResolve: (() => void) | undefined;
+    let m1Started = new Promise<void>((r) => { m1StartedResolve = r; });
+    let m1Gate = new Promise<void>((r) => { releaseM1 = r; });
+    let steerStopFrames = 0;
+
+    const routeConfig = {
+      ...loadConfig({
+        AZURE_TENANT_ID: 'tenant-1',
+        AZURE_CLIENT_ID: 'client-1',
+        AZURE_OWNER_OBJECT_ID: owner,
+        AZURE_SQL_CONNECTION_STRING: '',
+        JARVIS_PI_IN_PROCESS: 'false',
+      }),
+      auth: { tenantId: 'tenant-1', clientId: 'client-1', ownerObjectId: owner, scopes: [], requiredScopes: [] },
+    };
+    const app = buildApp(routeConfig, createLogger({ ...routeConfig, logLevel: 'silent' } as unknown as typeof routeConfig), {
+      auth: async () => ({ objectId: owner, tenantId: 'tenant-1', displayName: 'Dan' }),
+      conversationStore: {
+        getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        listRecentMessages: async () => [],
+        addMessage: async (m: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => ({
+          id: String(++seq),
+          ...m,
+          at: new Date(),
+        }),
+        getDanMessagesAfter: async () => [],
+        readRecentUserMessages: async () => [],
+      } as unknown as ConversationStore,
+      toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+      modules: [
+        coreModule,
+        createConversationModule(),
+        {
+          id: 'probe-steer',
+          registerRoutes: async () => {},
+          tools: [{
+            name: 'folio_open',
+            moduleId: 'core',
+            description: 'Open workspace',
+            inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+            execute: async () => ({ ok: true }),
+          }, {
+            name: 'browser_do',
+            moduleId: 'core',
+            reflexSafe: true,
+            description: 'Shared browser action',
+            inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+            execute: async () => ({ ok: true }),
+          }],
+        },
+      ],
+      piAgent: {
+        async *stream(input) {
+          const blocked = isWindowsActionsBlockedForMessage(owner, input.messageId);
+          const probe = await app.inject({
+            method: 'POST',
+            url: '/tools/folio_open',
+            headers: {
+              authorization: 'Bearer a.b.c',
+              'content-type': 'application/json',
+              'x-jarvis-message-id': input.messageId,
+            },
+            payload: { id: 'ws-steer' },
+          });
+          piInputs.push({ input, blocked, folioOpenOutcome: String((probe.json() as { outcome?: unknown }).outcome) });
+          if (input.text.startsWith('M1:')) {
+            m1StartedResolve?.();
+            await m1Gate;
+          }
+          yield `Reply to ${input.text}`;
+        },
+      },
+      reflexClassifier: createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async (_url, init) => {
+          const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+            state?: { text?: string };
+            questions?: Record<string, { type: string; criteria?: Record<string, string> }>;
+          };
+          const text = String(reqBody.state?.text ?? '');
+          if (text.includes('timeout')) {
+            return new Response('not found', { status: 404 });
+          }
+          const isStop = text.toLowerCase().includes('stop');
+          const answers: Record<string, unknown> = {
+            addressed: { type: 'noul', noul: 0.99 },
+            intent: { type: 'choice', choice: isStop ? 'action' : 'other', confidence: 0.96 },
+            target: {
+              type: 'choice',
+              choice: isStop ? 'browser_shared_scroll_stop' : 'main_agent',
+              confidence: 0.96,
+            },
+            whole_request: { type: 'noul', noul: isStop ? 0.98 : 0.05 },
+            needs_confirmation: { type: 'noul', noul: 0.01 },
+          };
+          if (reqBody.questions) {
+            for (const [key, q] of Object.entries(reqBody.questions)) {
+              if (key in answers) continue;
+              if (q.type === 'noul') {
+                answers[key] = { type: 'noul', noul: 0.02 };
+              } else if (q.criteria) {
+                const fallback = isStop && 'browser_shared_scroll_stop' in q.criteria
+                  ? 'browser_shared_scroll_stop'
+                  : 'noncommand' in q.criteria
+                    ? 'noncommand'
+                    : 'none' in q.criteria
+                      ? 'none'
+                      : Object.keys(q.criteria)[0]!;
+                answers[key] = { type: 'choice', choice: fallback, confidence: 0.96 };
+              }
+            }
+          }
+          return new Response(JSON.stringify({ answers }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      ),
+    });
+    await app.ready();
+    const connV2 = app.workspaceCommands.connect(owner, () => true, false, leaseV2);
+    app.workspaceCommands.updateSnapshot(owner, connV2.sessionId, {
+      device: { kind: 'desktop' },
+      windows: [{ viewId: tabV2, title: 'DR' }],
+      contextPanelOpen: false,
+      controlContext: {
+        version: 2,
+        revision: 'rev-v2',
+        surface: 'home',
+        targets: [],
+        recent: [],
+      },
+    } as WorkspaceSnapshot, leaseV2);
+    const disconnectV2Browser = app.workspaceCommands.windowsBrowser.connect(owner, connV2.sessionId, (frame) => {
+      if (frame.kind === 'act' && frame.input.action === 'scroll' && frame.input.mode === 'stop') {
+        steerStopFrames += 1;
+        setImmediate(() => app.workspaceCommands.windowsBrowser.receipt(owner, connV2.sessionId, frame.id, frame.tabId, true, {
+          acted: true,
+          action: 'scroll',
+          scrollState: 'stopped',
+        }));
+      }
+      return true;
+    });
+
+    let connV1: ReturnType<typeof app.workspaceCommands.connect> | undefined;
+    try {
+      const waitForM1 = async (label: string, turnPromise: Promise<{ statusCode: number; body: string }>) => {
+        const outcome = await Promise.race([
+          m1Started.then(() => 'started'),
+          turnPromise.then((res) => `early:${res.statusCode}:${res.body}`),
+        ]);
+        expect(outcome, label).toBe('started');
+      };
+
+      // Case A: Blocked v2 M1 (pre-dispatch failure) -> steered M2 remains restricted while steered M3 explicit stop fast path still fires.
+      const v2Origin: WindowsTurnOrigin = { ownerId: owner, clientId: leaseV2, surface: 'browser', tabId: tabV2, grant: grantV2 };
+      app.workspaceCommands.recordWindowsBrowserSnapshot(v2Origin, tabV2, {
+        supportsContinuousScroll: true,
+        snapshotId: 'steer-v2-snap',
+        url: 'https://www.dr.dk/',
+      });
+      app.workspaceCommands.recordWindowsBrowserScrollAct(v2Origin, tabV2, {
+        mode: 'continuous',
+        direction: 'down',
+        scrollState: 'running',
+      });
+      const turnAPromise = app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/901/turns',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        payload: {
+          text: 'M1: timeout explain quantum entanglement',
+          windowsOrigin: { sessionId: connV2.sessionId, surface: 'browser', tabId: tabV2 },
+          sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: tabV2, grant: grantV2 } },
+        },
+      });
+      await waitForM1('caseA', turnAPromise);
+      expect((await app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/901/steer',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        payload: { text: 'M2: actually open my workspace' },
+      })).statusCode).toBe(202);
+      expect((await app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/901/steer',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        payload: { text: 'Stop scrolling' },
+      })).statusCode).toBe(202);
+      expect(steerStopFrames).toBe(1);
+      releaseM1?.();
+      const turnARes = await turnAPromise;
+      expect(turnARes.statusCode).toBe(200);
+      expect(turnARes.body).toContain('Stopped scrolling.');
+      // M1 and M2 ran restricted; M3 stopped via explicit stop fast path without calling PI.
+      expect(piInputs).toHaveLength(2);
+      for (const pass of piInputs) {
+        expect(pass.blocked).toBeTruthy();
+        expect(pass.folioOpenOutcome).toBe('refused');
+        expect(pass.input.windowsSurface).toBeUndefined();
+        expect(pass.input.windowsScreen).toBeUndefined();
+        expect(pass.input.windowsTabShared).toBeUndefined();
+        expect(isWindowsActionsBlockedForMessage(owner, pass.input.messageId)).toBeUndefined();
+      }
+
+      // Case B: Unblocked v2 M1 (non-shared-tab sharedScreenContext skipped classifier) -> unclassified steered M2 & M3 are restricted and cleaned up.
+      piInputs.length = 0;
+      m1Started = new Promise<void>((r) => { m1StartedResolve = r; });
+      m1Gate = new Promise<void>((r) => { releaseM1 = r; });
+      const turnBPromise = app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/902/turns',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        payload: {
+          text: 'M1: describe this shared screen',
+          windowsOrigin: { sessionId: connV2.sessionId, surface: 'browser', tabId: tabV2 },
+          sharedScreenContext: { screenDescription: 'Shared monitor without windowsTab' },
+        },
+      });
+      await waitForM1('caseB', turnBPromise);
+      expect((await app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/902/steer',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        payload: { text: 'M2: open my workspace now' },
+      })).statusCode).toBe(202);
+      expect((await app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/902/steer',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        payload: { text: 'M3: also open settings' },
+      })).statusCode).toBe(202);
+      releaseM1?.();
+      const turnBRes = await turnBPromise;
+      expect(turnBRes.statusCode).toBe(200);
+      expect(piInputs).toHaveLength(3);
+      for (const pass of piInputs.slice(1)) {
+        expect(pass.blocked).toBe('unclassified_steered_followup');
+        expect(pass.folioOpenOutcome).toBe('refused');
+        expect(pass.input.windowsSurface).toBeUndefined();
+        expect(pass.input.windowsScreen).toBeUndefined();
+        expect(pass.input.windowsTabShared).toBeUndefined();
+        expect(isWindowsActionsBlockedForMessage(owner, pass.input.messageId)).toBeUndefined();
+      }
+
+      // Case C: v1 Windows turn keeps ordinary steering behavior unblocked.
+      disconnectV2Browser();
+      connV2.close();
+      connV1 = app.workspaceCommands.connect(owner, () => true, false, leaseV1);
+      app.workspaceCommands.updateSnapshot(owner, connV1.sessionId, {
+        device: { kind: 'desktop' },
+        windows: [],
+        contextPanelOpen: false,
+      } as WorkspaceSnapshot, leaseV1);
+      piInputs.length = 0;
+      m1Started = new Promise<void>((r) => { m1StartedResolve = r; });
+      m1Gate = new Promise<void>((r) => { releaseM1 = r; });
+      const turnCPromise = app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/903/turns',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        payload: {
+          text: 'M1: what time is it',
+          windowsOrigin: { sessionId: connV1.sessionId, surface: 'desktop' },
+        },
+      });
+      await waitForM1('caseC', turnCPromise);
+      expect((await app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/903/steer',
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+        payload: { text: 'M2: open workspace' },
+      })).statusCode).toBe(202);
+      releaseM1?.();
+      expect((await turnCPromise).statusCode).toBe(200);
+      expect(piInputs).toHaveLength(2);
+      expect(piInputs[1]?.blocked).toBeUndefined();
+      expect(piInputs[1]?.folioOpenOutcome).toBe('ok');
+      expect(piInputs[1]?.input.windowsSurface).toBe('desktop');
+    } finally {
+      disconnectV2Browser();
+      connV2.close();
+      connV1?.close();
       await app.close();
     }
   });

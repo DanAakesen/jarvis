@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import type { BrowserActionInput } from './browser-agent.js';
+import { assertWindowsActionsAllowed } from './windows-origin.js';
 
 export type WindowsBrowserRequest =
   | { kind: 'open'; tabId: string; url: string; create: boolean }
@@ -47,8 +48,8 @@ const maxRevokedGrants = 256;
 const maxScrollStates = 64;
 /** Bounded set of continuous-scroll operation IDs already ended by client notification (handles start-receipt race). */
 const maxEndedScrollOps = 64;
-/** Upper bound on assumed active continuous scroll when an older client does not send `scroll-ended`. */
-export const DEFAULT_CONTINUOUS_SCROLL_MAX_MS = 90_000;
+/** Upper bound on assumed active continuous scroll matching the desktop's bounded 24-hour continuous watcher for lost notifications. */
+export const DEFAULT_CONTINUOUS_SCROLL_MAX_MS = 24 * 60 * 60 * 1000;
 
 export const internalBrowserActionUnavailableMessage = 'That action is not available in this internal browser tab.';
 
@@ -185,7 +186,9 @@ export class WindowsBrowserChannel {
     const existing = this.scrollStates.get(key);
     const sameUrl = existing !== undefined && existing.url === snapshot.url;
     const supportsContinuousScroll = snapshot.supportsContinuousScroll === true;
-    const keepContinuous = supportsContinuousScroll && sameUrl && existing.continuousScrollActive;
+    const notExpired = existing?.continuousScrollStartedAtMs === undefined ||
+      this.now() - existing.continuousScrollStartedAtMs < this.continuousScrollMaxMs;
+    const keepContinuous = supportsContinuousScroll && sameUrl && existing.continuousScrollActive && notExpired;
     this.scrollStates.delete(key);
     this.scrollStates.set(key, {
       owner,
@@ -392,6 +395,7 @@ export class WindowsBrowserChannel {
   }
 
   async request(owner: string, session: string, request: WindowsBrowserRequest, signal: AbortSignal, grant?: string): Promise<unknown> {
+    assertWindowsActionsAllowed(owner);
     signal.throwIfAborted();
     if (grant && this.revoked.has(grant)) {
       throw new ToolRefusal('Sharing ended for this tab. Ask Dan to share the tab again.');
