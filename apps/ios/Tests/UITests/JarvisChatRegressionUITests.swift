@@ -412,6 +412,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         let dock = app.descendants(matching: .any)["chat.dock"]
         let transcript = app.scrollViews["chat.transcript"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
+        XCTAssertTrue(transcript.waitForExistence(timeout: 10), "Chat transcript did not appear")
 
         let input = app.textViews["chat.input"]
         focusChatInput(input)
@@ -543,6 +544,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         let dock = app.descendants(matching: .any)["chat.dock"]
         let transcript = app.scrollViews["chat.transcript"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
+        XCTAssertTrue(transcript.waitForExistence(timeout: 10), "Chat transcript did not appear")
 
         let input = app.textViews["chat.input"]
         focusChatInput(input)
@@ -568,6 +570,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         XCTAssertTrue(chatTab.waitForExistence(timeout: 6), "Chat tab did not appear")
         chatTab.tap()
         XCTAssertTrue(dock.waitForExistence(timeout: 8), "Recreated Chat dock did not appear")
+        XCTAssertTrue(transcript.waitForExistence(timeout: 8), "Recreated Chat transcript did not appear")
 
         // Recreated Chat must show pending/reconnecting state and refuse a duplicate Send while pre-ack is in flight.
         XCTAssertTrue(
