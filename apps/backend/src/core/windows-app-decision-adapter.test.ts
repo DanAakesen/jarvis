@@ -5826,5 +5826,360 @@ describe('windows-app-decision-adapter', () => {
       expect(Object.keys(absentTurnBody!.questions).some((k) => k.startsWith(WINDOWS_APP_DECISION_QUESTION_PREFIX))).toBe(false);
       expect(JSON.stringify(absentTurnBody)).not.toContain(secretSelection);
     });
+
+    it('stops ambiguous quoted measurements and clipped tok_47 before lookup, dispatch, save, retry, or PI fallback while keeping exact complete text and valid titles working (d300fa7ef)', async () => {
+      const pad45 = Array.from({ length: 45 }, (_, i) => `p${i + 1}`).join(' ');
+      const pad44 = Array.from({ length: 44 }, (_, i) => `p${i + 1}`).join(' ');
+      const draftSnapshot = (): WorkspaceSnapshot => ({
+        ...makeRichV2Snapshot({ revision: 'rev-d300', includeDraftWindow: true }),
+        windows: [
+          { viewId: 'notes_editor', title: 'Reply draft to Alex', state: 'open', front: true, selection: 'selected_target' },
+        ],
+      });
+      const makeReflexRequest = (harness: ReturnType<typeof createTestHarness>): FastifyRequest =>
+        Object.assign(Object.create(harness.request), {
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          routeOptions: { url: '/chat' },
+          server: Object.assign(Object.create(harness.request.server), {
+            jarvisActivityHub: { publish: vi.fn() },
+            systemHealthDiagnostics: { record: vi.fn() },
+          }),
+        }) as FastifyRequest;
+
+      // 1a. Ambiguous quoted measurement in control (`replace`) stops through runReflexTurn before lookup, dispatch, save, retry, or PI fallback.
+      {
+        const text = 'Replace "10" with 12" private_monitor_secret';
+        const harness = createTestHarness({ snapshot: draftSnapshot() });
+        let decisionCalls = 0;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            decisionCalls += 1;
+            const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(body, {
+                target: choice('windows_command_missing', 0.99),
+                whole_request: noul(0.99),
+                win_app_route: choice('control', 0.99),
+                win_app_control_target: choice('t_1', 0.99),
+                win_app_control_action: choice('replace', 0.99),
+                win_app_text_span: choice('none', 0.99),
+                win_app_match_source: choice('snapshot_selection', 0.99),
+                win_app_explicit_save: noul(0.05),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const action = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(
+            makeReflexRequest(harness),
+            classifier,
+            text,
+            'msg-d300-ambig-ctrl',
+            new AbortController().signal,
+            { source: 'chat', budgetMs: 5_000, turnEnding: true, turnId: 'turn-d300-ambig-ctrl', rawText: text },
+          ),
+        );
+        expect(decisionCalls).toBe(1);
+        expect(action).not.toBeNull();
+        expect(action).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          terminalStatus: 'ambiguous',
+          arguments: expect.objectContaining({ redacted: true, status: 'refused', reason: 'ambiguous_quoted_text' }),
+          result: expect.objectContaining({
+            redacted: true,
+            status: 'refused',
+            reason: 'ambiguous_quoted_text',
+            dispatched: false,
+          }),
+        });
+        expect(harness.toolCalls).toHaveLength(0);
+        expect(harness.injectCalls).toHaveLength(0);
+        expect(harness.sentCommands).toHaveLength(0);
+        const serialized = JSON.stringify(action);
+        expect(serialized).not.toContain('private_monitor_secret');
+        expect(serialized).not.toContain('10"');
+        expect(serialized).not.toContain('12"');
+      }
+
+      // 1b. Ambiguous quoted measurement in note title (`show-data`) stops before /notes lookup, dispatch, retry, or PI fallback.
+      {
+        const text = 'Open note "10" with 12" private_title_secret';
+        const harness = createTestHarness({ snapshot: draftSnapshot() });
+        const result = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest(text),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('show_data', 0.99),
+                win_app_data_topic: choice('note', 0.99),
+                win_app_data_mode: choice('view', 0.99),
+                win_app_note_mode: choice('title_span', 0.99),
+                win_app_note_title_start: choice('tok_2', 0.99),
+                win_app_note_title_end: choice('tok_5', 0.99),
+              }),
+            new AbortController().signal,
+            { text, timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-d300-ambig-note' },
+          ),
+        );
+        expect(result.decisionCalls).toBe(1);
+        expect(result.outcome).toMatchObject({
+          kind: 'error',
+          code: 'ambiguous',
+          reason: 'ambiguous_quoted_text',
+          terminal: true,
+          retryable: false,
+          fallbackToPi: false,
+          dispatchState: 'not_sent',
+          dispatched: false,
+        });
+        expect(harness.injectCalls).toHaveLength(0);
+        expect(harness.toolCalls).toHaveLength(0);
+        expect(harness.sentCommands).toHaveLength(0);
+        if (result.outcome.kind === 'error') {
+          expect(result.outcome.message).not.toContain('private_title_secret');
+          expect(result.outcome.message).not.toContain('10"');
+          expect(result.outcome.message).not.toContain('12"');
+        }
+      }
+
+      // 2a. Clipped tok_47 with trailing punctuation (`append`) stops through runReflexTurn before lookup, dispatch, save, retry, or PI fallback.
+      {
+        const text = `Append ${pad45} status PrivateDone!`;
+        const harness = createTestHarness({ snapshot: draftSnapshot() });
+        let decisionCalls = 0;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            decisionCalls += 1;
+            const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            return new Response(
+              JSON.stringify(makeNativeDecisionResponse(body, {
+                target: choice('windows_command_missing', 0.99),
+                whole_request: noul(0.99),
+                win_app_route: choice('control', 0.99),
+                win_app_control_target: choice('t_1', 0.99),
+                win_app_control_action: choice('append', 0.99),
+                win_app_text_span: choice('token_range', 0.99),
+                win_app_text_start: choice('tok_46', 0.99),
+                win_app_text_end: choice('tok_47', 0.99),
+                win_app_explicit_save: noul(0.05),
+              })),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          },
+        );
+        const action = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(
+            makeReflexRequest(harness),
+            classifier,
+            text,
+            'msg-d300-tok47-punct',
+            new AbortController().signal,
+            { source: 'chat', budgetMs: 5_000, turnEnding: true, turnId: 'turn-d300-tok47-punct', rawText: text },
+          ),
+        );
+        expect(decisionCalls).toBe(1);
+        expect(action).not.toBeNull();
+        expect(action).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          terminalStatus: 'unsupported',
+          arguments: expect.objectContaining({ redacted: true, status: 'refused', reason: 'text_span_exceeds_bound' }),
+          result: expect.objectContaining({
+            redacted: true,
+            status: 'refused',
+            reason: 'text_span_exceeds_bound',
+            dispatched: false,
+          }),
+        });
+        expect(harness.toolCalls).toHaveLength(0);
+        expect(harness.injectCalls).toHaveLength(0);
+        expect(harness.sentCommands).toHaveLength(0);
+        const serialized = JSON.stringify(action);
+        expect(serialized).not.toContain('PrivateDone');
+        expect(serialized).not.toContain('p45');
+      }
+
+      // 2b. Clipped tok_47 with multiline continuation (`show-data` note title) stops before /notes lookup, dispatch, retry, or PI fallback.
+      {
+        const text = `Open ${pad45} line1_a PrivateLine1End\nprivate_line2_secret`;
+        const harness = createTestHarness({ snapshot: draftSnapshot() });
+        const result = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest(text),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('show_data', 0.99),
+                win_app_data_topic: choice('note', 0.99),
+                win_app_data_mode: choice('view', 0.99),
+                win_app_note_mode: choice('title_span', 0.99),
+                win_app_note_title_start: choice('tok_46', 0.99),
+                win_app_note_title_end: choice('tok_47', 0.99),
+              }),
+            new AbortController().signal,
+            { text, timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-d300-tok47-multiline' },
+          ),
+        );
+        expect(result.decisionCalls).toBe(1);
+        expect(result.outcome).toMatchObject({
+          kind: 'error',
+          code: 'unsupported',
+          reason: 'text_span_exceeds_bound',
+          terminal: true,
+          retryable: false,
+          fallbackToPi: false,
+          dispatchState: 'not_sent',
+          dispatched: false,
+        });
+        expect(harness.injectCalls).toHaveLength(0);
+        expect(harness.toolCalls).toHaveLength(0);
+        expect(harness.sentCommands).toHaveLength(0);
+        if (result.outcome.kind === 'error') {
+          expect(result.outcome.message).not.toContain('PrivateLine1End');
+          expect(result.outcome.message).not.toContain('private_line2_secret');
+          expect(result.outcome.message).not.toContain('p45');
+        }
+      }
+
+      // 3a. Exact complete unambiguous quoted measurement in control `append` still dispatches verbatim without saving.
+      {
+        const text = 'Append "Buy 10" monitor" to draft';
+        const harness = createTestHarness({ snapshot: draftSnapshot() });
+        const result = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest(text),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('control', 0.99),
+                win_app_control_target: choice('t_1', 0.99),
+                win_app_control_action: choice('append', 0.99),
+                win_app_text_span: choice('quote_0', 0.99),
+                win_app_explicit_save: noul(0.05),
+              }),
+            new AbortController().signal,
+            { text, timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-d300-valid-quote' },
+          ),
+        );
+        expect(result.outcome.kind).toBe('control_applied');
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(harness.sentCommands[0]).toMatchObject({
+          operation: 'control',
+          ref: 'draft_body',
+          action: 'append',
+          text: 'Buy 10" monitor',
+        });
+      }
+
+      // 3b. Exact complete multiline block (`block_0`) past tok_47 still dispatches verbatim.
+      {
+        const text = `Append ${pad45} hdr\r\nLine one\r\n€50`;
+        const harness = createTestHarness({ snapshot: draftSnapshot() });
+        const result = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest(text),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('control', 0.99),
+                win_app_control_target: choice('t_1', 0.99),
+                win_app_control_action: choice('append', 0.99),
+                win_app_text_span: choice('block_0', 0.99),
+                win_app_explicit_save: noul(0.05),
+              }),
+            new AbortController().signal,
+            { text, timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-d300-valid-block' },
+          ),
+        );
+        expect(result.outcome.kind).toBe('control_applied');
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(harness.sentCommands[0]).toMatchObject({
+          operation: 'control',
+          ref: 'draft_body',
+          action: 'append',
+          text: 'Line one\r\n€50',
+        });
+      }
+
+      // 3c. Valid unambiguous quoted note title with embedded measurement and exact 48-token boundary note title both resolve and dispatch.
+      {
+        const text = 'Open note "10" monitor specs"';
+        const harness = createTestHarness({
+          snapshot: draftSnapshot(),
+          notesSearchResult: {
+            hasMore: false,
+            notes: [
+              { path: 'Personal/monitor-specs.md', title: '10" monitor specs', updatedAt: '2026-04-19T10:00:00.000Z' },
+            ],
+          },
+        });
+        const result = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest(text),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('show_data', 0.99),
+                win_app_data_topic: choice('note', 0.99),
+                win_app_data_mode: choice('view', 0.99),
+                win_app_note_mode: choice('quote_0', 0.99),
+              }),
+            new AbortController().signal,
+            { text, timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-d300-valid-note-quote' },
+          ),
+        );
+        expect(result.outcome.kind).toBe('show_data_applied');
+        expect(harness.injectCalls).toHaveLength(1);
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(harness.sentCommands[0]).toMatchObject({
+          operation: 'show-data',
+          topic: 'note',
+          notePath: 'Personal/monitor-specs.md',
+        });
+      }
+
+      {
+        const text = `Open ${pad44} Q4 Goals?   `;
+        const harness = createTestHarness({
+          snapshot: draftSnapshot(),
+          notesSearchResult: {
+            hasMore: false,
+            notes: [
+              { path: 'Personal/q4-goals.md', title: 'Q4 Goals?', updatedAt: '2026-04-19T10:00:00.000Z' },
+            ],
+          },
+        });
+        const result = await windowsTurn.run(harness.origin, () =>
+          runWindowsAppDecisionTurn(
+            harness.request,
+            makeBaseDecisionRequest(text),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('show_data', 0.99),
+                win_app_data_topic: choice('note', 0.99),
+                win_app_data_mode: choice('view', 0.99),
+                win_app_note_mode: choice('title_span', 0.99),
+                win_app_note_title_start: choice('tok_45', 0.99),
+                win_app_note_title_end: choice('tok_47', 0.99),
+              }),
+            new AbortController().signal,
+            { text, timeZone: OWNER_ZONE, channel: 'chat', turnId: 'turn-d300-valid-exact48-note' },
+          ),
+        );
+        expect(result.outcome.kind).toBe('show_data_applied');
+        expect(harness.injectCalls).toHaveLength(1);
+        expect(harness.sentCommands).toHaveLength(1);
+        expect(harness.sentCommands[0]).toMatchObject({
+          operation: 'show-data',
+          topic: 'note',
+          notePath: 'Personal/q4-goals.md',
+        });
+      }
+    });
   });
 });
