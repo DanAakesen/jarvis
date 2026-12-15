@@ -6334,6 +6334,10 @@ describe('windows-app-decision-adapter', () => {
         'tailsTruncated',
         'tokensTruncated',
         'totalTokens',
+        'hasOpenerAmbiguousInchSpan',
+        'has_opener_ambiguous_inch_span',
+        'nonStraightQuotePairs',
+        'non_straight_quote_pairs',
       ] as const;
       const assertNoInternalOwnerSpanMetadata = (body: ReflexDecisionRequestShape | undefined, label: string): void => {
         expect(body, `${label}:capturedBody`).toBeDefined();
@@ -6865,6 +6869,259 @@ describe('windows-app-decision-adapter', () => {
             operation: 'control',
             ref: 'draft_body',
             action: 'append',
+            text: tc.expectedText,
+          });
+          expect(
+            harness.sentCommands.some((cmd) => cmd.operation === 'control' && cmd.action === 'save'),
+            `${tc.label}:${source}:no-implicit-save`,
+          ).toBe(false);
+        }
+      }
+
+      // 3i. Combined Chat + Voice end-to-end check for planner 90c3acca3:
+      //     (a) multiline block/tail quote crossing and opener-ambiguous incomplete replacements stop terminally
+      //         with zero action, zero Save (even when explicit save is answered yes), zero lookup, and zero PI retry;
+      //     (b) valid measurement sentences keep exact trailing punctuation across Chat and Voice.
+      const quoteCrossingAndIncompleteCases: readonly {
+        readonly label: string;
+        readonly text: string;
+        readonly expectedTerminalStatus: 'ambiguous' | 'unsupported';
+        readonly expectedReason: 'ambiguous_quoted_text' | 'compound_edit_and_save';
+        readonly answers: (body: ReflexDecisionRequestShape) => Record<string, ReturnType<typeof choice> | ReturnType<typeof noul>>;
+      }[] = [
+        {
+          label: 'multiline-block-lf-quote-crossing',
+          text: 'Append \'old "a\nb\' and "new',
+          expectedTerminalStatus: 'ambiguous',
+          expectedReason: 'ambiguous_quoted_text',
+          answers: () => ({
+            target: choice('windows_command_missing', 0.99),
+            whole_request: noul(0.99),
+            win_app_route: choice('control', 0.99),
+            win_app_control_target: choice('t_1', 0.99),
+            win_app_control_action: choice('append', 0.99),
+            win_app_text_span: choice('block_0', 0.99),
+            win_app_explicit_save: noul(0.05),
+          }),
+        },
+        {
+          label: 'multiline-block-lf-quote-crossing-explicit-save',
+          text: 'Append \'old "a\nb\' and "new',
+          expectedTerminalStatus: 'unsupported',
+          expectedReason: 'compound_edit_and_save',
+          answers: () => ({
+            target: choice('windows_command_missing', 0.99),
+            whole_request: noul(0.99),
+            win_app_route: choice('control', 0.99),
+            win_app_control_target: choice('t_1', 0.99),
+            win_app_control_action: choice('append', 0.99),
+            win_app_text_span: choice('block_0', 0.99),
+            win_app_explicit_save: noul(0.99),
+          }),
+        },
+        {
+          label: 'multiline-block-crlf-quote-crossing',
+          text: 'Append \'old "a\r\nb\' and "new',
+          expectedTerminalStatus: 'ambiguous',
+          expectedReason: 'ambiguous_quoted_text',
+          answers: () => ({
+            target: choice('windows_command_missing', 0.99),
+            whole_request: noul(0.99),
+            win_app_route: choice('control', 0.99),
+            win_app_control_target: choice('t_1', 0.99),
+            win_app_control_action: choice('append', 0.99),
+            win_app_text_span: choice('block_0', 0.99),
+            win_app_explicit_save: noul(0.05),
+          }),
+        },
+        {
+          label: 'tail-quote-crossing',
+          text: 'Append 「old: b」 and "new',
+          expectedTerminalStatus: 'ambiguous',
+          expectedReason: 'ambiguous_quoted_text',
+          answers: () => ({
+            target: choice('windows_command_missing', 0.99),
+            whole_request: noul(0.99),
+            win_app_route: choice('control', 0.99),
+            win_app_control_target: choice('t_1', 0.99),
+            win_app_control_action: choice('append', 0.99),
+            win_app_text_span: choice('tail_0', 0.99),
+            win_app_explicit_save: noul(0.05),
+          }),
+        },
+        {
+          label: 'opener-ambiguous-cjk-incomplete-replace',
+          text: 'メモの"10"を"明日の12',
+          expectedTerminalStatus: 'ambiguous',
+          expectedReason: 'ambiguous_quoted_text',
+          answers: (body) => {
+            const tokens =
+              (
+                body.state as {
+                  readonly windows_app?: { readonly owner_spans?: { readonly tokens?: readonly { readonly id: string }[] } };
+                }
+              ).windows_app?.owner_spans?.tokens ?? [];
+            const lastTok = tokens[tokens.length - 1]?.id ?? 'tok_0';
+            return {
+              target: choice('windows_command_missing', 0.99),
+              whole_request: noul(0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_target: choice('t_1', 0.99),
+              win_app_control_action: choice('replace', 0.99),
+              win_app_match_source: choice('quote_0', 0.99),
+              win_app_text_span: choice('token_range', 0.99),
+              win_app_text_start: choice(lastTok, 0.99),
+              win_app_text_end: choice(lastTok, 0.99),
+              win_app_explicit_save: noul(0.05),
+            };
+          },
+        },
+      ];
+      for (const tc of quoteCrossingAndIncompleteCases) {
+        for (const source of reflexChannels) {
+          const harness = createTestHarness({ snapshot: draftSnapshot() });
+          let decisionCalls = 0;
+          let capturedBody: ReflexDecisionRequestShape | undefined;
+          const classifier = createJevReflexClassifier(
+            async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+            async (_url, init) => {
+              decisionCalls += 1;
+              const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+              capturedBody = body;
+              return new Response(
+                JSON.stringify(makeNativeDecisionResponse(body, tc.answers(body))),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            },
+          );
+          const action = await windowsTurn.run(harness.origin, () =>
+            runReflexTurn(
+              makeReflexRequest(harness, source),
+              classifier,
+              tc.text,
+              `msg-90c3acca3-${tc.label}-${source}`,
+              new AbortController().signal,
+              {
+                source,
+                budgetMs: 5_000,
+                turnEnding: true,
+                turnId: `turn-90c3acca3-${tc.label}-${source}`,
+                rawText: tc.text,
+              },
+            ),
+          );
+          expect(decisionCalls, `${tc.label}:${source}`).toBe(1);
+          assertNoInternalOwnerSpanMetadata(capturedBody, `${tc.label}:${source}`);
+          expect(action, `${tc.label}:${source}`).toMatchObject({
+            tool: 'windows_command',
+            outcome: 'refused',
+            terminalStatus: tc.expectedTerminalStatus,
+            arguments: expect.objectContaining({ redacted: true, status: 'refused', reason: tc.expectedReason }),
+          });
+          expect(harness.toolCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.injectCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.sentCommands, `${tc.label}:${source}`).toHaveLength(0);
+        }
+      }
+
+      const measurementSentenceCases: readonly {
+        readonly label: string;
+        readonly text: string;
+        readonly action: 'append' | 'replace';
+        readonly expectedText: string;
+        readonly expectedMatch?: string;
+      }[] = [
+        {
+          label: 'measurement-sentence-period',
+          text: 'Append "The screen is 27" wide."',
+          action: 'append',
+          expectedText: 'The screen is 27" wide.',
+        },
+        {
+          label: 'measurement-sentence-question',
+          text: 'Append "Need 27" screen?"',
+          action: 'append',
+          expectedText: 'Need 27" screen?',
+        },
+        {
+          label: 'measurement-sentence-replace-periods',
+          text: 'Replace "Old 10" screen." with "New 27" screen."',
+          action: 'replace',
+          expectedMatch: 'Old 10" screen.',
+          expectedText: 'New 27" screen.',
+        },
+      ];
+      for (const tc of measurementSentenceCases) {
+        for (const source of reflexChannels) {
+          const harness = createTestHarness({ snapshot: draftSnapshot() });
+          let decisionCalls = 0;
+          let capturedBody: ReflexDecisionRequestShape | undefined;
+          const classifier = createJevReflexClassifier(
+            async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+            async (_url, init) => {
+              decisionCalls += 1;
+              const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+              capturedBody = body;
+              return new Response(
+                JSON.stringify(
+                  makeNativeDecisionResponse(
+                    body,
+                    tc.action === 'append'
+                      ? {
+                          target: choice('windows_command_missing', 0.99),
+                          whole_request: noul(0.99),
+                          win_app_route: choice('control', 0.99),
+                          win_app_control_target: choice('t_1', 0.99),
+                          win_app_control_action: choice('append', 0.99),
+                          win_app_text_span: choice('quote_0', 0.99),
+                          win_app_explicit_save: noul(0.05),
+                        }
+                      : {
+                          target: choice('windows_command_missing', 0.99),
+                          whole_request: noul(0.99),
+                          win_app_route: choice('control', 0.99),
+                          win_app_control_target: choice('t_1', 0.99),
+                          win_app_control_action: choice('replace', 0.99),
+                          win_app_match_source: choice('quote_0', 0.99),
+                          win_app_text_span: choice('quote_1', 0.99),
+                          win_app_explicit_save: noul(0.05),
+                        },
+                  ),
+                ),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            },
+          );
+          const action = await windowsTurn.run(harness.origin, () =>
+            runReflexTurn(
+              makeReflexRequest(harness, source),
+              classifier,
+              tc.text,
+              `msg-90c3acca3-${tc.label}-${source}`,
+              new AbortController().signal,
+              {
+                source,
+                budgetMs: 5_000,
+                turnEnding: true,
+                turnId: `turn-90c3acca3-${tc.label}-${source}`,
+                rawText: tc.text,
+              },
+            ),
+          );
+          expect(decisionCalls, `${tc.label}:${source}`).toBe(1);
+          assertNoInternalOwnerSpanMetadata(capturedBody, `${tc.label}:${source}`);
+          expect(action, `${tc.label}:${source}`).toMatchObject({
+            tool: 'workspace_command',
+            outcome: 'ok',
+          });
+          expect(harness.toolCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.injectCalls, `${tc.label}:${source}`).toHaveLength(0);
+          expect(harness.sentCommands, `${tc.label}:${source}`).toHaveLength(1);
+          expect(harness.sentCommands[0], `${tc.label}:${source}`).toMatchObject({
+            operation: 'control',
+            ref: 'draft_body',
+            action: tc.action,
+            ...(tc.expectedMatch !== undefined ? { match: tc.expectedMatch } : {}),
             text: tc.expectedText,
           });
           expect(
