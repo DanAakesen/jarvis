@@ -96,6 +96,10 @@ export class DesktopPcChannel {
   get connected(): boolean { return this.host?.status !== undefined; }
   get controlPaused(): boolean { return this.host?.status?.controlPaused === true; }
 
+  hasPendingForSession(session: string): boolean {
+    return this.host?.session === session && this.pending.size > 0;
+  }
+
   serves(command: string): boolean {
     return this.host?.status?.capabilities.some((group) => (pcCapabilityGroups[group] as readonly string[]).includes(command)) === true;
   }

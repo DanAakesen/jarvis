@@ -1949,9 +1949,26 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
     });
   }
 
+  const selectionGuard =
+    decoded.kind === 'control' &&
+    decoded.command.action === 'replace' &&
+    didReplaceUseSnapshotSelection(decoded) &&
+    typeof decoded.command.match === 'string' &&
+    decoded.command.match.length > 0
+      ? {
+          expectedSelection: decoded.command.match,
+          ...(typeof decoded.selectionWindowViewId === 'string' && decoded.selectionWindowViewId.length > 0
+            ? { expectedSelectionViewId: decoded.selectionWindowViewId }
+            : prepared.binding.snapshotSelection?.viewId
+              ? { expectedSelectionViewId: prepared.binding.snapshotSelection.viewId }
+              : {}),
+        }
+      : undefined;
+
   // Re-read the EXACT originating bound SSE session's live v2 snapshot with active-turn enforcement before any data lookup or dispatch.
   const liveSnapshot = broker.readBoundWindowsControlV2Snapshot(prepared.binding, {
     ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
+    ...(selectionGuard ? { selectionGuard } : {}),
     requireActiveTurn: true,
   });
   if (!liveSnapshot.ok) {

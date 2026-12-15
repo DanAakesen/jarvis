@@ -30,6 +30,7 @@ import {
   bindWindowsControlV2FromConnections,
   buildValidatedWindowsControlV2Command,
   buildValidatedWindowsShowDataV2Command,
+  DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS,
   isWorkspaceV2OnlyCommand,
   precheckWindowsShowDataV2Request,
   readBoundWindowsControlV2ContextFromConnections,
@@ -48,6 +49,11 @@ import {
   type WindowsV2Result,
   type WindowsV2WireCommand,
 } from './workspace-control-v2.js';
+
+/** Proactive idle refresh threshold for live Windows SSE snapshots (5 min ahead of the 30-min default expiry). */
+export const WINDOWS_V2_PROACTIVE_SNAPSHOT_REFRESH_MS = 25 * 60_000;
+/** Minimum interval between server-initiated stale-snapshot SSE reconnects per Windows client. */
+export const WINDOWS_V2_STALE_RECONNECT_COOLDOWN_MS = 60_000;
 
 /** Structured delivery state for version 2 Windows broker dispatch outcomes (never inferred from prose). */
 export type WindowsV2DispatchState = 'not_sent' | 'sent_refused' | 'uncertain';
@@ -146,6 +152,8 @@ interface WorkspaceConnection {
   readonly send: WorkspaceEventSender;
   readonly browser: boolean;
   readonly windowsClientId?: string;
+  readonly onStaleReconnect?: () => void;
+  reconnectRequested?: boolean;
   snapshot?: WorkspaceSnapshot;
   snapshotAt?: number;
   snapshotUpdatedAtMs?: number;
@@ -288,6 +296,8 @@ export class WorkspaceCommandBroker {
   private readonly records = new Map<string, Map<string, CommandRecord>>();
   /** One-shot consumers. Command replay records must never retain the owner's coordinates or address. */
   private readonly locationReplies = new Map<string, (receipt: CurrentLocationReceipt) => void>();
+  /** Bounded cooldown timestamps for server-initiated stale-snapshot reconnects, keyed by `${ownerId}\0${clientId}`. */
+  private readonly staleReconnectAtByClient = new Map<string, number>();
   private snapshotClock = 0;
   readonly windowsBrowser = new WindowsBrowserChannel();
   /** The desktop app as the PC: apps, Chrome, clipboard, media and other windows. */
@@ -458,15 +468,134 @@ export class WorkspaceCommandBroker {
     return undefined;
   }
 
-  connect(ownerId: string, send: WorkspaceEventSender, browser = false, windowsClientId?: string): { sessionId: string; close: () => void } {
+  connect(
+    ownerId: string,
+    send: WorkspaceEventSender,
+    browser = false,
+    windowsClientId?: string,
+    onStaleReconnect?: () => void,
+  ): { sessionId: string; close: () => void } {
     const sessionId = randomUUID();
     let ownerConnections = this.connections.get(ownerId);
     if (!ownerConnections) {
       ownerConnections = new Map();
       this.connections.set(ownerId, ownerConnections);
     }
-    ownerConnections.set(sessionId, { sessionId, send, browser, ...(windowsClientId ? { windowsClientId } : {}) });
+    ownerConnections.set(sessionId, {
+      sessionId,
+      send,
+      browser,
+      ...(windowsClientId ? { windowsClientId } : {}),
+      ...(onStaleReconnect && !browser && windowsClientId ? { onStaleReconnect } : {}),
+    });
     return { sessionId, close: () => this.disconnect(ownerId, sessionId) };
+  }
+
+  private hasPendingWorkForSession(ownerId: string, sessionId: string): boolean {
+    const ownerRecords = this.records.get(ownerId);
+    if (ownerRecords) {
+      for (const record of ownerRecords.values()) {
+        if (record.state === 'pending' && record.sessionIds.has(sessionId)) return true;
+      }
+    }
+    return (
+      this.windowsBrowser.hasPendingForSession(sessionId) ||
+      this.desktopPc.hasPendingForSession(sessionId)
+    );
+  }
+
+  /**
+   * Bounded idle recovery for a live native Windows SSE session whose snapshot has gone stale
+   * (for example after Windows standby paused the client's 30-minute reconnect timer, or under a
+   * shorter freshness bound). Closes only that idle Windows SSE stream so the installed client
+   * (`workspace-feed.mjs`) reconnects via the existing protocol, receives a new `sessionId`, and
+   * publishes a fresh snapshot without user UI mutations, replay, or silent substitution.
+   */
+  tryRecoverStaleWindowsSession(
+    ownerId: string,
+    sessionId: string,
+    maxSnapshotAgeMs: number = WINDOWS_V2_PROACTIVE_SNAPSHOT_REFRESH_MS,
+  ): boolean {
+    const connection = this.connections.get(ownerId)?.get(sessionId);
+    if (
+      !connection ||
+      connection.browser ||
+      !connection.windowsClientId ||
+      !connection.onStaleReconnect ||
+      connection.reconnectRequested
+    ) {
+      return false;
+    }
+    if (typeof connection.snapshotUpdatedAtMs !== 'number' || !Number.isFinite(connection.snapshotUpdatedAtMs)) {
+      return false;
+    }
+    const nowMs = this.now();
+    const effectiveMaxAgeMs =
+      typeof maxSnapshotAgeMs === 'number' && Number.isFinite(maxSnapshotAgeMs) && maxSnapshotAgeMs > 0
+        ? maxSnapshotAgeMs
+        : WINDOWS_V2_PROACTIVE_SNAPSHOT_REFRESH_MS;
+    if (nowMs - connection.snapshotUpdatedAtMs < effectiveMaxAgeMs) {
+      return false;
+    }
+    if (this.hasPendingWorkForSession(ownerId, sessionId)) {
+      return false;
+    }
+    const cooldownKey = `${ownerId}\0${connection.windowsClientId}`;
+    const lastReconnectAt = this.staleReconnectAtByClient.get(cooldownKey);
+    if (lastReconnectAt !== undefined && nowMs - lastReconnectAt < WINDOWS_V2_STALE_RECONNECT_COOLDOWN_MS) {
+      return false;
+    }
+    if (this.staleReconnectAtByClient.size >= 256) {
+      for (const [key, at] of this.staleReconnectAtByClient) {
+        if (nowMs - at >= WINDOWS_V2_STALE_RECONNECT_COOLDOWN_MS) {
+          this.staleReconnectAtByClient.delete(key);
+        }
+      }
+      if (this.staleReconnectAtByClient.size >= 256) {
+        const oldest = this.staleReconnectAtByClient.keys().next().value;
+        if (oldest !== undefined) this.staleReconnectAtByClient.delete(oldest);
+      }
+    }
+    this.staleReconnectAtByClient.set(cooldownKey, nowMs);
+    connection.reconnectRequested = true;
+    connection.onStaleReconnect();
+    return true;
+  }
+
+  private maybeRecoverStaleOrigin(
+    origin: WindowsTurnOrigin | undefined,
+    maxSnapshotAgeMs: number | undefined,
+  ): void {
+    if (!origin) return;
+    const ownerConnections = this.connections.get(origin.ownerId);
+    if (!ownerConnections) return;
+    const matches: WorkspaceConnection[] = [];
+    for (const connection of ownerConnections.values()) {
+      if (connection.windowsClientId === origin.clientId && !connection.browser) {
+        matches.push(connection);
+      }
+    }
+    if (matches.length !== 1) return;
+    this.tryRecoverStaleWindowsSession(
+      origin.ownerId,
+      matches[0]!.sessionId,
+      maxSnapshotAgeMs ?? DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS,
+    );
+  }
+
+  private maybeRecoverStaleBinding(
+    binding: WindowsControlV2Binding,
+    maxSnapshotAgeMs: number | undefined,
+  ): void {
+    const boundAge =
+      typeof binding.maxSnapshotAgeMs === 'number' && Number.isFinite(binding.maxSnapshotAgeMs) && binding.maxSnapshotAgeMs > 0
+        ? binding.maxSnapshotAgeMs
+        : DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS;
+    const callerAge =
+      typeof maxSnapshotAgeMs === 'number' && Number.isFinite(maxSnapshotAgeMs) && maxSnapshotAgeMs > 0
+        ? maxSnapshotAgeMs
+        : DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS;
+    this.tryRecoverStaleWindowsSession(binding.ownerId, binding.sessionId, Math.min(boundAge, callerAge));
   }
 
   async execute(
@@ -783,7 +912,11 @@ export class WorkspaceCommandBroker {
     const turnCheck = this.checkActiveWindowsTurnForOrigin(origin, options?.requireActiveTurn);
     if (!turnCheck.ok) return turnCheck;
     const ownerConnections = origin ? this.connections.get(origin.ownerId)?.values() ?? [] : [];
-    return bindWindowsControlV2FromConnections(ownerConnections, origin, this.now(), options);
+    const result = bindWindowsControlV2FromConnections(ownerConnections, origin, this.now(), options);
+    if (!result.ok && result.code === 'stale_snapshot') {
+      this.maybeRecoverStaleOrigin(origin, options?.maxSnapshotAgeMs);
+    }
+    return result;
   }
 
   /**
@@ -797,7 +930,11 @@ export class WorkspaceCommandBroker {
     const turnCheck = this.checkActiveWindowsTurnForBinding(binding, options?.requireActiveTurn);
     if (!turnCheck.ok) return turnCheck;
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
-    return readBoundWindowsControlV2ContextFromConnections(ownerConnections, binding, this.now(), options);
+    const result = readBoundWindowsControlV2ContextFromConnections(ownerConnections, binding, this.now(), options);
+    if (!result.ok && result.code === 'stale_snapshot') {
+      this.maybeRecoverStaleBinding(binding, options?.maxSnapshotAgeMs);
+    }
+    return result;
   }
 
   /**
@@ -811,7 +948,11 @@ export class WorkspaceCommandBroker {
     const turnCheck = this.checkActiveWindowsTurnForBinding(binding, options?.requireActiveTurn);
     if (!turnCheck.ok) return turnCheck;
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
-    return readBoundWindowsControlV2SnapshotFromConnections(ownerConnections, binding, this.now(), options);
+    const result = readBoundWindowsControlV2SnapshotFromConnections(ownerConnections, binding, this.now(), options);
+    if (!result.ok && result.code === 'stale_snapshot') {
+      this.maybeRecoverStaleBinding(binding, options?.maxSnapshotAgeMs);
+    }
+    return result;
   }
 
   /** Validates a server-resolved version 2 `control` request against the live bound Windows connection without dispatching. */
@@ -824,6 +965,9 @@ export class WorkspaceCommandBroker {
     if (!turnCheck.ok) return turnCheck;
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     const built = buildValidatedWindowsControlV2Command(ownerConnections, binding, request, this.now(), options);
+    if (!built.ok && built.code === 'stale_snapshot') {
+      this.maybeRecoverStaleBinding(binding, options?.maxSnapshotAgeMs);
+    }
     return built.ok ? { ok: true, value: undefined } : built;
   }
 
@@ -840,6 +984,9 @@ export class WorkspaceCommandBroker {
     if (!turnCheck.ok) return turnCheck;
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     const checked = precheckWindowsShowDataV2Request(ownerConnections, binding, request, this.now(), options);
+    if (!checked.ok && checked.code === 'stale_snapshot') {
+      this.maybeRecoverStaleBinding(binding, options?.maxSnapshotAgeMs);
+    }
     return checked.ok ? { ok: true, value: undefined } : checked;
   }
 
@@ -853,6 +1000,9 @@ export class WorkspaceCommandBroker {
     if (!turnCheck.ok) return turnCheck;
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     const built = buildValidatedWindowsShowDataV2Command(ownerConnections, binding, request, this.now(), options);
+    if (!built.ok && built.code === 'stale_snapshot') {
+      this.maybeRecoverStaleBinding(binding, options?.maxSnapshotAgeMs);
+    }
     return built.ok ? { ok: true, value: undefined } : built;
   }
 
@@ -870,7 +1020,10 @@ export class WorkspaceCommandBroker {
     this.assertActiveWindowsTurnMatches(binding);
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     const built = buildValidatedWindowsControlV2Command(ownerConnections, binding, request, this.now(), options);
-    if (!built.ok) throw new WindowsV2Refusal(built.code, built.reason);
+    if (!built.ok) {
+      if (built.code === 'stale_snapshot') this.maybeRecoverStaleBinding(binding, options?.maxSnapshotAgeMs);
+      throw new WindowsV2Refusal(built.code, built.reason);
+    }
     const { command } = built.value;
     await this.dispatchWindowsV2(binding, command, signal);
     return {
@@ -900,7 +1053,10 @@ export class WorkspaceCommandBroker {
     this.assertActiveWindowsTurnMatches(binding);
     const ownerConnections = this.connections.get(binding.ownerId)?.values() ?? [];
     const built = buildValidatedWindowsShowDataV2Command(ownerConnections, binding, request, this.now(), options);
-    if (!built.ok) throw new WindowsV2Refusal(built.code, built.reason);
+    if (!built.ok) {
+      if (built.code === 'stale_snapshot') this.maybeRecoverStaleBinding(binding, options?.maxSnapshotAgeMs);
+      throw new WindowsV2Refusal(built.code, built.reason);
+    }
     const { command } = built.value;
     await this.dispatchWindowsV2(binding, command, signal);
     return {

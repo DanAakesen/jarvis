@@ -11,7 +11,15 @@ import {
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
-import { WindowsV2ClientRefusal, WindowsV2DispatchError, WindowsV2Refusal, WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
+import {
+  WINDOWS_V2_PROACTIVE_SNAPSHOT_REFRESH_MS,
+  WINDOWS_V2_STALE_RECONNECT_COOLDOWN_MS,
+  WindowsV2ClientRefusal,
+  WindowsV2DispatchError,
+  WindowsV2Refusal,
+  WorkspaceCommandBroker,
+  workspaceCommandTool,
+} from './workspace-commands.js';
 import {
   createTrustedCalendarAvailability,
   createTrustedWindowsNotePath,
@@ -21,6 +29,7 @@ import {
   verifyCalendarAvailabilityForPeriod,
   type WindowsControlV2Request,
   type WindowsShowDataV2Request,
+  type WorkspaceControlContextV2,
 } from './workspace-control-v2.js';
 
 const owner = 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef';
@@ -72,7 +81,6 @@ function v1Snapshot(): WorkspaceSnapshot {
     contextPanelOpen: false,
     device: { kind: 'desktop' },
     controlContext: {
-      version: 1,
       revision: 'rev-v1',
       surface: 'today',
       targets: [{ ref: 'nav-cal', label: 'Calendar', actions: ['open', 'select'] }],
@@ -304,10 +312,15 @@ describe('Windows control v2 broker (#2563)', () => {
     )).toMatchObject({ ok: false, code: 'stale_snapshot' });
 
     // 4. Same-revision drift across surface, target ref, label, actions, checked state, showData capabilities,
-    //    selection state, and visible window identity is rejected before/after async reads.
+    //    view, and active focus is rejected before/after async reads, while unrelated background browser title
+    //    refreshes and unrelated selection changes do not falsely reject non-selection operations.
     const snapWithWindow = (overrides?: Partial<WorkspaceSnapshot>, contextOverrides?: Partial<WorkspaceControlContextV2>): WorkspaceSnapshot => ({
-      windows: [{ viewId: 'win-1', title: 'Morning Draft', kind: 'note', front: true, selection: 'hello' }],
+      windows: [
+        { viewId: 'win-1', title: 'Morning Draft', front: true, selection: 'hello' },
+        { viewId: 'web-11111111-2222-4333-8444-555555555555', title: 'Background News', front: false },
+      ],
       contextPanelOpen: false,
+      view: { page: 'home', focusedViewId: 'win-1' },
       device: { kind: 'desktop' },
       controlContext: v2ControlContext(contextOverrides),
       ...overrides,
@@ -317,9 +330,39 @@ describe('Windows control v2 broker (#2563)', () => {
     expect(driftBound.ok).toBe(true);
     if (!driftBound.ok) return;
 
-    // Identical refresh still passes.
+    // Identical refresh, background browser title refresh, and unrelated selection changes still pass for non-selection operations.
     broker.updateSnapshot(owner, conn.sessionId, snapWithWindow(), clientId);
     expect(broker.readBoundWindowsControlV2Context(driftBound.value).ok).toBe(true);
+
+    const unrelatedSameRevisionRefreshes: Array<{ name: string; snapshot: WorkspaceSnapshot }> = [
+      {
+        name: 'background browser title refresh',
+        snapshot: snapWithWindow({
+          windows: [
+            { viewId: 'win-1', title: 'Morning Draft', front: true, selection: 'hello' },
+            { viewId: 'web-11111111-2222-4333-8444-555555555555', title: '(3) Breaking News', front: false },
+          ],
+        }),
+      },
+      {
+        name: 'unrelated selection change',
+        snapshot: snapWithWindow({
+          windows: [
+            { viewId: 'win-1', title: 'Morning Draft', front: true, selection: 'changed selection' },
+            { viewId: 'web-11111111-2222-4333-8444-555555555555', title: 'Background News', front: false },
+          ],
+        }),
+      },
+    ];
+    for (const refresh of unrelatedSameRevisionRefreshes) {
+      broker.updateSnapshot(owner, conn.sessionId, refresh.snapshot, clientId);
+      expect(broker.readBoundWindowsControlV2Context(driftBound.value), refresh.name).toMatchObject({ ok: true });
+      expect(broker.readBoundWindowsControlV2Snapshot(driftBound.value), refresh.name).toMatchObject({ ok: true });
+      expect(broker.validateWindowsControlV2(driftBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }), refresh.name).toMatchObject({ ok: true });
+      expect(broker.validateWindowsControlV2(driftBound.value, { revision: 'rev-1', ref: 'draft-1', action: 'append', text: 'extra' }), refresh.name).toMatchObject({ ok: true });
+      expect(broker.validateWindowsControlV2(driftBound.value, { revision: 'rev-1', ref: 'draft-1', action: 'save' }), refresh.name).toMatchObject({ ok: true });
+      expect(broker.validateWindowsShowDataV2(driftBound.value, { topic: 'steps', period: 'today' }), refresh.name).toMatchObject({ ok: true });
+    }
 
     const sameRevisionDrifts: Array<{ name: string; snapshot: WorkspaceSnapshot; code: string }> = [
       { name: 'surface', snapshot: snapWithWindow(undefined, { surface: 'notes' }), code: 'stale_revision' },
@@ -359,23 +402,46 @@ describe('Windows control v2 broker (#2563)', () => {
         code: 'stale_revision',
       },
       {
-        name: 'selection',
+        name: 'view drift',
         snapshot: snapWithWindow({
-          windows: [{ viewId: 'win-1', title: 'Morning Draft', kind: 'note', front: true, selection: 'changed' }],
+          view: { page: 'notes', focusedViewId: 'win-1' },
         }),
-        code: 'stale_selection',
+        code: 'stale_revision',
       },
       {
-        name: 'window target identity',
+        name: 'contextPanelOpen drift',
         snapshot: snapWithWindow({
-          windows: [{ viewId: 'win-2', title: 'Different Draft', kind: 'note', front: true, selection: 'hello' }],
+          contextPanelOpen: true,
         }),
-        code: 'stale_selection',
+        code: 'stale_revision',
       },
       {
-        name: 'window title identity',
+        name: 'front window focus switch',
         snapshot: snapWithWindow({
-          windows: [{ viewId: 'win-1', title: 'Renamed Draft', kind: 'note', front: true, selection: 'hello' }],
+          windows: [
+            { viewId: 'win-1', title: 'Morning Draft', front: false, selection: 'hello' },
+            { viewId: 'web-11111111-2222-4333-8444-555555555555', title: 'Background News', front: true },
+          ],
+        }),
+        code: 'stale_revision',
+      },
+      {
+        name: 'second front window ambiguity',
+        snapshot: snapWithWindow({
+          windows: [
+            { viewId: 'win-1', title: 'Morning Draft', front: true, selection: 'hello' },
+            { viewId: 'web-11111111-2222-4333-8444-555555555555', title: 'Background News', front: true },
+          ],
+        }),
+        code: 'stale_revision',
+      },
+      {
+        name: 'front window minimised',
+        snapshot: snapWithWindow({
+          windows: [
+            { viewId: 'win-1', title: 'Morning Draft', state: 'minimised', front: true, selection: 'hello' },
+            { viewId: 'web-11111111-2222-4333-8444-555555555555', title: 'Background News', front: false },
+          ],
         }),
         code: 'stale_revision',
       },
@@ -482,7 +548,6 @@ describe('Windows control v2 broker (#2563)', () => {
       windows: [{
         viewId,
         title: 'Morning note draft',
-        kind: 'note',
         front: true,
         ...(selection !== undefined ? { selection } : {}),
       }],
@@ -509,11 +574,19 @@ describe('Windows control v2 broker (#2563)', () => {
       new AbortController().signal,
     )).rejects.toMatchObject({ name: 'WindowsV2Refusal', v2Code: 'missing_origin' });
 
-    // Mismatched owner, clientId, or surface (including across async boundaries) -> fails closed with origin_disconnected.
-    const wrongOwnerOrigin: WindowsTurnOrigin = { ownerId: 'other-owner', clientId, surface: 'chat' };
-    const wrongClientOrigin: WindowsTurnOrigin = { ownerId: owner, clientId: randomUUID(), surface: 'chat' };
-    const widgetOrigin: WindowsTurnOrigin = { ownerId: owner, clientId, surface: 'widget' };
-    for (const badOrigin of [wrongOwnerOrigin, wrongClientOrigin, widgetOrigin]) {
+    // Valid desktop origin succeeds while single-field mismatches for owner, clientId, or surface each fail closed with origin_disconnected.
+    const validDesktopOrigin: WindowsTurnOrigin = { ownerId: owner, clientId, surface: 'desktop' };
+    const wrongOwnerOrigin: WindowsTurnOrigin = { ownerId: 'other-owner', clientId, surface: 'desktop' };
+    const wrongClientOrigin: WindowsTurnOrigin = { ownerId: owner, clientId: randomUUID(), surface: 'desktop' };
+    const wrongWidgetSurfaceOrigin: WindowsTurnOrigin = { ownerId: owner, clientId, surface: 'widget' };
+    const wrongBrowserSurfaceOrigin: WindowsTurnOrigin = { ownerId: owner, clientId, surface: 'browser' };
+
+    for (const badOrigin of [
+      wrongOwnerOrigin,
+      wrongClientOrigin,
+      wrongWidgetSurfaceOrigin,
+      wrongBrowserSurfaceOrigin,
+    ]) {
       await expect(windowsTurn.run(badOrigin, async () => {
         await Promise.resolve();
         return broker.dispatchWindowsControlV2(
@@ -531,6 +604,20 @@ describe('Windows control v2 broker (#2563)', () => {
         );
       })).rejects.toMatchObject({ name: 'WindowsV2Refusal', v2Code: 'origin_disconnected' });
     }
+    expect(sent).toHaveLength(0);
+
+    // Valid desktop origin dispatches cleanly once.
+    const okDesktopDispatch = windowsTurn.run(validDesktopOrigin, () =>
+      broker.dispatchWindowsControlV2(
+        bound.value,
+        { revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
+        new AbortController().signal,
+      ),
+    );
+    expect(sent).toHaveLength(1);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    await expect(okDesktopDispatch).resolves.toMatchObject({ applied: true, action: 'activate' });
+    sent.length = 0;
     // Dropping out of windowsTurn across an async boundary before dispatch also fails closed.
     const asyncBound = await windowsTurn.run(origin, async () => {
       await Promise.resolve();
@@ -1437,7 +1524,8 @@ describe('Windows control v2 broker (#2563)', () => {
       const timeoutSent: Array<{ commandId?: string }> = [];
       const timeoutConn = timeoutBroker.connect(owner, (event, data) => {
         if (event === 'workspace-command' && 'command' in data) {
-          timeoutSent.push({ commandId: (data.command as { commandId?: string }).commandId });
+          const cmdId = (data.command as { commandId?: string }).commandId;
+          timeoutSent.push(cmdId !== undefined ? { commandId: cmdId } : {});
         }
         return true;
       }, false, clientId);
@@ -1565,7 +1653,14 @@ describe('Windows control v2 broker (#2563)', () => {
       windows: [],
       contextPanelOpen: false,
       device: { kind: 'desktop' },
-      controlContext: { version: 2, revision: 'empty-1', surface: 'home', targets: [], recent: [], showData: sampleV2.showData },
+      controlContext: {
+        version: 2,
+        revision: 'empty-1',
+        surface: 'home',
+        targets: [],
+        recent: [],
+        ...(sampleV2.showData ? { showData: sampleV2.showData } : {}),
+      },
     }, v2ClientId)).toBe(true);
     const emptyBound = v2Broker.bindWindowsControlV2(v2Origin);
     expect(emptyBound.ok).toBe(true);
@@ -1627,5 +1722,318 @@ describe('Windows control v2 broker (#2563)', () => {
     expect(isWorkspaceModelCommand({ commandId: 'm-v2-act', operation: 'control', revision: 'rev-df73', ref: 't1', action: 'enable' })).toBe(false);
     expect(isWorkspaceModelCommand({ commandId: 'm-v2-app', operation: 'control', revision: 'rev-df73', ref: 'n1', action: 'append', text: 'x' })).toBe(false);
     expect(isWorkspaceModelCommand({ commandId: 'm-v2-sd', operation: 'show-data', topic: 'steps', period: 'today' })).toBe(false);
+  });
+
+  it('allows unrelated same-revision background browser title and selection refreshes during async lookup to dispatch once while relevant drift dispatches zero', async () => {
+    const { broker, clientId, origin, conn, sent } = createHarness();
+    const baseSnapshot = (overrides?: Partial<WorkspaceSnapshot>, ctxOverrides?: Partial<WorkspaceControlContextV2>): WorkspaceSnapshot => ({
+      windows: [
+        { viewId: 'draft-win', title: 'Morning Draft', front: true, selection: 'initial phrase' },
+        { viewId: 'web-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', title: 'Live Ticker 100', front: false },
+      ],
+      contextPanelOpen: false,
+      view: { page: 'home', focusedViewId: 'draft-win' },
+      device: { kind: 'desktop' },
+      controlContext: v2ControlContext(ctxOverrides),
+      ...overrides,
+    });
+
+    broker.updateSnapshot(owner, conn.sessionId, baseSnapshot(), clientId);
+
+    // 1. Async show-data lookup: background browser tab title + unrelated selection refresh mid-lookup -> dispatches ONCE.
+    const showDataBound = broker.bindWindowsControlV2(origin);
+    expect(showDataBound.ok).toBe(true);
+    if (!showDataBound.ok) return;
+
+    const showDataPromise = windowsTurn.run(origin, async () => {
+      expect(broker.precheckWindowsShowDataV2(showDataBound.value, { topic: 'steps', period: 'today' }).ok).toBe(true);
+      await Promise.resolve();
+      broker.updateSnapshot(owner, conn.sessionId, baseSnapshot({
+        windows: [
+          { viewId: 'draft-win', title: 'Morning Draft', front: true, selection: 'unrelated selection' },
+          { viewId: 'web-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', title: 'Live Ticker 101', front: false },
+        ],
+      }), clientId);
+      return broker.dispatchWindowsShowDataV2(showDataBound.value, { topic: 'steps', period: 'today' }, new AbortController().signal);
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent).toHaveLength(1);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    await expect(showDataPromise).resolves.toMatchObject({ applied: true, operation: 'show-data', topic: 'steps' });
+
+    // 2. Async activate/append/save with background browser title + unrelated selection refresh -> each dispatches ONCE.
+    sent.length = 0;
+    const nonSelectionActions: WindowsControlV2Request[] = [
+      { revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
+      { revision: 'rev-1', ref: 'draft-1', action: 'append', text: 'Appended line' },
+      { revision: 'rev-1', ref: 'draft-1', action: 'save' },
+    ];
+    for (const [idx, req] of nonSelectionActions.entries()) {
+      broker.updateSnapshot(owner, conn.sessionId, baseSnapshot(), clientId);
+      const bound = broker.bindWindowsControlV2(origin);
+      expect(bound.ok).toBe(true);
+      if (!bound.ok) return;
+
+      const dispatched = windowsTurn.run(origin, async () => {
+        await Promise.resolve();
+        broker.updateSnapshot(owner, conn.sessionId, baseSnapshot({
+          windows: [
+            { viewId: 'draft-win', title: 'Morning Draft', front: true, selection: `changed-${idx}` },
+            { viewId: 'web-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', title: `Live Ticker ${200 + idx}`, front: false },
+          ],
+        }), clientId);
+        return broker.dispatchWindowsControlV2(bound.value, req, new AbortController().signal);
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sent).toHaveLength(idx + 1);
+      broker.acknowledge(owner, conn.sessionId, sent[idx]!.commandId!, true);
+      await expect(dispatched).resolves.toMatchObject({ applied: true, action: req.action });
+    }
+
+    // 3. Relevant drift during async lookup -> dispatches ZERO.
+    sent.length = 0;
+    const relevantDrifts: Array<{
+      readonly name: string;
+      readonly next: WorkspaceSnapshot;
+      readonly req: WindowsControlV2Request;
+      readonly expectedCode: string;
+    }> = [
+      {
+        name: 'front focus switched to background browser tab',
+        next: baseSnapshot({
+          windows: [
+            { viewId: 'draft-win', title: 'Morning Draft', front: false, selection: 'initial phrase' },
+            { viewId: 'web-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', title: 'Live Ticker 100', front: true },
+          ],
+        }),
+        req: { revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
+        expectedCode: 'stale_revision',
+      },
+      {
+        name: 'view page changed',
+        next: baseSnapshot({ view: { page: 'notes', focusedViewId: 'draft-win' } }),
+        req: { revision: 'rev-1', ref: 'draft-1', action: 'save' },
+        expectedCode: 'stale_revision',
+      },
+      {
+        name: 'target capability changed',
+        next: baseSnapshot(undefined, {
+          targets: v2ControlContext().targets.map((t) => (t.ref === 'draft-1' ? { ...t, actions: ['open'] } : t)),
+        }),
+        req: { revision: 'rev-1', ref: 'draft-1', action: 'append', text: 'Blocked' },
+        expectedCode: 'stale_revision',
+      },
+      {
+        name: 'selection changed during selection-backed replace',
+        next: baseSnapshot({
+          windows: [
+            { viewId: 'draft-win', title: 'Morning Draft', front: true, selection: 'drifted phrase' },
+            { viewId: 'web-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', title: 'Live Ticker 100', front: false },
+          ],
+        }),
+        req: {
+          revision: 'rev-1',
+          ref: 'draft-1',
+          action: 'replace',
+          match: 'initial phrase',
+          text: 'updated phrase',
+          expectedSelection: 'initial phrase',
+          expectedSelectionViewId: 'draft-win',
+        },
+        expectedCode: 'stale_selection',
+      },
+    ];
+
+    for (const drift of relevantDrifts) {
+      broker.updateSnapshot(owner, conn.sessionId, baseSnapshot(), clientId);
+      const bound = broker.bindWindowsControlV2(origin);
+      expect(bound.ok).toBe(true);
+      if (!bound.ok) return;
+
+      await expect(windowsTurn.run(origin, async () => {
+        await Promise.resolve();
+        broker.updateSnapshot(owner, conn.sessionId, drift.next, clientId);
+        return broker.dispatchWindowsControlV2(bound.value, drift.req, new AbortController().signal);
+      }), drift.name).rejects.toMatchObject({ name: 'WindowsV2Refusal', v2Code: drift.expectedCode });
+    }
+    expect(sent).toHaveLength(0);
+  });
+
+  it('persists stricter bind-time maxBindingAgeMs and maxSnapshotAgeMs through validation and dispatch even with omitted or looser later options', async () => {
+    const { broker, clientId, origin, conn, sent, advanceClock } = createHarness(defaultNowMs);
+    broker.updateSnapshot(owner, conn.sessionId, v2Snapshot(), clientId);
+
+    // 1. Bind with stricter 10s maxBindingAgeMs, advance 20s (snapshot itself is still fresh under 30m default).
+    const shortBound = broker.bindWindowsControlV2(origin, { maxBindingAgeMs: 10_000 });
+    expect(shortBound.ok).toBe(true);
+    if (!shortBound.ok) return;
+    expect(shortBound.value.maxBindingAgeMs).toBe(10_000);
+
+    advanceClock(20_000);
+    // Omitted options and looser later options (60s) must BOTH fail closed with stale_snapshot, zero dispatch.
+    for (const opts of [undefined, { maxBindingAgeMs: 60_000 }]) {
+      expect(broker.readBoundWindowsControlV2Context(shortBound.value, opts)).toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(broker.readBoundWindowsControlV2Snapshot(shortBound.value, opts)).toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(broker.validateWindowsControlV2(shortBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, opts))
+        .toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(broker.validateWindowsShowDataV2(shortBound.value, { topic: 'steps', period: 'today' }, opts))
+        .toMatchObject({ ok: false, code: 'stale_snapshot' });
+      await expect(windowsTurn.run(origin, () =>
+        broker.dispatchWindowsControlV2(shortBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, new AbortController().signal, opts),
+      )).rejects.toMatchObject({ name: 'WindowsV2Refusal', v2Code: 'stale_snapshot' });
+      await expect(windowsTurn.run(origin, () =>
+        broker.dispatchWindowsShowDataV2(shortBound.value, { topic: 'steps', period: 'today' }, new AbortController().signal, opts),
+      )).rejects.toMatchObject({ name: 'WindowsV2Refusal', v2Code: 'stale_snapshot' });
+    }
+    expect(sent).toHaveLength(0);
+
+    // Fresh rebind at t+20s starts a fresh 10s binding lifetime and dispatches cleanly at t+25s.
+    const rebound = broker.bindWindowsControlV2(origin, { maxBindingAgeMs: 10_000 });
+    expect(rebound.ok).toBe(true);
+    if (!rebound.ok) return;
+    advanceClock(5_000);
+    const reboundDispatch = windowsTurn.run(origin, () =>
+      broker.dispatchWindowsControlV2(rebound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, new AbortController().signal),
+    );
+    expect(sent).toHaveLength(1);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    await expect(reboundDispatch).resolves.toMatchObject({ applied: true, action: 'activate' });
+
+    // Rebound expires once 10s have elapsed since rebind (t+31s).
+    advanceClock(6_000);
+    expect(broker.validateWindowsControlV2(rebound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, { maxBindingAgeMs: 60_000 }))
+      .toMatchObject({ ok: false, code: 'stale_snapshot' });
+
+    // 2. Analogous bind-time maxSnapshotAgeMs override (10s): expires at +15s even inside 60s binding lifetime
+    //    and even when later options omit maxSnapshotAgeMs or pass 30m.
+    sent.length = 0;
+    broker.updateSnapshot(owner, conn.sessionId, v2Snapshot(), clientId);
+    const shortSnapBound = broker.bindWindowsControlV2(origin, { maxSnapshotAgeMs: 10_000 });
+    expect(shortSnapBound.ok).toBe(true);
+    if (!shortSnapBound.ok) return;
+    expect(shortSnapBound.value.maxSnapshotAgeMs).toBe(10_000);
+
+    advanceClock(15_000);
+    for (const opts of [undefined, { maxSnapshotAgeMs: 30 * 60_000 }]) {
+      expect(broker.readBoundWindowsControlV2Context(shortSnapBound.value, opts)).toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(broker.validateWindowsControlV2(shortSnapBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, opts))
+        .toMatchObject({ ok: false, code: 'stale_snapshot' });
+      await expect(windowsTurn.run(origin, () =>
+        broker.dispatchWindowsControlV2(shortSnapBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, new AbortController().signal, opts),
+      )).rejects.toMatchObject({ name: 'WindowsV2Refusal', v2Code: 'stale_snapshot' });
+    }
+    expect(sent).toHaveLength(0);
+
+    // Fresh snapshot + fresh rebind succeeds.
+    broker.updateSnapshot(owner, conn.sessionId, v2Snapshot(), clientId);
+    const freshSnapRebound = broker.bindWindowsControlV2(origin, { maxSnapshotAgeMs: 10_000 });
+    expect(freshSnapRebound.ok).toBe(true);
+    if (!freshSnapRebound.ok) return;
+    const freshSnapDispatch = windowsTurn.run(origin, () =>
+      broker.dispatchWindowsControlV2(freshSnapRebound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, new AbortController().signal),
+    );
+    expect(sent).toHaveLength(1);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    await expect(freshSnapDispatch).resolves.toMatchObject({ applied: true, action: 'activate' });
+  });
+
+  it('bounds server-side stale-snapshot reconnect recovery for idle Windows sessions without disrupting busy or unrelated clients', async () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = defaultNowMs;
+      vi.setSystemTime(nowMs);
+      const broker = new WorkspaceCommandBroker(() => nowMs);
+      const clientA = randomUUID();
+      const clientB = randomUUID();
+      const originA: WindowsTurnOrigin = { ownerId: owner, clientId: clientA, surface: 'desktop' };
+      const reconnectCalls: string[] = [];
+
+      let connA = broker.connect(owner, () => true, false, clientA, () => {
+        reconnectCalls.push(connA.sessionId);
+        connA.close();
+      });
+      const connB = broker.connect(owner, () => true, false, clientB, () => {
+        reconnectCalls.push(connB.sessionId);
+        connB.close();
+      });
+      const browserConn = broker.connect(owner, () => true, true, undefined, () => {
+        reconnectCalls.push('browser');
+      });
+
+      broker.updateSnapshot(owner, connA.sessionId, v2Snapshot(), clientA);
+      broker.updateSnapshot(owner, connB.sessionId, v2Snapshot(), clientB);
+
+      // 1. Busy session (pending v2 command) is NEVER closed while in flight even if snapshot crosses proactive refresh threshold.
+      const boundBusy = broker.bindWindowsControlV2(originA);
+      expect(boundBusy.ok).toBe(true);
+      if (!boundBusy.ok) return;
+      const sentIds: string[] = [];
+      connA.close();
+      connA = broker.connect(owner, (event, data) => {
+        if (event === 'workspace-command' && typeof data === 'object' && data && 'command' in data) {
+          sentIds.push(String((data.command as { commandId?: string }).commandId));
+        }
+        return true;
+      }, false, clientA, () => {
+        reconnectCalls.push(connA.sessionId);
+        connA.close();
+      });
+      broker.updateSnapshot(owner, connA.sessionId, v2Snapshot(), clientA);
+      const busyBound = broker.bindWindowsControlV2(originA);
+      expect(busyBound.ok).toBe(true);
+      if (!busyBound.ok) return;
+
+      const inFlight = windowsTurn.run(originA, () =>
+        broker.dispatchWindowsControlV2(busyBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }, new AbortController().signal),
+      );
+      expect(sentIds).toHaveLength(1);
+      nowMs += WINDOWS_V2_PROACTIVE_SNAPSHOT_REFRESH_MS + 1_000;
+      vi.setSystemTime(nowMs);
+      expect(broker.tryRecoverStaleWindowsSession(owner, connA.sessionId)).toBe(false);
+      expect(reconnectCalls).toHaveLength(0);
+
+      // Once acknowledged, session is idle and proactive recovery closes ONLY stale clientA.
+      broker.acknowledge(owner, connA.sessionId, sentIds[0]!, true);
+      await expect(inFlight).resolves.toMatchObject({ applied: true });
+      broker.updateSnapshot(owner, connB.sessionId, v2Snapshot(), clientB); // clientB stays fresh
+      expect(broker.tryRecoverStaleWindowsSession(owner, browserConn.sessionId)).toBe(false);
+      expect(broker.tryRecoverStaleWindowsSession(owner, connB.sessionId)).toBe(false);
+      expect(broker.tryRecoverStaleWindowsSession(owner, connA.sessionId)).toBe(true);
+      expect(reconnectCalls).toEqual([connA.sessionId]);
+
+      // 2. Client reconnects with a new sessionId and publishes a fresh snapshot (zero UI mutation).
+      //    Old binding fails with session_changed (no silent substitution), new bind succeeds.
+      const prevSessionId = connA.sessionId;
+      const reconnectedA = broker.connect(owner, () => true, false, clientA, () => {
+        reconnectCalls.push(reconnectedA.sessionId);
+        reconnectedA.close();
+      });
+      expect(reconnectedA.sessionId).not.toBe(prevSessionId);
+      broker.updateSnapshot(owner, reconnectedA.sessionId, v2Snapshot(), clientA);
+      expect(broker.validateWindowsControlV2(busyBound.value, { revision: 'rev-1', ref: 'btn-sync', action: 'activate' }))
+        .toMatchObject({ ok: false, code: 'session_changed' });
+      expect(broker.bindWindowsControlV2(originA).ok).toBe(true);
+
+      // 3. Cooldown prevents rapid reconnect loops under repeated shorter-expiry stale_snapshot checks.
+      nowMs += 15_000; // still inside WINDOWS_V2_STALE_RECONNECT_COOLDOWN_MS (60s)
+      vi.setSystemTime(nowMs);
+      expect(broker.bindWindowsControlV2(originA, { maxSnapshotAgeMs: 10_000 })).toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(reconnectCalls).toHaveLength(1); // rate-limited during cooldown
+
+      // After cooldown expires, shorter-expiry stale_snapshot still fails closed AND triggers bounded recovery once.
+      nowMs += WINDOWS_V2_STALE_RECONNECT_COOLDOWN_MS;
+      vi.setSystemTime(nowMs);
+      expect(broker.bindWindowsControlV2(originA, { maxSnapshotAgeMs: 10_000 })).toMatchObject({ ok: false, code: 'stale_snapshot' });
+      expect(reconnectCalls).toEqual([prevSessionId, reconnectedA.sessionId]);
+      // Unrelated clientB and browser were never touched.
+      expect(reconnectCalls).not.toContain(connB.sessionId);
+      expect(reconnectCalls).not.toContain('browser');
+      connB.close();
+      browserConn.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -267,7 +267,14 @@ export function registerNowRoutes(app: FastifyInstance) {
     if (request.ownerSession) {
       unregisterSessionConnection = app.ownerSessionConnections?.register(request.ownerSession.id, end) ?? (() => {});
     }
+    let windowsSessionId: string | undefined;
     const heartbeat = setInterval(() => {
+      if (
+        windowsSessionId &&
+        app.workspaceCommands.tryRecoverStaleWindowsSession(principal.objectId, windowsSessionId)
+      ) {
+        return;
+      }
       if (!response.write(': heartbeat\n\n')) end();
     }, 25_000);
     response.once('close', cleanup);
@@ -307,7 +314,8 @@ export function registerNowRoutes(app: FastifyInstance) {
       const frame = formatSseEvent(workspaceEvent);
       if (response.writableLength + Buffer.byteLength(frame) > 1024 * 1024) return false;
       return writeSseEvent(response, workspaceEvent);
-    }, browser, windows ? windowsClientId : undefined);
+    }, browser, windows ? windowsClientId : undefined, windows ? end : undefined);
+    if (windows) windowsSessionId = workspaceConnection.sessionId;
     const detachBrowser = windows && request.headers['x-jarvis-panel-browser'] === '1' ?
       app.workspaceCommands.windowsBrowser.connect(principal.objectId, workspaceConnection.sessionId, frame => {
         if (closed || response.destroyed || response.writableEnded || response.writableLength > 512 * 1024) return false;

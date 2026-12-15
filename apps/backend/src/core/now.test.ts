@@ -1,14 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
-import Fastify from 'fastify';
-import { afterEach, describe, expect, it } from 'vitest';
-import { isNowSseEvent, type WorkspaceSnapshot } from '@jarvis/contracts';
+import Fastify, { type FastifyRequest } from 'fastify';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isNowSseEvent, type JarvisActivityEvent, type WorkspaceSnapshot } from '@jarvis/contracts';
 import { createEventHub } from './event-hub.js';
 import { registerNowRoutes, type NowFeedUpdate } from './now.js';
 import { registerWorkspaceCommandRoutes, WorkspaceCommandBroker } from './workspace-commands.js';
 import { createTrustedCalendarAvailability } from './workspace-control-v2.js';
-import { windowsTurn } from './windows-origin.js';
-import type { JarvisActivityEvent } from './activity.js';
+import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 
 interface ParsedSseFrame {
   readonly event: string;
@@ -17,6 +16,7 @@ interface ParsedSseFrame {
 
 interface SseStream {
   readonly nextEvent: () => Promise<ParsedSseFrame>;
+  readonly ended: Promise<void>;
   readonly close: () => void;
 }
 
@@ -61,6 +61,12 @@ function openSse(baseUrl: string, path: string, headers: Record<string, string> 
           push({ event: eventName, data: JSON.parse(dataLines.join('\n')) as Record<string, unknown> });
         }
       });
+      let resolveEnded!: () => void;
+      const ended = new Promise<void>((done) => {
+        resolveEnded = done;
+      });
+      res.once('end', resolveEnded);
+      res.once('close', resolveEnded);
       resolve({
         nextEvent: () => new Promise<ParsedSseFrame>((accept, decline) => {
           const queued = queue.shift();
@@ -74,6 +80,7 @@ function openSse(baseUrl: string, path: string, headers: Record<string, string> 
             accept(event);
           });
         }),
+        ended,
         close: () => {
           res.destroy();
           req.destroy();
@@ -98,29 +105,29 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     }
   });
 
-  async function startApp(nowMs = Date.parse('2026-04-19T09:00:00.000Z')) {
-    const broker = new WorkspaceCommandBroker(() => nowMs);
+  async function startApp(clock: number | (() => number) = Date.parse('2026-04-19T09:00:00.000Z')) {
+    const nowFn = typeof clock === 'function' ? clock : () => clock;
+    const broker = new WorkspaceCommandBroker(nowFn);
+    const nowEventHub = createEventHub<NowFeedUpdate>();
     app = Fastify();
     app.decorate('ownerObjectId', owner);
     app.decorate('workspaceCommands', broker);
-    app.decorate('nowEventHub', createEventHub<NowFeedUpdate>());
+    app.decorate('nowEventHub', nowEventHub);
     app.decorate('jarvisActivityHub', createEventHub<JarvisActivityEvent>());
     app.decorate('shutdownConnections', new Set<() => void>());
     app.decorate('isStopping', false);
     app.decorate('jarvisTools', { list: () => [] });
-    app.addHook('onRequest', async (request) => {
+    app.addHook('onRequest', async (request: FastifyRequest) => {
       request.principal = {
         objectId: owner,
         tenantId: 'tenant-1',
-        scopes: [],
-        roles: [],
-        appId: 'app-1',
+        displayName: 'Test Owner',
       };
     });
     registerNowRoutes(app);
     registerWorkspaceCommandRoutes(app);
     const address = await app.listen({ port: 0, host: '127.0.0.1' });
-    return { app, broker, address };
+    return { app, broker, nowEventHub, address };
   }
 
   it('advertises windowsControlVersion: 2 on workspace-ready only for authenticated Windows clients and passes isNowSseEvent', async () => {
@@ -290,7 +297,7 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     });
     expect(accepted.statusCode).toBe(204);
 
-    const origin = { ownerId: owner, clientId, surface: 'chat' as const };
+    const origin: WindowsTurnOrigin = { ownerId: owner, clientId, surface: 'desktop' };
     const bound = broker.bindWindowsControlV2(origin);
     expect(bound.ok).toBe(true);
     if (!bound.ok) return;
@@ -368,5 +375,120 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
       filter: 'free',
       sessionId: windowsSessionId,
     });
+  });
+
+  it('recovers idle stale Windows SSE snapshots after standby or shorter expiry via bounded reconnect without disrupting unrelated clients', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let nowMs = Date.parse('2026-04-19T09:00:00.000Z');
+      const { app: server, broker, nowEventHub, address } = await startApp(() => nowMs);
+      const clientA = randomUUID();
+      const clientB = randomUUID();
+      const originA: WindowsTurnOrigin = { ownerId: owner, clientId: clientA, surface: 'desktop' };
+
+      const v2Snapshot: WorkspaceSnapshot = {
+        windows: [],
+        contextPanelOpen: false,
+        device: { kind: 'desktop' },
+        controlContext: {
+          version: 2,
+          revision: 'rev-1',
+          surface: 'today',
+          targets: [{ ref: 'btn-sync', label: 'Sync', actions: ['activate'] }],
+          recent: [],
+          showData: [{ topic: 'steps', periods: ['today'] }],
+        },
+      };
+
+      const browserStream = await openSse(address, '/now/events?client=browser');
+      openStreams.push(browserStream);
+      await browserStream.nextEvent();
+
+      const windowsStreamB = await openSse(address, '/now/events', { 'x-jarvis-windows-client': clientB });
+      openStreams.push(windowsStreamB);
+      const readyB = await windowsStreamB.nextEvent();
+      if (readyB.event !== 'workspace-ready') throw new Error('expected workspace-ready');
+      expect((await server.inject({
+        method: 'POST',
+        url: '/now/workspace/state',
+        headers: { 'x-jarvis-windows-client': clientB },
+        payload: { sessionId: readyB.data.sessionId, ...v2Snapshot },
+      })).statusCode).toBe(204);
+
+      const windowsStreamA = await openSse(address, '/now/events', { 'x-jarvis-windows-client': clientA });
+      openStreams.push(windowsStreamA);
+      const readyA1 = await windowsStreamA.nextEvent();
+      if (readyA1.event !== 'workspace-ready') throw new Error('expected workspace-ready');
+      expect((await server.inject({
+        method: 'POST',
+        url: '/now/workspace/state',
+        headers: { 'x-jarvis-windows-client': clientA },
+        payload: { sessionId: readyA1.data.sessionId, ...v2Snapshot },
+      })).statusCode).toBe(204);
+
+      const initialBoundA = broker.bindWindowsControlV2(originA);
+      expect(initialBoundA.ok).toBe(true);
+      if (!initialBoundA.ok) return;
+
+      // 1. Standby simulation: wall clock advances 35 minutes while client SSE stays open; clientB stays fresh.
+      nowMs += 35 * 60_000;
+      expect((await server.inject({
+        method: 'POST',
+        url: '/now/workspace/state',
+        headers: { 'x-jarvis-windows-client': clientB },
+        payload: { sessionId: readyB.data.sessionId, ...v2Snapshot },
+      })).statusCode).toBe(204);
+
+      // Next 25s heartbeat proactively closes ONLY the idle stale Windows stream (clientA).
+      await vi.advanceTimersByTimeAsync(25_000);
+      await windowsStreamA.ended;
+
+      // Unrelated browser and fresh Windows clientB streams remain open and receive live events.
+      nowEventHub.publish({ type: 'refresh' });
+      expect((await browserStream.nextEvent()).event).toBe('now');
+      expect((await windowsStreamB.nextEvent()).event).toBe('now');
+
+      // Installed df73dd0ae clientA reconnects on stream EOF, receives a new sessionId, and posts a fresh snapshot.
+      const windowsStreamA2 = await openSse(address, '/now/events', { 'x-jarvis-windows-client': clientA });
+      openStreams.push(windowsStreamA2);
+      const readyA2 = await windowsStreamA2.nextEvent();
+      if (readyA2.event !== 'workspace-ready') throw new Error('expected workspace-ready');
+      expect(readyA2.data.sessionId).not.toBe(readyA1.data.sessionId);
+      expect((await server.inject({
+        method: 'POST',
+        url: '/now/workspace/state',
+        headers: { 'x-jarvis-windows-client': clientA },
+        payload: { sessionId: readyA2.data.sessionId, ...v2Snapshot },
+      })).statusCode).toBe(204);
+
+      // Prior binding cannot silently substitute onto the new session; fresh bind succeeds.
+      expect(broker.validateWindowsControlV2(
+        initialBoundA.value,
+        { revision: 'rev-1', ref: 'btn-sync', action: 'activate' },
+      )).toMatchObject({ ok: false, code: 'session_changed' });
+      expect(broker.bindWindowsControlV2(originA).ok).toBe(true);
+
+      // 2. Shorter expiry (60s) on an idle 5-minute-old snapshot fails closed with stale_snapshot (no replay/weakening)
+      //    and triggers bounded SSE reconnect so clientA recovers a fresh snapshot without user UI mutation.
+      nowMs += 5 * 60_000;
+      expect(broker.bindWindowsControlV2(originA, { maxSnapshotAgeMs: 60_000 }))
+        .toMatchObject({ ok: false, code: 'stale_snapshot' });
+      await windowsStreamA2.ended;
+
+      const windowsStreamA3 = await openSse(address, '/now/events', { 'x-jarvis-windows-client': clientA });
+      openStreams.push(windowsStreamA3);
+      const readyA3 = await windowsStreamA3.nextEvent();
+      if (readyA3.event !== 'workspace-ready') throw new Error('expected workspace-ready');
+      expect(readyA3.data.sessionId).not.toBe(readyA2.data.sessionId);
+      expect((await server.inject({
+        method: 'POST',
+        url: '/now/workspace/state',
+        headers: { 'x-jarvis-windows-client': clientA },
+        payload: { sessionId: readyA3.data.sessionId, ...v2Snapshot },
+      })).statusCode).toBe(204);
+      expect(broker.bindWindowsControlV2(originA, { maxSnapshotAgeMs: 60_000 }).ok).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

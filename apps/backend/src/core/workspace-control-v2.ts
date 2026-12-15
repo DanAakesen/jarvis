@@ -86,6 +86,8 @@ export interface WindowsControlV2Binding {
   readonly snapshotAt: number;
   readonly snapshotUpdatedAtMs: number;
   readonly boundAtMs: number;
+  readonly maxBindingAgeMs: number;
+  readonly maxSnapshotAgeMs: number;
   readonly surface: string;
   /** Real active-window selection captured at bind time (never `window.content`); used to detect same-revision drift on `replace`. */
   readonly snapshotSelection?: Readonly<WindowsControlV2SnapshotSelection>;
@@ -101,12 +103,22 @@ export interface WindowsControlV2BindOptions {
   readonly requireActiveTurn?: boolean;
 }
 
+export interface WindowsControlV2SelectionGuard {
+  readonly expectedSelection: string;
+  readonly expectedSelectionViewId?: string;
+}
+
 export interface WindowsControlV2ValidationOptions {
   readonly maxSnapshotAgeMs?: number;
   readonly maxBindingAgeMs?: number;
   readonly expectedTimeZone?: string;
   /** When true, broker guards require an active matching `windowsTurn` AsyncLocalStorage store before reading or validating. */
   readonly requireActiveTurn?: boolean;
+  /**
+   * Optional selection-backed `replace` guard: when provided, requires both the bound and live
+   * snapshots to have an unambiguous active window with exact matching selection text and window `viewId`.
+   */
+  readonly selectionGuard?: WindowsControlV2SelectionGuard;
 }
 
 export interface TrustedWindowsNotePath {
@@ -574,39 +586,33 @@ export function isTrustedCalendarAvailability(value: unknown): value is TrustedC
     isWorkspaceCalendarAvailability((value as unknown as TrustedCalendarAvailability).availability);
 }
 
-interface BoundWindowIdentityEntry {
-  readonly viewId: string;
-  readonly title: string;
-  readonly front: boolean;
+interface BoundFocusIdentity {
+  readonly contextPanelOpen: boolean;
+  readonly frontViewIds: readonly string[];
 }
 
 interface BoundSnapshotIntegrity {
   readonly controlContext: WorkspaceControlContextV2;
   readonly selection: SnapshotSelectionExtractionResult;
-  readonly visibleWindows: readonly BoundWindowIdentityEntry[];
+  readonly focus: BoundFocusIdentity;
   readonly view: WorkspaceSnapshot['view'];
+  readonly maxBindingAgeMs: number;
+  readonly maxSnapshotAgeMs: number;
 }
 
 const boundSnapshotIntegrities = new WeakMap<WindowsControlV2Binding, BoundSnapshotIntegrity>();
 
-function extractVisibleWindowIdentity(snapshot: WorkspaceSnapshot | undefined): readonly BoundWindowIdentityEntry[] {
+function extractBoundFocusIdentity(snapshot: WorkspaceSnapshot | undefined): BoundFocusIdentity {
   const windows = snapshot?.windows;
-  if (!Array.isArray(windows) || windows.length === 0) return Object.freeze([]);
-  return Object.freeze(
-    windows
-      .filter((window) => window.state !== 'minimised')
-      .map((window) => Object.freeze({
-        viewId: window.viewId,
-        title: window.title,
-        front: window.front === true,
-      })),
-  );
-}
-
-function sameSelectionState(left: SnapshotSelectionExtractionResult, right: SnapshotSelectionExtractionResult): boolean {
-  if (left.status !== right.status) return false;
-  if (left.status !== 'present' || right.status !== 'present') return true;
-  return left.text === right.text && left.viewId === right.viewId;
+  const frontViewIds = Array.isArray(windows)
+    ? windows
+        .filter((window) => window.state !== 'minimised' && window.front === true)
+        .map((window) => window.viewId)
+    : [];
+  return Object.freeze({
+    contextPanelOpen: snapshot?.contextPanelOpen === true,
+    frontViewIds: Object.freeze(frontViewIds),
+  });
 }
 
 function resolveLiveV2Connection(
@@ -728,6 +734,8 @@ export function bindWindowsControlV2FromConnections(
       ...(extractedSelection.viewId !== undefined ? { viewId: extractedSelection.viewId } : {}),
     })
     : undefined;
+  const boundMaxBindingAgeMs = options.maxBindingAgeMs ?? DEFAULT_WINDOWS_CONTROL_V2_MAX_BINDING_AGE_MS;
+  const boundMaxSnapshotAgeMs = options.maxSnapshotAgeMs ?? DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS;
   const frozenContext = deepFreeze(structuredClone(context));
   const frozenView = connection.snapshot?.view !== undefined ? deepFreeze(structuredClone(connection.snapshot.view)) : undefined;
   const binding: WindowsControlV2Binding = Object.freeze({
@@ -739,6 +747,8 @@ export function bindWindowsControlV2FromConnections(
     snapshotAt: connection.snapshotAt!,
     snapshotUpdatedAtMs: connection.snapshotUpdatedAtMs!,
     boundAtMs: nowMs,
+    maxBindingAgeMs: boundMaxBindingAgeMs,
+    maxSnapshotAgeMs: boundMaxSnapshotAgeMs,
     surface: context.surface,
     ...(snapshotSelection ? { snapshotSelection } : {}),
     controlContext: frozenContext,
@@ -746,8 +756,10 @@ export function bindWindowsControlV2FromConnections(
   boundSnapshotIntegrities.set(binding, Object.freeze({
     controlContext: frozenContext,
     selection: Object.freeze({ ...extractedSelection }),
-    visibleWindows: extractVisibleWindowIdentity(connection.snapshot),
+    focus: extractBoundFocusIdentity(connection.snapshot),
     view: frozenView,
+    maxBindingAgeMs: boundMaxBindingAgeMs,
+    maxSnapshotAgeMs: boundMaxSnapshotAgeMs,
   }));
   return {
     ok: true,
@@ -768,9 +780,19 @@ function resolveBoundLiveContext(
   if (!isValidMaxBindingAgeMs(options.maxBindingAgeMs)) {
     return fail('invalid_command', 'Binding freshness limit is invalid, so nothing was changed.');
   }
-  const live = resolveLiveV2Connection(connections, binding.clientId, binding.sessionId, nowMs, options.maxSnapshotAgeMs);
+  if (!isValidMaxSnapshotAgeMs(options.maxSnapshotAgeMs)) {
+    return fail('invalid_command', 'Snapshot freshness limit is invalid, so nothing was changed.');
+  }
+  const effectiveMaxSnapshotAgeMs = Math.min(
+    integrity.maxSnapshotAgeMs,
+    options.maxSnapshotAgeMs ?? DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS,
+  );
+  const live = resolveLiveV2Connection(connections, binding.clientId, binding.sessionId, nowMs, effectiveMaxSnapshotAgeMs);
   if (!live.ok) return live;
-  const effectiveMaxBindingAgeMs = options.maxBindingAgeMs ?? DEFAULT_WINDOWS_CONTROL_V2_MAX_BINDING_AGE_MS;
+  const effectiveMaxBindingAgeMs = Math.min(
+    integrity.maxBindingAgeMs,
+    options.maxBindingAgeMs ?? DEFAULT_WINDOWS_CONTROL_V2_MAX_BINDING_AGE_MS,
+  );
   if (nowMs - binding.boundAtMs > effectiveMaxBindingAgeMs) {
     return fail('stale_snapshot', 'The bound Windows screen snapshot expired before dispatch, so nothing was changed.');
   }
@@ -780,13 +802,34 @@ function resolveBoundLiveContext(
   if (!deepEqualJson(integrity.controlContext, live.value.context)) {
     return fail('stale_revision', 'The Windows screen controls changed without advancing revision, so nothing was changed.');
   }
-  const liveSelection = extractBoundSnapshotSelection(live.value.connection.snapshot);
-  if (!sameSelectionState(integrity.selection, liveSelection)) {
-    return fail('stale_selection', 'The selected text on the originating Windows screen changed since it was read, so nothing was changed.');
+  if (!deepEqualJson(integrity.view, live.value.connection.snapshot?.view)) {
+    return fail('stale_revision', 'The originating Windows screen view changed since it was read, so nothing was changed.');
   }
-  const liveWindows = extractVisibleWindowIdentity(live.value.connection.snapshot);
-  if (!deepEqualJson(integrity.visibleWindows, liveWindows) || !deepEqualJson(integrity.view, live.value.connection.snapshot?.view)) {
-    return fail('stale_revision', 'The originating Windows screen target identity changed since it was read, so nothing was changed.');
+  if (options.selectionGuard) {
+    const guard = options.selectionGuard;
+    const boundSelection = integrity.selection;
+    const liveSelection = extractBoundSnapshotSelection(live.value.connection.snapshot);
+    if (
+      boundSelection.status !== 'present' ||
+      liveSelection.status !== 'present' ||
+      boundSelection.text !== guard.expectedSelection ||
+      liveSelection.text !== guard.expectedSelection
+    ) {
+      return fail('stale_selection', 'The selected text on the originating Windows screen changed since it was read, so nothing was changed.');
+    }
+    const expectedViewId = guard.expectedSelectionViewId ?? boundSelection.viewId;
+    if (
+      typeof expectedViewId !== 'string' ||
+      expectedViewId.length === 0 ||
+      boundSelection.viewId !== expectedViewId ||
+      liveSelection.viewId !== expectedViewId
+    ) {
+      return fail('stale_selection', 'The active Windows selection window changed since it was read, so nothing was changed.');
+    }
+  }
+  const liveFocus = extractBoundFocusIdentity(live.value.connection.snapshot);
+  if (!deepEqualJson(integrity.focus, liveFocus)) {
+    return fail('stale_revision', 'The originating Windows screen focus changed since it was read, so nothing was changed.');
   }
   return live;
 }
@@ -890,7 +933,29 @@ export function buildValidatedWindowsControlV2Command(
   nowMs: number,
   options: WindowsControlV2ValidationOptions = {},
 ): WindowsV2Result<{ readonly connection: WindowsControlV2ConnectionView; readonly command: WindowsControlV2Command }> {
-  const live = resolveBoundLiveContext(connections, binding, nowMs, options);
+  let effectiveOptions = options;
+  if (
+    !options.selectionGuard &&
+    isPlainObject(request) &&
+    request.action === 'replace' &&
+    (request.expectedSelection !== undefined || request.expectedSelectionViewId !== undefined) &&
+    typeof request.expectedSelection === 'string' &&
+    isWorkspaceControlText(request.expectedSelection) &&
+    request.expectedSelection === request.match &&
+    (request.expectedSelectionViewId === undefined ||
+      (typeof request.expectedSelectionViewId === 'string' && request.expectedSelectionViewId.length > 0))
+  ) {
+    effectiveOptions = {
+      ...options,
+      selectionGuard: {
+        expectedSelection: request.expectedSelection,
+        ...(request.expectedSelectionViewId !== undefined
+          ? { expectedSelectionViewId: request.expectedSelectionViewId }
+          : {}),
+      },
+    };
+  }
+  const live = resolveBoundLiveContext(connections, binding, nowMs, effectiveOptions);
   if (!live.ok) return live;
   if (!isPlainObject(request)) {
     return fail('invalid_command', 'The Windows control request is malformed, so nothing was changed.');
@@ -943,14 +1008,24 @@ export function buildValidatedWindowsControlV2Command(
       if (raw.expectedSelectionViewId !== undefined && (typeof raw.expectedSelectionViewId !== 'string' || raw.expectedSelectionViewId.length === 0)) {
         return fail('invalid_command', 'Draft replacement selection window guard is invalid, so nothing was changed.');
       }
+      const boundSelection = boundSnapshotIntegrities.get(binding)?.selection;
       const liveSelection = extractBoundSnapshotSelection(live.value.connection.snapshot);
-      if (liveSelection.status !== 'present' || liveSelection.text !== raw.expectedSelection) {
+      if (
+        !boundSelection ||
+        boundSelection.status !== 'present' ||
+        liveSelection.status !== 'present' ||
+        boundSelection.text !== raw.expectedSelection ||
+        liveSelection.text !== raw.expectedSelection
+      ) {
         return fail('stale_selection', 'The selected text on the originating Windows screen changed since it was read, so nothing was changed.');
       }
-      const expectedViewId =
-        raw.expectedSelectionViewId ??
-        (binding.snapshotSelection?.text === raw.expectedSelection ? binding.snapshotSelection.viewId : undefined);
-      if (typeof expectedViewId !== 'string' || expectedViewId.length === 0 || liveSelection.viewId !== expectedViewId) {
+      const expectedViewId = raw.expectedSelectionViewId ?? boundSelection.viewId;
+      if (
+        typeof expectedViewId !== 'string' ||
+        expectedViewId.length === 0 ||
+        boundSelection.viewId !== expectedViewId ||
+        liveSelection.viewId !== expectedViewId
+      ) {
         return fail('stale_selection', 'The active Windows selection window changed since it was read, so nothing was changed.');
       }
     }
