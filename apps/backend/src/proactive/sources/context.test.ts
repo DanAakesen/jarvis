@@ -68,17 +68,18 @@ describe('proactive narrow workout counting', () => {
       { id: 'w-core', workout_type: 'Core Training', start_at: '2026-11-18T09:00:00.000Z' },
       // Counted synced gym (matches manual gym within 2h => counts once)
       { id: 'w-gym-1', workout_type: 'HKWorkoutActivityType(rawValue: 50)', start_at: '2026-11-19T16:15:00.000Z' },
-      // Counted synced treadmill run
-      { id: 'w-run-1', workout_type: 'Treadmill', start_at: '2026-11-20T07:00:00.000Z' },
+      // Counted synced treadmill run; bare equipment without run evidence is excluded
+      { id: 'w-treadmill-bare', workout_type: 'Treadmill', start_at: '2026-11-19T07:00:00.000Z' },
+      { id: 'w-run-1', workout_type: 'Treadmill Run', start_at: '2026-11-20T07:00:00.000Z' },
     ];
     const manual = [
       // Deduplicates against w-gym-1
       { id: 'm-gym-1', sessionType: 'strength', muscleGroups: ['Chest', 'Triceps'], startedAt: '2026-11-19T16:00:00.000Z' },
       // Distinct manual gym session counts
       { id: 'm-gym-2', sessionType: 'other', muscleGroups: ['Back'], startedAt: '2026-11-20T11:00:00.000Z' },
-      // Generic manual cardio and non-gym other entry are excluded
-      { id: 'm-cardio', sessionType: 'cardio', muscleGroups: ['Cardio'], title: null, startedAt: '2026-11-20T12:00:00.000Z' },
-      { id: 'm-walk', sessionType: 'other', muscleGroups: [], title: 'Walk', startedAt: '2026-11-20T13:00:00.000Z' },
+      // Generic manual cardio, treadmill walk, and walking to gym are excluded
+      { id: 'm-cardio', sessionType: 'cardio', muscleGroups: ['Cardio'], title: 'Treadmill walk', startedAt: '2026-11-20T12:00:00.000Z' },
+      { id: 'm-walk', sessionType: 'other', muscleGroups: [], title: 'Walking to the gym', startedAt: '2026-11-20T13:00:00.000Z' },
     ];
 
     const progress = trainingProgress(now, targets, workouts, manual, [], true);

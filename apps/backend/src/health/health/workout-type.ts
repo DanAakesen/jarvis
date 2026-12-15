@@ -45,14 +45,17 @@ const canonicalWorkoutTypes: Readonly<Record<string, string>> = {
   trailrunning: 'running',
   trackrun: 'running',
   trackrunning: 'running',
-  treadmill: 'running',
   treadmillrun: 'running',
   treadmillrunning: 'running',
   '52': 'walking',
   walking: 'walking',
   walk: 'walking',
   outdoorwalk: 'walking',
+  outdoorwalking: 'walking',
   indoorwalk: 'walking',
+  indoorwalking: 'walking',
+  treadmillwalk: 'walking',
+  treadmillwalking: 'walking',
   '24': 'hiking',
   hiking: 'hiking',
   hike: 'hiking',
@@ -113,6 +116,12 @@ const countedGymAppleTypes = new Set([
   'functional_strength_training',
 ]);
 
+const fallbackAppleWorkoutTypes = new Set([
+  'other',
+  'unknown',
+  'treadmill',
+]);
+
 const countedManualGymSessionTypes = new Set([
   'strength',
   'gym',
@@ -122,8 +131,15 @@ const countedManualGymSessionTypes = new Set([
   'legs_core',
 ]);
 
-const manualRunTitlePattern = /(?:^|[^\p{L}\p{N}])(?:running|run|treadmill|løb|løbetur)(?:$|[^\p{L}\p{N}])/iu;
-const manualGymTitlePattern = /(?:^|[^\p{L}\p{N}])(?:gym|strength|weight\s*training|weightlifting|styrke|styrketræning)(?:$|[^\p{L}\p{N}])/iu;
+const nonCountedActivityPattern =
+  /(?:^|[^\p{L}\p{N}])(?:walk|walking|walks|gå|gåtur|hike|hiking|cycle|cycling|bike|biking|swim|swimming|hiit|cross\s*training|core\s*training|yoga|pilates|rowing|elliptical|stair\s*climbing|stairmaster|mobility|stretch|stretching|sauna)(?:$|[^\p{L}\p{N}])/iu;
+const manualRunTitlePattern =
+  /(?:^|[^\p{L}\p{N}])(?:running|run|løb|løbetur)(?:$|[^\p{L}\p{N}])/iu;
+const manualStrengthTitlePattern =
+  /(?:^|[^\p{L}\p{N}])(?:strength|weight\s*training|weightlifting|styrke|styrketræning)(?:$|[^\p{L}\p{N}])/iu;
+const manualGymWordPattern = /(?:^|[^\p{L}\p{N}])gym(?:$|[^\p{L}\p{N}])/iu;
+const manualGymDestinationPattern =
+  /(?:^|[^\p{L}\p{N}])(?:to|from|til|fra)\s+(?:the\s+)?gym(?:$|[^\p{L}\p{N}])/iu;
 
 function fallbackSnakeCase(trimmed: string): string {
   const stripped = trimmed.replace(/^HKWorkoutActivityType(?=[A-Z])/u, '');
@@ -154,12 +170,15 @@ export function normalizeAppleWorkoutType(value: unknown): string | null {
   return canonicalWorkoutTypes[compact] ?? fallbackSnakeCase(trimmed);
 }
 
-function classifyAppleWorkoutValue(value: unknown): CountedWorkoutCategory | null {
-  const normalized = normalizeAppleWorkoutType(value);
+function classifyNormalizedAppleType(normalized: string | null): CountedWorkoutCategory | null {
   if (!normalized) return null;
   if (countedGymAppleTypes.has(normalized)) return 'gym';
   if (normalized === 'running') return 'run';
   return null;
+}
+
+function classifyAppleWorkoutValue(value: unknown): CountedWorkoutCategory | null {
+  return classifyNormalizedAppleType(normalizeAppleWorkoutType(value));
 }
 
 /** Classify a synced Apple Health workout as a counted gym session, counted run, or excluded (null). */
@@ -167,18 +186,26 @@ export function classifySyncedWorkout(
   workoutType: unknown,
   activityIdentifier?: unknown,
 ): CountedWorkoutCategory | null {
-  return classifyAppleWorkoutValue(workoutType) ?? classifyAppleWorkoutValue(activityIdentifier);
+  const normalizedType = normalizeAppleWorkoutType(workoutType);
+  const direct = classifyNormalizedAppleType(normalizedType);
+  if (direct) return direct;
+  if (normalizedType !== null && !fallbackAppleWorkoutTypes.has(normalizedType)) {
+    return null;
+  }
+  return classifyAppleWorkoutValue(activityIdentifier);
 }
 
 function classifyManualTitle(title: unknown): CountedWorkoutCategory | null {
   if (typeof title !== 'string') return null;
   const trimmed = title.trim();
   if (!trimmed) return null;
-  const exact = classifyAppleWorkoutValue(trimmed);
-  if (exact) return exact;
-  const repaired = trimmed.replaceAll(/strenght/giu, 'strength');
+  const repaired = trimmed
+    .replace(/([a-z0-9])([A-Z])/gu, '$1 $2')
+    .replaceAll(/strenght/giu, 'strength');
+  if (nonCountedActivityPattern.test(repaired)) return null;
   if (manualRunTitlePattern.test(repaired)) return 'run';
-  if (manualGymTitlePattern.test(repaired)) return 'gym';
+  if (manualStrengthTitlePattern.test(repaired)) return 'gym';
+  if (manualGymWordPattern.test(repaired) && !manualGymDestinationPattern.test(repaired)) return 'gym';
   return null;
 }
 
