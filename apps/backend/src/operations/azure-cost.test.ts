@@ -119,3 +119,34 @@ describe('Azure budget', () => {
     });
   });
 });
+
+describe('azureRetryAfterMs and azureRetryScope', () => {
+  it('picks the longest Azure Cost Management retry header, supports HTTP-date Retry-After, and distinguishes shared vs entity limits', async () => {
+    const { azureRetryAfterMs, azureRetryScope } = await import('./azure-cost.js');
+    const nowMs = Date.parse('2026-12-15T10:00:00Z');
+    const multi = new Response(null, {
+      status: 429,
+      headers: {
+        'x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after': '15',
+        'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after': '90',
+        'retry-after': '30',
+      },
+    });
+    expect(azureRetryAfterMs(multi, nowMs)).toBe(90_000);
+    expect(azureRetryScope(multi, nowMs)).toBe('shared');
+
+    const entityOnly = new Response(null, {
+      status: 429,
+      headers: { 'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after': '45' },
+    });
+    expect(azureRetryAfterMs(entityOnly, nowMs)).toBe(45_000);
+    expect(azureRetryScope(entityOnly, nowMs)).toBe('entity');
+
+    const httpDate = new Response(null, {
+      status: 503,
+      headers: { 'retry-after': 'Tue, 15 Dec 2026 10:02:30 GMT' },
+    });
+    expect(azureRetryAfterMs(httpDate, nowMs)).toBe(150_000);
+    expect(azureRetryScope(httpDate, nowMs)).toBe('shared');
+  });
+});

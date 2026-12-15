@@ -66,6 +66,12 @@ export interface PiProactiveEvidence {
   readonly xWatchIds?: readonly string[];
 }
 
+export interface PiProactiveReceipt {
+  readonly runId: string;
+  readonly evidence: readonly PiProactiveEvidence[];
+  readonly at: Date;
+}
+
 export interface PiProactiveMessageContext {
   readonly ownerObjectId: string;
   readonly runId: string;
@@ -110,6 +116,8 @@ export interface PiStore {
     readonly textHashes: readonly string[];
   }>;
   latestProactiveMessage(owner: string, since: Date, signal: AbortSignal): Promise<PiProactiveMessageContext | undefined>;
+  /** Recent `azure-cost:*` delivery receipts for this owner, newest first (up to 64 rows), used to deduplicate and recover across restarts. */
+  recentAzureCostReceipts(owner: string, since: Date, signal: AbortSignal): Promise<readonly PiProactiveReceipt[]>;
   recordProactiveMessageFeedback(owner: string, messageId: string, rating: PiProactiveMessageFeedback['rating'], at: Date, signal: AbortSignal): Promise<boolean>;
   latestProactiveMessageFeedback(owner: string, signal: AbortSignal): Promise<PiProactiveMessageFeedback | undefined>;
   recentMorningCheckIns(owner: string, before: Date, signal: AbortSignal): Promise<readonly string[]>;
@@ -186,6 +194,20 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
         evidence: [...(record.evidence ?? [])],
         followUpIds: [...(record.followUpIds ?? [])],
       } : undefined;
+    },
+    async recentAzureCostReceipts(owner, since) {
+      return [...messages]
+        .reverse()
+        .filter((message) =>
+          message.ownerObjectId?.toLowerCase() === owner.toLowerCase() &&
+          message.at >= since &&
+          message.runId.startsWith('azure-cost:'))
+        .slice(0, 64)
+        .map((message) => ({
+          runId: message.runId,
+          evidence: structuredClone([...(message.evidence ?? [])]),
+          at: message.at,
+        }));
     },
     async recordProactiveMessageFeedback(owner, messageId, rating, at) {
       owner = owner.toLowerCase();

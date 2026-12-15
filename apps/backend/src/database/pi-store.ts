@@ -305,5 +305,23 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
         at: row.at,
       };
     },
+    async recentAzureCostReceipts(owner, since, signal) {
+      const result = await query<{ run_id: string; evidence_json: string; at: Date }>(databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('since', sql.DateTime2, since),
+      `SELECT TOP (64) run_id, evidence_json, at
+        FROM dbo.pi_message
+        WHERE owner_object_id = @owner AND at >= @since AND run_id LIKE 'azure-cost:%'
+        ORDER BY at DESC, id DESC;`, signal);
+      return result.recordset.map((row) => {
+        let evidence: unknown = [];
+        try { evidence = JSON.parse(row.evidence_json); } catch { /* Invalid JSON cannot supply cost evidence. */ }
+        return {
+          runId: row.run_id.trim(),
+          evidence: Array.isArray(evidence) ? evidence.filter(proactiveEvidence) : [],
+          at: row.at,
+        };
+      });
+    },
   };
 }

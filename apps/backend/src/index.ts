@@ -2210,13 +2210,18 @@ try {
     const report = createDailyCostReport({
       subscription: billingSubscription, group: billingGroup,
       token: async signal => (await credential.getToken('https://management.azure.com/.default', { abortSignal: signal })).token,
-      deliver: async (day, report, signal) => {
+      deliver: async (_day, report, signal) => {
         await chatDelivery.send({
           text: report.text, notificationTitle: 'Azure costs',
+          evidence: report.evidence,
           notificationEvidence: { subscriptionSummary: report.subscriptionSummary },
-        }, { runId: 'azure-cost:' + day, sent: [], wrote: [], looked: [] }, signal);
+        }, { runId: report.runId, sent: [], wrote: [], looked: [] }, signal);
       },
-      warn: () => logger.warn({ reason: 'daily_cost_retry' }, 'proactive.billing'),
+      ...(piStore ? {
+        readReceipts: (since, signal) => piStore.recentAzureCostReceipts(config.auth.ownerObjectId, since, signal),
+      } : {}),
+      warn: (event) => logger.warn(event, 'proactive.billing'),
+      info: (event) => logger.info(event, 'proactive.billing'),
     });
     app.addHook('onReady', async () => { report.start(); });
     app.addHook('onClose', async () => { await report.stop(); });
