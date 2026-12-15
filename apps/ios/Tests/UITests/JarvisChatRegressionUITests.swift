@@ -24,7 +24,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "--ui-test-chat-reply-notification=99:120",
         ])
 
-        let dock = app.descendants(matching: .any)["chat.dock"]
+        let dock = app.otherElements["chat.dock"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear after cold reply notification")
 
         let latestPush = reply(id: "120")
@@ -202,7 +202,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "--screenshot-screen=chat",
         ])
 
-        let dock = app.descendants(matching: .any)["chat.dock"]
+        let dock = app.otherElements["chat.dock"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
         let initialBottom = reply(id: "40")
         XCTAssertTrue(
@@ -232,7 +232,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         postDarwinNotification("com.jarvis.uitests.finish-chat-visual-reply")
         let finalReply = reply(id: "45")
         let chartTitle = staticTextContaining("Synthetic hourly telemetry")
-        let finalTimestamp = app.descendants(matching: .any)["chat.timestamp.45"]
+        let finalTimestamp = app.staticTexts["chat.timestamp.45"]
         XCTAssertTrue(
             waitForReply(finalReply, containing: "Final visual reply bottom marker.", timeout: 10),
             "Final visual reply text did not appear"
@@ -294,7 +294,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "--screenshot-screen=chat",
         ])
 
-        let dock = app.descendants(matching: .any)["chat.dock"]
+        let dock = app.otherElements["chat.dock"]
         let bottomMarker = reply(id: "3")
         XCTAssertTrue(dock.waitForExistence(timeout: 10))
         XCTAssertTrue(
@@ -317,7 +317,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "--screenshot-screen=chat",
         ])
 
-        let dock = app.descendants(matching: .any)["chat.dock"]
+        let dock = app.otherElements["chat.dock"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
 
         let input = app.textViews["chat.input"]
@@ -409,7 +409,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "--screenshot-screen=chat",
         ])
 
-        let dock = app.descendants(matching: .any)["chat.dock"]
+        let dock = app.otherElements["chat.dock"]
         let transcript = app.scrollViews["chat.transcript"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
         XCTAssertTrue(transcript.waitForExistence(timeout: 10), "Chat transcript did not appear")
@@ -431,7 +431,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         }
 
         // Leave Chat for Today (unmounting JarvisChatScreen), then background the app while away from Chat.
-        let todayTab = app.descendants(matching: .any)["navigation.today"]
+        let todayTab = app.buttons["navigation.today"]
         XCTAssertTrue(todayTab.waitForExistence(timeout: 6), "Today tab did not appear")
         todayTab.tap()
         XCTAssertTrue(
@@ -452,7 +452,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         )
 
         // Return to Chat: shared recovery must reattach mid-tool and keep explicit owner Stop working.
-        let chatTab = app.descendants(matching: .any)["navigation.chat"]
+        let chatTab = app.buttons["navigation.chat"]
         XCTAssertTrue(chatTab.waitForExistence(timeout: 6), "Chat tab did not appear")
         chatTab.tap()
         XCTAssertTrue(dock.waitForExistence(timeout: 8), "Chat dock did not return")
@@ -482,7 +482,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "--screenshot-screen=chat",
         ])
 
-        let dock = app.descendants(matching: .any)["chat.dock"]
+        let dock = app.otherElements["chat.dock"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
 
         let input = app.textViews["chat.input"]
@@ -546,7 +546,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "--screenshot-screen=chat",
         ])
 
-        let dock = app.descendants(matching: .any)["chat.dock"]
+        let dock = app.otherElements["chat.dock"]
         let transcript = app.scrollViews["chat.transcript"]
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
         XCTAssertTrue(transcript.waitForExistence(timeout: 10), "Chat transcript did not appear")
@@ -567,8 +567,8 @@ final class JarvisChatRegressionUITests: XCTestCase {
         }
 
         // Fast tab switch away and right back BEFORE server acknowledgement.
-        let todayTab = app.descendants(matching: .any)["navigation.today"]
-        let chatTab = app.descendants(matching: .any)["navigation.chat"]
+        let todayTab = app.buttons["navigation.today"]
+        let chatTab = app.buttons["navigation.chat"]
         XCTAssertTrue(todayTab.waitForExistence(timeout: 6), "Today tab did not appear")
         todayTab.tap()
         XCTAssertTrue(waitUntil(timeout: 6) { !dock.exists }, "Chat did not unmount on Today switch")
@@ -858,14 +858,21 @@ final class JarvisChatRegressionUITests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) {
+        var lastElementFrame: CGRect = .zero
+        var lastDockFrame: CGRect = .zero
         let settled = waitUntil(timeout: 4) {
-            element.exists && dock.exists && !element.frame.isEmpty && !dock.frame.isEmpty
-                && element.frame.minY > headerBottom
-                && element.frame.maxY <= dock.frame.minY + 1.5
+            guard element.exists, dock.exists else { return false }
+            let elementFrame = element.frame
+            let dockFrame = dock.frame
+            lastElementFrame = elementFrame
+            lastDockFrame = dockFrame
+            return !elementFrame.isEmpty && !dockFrame.isEmpty
+                && elementFrame.minY > headerBottom
+                && elementFrame.maxY <= dockFrame.minY + 1.5
         }
         XCTAssertTrue(
             settled,
-            "[\(context)] element frame \(element.frame) did not sit strictly below visible Chat header bottom (\(headerBottom)) and above chat.dock top (\(dock.frame.minY))",
+            "[\(context)] element frame \(lastElementFrame) did not sit strictly below visible Chat header bottom (\(headerBottom)) and above chat.dock top (\(lastDockFrame.minY))",
             file: file,
             line: line
         )
@@ -879,15 +886,21 @@ final class JarvisChatRegressionUITests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) {
+        var lastElementFrame: CGRect = .zero
+        var lastDockFrame: CGRect = .zero
         let visible = waitUntil(timeout: 4) {
-            element.exists && dock.exists
-                && !element.frame.isEmpty && !dock.frame.isEmpty
-                && element.frame.maxY > headerBottom
-                && element.frame.minY < dock.frame.minY
+            guard element.exists, dock.exists else { return false }
+            let elementFrame = element.frame
+            let dockFrame = dock.frame
+            lastElementFrame = elementFrame
+            lastDockFrame = dockFrame
+            return !elementFrame.isEmpty && !dockFrame.isEmpty
+                && elementFrame.maxY > headerBottom
+                && elementFrame.minY < dockFrame.minY
         }
         XCTAssertTrue(
             visible,
-            "[\(context)] element frame \(element.frame) was not visible below Chat header bottom (\(headerBottom)) and above dock \(dock.frame)",
+            "[\(context)] element frame \(lastElementFrame) was not visible below Chat header bottom (\(headerBottom)) and above dock \(lastDockFrame)",
             file: file,
             line: line
         )
@@ -919,9 +932,11 @@ final class JarvisChatRegressionUITests: XCTestCase {
         fast: Bool = false
     ) -> XCUIElement {
         for _ in 0..<maxSwipes {
-            if target.exists && !target.frame.isEmpty && target.isHittable,
-               headerBottom == nil || target.frame.minY > (headerBottom ?? 0) {
-                return target
+            if target.exists && target.isHittable {
+                let frame = target.frame
+                if !frame.isEmpty, headerBottom == nil || frame.minY > (headerBottom ?? 0) {
+                    return target
+                }
             }
             if fast {
                 scrollView.swipeDown(velocity: .fast)
@@ -940,12 +955,15 @@ final class JarvisChatRegressionUITests: XCTestCase {
     ) {
         let start = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
         let end = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+        let dockTop = dock.exists ? dock.frame.minY : 0
         let maxSwipes = fast ? 10 : 12
         for _ in 0..<maxSwipes {
-            if finalTimestamp.exists && dock.exists
-                && !finalTimestamp.frame.isEmpty && !dock.frame.isEmpty
-                && finalTimestamp.frame.maxY <= dock.frame.minY + 1.5 {
-                break
+            if finalTimestamp.exists {
+                let tsFrame = finalTimestamp.frame
+                let effectiveDockTop = dockTop > 0 ? dockTop : (dock.exists ? dock.frame.minY : 0)
+                if !tsFrame.isEmpty && effectiveDockTop > 0 && tsFrame.maxY <= effectiveDockTop + 1.5 {
+                    break
+                }
             }
             if fast {
                 transcript.swipeUp(velocity: .fast)
@@ -1023,7 +1041,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if predicate() { return true }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
         }
         return predicate()
     }
