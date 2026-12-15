@@ -2938,5 +2938,194 @@ describe('windows-app-decision-adapter', () => {
         expect(wireJson).not.toContain(internalKey);
       }
     });
+
+    it('handles df73dd0ae negotiated-v2 vs legacy-v1 projection, v2-refusal ack, and visible select/open rows vs recent/resume boundaries', async () => {
+      // 1. Legacy v1 projected snapshot (df73dd0ae prepareSnapshot(..., false): no version/showData/checked, only open/select/resume)
+      //    returns status:'ineligible', reason:'v1_client' (not degraded) with zero v2 augmentation and zero v2 dispatch.
+      const projectedLegacyV1: WorkspaceSnapshot = {
+        windows: [],
+        contextPanelOpen: false,
+        device: { kind: 'desktop' },
+        controlContext: {
+          revision: 'rev-legacy-1',
+          surface: 'notes',
+          targets: [
+            { ref: 'rail_notes', label: 'Go to Notes page', actions: ['select'] },
+            { ref: 'note_row_1', label: 'Daily note (selected)', actions: ['open'] },
+          ],
+          recent: [
+            { ref: 'rec_1', label: 'Trip plan', actions: ['resume'] },
+          ],
+        },
+      };
+      expect(isWorkspaceSnapshot(projectedLegacyV1)).toBe(true);
+      const legacyHarness = createTestHarness({ snapshot: projectedLegacyV1 });
+      const legacyPrepared = windowsTurn.run(legacyHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(legacyHarness.request, makeBaseDecisionRequest('Open Daily note'), {
+          text: 'Open Daily note',
+        }),
+      );
+      expect(legacyPrepared.status).toBe('ineligible');
+      if (legacyPrepared.status === 'ineligible') {
+        expect(legacyPrepared.reason).toBe('v1_client');
+      }
+      expect(legacyHarness.sentCommands).toHaveLength(0);
+
+      // 2. Negotiated v2 empty-targets snapshot (df73dd0ae prepareSnapshot({ targets: [], recent: [] }, true)) is eligible for show-data.
+      const emptyV2Snapshot: WorkspaceSnapshot = {
+        windows: [],
+        contextPanelOpen: false,
+        device: { kind: 'desktop' },
+        controlContext: {
+          version: 2,
+          revision: 'rev-empty-v2',
+          surface: 'home',
+          targets: [],
+          recent: [],
+          showData: [{ topic: 'steps', periods: ['today'] }],
+        },
+      };
+      const emptyHarness = createTestHarness({ snapshot: emptyV2Snapshot });
+      const emptyRes = await windowsTurn.run(emptyHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          emptyHarness.request,
+          makeBaseDecisionRequest('Show my steps today'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('steps', 0.98),
+              win_app_data_mode: choice('view', 0.97),
+              win_app_data_period: choice('today', 0.97),
+            }),
+          new AbortController().signal,
+          { text: 'Show my steps today', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-empty-v2-sd' },
+        ),
+      );
+      expect(emptyRes.outcome.kind).toBe('show_data_applied');
+      expect(emptyHarness.sentCommands).toHaveLength(1);
+
+      // 3. Negotiated v2 snapshot with visible select/open rows (including (selected) marker), recent resume, and v2 controls:
+      //    visible open dispatches cleanly, recent resume dispatches cleanly, v2-only refusal ack withholds answer, and v2 actions never target recent.
+      const mixedV2Snapshot: WorkspaceSnapshot = {
+        windows: [],
+        contextPanelOpen: false,
+        device: { kind: 'desktop' },
+        controlContext: {
+          version: 2,
+          revision: 'rev-mixed-v2',
+          surface: 'notes',
+          targets: [
+            { ref: 'rail_tasks', label: 'Go to Tasks page', actions: ['select'] },
+            { ref: 'note_row_1', label: 'Daily note (selected)', actions: ['open', 'append'] },
+            { ref: 'note_row_2', label: 'Quarterly roadmap', actions: ['open'] },
+            { ref: 'toggle_quiet', label: 'Quiet hours', actions: ['enable', 'disable'], checked: false },
+          ],
+          recent: [
+            { ref: 'rec_chat', label: 'Budget review', actions: ['resume'] },
+          ],
+          showData: [{ topic: 'steps', periods: ['today'] }],
+        },
+      };
+
+      // 3a. Visible open row dispatches cleanly and preserves (selected) marker in Decision state.
+      const openHarness = createTestHarness({ snapshot: mixedV2Snapshot });
+      const openPrepared = windowsTurn.run(openHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(openHarness.request, makeBaseDecisionRequest('Open the note below the selected one'), {
+          text: 'Open the note below the selected one',
+        }),
+      );
+      expect(openPrepared.status).toBe('eligible');
+      if (openPrepared.status !== 'eligible') return;
+      expect(JSON.stringify(openPrepared.request.state)).toContain('(selected)');
+      const openOutcome = await windowsTurn.run(openHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(
+          openHarness.request,
+          openPrepared,
+          makeNativeDecisionResponse(openPrepared.request, {
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('open', 0.98),
+            win_app_control_target: choice('t_2', 0.97),
+          }),
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE, createCommandId: () => 'cmd-vis-open' },
+        ),
+      );
+      expect(openOutcome.kind).toBe('control_applied');
+      expect(openHarness.sentCommands).toEqual([
+        expect.objectContaining({ commandId: 'cmd-vis-open', operation: 'control', ref: 'note_row_2', action: 'open' }),
+      ]);
+
+      // 3b. Recent resume item executes on Decision fast path, while v2 extended action against recent fails before dispatch.
+      const recentHarness = createTestHarness({ snapshot: mixedV2Snapshot });
+      const recentPrepared = windowsTurn.run(recentHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(recentHarness.request, makeBaseDecisionRequest('Resume Budget review'), {
+          text: 'Resume Budget review',
+        }),
+      );
+      expect(recentPrepared.status).toBe('eligible');
+      if (recentPrepared.status !== 'eligible') return;
+      const resumeOutcome = await windowsTurn.run(recentHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(
+          recentHarness.request,
+          recentPrepared,
+          makeNativeDecisionResponse(recentPrepared.request, {
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('resume', 0.97),
+            win_app_control_target: choice('r_0', 0.97),
+          }),
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE, createCommandId: () => 'cmd-rec-resume' },
+        ),
+      );
+      expect(resumeOutcome.kind).toBe('control_applied');
+      expect(recentHarness.sentCommands).toEqual([
+        expect.objectContaining({ commandId: 'cmd-rec-resume', operation: 'control', ref: 'rec_chat', action: 'resume' }),
+      ]);
+
+      // Extended v2 action targeting recent entry (r_0) must fail closed before wire dispatch.
+      const badRecentOutcome = await windowsTurn.run(recentHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(
+          recentHarness.request,
+          recentPrepared,
+          makeNativeDecisionResponse(recentPrepared.request, {
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('enable', 0.97),
+            win_app_control_target: choice('r_0', 0.97),
+          }),
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE, createCommandId: () => 'cmd-rec-enable-blocked' },
+        ),
+      );
+      expect(badRecentOutcome.kind).toBe('error');
+      if (badRecentOutcome.kind === 'error') {
+        expect(badRecentOutcome.dispatched).toBe(false);
+        expect(badRecentOutcome.fallbackToPi).toBe(false);
+      }
+      expect(recentHarness.sentCommands).toHaveLength(1);
+
+      // 3c. Client df73dd0ae refusal ack (applied:false, outcome:'refused') yields terminal sent_refused with zero fallbackToPi.
+      const refusalHarness = createTestHarness({ snapshot: mixedV2Snapshot });
+      refusalHarness.setAutoAck('decline');
+      const refusalRes = await windowsTurn.run(refusalHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          refusalHarness.request,
+          makeBaseDecisionRequest('Turn on Quiet hours'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('enable', 0.98),
+              win_app_control_target: choice('t_3', 0.98),
+            }),
+          new AbortController().signal,
+          { text: 'Turn on Quiet hours', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-df73-refused' },
+        ),
+      );
+      expect(refusalRes.outcome.kind).toBe('error');
+      if (refusalRes.outcome.kind === 'error') {
+        expect(refusalRes.outcome.code).toBe('refused');
+        expect(refusalRes.outcome.dispatchState).toBe('sent_refused');
+        expect(refusalRes.outcome.fallbackToPi).toBe(false);
+      }
+    });
   });
 });

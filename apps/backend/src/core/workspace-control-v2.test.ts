@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { WorkspaceCalendarAvailability, WorkspaceCommand, WorkspaceControlContext, WorkspaceSnapshot } from '@jarvis/contracts';
+import {
+  isWorkspaceModelCommand,
+  isWorkspaceSnapshot,
+  type WorkspaceCalendarAvailability,
+  type WorkspaceCommand,
+  type WorkspaceControlContext,
+  type WorkspaceSnapshot,
+} from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
@@ -1364,5 +1371,132 @@ describe('Windows control v2 broker (#2563)', () => {
       ownerId: owner,
       sessionId: conn.sessionId,
     });
+  });
+
+  it('negotiates v2 snapshots per df73dd0ae workspace-feed while preserving legacy v1 projection, refusal mapping, and isWorkspaceModelCommand visible select/open compatibility', async () => {
+    // Mirror df73dd0ae workspace-feed.mjs prepareSnapshot(snapshot, useV2) projection.
+    const legacyActions = new Set(['open', 'select', 'resume']);
+    const projectLegacyV1 = (ctx: WorkspaceControlContext): WorkspaceSnapshot => ({
+      windows: [],
+      contextPanelOpen: false,
+      device: { kind: 'desktop' },
+      controlContext: {
+        revision: ctx.revision,
+        surface: ctx.surface,
+        targets: ctx.targets.flatMap((entry) => {
+          const actions = entry.actions.filter((a) => legacyActions.has(a));
+          return actions.length > 0 ? [{ ref: entry.ref, label: entry.label, actions }] : [];
+        }),
+        recent: ctx.recent.flatMap((entry) => {
+          const actions = entry.actions.filter((a) => legacyActions.has(a));
+          return actions.length > 0 ? [{ ref: entry.ref, label: entry.label, actions }] : [];
+        }),
+      },
+    });
+
+    const sampleV2: WorkspaceControlContext = {
+      version: 2,
+      revision: 'rev-df73',
+      surface: 'notes',
+      showData: [
+        { topic: 'steps', periods: ['today', 'week'] },
+        { topic: 'calendar', periods: ['today'], filters: ['free'] },
+      ],
+      targets: [
+        { ref: 'rail-notes', label: 'Go to Notes page', actions: ['select'] },
+        { ref: 'n1', label: 'Daily note (selected)', actions: ['open', 'append', 'replace', 'save'] },
+        { ref: 't1', label: 'Quiet hours', actions: ['enable', 'disable'], checked: false },
+      ],
+      recent: [
+        { ref: 'r1', label: 'Trip plan', actions: ['resume', 'open', 'grow'] },
+      ],
+    };
+
+    // 1. Legacy v1 projected snapshot (unnegotiated): rejected by v2 binding as v1_client, while legacy v1 open/select/resume still executes.
+    const { broker: v1Broker, clientId: v1ClientId, origin: v1Origin, conn: v1Conn, sent: v1Sent } = createHarness();
+    const projectedV1 = projectLegacyV1(sampleV2);
+    expect(isWorkspaceSnapshot(projectedV1)).toBe(true);
+    expect(v1Broker.updateSnapshot(owner, v1Conn.sessionId, projectedV1, v1ClientId)).toBe(true);
+    expect(v1Broker.bindWindowsControlV2(v1Origin)).toMatchObject({ ok: false, code: 'v1_client' });
+
+    for (const [ref, action] of [['rail-notes', 'select'], ['n1', 'open'], ['r1', 'resume']] as const) {
+      const cmdId = randomUUID();
+      const pending = windowsTurn.run(v1Origin, () =>
+        v1Broker.execute(owner, { commandId: cmdId, operation: 'control', revision: 'rev-df73', ref, action }, new AbortController().signal),
+      );
+      expect(v1Sent[v1Sent.length - 1]?.command).toMatchObject({ operation: 'control', ref, action });
+      v1Broker.acknowledge(owner, v1Conn.sessionId, cmdId, true);
+      await expect(pending).resolves.toBeUndefined();
+    }
+
+    // 2. Negotiated v2 snapshot (including empty targets: [] and verified DST-aware free-slot show-data) binds and dispatches cleanly.
+    const springNow = Date.parse('2026-03-29T10:00:00.000Z');
+    const { broker: v2Broker, clientId: v2ClientId, origin: v2Origin, conn: v2Conn, sent: v2Sent } = createHarness(springNow);
+    expect(v2Broker.updateSnapshot(owner, v2Conn.sessionId, {
+      windows: [],
+      contextPanelOpen: false,
+      device: { kind: 'desktop' },
+      controlContext: { version: 2, revision: 'empty-1', surface: 'home', targets: [], recent: [], showData: sampleV2.showData },
+    }, v2ClientId)).toBe(true);
+    const emptyBound = v2Broker.bindWindowsControlV2(v2Origin);
+    expect(emptyBound.ok).toBe(true);
+    if (!emptyBound.ok) return;
+
+    const springAvailability = createTrustedCalendarAvailability(
+      copenhagenDay('2026-03-28T23:00:00.000Z', '2026-03-29T22:00:00.000Z', [
+        { start: '2026-03-29T12:00:00.000Z', end: '2026-03-29T13:00:00.000Z' },
+      ]),
+      { period: 'today', expectedTimeZone: 'Europe/Copenhagen', nowMs: springNow },
+    );
+    const showPending = windowsTurn.run(v2Origin, () =>
+      v2Broker.dispatchWindowsShowDataV2(
+        emptyBound.value,
+        { topic: 'calendar', period: 'today', filter: 'free', availability: springAvailability },
+        new AbortController().signal,
+        { expectedTimeZone: 'Europe/Copenhagen' },
+      ),
+    );
+    const showCmdId = v2Sent[0]!.commandId!;
+    v2Broker.acknowledge(owner, v2Conn.sessionId, showCmdId, true);
+    await expect(showPending).resolves.toMatchObject({ applied: true, commandId: showCmdId, ownerId: owner, sessionId: v2Conn.sessionId });
+
+    // 3. A df73dd0ae client refusal ack for an unsupported v2 command maps cleanly to WindowsV2ClientRefusal (sent_refused).
+    expect(v2Broker.updateSnapshot(owner, v2Conn.sessionId, {
+      windows: [],
+      contextPanelOpen: false,
+      device: { kind: 'desktop' },
+      controlContext: sampleV2,
+    }, v2ClientId)).toBe(true);
+    const fullBound = v2Broker.bindWindowsControlV2(v2Origin);
+    expect(fullBound.ok).toBe(true);
+    if (!fullBound.ok) return;
+
+    const refusedPending = windowsTurn.run(v2Origin, () =>
+      v2Broker.dispatchWindowsControlV2(
+        fullBound.value,
+        { revision: 'rev-df73', ref: 't1', action: 'enable' },
+        new AbortController().signal,
+      ),
+    );
+    v2Broker.acknowledge(
+      owner,
+      v2Conn.sessionId,
+      v2Sent[1]!.commandId!,
+      false,
+      'This command is unavailable on this version of Jarvis Windows.',
+      'refused',
+    );
+    await expect(refusedPending).rejects.toSatisfy((error: unknown) =>
+      error instanceof WindowsV2ClientRefusal &&
+      error.dispatchState === 'sent_refused',
+    );
+
+    // 4. Server-only exclusion boundary: isWorkspaceModelCommand allows visible v1 select/open (compatible with #2553 af1044f43 visibleControlsOnly)
+    // while continuing to block all v2-only show-data and extended control actions/fields.
+    expect(isWorkspaceModelCommand({ commandId: 'm-sel', operation: 'control', revision: 'rev-df73', ref: 'rail-notes', action: 'select' })).toBe(true);
+    expect(isWorkspaceModelCommand({ commandId: 'm-open', operation: 'control', revision: 'rev-df73', ref: 'n1', action: 'open' })).toBe(true);
+    expect(isWorkspaceModelCommand({ commandId: 'm-v2-act', operation: 'control', revision: 'rev-df73', ref: 't1', action: 'enable' })).toBe(false);
+    expect(isWorkspaceModelCommand({ commandId: 'm-v2-app', operation: 'control', revision: 'rev-df73', ref: 'n1', action: 'append', text: 'x' })).toBe(false);
+    expect(isWorkspaceModelCommand({ commandId: 'm-v2-sd', operation: 'show-data', topic: 'steps', period: 'today' })).toBe(false);
   });
 });

@@ -361,6 +361,7 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     expect(receipt).toEqual({
       applied: true,
       commandId: commandEvent.data.command.commandId,
+      ownerId: owner,
       operation: 'show-data',
       topic: 'calendar',
       period: 'today',
