@@ -37,9 +37,25 @@ final class JarvisDeploymentsController {
     var editVersionUpgradeOption = ""
     var editRaiPolicyName = ""
 
-    private var loadGeneration = 0
-    private var discoveryGeneration = 0
-    private var discoveryTask: Task<Void, Never>?
+    private struct RefreshContext {
+        let client: JarvisSettingsClient?
+        let onFailure: (Error) -> Void
+        let onRefreshSettings: () async -> Void
+        let onEnsureSettingsFresh: () async -> Void
+    }
+
+    @ObservationIgnored private var loadGeneration = 0
+    @ObservationIgnored private var discoveryGeneration = 0
+    @ObservationIgnored private var discoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var coalescer = JarvisModelsRefreshCoalescer()
+    @ObservationIgnored private var activeRefreshContext: RefreshContext?
+    @ObservationIgnored private var activeRequestWasVerified = false
+    @ObservationIgnored private var isViewVisible = false
+    @ObservationIgnored private var isAppActive = true
+
+    var isPageVisible: Bool { isViewVisible && isAppActive }
+    var hasDeferredVerifiedRefresh: Bool { coalescer.deferredWhileHidden }
 
     var managedDeployments: [JarvisManagedDeployment] {
         baseOptions?.deployments ?? filteredOptions?.deployments ?? []
@@ -147,37 +163,184 @@ final class JarvisDeploymentsController {
         return JarvisDeploymentOptionsLogic.validDetailedRequest(draft) ? draft : nil
     }
 
-    func loadInitialIfNeeded(client: JarvisSettingsClient?, onFailure: @escaping (Error) -> Void) async {
-        guard baseOptions == nil && catalogue == nil && !isLoading else { return }
-        await refreshAll(client: client, bypassCaches: false, onFailure: onFailure, onRefreshSettings: {})
+    func setVisible(_ visible: Bool) {
+        isViewVisible = visible
+        if !visible {
+            cancelTasks()
+        }
+    }
+
+    func setSceneActive(_ active: Bool) {
+        isAppActive = active
+    }
+
+    func loadInitialIfNeeded(
+        client: JarvisSettingsClient?,
+        onFailure: @escaping (Error) -> Void,
+        onRefreshSettings: @escaping () async -> Void = {},
+        onEnsureSettingsFresh: @escaping () async -> Void = {}
+    ) async {
+        updateRefreshContext(
+            client: client,
+            onFailure: onFailure,
+            onRefreshSettings: onRefreshSettings,
+            onEnsureSettingsFresh: onEnsureSettingsFresh
+        )
+        guard baseOptions == nil && catalogue == nil else {
+            await refreshDeferredIfNeeded(
+                client: client,
+                onFailure: onFailure,
+                onRefreshSettings: onRefreshSettings,
+                onEnsureSettingsFresh: onEnsureSettingsFresh
+            )
+            return
+        }
+        let started = coalescer.consumeDeferredOnAppear()
+            ?? coalescer.enqueue(JarvisModelsRefreshCoalescer.Request(bypassCaches: false), isVisible: true)
+        await startOrJoinRefresh(started)
+    }
+
+    func handleSettingsChanged(
+        client: JarvisSettingsClient?,
+        onFailure: @escaping (Error) -> Void,
+        onRefreshSettings: @escaping () async -> Void,
+        onEnsureSettingsFresh: @escaping () async -> Void = {}
+    ) async {
+        await refreshAll(
+            client: client,
+            bypassCaches: true,
+            verifiedCompletion: true,
+            requireVisible: true,
+            onFailure: onFailure,
+            onRefreshSettings: onRefreshSettings,
+            onEnsureSettingsFresh: onEnsureSettingsFresh
+        )
+    }
+
+    func refreshDeferredIfNeeded(
+        client: JarvisSettingsClient?,
+        onFailure: @escaping (Error) -> Void,
+        onRefreshSettings: @escaping () async -> Void,
+        onEnsureSettingsFresh: @escaping () async -> Void = {}
+    ) async {
+        guard isPageVisible else { return }
+        updateRefreshContext(
+            client: client,
+            onFailure: onFailure,
+            onRefreshSettings: onRefreshSettings,
+            onEnsureSettingsFresh: onEnsureSettingsFresh
+        )
+        let started = coalescer.consumeDeferredOnAppear()
+        await startOrJoinRefresh(started)
     }
 
     func refreshAll(
         client: JarvisSettingsClient?,
         bypassCaches: Bool,
+        verifiedCompletion: Bool = false,
+        requireVisible: Bool = false,
         onFailure: @escaping (Error) -> Void,
-        onRefreshSettings: @escaping () async -> Void
+        onRefreshSettings: @escaping () async -> Void,
+        onEnsureSettingsFresh: (() async -> Void)? = nil
     ) async {
-        loadGeneration += 1
-        let generation = loadGeneration
-        defer { if loadGeneration == generation { isLoading = false } }
-        guard let client else {
+        updateRefreshContext(
+            client: client,
+            onFailure: onFailure,
+            onRefreshSettings: onRefreshSettings,
+            onEnsureSettingsFresh: onEnsureSettingsFresh
+        )
+        let visible = requireVisible ? isPageVisible : true
+        let started = coalescer.enqueue(
+            JarvisModelsRefreshCoalescer.Request(
+                bypassCaches: bypassCaches,
+                verifiedCompletion: verifiedCompletion
+            ),
+            isVisible: visible
+        )
+        await startOrJoinRefresh(started)
+    }
+
+    private func updateRefreshContext(
+        client: JarvisSettingsClient?,
+        onFailure: @escaping (Error) -> Void,
+        onRefreshSettings: @escaping () async -> Void,
+        onEnsureSettingsFresh: (() async -> Void)?
+    ) {
+        let ensureFresh = onEnsureSettingsFresh ?? activeRefreshContext?.onEnsureSettingsFresh ?? {}
+        activeRefreshContext = RefreshContext(
+            client: client,
+            onFailure: onFailure,
+            onRefreshSettings: onRefreshSettings,
+            onEnsureSettingsFresh: ensureFresh
+        )
+    }
+
+    private func startOrJoinRefresh(_ initial: JarvisModelsRefreshCoalescer.Request?) async {
+        if let initial {
+            loadGeneration += 1
+            let generation = loadGeneration
+            isLoading = true
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.drainRefreshLoop(initial: initial, generation: generation)
+            }
+            refreshTask = task
+            await task.value
+        } else if let existing = refreshTask {
+            await existing.value
+        }
+    }
+
+    private func drainRefreshLoop(
+        initial: JarvisModelsRefreshCoalescer.Request,
+        generation: Int
+    ) async {
+        defer {
+            if loadGeneration == generation {
+                isLoading = false
+                refreshTask = nil
+                activeRequestWasVerified = false
+            }
+        }
+        var current: JarvisModelsRefreshCoalescer.Request? = initial
+        while let request = current {
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            await performRefreshPass(request, generation: generation)
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            activeRequestWasVerified = false
+            current = coalescer.completeCurrentPass(isVisible: isPageVisible)
+        }
+    }
+
+    private func performRefreshPass(
+        _ request: JarvisModelsRefreshCoalescer.Request,
+        generation: Int
+    ) async {
+        guard let context = activeRefreshContext, let client = context.client else {
             errorMessage = nil
-            isLoading = false
             return
         }
-        isLoading = true
-        if bypassCaches {
-            await JarvisAppCache.invalidateAll(.settings)
+        activeRequestWasVerified = request.verifiedCompletion
+        let hadPendingBefore = hasPendingApproval
+        let pendingNameBefore = pendingApprovalName
+
+        if request.bypassCaches {
+            await JarvisAppCache.invalidateModelSettings()
         }
+        guard !Task.isCancelled, loadGeneration == generation else { return }
+
+        var optionsSucceeded = false
+        var modelsSucceeded = false
 
         // 1. Refresh owner deployment-options (base, plus exact filtered query if active).
+        // Preserve any in-progress request or inline edit drafts across refreshes.
         do {
             let freshOptions = try await client.loadDeploymentOptions()
             guard !Task.isCancelled, loadGeneration == generation else { return }
             baseOptions = freshOptions
             optionsUnavailable = false
             errorMessage = nil
+            optionsSucceeded = true
         } catch {
             guard !Task.isCancelled, loadGeneration == generation else { return }
             if JarvisDeploymentOptionsLogic.isOptionsRouteUnavailable(error) {
@@ -185,63 +348,67 @@ final class JarvisDeploymentsController {
                 baseOptions = nil
                 filteredOptions = nil
                 showDetailedOptions = true
+                optionsSucceeded = true
             } else {
                 errorMessage = Self.displayMessage(for: error)
-                onFailure(error)
+                context.onFailure(error)
             }
         }
 
-        if !optionsUnavailable, !trimmedModelName.isEmpty {
+        if !optionsUnavailable,
+           !trimmedModelName.isEmpty,
+           JarvisDeploymentOptionsLogic.validModelName(trimmedModelName) {
             let trimmedVersion = version.trimmingCharacters(in: .whitespacesAndNewlines)
             if let filtered = try? await client.loadDeploymentOptions(
                 model: trimmedModelName,
                 version: trimmedVersion.isEmpty ? nil : trimmedVersion
             ), !Task.isCancelled, loadGeneration == generation {
                 filteredOptions = filtered
-                applyDiscoveredDefaultsIfEmpty()
             }
         }
 
-        // 2. Refresh usable /models catalogue (bypassing cache when requested).
-        if bypassCaches {
-            do {
-                let freshModels = try await client.loadModels()
-                guard !Task.isCancelled, loadGeneration == generation else { return }
-                catalogue = freshModels
-            } catch {
-                guard !Task.isCancelled, loadGeneration == generation else { return }
-                if baseOptions == nil {
-                    errorMessage = Self.displayMessage(for: error)
-                }
-                onFailure(error)
-            }
-        } else {
-            let repository: JarvisRepository<JarvisModelCatalogue> = await JarvisAppCache.repository(
-                .settings, scope: "deployments"
-            ) { _ in
-                .modified(try await client.loadModels(), validator: nil)
-            }
+        // 2. Refresh usable /models catalogue through the repository so mid-flight invalidations
+        // discard stale writes and verified completions repopulate the cache cleanly.
+        let repository: JarvisRepository<JarvisModelCatalogue> = await JarvisAppCache.repository(
+            .settings, scope: "deployments"
+        ) { _ in
+            .modified(try await client.loadModels(), validator: nil)
+        }
+        guard !Task.isCancelled, loadGeneration == generation else { return }
+        for await update in repository.updates(force: request.bypassCaches) {
             guard !Task.isCancelled, loadGeneration == generation else { return }
-            for await update in repository.updates(force: false) {
-                guard !Task.isCancelled, loadGeneration == generation else { return }
-                switch update {
-                case .cached(let fresh, _), .fresh(let fresh):
-                    catalogue = fresh
-                case .refreshing:
-                    break
-                case .failed(let failure, _):
-                    if baseOptions == nil {
-                        errorMessage = Self.displayMessage(for: failure)
-                    }
-                    onFailure(failure)
+            switch update {
+            case .cached(let fresh, _), .fresh(let fresh):
+                catalogue = fresh
+                modelsSucceeded = true
+            case .refreshing:
+                break
+            case .failed(let failure, _):
+                if baseOptions == nil {
+                    errorMessage = Self.displayMessage(for: failure)
                 }
+                context.onFailure(failure)
             }
         }
 
         // 3. Refresh /settings so options.roles reflects newly Succeeded compatible deployments without
-        // overwriting unsaved edits in JarvisSettingsSaveModel.
-        if bypassCaches {
-            await onRefreshSettings()
+        // overwriting unsaved edits in JarvisSettingsSaveModel or switching any active role.
+        if request.bypassCaches {
+            await context.onRefreshSettings()
+        } else {
+            await context.onEnsureSettingsFresh()
+        }
+        guard !Task.isCancelled, loadGeneration == generation else { return }
+
+        if request.verifiedCompletion,
+           optionsSucceeded,
+           modelsSucceeded,
+           hadPendingBefore,
+           hasPendingApproval,
+           pendingApprovalName == pendingNameBefore,
+           !hasNonSucceededDeployment {
+            hasPendingApproval = false
+            pendingApprovalName = nil
         }
     }
 
@@ -511,6 +678,10 @@ final class JarvisDeploymentsController {
     }
 
     func cancelTasks() {
+        coalescer.cancelForDisappear(currentWasVerified: activeRequestWasVerified)
+        activeRequestWasVerified = false
+        refreshTask?.cancel()
+        refreshTask = nil
         discoveryTask?.cancel()
         discoveryTask = nil
         loadGeneration += 1

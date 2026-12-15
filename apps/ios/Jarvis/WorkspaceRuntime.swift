@@ -530,6 +530,9 @@ final class WorkspaceRuntime: ObservableObject {
                     phoneCommands.connectionInterrupted()
                     cancelDeviceLookups()
                     connectionStatus = .reconnecting
+                case .settingsChanged:
+                    await JarvisAppCache.invalidateModelSettings()
+                    NotificationCenter.default.post(name: .jarvisSettingsChanged, object: nil)
                 case .pendingConfirmationsChanged, .activityChanged, .factoryBoardChanged, .chatToolActivity, .unknown:
                     break
                 }

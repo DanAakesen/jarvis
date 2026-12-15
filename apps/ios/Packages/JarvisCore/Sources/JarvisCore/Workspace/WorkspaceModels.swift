@@ -141,6 +141,7 @@ public enum WorkspaceEvent: Equatable, Sendable {
     case pendingConfirmationsChanged
     case activityChanged
     case factoryBoardChanged
+    case settingsChanged
     case chatToolActivity(ChatToolActivity)
     case workspaceReady(sessionId: String, trustedBlobHost: String?)
     case workspaceCommand(

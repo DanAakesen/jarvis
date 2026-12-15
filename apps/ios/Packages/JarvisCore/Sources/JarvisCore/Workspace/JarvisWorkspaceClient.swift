@@ -303,6 +303,8 @@ public final class JarvisWorkspaceClient: Sendable {
             decoded = .activityChanged
         case "board":
             decoded = .factoryBoardChanged
+        case "settings_changed":
+            decoded = .settingsChanged
         case "status":
             guard let status = try? JSONDecoder().decode(WorkspaceStatusEvent.self, from: Data(event.data.utf8)) else {
                 throw JarvisWorkspaceClientError.invalidResponse

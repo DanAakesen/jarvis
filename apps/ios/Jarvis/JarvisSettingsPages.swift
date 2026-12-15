@@ -138,6 +138,7 @@ struct JarvisSettingsModelsPage: View {
     var fixtureMode = false
     var onFailure: (Error) -> Void = { _ in }
     var onRefreshSettings: () async -> Void = {}
+    var onEnsureSettingsFresh: () async -> Void = {}
     let onOpen: (JarvisSettingsPageID) -> Void
 
     @State private var section: Section
@@ -155,6 +156,7 @@ struct JarvisSettingsModelsPage: View {
         fixtureMode: Bool = false,
         onFailure: @escaping (Error) -> Void = { _ in },
         onRefreshSettings: @escaping () async -> Void = {},
+        onEnsureSettingsFresh: @escaping () async -> Void = {},
         onOpen: @escaping (JarvisSettingsPageID) -> Void
     ) {
         self.model = model
@@ -166,6 +168,7 @@ struct JarvisSettingsModelsPage: View {
         self.fixtureMode = fixtureMode
         self.onFailure = onFailure
         self.onRefreshSettings = onRefreshSettings
+        self.onEnsureSettingsFresh = onEnsureSettingsFresh
         self.onOpen = onOpen
         _section = State(initialValue: initialSection)
     }
@@ -262,26 +265,53 @@ struct JarvisSettingsModelsPage: View {
             }
         }
         .jarvisPageBackground()
+        .onAppear {
+            deploymentsController.setSceneActive(scenePhase == .active)
+            deploymentsController.setVisible(true)
+            Task { await refreshDeferredIfNeeded() }
+        }
         .task {
+            deploymentsController.setSceneActive(scenePhase == .active)
+            deploymentsController.setVisible(true)
             if startsDetailedRequest { deploymentsController.showDetailedOptions = true }
-            await deploymentsController.loadInitialIfNeeded(client: resolvedClient, onFailure: onFailure)
+            await deploymentsController.loadInitialIfNeeded(
+                client: resolvedClient,
+                onFailure: onFailure,
+                onRefreshSettings: onRefreshSettings,
+                onEnsureSettingsFresh: onEnsureSettingsFresh
+            )
         }
         .onDisappear {
             model.flush()
-            deploymentsController.cancelTasks()
+            deploymentsController.setVisible(false)
         }
         .onChange(of: scenePhase) { _, phase in
+            deploymentsController.setSceneActive(phase == .active)
             if phase == .background {
                 model.flush()
-            } else if phase == .active, deploymentsController.hasPendingApproval {
-                Task { await refreshAll(bypassCaches: true) }
+            } else if phase == .active {
+                if deploymentsController.hasDeferredVerifiedRefresh {
+                    Task { await refreshDeferredIfNeeded() }
+                } else if deploymentsController.hasPendingApproval {
+                    Task { await refreshAll(bypassCaches: true, requireVisible: true) }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisSettingsChanged)) { _ in
+            Task {
+                await deploymentsController.handleSettingsChanged(
+                    client: resolvedClient,
+                    onFailure: onFailure,
+                    onRefreshSettings: onRefreshSettings,
+                    onEnsureSettingsFresh: onEnsureSettingsFresh
+                )
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisApprovalActionCompleted)) { _ in
-            Task { await refreshAll(bypassCaches: true) }
+            Task { await refreshAll(bypassCaches: true, requireVisible: true) }
         }
         .sheet(isPresented: $activityOpen, onDismiss: {
-            Task { await refreshAll(bypassCaches: true) }
+            Task { await refreshAll(bypassCaches: true, requireVisible: true) }
         }) {
             if let activityModel {
                 JarvisActivitySheet(model: activityModel, kind: .activity) { _ in
@@ -375,12 +405,23 @@ struct JarvisSettingsModelsPage: View {
         activityOpen = true
     }
 
-    private func refreshAll(bypassCaches: Bool) async {
+    private func refreshAll(bypassCaches: Bool, requireVisible: Bool = false) async {
         await deploymentsController.refreshAll(
             client: resolvedClient,
             bypassCaches: bypassCaches,
+            requireVisible: requireVisible,
             onFailure: onFailure,
-            onRefreshSettings: onRefreshSettings
+            onRefreshSettings: onRefreshSettings,
+            onEnsureSettingsFresh: onEnsureSettingsFresh
+        )
+    }
+
+    private func refreshDeferredIfNeeded() async {
+        await deploymentsController.refreshDeferredIfNeeded(
+            client: resolvedClient,
+            onFailure: onFailure,
+            onRefreshSettings: onRefreshSettings,
+            onEnsureSettingsFresh: onEnsureSettingsFresh
         )
     }
 }

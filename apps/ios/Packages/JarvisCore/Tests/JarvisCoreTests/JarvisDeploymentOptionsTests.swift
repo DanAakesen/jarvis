@@ -286,7 +286,7 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
             credentials: []
         )
         await MainActor.run {
-            let saveModel = JarvisSettingsSaveModel(client: nil)
+            let saveModel = JarvisSettingsSaveModel(save: { _ in initial }, sleep: { _ in })
             _ = saveModel.receive(initial)
             saveModel.set("identity.description", .string("Unsaved edit"), timing: .staged)
             let ticket = saveModel.beginRead()
@@ -294,6 +294,76 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
             XCTAssertEqual(saveModel.string("identity.description"), "Unsaved edit")
             XCTAssertEqual(saveModel.string("roles.chat.model"), "gpt-5.4")
         }
+    }
+
+    func testWorkspaceClientDecodesSettingsChangedAndPreservesNowAndUnknownEvents() async throws {
+        let frames = [
+            "event: settings_changed\ndata: {}\n\n",
+            "event: now\ndata: {}\n\n",
+            "event: future_model_notice\ndata: {\"v\":1}\n\n",
+        ]
+        let transport = SettingsChangedSSETransport(frames: frames)
+        let client = JarvisWorkspaceClient(
+            client: try JarvisClient(
+                configuration: JarvisClientConfiguration(
+                    baseURL: URL(string: "https://api.example.invalid/api")!,
+                    retryPolicy: RetryPolicy()
+                ),
+                transport: transport,
+                tokenStore: DeploymentOptionsTokenStore(token: "js.fixture"),
+                accessTokenProvider: DeploymentOptionsTokenProvider(token: "entra.fixture.token")
+            )
+        )
+
+        var iterator = client.events().makeAsyncIterator()
+        let first = try await iterator.next()
+        let second = try await iterator.next()
+        let third = try await iterator.next()
+        let paths = await transport.recordedPaths()
+        await transport.finish()
+
+        XCTAssertEqual(first, .settingsChanged)
+        XCTAssertEqual(second, .pendingConfirmationsChanged)
+        XCTAssertEqual(third, .unknown(name: "future_model_notice", data: "{\"v\":1}"))
+        XCTAssertEqual(paths, ["/api/now/events"])
+    }
+
+    func testModelsRefreshCoalescerDefersWhileHiddenAndPreservesOverlappingVerifiedCompletion() {
+        var coalescer = JarvisModelsRefreshCoalescer()
+
+        // Hidden screen: verified settings_changed defers without starting network work.
+        XCTAssertNil(
+            coalescer.enqueue(.init(bypassCaches: true, verifiedCompletion: true), isVisible: false)
+        )
+        XCTAssertFalse(coalescer.isRunning)
+        XCTAssertTrue(coalescer.deferredWhileHidden)
+
+        // Becoming visible consumes the deferred verified update once.
+        let onAppear = coalescer.consumeDeferredOnAppear()
+        XCTAssertEqual(onAppear, .init(bypassCaches: true, verifiedCompletion: true))
+        XCTAssertTrue(coalescer.isRunning)
+        XCTAssertFalse(coalescer.deferredWhileHidden)
+        XCTAssertNil(coalescer.completeCurrentPass(isVisible: true))
+        XCTAssertFalse(coalescer.isRunning)
+
+        // Approval/foreground refresh starts; overlapping settings_changed + sheet dismiss coalesce into one trailing pass.
+        let approvalStart = coalescer.enqueue(.init(bypassCaches: true, verifiedCompletion: false), isVisible: true)
+        XCTAssertEqual(approvalStart, .init(bypassCaches: true, verifiedCompletion: false))
+        XCTAssertNil(coalescer.enqueue(.init(bypassCaches: true, verifiedCompletion: true), isVisible: true))
+        XCTAssertNil(coalescer.enqueue(.init(bypassCaches: true, verifiedCompletion: false), isVisible: true))
+
+        let trailing = coalescer.completeCurrentPass(isVisible: true)
+        XCTAssertEqual(trailing, .init(bypassCaches: true, verifiedCompletion: true))
+        XCTAssertTrue(coalescer.isRunning)
+        XCTAssertNil(coalescer.completeCurrentPass(isVisible: true))
+        XCTAssertFalse(coalescer.isRunning)
+
+        // Disappearing mid-verified pass retains deferredWhileHidden so next entry refreshes.
+        _ = coalescer.enqueue(.init(bypassCaches: true, verifiedCompletion: true), isVisible: true)
+        coalescer.cancelForDisappear(currentWasVerified: true)
+        XCTAssertFalse(coalescer.isRunning)
+        XCTAssertNil(coalescer.pending)
+        XCTAssertTrue(coalescer.deferredWhileHidden)
     }
 
     private func makeClient(
@@ -367,4 +437,42 @@ private actor DeploymentOptionsTokenProvider: AccessTokenProvider {
 
     func currentToken(for request: HTTPRequest) async throws -> String { token }
     func requestSignIn() async {}
+}
+
+private actor SettingsChangedSSETransport: HTTPTransport {
+    private let frames: [String]
+    private var paths: [String] = []
+    private var continuation: AsyncThrowingStream<Data, any Error>.Continuation?
+
+    init(frames: [String]) {
+        self.frames = frames
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        paths.append(request.url.path)
+        return HTTPResponse(statusCode: 404, body: Data())
+    }
+
+    func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+        paths.append(request.url.path)
+        let (body, streamContinuation) = AsyncThrowingStream.makeStream(of: Data.self, throwing: (any Error).self)
+        for frame in frames {
+            streamContinuation.yield(Data(frame.utf8))
+        }
+        continuation = streamContinuation
+        return HTTPStreamResponse(
+            statusCode: 200,
+            headers: ["content-type": "text/event-stream"],
+            body: body
+        )
+    }
+
+    func finish() {
+        continuation?.finish()
+        continuation = nil
+    }
+
+    func recordedPaths() -> [String] {
+        paths
+    }
 }

@@ -1768,7 +1768,7 @@ final class JarvisChatModel: ObservableObject {
                             _ = await reattachActiveTurnIfNeeded()
                         }
                     }
-                default:
+                case .settingsChanged, .workspaceCommand, .workspaceCancel, .connectionInterrupted, .unknown:
                     break
                 }
             }

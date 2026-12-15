@@ -563,6 +563,9 @@ struct JarvisSettingsArea: View {
                 await JarvisAppCache.invalidate(.settings)
                 await reload(force: true)
             },
+            onEnsureSettingsFresh: {
+                await reload(force: false)
+            },
             onOpen: { path.append($0) }
         )
     }

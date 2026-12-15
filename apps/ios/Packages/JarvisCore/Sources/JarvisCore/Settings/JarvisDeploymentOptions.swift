@@ -448,3 +448,85 @@ public enum JarvisDeploymentOptionsLogic {
         value.range(of: pattern, options: .regularExpression) != nil
     }
 }
+
+/// Coalesces overlapping Models refreshes so approval, foreground, manual, and verified `settings_changed`
+/// triggers never spawn duplicate parallel reads and never drop a verified completion arriving mid-refresh.
+public struct JarvisModelsRefreshCoalescer: Equatable, Sendable {
+    public struct Request: Equatable, Sendable {
+        public var bypassCaches: Bool
+        public var verifiedCompletion: Bool
+
+        public init(bypassCaches: Bool, verifiedCompletion: Bool = false) {
+            self.bypassCaches = bypassCaches
+            self.verifiedCompletion = verifiedCompletion
+        }
+
+        public mutating func merge(_ other: Request) {
+            bypassCaches = bypassCaches || other.bypassCaches
+            verifiedCompletion = verifiedCompletion || other.verifiedCompletion
+        }
+    }
+
+    public private(set) var isRunning = false
+    public private(set) var pending: Request?
+    public private(set) var deferredWhileHidden = false
+
+    public init() {}
+
+    /// Enqueues a refresh request. Starts immediately if idle and visible; coalesces into one trailing pass
+    /// if a pass is already in flight; defers verified/cache-bypassing updates while hidden so no network work
+    /// runs until the Models screen is visible again.
+    public mutating func enqueue(_ request: Request, isVisible: Bool) -> Request? {
+        guard isVisible else {
+            if request.verifiedCompletion || request.bypassCaches {
+                deferredWhileHidden = true
+            }
+            return nil
+        }
+        if isRunning {
+            if var existing = pending {
+                existing.merge(request)
+                pending = existing
+            } else {
+                pending = request
+            }
+            return nil
+        }
+        isRunning = true
+        return request
+    }
+
+    /// Completes the active pass and returns the single coalesced trailing request if any arrived in flight.
+    public mutating func completeCurrentPass(isVisible: Bool) -> Request? {
+        guard isRunning else { return nil }
+        guard let next = pending else {
+            isRunning = false
+            return nil
+        }
+        pending = nil
+        guard isVisible else {
+            if next.verifiedCompletion || next.bypassCaches {
+                deferredWhileHidden = true
+            }
+            isRunning = false
+            return nil
+        }
+        return next
+    }
+
+    /// Consumes a deferred update when Models becomes visible again and returns the bypass-cache request to run.
+    public mutating func consumeDeferredOnAppear() -> Request? {
+        guard deferredWhileHidden else { return nil }
+        deferredWhileHidden = false
+        return enqueue(Request(bypassCaches: true, verifiedCompletion: true), isVisible: true)
+    }
+
+    /// Cancels active execution when Models disappears, preserving any unfinished verified completion for re-entry.
+    public mutating func cancelForDisappear(currentWasVerified: Bool) {
+        if currentWasVerified || pending?.verifiedCompletion == true {
+            deferredWhileHidden = true
+        }
+        isRunning = false
+        pending = nil
+    }
+}
