@@ -771,7 +771,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
                 "id": id,
                 "name": "\(id).jpg",
                 "contentType": "image/jpeg",
-                "sizeBytes": 128,
+                "size": 128,
             ]
         }
         func makePage(_ rows: [[String: Any]], nextCursor: String? = nil) throws -> ChatHistoryPage {
@@ -857,6 +857,10 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             makeRow("10", sessionID: "12", role: "dan", text: "Prior watermark"),
             makeRow("42", sessionID: "12", role: "dan", text: "Analyze this", attachmentIDs: ["att-mine"]),
         ], nextCursor: nil)
+        XCTAssertEqual(page1.messages.count, 51)
+        XCTAssertEqual(page2.messages.last?.attachments, [
+            ChatHistoryAttachment(id: "att-mine", name: "att-mine.jpg", contentType: "image/jpeg", size: 128),
+        ])
 
         var requestedCursors: [String?] = []
         var requestedSessions: [String] = []
@@ -909,9 +913,9 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         let exhaustedResult = await ChatDispatchedSubmissionReconciler.reconcile(
             pending: ledger.pendingSubmission,
             fallbackSessionID: ledger.pendingSubmissionSessionID,
+            maxPages: 2,
             isSending: { false },
             isSuspended: { false },
-            maxPages: 2,
             reattachActiveTurn: { _ in .noActiveTurn },
             fetchSessionHistoryPage: { _, _ in
                 pageFetchCount += 1

@@ -1285,11 +1285,13 @@ final class JarvisClientTransportTests: XCTestCase {
             XCTFail("Expected staleConnection on 409")
         } catch JarvisWorkspaceClientError.staleConnection {}
 
-        // S2 must remain intact and accept a register call.
+        // S2 must remain intact and accept a register call on POST /api/now/workspace/state.
         try await client.register(
             WorkspaceSnapshot(windows: [], contextPanelOpen: false, device: WorkspaceDevice(kind: .phone, label: "iPhone")),
             sessionId: s2
         )
+        let registerSessions = await transport.recordedRegisterSessionIDs()
+        XCTAssertEqual(registerSessions, [s2])
         await transport.finishStream(index: 1)
     }
 
@@ -1573,7 +1575,7 @@ private actor WorkspaceReconnectTransport: HTTPTransport {
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        if request.url.path.hasSuffix("/register") {
+        if request.method == .post && request.url.path == "/api/now/workspace/state" {
             if let body = request.body,
                let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                let sessionId = object["sessionId"] as? String {
@@ -1581,7 +1583,9 @@ private actor WorkspaceReconnectTransport: HTTPTransport {
             }
             return HTTPResponse(statusCode: 204, body: Data())
         }
-        if request.url.path.hasSuffix("/ack") {
+        if request.method == .post &&
+            request.url.path.hasPrefix("/api/now/workspace/commands/") &&
+            request.url.path.hasSuffix("/ack") {
             if let body = request.body,
                let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                let sessionId = object["sessionId"] as? String {
@@ -1598,7 +1602,7 @@ private actor WorkspaceReconnectTransport: HTTPTransport {
             }
             return HTTPResponse(statusCode: 204, body: Data())
         }
-        return HTTPResponse(statusCode: 204, body: Data())
+        return HTTPResponse(statusCode: 404, body: Data())
     }
 
     func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {

@@ -60,9 +60,7 @@ final class WorkspaceRuntime: ObservableObject {
     private var isRunActive = false
     private var keepStreamOpenInBackground = false
     private var streamTask: Task<Void, Never>?
-    private var pendingSnapshotTask: Task<Void, Never>?
-    private var snapshotPublishSequence: UInt64 = 0
-    private var capabilityPublishState = WorkspaceCapabilityPublishState()
+    private let snapshotPublisher = WorkspaceSnapshotPublishCoordinator()
     private let suspensionCoordinator = WorkspaceBackgroundSuspensionCoordinator()
     private var phoneCommands = WorkspacePhoneCommandCoordinator()
     private var deviceLookups: [String: Task<Void, Never>] = [:]
@@ -155,17 +153,9 @@ final class WorkspaceRuntime: ObservableObject {
         let republishCapabilities: (@MainActor @Sendable () async -> Void)?
         if keepStreamOpen,
            let sessionToRepublish = activeSessionID,
-           workspaceClient != nil,
-           capabilityPublishState.shouldPublish(available: false) {
+           workspaceClient != nil {
             let origin = currentConnectionOrigin(sessionId: sessionToRepublish)
-            republishCapabilities = { [weak self] in
-                guard let self else { return }
-                await self.awaitSerializedSnapshotPublish(
-                    origin: origin,
-                    updateStatusOnSuccess: false,
-                    updateStatusOnError: false
-                )
-            }
+            republishCapabilities = prepareBackgroundDowngrade(origin: origin)
         } else {
             republishCapabilities = nil
         }
@@ -203,7 +193,7 @@ final class WorkspaceRuntime: ObservableObject {
         guard !phoneCommands.isBackgrounded else { return }
         guard let sessionToRepublish = activeSessionID, workspaceClient != nil else { return }
         let targetAvailable = effectivePhoneLookupsAvailable
-        guard capabilityPublishState.shouldPublish(available: targetAvailable) else { return }
+        guard snapshotPublisher.shouldPublish(available: targetAvailable) else { return }
         let origin = currentConnectionOrigin(sessionId: sessionToRepublish)
         enqueueSnapshotPublish(origin: origin, updateStatusOnSuccess: true, updateStatusOnError: true)
     }
@@ -235,23 +225,27 @@ final class WorkspaceRuntime: ObservableObject {
         guard locked != wasLocked || !pending.isEmpty else { return }
         guard let sessionToRepublish = activeSessionID, workspaceClient != nil else { return }
         let targetAvailable = effectivePhoneLookupsAvailable
-        let needsRepublish = capabilityPublishState.shouldPublish(available: targetAvailable)
-        guard needsRepublish || !pending.isEmpty else { return }
         let origin = currentConnectionOrigin(sessionId: sessionToRepublish)
         if locked || phoneCommands.isBackgrounded || !pending.isEmpty {
-            let extraWork: (@MainActor @Sendable () async -> Void)? = needsRepublish ? { [weak self] in
-                guard let self else { return }
-                await self.awaitSerializedSnapshotPublish(
-                    origin: origin,
-                    updateStatusOnSuccess: false,
-                    updateStatusOnError: false
-                )
-            } : nil
+            let extraWork: (@MainActor @Sendable () async -> Void)?
+            if !targetAvailable {
+                if suspensionCoordinator.activeSuspendToken != nil &&
+                    snapshotPublisher.hasPendingPublish(origin: origin, available: false) {
+                    // An active background suspension cycle is already protecting this exact downgrade.
+                    extraWork = nil
+                } else {
+                    extraWork = prepareBackgroundDowngrade(origin: origin)
+                }
+            } else {
+                extraWork = nil
+            }
+            guard extraWork != nil || !pending.isEmpty else { return }
             startIndependentBackgroundSuspension(
                 name: "jarvis.workspace.lock.capabilities",
                 extraWork: extraWork
             )
         } else {
+            guard snapshotPublisher.shouldPublish(available: targetAvailable) else { return }
             enqueueSnapshotPublish(origin: origin, updateStatusOnSuccess: true, updateStatusOnError: true)
         }
     }
@@ -263,7 +257,7 @@ final class WorkspaceRuntime: ObservableObject {
         if streamTask == nil {
             startStreamIfNeeded()
         } else if let sessionToRepublish = activeSessionID,
-                  capabilityPublishState.shouldPublish(available: effectivePhoneLookupsAvailable) {
+                  snapshotPublisher.shouldPublish(available: effectivePhoneLookupsAvailable) {
             let origin = currentConnectionOrigin(sessionId: sessionToRepublish)
             enqueueSnapshotPublish(origin: origin, updateStatusOnSuccess: true, updateStatusOnError: true)
         }
@@ -286,10 +280,25 @@ final class WorkspaceRuntime: ObservableObject {
     }
 
     private func resetSnapshotPublishingForNewStreamOrSession() {
-        pendingSnapshotTask?.cancel()
-        pendingSnapshotTask = nil
-        snapshotPublishSequence &+= 1
-        capabilityPublishState.reset()
+        snapshotPublisher.reset()
+    }
+
+    private func prepareBackgroundDowngrade(
+        origin: WorkspaceConnectionOrigin
+    ) -> (@MainActor @Sendable () async -> Void)? {
+        snapshotPublisher.prepareBackgroundDowngrade(
+            origin: origin,
+            matchesOrigin: { [weak self] candidate in
+                self?.matches(candidate) ?? false
+            },
+            currentAvailable: { [weak self] in
+                self?.effectivePhoneLookupsAvailable ?? false
+            },
+            publish: { [weak self] targetOrigin, available in
+                guard let self else { return }
+                try await self.registerCurrentSnapshot(origin: targetOrigin, available: available)
+            }
+        )
     }
 
     /// Serializes and coalesces snapshot registrations within one `(sessionGeneration, streamGeneration, sessionId)`
@@ -303,40 +312,34 @@ final class WorkspaceRuntime: ObservableObject {
         updateStatusOnError: Bool,
         ignoreNoActiveConnection: Bool = false
     ) -> Task<Void, Never> {
-        snapshotPublishSequence &+= 1
-        let sequence = snapshotPublishSequence
-        let queuedAvailable = effectivePhoneLookupsAvailable
-        capabilityPublishState.recordQueued(available: queuedAvailable)
-        let previous = pendingSnapshotTask
-        let task = Task<Void, Never> { @MainActor [weak self] in
-            await previous?.value
-            guard let self, !Task.isCancelled, self.matches(origin) else { return }
-            // Coalesce superseded intermediate publishes queued for the same session so only the latest truth sends.
-            if !force && sequence != self.snapshotPublishSequence {
-                return
-            }
-            let currentAvailable = self.effectivePhoneLookupsAvailable
-            do {
-                try await self.registerCurrentSnapshot(origin: origin, available: currentAvailable)
-                guard !Task.isCancelled, self.matches(origin) else { return }
-                if updateStatusOnSuccess {
-                    self.connectionStatus = .connected
-                }
-            } catch {
-                guard !Task.isCancelled, self.matches(origin) else { return }
-                self.capabilityPublishState.recordFailedOrSkipped(available: currentAvailable)
+        snapshotPublisher.enqueue(
+            origin: origin,
+            force: force,
+            intendedAvailable: effectivePhoneLookupsAvailable,
+            suppressStatusUpdates: !updateStatusOnSuccess && !updateStatusOnError,
+            matchesOrigin: { [weak self] candidate in
+                self?.matches(candidate) ?? false
+            },
+            currentAvailable: { [weak self] in
+                self?.effectivePhoneLookupsAvailable ?? false
+            },
+            publish: { [weak self] targetOrigin, available in
+                guard let self else { return }
+                try await self.registerCurrentSnapshot(origin: targetOrigin, available: available)
+            },
+            onSuccess: updateStatusOnSuccess ? { [weak self] _ in
+                self?.connectionStatus = .connected
+            } : nil,
+            onError: updateStatusOnError ? { [weak self] targetOrigin, error in
+                guard let self else { return }
                 if ignoreNoActiveConnection,
                    let workspaceError = error as? JarvisWorkspaceClientError,
                    workspaceError == .noActiveConnection {
                     return
                 }
-                if updateStatusOnError {
-                    self.updateConnectionStatus(for: error, origin: origin)
-                }
-            }
-        }
-        pendingSnapshotTask = task
-        return task
+                self.updateConnectionStatus(for: error, origin: targetOrigin)
+            } : nil
+        )
     }
 
     private func awaitSerializedSnapshotPublish(
@@ -1054,9 +1057,6 @@ final class WorkspaceRuntime: ObservableObject {
             ),
             sessionId: origin.sessionId
         )
-        if matches(origin) {
-            capabilityPublishState.recordPublished(available: available)
-        }
     }
 
     private func workspaceTitle(for view: GeneratedView) -> String {

@@ -801,32 +801,571 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         // Capability publish state handles Face ID unlock race while suppressing duplicate writes/suspensions.
         var publishState = WorkspaceCapabilityPublishState()
         XCTAssertTrue(publishState.shouldPublish(available: true))
-        publishState.recordQueued(available: true)
+        let gen1 = publishState.beginPublish(intendedAvailable: true)
         XCTAssertFalse(publishState.shouldPublish(available: true))
-        publishState.recordPublished(available: true)
+        publishState.recordPublished(generation: gen1, actualAvailable: true)
         XCTAssertFalse(publishState.shouldPublish(available: true))
 
-        // Background or inactive queues unavailable (false). A redundant setLocked(true) sees inFlight == false -> skip.
+        // Background or inactive queues unavailable (false). A redundant setLocked(true) sees pending == false -> skip.
         XCTAssertTrue(publishState.shouldPublish(available: false))
-        publishState.recordQueued(available: false)
+        let gen2 = publishState.beginPublish(intendedAvailable: false)
         XCTAssertFalse(publishState.shouldPublish(available: false))
+        XCTAssertTrue(publishState.hasPendingPublish(available: false))
 
         // Rapid Face ID unlock / didBecomeActive while false publish is still in flight MUST queue true!
         XCTAssertTrue(publishState.shouldPublish(available: true))
-        publishState.recordQueued(available: true)
-        // Even if the earlier false publish finishes and calls recordPublished(false), inFlight stays true!
-        publishState.recordPublished(available: false)
+        let gen3 = publishState.beginPublish(intendedAvailable: true)
+        // Even if the earlier false publish finishes and calls recordPublished(gen2, false), pending stays gen3 (true)!
+        publishState.recordPublished(generation: gen2, actualAvailable: false)
         XCTAssertEqual(publishState.inFlightLookupsAvailable, true)
-        // If the true publish fails transiently, recordFailedOrSkipped clears inFlight so next signal retries.
-        publishState.recordFailedOrSkipped(available: true)
+        XCTAssertEqual(publishState.pendingPublish?.generation, gen3)
+        // If the true publish fails transiently, recordEndedWithoutPublish(gen3) clears pending so next signal retries.
+        publishState.recordEndedWithoutPublish(generation: gen3)
         XCTAssertTrue(publishState.shouldPublish(available: true))
-        publishState.recordQueued(available: true)
-        publishState.recordPublished(available: true)
+        let gen4 = publishState.beginPublish(intendedAvailable: true)
+        publishState.recordPublished(generation: gen4, actualAvailable: true)
         XCTAssertFalse(publishState.shouldPublish(available: true))
 
         // New stream/session resets state cleanly.
         publishState.reset()
         XCTAssertTrue(publishState.shouldPublish(available: true))
+    }
+
+    @MainActor
+    func testBackgroundSuspensionProtectsExistingPendingDowngradeWithoutDuplicatePostOrStaleStatus() async {
+        let origin = WorkspaceConnectionOrigin(sessionGeneration: 1, streamGeneration: 1, sessionId: "voice-s1")
+        let publisher = WorkspaceSnapshotPublishCoordinator()
+        let suspension = WorkspaceBackgroundSuspensionCoordinator(
+            drainTimeout: .seconds(4),
+            sleep: { _ in try await CancellableAsyncGate().wait() }
+        )
+        let harness = SnapshotPublishTestHarness(origin: origin)
+
+        // Scenario A: Active Voice/CarPlay publishes true, goes .inactive (stalled false POST), then .background
+        // with keepStreamOpen=true. Background suspension MUST protect the existing pending downgrade under a
+        // bounded lease with zero duplicate POST, skip duplicate lock suspension, and keep the Voice stream open.
+        harness.available = true
+        let initialTask = publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+            },
+            onSuccess: { _ in harness.statusSuccesses += 1 },
+            onError: { _, _ in harness.statusErrors += 1 }
+        )
+        await initialTask.value
+        XCTAssertEqual(harness.published, [true])
+        XCTAssertEqual(harness.statusSuccesses, 1)
+
+        // willResignActive -> setAppActive(false) starts an unavailable publish that stalls on the network.
+        let stalledDowngradeEntered = AsyncGate()
+        let stalledDowngradeRelease = CancellableAsyncGate()
+        harness.available = false
+        XCTAssertTrue(publisher.shouldPublish(available: false))
+        _ = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+                stalledDowngradeEntered.open()
+                try await stalledDowngradeRelease.wait()
+            },
+            onSuccess: { _ in harness.statusSuccesses += 1 },
+            onError: { _, _ in harness.statusErrors += 1 }
+        )
+        await stalledDowngradeEntered.wait()
+        XCTAssertFalse(publisher.shouldPublish(available: false))
+        XCTAssertTrue(publisher.hasPendingPublish(origin: origin, available: false))
+
+        // scenePhase == .background -> suspendForBackground(keepStreamOpen: true) MUST get non-nil extraWork
+        // attached to the existing stalled downgrade without starting a second POST.
+        let protectedWork = publisher.prepareBackgroundDowngrade(
+            origin: origin,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+            }
+        )
+        XCTAssertNotNil(protectedWork)
+
+        let cycle1Done = AsyncGate()
+        let token1 = UUID()
+        _ = suspension.beginSuspension(
+            token: token1,
+            endLease: {
+                Task { @MainActor in
+                    harness.leasesEnded += 1
+                    cycle1Done.open()
+                }
+            },
+            extraWork: protectedWork,
+            shouldCloseStream: { false },
+            closeStream: { harness.streamCloses += 1 }
+        )
+        await Task.yield()
+        XCTAssertEqual(harness.leasesEnded, 0, "Background lease must stay open while stalled downgrade is in flight")
+
+        // setLocked(true) while background suspension is already protecting this same downgrade must NOT start
+        // a duplicate suspension cycle.
+        let shouldSkipDuplicateLockSuspension =
+            suspension.activeSuspendToken != nil &&
+            publisher.hasPendingPublish(origin: origin, available: false)
+        XCTAssertTrue(shouldSkipDuplicateLockSuspension)
+
+        stalledDowngradeRelease.open()
+        await cycle1Done.wait()
+        XCTAssertEqual(harness.published, [true, false], "Must coalesce without issuing a duplicate false POST")
+        XCTAssertEqual(harness.leasesEnded, 1)
+        XCTAssertEqual(harness.streamCloses, 0, "Live Voice stream must remain open")
+        XCTAssertEqual(harness.statusSuccesses, 1, "Backgrounded downgrade must not emit stale foreground status")
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false)
+        XCTAssertNil(publisher.state.pendingPublish)
+
+        // Scenario B: Foreground restore -> .inactive stalled downgrade -> background attaches -> late network error.
+        // Must suppress stale error status updates, release lease cleanly, keep stream open, and allow foreground restore.
+        harness.available = true
+        let restoreTask = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in harness.published.append(available) },
+            onSuccess: { _ in harness.statusSuccesses += 1 },
+            onError: { _, _ in harness.statusErrors += 1 }
+        )
+        await restoreTask.value
+        XCTAssertEqual(harness.published, [true, false, true])
+
+        let failingDowngradeEntered = AsyncGate()
+        let failingDowngradeRelease = CancellableAsyncGate()
+        harness.available = false
+        _ = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+                failingDowngradeEntered.open()
+                try await failingDowngradeRelease.wait()
+                throw URLError(.timedOut)
+            },
+            onSuccess: { _ in harness.statusSuccesses += 1 },
+            onError: { _, _ in harness.statusErrors += 1 }
+        )
+        await failingDowngradeEntered.wait()
+
+        let failingProtectedWork = publisher.prepareBackgroundDowngrade(
+            origin: origin,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in harness.published.append(available) }
+        )
+        XCTAssertNotNil(failingProtectedWork)
+
+        let cycle2Done = AsyncGate()
+        _ = suspension.beginSuspension(
+            token: UUID(),
+            endLease: {
+                Task { @MainActor in
+                    harness.leasesEnded += 1
+                    cycle2Done.open()
+                }
+            },
+            extraWork: failingProtectedWork,
+            shouldCloseStream: { false },
+            closeStream: { harness.streamCloses += 1 }
+        )
+        failingDowngradeRelease.open()
+        await cycle2Done.wait()
+        XCTAssertEqual(harness.statusErrors, 0, "Late failure of background-protected downgrade must not surface stale error status")
+        XCTAssertEqual(harness.streamCloses, 0)
+        XCTAssertNil(publisher.state.pendingPublish)
+        XCTAssertTrue(publisher.shouldPublish(available: true), "Foreground recovery must still republish true after uncertain failure")
+
+        // Scenario C: OS lease expiry while downgrade is stalled cancels the protected downgrade, keeps live Voice
+        // stream open, and allows clean foreground recovery.
+        harness.available = true
+        await publisher.enqueue(
+            origin: origin,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in harness.published.append(available) }
+        ).value
+
+        let expiringDowngradeEntered = AsyncGate()
+        let expiringDowngradeGate = CancellableAsyncGate()
+        let expiringDowngradeCancelled = AsyncGate()
+        harness.available = false
+        let expiringTask = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+                expiringDowngradeEntered.open()
+                do {
+                    try await expiringDowngradeGate.wait()
+                } catch {
+                    expiringDowngradeCancelled.open()
+                    throw error
+                }
+            },
+            onError: { _, _ in harness.statusErrors += 1 }
+        )
+        await expiringDowngradeEntered.wait()
+
+        let expiringProtectedWork = publisher.prepareBackgroundDowngrade(
+            origin: origin,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in harness.published.append(available) }
+        )
+        XCTAssertNotNil(expiringProtectedWork)
+
+        let cycle3Expired = AsyncGate()
+        let extraWork3Entered = AsyncGate()
+        let token3 = UUID()
+        _ = suspension.beginSuspension(
+            token: token3,
+            endLease: {
+                Task { @MainActor in
+                    harness.leasesEnded += 1
+                    cycle3Expired.open()
+                }
+            },
+            extraWork: {
+                extraWork3Entered.open()
+                await expiringProtectedWork?()
+            },
+            shouldCloseStream: { false },
+            closeStream: { harness.streamCloses += 1 }
+        )
+        await extraWork3Entered.wait()
+        suspension.handleLeaseExpired(
+            token: token3,
+            shouldCloseStream: { false },
+            closeStream: { harness.streamCloses += 1 }
+        )
+        await cycle3Expired.wait()
+        await expiringDowngradeCancelled.wait()
+        await expiringTask.value
+
+        XCTAssertEqual(harness.leasesEnded, 3)
+        XCTAssertEqual(harness.streamCloses, 0, "Lease expiry must not close live Voice stream")
+        XCTAssertEqual(harness.statusErrors, 0)
+        XCTAssertNil(publisher.state.pendingPublish)
+
+        // Foreground recovery succeeds immediately after lease expiry.
+        suspension.markForegroundResumed()
+        harness.available = true
+        XCTAssertTrue(publisher.shouldPublish(available: true))
+        await publisher.enqueue(
+            origin: origin,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in harness.published.append(available) }
+        ).value
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, true)
+        XCTAssertEqual(harness.published.last, true)
+
+        // Scenario D: Transient foreground permission prompt (.active -> .inactive -> .active) never acquires a
+        // background lease or closes the stream and ends with capabilities restored to true.
+        let promptBlock = AsyncGate()
+        let promptEntered = AsyncGate()
+        harness.available = false
+        let promptInactiveTask = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+                promptEntered.open()
+                await promptBlock.wait()
+            }
+        )
+        await promptEntered.wait()
+        harness.available = true
+        XCTAssertTrue(publisher.shouldPublish(available: true))
+        let promptActiveTask = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in harness.published.append(available) }
+        )
+        promptBlock.open()
+        await promptInactiveTask.value
+        await promptActiveTask.value
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, true)
+        XCTAssertNil(publisher.state.pendingPublish)
+        XCTAssertEqual(harness.leasesEnded, 3, "Foreground permission prompt must not trigger background leases")
+        XCTAssertEqual(harness.streamCloses, 0)
+    }
+
+    @MainActor
+    func testSnapshotPublishCoordinatorGenerationTracksValueFlipsCancellationAndSupersession() async {
+        let origin = WorkspaceConnectionOrigin(sessionGeneration: 2, streamGeneration: 1, sessionId: "flip-s1")
+        let publisher = WorkspaceSnapshotPublishCoordinator()
+        let harness = SnapshotPublishTestHarness(origin: origin)
+
+        // 1. Queued forced true executes as false -> pending state MUST clear (not stay stuck at true) so a
+        // subsequent foreground true MUST restore.
+        let gate1Entered = AsyncGate()
+        let gate1Release = AsyncGate()
+        harness.available = true
+        let blocker1 = publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+                gate1Entered.open()
+                await gate1Release.wait()
+            }
+        )
+        await gate1Entered.wait()
+
+        // Enqueue forced true while live availability is true; then flip live availability to false before it runs.
+        let forcedTrueExecutesFalse = publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+            }
+        )
+        harness.available = false
+        gate1Release.open()
+        await blocker1.value
+        await forcedTrueExecutesFalse.value
+
+        XCTAssertEqual(harness.published, [true, false])
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false)
+        XCTAssertNil(publisher.state.pendingPublish, "Pending publish must clear by generation even when value flipped")
+        XCTAssertTrue(publisher.shouldPublish(available: true), "Foreground restore to true must not be suppressed")
+
+        harness.available = true
+        await publisher.enqueue(
+            origin: origin,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in harness.published.append(available) }
+        ).value
+        XCTAssertEqual(harness.published, [true, false, true])
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, true)
+
+        // 2. Inverse: queued forced false executes as true -> pending state MUST clear so subsequent false downgrades.
+        let gate2Entered = AsyncGate()
+        let gate2Release = AsyncGate()
+        harness.available = false
+        let blocker2 = publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+                gate2Entered.open()
+                await gate2Release.wait()
+            }
+        )
+        await gate2Entered.wait()
+
+        let forcedFalseExecutesTrue = publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in harness.published.append(available) }
+        )
+        harness.available = true
+        gate2Release.open()
+        await blocker2.value
+        await forcedFalseExecutesTrue.value
+
+        XCTAssertEqual(harness.published, [true, false, true, false, true])
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, true)
+        XCTAssertNil(publisher.state.pendingPublish)
+        XCTAssertTrue(publisher.shouldPublish(available: false), "Subsequent downgrade to false must not be suppressed")
+
+        // 3. Supersession: older task completing/failing MUST NOT clear newer pending work or emit stale errors,
+        // and superseded intermediate non-forced publishes skip cleanly without clearing newer work.
+        let superEntered = AsyncGate()
+        let superRelease = AsyncGate()
+        harness.available = false
+        let taskA = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+                superEntered.open()
+                await superRelease.wait()
+                throw URLError(.networkConnectionLost)
+            },
+            onError: { _, _ in harness.statusErrors += 1 }
+        )
+        await superEntered.wait()
+
+        // Queue B (true), then supersede with C (false).
+        harness.available = true
+        let taskB = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in harness.published.append(available) }
+        )
+        harness.available = false
+        let cEntered = AsyncGate()
+        let cRelease = AsyncGate()
+        let taskC = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+                cEntered.open()
+                await cRelease.wait()
+            }
+        )
+        let pendingGenC = publisher.state.pendingPublish?.generation
+        XCTAssertNotNil(pendingGenC)
+
+        superRelease.open()
+        await taskA.value
+        await taskB.value
+        await cEntered.wait()
+        // Neither failing taskA nor superseded taskB cleared taskC's pending generation or emitted stale error status.
+        XCTAssertEqual(publisher.state.pendingPublish?.generation, pendingGenC)
+        XCTAssertEqual(harness.statusErrors, 0)
+
+        cRelease.open()
+        await taskC.value
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false)
+        XCTAssertNil(publisher.state.pendingPublish)
+        // taskB was superseded so it did not publish true between A (false) and C (false).
+        XCTAssertEqual(harness.published, [true, false, true, false, true, false, false])
+
+        // 4. Cancellation and reset clear pending work and prevent stale tasks from mutating state.
+        let cancelGate = CancellableAsyncGate()
+        let cancelEntered = AsyncGate()
+        harness.available = true
+        let cancelledTask = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in
+                cancelEntered.open()
+                try await cancelGate.wait()
+            }
+        )
+        await cancelEntered.wait()
+        cancelledTask.cancel()
+        await cancelledTask.value
+        XCTAssertNil(publisher.state.pendingPublish)
+        XCTAssertTrue(publisher.shouldPublish(available: true))
+
+        // Reset cancels in-flight work and resets published state even if a non-cooperative publish finishes late.
+        let resetEntered = AsyncGate()
+        let resetRelease = AsyncGate()
+        let resetTask = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in
+                resetEntered.open()
+                await resetRelease.wait()
+            }
+        )
+        await resetEntered.wait()
+        publisher.reset()
+        resetRelease.open()
+        await resetTask.value
+        XCTAssertNil(publisher.state.lastPublishedLookupsAvailable)
+        XCTAssertNil(publisher.state.pendingPublish)
+        XCTAssertTrue(publisher.shouldPublish(available: true))
+    }
+}
+
+@MainActor
+private final class SnapshotPublishTestHarness {
+    var currentOrigin: WorkspaceConnectionOrigin
+    var available = true
+    var published: [Bool] = []
+    var statusSuccesses = 0
+    var statusErrors = 0
+    var leasesEnded = 0
+    var streamCloses = 0
+
+    init(origin: WorkspaceConnectionOrigin) {
+        self.currentOrigin = origin
+    }
+}
+
+private final class CancellableAsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    private var cancelled = false
+    private var waiter: CheckedContinuation<Void, any Error>?
+
+    func wait() async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let action: Int = lock.withLock {
+                    if opened { return 1 }
+                    if cancelled || Task.isCancelled { return 2 }
+                    waiter = continuation
+                    return 0
+                }
+                if action == 1 {
+                    continuation.resume()
+                } else if action == 2 {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let pending: CheckedContinuation<Void, any Error>? = lock.withLock {
+                cancelled = true
+                let current = waiter
+                waiter = nil
+                return current
+            }
+            pending?.resume(throwing: CancellationError())
+        }
+    }
+
+    func open() {
+        let pending: CheckedContinuation<Void, any Error>? = lock.withLock {
+            opened = true
+            let current = waiter
+            waiter = nil
+            return current
+        }
+        pending?.resume()
     }
 }
 
