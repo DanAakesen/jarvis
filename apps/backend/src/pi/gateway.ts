@@ -19,6 +19,7 @@ import {
 } from './store.js';
 import type { PiBrainRun, PiRehearsalLog, PiTurnGrant, PiTurnRegistry } from './turns.js';
 import type { PiActivationService } from './activation.js';
+import type { OwnerGreetingContinuity } from './greeting-continuity.js';
 import type { PiActivationType } from './situation.js';
 import type { PiCapabilityNote } from './capabilities.js';
 
@@ -134,6 +135,8 @@ export interface PiGatewayOptions {
   readonly onRuntimeTurn?: (evidence: PiRuntimeTurnEvidence) => void;
   /** The tool overview note; production installs it after app setup (`setCapabilityNote`). */
   readonly capabilityNote?: () => PiCapabilityNote;
+  /** Shared owner-scoped Chat/Voice greeting briefing and cross-surface conversational continuity. */
+  readonly greetingContinuity?: Pick<OwnerGreetingContinuity, 'readLocalState' | 'buildPiTurnNotes' | 'recordPiReply'>;
 }
 
 export interface PiBrainRunResult {
@@ -1436,7 +1439,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       const conversationId = await ensureConversation(deadline);
       const readMemory = options.memoryContext;
       const memoryDeadline = AbortSignal.any([deadline, AbortSignal.timeout(1_500)]);
-      const [context, recall, vaultContext] = await Promise.all([
+      const [context, recall, vaultContext, continuityLocal] = await Promise.all([
         untilAborted(() => options.context(deadline), deadline),
         readMemory
           ? untilAborted(() => readMemory(input.text, memoryDeadline), memoryDeadline)
@@ -1445,6 +1448,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         options.vaultContext
           ? untilAborted(() => options.vaultContext!(memoryDeadline), memoryDeadline).catch(() => '')
           : '',
+        options.greetingContinuity
+          ? untilAborted(() => options.greetingContinuity!.readLocalState(memoryDeadline), memoryDeadline)
+            .catch(() => undefined)
+          : undefined,
       ]);
       if (vaultContext) notes.push(vaultContext);
       if (recall) {
@@ -1460,6 +1467,18 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         messageId: input.messageId,
         signal: deadline,
       });
+      if (options.greetingContinuity) {
+        const continuity = options.greetingContinuity.buildPiTurnNotes({
+          channel: input.channel === 'voice' ? 'voice' : 'chat',
+          sessionId: input.sessionId,
+          messageId: input.messageId,
+          carPlay,
+          situation: activation.situation,
+          vaultContext,
+          localState: continuityLocal,
+        });
+        notes.push(...continuity.notes);
+      }
       grant = activation.grant;
       if (input.onToolActivity) grant.onToolRun = toolRun;
       turn = responseTurn(grant, deadlineAt, input.requestId);
@@ -1534,6 +1553,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       // recorded receipt still belongs to Dan even when the model never writes the answer.
       if (grant.receipts.length && !retainedReply && !segment.trim()) {
         throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
+      }
+      if (segment.trim()) {
+        options.greetingContinuity?.recordPiReply({
+          channel: input.channel === 'voice' ? 'voice' : 'chat',
+          sessionId: input.sessionId,
+          text: segment,
+        });
       }
       await untilAborted(() => options.store.markWarm(options.owner, activationHash, now(), deadline), deadline)
         .catch(() => { if (!deadline.aborted) log('pi.mark_warm_failed', {}); });

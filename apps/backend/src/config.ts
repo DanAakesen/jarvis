@@ -50,6 +50,8 @@ export interface BackendConfig {
   inboxNudgesEnabled: boolean;
   /** Owner session tokens (JARVIS_OWNER_SESSION_ENABLED). False keeps the backend accepting Entra tokens only. */
   ownerSessionEnabled: boolean;
+  /** Backend Voice startup greeting commentary (`JARVIS_VOICE_STARTUP_GREETING === 'true'`). Keep false until live Foundry `jarvis-pi-live` removes its unconditional auto-greeting. */
+  voiceStartupGreetingEnabled: boolean;
   phone?: {
     acsEndpoint: string;
     acsResourceId: string;
@@ -332,6 +334,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (ownerSessionSetting !== undefined && ownerSessionSetting !== 'true' && ownerSessionSetting !== 'false') {
     throw new ConfigurationError('JARVIS_OWNER_SESSION_ENABLED must be true or false');
   }
+  const voiceStartupGreetingSetting = env.JARVIS_VOICE_STARTUP_GREETING;
+  if (voiceStartupGreetingSetting !== undefined && voiceStartupGreetingSetting !== 'true' && voiceStartupGreetingSetting !== 'false') {
+    throw new ConfigurationError('JARVIS_VOICE_STARTUP_GREETING must be true or false');
+  }
   const auth = loadAuthConfig(env);
   const backendLogs = loadBackendLogsConfig(env);
   const backendLogProbe = loadBackendLogProbeConfig(env);
@@ -372,6 +378,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     inboxEnabled: env.JARVIS_INBOX_ENABLED === 'true',
     inboxNudgesEnabled: env.JARVIS_INBOX_NUDGES_ENABLED === 'true',
     ownerSessionEnabled: ownerSessionSetting === 'true',
+    voiceStartupGreetingEnabled: voiceStartupGreetingSetting === 'true',
     ...(phone ? { phone } : {}),
     ...(healthSetting === 'true' ? { healthEnabled: true as const } : {}),
   };

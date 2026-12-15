@@ -12,7 +12,9 @@ import { createVoiceDiagnostics, VOICE_STARTUP_CLOSE_CODE } from './diagnostics.
 import { createVoiceCredentialCache } from './credential-cache.js';
 import { createSessionLimits, SESSION_LIMIT_CHECK_MS, type SessionEndReason } from './session-limits.js';
 import { createVoiceStatusAnnouncer } from './status-updates.js';
+import { createVoiceStartupGreeting } from './startup-greeting.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
+import type { OwnerGreetingContinuity } from '../pi/greeting-continuity.js';
 import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer } from '../core/reflex.js';
 import {
   commentaryParts, dataSize, FOUNDRY_VOICE_SCOPE, GPT_LIVE_DEPLOYMENT, isCompatibleLiveSessionFormat,
@@ -81,6 +83,8 @@ export interface VoiceRelayOptions {
   readonly connect?: VoiceConnectionFactory;
   readonly vision?: VoiceFrameCaptioner;
   readonly visionWatch?: Pick<VisionWatchService, 'registerVoice'>;
+  readonly greetingContinuity?: OwnerGreetingContinuity;
+  readonly startupGreetingEnabled?: boolean;
   readonly drainTimeoutMs?: number;
   readonly clock?: VoiceRelayClock;
 }
@@ -179,6 +183,8 @@ function registerVoiceRoute(
   visionWatch?: VoiceRelayOptions['visionWatch'],
   drainTimeoutMs = CLEAN_END_TIMEOUT_MS,
   clock: VoiceRelayClock = realClock,
+  greetingContinuity?: VoiceRelayOptions['greetingContinuity'],
+  startupGreetingEnabled = false,
 ): void {
   app.get('/voice', { websocket: true }, (browser, request) => {
     const controller = new AbortController();
@@ -425,6 +431,11 @@ function registerVoiceRoute(
         });
       }
       // Completion describes the audio stream, not whether Chat history has been written.
+      if (sessionId && group.delegationId === null && group.text.trim()) {
+        greetingContinuity?.recordDirectVoiceSpeech(sessionId, group.text, {
+          isGreeting: persistedOutputGroups === 0,
+        });
+      }
       void persistOutput(group);
     };
 
@@ -480,6 +491,7 @@ function registerVoiceRoute(
     };
 
     const ensureOutputGroup = (delegationId = lastCommentaryDelegation) => {
+      startupGreeting.cancel();
       if (activeOutput && !activeOutput.completed) return activeOutput;
       clearInputWait();
       const owner = currentInput ?? pendingDelegationGroup;
@@ -536,6 +548,16 @@ function registerVoiceRoute(
         refreshActivity('commentary_sent');
       }
     };
+
+    const startupGreeting = createVoiceStartupGreeting({
+      enabled: startupGreetingEnabled,
+      continuity: greetingContinuity,
+      language,
+      signal: controller.signal,
+      canSpeak: () => providerReady && !piBusy && !activeOutput && !currentInput && !latestInput && termination.isActive,
+      speak: (text) => sendCommentary(text, null),
+      log: (event, fields) => log.info({ ...fields, channel: 'voice' }, event),
+    });
 
     const finishRunningTools = () => {
       for (const toolCallId of [...runningTools]) {
@@ -602,6 +624,7 @@ function registerVoiceRoute(
     };
 
     const newInputGroup = (): InputGroup => {
+      startupGreeting.cancel();
       if (activeOutput) finishOutputGroup(activeOutput, 'cancelled');
       lastCommentaryDelegation = null;
       if (seenDelegations.size >= MAX_TRANSCRIPTS_PER_SESSION) {
@@ -1000,6 +1023,7 @@ ${fastPath.note}` : earlierAnswer }
           );
         }
         statusAnnouncer?.flush();
+        startupGreeting.onSessionStarted(sessionId);
         piTurns.warm();
         return;
       }
@@ -1122,6 +1146,7 @@ ${fastPath.note}` : earlierAnswer }
       piTurns.cancel();
       // Every tool the app saw start is finished before the session's last word, so its orb never stays acting.
       finishRunningTools();
+      startupGreeting.cancel();
       statusAnnouncer?.close();
       iphoneVision?.close();
       unregisterVisionVoice?.();
@@ -1465,6 +1490,8 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         options.visionWatch,
         options.drainTimeoutMs,
         options.clock,
+        options.greetingContinuity,
+        options.startupGreetingEnabled === true,
       );
     },
   };
