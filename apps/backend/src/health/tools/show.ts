@@ -214,7 +214,7 @@ export function healthShowTool(service: Pick<HealthQueryService, 'query'>): Jarv
           : undefined;
         if (nativeTurn) {
           if (trainingPayload) {
-            request.server.nativeResults?.bindWindow(nativeTurn.ownerId, nativeTurn.turnId, build.viewId, trainingPayload);
+            request.server.nativeResults?.bindWindow(nativeTurn.ownerId, nativeTurn.turnId, build.viewId, build.view, trainingPayload);
           } else {
             request.server.nativeResults?.clearWindow(nativeTurn.ownerId, nativeTurn.turnId, build.viewId);
           }

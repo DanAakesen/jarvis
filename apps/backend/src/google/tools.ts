@@ -702,11 +702,15 @@ function nativePrimaryCalendarWriteItem(
   };
 }
 
-function stageNativeCalendarEntries(entries: readonly StagedCalendarEntry[], title: string): void {
+function stageNativeCalendarEntries(
+  entries: readonly StagedCalendarEntry[],
+  title: string,
+  totalDisplayed = entries.length,
+): void {
   if (entries.length === 0) return;
   stageVerifiedCalendarEvents(
-    entries.map((entry) => entry.identity),
-    { title, items: entries.map((entry) => entry.fallbackItem) },
+    entries.map((entry) => ({ identity: entry.identity, item: entry.fallbackItem })),
+    { title, totalDisplayed },
   );
 }
 
@@ -1003,7 +1007,7 @@ export function createGoogleModule(
             const item = nativeCalendarItemFromRead(e, summaries[index]!);
             return item ? [item] : [];
           });
-          stageNativeCalendarEntries(verified, 'Today’s calendar');
+          stageNativeCalendarEntries(verified, 'Today’s calendar', shown.length);
           return { timeZone, events: summaries, truncated: events.length > 50 };
         } catch (error) { googleFailure(error); }
       },
@@ -1070,7 +1074,7 @@ export function createGoogleModule(
             if (item) verified.push(item);
             return { ...summary, ...(workMirror !== undefined ? { workMirror } : {}) };
           });
-          stageNativeCalendarEntries(verified, query ? `Calendar: ${query}` : 'Calendar events');
+          stageNativeCalendarEntries(verified, query ? `Calendar: ${query}` : 'Calendar events', shown.length);
           return {
             timeZone,
             events,

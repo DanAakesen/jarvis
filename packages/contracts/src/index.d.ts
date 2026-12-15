@@ -935,13 +935,17 @@ export const nativeResultSchema: Readonly<Record<string, unknown>>;
 export const nativeResultsSchema: Readonly<Record<string, unknown>>;
 export function isNativeResultCalendarEvent(value: unknown): value is NativeResultCalendarEvent;
 export function isNativeResult(value: unknown): value is NativeResult;
+export type NativeResultBlockCandidate = Pick<ChatBlock, 'id' | 'type'> & {
+  readonly data?: ChatBlock['data'];
+  readonly artifactVersion?: number;
+};
 export function isNativeResults(
   value: unknown,
-  blocks?: readonly Pick<ChatBlock, 'id' | 'type'>[],
+  blocks?: readonly NativeResultBlockCandidate[],
 ): value is NativeResult[];
 export function filterNativeResultsForBlocks(
   value: unknown,
-  blocks: readonly Pick<ChatBlock, 'id' | 'type'>[],
+  blocks: readonly NativeResultBlockCandidate[],
 ): NativeResult[] | undefined;
 
 export function isJarvisVoiceWakeEvent(value: unknown): value is JarvisVoiceWakeEvent;

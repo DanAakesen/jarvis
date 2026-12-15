@@ -24,7 +24,7 @@ import type {
 } from '../core/conversation-store.js';
 import { InvalidConversationAttachmentsError } from '../core/conversation-store.js';
 import {
-  chatBlockLimits, filterNativeResultsForBlocks, isChatBlock, isNativeResult, isNativeResults,
+  chatBlockLimits, filterNativeResultsForBlocks, isChatBlock, isNativeResults,
   type ChatBlock, type NativeResult,
 } from '@jarvis/contracts';
 import { trustedBlobHostFromEnvironment } from '../core/generated-view-validation.js';
@@ -359,7 +359,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
     if (!validReplyToTurnId(turnId)) return false;
     const trustedBlobHost = trustedBlobHostFromEnvironment();
     if (!isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {})) throw new TypeError('Invalid conversation window');
-    if (nativeResult !== undefined && (!isNativeResult(nativeResult) || nativeResult.blockId !== block.id)) {
+    if (nativeResult !== undefined && !isNativeResults([nativeResult], [block])) {
       throw new TypeError('Invalid conversation window native result');
     }
     const result = await pool.request()

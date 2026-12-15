@@ -96,23 +96,41 @@ export function isNativeResult(value) {
   }
 }
 
-function eligibleBlockIds(blocks) {
-  if (!Array.isArray(blocks) || blocks.length === 0) return new Set();
-  const ids = new Set();
-  for (const block of blocks) {
-    if (isObject(block) &&
-        typeof block.id === 'string' &&
-        uuidV4Pattern.test(block.id) &&
-        nativeResultEligibleBlockTypes.includes(block.type)) {
-      ids.add(block.id);
+function isEligibleBlock(block) {
+  if (!isObject(block) || typeof block.id !== 'string' || !uuidV4Pattern.test(block.id)) {
+    return false;
+  }
+  if (!nativeResultEligibleBlockTypes.includes(block.type)) return false;
+  if (block.type === 'view' || block.type === 'voice-window') {
+    if (block.artifactVersion !== undefined) return false;
+    if (block.data !== undefined) {
+      if (!isObject(block.data)) return false;
+      if (block.data.imageArtifactId !== undefined) return false;
+      if (!isObject(block.data.view)) return false;
+      if (block.data.view.renderer === 'html-app' || block.data.view.renderer === 'image') return false;
     }
   }
-  return ids;
+  return true;
+}
+
+function eligibleBlockIds(blocks) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return new Set();
+  const counts = new Map();
+  const eligible = new Set();
+  for (const block of blocks) {
+    if (!isObject(block) || typeof block.id !== 'string' || !uuidV4Pattern.test(block.id)) continue;
+    counts.set(block.id, (counts.get(block.id) ?? 0) + 1);
+    if (isEligibleBlock(block)) eligible.add(block.id);
+  }
+  for (const [id, count] of counts) {
+    if (count !== 1) eligible.delete(id);
+  }
+  return eligible;
 }
 
 /**
  * Strict validation for persisted/outgoing `nativeResults`. When `blocks` is supplied, every entry's
- * `blockId` must match an existing eligible (`view`, `chart`, or `voice-window`) block in the same message.
+ * `blockId` must match one unique eligible non-artifact (`view`, `chart`, or `voice-window`) block.
  */
 export function isNativeResults(value, blocks) {
   if (!Array.isArray(value) || value.length < 1 || value.length > nativeResultLimits.resultsPerMessage) {
@@ -130,20 +148,28 @@ export function isNativeResults(value, blocks) {
 }
 
 /**
- * Read-side filter that keeps only valid `nativeResults` referencing eligible same-message blocks.
- * Invalid, orphaned, or duplicate entries are dropped so original blocks still render unchanged.
+ * Read-side filter that keeps only valid `nativeResults` referencing one unique eligible non-artifact
+ * same-message block. Oversized arrays are rejected rather than truncated; competing links targeting
+ * the same `blockId` are all discarded while unrelated valid links are retained.
  */
 export function filterNativeResultsForBlocks(value, blocks) {
-  if (!Array.isArray(value) || !Array.isArray(blocks) || blocks.length === 0) return undefined;
+  if (!Array.isArray(value) || value.length === 0 || value.length > nativeResultLimits.resultsPerMessage) {
+    return undefined;
+  }
+  if (!Array.isArray(blocks) || blocks.length === 0) return undefined;
   const allowedIds = eligibleBlockIds(blocks);
   if (allowedIds.size === 0) return undefined;
-  const kept = [];
-  const seen = new Set();
+  const blockIdCounts = new Map();
   for (const item of value) {
-    if (kept.length >= nativeResultLimits.resultsPerMessage) break;
+    if (isObject(item) && typeof item.blockId === 'string' && uuidV4Pattern.test(item.blockId)) {
+      blockIdCounts.set(item.blockId, (blockIdCounts.get(item.blockId) ?? 0) + 1);
+    }
+  }
+  const kept = [];
+  for (const item of value) {
     if (!isNativeResult(item)) continue;
-    if (seen.has(item.blockId) || !allowedIds.has(item.blockId)) continue;
-    seen.add(item.blockId);
+    if (!allowedIds.has(item.blockId)) continue;
+    if (blockIdCounts.get(item.blockId) !== 1) continue;
     kept.push(item);
   }
   return kept.length > 0 ? kept : undefined;

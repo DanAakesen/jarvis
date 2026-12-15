@@ -33,7 +33,7 @@ import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusRespons
 import { toolArgumentRefusal, unexpectedToolArgument } from './tool-arguments.js';
 import { startWorkPresentation } from './work-presentation.js';
 import { archiveVoiceWindow, voiceWindowTurn } from './chat-blocks.js';
-import { nativeResultTurn, type NativeResultTurnContext } from './native-results.js';
+import { nativeResultTurn, type NativeResultTurnContext, type VoiceCalendarArchiveInput } from './native-results.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import { safeErrorFields } from '../logging.js';
 
@@ -363,6 +363,7 @@ export const coreModule: BackendModule = {
           }
         } finally {
           if (outcome === 'error') app.systemHealthDiagnostics.record('failed');
+          let committedCalendarResult: VoiceCalendarArchiveInput | undefined;
           if (outcome === 'ok' && nativeTurnContext) {
             const committed = app.nativeResults?.recordToolResult({
               ownerId: nativeTurnContext.ownerId,
@@ -373,11 +374,8 @@ export const coreModule: BackendModule = {
               staged: nativeTurnContext.staged,
               deletedCalendarEvents: nativeTurnContext.deletedCalendarEvents,
             });
-            const calendarHandledByPresentation =
-              (committed?.voiceArchive?.payload?.kind === 'calendar' ||
-                (committed?.voiceArchive?.payload === null && committed.voiceArchive.viewId === `google-${nativeTurnContext.turnId}`)) &&
-              presentationSurface !== 'chat';
-            if (archiveVoiceResult && committed?.voiceArchive && !calendarHandledByPresentation && app.conversationStore?.saveVoiceWindow) {
+            committedCalendarResult = committed?.calendarResult;
+            if (archiveVoiceResult && committed?.voiceArchive && app.conversationStore?.saveVoiceWindow) {
               void archiveVoiceWindow(
                 { app, turnId: messageId! },
                 committed.voiceArchive.viewId,
@@ -386,7 +384,7 @@ export const coreModule: BackendModule = {
               ).catch(() => {});
             }
           }
-          presentation?.finish(result, outcome === 'ok');
+          presentation?.finish(result, outcome === 'ok', committedCalendarResult);
           request.raw.removeListener('aborted', abortOnRequest);
           reply.raw.removeListener('close', abortOnClose);
         }

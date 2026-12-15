@@ -7,6 +7,7 @@ import {
   isChatBlock,
   isNativeResult,
   isNativeResultCalendarEvent,
+  isNativeResults,
   nativeResultCostUsagePeriods,
   nativeResultLimits,
   nativeResultVersion,
@@ -41,10 +42,21 @@ export interface CalendarFallbackItem {
   readonly description?: string;
 }
 
-export interface CalendarFallbackSummary {
+export interface VerifiedCalendarEntry {
+  readonly identity: NativeResultCalendarEvent;
+  readonly item: CalendarFallbackItem;
+}
+
+export interface CalendarFallbackOptions {
   readonly title: string;
   readonly sourceLabel?: string;
-  readonly items: readonly CalendarFallbackItem[];
+  readonly totalDisplayed?: number;
+}
+
+export interface VoiceCalendarArchiveInput {
+  readonly payload: Extract<NativeResultPayload, { kind: 'calendar' }>;
+  readonly exactIndexAlignment: boolean;
+  readonly fallbackView: GeneratedView;
 }
 
 interface FallbackBlockSpec {
@@ -58,11 +70,22 @@ interface StoredCandidate {
   readonly dedupeKey: string;
   payload: NativeResultPayload;
   fallback?: FallbackBlockSpec;
+  calendarTitle?: string;
+  calendarSourceLabel?: string;
+  calendarEntries?: VerifiedCalendarEntry[];
+  exactIndexAlignment?: boolean;
+}
+
+interface WindowBinding {
+  readonly sourceView: GeneratedView;
+  boundBlockData?: ChatBlock['data'];
+  readonly payload: NativeResultPayload;
 }
 
 interface TurnEntry {
   at: number;
-  readonly windowBindings: Map<string, NativeResultPayload>;
+  readonly windowBindings: Map<string, WindowBinding>;
+  readonly readOnlyCalendarKeys: Set<string>;
   readonly candidates: StoredCandidate[];
 }
 
@@ -89,15 +112,52 @@ function validPayload(payload: NativeResultPayload): boolean {
   return isNativeResult({ version: nativeResultVersion, blockId: validationBlockId, ...payload });
 }
 
-function dedupeCalendarEvents(events: readonly NativeResultCalendarEvent[]): NativeResultCalendarEvent[] {
-  const byKey = new Map<string, NativeResultCalendarEvent>();
-  for (const event of events) {
-    if (!isNativeResultCalendarEvent(event)) continue;
-    const key = `${event.calendarId}\0${event.eventId}`;
-    byKey.set(key, { eventId: event.eventId, calendarId: event.calendarId, readOnly: event.readOnly });
-    if (byKey.size >= nativeResultLimits.calendarEventsPerResult) break;
+function calendarEventKey(calendarId: string, eventId: string): string {
+  return `${calendarId}\0${eventId}`;
+}
+
+/**
+ * Deduplicates verified `(identity, item)` pairs within a single calendar result set.
+ * Conflicting `readOnly` values for the same `(calendarId, eventId)` fail closed to `readOnly: true`.
+ * Returns `null` if the deduplicated set is empty or exceeds the 50-event wire limit so callers leave
+ * oversized results static instead of silently truncating.
+ */
+function normalizeCalendarEntries(
+  entries: readonly VerifiedCalendarEntry[],
+): { readonly entries: VerifiedCalendarEntry[]; readonly hadDuplicates: boolean; readonly hadInvalid: boolean } | null {
+  const byKey = new Map<string, VerifiedCalendarEntry>();
+  let hadDuplicates = false;
+  let hadInvalid = false;
+  for (const entry of entries) {
+    if (!isNativeResultCalendarEvent(entry.identity)) {
+      hadInvalid = true;
+      continue;
+    }
+    const key = calendarEventKey(entry.identity.calendarId, entry.identity.eventId);
+    const existing = byKey.get(key);
+    if (existing) {
+      hadDuplicates = true;
+      byKey.set(key, {
+        identity: {
+          eventId: existing.identity.eventId,
+          calendarId: existing.identity.calendarId,
+          readOnly: existing.identity.readOnly || entry.identity.readOnly,
+        },
+        item: existing.item,
+      });
+    } else {
+      byKey.set(key, {
+        identity: {
+          eventId: entry.identity.eventId,
+          calendarId: entry.identity.calendarId,
+          readOnly: entry.identity.readOnly,
+        },
+        item: entry.item,
+      });
+    }
   }
-  return [...byKey.values()];
+  if (byKey.size === 0 || byKey.size > nativeResultLimits.calendarEventsPerResult) return null;
+  return { entries: [...byKey.values()], hadDuplicates, hadInvalid };
 }
 
 export function attachVerifiedCalendarIdentity<T extends Record<string, unknown>>(
@@ -125,7 +185,10 @@ export function readVerifiedCalendarIdentity(event: unknown): NativeResultCalend
   return { eventId: candidate.eventId, calendarId: candidate.calendarId, readOnly: candidate.readOnly };
 }
 
-function calendarFallbackSpec(summary: CalendarFallbackSummary | undefined, eventCount: number): FallbackBlockSpec {
+function calendarFallbackSpec(
+  summary: { readonly title: string; readonly sourceLabel?: string; readonly items: readonly CalendarFallbackItem[] } | undefined,
+  eventCount: number,
+): FallbackBlockSpec {
   const title = cleanText(summary?.title, 200) || 'Calendar';
   const sourceLabel = cleanText(summary?.sourceLabel, 120) || 'Calendar';
   const items = (summary?.items ?? [])
@@ -162,19 +225,38 @@ function calendarFallbackSpec(summary: CalendarFallbackSummary | undefined, even
   };
 }
 
-/** Stages verified calendar events for the active authenticated tool call (committed only on `outcome === 'ok'`). */
+/**
+ * Stages verified calendar events for the active authenticated tool call (committed only on `outcome === 'ok'`).
+ * Results displaying more than 50 events are left static instead of silently truncated.
+ */
 export function stageVerifiedCalendarEvents(
-  events: readonly NativeResultCalendarEvent[],
-  summary?: CalendarFallbackSummary,
+  entries: readonly VerifiedCalendarEntry[],
+  options: CalendarFallbackOptions,
 ): void {
   const turn = nativeResultTurn.getStore();
-  if (!turn) return;
-  const valid = dedupeCalendarEvents(events);
-  if (valid.length === 0) return;
+  if (!turn || entries.length === 0) return;
+  if (options.totalDisplayed !== undefined && options.totalDisplayed > nativeResultLimits.calendarEventsPerResult) {
+    return;
+  }
+  const normalized = normalizeCalendarEntries(entries);
+  if (!normalized) return;
+  const exactIndexAlignment =
+    !normalized.hadDuplicates &&
+    !normalized.hadInvalid &&
+    (options.totalDisplayed === undefined || options.totalDisplayed === normalized.entries.length);
+  const title = cleanText(options.title, 200) || 'Calendar';
+  const sourceLabel = cleanText(options.sourceLabel, 120) || 'Calendar';
   turn.staged.push({
-    dedupeKey: 'calendar',
-    payload: { kind: 'calendar', events: valid },
-    fallback: calendarFallbackSpec(summary, valid.length),
+    dedupeKey: `calendar:${randomUUID()}`,
+    payload: { kind: 'calendar', events: normalized.entries.map((entry) => entry.identity) },
+    calendarTitle: title,
+    calendarSourceLabel: sourceLabel,
+    calendarEntries: normalized.entries,
+    exactIndexAlignment,
+    fallback: calendarFallbackSpec(
+      { title, sourceLabel, items: normalized.entries.map((entry) => entry.item) },
+      normalized.entries.length,
+    ),
   });
 }
 
@@ -305,47 +387,10 @@ function usageCandidate(toolName: string, input: unknown, result: unknown): Stor
 
 const blockedRenderers = new Set(['html-app', 'image', 'map', 'code', 'knowledge-graph']);
 
-function viewCompatibilityRank(kind: NativeResultPayload['kind'], renderer: string): number {
-  if (blockedRenderers.has(renderer)) return -1;
-  switch (kind) {
-    case 'task': {
-      const order = ['task-card', 'detail', 'status', 'list'];
-      return order.indexOf(renderer);
-    }
-    case 'calendar': {
-      const order = ['list', 'timeline', 'table', 'detail', 'status'];
-      return order.indexOf(renderer);
-    }
-    case 'cost': {
-      const order = ['detail', 'table', 'status', 'list'];
-      return order.indexOf(renderer);
-    }
-    case 'training':
-      return -1;
-  }
-}
-
-function blockCompatibilityRank(kind: NativeResultPayload['kind'], block: ChatBlock): number {
-  if (block.type === 'forecast' || block.type === 'chart') return -1;
-  if (!('view' in block.data)) return -1;
-  const view = block.data.view;
-  const windowId = block.type === 'view' ? block.windowId : undefined;
-  if (windowId?.startsWith('health-') || windowId?.startsWith('daily-')) return -1;
-  if (kind === 'cost') {
-    if (view.source.id === 'usage') {
-      if (blockedRenderers.has(view.renderer)) return -1;
-      return view.renderer === 'chart' ? 0 : 1;
-    }
-    if (windowId?.startsWith('google-')) return -1;
-    const rank = viewCompatibilityRank('cost', view.renderer);
-    return rank < 0 ? -1 : rank + 2;
-  }
-  if (view.source.id === 'usage') return -1;
-  if (kind === 'task' && windowId?.startsWith('google-')) return -1;
-  const rank = viewCompatibilityRank(kind, view.renderer);
-  if (rank < 0) return -1;
-  if (kind === 'calendar' && windowId?.startsWith('google-')) return 0;
-  return rank + 1;
+function isEligibleServerWindow(view: GeneratedView, block: ChatBlock, payload: NativeResultPayload): boolean {
+  if (blockedRenderers.has(view.renderer)) return false;
+  if (!('view' in block.data) || blockedRenderers.has(block.data.view.renderer)) return false;
+  return isNativeResults([{ version: nativeResultVersion, blockId: block.id, ...payload }], [block]);
 }
 
 function buildFallbackBlock(spec: FallbackBlockSpec, now: Date): ChatBlock {
@@ -387,7 +432,7 @@ export class NativeResultBuffer {
     const key = this.key(ownerId, turnId);
     let entry = this.turns.get(key);
     if (!entry) {
-      entry = { at: now, windowBindings: new Map(), candidates: [] };
+      entry = { at: now, windowBindings: new Map(), readOnlyCalendarKeys: new Set(), candidates: [] };
       this.turns.set(key, entry);
     } else {
       entry.at = now;
@@ -395,19 +440,51 @@ export class NativeResultBuffer {
     return entry;
   }
 
+  private enforceReadOnlyCalendarKeys(entry: TurnEntry, incoming: StoredCandidate): void {
+    if (incoming.payload.kind !== 'calendar') return;
+    const newlyReadOnly: string[] = [];
+    for (const event of incoming.payload.events) {
+      const key = calendarEventKey(event.calendarId, event.eventId);
+      if (event.readOnly && !entry.readOnlyCalendarKeys.has(key)) {
+        entry.readOnlyCalendarKeys.add(key);
+        newlyReadOnly.push(key);
+      }
+    }
+    const upgrade = (candidate: StoredCandidate) => {
+      if (candidate.payload.kind !== 'calendar') return;
+      let changed = false;
+      const events = candidate.payload.events.map((event) => {
+        if (!event.readOnly && entry.readOnlyCalendarKeys.has(calendarEventKey(event.calendarId, event.eventId))) {
+          changed = true;
+          return { ...event, readOnly: true };
+        }
+        return event;
+      });
+      if (!changed) return;
+      candidate.payload = { kind: 'calendar', events };
+      if (candidate.calendarEntries) {
+        candidate.calendarEntries = candidate.calendarEntries.map((item, index) => ({
+          ...item,
+          identity: events[index]!,
+        }));
+      }
+    };
+    upgrade(incoming);
+    if (newlyReadOnly.length > 0) {
+      for (const existing of entry.candidates) upgrade(existing);
+    }
+  }
+
   private upsertCandidate(entry: TurnEntry, incoming: StoredCandidate): void {
     if (!validPayload(incoming.payload)) return;
-    const existing = entry.candidates.find((candidate) => candidate.dedupeKey === incoming.dedupeKey);
-    if (!existing) {
+    if (incoming.payload.kind === 'calendar') {
+      this.enforceReadOnlyCalendarKeys(entry, incoming);
       entry.candidates.push(incoming);
       return;
     }
-    if (existing.payload.kind === 'calendar' && incoming.payload.kind === 'calendar') {
-      const merged = dedupeCalendarEvents([...existing.payload.events, ...incoming.payload.events]);
-      if (merged.length > 0) {
-        existing.payload = { kind: 'calendar', events: merged };
-        if (incoming.fallback) existing.fallback = incoming.fallback;
-      }
+    const existing = entry.candidates.find((candidate) => candidate.dedupeKey === incoming.dedupeKey);
+    if (!existing) {
+      entry.candidates.push(incoming);
       return;
     }
     existing.payload = incoming.payload;
@@ -417,33 +494,66 @@ export class NativeResultBuffer {
   private removeDeletedCalendarEvents(
     entry: TurnEntry,
     deleted: readonly { readonly calendarId: string; readonly eventId: string }[],
-  ): { readonly pruned: boolean; readonly remaining?: StoredCandidate } {
+  ): { readonly pruned: boolean } {
     if (deleted.length === 0) return { pruned: false };
-    const removed = new Set(deleted.map((item) => `${item.calendarId}\0${item.eventId}`));
+    const removed = new Set(deleted.map((item) => calendarEventKey(item.calendarId, item.eventId)));
     let pruned = false;
-    let remainingCalendar: StoredCandidate | undefined;
     for (let index = entry.candidates.length - 1; index >= 0; index--) {
       const candidate = entry.candidates[index]!;
       if (candidate.payload.kind !== 'calendar') continue;
-      const remaining = candidate.payload.events.filter((event) => !removed.has(`${event.calendarId}\0${event.eventId}`));
+      if (candidate.calendarEntries) {
+        const remainingEntries = candidate.calendarEntries.filter(
+          (item) => !removed.has(calendarEventKey(item.identity.calendarId, item.identity.eventId)),
+        );
+        if (remainingEntries.length === candidate.calendarEntries.length) continue;
+        pruned = true;
+        if (remainingEntries.length === 0) {
+          entry.candidates.splice(index, 1);
+        } else {
+          candidate.calendarEntries = remainingEntries;
+          candidate.payload = { kind: 'calendar', events: remainingEntries.map((item) => item.identity) };
+          candidate.fallback = calendarFallbackSpec(
+            {
+              title: candidate.calendarTitle ?? 'Calendar',
+              ...(candidate.calendarSourceLabel ? { sourceLabel: candidate.calendarSourceLabel } : {}),
+              items: remainingEntries.map((item) => item.item),
+            },
+            remainingEntries.length,
+          );
+        }
+        continue;
+      }
+      const remaining = candidate.payload.events.filter(
+        (event) => !removed.has(calendarEventKey(event.calendarId, event.eventId)),
+      );
       if (remaining.length !== candidate.payload.events.length) {
         pruned = true;
-      }
-      if (remaining.length === 0) {
-        entry.candidates.splice(index, 1);
-      } else {
-        candidate.payload = { kind: 'calendar', events: remaining };
-        remainingCalendar = candidate;
+        if (remaining.length === 0) {
+          entry.candidates.splice(index, 1);
+        } else {
+          candidate.payload = { kind: 'calendar', events: remaining };
+        }
       }
     }
-    return { pruned, ...(remainingCalendar ? { remaining: remainingCalendar } : {}) };
+    return { pruned };
   }
 
-  /** Binds a verified payload directly to an exact `windowId`/`viewId` created by a trusted tool (e.g. `health_show`). */
-  bindWindow(ownerId: string, turnId: string, windowId: string, payload: NativeResultPayload, now = Date.now()): void {
-    if (!ownerId || !turnId || !windowId || !validPayload(payload)) return;
+  /**
+   * Binds a verified payload directly to an exact server-owned `(windowId, view)` created by a trusted
+   * tool (for example `health_show` workouts). Any subsequent replacement of `windowId` with a different
+   * or ineligible view automatically invalidates the binding.
+   */
+  bindWindow(
+    ownerId: string,
+    turnId: string,
+    windowId: string,
+    view: GeneratedView,
+    payload: NativeResultPayload,
+    now = Date.now(),
+  ): void {
+    if (!ownerId || !turnId || !windowId || !validPayload(payload) || blockedRenderers.has(view.renderer)) return;
     const entry = this.getOrCreate(ownerId, turnId, now);
-    entry.windowBindings.set(windowId, payload);
+    entry.windowBindings.set(windowId, { sourceView: view, payload });
   }
 
   clearWindow(ownerId: string, turnId: string, windowId: string): void {
@@ -451,12 +561,30 @@ export class NativeResultBuffer {
     entry?.windowBindings.delete(windowId);
   }
 
-  /** Reads an explicit verified payload bound to a `windowId` in this exact turn. */
-  forWindow(ownerId: string, turnId: string, windowId: string, now = Date.now()): NativeResultPayload | undefined {
+  /**
+   * Synchronizes an explicit window binding when `deliverChatWindow` attaches or replaces `windowId`.
+   * Only the exact server-owned `view` object that registered the binding keeps it; any replacement
+   * (unrelated view, `html-app`, or `image`/`imageArtifactId`) clears the prior binding.
+   */
+  syncDeliveredChatWindow(
+    ownerId: string,
+    turnId: string,
+    windowId: string,
+    view: GeneratedView,
+    block: ChatBlock,
+    now = Date.now(),
+  ): NativeResultPayload | undefined {
     this.prune(now);
     const entry = this.turns.get(this.key(ownerId, turnId));
-    const payload = entry?.windowBindings.get(windowId);
-    return payload && validPayload(payload) ? payload : undefined;
+    if (!entry) return undefined;
+    const binding = entry.windowBindings.get(windowId);
+    if (!binding) return undefined;
+    if (binding.sourceView !== view || !validPayload(binding.payload) || !isEligibleServerWindow(view, block, binding.payload)) {
+      entry.windowBindings.delete(windowId);
+      return undefined;
+    }
+    binding.boundBlockData = block.data;
+    return binding.payload;
   }
 
   /** Commits verified results from one completed (`outcome === 'ok'`) non-smoke, non-brain tool call. */
@@ -469,7 +597,10 @@ export class NativeResultBuffer {
     readonly staged?: readonly StoredCandidate[];
     readonly deletedCalendarEvents?: readonly { readonly calendarId: string; readonly eventId: string }[];
     readonly now?: number;
-  }): { readonly voiceArchive?: { readonly viewId: string; readonly view: GeneratedView; readonly payload: NativeResultPayload | null } } {
+  }): {
+    readonly voiceArchive?: { readonly viewId: string; readonly view: GeneratedView; readonly payload: NativeResultPayload | null };
+    readonly calendarResult?: VoiceCalendarArchiveInput;
+  } {
     if (!input.ownerId || !input.turnId) return {};
     const derived = taskCandidate(input.toolName, input.result) ??
       usageCandidate(input.toolName, input.toolInput, input.result);
@@ -477,78 +608,63 @@ export class NativeResultBuffer {
     const deleted = input.deletedCalendarEvents ?? [];
     if (!derived && staged.length === 0 && deleted.length === 0) return {};
     const entry = this.getOrCreate(input.ownerId, input.turnId, input.now ?? Date.now());
-    const deletion = this.removeDeletedCalendarEvents(entry, deleted);
+    this.removeDeletedCalendarEvents(entry, deleted);
     for (const candidate of staged) this.upsertCandidate(entry, candidate);
     if (derived) this.upsertCandidate(entry, derived);
-    const archived = derived ?? (staged.length > 0 ? entry.candidates.find((c) => c.dedupeKey === staged.at(-1)!.dedupeKey) : undefined);
-    if (archived?.fallback && validPayload(archived.payload)) {
-      const viewId = archived.payload.kind === 'calendar'
-        ? `google-${input.turnId}`
-        : `native-${archived.dedupeKey}`;
-      return {
-        voiceArchive: {
-          viewId,
-          view: archived.fallback.view,
-          payload: archived.payload,
-        },
-      };
-    }
-    if (deletion.pruned) {
-      if (deletion.remaining?.fallback && validPayload(deletion.remaining.payload)) {
-        return {
-          voiceArchive: {
-            viewId: `google-${input.turnId}`,
-            view: deletion.remaining.fallback.view,
-            payload: deletion.remaining.payload,
-          },
-        };
-      }
-      return {
-        voiceArchive: {
-          viewId: `google-${input.turnId}`,
-          view: calendarFallbackSpec({ title: 'Calendar updated', items: [{ title: 'Calendar event deleted' }] }, 0).view,
-          payload: null,
-        },
-      };
-    }
-    return {};
-  }
 
-  /** Returns the verified calendar payload recorded in this exact `(ownerId, turnId)`, if any. */
-  calendarForTurn(ownerId: string, turnId: string, now = Date.now()): Extract<NativeResultPayload, { kind: 'calendar' }> | undefined {
-    this.prune(now);
-    const entry = this.turns.get(this.key(ownerId, turnId));
-    const match = entry?.candidates.find(
+    let calendarResult: VoiceCalendarArchiveInput | undefined;
+    const lastStagedCalendar = [...staged].reverse().find(
       (candidate): candidate is StoredCandidate & { payload: Extract<NativeResultPayload, { kind: 'calendar' }> } =>
-        candidate.payload.kind === 'calendar' && validPayload(candidate.payload),
+        candidate.payload.kind === 'calendar' && validPayload(candidate.payload) && candidate.fallback !== undefined,
     );
-    return match?.payload;
+    if (lastStagedCalendar?.fallback) {
+      calendarResult = {
+        payload: lastStagedCalendar.payload,
+        exactIndexAlignment: lastStagedCalendar.exactIndexAlignment === true,
+        fallbackView: lastStagedCalendar.fallback.view,
+      };
+    }
+
+    if (derived?.fallback && validPayload(derived.payload)) {
+      return {
+        voiceArchive: {
+          viewId: `native-${derived.dedupeKey}`,
+          view: derived.fallback.view,
+          payload: derived.payload,
+        },
+        ...(calendarResult ? { calendarResult } : {}),
+      };
+    }
+    return calendarResult ? { calendarResult } : {};
   }
 
-  /** Resolves the verified payload explicitly bound to a trusted Voice window (`viewId`, `view`) in this exact turn. */
+  /**
+   * Resolves the verified payload explicitly bound to a trusted Voice window (`viewId`, `view`) in this exact turn.
+   * Only the exact registered server-owned `view` object may claim the binding; any replacement clears it.
+   */
   resolveVoiceWindow(
     ownerId: string,
     turnId: string,
     viewId: string,
     view: GeneratedView,
+    block: ChatBlock,
     now = Date.now(),
   ): NativeResultPayload | undefined {
     this.prune(now);
     const entry = this.turns.get(this.key(ownerId, turnId));
-    const explicit = entry?.windowBindings.get(viewId);
-    if (!explicit || !validPayload(explicit)) return undefined;
-    if (explicit.kind === 'training') return explicit;
-    if (blockedRenderers.has(view.renderer) || viewCompatibilityRank(explicit.kind, view.renderer) < 0) {
+    const binding = entry?.windowBindings.get(viewId);
+    if (!binding) return undefined;
+    if (binding.sourceView !== view || !validPayload(binding.payload) || !isEligibleServerWindow(view, block, binding.payload)) {
       entry!.windowBindings.delete(viewId);
       return undefined;
     }
-    return explicit;
+    return binding.payload;
   }
 
   /**
-   * Takes and clears all verified candidates for `(ownerId, turnId)` and links them to eligible
-   * same-message blocks. Reuses existing compatible blocks without duplicating them, skips unrelated
-   * or specialized blocks, and appends clean `GeneratedView` v1 fallbacks in Chat when needed.
+   * Takes and clears all verified candidates for `(ownerId, turnId)` and links them ONLY to proven
+   * server-owned blocks (explicit bound windows or server-generated trusted fallback views).
+   * Model-authored blocks are never matched heuristically and remain untouched.
    */
   finalizeChatReply(input: {
     readonly app?: FastifyInstance;
@@ -571,38 +687,23 @@ export class NativeResultBuffer {
     const usedBlockIds = new Set<string>();
     const validationOptions = input.app ? generatedViewValidationOptions(input.app) : {};
 
-    // 1. Bind explicit window-scoped verified results (e.g. `health_show` workouts) to their exact block.
+    // 1. Bind explicit server-owned windows (e.g. `health_show` workouts) only when the exact delivered
+    //    block data is still present and eligible (never after replacement by another view/HTML/image).
     for (const block of finalBlocks) {
       if (results.length >= nativeResultLimits.resultsPerMessage) break;
       if (block.type !== 'view' || !block.windowId || usedBlockIds.has(block.id)) continue;
-      const payload = entry.windowBindings.get(block.windowId);
-      if (!payload || !validPayload(payload)) continue;
+      const binding = entry.windowBindings.get(block.windowId);
+      if (!binding || binding.boundBlockData !== block.data || !validPayload(binding.payload)) continue;
+      if (!isEligibleServerWindow(binding.sourceView, block, binding.payload)) continue;
       usedBlockIds.add(block.id);
-      results.push({ version: nativeResultVersion, blockId: block.id, ...payload });
+      results.push({ version: nativeResultVersion, blockId: block.id, ...binding.payload });
     }
 
-    // 2. Match remaining verified tool candidates to existing compatible blocks, or append a clean fallback view.
+    // 2. Append trusted server-owned fallback views for remaining verified tool candidates without
+    //    heuristically attaching them to model-authored blocks.
     for (const candidate of entry.candidates) {
       if (results.length >= nativeResultLimits.resultsPerMessage) break;
       if (!validPayload(candidate.payload)) continue;
-
-      let bestBlock: ChatBlock | undefined;
-      let bestRank = Number.POSITIVE_INFINITY;
-      for (const block of finalBlocks) {
-        if (usedBlockIds.has(block.id)) continue;
-        const rank = blockCompatibilityRank(candidate.payload.kind, block);
-        if (rank >= 0 && rank < bestRank) {
-          bestRank = rank;
-          bestBlock = block;
-        }
-      }
-
-      if (bestBlock) {
-        usedBlockIds.add(bestBlock.id);
-        results.push({ version: nativeResultVersion, blockId: bestBlock.id, ...candidate.payload });
-        continue;
-      }
-
       if (candidate.fallback && finalBlocks.length < chatBlockLimits.blocksPerMessage) {
         const fallbackBlock = buildFallbackBlock(candidate.fallback, now);
         if (isChatBlock(fallbackBlock, validationOptions)) {

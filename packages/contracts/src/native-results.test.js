@@ -88,17 +88,67 @@ describe('nativeResults contract', () => {
     ], blocks), false);
   });
 
-  it('drops invalid, orphaned, forecast, and duplicate entries on read without breaking blocks', () => {
-    const valid = { version: 1, blockId: viewId, kind: 'cost', source: 'usage', period: '30d' };
+  it('drops invalid, orphaned, forecast, and competing links while retaining unrelated valid links', () => {
+    const keptUnrelated = { version: 1, blockId: chartId, kind: 'cost', source: 'usage', period: '30d' };
     const filtered = filterNativeResultsForBlocks([
       { version: 1, blockId: forecastId, kind: 'cost', source: 'usage', period: '7d' },
       { version: 1, blockId: '99999999-9999-4999-8999-999999999999', kind: 'cost', source: 'usage', period: '7d' },
-      { version: 1, blockId: viewId, kind: 'cost', source: 'azure', period: 'today' },
-      valid,
+      { version: 1, blockId: viewId, kind: 'cost', source: 'usage', period: '30d' },
       { version: 1, blockId: viewId, kind: 'cost', source: 'usage', period: '7d' },
+      keptUnrelated,
     ], blocks);
-    assert.deepEqual(filtered, [valid]);
+    assert.deepEqual(filtered, [keptUnrelated]);
     assert.equal(filterNativeResultsForBlocks([], blocks), undefined);
-    assert.equal(filterNativeResultsForBlocks([valid], []), undefined);
+    assert.equal(filterNativeResultsForBlocks([keptUnrelated], []), undefined);
+  });
+
+  it('rejects duplicate block UUIDs, HTML/image artifact blocks, competing links with invalid peers, and oversized arrays', () => {
+    const htmlId = '55555555-5555-4555-8555-555555555555';
+    const imageViewId = '66666666-6666-4666-8666-666666666666';
+    const imageArtifactBlockId = '77777777-7777-4777-8777-777777777777';
+    const uniqueBlocks = [
+      { id: viewId, type: 'view', data: { view: { renderer: 'list' } } },
+      { id: viewId, type: 'view', data: { view: { renderer: 'detail' } } },
+      { id: chartId, type: 'chart' },
+      { id: htmlId, type: 'view', artifactVersion: 1, data: { view: { renderer: 'html-app' } } },
+      { id: imageViewId, type: 'voice-window', data: { view: { renderer: 'image' } } },
+      { id: imageArtifactBlockId, type: 'view', data: { imageArtifactId: '88888888-8888-4888-8888-888888888888' } },
+    ];
+    const validChart = { version: 1, blockId: chartId, kind: 'cost', source: 'usage', period: '7d' };
+
+    assert.equal(isNativeResults([
+      { version: 1, blockId: viewId, kind: 'cost', source: 'usage', period: '7d' },
+    ], uniqueBlocks), false);
+    assert.equal(isNativeResults([
+      { version: 1, blockId: htmlId, kind: 'cost', source: 'usage', period: '7d' },
+    ], uniqueBlocks), false);
+    assert.equal(isNativeResults([
+      { version: 1, blockId: imageViewId, kind: 'cost', source: 'usage', period: '7d' },
+    ], uniqueBlocks), false);
+    assert.equal(isNativeResults([
+      { version: 1, blockId: imageArtifactBlockId, kind: 'cost', source: 'usage', period: '7d' },
+    ], uniqueBlocks), false);
+
+    assert.deepEqual(filterNativeResultsForBlocks([
+      { version: 1, blockId: viewId, kind: 'cost', source: 'usage', period: '7d' },
+      { version: 1, blockId: htmlId, kind: 'cost', source: 'usage', period: '7d' },
+      { version: 1, blockId: imageViewId, kind: 'cost', source: 'usage', period: '7d' },
+      { version: 1, blockId: imageArtifactBlockId, kind: 'cost', source: 'usage', period: '7d' },
+      validChart,
+    ], uniqueBlocks), [validChart]);
+
+    assert.deepEqual(filterNativeResultsForBlocks([
+      { version: 1, blockId: viewId, kind: 'cost', source: 'azure', period: 'today' },
+      { version: 1, blockId: viewId, kind: 'cost', source: 'usage', period: '30d' },
+      validChart,
+    ], blocks), [validChart]);
+
+    const nineIds = Array.from({ length: 9 }, (_, i) => `00000000-0000-4000-8000-00000000000${i + 1}`);
+    const nineBlocks = nineIds.map((id) => ({ id, type: 'view', data: { view: { renderer: 'detail' } } }));
+    const nineEntries = nineIds.map((blockId) => ({
+      version: 1, blockId, kind: 'cost', source: 'usage', period: '7d',
+    }));
+    assert.equal(isNativeResults(nineEntries, nineBlocks), false);
+    assert.equal(filterNativeResultsForBlocks(nineEntries, nineBlocks), undefined);
   });
 });
