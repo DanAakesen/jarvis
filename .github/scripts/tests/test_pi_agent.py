@@ -154,10 +154,11 @@ class DefinitionTest(unittest.TestCase):
                 mock.patch.object(pi, "wait_ready", return_value="ca-jarvis--revision-1"), \
                 mock.patch.object(pi, "provision_voice_agent", return_value={
                     "agent": "jarvis-pi-live", "version": "2", "created": True, "model": "gpt-live-1",
-                }), mock.patch.object(pi, "configure_voice_backend", return_value="ca-jarvis--revision-1"), \
+                }), mock.patch.object(pi, "configure_voice_backend", return_value="ca-jarvis--revision-1") as voice_backend, \
                 mock.patch.object(pi, "delete_replaced_voice_deployments", return_value=[]), \
                 mock.patch.object(pi, "arm_request", fake_arm):
             result = pi.provision(args)
+        voice_backend.assert_called_once_with("app", "rg", "sub", "jarvis-pi-live", True)
         # The Jarvis connection is written, and the two old harness connections (GitHub with the token, Azure) are removed.
         self.assertEqual([m for m, _ in arm], ["GET", "PUT", "DELETE", "DELETE"])
         self.assertTrue(arm[1][1].endswith("/accounts/acct/projects/proj/connections/jarvis-pi-mcp"))
@@ -521,6 +522,113 @@ class VoiceAgentTest(unittest.TestCase):
         self.assertEqual(patched, ["1"])
         self.assertEqual(versions["1"]["definition"]["audio"]["output"]["voice"], "marin")
         self.assertIs(versions["1"]["definition"]["store"], False)
+        self.assertNotIn("backendStartupGreeting", versions["1"]["definition"])
+
+    def test_backend_startup_greeting_is_validated_opted_in_and_kept_out_of_foundry_definition(self):
+        self.assertIs(self.spec["backendStartupGreeting"], True)
+        self.assertNotIn("backendStartupGreeting", self.seed)
+        self.assertNotIn("backendStartupGreeting", pi.voice_contract(self.spec))
+
+        base = json.loads((pi.PI / "voice-definition.json").read_text(encoding="utf-8"))
+        instructions = (pi.PI / "voice-instructions.md").read_text(encoding="utf-8")
+
+        disabled = {**base, "backendStartupGreeting": False}
+        with mock.patch.object(pathlib.Path, "read_text", side_effect=[json.dumps(disabled), instructions]):
+            loaded_spec, _loaded_instructions, loaded_definition = pi.load_voice_spec()
+        self.assertIs(loaded_spec["backendStartupGreeting"], False)
+        self.assertNotIn("backendStartupGreeting", loaded_definition)
+
+        missing = {key: value for key, value in base.items() if key != "backendStartupGreeting"}
+        for bad_spec in (
+            missing,
+            {**base, "backendStartupGreeting": None},
+            {**base, "backendStartupGreeting": "true"},
+            {**base, "backendStartupGreeting": "false"},
+            {**base, "backendStartupGreeting": 1},
+            {**base, "backendStartupGreeting": 0},
+        ):
+            with mock.patch.object(pathlib.Path, "read_text", return_value=json.dumps(bad_spec)), \
+                    self.assertRaisesRegex(pi.Blocked, "voice_startup_greeting_invalid"):
+                pi.load_voice_spec()
+
+    def test_configure_voice_backend_opt_in_idempotency_rollback_and_invalid_input(self):
+        def run(current_env, startup_greeting):
+            commands = []
+
+            def fake_shell(*command):
+                commands.append(command)
+                if command[:3] == ("az", "containerapp", "show"):
+                    return json.dumps(current_env)
+                return ""
+
+            wait = mock.Mock(return_value="ca-jarvis--rev-9")
+            with mock.patch.object(pi, "shell", fake_shell), mock.patch.object(pi, "wait_ready", wait):
+                revision = pi.configure_voice_backend("app", "rg", "sub", "jarvis-pi-live", startup_greeting)
+            updates = [cmd for cmd in commands if cmd[:3] == ("az", "containerapp", "update")]
+            return revision, commands, updates, wait
+
+        unrelated = [
+            {"name": "JARVIS_PI_MCP_SECRET", "secretRef": "pi-mcp-secret"},
+            {"name": "UNRELATED_SETTING", "value": "keep"},
+        ]
+
+        # Opt-in when JARVIS_VOICE_AGENT_NAME is already set and JARVIS_VOICE_STARTUP_GREETING is unset: single update.
+        revision, _commands, updates, wait = run(
+            [*unrelated, {"name": "JARVIS_VOICE_AGENT_NAME", "value": "jarvis-pi-live"}],
+            True,
+        )
+        self.assertEqual(revision, "ca-jarvis--rev-9")
+        self.assertEqual(len(updates), 1)
+        self.assertIn("JARVIS_VOICE_AGENT_NAME=jarvis-pi-live", updates[0])
+        self.assertIn("JARVIS_VOICE_STARTUP_GREETING=true", updates[0])
+        self.assertNotIn("--remove-env-vars", updates[0])
+        self.assertNotIn("UNRELATED_SETTING=keep", updates[0])
+        wait.assert_called_once_with("app", "rg", "sub")
+
+        # Opt-in when both are missing: still a single update setting both.
+        _revision, _commands, updates, wait = run(unrelated, True)
+        self.assertEqual(len(updates), 1)
+        self.assertIn("JARVIS_VOICE_AGENT_NAME=jarvis-pi-live", updates[0])
+        self.assertIn("JARVIS_VOICE_STARTUP_GREETING=true", updates[0])
+        wait.assert_called_once_with("app", "rg", "sub")
+
+        # Idempotent when both already match (enabled and disabled): no update, existing wait_ready still runs.
+        for greeting_flag, expected_value in ((True, "true"), (False, "false")):
+            revision, _commands, updates, wait = run(
+                [
+                    *unrelated,
+                    {"name": "JARVIS_VOICE_AGENT_NAME", "value": "jarvis-pi-live"},
+                    {"name": "JARVIS_VOICE_STARTUP_GREETING", "value": expected_value},
+                ],
+                greeting_flag,
+            )
+            self.assertEqual(revision, "ca-jarvis--rev-9")
+            self.assertEqual(updates, [])
+            wait.assert_called_once_with("app", "rg", "sub")
+
+        # Explicit false rollback from true: single update writing JARVIS_VOICE_STARTUP_GREETING=false.
+        revision, _commands, updates, wait = run(
+            [
+                *unrelated,
+                {"name": "JARVIS_VOICE_AGENT_NAME", "value": "jarvis-pi-live"},
+                {"name": "JARVIS_VOICE_STARTUP_GREETING", "value": "true"},
+            ],
+            False,
+        )
+        self.assertEqual(revision, "ca-jarvis--rev-9")
+        self.assertEqual(len(updates), 1)
+        self.assertIn("JARVIS_VOICE_AGENT_NAME=jarvis-pi-live", updates[0])
+        self.assertIn("JARVIS_VOICE_STARTUP_GREETING=false", updates[0])
+        self.assertNotIn("--remove-env-vars", updates[0])
+        wait.assert_called_once_with("app", "rg", "sub")
+
+        # Invalid non-boolean input fails before touching Azure.
+        for bad in (None, "true", "false", 1, 0):
+            with mock.patch.object(pi, "shell") as shell_mock, mock.patch.object(pi, "wait_ready") as wait_mock, \
+                    self.assertRaisesRegex(pi.Blocked, "voice_startup_greeting_invalid"):
+                pi.configure_voice_backend("app", "rg", "sub", "jarvis-pi-live", bad)
+            shell_mock.assert_not_called()
+            wait_mock.assert_not_called()
 
 
 class ReachTest(unittest.TestCase):

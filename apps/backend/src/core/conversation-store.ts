@@ -1,5 +1,5 @@
 import type { RuntimeTest } from './runtime-session.js';
-import type { ChatBlock } from '@jarvis/contracts';
+import type { ChatBlock, NativeResult } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
 
 export type ConversationChannel = 'chat' | 'voice' | 'phone';
@@ -28,6 +28,8 @@ export interface ConversationMessage {
   readonly metadata?: { readonly visualContext: VisualContext };
   /** Structured content saved with an assistant reply; never changes after the reply is stored. */
   readonly blocks?: readonly ChatBlock[];
+  /** Server-derived interactive result descriptors linked to same-message blocks (#2588). */
+  readonly nativeResults?: readonly NativeResult[];
 }
 
 export interface ProactiveConversationEvidence {
@@ -114,9 +116,21 @@ export interface ConversationStore {
     readonly allowWallClockFallback?: boolean;
   }): Promise<boolean>;
   /** Upserts the window in the voice session that owns the authoritative user turn. */
-  saveVoiceWindow?(owner: string, turnId: string, sourceItemId: string, block: Extract<ChatBlock, { type: 'voice-window' }>): Promise<boolean>;
+  saveVoiceWindow?(
+    owner: string,
+    turnId: string,
+    sourceItemId: string,
+    block: Extract<ChatBlock, { type: 'voice-window' }>,
+    nativeResult?: NativeResult,
+  ): Promise<boolean>;
   /** Updates the originating typed chat's background window, including after the reply finishes. */
-  saveChatWindow?(owner: string, turnId: string, sourceItemId: string, block: Extract<ChatBlock, { type: 'view' }>): Promise<boolean>;
+  saveChatWindow?(
+    owner: string,
+    turnId: string,
+    sourceItemId: string,
+    block: Extract<ChatBlock, { type: 'view' }>,
+    nativeResult?: NativeResult,
+  ): Promise<boolean>;
   addMessage(input: {
     /** Only an explicit send from the shared composer may consume its last observed revision. */
     readonly draft?: { readonly owner: string; readonly revision: number };
@@ -135,6 +149,7 @@ export interface ConversationStore {
     readonly attachmentRetentionDays?: number;
     readonly visualContext?: VisualContext;
     readonly blocks?: readonly ChatBlock[];
+    readonly nativeResults?: readonly NativeResult[];
     readonly replyToTurnId?: string;
     readonly replyNotification?: {
       readonly ownerObjectId: string;

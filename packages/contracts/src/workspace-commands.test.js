@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isWorkspaceCommand, isWorkspaceSnapshot, workspaceCommandProblems, workspaceCommandSchema } from './index.js';
+import {
+  isNowSseEvent,
+  isWorkspaceCommand,
+  isWorkspaceSnapshot,
+  nowSseEventNames,
+  workspaceCommandProblems,
+  workspaceCommandSchema,
+} from './index.js';
 
 test('only a phone can advertise and receive a direct current-location lookup', () => {
   const command = { commandId: 'live-fix', operation: 'current-location', target: 'phone' };
@@ -100,4 +107,13 @@ test('a control command carries exactly a revision, a ref and a supported action
   assert.equal(isWorkspaceCommand({ ...command, ref: undefined }), false);
   assert.equal(isWorkspaceCommand({ ...command, viewId: 'v1' }), false);
   assert.match(workspaceCommandProblems({ ...command, revision: 'bad revision' })[0].problem, /current controlContext/);
+});
+
+test('settings_changed is a valid /now/events SSE event with empty data only', () => {
+  assert.ok(nowSseEventNames.includes('settings_changed'));
+  assert.equal(isNowSseEvent({ event: 'settings_changed', data: {} }), true);
+  assert.equal(isNowSseEvent({ event: 'settings_changed', data: { scope: 'models' } }), false);
+  assert.equal(isNowSseEvent({ event: 'settings_changed', data: { deployment: 'gpt-6-luna' } }), false);
+  assert.equal(isNowSseEvent({ event: 'settings_changed', data: null }), false);
+  assert.equal(isNowSseEvent({ event: 'settings_changed', data: [] }), false);
 });

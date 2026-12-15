@@ -7,6 +7,7 @@ import type { BackendModule } from '../modules.js';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
+import { registerSettingsLocationRoutes } from './settings-location.js';
 import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
@@ -31,7 +32,8 @@ import { executePhoneTool } from '../phone/approval.js';
 import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusResponseSchema } from '../system-status.js';
 import { toolArgumentRefusal, unexpectedToolArgument } from './tool-arguments.js';
 import { startWorkPresentation } from './work-presentation.js';
-import { voiceWindowTurn } from './chat-blocks.js';
+import { archiveVoiceWindow, voiceWindowTurn } from './chat-blocks.js';
+import { nativeResultTurn, type NativeResultTurnContext, type VoiceCalendarArchiveInput } from './native-results.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import { safeErrorFields } from '../logging.js';
 
@@ -86,6 +88,7 @@ export const coreModule: BackendModule = {
   tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
+    registerSettingsLocationRoutes(app);
     registerModelDeploymentRoutes(app);
     registerNowRoutes(app);
     await registerUsageRoutes(app);
@@ -295,11 +298,21 @@ export const coreModule: BackendModule = {
         };
         request.raw.once('aborted', abortOnRequest);
         reply.raw.once('close', abortOnClose);
+        const isVoiceTurn = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId;
         const carPlay = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' &&
           request.headers['x-jarvis-voice-surface'] === 'carplay';
+        const presentationSurface = carPlay
+          ? 'carplay'
+          : isVoiceTurn || voiceItemHeader !== undefined || phoneSessionId !== undefined
+            ? 'voice'
+            : 'chat';
         const presentation = smoke || brain ? undefined : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
           messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
-          carPlay ? 'carplay' : voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat'));
+          presentationSurface));
+        const archiveVoiceResult = (isVoiceTurn || (voiceItemHeader !== undefined && validMessageId)) && phoneSessionId === undefined;
+        const nativeTurnContext: NativeResultTurnContext | undefined = validMessageId && !smoke && !brain
+          ? { ownerId: app.ownerObjectId, turnId: messageId!, staged: [], deletedCalendarEvents: [] }
+          : undefined;
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
         try {
@@ -314,8 +327,11 @@ export const coreModule: BackendModule = {
               signal: controller.signal,
               execute: () => tool.execute(request.body, request, controller.signal),
             });
-          const run = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId
-            ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, execute) : execute;
+          const withNativeTurn = nativeTurnContext
+            ? () => nativeResultTurn.run(nativeTurnContext, execute)
+            : execute;
+          const run = isVoiceTurn
+            ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, withNativeTurn) : withNativeTurn;
           result = validMessageId
             ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
             : await run();
@@ -351,7 +367,28 @@ export const coreModule: BackendModule = {
           }
         } finally {
           if (outcome === 'error') app.systemHealthDiagnostics.record('failed');
-          presentation?.finish(result, outcome === 'ok');
+          let committedCalendarResult: VoiceCalendarArchiveInput | undefined;
+          if (outcome === 'ok' && nativeTurnContext) {
+            const committed = app.nativeResults?.recordToolResult({
+              ownerId: nativeTurnContext.ownerId,
+              turnId: nativeTurnContext.turnId,
+              toolName: tool.name,
+              toolInput: request.body,
+              result,
+              staged: nativeTurnContext.staged,
+              deletedCalendarEvents: nativeTurnContext.deletedCalendarEvents,
+            });
+            committedCalendarResult = committed?.calendarResult;
+            if (archiveVoiceResult && committed?.voiceArchive && app.conversationStore?.saveVoiceWindow) {
+              void archiveVoiceWindow(
+                { app, turnId: messageId! },
+                committed.voiceArchive.viewId,
+                committed.voiceArchive.view,
+                committed.voiceArchive.payload,
+              ).catch(() => {});
+            }
+          }
+          presentation?.finish(result, outcome === 'ok', archiveVoiceResult ? committedCalendarResult : undefined);
           request.raw.removeListener('aborted', abortOnRequest);
           reply.raw.removeListener('close', abortOnClose);
         }

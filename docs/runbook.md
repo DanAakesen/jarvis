@@ -66,7 +66,7 @@ If an unhealthy revision is serving and the known-good revision is compatible, u
 
 ### Foundry version
 
-Determine which agent serves the affected path before changing a pin. Normal Chat and Voice use `jarvis-pi` and `jarvis-pi-live`, not the isolated hosted `jarvis` agent. Use the [agent ownership rules](architecture.md#the-two-foundry-agents) and the [readback procedure](agent-context.md#verify-the-live-agents-read-only). A version rollback is an owner operation: pin the known-good version, verify what is serving and preserve `KEEP THIS BLOCK`. Do not change Active concurrently with Deploy, delete the affected version or infer that existing sessions restarted. If the problem is code-owned, reconcile the source through a PR.
+Determine which agent serves the affected path before changing a pin. Normal Chat and Voice use `jarvis-pi` and `jarvis-pi-live`, not the isolated hosted `jarvis` agent. Use the [agent ownership rules](architecture.md#the-two-foundry-agents) and the [readback procedure](agent-context.md#verify-the-live-agents-read-only). A version rollback is an owner operation: pin the known-good version, verify what is serving and preserve `KEEP THIS BLOCK`. Do not change Active concurrently with Deploy, delete the affected version or infer that existing sessions restarted. If the problem is code-owned, reconcile the source through a PR. To roll back backend Voice startup commentary, set `"backendStartupGreeting": false` in [voice-definition.json](../agents/pi/voice-definition.json) through a normal `main` PR so Deploy writes `JARVIS_VOICE_STARTUP_GREETING=false` (and restore the live `jarvis-pi-live` greeting in Foundry if needed).
 
 ## X reset alerts
 

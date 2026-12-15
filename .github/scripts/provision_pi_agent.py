@@ -97,6 +97,7 @@ def load_voice_spec() -> tuple[dict, str, dict]:
     require(spec["modelVersion"] == "2026-09-10", "voice_model_version_invalid")
     require(spec["sku"] == "GlobalStandard" and spec["capacity"] == 10, "voice_deployment_sku_invalid")
     require(spec["delegation"] == {"type": "client"}, "voice_delegation_invalid")
+    require(type(spec.get("backendStartupGreeting")) is bool, "voice_startup_greeting_invalid")
     audio = spec["audio"]
     # The format is a contract with the relay. The output voice only seeds a first version; Foundry owns it after that.
     require(isinstance(audio, dict) and audio.get("format") == VOICE_AUDIO_FORMAT, "voice_audio_invalid")
@@ -360,14 +361,26 @@ def wait_ready(app: str, group: str, subscription: str) -> str:
     raise Blocked("backend_not_ready")
 
 
-def configure_voice_backend(app: str, group: str, subscription: str, voice_agent_name: str) -> str:
+def configure_voice_backend(
+    app: str,
+    group: str,
+    subscription: str,
+    voice_agent_name: str,
+    startup_greeting: bool,
+) -> str:
+    require(type(startup_greeting) is bool, "voice_startup_greeting_invalid")
     env = json.loads(shell("az", "containerapp", "show", "--name", app, "--resource-group", group, "--subscription", subscription,
                            "--query", "properties.template.containers[0].env", "--only-show-errors", "--output", "json"))
-    current = {item["name"]: item.get("value") for item in env}
-    if current.get("JARVIS_VOICE_AGENT_NAME") != voice_agent_name:
+    current = {item["name"]: item.get("value") for item in (env or [])}
+    desired = {
+        "JARVIS_VOICE_AGENT_NAME": voice_agent_name,
+        "JARVIS_VOICE_STARTUP_GREETING": "true" if startup_greeting else "false",
+    }
+    if any(current.get(key) != value for key, value in desired.items()):
         shell(
             "az", "containerapp", "update", "--name", app, "--resource-group", group, "--subscription", subscription,
-            "--set-env-vars", f"JARVIS_VOICE_AGENT_NAME={voice_agent_name}", "--only-show-errors", "--output", "none",
+            "--set-env-vars", *[f"{key}={value}" for key, value in desired.items()],
+            "--only-show-errors", "--output", "none",
         )
     return wait_ready(app, group, subscription)
 
@@ -762,6 +775,7 @@ def provision(args: argparse.Namespace) -> dict:
         args.resource_group,
         args.subscription,
         voice_spec["agentName"],
+        voice_spec["backendStartupGreeting"],
     )
     removed = delete_replaced_voice_deployments(
         args.foundry_account,

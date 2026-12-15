@@ -5,6 +5,11 @@ import { calendarLocalTime, localDateTimeUtc, validDateParts } from '../calendar
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { FastifyRequest } from 'fastify';
+import type { NativeResultCalendarEvent } from '@jarvis/contracts';
+import {
+  readVerifiedCalendarIdentity, stageDeletedCalendarEvent, stageVerifiedCalendarEvents,
+  type CalendarFallbackItem,
+} from '../core/native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { about, isRecord, receiptName } from '../core/tool-receipt.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
@@ -645,6 +650,70 @@ function eventSummary(event: Record<string, unknown>, timeZone: string) {
   };
 }
 
+interface StagedCalendarEntry {
+  readonly identity: NativeResultCalendarEvent;
+  readonly fallbackItem: CalendarFallbackItem;
+}
+
+function calendarFallbackDescription(summary: ReturnType<typeof eventSummary>, location?: string): string | undefined {
+  const when = 'startLocal' in summary
+    ? `${summary.startLocal} – ${summary.endLocal}`
+    : `${summary.start} – ${summary.end} (all day)`;
+  const parts = [when, ...(location ? [location] : [])];
+  return parts.join(' · ');
+}
+
+function nativeCalendarItemFromRead(
+  event: Record<string, unknown>,
+  summary: ReturnType<typeof eventSummary>,
+): StagedCalendarEntry | undefined {
+  const identity = readVerifiedCalendarIdentity(event);
+  if (!identity) return undefined;
+  const title = typeof summary.subject === 'string' && summary.subject.trim() ? summary.subject.trim() : '(No title)';
+  const description = calendarFallbackDescription(summary, summary.location);
+  return {
+    identity,
+    fallbackItem: { title, ...(description ? { description } : {}) },
+  };
+}
+
+function nativePrimaryCalendarWriteItem(
+  eventId: string,
+  event: Record<string, unknown>,
+  fallback: Record<string, unknown>,
+  timeZone: string,
+): StagedCalendarEntry | undefined {
+  const source = object(event.start) && object(event.end) ? event : fallback;
+  let summary: ReturnType<typeof eventSummary>;
+  try { summary = eventSummary(source, timeZone); }
+  catch { return undefined; }
+  const title = typeof event.summary === 'string' && event.summary.trim()
+    ? event.summary.trim()
+    : typeof summary.subject === 'string' && summary.subject.trim()
+      ? summary.subject.trim()
+      : '(No title)';
+  const location = typeof event.location === 'string' && event.location
+    ? event.location
+    : summary.location;
+  const description = calendarFallbackDescription(summary, location);
+  return {
+    identity: { eventId, calendarId: 'primary', readOnly: false },
+    fallbackItem: { title, ...(description ? { description } : {}) },
+  };
+}
+
+function stageNativeCalendarEntries(
+  entries: readonly StagedCalendarEntry[],
+  title: string,
+  totalDisplayed = entries.length,
+): void {
+  if (entries.length === 0) return;
+  stageVerifiedCalendarEvents(
+    entries.map((entry) => ({ identity: entry.identity, item: entry.fallbackItem })),
+    { title, totalDisplayed },
+  );
+}
+
 function masterScheduleRequired(id: string, event: Record<string, unknown>, defaultTimeZone: string): ToolRefusal {
   const providerZone = object(event.start)?.timeZone;
   const timeZone = typeof providerZone === 'string' ? providerZone : defaultTimeZone;
@@ -932,7 +1001,14 @@ export function createGoogleModule(
         const end = zonedMidnightUtc(nextDate.getUTCFullYear(), nextDate.getUTCMonth() + 1, nextDate.getUTCDate(), timeZone);
         try {
           const { events } = await personalRange(google, await calendarsFor(_request, signal), { from: start, to: end });
-          return { timeZone, events: events.slice(0, 50).map(e => eventSummary(requiredEvent(e), timeZone)), truncated: events.length > 50 };
+          const shown = events.slice(0, 50).map(requiredEvent);
+          const summaries = shown.map(e => eventSummary(e, timeZone));
+          const verified = shown.flatMap((e, index) => {
+            const item = nativeCalendarItemFromRead(e, summaries[index]!);
+            return item ? [item] : [];
+          });
+          stageNativeCalendarEntries(verified, 'Today’s calendar', shown.length);
+          return { timeZone, events: summaries, truncated: events.length > 50 };
         } catch (error) { googleFailure(error); }
       },
     },
@@ -969,7 +1045,10 @@ export function createGoogleModule(
             const event = requiredEvent(found);
             if (event.status === 'cancelled') return { event: { id: event.id, status: 'cancelled' } };
             const workMirror = String(event.id).startsWith('pc_') ? undefined : workMirrorReadValue(event, mirror.email, now(), timeZone);
-            return { event: { ...eventSummary(event, timeZone), status: event.status,
+            const summary = eventSummary(event, timeZone);
+            const verified = nativeCalendarItemFromRead(event, summary);
+            if (verified) stageNativeCalendarEntries([verified], 'Calendar event');
+            return { event: { ...summary, status: event.status,
               description: event.description, recurrence: event.recurrence, organizer: event.organizer, attendees: event.attendees,
               ...(workMirror !== undefined ? { workMirror } : {}) } };
           } catch (error) { googleFailure(error, 'Calendar event'); }
@@ -986,12 +1065,19 @@ export function createGoogleModule(
         try {
           const calendars = await discoverCalendars(google, signal, mirror.guardEmails);
           const result = await personalRange(google, calendars, { from: start, to: end, query });
+          const shown = result.events.slice(0, maxResults).map(requiredEvent);
+          const verified: StagedCalendarEntry[] = [];
+          const events = shown.map((event) => {
+            const workMirror = String(event.id).startsWith('pc_') ? undefined : workMirrorReadValue(event, mirror.email, now(), timeZone);
+            const summary = eventSummary(event, timeZone);
+            const item = nativeCalendarItemFromRead(event, summary);
+            if (item) verified.push(item);
+            return { ...summary, ...(workMirror !== undefined ? { workMirror } : {}) };
+          });
+          stageNativeCalendarEntries(verified, query ? `Calendar: ${query}` : 'Calendar events', shown.length);
           return {
             timeZone,
-            events: result.events.slice(0, maxResults).map(requiredEvent).map((event) => {
-              const workMirror = String(event.id).startsWith('pc_') ? undefined : workMirrorReadValue(event, mirror.email, now(), timeZone);
-              return { ...eventSummary(event, timeZone), ...(workMirror !== undefined ? { workMirror } : {}) };
-            }),
+            events,
             truncated: result.events.length > maxResults,
           };
         } catch (error) { googleFailure(error); }
@@ -1016,7 +1102,12 @@ export function createGoogleModule(
         try {
           const { events } = await personalRange(google, await calendarsFor(_request, signal), { from: after, to: until });
           const next = events.slice(0, 100).find(event => !declinedByDan(event) && googleDateTime(event.start, timeZone)! > after);
-          return { timeZone, event: next ? eventSummary(requiredEvent(next), timeZone) : null, truncated: !next && events.length > 100 };
+          if (!next) return { timeZone, event: null, truncated: events.length > 100 };
+          const requiredNext = requiredEvent(next);
+          const summary = eventSummary(requiredNext, timeZone);
+          const verified = nativeCalendarItemFromRead(requiredNext, summary);
+          if (verified) stageNativeCalendarEntries([verified], 'Next calendar event');
+          return { timeZone, event: summary, truncated: false };
         } catch (error) { googleFailure(error); }
       },
     },
@@ -1189,6 +1280,8 @@ export function createGoogleModule(
                 };
               }
               if (wake) await wakeWrites.record(eventId, created);
+              const verified = nativePrimaryCalendarWriteItem(eventId, created, event.body, timeZone);
+              if (verified) stageNativeCalendarEntries([verified], 'Calendar event created');
               // The new event's id lets a later call in the same turn or wake refer to it, such as a travel block to it.
               return {
                 status: 'completed',
@@ -1440,6 +1533,8 @@ export function createGoogleModule(
             // A block that was already there and is now patched says what changed in it, from what to what.
             const changes = previous ? calendarChanges(previous, writeBody, timeZone, mirror.guardEmails) : [];
             const mirrorOnly = Boolean(previous && changes.length === 0 && shouldMirror);
+            const verified = nativePrimaryCalendarWriteItem(id, readback, writeBody, timeZone);
+            if (verified) stageNativeCalendarEntries([verified], 'Travel block saved');
             return {
               status: 'completed',
               detail: 'The PI-selected travel block was saved and verified.',
@@ -1518,6 +1613,7 @@ export function createGoogleModule(
             }));
             let mirroredCount = 0;
             let optedOutCount = 0;
+            const createdNativeEvents: StagedCalendarEntry[] = [];
             for (const [index, event] of events.entries()) {
               const item = items[index]!;
               if (signal.aborted) {
@@ -1551,6 +1647,8 @@ export function createGoogleModule(
                 }
                 if (shouldMirror) mirroredCount += 1;
                 if (optedOut) optedOutCount += 1;
+                const verified = nativePrimaryCalendarWriteItem(created.id, created, event.body, timeZone);
+                if (verified) createdNativeEvents.push(verified);
                 item.status = 'completed';
                 item.detail = 'The event was created in Google Calendar.';
               } catch (error) {
@@ -1568,6 +1666,7 @@ export function createGoogleModule(
               }
             }
             const completed = items.filter((item) => item.status === 'completed').length;
+            stageNativeCalendarEntries(createdNativeEvents, 'Calendar events created');
             return {
               status: completed === events.length ? 'completed' : 'partial',
               detail: `${completed} of ${events.length} calendar events were created. ${completed === events.length ? 'The requested events are complete.' : 'The batch stopped; no automatic retry will run. Verify unverified events before trying again.'}`,
@@ -1897,6 +1996,8 @@ export function createGoogleModule(
                       : isDeepStrictEqual(readback.attendees, event.attendees));
                   if (!matches) throw new ToolFailure('The event update could not be verified and may be partial. Check the calendar before retrying.', { outcomeUnknown: true });
                 }
+                const verifiedUpdate = nativePrimaryCalendarWriteItem(target.id, written, { ...event, ...patch }, timeZone);
+                if (verifiedUpdate) stageNativeCalendarEntries([verifiedUpdate], 'Calendar event updated');
                 const travel = chatTravel.getStore();
                 const arrival = travel && location && !event.location && written.location === location &&
                   !Array.isArray(written.recurrence) && typeof object(written.start)?.dateTime === 'string' &&
@@ -2032,12 +2133,14 @@ export function createGoogleModule(
             summary: `Move "${preview.subject}" to ${destinationText}.`,
             execute: async (confirmSignal) => {
               try {
-                await google.request('calendar', movePath, {
+                const moved = await google.request('calendar', movePath, {
                   method: 'PATCH',
                   signal: confirmSignal,
                   body: moveBody,
                   ifMatch: eventEtag(event),
                 });
+                const verified = nativePrimaryCalendarWriteItem(target.id, moved, { ...event, ...moveBody }, resolvedZone);
+                if (verified) stageNativeCalendarEntries([verified], 'Calendar event moved');
                 return {
                   status: 'completed',
                   detail: 'The event was moved in Google Calendar.',
@@ -2087,6 +2190,7 @@ export function createGoogleModule(
             execute: async (confirmSignal) => {
               try {
                 await google.request('calendar', path, { method: 'DELETE', ifMatch: eventEtag(event), signal: confirmSignal });
+                stageDeletedCalendarEvent('primary', target.id);
                 return {
                   status: 'completed',
                   detail: 'The event was deleted from Google Calendar.',

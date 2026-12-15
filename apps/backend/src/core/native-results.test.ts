@@ -1,0 +1,1650 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyRequest } from 'fastify';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  healthQuerySources,
+  isChatBlock,
+  isNativeResult,
+  type ChatBlock,
+  type GeneratedView,
+  type NativeResult,
+  type NativeResultPayload,
+  type WorkspaceCommand,
+} from '@jarvis/contracts';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import type { GoogleApiClient } from '../google/api-client.js';
+import { GoogleApiError } from '../google/api-client.js';
+import { createGoogleModule } from '../google/tools.js';
+import { readEvents } from '../icloud/events.js';
+import { eventKey } from '../icloud/caldav.js';
+import { healthShowTool } from '../health/tools/show.js';
+import type { HealthQueryService } from '../health/query.js';
+import type { BackendModule } from '../modules.js';
+import { archiveVoiceWindow, deliverChatWindow } from './chat-blocks.js';
+import { coreModule } from './index.js';
+import { piDispatchObjectId } from '../auth/pi-credential.js';
+import type { ConversationAgent } from './chat-agent.js';
+import { createConversationModule } from './conversation.js';
+import type { ConversationMessage, ConversationStore } from './conversation-store.js';
+import {
+  attachVerifiedCalendarIdentity,
+  NativeResultBuffer,
+  nativeResultTurn,
+  readVerifiedCalendarIdentity,
+  stageVerifiedCalendarEvents,
+} from './native-results.js';
+import { startWorkPresentation } from './work-presentation.js';
+import { createConversationStore } from '../database/conversation-store.js';
+import type sql from 'mssql';
+import { ToolFailure } from './tool-registry.js';
+
+const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+const ownerId = config.auth.ownerObjectId;
+const taskIdA = 'a'.repeat(64);
+const taskVersion1 = '1'.repeat(64);
+const taskVersion2 = '2'.repeat(64);
+
+const apps: ReturnType<typeof buildApp>[] = [];
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map((app) => app.close()));
+});
+
+const forecastBlock: ChatBlock = {
+  version: 1,
+  id: randomUUID(),
+  type: 'forecast',
+  title: 'Copenhagen · Fri 20 Nov',
+  source: { label: 'Open-Meteo', issuedAt: '2026-11-20T08:00:00Z' },
+  summary: 'Mostly cloudy, high 9 C.',
+  data: { place: 'Copenhagen', date: '2026-11-20', conditions: 'Mostly cloudy', symbol: 'cloudy', highC: 9, lowC: 5 },
+};
+
+const htmlAppView: GeneratedView = {
+  version: 1,
+  title: 'Custom HTML tool',
+  renderer: 'html-app',
+  data: { artifactId: '11111111-1111-4111-8111-111111111111' },
+  source: { id: 'html_generation', status: 'complete', updatedAt: '2026-11-20T08:00:00Z' },
+};
+
+function setupChatApp(
+  agentTurn: (app: ReturnType<typeof buildApp>, turnMessageId: string) => AsyncGenerator<string>,
+  modules: BackendModule[] = [],
+  channel: 'chat' | 'voice' = 'chat',
+) {
+  const messages: ConversationMessage[] = [];
+  const savedVoiceWindows: Array<{
+    sessionId: string;
+    sourceItemId: string;
+    text: string;
+    block: ChatBlock;
+    nativeResult?: NativeResult;
+  }> = [];
+  const running: { app?: ReturnType<typeof buildApp>; lastDanId?: string } = {};
+
+  const store = {
+    getSession: async (id: string) => ({ id, channel, language: 'en', startedAt: new Date(), endedAt: null }),
+    getMessageSessionId: async () => '7',
+    getHistory: async () => ({
+      messages: messages.map((message) => ({
+        ...message,
+        channel,
+        language: 'en',
+        interrupted: false,
+        voiceMinutes: null,
+        toolCalls: [],
+        attachments: [],
+      })),
+      nextCursor: null,
+    }),
+    addMessage: async (input: {
+      sessionId: string;
+      role: 'dan' | 'jarvis';
+      text: string;
+      model: string | null;
+      blocks?: readonly ChatBlock[];
+      nativeResults?: readonly NativeResult[];
+    }) => {
+      const id = String(messages.length + 1);
+      if (input.role === 'dan') running.lastDanId = id;
+      const message: ConversationMessage = {
+        id,
+        sessionId: input.sessionId,
+        role: input.role,
+        text: input.text,
+        model: input.model,
+        at: new Date(),
+        ...(input.blocks ? { blocks: input.blocks } : {}),
+        ...(input.nativeResults ? { nativeResults: input.nativeResults } : {}),
+      };
+      messages.push(message);
+      return message;
+    },
+    saveVoiceWindow: async (
+      sessionId: string,
+      sourceItemId: string,
+      text: string,
+      block: ChatBlock,
+      nativeResult?: NativeResult,
+    ) => {
+      savedVoiceWindows.push({
+        sessionId,
+        sourceItemId,
+        text,
+        block,
+        ...(nativeResult ? { nativeResult } : {}),
+      });
+      return { id: String(100 + savedVoiceWindows.length), sessionId, role: 'jarvis' as const, text, model: null, at: new Date(), blocks: [block], ...(nativeResult ? { nativeResults: [nativeResult] } : {}) };
+    },
+    getDanMessagesAfter: async () => [],
+    getDanMessageIdBySourceItemId: async () => null,
+    readRecentUserMessages: async () => [],
+  } as unknown as ConversationStore;
+
+  const agent: ConversationAgent = {
+    stream: () => agentTurn(running.app!, running.lastDanId!),
+  };
+  const app = buildApp(config, undefined, {
+    modules: [coreModule, createConversationModule(), ...modules],
+    auth: async (token) => token === 'agent.b.c'
+      ? { kind: 'jarvis-agent', objectId: ownerId, tenantId: config.auth.tenantId }
+      : { objectId: ownerId, tenantId: config.auth.tenantId, displayName: 'Owner' },
+    conversationStore: store,
+    toolCallStore: { record: async () => {} },
+    usageStore: {
+      list: async () => ({
+        entries: [{
+          id: 'u1',
+          source: 'chat',
+          role: 'chat',
+          model: 'gpt-5',
+          metric: 'tokens',
+          quantity: 1_000,
+          costDkk: 12.34,
+          costUsd: 1.82,
+          verification: 'verified',
+          at: '2026-12-15T08:00:00Z',
+        }],
+        totalEntries: '1',
+      }),
+    },
+    piAgent: agent,
+  });
+  running.app = app;
+  apps.push(app);
+
+  const runTurn = async (text = 'Run test') => {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/conversation/sessions/7/turns',
+      payload: { text },
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+    });
+    expect(response.statusCode).toBe(200);
+    return response.body.split('\n\n').filter(Boolean).map((frame) => ({
+      name: /^event: (.*)$/mu.exec(frame)![1]!,
+      data: JSON.parse(/^data: (.*)$/mu.exec(frame)![1]!) as Record<string, unknown>,
+    }));
+  };
+
+  return { app, runTurn, messages, savedVoiceWindows };
+}
+
+function authHeaders(turnMessageId: string, extra: Record<string, string> = {}) {
+  return {
+    authorization: 'Bearer agent.b.c',
+    'content-type': 'application/json',
+    'x-jarvis-message-id': turnMessageId,
+    ...extra,
+  };
+}
+
+describe('server-derived nativeResults (#2588)', () => {
+  it('Chat: derives verified task nativeResults (deduping create -> complete) and preserves actionable results on visual failure', async () => {
+    const taskModule: BackendModule = {
+      id: 'test-tasks',
+      registerRoutes: async () => {},
+      tools: [
+        {
+          name: 'vault_task_create',
+          description: 'Create fake task',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+          execute: async () => ({
+            id: taskIdA,
+            version: taskVersion1,
+            done: false,
+            text: 'Buy milk',
+            dueDate: '2026-12-15',
+            path: 'Tasks.md',
+          }),
+        },
+        {
+          name: 'vault_task_complete',
+          description: 'Complete fake task',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+          execute: async () => ({
+            id: taskIdA,
+            version: taskVersion2,
+            done: true,
+            text: 'Buy milk',
+            path: 'Tasks.md',
+          }),
+        },
+        {
+          name: 'broken_visual',
+          description: 'Simulates a visual failure after a real write',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+          execute: async () => {
+            throw new ToolFailure('Renderer failed');
+          },
+        },
+      ],
+    };
+
+    const { app, runTurn, messages } = setupChatApp(async function* (server, turnId) {
+      await server.inject({ method: 'POST', url: '/tools/vault_task_create', payload: {}, headers: authHeaders(turnId) });
+      await server.inject({ method: 'POST', url: '/tools/vault_task_complete', payload: {}, headers: authHeaders(turnId) });
+      const failedVisual = await server.inject({ method: 'POST', url: '/tools/broken_visual', payload: {}, headers: authHeaders(turnId) });
+      expect(failedVisual.statusCode).toBe(200);
+      expect(failedVisual.json()).toMatchObject({ outcome: 'error' });
+      yield 'Created and completed your task.';
+    }, [taskModule]);
+
+    const frames = await runTurn('Create and finish Buy milk');
+    const doneFrame = frames.find((frame) => frame.name === 'done')!;
+    const blocks = doneFrame.data.blocks as ChatBlock[];
+    const nativeResults = doneFrame.data.nativeResults as NativeResult[];
+
+    expect(blocks).toHaveLength(1);
+    expect(isChatBlock(blocks[0])).toBe(true);
+    expect(nativeResults).toEqual([{
+      version: 1,
+      blockId: blocks[0]!.id,
+      kind: 'task',
+      taskId: taskIdA,
+      taskVersion: taskVersion2,
+      done: true,
+    }]);
+
+    // History returns the exact same server-derived nativeResults on the Jarvis reply and never on Dan's turn.
+    const history = await app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
+    expect(history.statusCode).toBe(200);
+    const body = history.json() as { messages: ConversationMessage[] };
+    expect(body.messages.find((m) => m.role === 'dan')?.nativeResults).toBeUndefined();
+    expect(body.messages.find((m) => m.role === 'jarvis')?.nativeResults).toEqual(nativeResults);
+    expect(messages.find((m) => m.role === 'jarvis')?.nativeResults).toEqual(nativeResults);
+  });
+
+  it('Chat: derives get_usage cost overview (source: usage only) without hijacking unrelated forecast/html-app/health charts', async () => {
+    const { runTurn } = setupChatApp(async function* (server, turnId) {
+      // Unrelated specialized blocks already on this turn must stay intact and unlinked.
+      server.chatBlocks.add('7', forecastBlock);
+      await deliverChatWindow(
+        server,
+        '7',
+        { commandId: randomUUID(), operation: 'create', viewId: 'html-view-1', view: htmlAppView },
+        new AbortController().signal,
+      );
+      await server.inject({
+        method: 'POST',
+        url: '/tools/get_usage',
+        payload: { period: '30d' },
+        headers: authHeaders(turnId),
+      });
+      yield 'Here is your usage overview.';
+    });
+
+    const frames = await runTurn('Show my 30 day usage');
+    const doneFrame = frames.find((frame) => frame.name === 'done')!;
+    const blocks = doneFrame.data.blocks as ChatBlock[];
+    const nativeResults = doneFrame.data.nativeResults as NativeResult[];
+
+    // Forecast + html-app preserved untouched, plus one clean usage block linked to cost/usage.
+    expect(blocks).toHaveLength(3);
+    expect(blocks[0]!.type).toBe('forecast');
+    expect(blocks[1]!.type).toBe('view');
+    expect('view' in blocks[1]!.data && blocks[1]!.data.view.renderer).toBe('html-app');
+    expect(nativeResults).toEqual([{
+      version: 1,
+      blockId: blocks[2]!.id,
+      kind: 'cost',
+      source: 'usage',
+      period: '30d',
+    }]);
+  });
+
+  it('Chat: health_show binds training period for workouts only, supports stable updates, and clears on non-workout sources', async () => {
+    const fakeHealthQuery = {
+      query: vi.fn(async (input: { source: string; startDate?: string; endDate?: string }) => ({
+        source: input.source,
+        period: {
+          startDate: input.startDate ?? '2026-11-01',
+          endDate: input.endDate ?? '2026-11-14',
+        },
+        items: input.source === healthQuerySources.workouts
+          ? [{
+            id: 'w1',
+            date: '2026-11-10',
+            activity_type: 'Running',
+            started_at: '2026-11-10T07:00:00Z',
+            ended_at: '2026-11-10T07:40:00Z',
+            duration_seconds: 2400,
+            distance_meters: 7500,
+            active_energy_kcal: 480,
+          }]
+          : [{ date: '2026-11-10', metric_name: 'step_count', value: 10_200, unit: 'count' }],
+        coverage: { hasMore: false, nextCursor: null },
+        freshness: { observedAt: '2026-11-15T12:00:00Z' },
+      })),
+    } as unknown as HealthQueryService;
+
+    const healthModule: BackendModule = {
+      id: 'test-health-show',
+      registerRoutes: async () => {},
+      tools: [
+        healthShowTool(fakeHealthQuery),
+      ],
+    };
+
+    const { runTurn } = setupChatApp(async function* (server, turnId) {
+      // First call shows workouts 1..7 Nov, second call updates the SAME workouts view to 1..14 Nov.
+      await server.inject({
+        method: 'POST',
+        url: '/tools/health_show',
+        payload: { source: healthQuerySources.workouts, startDate: '2026-11-01', endDate: '2026-11-07' },
+        headers: authHeaders(turnId),
+      });
+      await server.inject({
+        method: 'POST',
+        url: '/tools/health_show',
+        payload: { source: healthQuerySources.workouts, startDate: '2026-11-01', endDate: '2026-11-14' },
+        headers: authHeaders(turnId),
+      });
+      // Non-workout health source must NOT emit a training nativeResult.
+      await server.inject({
+        method: 'POST',
+        url: '/tools/health_show',
+        payload: { source: healthQuerySources.metrics, metric: 'step_count', startDate: '2026-11-01', endDate: '2026-11-14' },
+        headers: authHeaders(turnId),
+      });
+      yield 'Updated your workouts view.';
+    }, [healthModule]);
+
+    const frames = await runTurn('Show my workouts');
+    const doneFrame = frames.find((frame) => frame.name === 'done')!;
+    const blocks = doneFrame.data.blocks as ChatBlock[];
+    const nativeResults = doneFrame.data.nativeResults as NativeResult[];
+
+    const workoutBlock = blocks.find((block) => block.windowId?.includes('workouts'));
+    expect(workoutBlock).toBeDefined();
+    expect(nativeResults).toEqual([{
+      version: 1,
+      blockId: workoutBlock!.id,
+      kind: 'training',
+      startDate: '2026-11-01',
+      endDate: '2026-11-14',
+    }]);
+  });
+
+  it('Calendar: verifies Google primary/secondary readOnly, iCloud eventKey, confirmed writes, deletion pruning, and leaves unknown accessRole static', async () => {
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'BEGIN:VEVENT',
+      'UID:icloud-uid-1',
+      'SUMMARY:Family dinner',
+      'DTSTART:20261215T170000Z',
+      'DTEND:20261215T190000Z',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const icloudRows = readEvents(
+      { file: 'dinner.ics', text: ics, etag: '"e1"' },
+      { id: 'cal-family', name: 'Family', readOnly: true, href: '/cal/family/', ctag: undefined },
+      'Europe/Copenhagen',
+      { from: new Date('2026-12-15T00:00:00Z'), to: new Date('2026-12-16T00:00:00Z') },
+      undefined,
+      { matches: () => false },
+    );
+    expect(icloudRows).toHaveLength(1);
+    expect(readVerifiedCalendarIdentity(icloudRows[0])).toEqual({
+      calendarId: 'cal-family',
+      eventId: eventKey('cal-family', 'dinner.ics'),
+      readOnly: true,
+    });
+
+    // Real Google Calendar tools: primary read (owner -> readOnly: false), secondary read (reader -> readOnly: true),
+    // confirmed create + delete, and calendar_find_free_slots (left static).
+    let listForbidden = false;
+    let createCalls = 0;
+    const googleRequests: Array<{ method: string; path: string }> = [];
+    const fakeGoogle: GoogleApiClient = {
+      isConnected: () => true,
+      request: async (_service, path, options) => {
+        const method = options?.method ?? 'GET';
+        googleRequests.push({ method, path });
+        if (path.startsWith('/users/me/calendarList')) {
+          if (listForbidden) throw new GoogleApiError('forbidden', 403);
+          return {
+            items: [
+              { id: 'dan@gmail.com', primary: true, accessRole: 'owner' },
+              { id: 'family@group.calendar.google.com', accessRole: 'reader', dataOwner: 'dan@gmail.com' },
+            ],
+          };
+        }
+        if (method === 'GET' && path.includes('/calendars/primary/events/ev-exact')) {
+          return {
+            id: 'ev-exact',
+            etag: '"et-exact"',
+            summary: 'Exact check',
+            start: { dateTime: '2026-12-15T10:00:00Z' },
+            end: { dateTime: '2026-12-15T11:00:00Z' },
+          };
+        }
+        if (method === 'GET' && path.includes('/calendars/primary/events?')) {
+          return {
+            accessRole: 'owner',
+            items: [{
+              id: 'ev-primary',
+              etag: '"et-1"',
+              summary: 'Dentist',
+              start: { dateTime: '2026-12-15T09:00:00Z' },
+              end: { dateTime: '2026-12-15T10:00:00Z' },
+            }],
+          };
+        }
+        if (method === 'GET' && path.includes('family%40group.calendar.google.com/events?')) {
+          return {
+            accessRole: 'reader',
+            items: [{
+              id: 'ev-secondary',
+              etag: '"et-2"',
+              summary: 'School concert',
+              start: { dateTime: '2026-12-15T15:00:00Z' },
+              end: { dateTime: '2026-12-15T16:00:00Z' },
+            }],
+          };
+        }
+        if (method === 'POST' && path.startsWith('/calendars/primary/events')) {
+          createCalls += 1;
+          return {
+            id: `ev-created-${createCalls}`,
+            summary: 'Gym',
+            start: { dateTime: '2026-12-15T12:00:00Z' },
+            end: { dateTime: '2026-12-15T13:00:00Z' },
+          };
+        }
+        if (method === 'GET' && path.includes('/calendars/primary/events/ev-primary')) {
+          return {
+            id: 'ev-primary',
+            etag: '"et-1"',
+            summary: 'Dentist',
+            start: { dateTime: '2026-12-15T09:00:00Z' },
+            end: { dateTime: '2026-12-15T10:00:00Z' },
+          };
+        }
+        if (method === 'DELETE' && path.includes('/calendars/primary/events/ev-primary')) {
+          return {};
+        }
+        return { items: [] };
+      },
+    };
+
+    const googleTools = createGoogleModule(fakeGoogle, {
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-12-15T07:00:00Z'),
+    }).tools;
+    const calendarModule: BackendModule = {
+      id: 'test-google-calendar',
+      registerRoutes: async () => {},
+      tools: googleTools.filter((tool) => tool.name.startsWith('calendar_')),
+    };
+
+    // Turn 1: list primary + secondary (verified readOnly), create an event, delete ev-primary -> ev-primary pruned!
+    const { app, runTurn } = setupChatApp(async function* (server, turnId) {
+      await server.inject({
+        method: 'POST',
+        url: '/tools/calendar_list_events',
+        payload: { start: '2026-12-15', end: '2026-12-15' },
+        headers: authHeaders(turnId),
+      });
+      await server.inject({
+        method: 'POST',
+        url: '/tools/calendar_create_event',
+        payload: {
+          subject: 'Gym',
+          startDateTime: '2026-12-15T13:00:00+01:00',
+          endDateTime: '2026-12-15T14:00:00+01:00',
+        },
+        headers: authHeaders(turnId),
+      });
+      await server.inject({
+        method: 'POST',
+        url: '/tools/calendar_delete_event',
+        payload: { eventId: 'ev-primary' },
+        headers: authHeaders(turnId),
+      });
+      yield 'Updated your calendar.';
+    }, [calendarModule]);
+
+    const frames1 = await runTurn('Check, add Gym, and cancel Dentist');
+    const done1 = frames1.find((frame) => frame.name === 'done')!;
+    const blocks1 = done1.data.blocks as ChatBlock[];
+    const native1 = done1.data.nativeResults as NativeResult[];
+    expect(createCalls).toBe(1);
+    expect(blocks1).toHaveLength(2);
+    expect(native1).toEqual([
+      {
+        version: 1,
+        blockId: blocks1[0]!.id,
+        kind: 'calendar',
+        events: [{ eventId: 'ev-secondary', calendarId: 'family@group.calendar.google.com', readOnly: true }],
+      },
+      {
+        version: 1,
+        blockId: blocks1[1]!.id,
+        kind: 'calendar',
+        events: [{ eventId: 'ev-created-1', calendarId: 'primary', readOnly: false }],
+      },
+    ]);
+    // Fallback items match exact pruned membership for each displayed block.
+    expect('view' in blocks1[0]!.data && blocks1[0]!.data.view.renderer === 'list' && blocks1[0]!.data.view.data.items).toHaveLength(1);
+    expect('view' in blocks1[1]!.data && blocks1[1]!.data.view.renderer === 'list' && blocks1[1]!.data.view.data.items).toHaveLength(1);
+
+    // Turn 2: unknown accessRole on single-event lookup (calendarList 403) + free slots -> left static (no nativeResults).
+    listForbidden = true;
+    const resExact = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: { eventId: 'ev-exact' },
+      headers: authHeaders('999'),
+    });
+    expect(resExact.statusCode).toBe(200);
+    expect(resExact.json()).toMatchObject({ outcome: 'ok' });
+
+    const resFree = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_find_free_slots',
+      payload: {
+        startDateTime: '2026-12-15T08:00:00+01:00',
+        endDateTime: '2026-12-15T18:00:00+01:00',
+        durationMinutes: 30,
+      },
+      headers: authHeaders('999'),
+    });
+    expect(resFree.statusCode).toBe(200);
+    expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: '999', blocks: [] }).nativeResults).toBeUndefined();
+  });
+
+  it('Voice: keeps live Phone Voice presentation unchanged, archives verified results on delivery failure, and blocks forged Voice window links', async () => {
+    const saved: Array<{ sourceItemId: string; block: ChatBlock; nativeResult?: NativeResult }> = [];
+    const commands: WorkspaceCommand[] = [];
+    const nativeResults = new NativeResultBuffer();
+    const fakeApp = {
+      ownerObjectId: ownerId,
+      nativeResults,
+      jarvisActivityHub: { publish: () => {} },
+      nowEventHub: { publish: () => {} },
+      workspaceCommands: {
+        isConnected: () => true,
+        snapshot: () => undefined,
+        execute: async (_owner: string, command: WorkspaceCommand) => {
+          commands.push(command);
+          if (command.operation === 'create') throw new Error('phone disconnected mid-delivery');
+        },
+      },
+      conversationStore: {
+        getMessageSessionId: async () => '9',
+        saveVoiceWindow: async (
+          _owner: string,
+          _turnId: string,
+          sourceItemId: string,
+          block: ChatBlock,
+          nativeResult?: NativeResult,
+        ) => {
+          saved.push({ sourceItemId, block, ...(nativeResult ? { nativeResult } : {}) });
+          return true;
+        },
+      },
+    };
+
+    // Stage a verified calendar result for turn-voice-1.
+    let calendarResult: ReturnType<NativeResultBuffer['recordToolResult']>['calendarResult'];
+    nativeResultTurn.run({ ownerId, turnId: 'turn-voice-1', staged: [], deletedCalendarEvents: [] }, () => {
+      stageVerifiedCalendarEvents(
+        [{ identity: { eventId: 'ev-v1', calendarId: 'primary', readOnly: false }, item: { title: 'Dentist' } }],
+        { title: 'Calendar events', totalDisplayed: 1 },
+      );
+      const committed = nativeResults.recordToolResult({
+        ownerId,
+        turnId: 'turn-voice-1',
+        toolName: 'calendar_list_events',
+        toolInput: {},
+        result: { events: [] },
+        staged: nativeResultTurn.getStore()!.staged,
+      });
+      calendarResult = committed.calendarResult;
+    });
+
+    // Phone Voice: live delivery fails, yet verified calendar nativeResult STILL archives to Chat!
+    startWorkPresentation(
+      'calendar_list_events',
+      {},
+      { server: fakeApp } as unknown as FastifyRequest,
+      'activity-1',
+      'turn-voice-1',
+      new AbortController().signal,
+      'voice',
+    ).finish({
+      timeZone: 'Europe/Copenhagen',
+      events: [{ subject: 'Dentist', start: '2026-12-15T08:00:00Z', end: '2026-12-15T09:00:00Z' }],
+    }, true, calendarResult);
+
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+    expect(commands.map((c) => c.operation)).toEqual(['create']);
+    const calendarArchiveSourceId = saved[0]!.sourceItemId;
+    expect(calendarArchiveSourceId).toMatch(/^voice-window:[0-9a-f]{64}$/u);
+    expect(saved[0]!.nativeResult).toEqual({
+      version: 1,
+      blockId: saved[0]!.block.id,
+      kind: 'calendar',
+      events: [{ eventId: 'ev-v1', calendarId: 'primary', readOnly: false }],
+    });
+
+    // Unrelated/forged model Voice window in the same turn must NOT steal the calendar nativeResult!
+    await archiveVoiceWindow(
+      { app: fakeApp as never, turnId: 'turn-voice-1' },
+      'model-random-view',
+      {
+        version: 1,
+        title: 'Model list',
+        renderer: 'list',
+        data: { items: [{ title: 'Forged' }] },
+        source: { id: 'now', status: 'complete', updatedAt: '2026-12-15T08:00:00Z' },
+      },
+    );
+    expect(saved).toHaveLength(2);
+    expect(saved[1]!.nativeResult).toBeUndefined();
+
+    // Explicit health_show workouts Voice binding resolves cleanly for the exact view and clears on replacement.
+    const workoutsView: GeneratedView = {
+      version: 1,
+      title: 'Workouts',
+      renderer: 'list',
+      data: { items: [{ title: 'Run 7 km' }] },
+      source: { id: 'now', status: 'complete', updatedAt: '2026-12-15T08:00:00Z' },
+    };
+    nativeResults.bindWindow(ownerId, 'turn-voice-1', 'health-workouts-1', workoutsView, {
+      kind: 'training',
+      startDate: '2026-12-01',
+      endDate: '2026-12-14',
+    });
+    await archiveVoiceWindow({ app: fakeApp as never, turnId: 'turn-voice-1' }, 'health-workouts-1', workoutsView);
+    expect(saved).toHaveLength(3);
+    expect(saved[2]!.nativeResult).toEqual({
+      version: 1,
+      blockId: saved[2]!.block.id,
+      kind: 'training',
+      startDate: '2026-12-01',
+      endDate: '2026-12-14',
+    });
+
+    // Replacing the same Voice window ID with HTML or an unrelated view clears the explicit training binding.
+    await archiveVoiceWindow({ app: fakeApp as never, turnId: 'turn-voice-1' }, 'health-workouts-1', htmlAppView);
+    expect(saved).toHaveLength(4);
+    expect(saved[3]!.nativeResult).toBeUndefined();
+    await archiveVoiceWindow({ app: fakeApp as never, turnId: 'turn-voice-1' }, 'health-workouts-1', workoutsView);
+    expect(saved).toHaveLength(5);
+    expect(saved[4]!.nativeResult).toBeUndefined();
+
+    // Same-turn calendar_delete_event replaces google-${turnId} with a static status (clearing stale nativeResult).
+    const deleteCommit = nativeResults.recordToolResult({
+      ownerId,
+      turnId: 'turn-voice-1',
+      toolName: 'calendar_delete_event',
+      toolInput: {},
+      result: { status: 'completed', detail: 'Deleted.' },
+      deletedCalendarEvents: [{ calendarId: 'primary', eventId: 'ev-v1' }],
+    });
+    startWorkPresentation(
+      'calendar_delete_event',
+      {},
+      { server: fakeApp } as unknown as FastifyRequest,
+      'activity-2',
+      'turn-voice-1',
+      new AbortController().signal,
+      'voice',
+    ).finish({ status: 'completed', detail: 'Deleted.' }, true, deleteCommit.calendarResult);
+
+    await vi.waitFor(() => expect(saved).toHaveLength(6));
+    expect(saved[5]!.sourceItemId).toBe(calendarArchiveSourceId);
+    expect(saved[5]!.nativeResult).toBeUndefined();
+  });
+
+  it('Security & persistence: blocks forged/cross-owner/cross-turn links, keeps metadata migration-free, and updates stable SQL MERGE rows', async () => {
+    const buffer = new NativeResultBuffer();
+    buffer.recordToolResult({
+      ownerId: 'owner-a',
+      turnId: 'turn-1',
+      toolName: 'vault_task_create',
+      toolInput: {},
+      result: { id: taskIdA, version: taskVersion1, done: false, text: 'Secret task' },
+    });
+
+    // Cross-owner and cross-turn cannot see owner-a/turn-1.
+    expect(buffer.finalizeChatReply({ ownerId: 'owner-b', turnId: 'turn-1', blocks: [] }).nativeResults).toBeUndefined();
+    expect(buffer.finalizeChatReply({ ownerId: 'owner-a', turnId: 'turn-2', blocks: [] }).nativeResults).toBeUndefined();
+
+    // Interrupted turn cleanup prevents stale leakage.
+    buffer.discardTurn('owner-a', 'turn-1');
+    expect(buffer.finalizeChatReply({ ownerId: 'owner-a', turnId: 'turn-1', blocks: [] }).nativeResults).toBeUndefined();
+
+    // Plain model reply with forged JSON claims produces zero nativeResults.
+    const { runTurn } = setupChatApp(async function* () {
+      yield JSON.stringify({ nativeResults: [{ version: 1, blockId: randomUUID(), kind: 'task', taskId: taskIdA, taskVersion: taskVersion1, done: false }] });
+    });
+    const frames = await runTurn('Pretend you created a task');
+    const done = frames.find((f) => f.name === 'done')!;
+    expect(done.data.nativeResults).toBeUndefined();
+
+    // Real SQL conversation store: validates nativeResults on write, rejects orphan/ineligible/user-role nativeResults,
+    // reads back verified nativeResults on jarvis rows only, and updates stable MERGE rows without migrations.
+    const validBlockId = randomUUID();
+    const orphanBlockId = randomUUID();
+    const ineligibleBlock: ChatBlock = { ...forecastBlock, id: validBlockId };
+    const validViewBlock: ChatBlock = {
+      version: 1,
+      id: validBlockId,
+      type: 'view',
+      title: 'Usage overview',
+      source: { label: 'Jarvis', issuedAt: '2026-12-15T10:00:00Z' },
+      summary: 'Usage',
+      data: {
+        view: {
+          version: 1,
+          title: 'Usage overview',
+          renderer: 'list',
+          data: { items: [{ title: '123 DKK' }] },
+          source: { id: 'usage', status: 'complete', updatedAt: '2026-12-15T10:00:00Z' },
+        },
+      },
+    };
+    const voiceWindowBlock: Extract<ChatBlock, { type: 'voice-window' }> = {
+      version: 1,
+      id: validBlockId,
+      type: 'voice-window',
+      title: 'Workouts',
+      source: { label: 'Voice', issuedAt: '2026-12-15T10:00:00Z' },
+      summary: 'Workouts',
+      data: {
+        view: {
+          version: 1,
+          title: 'Workouts',
+          renderer: 'list',
+          data: { items: [{ title: 'Run 7 km' }] },
+          source: { id: 'now', status: 'complete', updatedAt: '2026-12-15T10:00:00Z' },
+        },
+      },
+    };
+    const goodResult: NativeResult = { version: 1, blockId: validBlockId, kind: 'cost', source: 'usage', period: '7d' };
+    const orphanResult: NativeResult = { version: 1, blockId: orphanBlockId, kind: 'cost', source: 'usage', period: '30d' };
+    expect(isNativeResult(goodResult)).toBe(true);
+
+    const executedSql: Array<{ sql: string; params: Record<string, unknown> }> = [];
+    const fakePool = {
+      request: () => {
+        const params: Record<string, unknown> = {};
+        const req = {
+          input(name: string, _type: unknown, value: unknown) {
+            params[name] = value;
+            return req;
+          },
+          async query(text: string) {
+            executedSql.push({ sql: text, params: { ...params } });
+            if (text.includes('INSERT INTO dbo.messages')) {
+              return {
+                recordset: [{
+                  id: '42',
+                  session_id: String(params.sessionId),
+                  role: params.role,
+                  text: params.text,
+                  model: params.model,
+                  at: new Date('2026-12-15T10:00:00Z'),
+                  metadata: params.metadata,
+                }],
+              };
+            }
+            return { recordset: [{ saved: 1 }], rowsAffected: [1] };
+          },
+        };
+        return req;
+      },
+    } as unknown as sql.ConnectionPool;
+
+    const sqlStore = createConversationStore(fakePool);
+
+    // Rejects orphaned blockId, ineligible block types (forecast), and nativeResults on Dan messages.
+    await expect(sqlStore.addMessage({
+      sessionId: '7',
+      role: 'jarvis',
+      text: 'Usage',
+      model: 'gpt',
+      blocks: [validViewBlock],
+      nativeResults: [orphanResult],
+    })).rejects.toThrow('Invalid native results');
+    await expect(sqlStore.addMessage({
+      sessionId: '7',
+      role: 'jarvis',
+      text: 'Forecast',
+      model: 'gpt',
+      blocks: [ineligibleBlock],
+      nativeResults: [goodResult],
+    })).rejects.toThrow('Invalid native results');
+    await expect(sqlStore.addMessage({
+      sessionId: '7',
+      role: 'dan',
+      text: 'Hi',
+      model: null,
+      blocks: [validViewBlock],
+      nativeResults: [goodResult],
+    })).rejects.toThrow('Invalid native results');
+
+    // Persists inside existing metadata JSON column (zero schema migration) and reads back cleanly.
+    const stored = await sqlStore.addMessage({
+      sessionId: '7',
+      role: 'jarvis',
+      text: 'Usage',
+      model: 'gpt',
+      blocks: [validViewBlock],
+      nativeResults: [goodResult],
+    });
+    expect(stored?.nativeResults).toEqual([goodResult]);
+    expect(JSON.parse(String(executedSql[0]!.params.metadata))).toMatchObject({
+      blocks: [validViewBlock],
+      nativeResults: [goodResult],
+    });
+
+    // SQL MERGE keeps $.nativeResults[0].blockId aligned to preserved $.blocks[0].id and clears stale nativeResults when omitted.
+    const trainingResult: NativeResult = {
+      version: 1,
+      blockId: validBlockId,
+      kind: 'training',
+      startDate: '2026-12-01',
+      endDate: '2026-12-14',
+    };
+    await sqlStore.saveVoiceWindow!(ownerId, '101', 'voice-window:health-1', voiceWindowBlock, trainingResult);
+    const mergeWithResult = executedSql[1]!;
+    expect(mergeWithResult.sql).toContain("JSON_VALUE(target.metadata, '$.blocks[0].id')");
+    expect(mergeWithResult.sql).toContain('$.nativeResults[0].blockId');
+    expect(JSON.parse(String(mergeWithResult.params.metadata))).toMatchObject({
+      blocks: [voiceWindowBlock],
+      nativeResults: [trainingResult],
+    });
+
+    await sqlStore.saveVoiceWindow!(ownerId, '101', 'voice-window:health-1', voiceWindowBlock);
+    const mergeCleared = executedSql[2]!;
+    expect(mergeCleared.sql).toContain("WHEN JSON_QUERY(@metadata, '$.nativeResults') IS NOT NULL");
+    expect(JSON.parse(String(mergeCleared.params.metadata)).nativeResults).toBeUndefined();
+  });
+
+  it('Helper invariants: attachVerifiedCalendarIdentity stays non-enumerable so JSON tool payloads remain unchanged', () => {
+    const event = { id: 'ev-1', summary: 'Lunch' };
+    attachVerifiedCalendarIdentity(event, { eventId: 'ev-1', calendarId: 'primary', readOnly: false });
+    expect(Object.keys(event)).toEqual(['id', 'summary']);
+    expect(JSON.stringify(event)).toBe('{"id":"ev-1","summary":"Lunch"}');
+    expect(readVerifiedCalendarIdentity(event)).toEqual({ eventId: 'ev-1', calendarId: 'primary', readOnly: false });
+    const payload: NativeResultPayload = { kind: 'training', startDate: '2026-12-01', endDate: '2026-12-07' };
+    expect(payload.kind).toBe('training');
+  });
+
+  it('Deterministic identity: never attaches to wrong same-renderer model cards and clears explicit training bindings on replacement', async () => {
+    const fakeHealthQuery = {
+      query: vi.fn(async (input: { source: string; startDate?: string; endDate?: string }) => ({
+        source: input.source,
+        period: { startDate: input.startDate ?? '2026-11-01', endDate: input.endDate ?? '2026-11-07' },
+        items: [{
+          id: 'w1',
+          date: '2026-11-05',
+          activity_type: 'Running',
+          started_at: '2026-11-05T07:00:00Z',
+          ended_at: '2026-11-05T07:30:00Z',
+          duration_seconds: 1800,
+          distance_meters: 5000,
+          active_energy_kcal: 320,
+        }],
+        coverage: { hasMore: false, nextCursor: null },
+        freshness: { observedAt: '2026-11-08T12:00:00Z' },
+      })),
+    } as unknown as HealthQueryService;
+
+    const testModule: BackendModule = {
+      id: 'test-identity-binding',
+      registerRoutes: async () => {},
+      tools: [
+        {
+          name: 'vault_task_create',
+          description: 'Create fake task A',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+          execute: async () => ({ id: taskIdA, version: taskVersion1, done: false, text: 'Task A' }),
+        },
+        healthShowTool(fakeHealthQuery),
+      ],
+    };
+
+    const modelTaskCardB: ChatBlock = {
+      version: 1,
+      id: randomUUID(),
+      type: 'view',
+      title: 'Task B (unrelated model card)',
+      source: { label: 'Vault tasks', issuedAt: '2026-12-15T08:00:00Z' },
+      summary: 'Unrelated task B',
+      data: {
+        view: {
+          version: 1,
+          title: 'Task B',
+          renderer: 'task-card',
+          data: { id: 'b'.repeat(64), title: 'Task B', state: 'Open' },
+          source: { id: 'now', status: 'complete', updatedAt: '2026-12-15T08:00:00Z' },
+        },
+      },
+    };
+    const modelGenericList: ChatBlock = {
+      version: 1,
+      id: randomUUID(),
+      type: 'view',
+      title: 'Random list',
+      source: { label: 'Calendar', issuedAt: '2026-12-15T08:00:00Z' },
+      summary: 'Model list',
+      data: {
+        view: {
+          version: 1,
+          title: 'Random list',
+          renderer: 'list',
+          data: { items: [{ title: 'Unrelated item' }] },
+          source: { id: 'now', status: 'complete', updatedAt: '2026-12-15T08:00:00Z' },
+        },
+      },
+    };
+    const modelCostDetail: ChatBlock = {
+      version: 1,
+      id: randomUUID(),
+      type: 'view',
+      title: 'Usage · Last 30 days',
+      source: { label: 'Jarvis usage', issuedAt: '2026-12-15T08:00:00Z' },
+      summary: 'Model detail',
+      data: {
+        view: {
+          version: 1,
+          title: 'Usage · Last 30 days',
+          renderer: 'detail',
+          data: { fields: [{ label: 'Note', value: 'Model authored' }] },
+          source: { id: 'usage', status: 'complete', updatedAt: '2026-12-15T08:00:00Z' },
+        },
+      },
+    };
+    const modelStatus: ChatBlock = {
+      version: 1,
+      id: randomUUID(),
+      type: 'view',
+      title: 'Status',
+      source: { label: 'Jarvis', issuedAt: '2026-12-15T08:00:00Z' },
+      summary: 'Status',
+      data: {
+        view: {
+          version: 1,
+          title: 'Status',
+          renderer: 'status',
+          data: { label: 'Model status', state: 'ok' },
+          source: { id: 'now', status: 'complete', updatedAt: '2026-12-15T08:00:00Z' },
+        },
+      },
+    };
+
+    const { runTurn } = setupChatApp(async function* (server, turnId) {
+      server.chatBlocks.add('7', modelTaskCardB);
+      server.chatBlocks.add('7', modelGenericList);
+      server.chatBlocks.add('7', modelCostDetail);
+      server.chatBlocks.add('7', modelStatus);
+      await server.inject({ method: 'POST', url: '/tools/vault_task_create', payload: {}, headers: authHeaders(turnId) });
+      await server.inject({ method: 'POST', url: '/tools/get_usage', payload: { period: '30d' }, headers: authHeaders(turnId) });
+      await server.inject({
+        method: 'POST',
+        url: '/tools/health_show',
+        payload: { source: healthQuerySources.workouts, startDate: '2026-11-01', endDate: '2026-11-07' },
+        headers: authHeaders(turnId),
+      });
+      yield 'Done.';
+    }, [testModule]);
+
+    const frames = await runTurn('Create Task A, show usage and workouts');
+    const done = frames.find((f) => f.name === 'done')!;
+    const blocks = done.data.blocks as ChatBlock[];
+    const nativeResults = done.data.nativeResults as NativeResult[];
+
+    // None of the model-authored blocks (even matching renderer/title/source!) receives a nativeResult.
+    const modelIds = new Set([modelTaskCardB.id, modelGenericList.id, modelCostDetail.id, modelStatus.id]);
+    for (const entry of nativeResults) {
+      expect(modelIds.has(entry.blockId)).toBe(false);
+    }
+    // 4 untouched model blocks + 1 proven health_show view (bound once, not duplicated) + 2 server fallbacks (task A + cost).
+    expect(blocks).toHaveLength(7);
+    expect(nativeResults).toHaveLength(3);
+    expect(nativeResults.map((r) => r.kind).sort()).toEqual(['cost', 'task', 'training']);
+    const workoutBlocks = blocks.filter((b) => b.windowId?.includes('workouts'));
+    expect(workoutBlocks).toHaveLength(1);
+    expect(nativeResults.find((r) => r.kind === 'training')?.blockId).toBe(workoutBlocks[0]!.id);
+
+    // Explicit training binding MUST NOT survive replacement on the same windowId/UUID (html-app, image, or unrelated list).
+    const replacementViews: GeneratedView[] = [
+      htmlAppView,
+      {
+        version: 1,
+        title: 'Generated image',
+        renderer: 'image',
+        data: { src: 'https://example.com/chart.png', alt: 'Chart' },
+        source: { id: 'image_generation', status: 'complete', updatedAt: '2026-11-08T12:00:00Z' },
+      },
+      {
+        version: 1,
+        title: 'Unrelated list',
+        renderer: 'list',
+        data: { items: [{ title: 'Something else' }] },
+        source: { id: 'now', status: 'complete', updatedAt: '2026-11-08T12:00:00Z' },
+      },
+    ];
+    for (const replacement of replacementViews) {
+      const replacementApp = setupChatApp(async function* (server, turnId) {
+        const shown = await server.inject({
+          method: 'POST',
+          url: '/tools/health_show',
+          payload: { source: healthQuerySources.workouts, startDate: '2026-11-01', endDate: '2026-11-07' },
+          headers: authHeaders(turnId),
+        });
+        const shownViewId = (shown.json() as { result: { view: { viewId: string } } }).result.view.viewId;
+        const targetId = replacement.renderer === 'image' ? 'image-11111111-1111-4111-8111-111111111111' : shownViewId;
+        if (targetId === shownViewId) {
+          await deliverChatWindow(
+            server,
+            '7',
+            { commandId: randomUUID(), operation: 'update', viewId: shownViewId, view: replacement },
+            new AbortController().signal,
+          );
+        } else {
+          // Simulate replacing the same windowId directly with an imageArtifactId block.
+          server.chatBlocks.add('7', {
+            version: 1,
+            id: randomUUID(),
+            type: 'view',
+            windowId: shownViewId,
+            title: 'Image artifact',
+            summary: 'Image artifact',
+            source: { label: 'Jarvis', issuedAt: '2026-11-08T12:00:00Z' },
+            data: { imageArtifactId: '11111111-1111-4111-8111-111111111111' },
+          });
+        }
+        yield 'Replaced view.';
+      }, [testModule]);
+      const replacedFrames = await replacementApp.runTurn('Show then replace workouts view');
+      const replacedDone = replacedFrames.find((f) => f.name === 'done')!;
+      expect(replacedDone.data.nativeResults).toBeUndefined();
+    }
+  });
+
+  it('Calendar exact membership: separates A then B in Chat & Voice, never downgrades readOnly, and stays static on >50', async () => {
+    const buffer = new NativeResultBuffer();
+
+    // 1. Two result sets A then B in the same Chat turn stay separate with exact membership,
+    //    and conflicting readOnly (true in A, false in B — and false in A, true in B) never downgrades.
+    let calA: ReturnType<NativeResultBuffer['recordToolResult']>['calendarResult'];
+    let calB: ReturnType<NativeResultBuffer['recordToolResult']>['calendarResult'];
+    nativeResultTurn.run({ ownerId, turnId: 'turn-ab', staged: [], deletedCalendarEvents: [] }, () => {
+      stageVerifiedCalendarEvents([
+        { identity: { eventId: 'ev-a1', calendarId: 'primary', readOnly: true }, item: { title: 'Event A1' } },
+        { identity: { eventId: 'ev-shared', calendarId: 'primary', readOnly: false }, item: { title: 'Shared' } },
+      ], { title: 'Calendar A', totalDisplayed: 2 });
+      calA = buffer.recordToolResult({
+        ownerId,
+        turnId: 'turn-ab',
+        toolName: 'calendar_list_events',
+        toolInput: {},
+        result: { events: [] },
+        staged: nativeResultTurn.getStore()!.staged,
+      }).calendarResult;
+    });
+    nativeResultTurn.run({ ownerId, turnId: 'turn-ab', staged: [], deletedCalendarEvents: [] }, () => {
+      stageVerifiedCalendarEvents([
+        { identity: { eventId: 'ev-a1', calendarId: 'primary', readOnly: false }, item: { title: 'Event A1' } },
+        { identity: { eventId: 'ev-shared', calendarId: 'primary', readOnly: true }, item: { title: 'Shared' } },
+        { identity: { eventId: 'ev-b1', calendarId: 'primary', readOnly: false }, item: { title: 'Event B1' } },
+      ], { title: 'Calendar B', totalDisplayed: 3 });
+      calB = buffer.recordToolResult({
+        ownerId,
+        turnId: 'turn-ab',
+        toolName: 'calendar_list_events',
+        toolInput: {},
+        result: { events: [] },
+        staged: nativeResultTurn.getStore()!.staged,
+      }).calendarResult;
+    });
+
+    const finalized = buffer.finalizeChatReply({ ownerId, turnId: 'turn-ab', blocks: [] });
+    expect(finalized.blocks).toHaveLength(2);
+    expect(finalized.nativeResults).toEqual([
+      {
+        version: 1,
+        blockId: finalized.blocks[0]!.id,
+        kind: 'calendar',
+        events: [
+          { eventId: 'ev-a1', calendarId: 'primary', readOnly: true },
+          { eventId: 'ev-shared', calendarId: 'primary', readOnly: true },
+        ],
+      },
+      {
+        version: 1,
+        blockId: finalized.blocks[1]!.id,
+        kind: 'calendar',
+        events: [
+          { eventId: 'ev-a1', calendarId: 'primary', readOnly: true },
+          { eventId: 'ev-shared', calendarId: 'primary', readOnly: true },
+          { eventId: 'ev-b1', calendarId: 'primary', readOnly: false },
+        ],
+      },
+    ]);
+    // Voice: Call 1 archives A only; Call 2 archives B ONLY (never A+B!) and preserves upgraded readOnly.
+    expect(calA?.payload.events).toHaveLength(2);
+    expect(calB?.payload.events).toEqual([
+      { eventId: 'ev-a1', calendarId: 'primary', readOnly: true },
+      { eventId: 'ev-shared', calendarId: 'primary', readOnly: true },
+      { eventId: 'ev-b1', calendarId: 'primary', readOnly: false },
+    ]);
+
+    const voiceSaved: Array<{ sourceItemId: string; block: ChatBlock; nativeResult?: NativeResult }> = [];
+    const fakeVoiceApp = {
+      ownerObjectId: ownerId,
+      nativeResults: buffer,
+      jarvisActivityHub: { publish: () => {} },
+      nowEventHub: { publish: () => {} },
+      workspaceCommands: { isConnected: () => false, snapshot: () => undefined },
+      conversationStore: {
+        getMessageSessionId: async () => '9',
+        saveVoiceWindow: async (
+          _owner: string,
+          _turnId: string,
+          sourceItemId: string,
+          block: ChatBlock,
+          nativeResult?: NativeResult,
+        ) => {
+          voiceSaved.push({ sourceItemId, block, ...(nativeResult ? { nativeResult } : {}) });
+          return true;
+        },
+      },
+    };
+    const makeEvents = (count: number, prefix: string) => Array.from({ length: count }, (_, i) => ({
+      subject: `${prefix}-${i + 1}`,
+      start: '2026-12-15T08:00:00Z',
+      end: '2026-12-15T09:00:00Z',
+    }));
+
+    startWorkPresentation('calendar_list_events', {}, { server: fakeVoiceApp } as unknown as FastifyRequest, 'a1', 'turn-v-ab', new AbortController().signal, 'voice')
+      .finish({ timeZone: 'UTC', events: makeEvents(2, 'A') }, true, calA);
+    await vi.waitFor(() => expect(voiceSaved).toHaveLength(1));
+    expect(voiceSaved[0]!.nativeResult).toMatchObject({ kind: 'calendar', events: calA!.payload.events });
+
+    startWorkPresentation('calendar_list_events', {}, { server: fakeVoiceApp } as unknown as FastifyRequest, 'a2', 'turn-v-ab', new AbortController().signal, 'voice')
+      .finish({ timeZone: 'UTC', events: makeEvents(3, 'B') }, true, calB);
+    await vi.waitFor(() => expect(voiceSaved).toHaveLength(2));
+    expect(voiceSaved[1]!.nativeResult).toMatchObject({ kind: 'calendar', events: calB!.payload.events });
+
+    // 2. >50 displayed events: left static in BOTH Chat and Voice (no silent truncation mismatch), and clears prior Voice link!
+    let over50Result: ReturnType<NativeResultBuffer['recordToolResult']>['calendarResult'];
+    nativeResultTurn.run({ ownerId, turnId: 'turn-over-50', staged: [], deletedCalendarEvents: [] }, () => {
+      stageVerifiedCalendarEvents(
+        Array.from({ length: 55 }, (_, i) => ({
+          identity: { eventId: `ev-${i + 1}`, calendarId: 'primary', readOnly: false },
+          item: { title: `Event ${i + 1}` },
+        })),
+        { title: 'Too many events', totalDisplayed: 55 },
+      );
+      over50Result = buffer.recordToolResult({
+        ownerId,
+        turnId: 'turn-over-50',
+        toolName: 'calendar_list_events',
+        toolInput: {},
+        result: { events: [] },
+        staged: nativeResultTurn.getStore()!.staged,
+      }).calendarResult;
+    });
+    expect(over50Result).toBeUndefined();
+    expect(buffer.finalizeChatReply({ ownerId, turnId: 'turn-over-50', blocks: [] }).nativeResults).toBeUndefined();
+
+    // Voice Call 3 with 55 events replaces google-turn-v-ab with a static view (nativeResult cleared).
+    startWorkPresentation('calendar_list_events', {}, { server: fakeVoiceApp } as unknown as FastifyRequest, 'a3', 'turn-v-ab', new AbortController().signal, 'voice')
+      .finish({ timeZone: 'UTC', events: makeEvents(55, 'Over'), truncated: true }, true, over50Result);
+    await vi.waitFor(() => expect(voiceSaved).toHaveLength(3));
+    expect(voiceSaved[2]!.nativeResult).toBeUndefined();
+
+    // 3. Truncated 50-event Voice read renders 49 events + 1 note -> Voice nativeResult slices to exact 49 displayed events.
+    let truncated50Result: ReturnType<NativeResultBuffer['recordToolResult']>['calendarResult'];
+    nativeResultTurn.run({ ownerId, turnId: 'turn-trunc-50', staged: [], deletedCalendarEvents: [] }, () => {
+      stageVerifiedCalendarEvents(
+        Array.from({ length: 50 }, (_, i) => ({
+          identity: { eventId: `ev-t-${i + 1}`, calendarId: 'primary', readOnly: false },
+          item: { title: `Trunc ${i + 1}` },
+        })),
+        { title: 'Today’s calendar', totalDisplayed: 50 },
+      );
+      truncated50Result = buffer.recordToolResult({
+        ownerId,
+        turnId: 'turn-trunc-50',
+        toolName: 'calendar_today',
+        toolInput: {},
+        result: { events: [] },
+        staged: nativeResultTurn.getStore()!.staged,
+      }).calendarResult;
+    });
+    startWorkPresentation('calendar_today', {}, { server: fakeVoiceApp } as unknown as FastifyRequest, 'a4', 'turn-trunc-50', new AbortController().signal, 'voice')
+      .finish({ timeZone: 'UTC', events: makeEvents(50, 'T'), truncated: true }, true, truncated50Result);
+    await vi.waitFor(() => expect(voiceSaved).toHaveLength(4));
+    expect(voiceSaved[3]!.nativeResult?.kind).toBe('calendar');
+    if (voiceSaved[3]!.nativeResult?.kind === 'calendar') {
+      expect(voiceSaved[3]!.nativeResult.events).toHaveLength(49);
+      expect(voiceSaved[3]!.nativeResult.events[48]!.eventId).toBe('ev-t-49');
+    }
+  });
+
+  it('SQL persistence hardening: rejects duplicate block UUIDs, HTML/image blocks, competing links, and oversized metadata', async () => {
+    const dupId = randomUUID();
+    const cleanId = randomUUID();
+    const makeViewBlock = (id: string, view: GeneratedView): ChatBlock => ({
+      version: 1,
+      id,
+      type: 'view',
+      title: view.title,
+      source: { label: 'Jarvis', issuedAt: '2026-12-15T10:00:00Z' },
+      summary: view.title,
+      data: { view },
+    });
+    const listView: GeneratedView = {
+      version: 1,
+      title: 'List',
+      renderer: 'list',
+      data: { items: [{ title: 'Row' }] },
+      source: { id: 'now', status: 'complete', updatedAt: '2026-12-15T10:00:00Z' },
+    };
+    const blockDup1 = makeViewBlock(dupId, listView);
+    const blockDup2 = makeViewBlock(dupId, listView);
+    const blockClean = makeViewBlock(cleanId, listView);
+    const blockHtml = makeViewBlock(randomUUID(), htmlAppView);
+    const blockImageArtifact: ChatBlock = {
+      version: 1,
+      id: randomUUID(),
+      type: 'view',
+      title: 'Photo',
+      source: { label: 'Jarvis', issuedAt: '2026-12-15T10:00:00Z' },
+      summary: 'Photo',
+      data: { imageArtifactId: '11111111-1111-4111-8111-111111111111' },
+    };
+
+    const historyRows = [
+      {
+        id: '10',
+        session_id: '7',
+        role: 'jarvis',
+        text: 'Competing links in stored metadata',
+        model: 'gpt',
+        at: new Date('2026-12-15T10:00:00Z'),
+        channel: 'chat',
+        language: 'en',
+        interrupted: false,
+        voice_minutes: null,
+        metadata: JSON.stringify({
+          blocks: [blockDup1, blockClean],
+          nativeResults: [
+            { version: 1, blockId: dupId, kind: 'cost', source: 'usage', period: '7d' },
+            { version: 1, blockId: dupId, kind: 'cost', source: 'usage', period: '30d' },
+            { version: 1, blockId: cleanId, kind: 'cost', source: 'usage', period: '90d' },
+          ],
+        }),
+      },
+      {
+        id: '11',
+        session_id: '7',
+        role: 'jarvis',
+        text: 'Oversized metadata',
+        model: 'gpt',
+        at: new Date('2026-12-15T10:01:00Z'),
+        channel: 'chat',
+        language: 'en',
+        interrupted: false,
+        voice_minutes: null,
+        metadata: JSON.stringify({
+          blocks: [blockClean],
+          nativeResults: Array.from({ length: 9 }, () => ({
+            version: 1,
+            blockId: cleanId,
+            kind: 'cost',
+            source: 'usage',
+            period: '7d',
+          })),
+        }),
+      },
+    ];
+
+    const fakePool = {
+      request: () => {
+        const req = {
+          input() { return req; },
+          async query(text: string) {
+            if (text.includes('FROM dbo.messages')) {
+              return { recordset: historyRows, recordsets: [historyRows, [], [], []] };
+            }
+            return { recordset: [{ saved: 1 }], recordsets: [[{ saved: 1 }]], rowsAffected: [1] };
+          },
+        };
+        return req;
+      },
+    } as unknown as sql.ConnectionPool;
+
+    const sqlStore = createConversationStore(fakePool);
+
+    // Reject duplicate block UUIDs, html-app blocks, and imageArtifactId blocks on write.
+    await expect(sqlStore.addMessage({
+      sessionId: '7',
+      role: 'jarvis',
+      text: 'Dup',
+      model: 'gpt',
+      blocks: [blockDup1, blockDup2],
+      nativeResults: [{ version: 1, blockId: dupId, kind: 'cost', source: 'usage', period: '7d' }],
+    })).rejects.toThrow('Invalid native results');
+    await expect(sqlStore.addMessage({
+      sessionId: '7',
+      role: 'jarvis',
+      text: 'HTML',
+      model: 'gpt',
+      blocks: [blockHtml],
+      nativeResults: [{ version: 1, blockId: blockHtml.id, kind: 'cost', source: 'usage', period: '7d' }],
+    })).rejects.toThrow('Invalid native results');
+    await expect(sqlStore.saveVoiceWindow!(
+      ownerId,
+      '101',
+      'voice-window:img',
+      { ...blockImageArtifact, type: 'voice-window' } as Extract<ChatBlock, { type: 'voice-window' }>,
+      { version: 1, blockId: blockImageArtifact.id, kind: 'cost', source: 'usage', period: '7d' },
+    )).rejects.toThrow('Invalid conversation window native result');
+
+    // On read-back: competing links targeting dupId are BOTH discarded while unrelated cleanId link survives;
+    // oversized >8 array is rejected completely (undefined).
+    const history = await sqlStore.getHistory({ limit: 10 });
+    expect(history.messages.find((m) => m.id === '10')?.nativeResults).toEqual([
+      { version: 1, blockId: cleanId, kind: 'cost', source: 'usage', period: '90d' },
+    ]);
+    expect(history.messages.find((m) => m.id === '11')?.nativeResults).toBeUndefined();
+  });
+
+  it('PI Voice dispatch: archives non-CarPlay calendar window + link via real /tools/:name, preserves CarPlay/Chat/auth/smoke/brain, and binds voiceArchive viewId to turnId', async () => {
+    const saved: Array<{ turnId: string; sourceItemId: string; block: ChatBlock; nativeResult?: NativeResult }> = [];
+    const workspaceDelivered: WorkspaceCommand[] = [];
+    let workspaceConnected = false;
+
+    const googleClient: GoogleApiClient = {
+      isConnected: () => true,
+      request: async (_service, path) => {
+        if (path.startsWith('/users/me/calendarList')) {
+          return { items: [{ id: 'dan@gmail.com', summary: 'Personal', primary: true, accessRole: 'owner' }] };
+        }
+        if (path.includes('/calendars/primary/events?')) {
+          return {
+            accessRole: 'owner',
+            timeZone: 'Europe/Copenhagen',
+            items: [{
+              id: 'ev-pi-voice',
+              etag: '"et-pi-voice"',
+              summary: 'PI Voice dentist',
+              start: { dateTime: '2026-12-15T09:00:00+01:00' },
+              end: { dateTime: '2026-12-15T10:00:00+01:00' },
+            }],
+          };
+        }
+        return { items: [] };
+      },
+    };
+
+    const taskModule: BackendModule = {
+      id: 'pi-voice-native-regression',
+      registerRoutes: async () => {},
+      tools: [
+        {
+          name: 'vault_task_edit',
+          description: 'edit task',
+          inputSchema: {
+            type: 'object',
+            properties: { done: { type: 'boolean' }, version: { type: 'string' } },
+          },
+          execute: async (input) => {
+            const body = input as { done?: boolean; version?: string };
+            return {
+              id: taskIdA,
+              version: body.version ?? taskVersion1,
+              done: body.done ?? false,
+              text: 'Book tyres',
+            };
+          },
+        },
+      ],
+    };
+
+    const conversationStore: ConversationStore = {
+      getOrCreateSession: async () => ({ id: '9', channel: 'voice', language: 'en' }),
+      getSession: async () => ({ id: '9', channel: 'voice', language: 'en' }),
+      getMessageSessionId: async () => '9',
+      addMessage: async () => ({
+        id: '1', sessionId: '9', role: 'jarvis', text: '', model: null, at: new Date().toISOString(),
+      }),
+      updateMessageText: async () => {},
+      getHistory: async () => ({ messages: [], hasMore: false }),
+      getRecentMessages: async () => [],
+      getLastAssistantModel: async () => null,
+      updateSessionLanguage: async () => {},
+      createSession: async () => ({ id: '9', channel: 'voice', language: 'en' }),
+      saveVoiceWindow: async (_owner, turnId, sourceItemId, block, nativeResult) => {
+        saved.push({ turnId, sourceItemId, block, ...(nativeResult ? { nativeResult } : {}) });
+        return true;
+      },
+    };
+
+    const app = buildApp(config, undefined, {
+      modules: [coreModule, createGoogleModule(googleClient, { timeZone: 'Europe/Copenhagen' }), taskModule],
+      conversationStore,
+      toolCallStore: { record: async () => {} },
+      usageStore: {
+        list: async () => ({
+          entries: [{
+            id: 'u-voice-1',
+            source: 'chat',
+            role: 'chat',
+            model: 'gpt-5',
+            metric: 'tokens',
+            quantity: 1_000,
+            costDkk: 12.34,
+            costUsd: 1.82,
+            verification: 'verified',
+            at: '2026-12-15T08:00:00Z',
+          }],
+          totalEntries: '1',
+        }),
+      },
+      auth: async (token) => {
+        if (token === 'spoof.agent.token') {
+          return { kind: 'jarvis-agent', objectId: '00000000-0000-0000-0000-000000000099', tenantId: config.auth.tenantId };
+        }
+        return { kind: 'jarvis-agent', objectId: piDispatchObjectId, tenantId: config.auth.tenantId };
+      },
+    });
+    app.workspaceCommands = {
+      ...app.workspaceCommands,
+      isConnected: () => workspaceConnected,
+      snapshot: () => undefined,
+      execute: async (_owner, command) => {
+        workspaceDelivered.push(command);
+        return { commandId: command.commandId, status: 'applied' as const };
+      },
+    };
+    apps.push(app);
+    await app.ready();
+
+    const piVoiceHeaders = (turnId: string, extra: Record<string, string> = {}) => ({
+      authorization: 'Bearer pi.dispatch.token',
+      'x-jarvis-pi': 'turn',
+      'x-jarvis-pi-channel': 'voice',
+      'x-jarvis-message-id': turnId,
+      ...extra,
+    });
+
+    const listPayload = { start: '2026-12-15', end: '2026-12-15' };
+
+    // 1a. Real PI Voice (non-CarPlay, disconnected workspace, NO legacy voice-item or phone-session headers):
+    // archives matching Voice calendar window + verified calendar native link once via presentation.finish.
+    const voiceDisconnected = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('401'),
+    });
+    expect(voiceDisconnected.statusCode).toBe(200);
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+    expect(workspaceDelivered).toHaveLength(0);
+    expect(saved[0]!.turnId).toBe('401');
+    expect(saved[0]!.nativeResult).toEqual({
+      version: 1,
+      blockId: saved[0]!.block.id,
+      kind: 'calendar',
+      events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false }],
+    });
+
+    // 1b. Real PI Voice (non-CarPlay, connected workspace): delivers live workspace view AND archives once (no duplicates).
+    workspaceConnected = true;
+    const voiceConnected = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('402'),
+    });
+    expect(voiceConnected.statusCode).toBe(200);
+    await vi.waitFor(() => expect(saved).toHaveLength(2));
+    await vi.waitFor(() => expect(workspaceDelivered.some((c) => c.operation === 'create')).toBe(true));
+    expect(saved.filter((entry) => entry.turnId === '402')).toHaveLength(1);
+    expect(saved[1]!.nativeResult).toMatchObject({
+      kind: 'calendar',
+      events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false }],
+    });
+
+    // 1c. CarPlay PI Voice: preserves CarPlay privacy (zero live workspace delivery) while archiving once.
+    const deliveredBeforeCarPlay = workspaceDelivered.length;
+    const voiceCarPlay = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('403', { 'x-jarvis-voice-surface': 'carplay' }),
+    });
+    expect(voiceCarPlay.statusCode).toBe(200);
+    await vi.waitFor(() => expect(saved).toHaveLength(3));
+    expect(workspaceDelivered).toHaveLength(deliveredBeforeCarPlay);
+    expect(saved[2]!.turnId).toBe('403');
+    expect(saved[2]!.nativeResult).toMatchObject({ kind: 'calendar' });
+
+    // 1d. Chat turn (x-jarvis-pi: turn without voice channel): no Voice archive or live work presentation; Chat buffer gets link.
+    const chatRes = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: { authorization: 'Bearer pi.dispatch.token', 'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '404' },
+    });
+    expect(chatRes.statusCode).toBe(200);
+    expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: '404', blocks: [] }).nativeResults).toEqual([
+      expect.objectContaining({ kind: 'calendar', events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false }] }),
+    ]);
+
+    // 1e. Smoke and brain headers stay gated (no Voice archive, no live workspace delivery, no nativeResults).
+    const smokeRes = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('405', { 'x-jarvis-smoke': 'true' }),
+    });
+    const brainRes = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('406', { 'x-jarvis-brain': 'wake-run-1' }),
+    });
+    expect(smokeRes.statusCode).toBe(403);
+    expect(brainRes.statusCode).toBe(200);
+    expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: '405', blocks: [] }).nativeResults).toBeUndefined();
+    expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: '406', blocks: [] }).nativeResults).toBeUndefined();
+
+    // 1f. Authenticated PI binding: non-PI caller spoofing PI Voice headers is rejected with 403.
+    const spoofRes = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: {
+        authorization: 'Bearer spoof.agent.token',
+        'x-jarvis-pi': 'turn',
+        'x-jarvis-pi-channel': 'voice',
+        'x-jarvis-message-id': '407',
+      },
+    });
+    expect(spoofRes.statusCode).toBe(403);
+    expect(saved).toHaveLength(3);
+    expect(workspaceDelivered).toHaveLength(deliveredBeforeCarPlay);
+
+    // 2. Voice archive viewId binding: bounded opaque viewId includes turnId so two turns requesting
+    //    the same usage period or changing the same task keep distinct SQL MERGE sourceItemIds, while
+    //    same-turn updates to the same task still deduplicate to one sourceItemId.
+    const directBuffer = new NativeResultBuffer();
+    const uTurn1 = directBuffer.recordToolResult({
+      ownerId,
+      turnId: '501',
+      toolName: 'get_usage',
+      toolInput: { period: '30d' },
+      result: { period: '30d', total: { dkk: 42.5, usd: 6.2, entries: 9 } },
+    });
+    const uTurn2 = directBuffer.recordToolResult({
+      ownerId,
+      turnId: '502',
+      toolName: 'get_usage',
+      toolInput: { period: '30d' },
+      result: { period: '30d', total: { dkk: 42.5, usd: 6.2, entries: 9 } },
+    });
+    expect(uTurn1.voiceArchive?.viewId).toMatch(/^native-[0-9a-f]{64}$/u);
+    expect(uTurn2.voiceArchive?.viewId).toMatch(/^native-[0-9a-f]{64}$/u);
+    expect(uTurn1.voiceArchive?.viewId).not.toBe(uTurn2.voiceArchive?.viewId);
+    expect(uTurn1.voiceArchive?.viewId).not.toContain('30d');
+
+    await app.inject({ method: 'POST', url: '/tools/get_usage', payload: { period: '30d' }, headers: piVoiceHeaders('501') });
+    await app.inject({ method: 'POST', url: '/tools/get_usage', payload: { period: '30d' }, headers: piVoiceHeaders('502') });
+    await app.inject({ method: 'POST', url: '/tools/vault_task_edit', payload: { version: taskVersion1, done: false }, headers: piVoiceHeaders('501') });
+    await app.inject({ method: 'POST', url: '/tools/vault_task_edit', payload: { version: taskVersion2, done: true }, headers: piVoiceHeaders('501') });
+    await app.inject({ method: 'POST', url: '/tools/vault_task_edit', payload: { version: taskVersion2, done: false }, headers: piVoiceHeaders('502') });
+
+    await vi.waitFor(() => expect(saved).toHaveLength(8));
+    const usageArchives = saved.slice(3, 5);
+    expect(usageArchives[0]!.turnId).toBe('501');
+    expect(usageArchives[1]!.turnId).toBe('502');
+    expect(usageArchives[0]!.sourceItemId).not.toBe(usageArchives[1]!.sourceItemId);
+    expect(usageArchives[0]!.nativeResult).toMatchObject({ kind: 'cost', source: 'usage', period: '30d' });
+    expect(usageArchives[1]!.nativeResult).toMatchObject({ kind: 'cost', source: 'usage', period: '30d' });
+
+    const taskArchives = saved.slice(5, 8);
+    // Same turn (501) updating same task twice reuses identical sourceItemId (same-turn dedup preserved).
+    expect(taskArchives[0]!.turnId).toBe('501');
+    expect(taskArchives[1]!.turnId).toBe('501');
+    expect(taskArchives[0]!.sourceItemId).toBe(taskArchives[1]!.sourceItemId);
+    expect(taskArchives[1]!.nativeResult).toMatchObject({ kind: 'task', taskId: taskIdA, taskVersion: taskVersion2, done: true });
+    // Second turn (502) changing the same task gets a distinct sourceItemId so both turns retain history rows & links.
+    expect(taskArchives[2]!.turnId).toBe('502');
+    expect(taskArchives[2]!.sourceItemId).not.toBe(taskArchives[0]!.sourceItemId);
+    expect(taskArchives[2]!.nativeResult).toMatchObject({ kind: 'task', taskId: taskIdA, taskVersion: taskVersion2, done: false });
+  });
+});

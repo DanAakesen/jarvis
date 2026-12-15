@@ -5,6 +5,7 @@ import {
 } from '@jarvis/contracts';
 import { knowledgeGraphView } from '../vault/index.js';
 import { archiveVoiceWindow } from './chat-blocks.js';
+import type { VoiceCalendarArchiveInput } from './native-results.js';
 import { readSettings } from './settings.js';
 import type { WorkspaceCommandBroker } from './workspace-commands.js';
 
@@ -71,8 +72,11 @@ type GoogleStatus = { label: string; value?: string; state: 'ok' | 'warning' | '
  * ends with a plain note item and is marked incomplete; an empty result is a status, and never claims nothing exists when the
  * search was incomplete.
  */
-function calendarAgenda(value: Record<string, unknown>):
-  { items: GeneratedViewListItem[]; incomplete?: string } | { status: GoogleStatus; incomplete?: string } | undefined {
+type CalendarAgendaResult =
+  | { items: GeneratedViewListItem[]; incomplete?: string; displayedEvents: number; sourceEventCount: number; completeAlignment: boolean }
+  | { status: GoogleStatus; incomplete?: string; displayedEvents: 0; sourceEventCount: number; completeAlignment: boolean };
+
+function calendarAgenda(value: Record<string, unknown>): CalendarAgendaResult | undefined {
   if (!Array.isArray(value.events)) return undefined;
   const zone = typeof value.timeZone === 'string' ? value.timeZone : 'UTC';
   try {
@@ -99,13 +103,23 @@ function calendarAgenda(value: Record<string, unknown>):
       }
       items.push({ title: subject, description: location ? `${when} · ${location}` : when });
     }
+    const sourceEventCount = value.events.length;
+    const completeAlignment = items.length === sourceEventCount;
     const incomplete = value.truncated === true || items.length > googleRowLimit;
     if (!items.length) {
-      return incomplete ? { status: { label: incompleteNotes.noEvents, state: 'warning' }, incomplete: incompleteNotes.noEvents }
-        : { status: { label: 'No events in this period.', state: 'ok' } };
+      return incomplete
+        ? { status: { label: incompleteNotes.noEvents, state: 'warning' }, incomplete: incompleteNotes.noEvents, displayedEvents: 0, sourceEventCount, completeAlignment }
+        : { status: { label: 'No events in this period.', state: 'ok' }, displayedEvents: 0, sourceEventCount, completeAlignment };
     }
-    if (!incomplete) return { items };
-    return { items: [...items.slice(0, googleRowLimit - 1), { title: incompleteNotes.moreEvents }], incomplete: incompleteNotes.moreEvents };
+    if (!incomplete) return { items, displayedEvents: items.length, sourceEventCount, completeAlignment };
+    const shownItems = items.slice(0, googleRowLimit - 1);
+    return {
+      items: [...shownItems, { title: incompleteNotes.moreEvents }],
+      incomplete: incompleteNotes.moreEvents,
+      displayedEvents: shownItems.length,
+      sourceEventCount,
+      completeAlignment,
+    };
   } catch { return undefined; }
 }
 
@@ -128,8 +142,8 @@ function mailReceived(value: unknown): string {
 }
 
 type GooglePresentation =
-  | { title: string; status: GoogleStatus; incomplete?: string }
-  | { title: string; items: GeneratedViewListItem[]; incomplete?: string };
+  | { title: string; status: GoogleStatus; incomplete?: string; agenda?: { displayedEvents: number; sourceEventCount: number; completeAlignment: boolean } }
+  | { title: string; items: GeneratedViewListItem[]; incomplete?: string; agenda?: { displayedEvents: number; sourceEventCount: number; completeAlignment: boolean } };
 
 /**
  * A bounded list of mail rows. When the tool reports the result as truncated, or more rows came back than the list
@@ -166,14 +180,31 @@ function googlePresentation(tool: string, value: Record<string, unknown>): Googl
   }
   const truncated = value.truncated === true;
   const agenda = calendarAgenda(value);
-  if (agenda !== undefined) return { title, ...agenda };
+  if (agenda !== undefined) {
+    const meta = {
+      displayedEvents: agenda.displayedEvents,
+      sourceEventCount: agenda.sourceEventCount,
+      completeAlignment: agenda.completeAlignment,
+    };
+    return 'items' in agenda
+      ? { title, items: agenda.items, ...(agenda.incomplete !== undefined ? { incomplete: agenda.incomplete } : {}), agenda: meta }
+      : { title, status: agenda.status, ...(agenda.incomplete !== undefined ? { incomplete: agenda.incomplete } : {}), agenda: meta };
+  }
   if (tool === 'calendar_next_event' && 'event' in value) {
     if (value.event === null) {
       return truncated ? { title, status: { label: incompleteNotes.noNextEvent, state: 'warning' }, incomplete: incompleteNotes.noNextEvent }
         : { title, status: { label: 'No upcoming event in the next 60 days.', state: 'ok' } };
     }
     const next = calendarAgenda({ timeZone: value.timeZone, events: [value.event], truncated: value.truncated });
-    return next === undefined ? undefined : { title, ...next };
+    if (next === undefined) return undefined;
+    const meta = {
+      displayedEvents: next.displayedEvents,
+      sourceEventCount: next.sourceEventCount,
+      completeAlignment: next.completeAlignment,
+    };
+    return 'items' in next
+      ? { title, items: next.items, ...(next.incomplete !== undefined ? { incomplete: next.incomplete } : {}), agenda: meta }
+      : { title, status: next.status, ...(next.incomplete !== undefined ? { incomplete: next.incomplete } : {}), agenda: meta };
   }
   if (tool === 'mail_search' && Array.isArray(value.messages)) {
     return mailList('Mail results', value.messages, truncated, (raw) => {
@@ -255,7 +286,15 @@ function codeView(tool: string, input: Record<string, unknown>, result: Record<s
 export type PresentationSurface = 'chat' | 'voice' | 'carplay';
 
 /** Phone Voice opens work visuals live. CarPlay adds them to the shared transcript; typed Chat supplies its own blocks. */
-export function startWorkPresentation(tool: string, rawInput: unknown, request: FastifyRequest, activityId: string, turnId: string, signal: AbortSignal, surface: PresentationSurface): { finish: (result: unknown, successful: boolean) => void } {
+export function startWorkPresentation(
+  tool: string,
+  rawInput: unknown,
+  request: FastifyRequest,
+  activityId: string,
+  turnId: string,
+  signal: AbortSignal,
+  surface: PresentationSurface,
+): { finish: (result: unknown, successful: boolean, nativeCalendar?: VoiceCalendarArchiveInput) => void } {
   if (surface === 'chat') return { finish: () => {} };
   try {
     return beginWorkPresentation(tool, rawInput, request, activityId, turnId, signal, surface);
@@ -264,12 +303,102 @@ export function startWorkPresentation(tool: string, rawInput: unknown, request: 
   }
 }
 
+interface BuiltGoogleView {
+  readonly view: GeneratedView;
+  readonly agenda?: {
+    readonly displayedEvents: number;
+    readonly sourceEventCount: number;
+    readonly completeAlignment: boolean;
+  };
+}
+
+function resolveVoiceCalendarPayload(
+  value: Record<string, unknown>,
+  built: BuiltGoogleView,
+  nativeCalendar: VoiceCalendarArchiveInput | undefined,
+): VoiceCalendarArchiveInput['payload'] | null {
+  if (!nativeCalendar) return null;
+  if (built.agenda) {
+    const { displayedEvents, sourceEventCount, completeAlignment } = built.agenda;
+    const events = nativeCalendar.payload.events;
+    if (displayedEvents <= 0 || !completeAlignment || !nativeCalendar.exactIndexAlignment) return null;
+    if (sourceEventCount !== events.length) return null;
+    if (displayedEvents === events.length) return nativeCalendar.payload;
+    if (displayedEvents < events.length) {
+      return { kind: 'calendar', events: events.slice(0, displayedEvents) };
+    }
+    return null;
+  }
+  if (value.status === 'completed' || value.status === 'partial') {
+    return nativeCalendar.payload;
+  }
+  return null;
+}
+
 function beginWorkPresentation(tool: string, rawInput: unknown, request: FastifyRequest, activityId: string, turnId: string, signal: AbortSignal, surface: 'voice' | 'carplay') {
   const app = request.server;
   const input = object(rawInput);
   const google = tool.startsWith('calendar_') || tool.startsWith('mail_');
+  const calendar = tool.startsWith('calendar_');
   const selected = vaultTools.has(tool) || repoTools.has(tool) || taskTools.has(tool) || google || tool === 'web_search' || tool === 'search_web';
-  if (!selected || (surface !== 'carplay' && !app.workspaceCommands.isConnected(app.ownerObjectId)) || signal.aborted) return { finish: () => {} };
+  const buildGoogleView = (value: Record<string, unknown>): BuiltGoogleView | undefined => {
+    const shown = googlePresentation(tool, value);
+    if (!shown) return undefined;
+    // An incomplete result is a partial source with the same static note as the in-view line.
+    const updatedAt = new Date().toISOString();
+    const incomplete = shown.incomplete;
+    const source: GeneratedViewSource = incomplete === undefined
+      ? { id: 'now', status: 'complete', updatedAt }
+      : { id: 'now', status: 'partial', updatedAt, reason: incomplete };
+    const view: GeneratedView = 'items' in shown
+      ? { version: 1, title: shown.title, renderer: 'list', source, data: { items: shown.items } }
+      : { version: 1, title: shown.title, renderer: 'status', source, data: shown.status };
+    return { view, ...(shown.agenda ? { agenda: shown.agenda } : {}) };
+  };
+  const archiveVoiceCalendar = (
+    value: Record<string, unknown>,
+    nativeCalendar: VoiceCalendarArchiveInput | undefined,
+    built?: BuiltGoogleView,
+  ) => {
+    if (!calendar || !app.conversationStore?.saveVoiceWindow) return;
+    const resolved = built ?? buildGoogleView(value);
+    if (resolved) {
+      if (!isGeneratedView(resolved.view)) return;
+      const payload = resolveVoiceCalendarPayload(value, resolved, nativeCalendar);
+      void archiveVoiceWindow({ app, turnId }, `google-${turnId}`, resolved.view, payload).catch(() => {});
+      return;
+    }
+    if (nativeCalendar && isGeneratedView(nativeCalendar.fallbackView)) {
+      void archiveVoiceWindow({ app, turnId }, `google-${turnId}`, nativeCalendar.fallbackView, nativeCalendar.payload).catch(() => {});
+      return;
+    }
+    if (tool === 'calendar_delete_event' && value.status === 'completed') {
+      const deleteView: GeneratedView = {
+        version: 1,
+        title: 'Calendar updated',
+        renderer: 'status',
+        source: { id: 'now', status: 'complete', updatedAt: new Date().toISOString() },
+        data: { label: 'Calendar event deleted.', state: 'ok' },
+      };
+      if (isGeneratedView(deleteView)) {
+        void archiveVoiceWindow({ app, turnId }, `google-${turnId}`, deleteView, null).catch(() => {});
+      }
+    }
+  };
+  const disconnectedVoiceCalendar = surface === 'voice' && calendar && !app.workspaceCommands.isConnected(app.ownerObjectId);
+  if (!selected || (surface !== 'carplay' && !app.workspaceCommands.isConnected(app.ownerObjectId) && !disconnectedVoiceCalendar) || signal.aborted) {
+    return { finish: () => {} };
+  }
+  if (disconnectedVoiceCalendar) {
+    return {
+      finish(result: unknown, successful: boolean, nativeCalendar?: VoiceCalendarArchiveInput) {
+        if (!successful || signal.aborted) return;
+        try {
+          archiveVoiceCalendar(object(result), nativeCalendar);
+        } catch { /* Never change the tool outcome for a presentation failure. */ }
+      },
+    };
+  }
   const publish = (event: Parameters<typeof app.jarvisActivityHub.publish>[0]) => {
     try { app.jarvisActivityHub.publish(event); } catch { /* Presentation is best effort. */ }
   };
@@ -298,9 +427,14 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
     return true;
   });
   return {
-    finish(result: unknown, successful: boolean) {
+    finish(result: unknown, successful: boolean, nativeCalendar?: VoiceCalendarArchiveInput) {
       void started.then((show) => {
-        if (!show) return;
+        if (!show) {
+          if (surface === 'voice' && successful && !signal.aborted) {
+            try { archiveVoiceCalendar(object(result), nativeCalendar); } catch { /* Best effort. */ }
+          }
+          return;
+        }
         try {
           if (!successful || signal.aborted) return;
           let ownerTurns = turns.get(app.workspaceCommands);
@@ -312,10 +446,10 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
             state = { at: Date.now(), views: new Map() };
             ownerTurns.set(turnId, state);
           }
-          const showView = (viewId: string, view: GeneratedView) => {
+          const showView = (viewId: string, view: GeneratedView, archivePayload: VoiceCalendarArchiveInput['payload'] | null = null) => {
             if (!isGeneratedView(view)) return;
             if (surface === 'carplay') {
-              void archiveVoiceWindow({ app, turnId }, viewId, view).catch(() => {});
+              void archiveVoiceWindow({ app, turnId }, viewId, view, archivePayload).catch(() => {});
               return;
             }
             const cached = state.views.has(viewId) ? state : viewId === 'knowledge-graph'
@@ -343,17 +477,13 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
               void deliver({ commandId: randomUUID(), operation: 'navigate', page: 'factory', taskId });
             }
           } else if (google) {
-            const shown = googlePresentation(tool, value);
-            // An incomplete result is a partial source with the same static note as the in-view line.
-            const updatedAt = new Date().toISOString();
-            const incomplete = shown?.incomplete;
-            const source: GeneratedViewSource = incomplete === undefined
-              ? { id: 'now', status: 'complete', updatedAt }
-              : { id: 'now', status: 'partial', updatedAt, reason: incomplete };
-            if (shown && 'items' in shown) {
-              showView(`google-${turnId}`, { version: 1, title: shown.title, renderer: 'list', source, data: { items: shown.items } });
-            } else if (shown) {
-              showView(`google-${turnId}`, { version: 1, title: shown.title, renderer: 'status', source, data: shown.status });
+            const built = buildGoogleView(value);
+            if (built) {
+              const payload = calendar ? resolveVoiceCalendarPayload(value, built, nativeCalendar) : null;
+              showView(`google-${turnId}`, built.view, payload);
+              if (surface === 'voice') archiveVoiceCalendar(value, nativeCalendar, built);
+            } else if (calendar) {
+              archiveVoiceCalendar(value, nativeCalendar);
             }
           }
         } catch { /* Never change the tool outcome for a presentation failure. */ }

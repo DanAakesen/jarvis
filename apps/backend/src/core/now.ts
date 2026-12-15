@@ -58,7 +58,7 @@ export type NowFeedStatusKind = 'pull_request_ready' | 'deployment_failed' | 'ap
 
 export type NowFeedUpdate =
   | { type: 'refresh' }
-  | { type: 'settings_changed' }
+  | { type: 'settings_changed'; scope?: 'models' }
   | { type: 'status'; kind: NowFeedStatusKind }
   | { type: 'food_estimate_result'; sessionId: string; sourceMessageId: string; summary: string }
   | { type: 'food_estimate_pending'; sessionId: string; sourceMessageId: string; confirmation: BrowserConfirmation }
@@ -248,7 +248,11 @@ export function registerNowRoutes(app: FastifyInstance) {
     };
     unsubscribe = app.nowEventHub.subscribe((event) => {
       if (closed) return;
-      if (event.type === 'settings_changed') return;
+      if (event.type === 'settings_changed') {
+        if (event.scope !== 'models') return;
+        if (!writeSseEvent(response, { event: 'settings_changed', data: {} })) end();
+        return;
+      }
       const frame: NowSseEvent = event.type === 'board'
         ? { event: 'board', data: { projectId: event.projectId, version: event.version } }
         : { event: 'now', data: {} };

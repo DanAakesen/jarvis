@@ -2,12 +2,12 @@ import { modelCapabilities, reasoningEfforts } from '@jarvis/contracts';
 import type { ModelCapability, ModelCatalogue, ModelDeployment, ModelRole, ReasoningEffort } from '@jarvis/contracts';
 
 const armScope = 'https://management.azure.com/.default';
-const apiVersion = '2024-10-01';
+export const armApiVersion = '2025-06-01';
 const requestTimeoutMs = 10_000;
 const maxResponseBytes = 512 * 1024;
 const maxPages = 10;
 const maxDeployments = 1_000;
-const resourceIdPattern = /^\/subscriptions\/[a-f\d-]+\/resourceGroups\/[a-z\d._()-]+\/providers\/Microsoft\.CognitiveServices\/accounts\/[a-z\d-]+$/iu;
+export const accountResourceIdPattern = /^\/subscriptions\/([a-f\d-]+)\/resourceGroups\/[a-z\d._()-]+\/providers\/Microsoft\.CognitiveServices\/accounts\/[a-z\d-]+$/iu;
 const fallback: ModelDeployment[] = [
   {
     name: 'gpt-6.1-terra', model: 'gpt-6.1-terra', version: '2026-10-26', sku: 'GlobalStandard',
@@ -48,13 +48,13 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-async function readJson(response: Response): Promise<unknown> {
+export async function readBoundedJson(response: Response, maxBytes = maxResponseBytes): Promise<unknown> {
   const contentLength = Number(response.headers.get('content-length'));
-  if (Number.isFinite(contentLength) && contentLength > maxResponseBytes) {
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     await response.body?.cancel();
-    throw new Error('Foundry model catalogue response was too large');
+    throw new Error('Foundry ARM response was too large');
   }
-  if (!response.body) throw new Error('Foundry model catalogue response was empty');
+  if (!response.body) throw new Error('Foundry ARM response was empty');
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -63,7 +63,7 @@ async function readJson(response: Response): Promise<unknown> {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > maxResponseBytes) throw new Error('Foundry model catalogue response was too large');
+      if (size > maxBytes) throw new Error('Foundry ARM response was too large');
       chunks.push(value);
     }
   } catch (error) {
@@ -79,14 +79,14 @@ async function readJson(response: Response): Promise<unknown> {
     offset += chunk.byteLength;
   }
   try { return JSON.parse(new TextDecoder().decode(bytes)) as unknown; }
-  catch { throw new Error('Foundry model catalogue response was invalid'); }
+  catch { throw new Error('Foundry ARM response was invalid'); }
 }
 
 function enabled(value: unknown): boolean {
   return value === true || (typeof value === 'string' && value.toLowerCase() === 'true');
 }
 
-function inferCapabilities(model: string, raw: unknown): ModelCapability[] {
+export function inferCapabilities(model: string, raw: unknown): ModelCapability[] {
   const capabilities = new Set<ModelCapability>();
   const key = model.toLowerCase();
   if (/^gpt-[56](?:[.-]|$)/u.test(key)) {
@@ -132,7 +132,7 @@ function inferredEfforts(model: string, raw: unknown): ReasoningEffort[] {
   return ['none'];
 }
 
-function parseDeployment(value: unknown): ModelDeployment {
+function parseDeployment(value: unknown): ModelDeployment | null {
   if (!isObject(value)) throw new Error('Foundry deployment was incomplete');
   const properties = value.properties;
   const sku = value.sku;
@@ -152,6 +152,8 @@ function parseDeployment(value: unknown): ModelDeployment {
       typeof capacity !== 'number' || !Number.isSafeInteger(capacity) || capacity < 0) {
     throw new Error('Foundry deployment was incomplete');
   }
+  // Keep pending, failed, deleting or unknown-state deployments out of usable models and role options.
+  if (properties.provisioningState !== 'Succeeded') return null;
   const rawCapabilities = isObject(model.capabilities) ? model.capabilities : properties.capabilities;
   const reasoningRaw = isObject(rawCapabilities) ? rawCapabilities : properties.capabilities;
   const capabilities = inferCapabilities(modelName, rawCapabilities);
@@ -167,11 +169,17 @@ function parseDeployment(value: unknown): ModelDeployment {
   };
 }
 
-function isSafeNextLink(value: string): boolean {
+export function isSafeArmUrl(value: string, expectedPathPrefix: string): boolean {
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' && url.hostname === 'management.azure.com' &&
-      !url.username && !url.password && !url.hash;
+    if (url.protocol !== 'https:' || url.hostname !== 'management.azure.com' || url.port !== '' ||
+        url.username || url.password || url.hash) {
+      return false;
+    }
+    if (url.pathname.includes('..') || /%2e|%2f|%5c/iu.test(url.pathname)) return false;
+    const actual = url.pathname.toLowerCase();
+    const expected = expectedPathPrefix.toLowerCase().replace(/\/+$/u, '');
+    return actual === expected || actual.startsWith(`${expected}/`);
   } catch {
     return false;
   }
@@ -183,9 +191,10 @@ export function createArmModelCatalogueReader({
   fetcher = fetch,
   now = Date.now,
 }: ArmModelCatalogueOptions): ModelCatalogueReader {
-  if (!resourceIdPattern.test(resourceId)) throw new Error('Invalid Foundry account resource ID');
-  const url = new URL(`https://management.azure.com${resourceId}/deployments`);
-  url.searchParams.set('api-version', apiVersion);
+  if (!accountResourceIdPattern.test(resourceId)) throw new Error('Invalid Foundry account resource ID');
+  const deploymentsPath = `${resourceId}/deployments`;
+  const url = new URL(`https://management.azure.com${deploymentsPath}`);
+  url.searchParams.set('api-version', armApiVersion);
   let cached: ModelCatalogue | undefined;
   let cachedAt = 0;
   let inFlight: Promise<ModelCatalogue> | undefined;
@@ -207,14 +216,17 @@ export function createArmModelCatalogueReader({
         await response.body?.cancel().catch(() => undefined);
         throw new Error('Foundry model catalogue request failed');
       }
-      const body = await readJson(response);
+      const body = await readBoundedJson(response);
       if (!isObject(body) || !Array.isArray(body.value)) throw new Error('Foundry model catalogue response was incomplete');
-      deployments.push(...body.value.map(parseDeployment));
+      for (const entry of body.value) {
+        const parsed = parseDeployment(entry);
+        if (parsed) deployments.push(parsed);
+      }
       if (deployments.length > maxDeployments) throw new Error('Foundry model catalogue exceeded its limit');
       const nextLink = body.nextLink;
       if (nextLink === undefined || nextLink === null || nextLink === '') {
         next = undefined;
-      } else if (typeof nextLink === 'string' && isSafeNextLink(nextLink)) {
+      } else if (typeof nextLink === 'string' && isSafeArmUrl(nextLink, deploymentsPath)) {
         next = new URL(nextLink);
       } else {
         throw new Error('Foundry model catalogue pagination link was invalid');

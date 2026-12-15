@@ -2,9 +2,20 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
-  chatBlockInputSchema, chatBlockLimits, isChatBlock, type ChatBlock, type ChatBlockInput, type GeneratedView, type WorkspaceCommand,
+  chatBlockInputSchema,
+  chatBlockLimits,
+  isChatBlock,
+  isNativeResults,
+  nativeResultVersion,
+  type ChatBlock,
+  type ChatBlockInput,
+  type GeneratedView,
+  type NativeResult,
+  type NativeResultPayload,
+  type WorkspaceCommand,
 } from '@jarvis/contracts';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
+import { nativeResultTurn } from './native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 
 const pendingTtlMs = 15 * 60 * 1000;
@@ -112,11 +123,23 @@ export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
   if (backgroundTurnId) {
     // A background job can finish after the next turn. Keep its updates on one row tied to its source message.
     const sourceItemId = 'chat-window:' + createHash('sha256').update(backgroundTurnId + ':' + windowId).digest('hex');
-    const saved = await app.conversationStore?.saveChatWindow?.(app.ownerObjectId, backgroundTurnId, sourceItemId, block);
+    const payload = app.nativeResults?.syncDeliveredChatWindow(app.ownerObjectId, backgroundTurnId, windowId, view, block);
+    const nativeResult: NativeResult | undefined = payload
+      ? { version: nativeResultVersion, blockId: block.id, ...payload }
+      : undefined;
+    const saved = nativeResult
+      ? await app.conversationStore?.saveChatWindow?.(app.ownerObjectId, backgroundTurnId, sourceItemId, block, nativeResult)
+      : await app.conversationStore?.saveChatWindow?.(app.ownerObjectId, backgroundTurnId, sourceItemId, block);
     if (!saved) throw new ToolFailure('The background window was not saved to Chat.');
     app.nowEventHub.publish({ type: 'refresh' });
-  } else if (!app.chatBlocks.add(sessionId, block)) {
-    throw new ToolRefusal('The window could not be attached to this reply.');
+  } else {
+    if (!app.chatBlocks.add(sessionId, block)) {
+      throw new ToolRefusal('The window could not be attached to this reply.');
+    }
+    const nativeTurn = nativeResultTurn.getStore();
+    if (nativeTurn) {
+      app.nativeResults?.syncDeliveredChatWindow(nativeTurn.ownerId, nativeTurn.turnId, windowId, view, block);
+    }
   }
   // Browsers show generated content in the workspace; native Chat renders the saved inline block.
   try {
@@ -135,14 +158,30 @@ export class VoiceWindowArchiveFailure extends ToolFailure {
 }
 
 export async function archiveVoiceWindow(
-  { app, turnId }: { app: FastifyInstance; turnId: string }, viewId: string, view: GeneratedView,
+  { app, turnId }: { app: FastifyInstance; turnId: string },
+  viewId: string,
+  view: GeneratedView,
+  explicitPayload?: NativeResultPayload | null,
 ): Promise<void> {
   const title = view.title.trim().slice(0, 200) || 'Voice window';
   const sourceItemId = 'voice-window:' + createHash('sha256').update(viewId).digest('hex');
-  const saved = await app.conversationStore?.saveVoiceWindow?.(app.ownerObjectId, turnId, sourceItemId, {
+  const block: ChatBlock = {
     version: 1, type: 'voice-window', id: randomUUID(), title, summary: title,
     source: { label: 'Voice', issuedAt: new Date().toISOString() }, data: savedWindowData(viewId, view),
-  });
+  };
+  if (explicitPayload === null) {
+    app.nativeResults?.clearWindow(app.ownerObjectId, turnId, viewId);
+  }
+  const payload = explicitPayload === null
+    ? undefined
+    : (explicitPayload ?? app.nativeResults?.resolveVoiceWindow(app.ownerObjectId, turnId, viewId, view, block));
+  const candidateResult: NativeResult | undefined = payload
+    ? { version: nativeResultVersion, blockId: block.id, ...payload }
+    : undefined;
+  const nativeResult = candidateResult && isNativeResults([candidateResult], [block]) ? candidateResult : undefined;
+  const saved = nativeResult
+    ? await app.conversationStore?.saveVoiceWindow?.(app.ownerObjectId, turnId, sourceItemId, block, nativeResult)
+    : await app.conversationStore?.saveVoiceWindow?.(app.ownerObjectId, turnId, sourceItemId, block);
   if (!saved) throw new ToolFailure('Saving the visual in Chat could not be confirmed.', { outcomeUnknown: true });
   app.nowEventHub.publish({ type: 'refresh' });
 }

@@ -1549,9 +1549,14 @@ try {
           return token.token;
         },
       }),
-      confirm: (actionKind, summary, action, signal) =>
-        ownerInteractions.runRequested(actionKind, summary, action, signal),
-      onChanged: () => nowEventHub.publish({ type: 'refresh' }),
+      confirm: async (actionKind, summary, action, signal) => {
+        await ownerInteractions.requestConfirmation(actionKind, summary, signal);
+        return action();
+      },
+      onChanged: () => {
+        nowEventHub.publish({ type: 'refresh' });
+        nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
+      },
     })
     : undefined;
   let activeEmbeddingReindex: { readonly controller: AbortController; readonly pending: Promise<void> } | undefined;

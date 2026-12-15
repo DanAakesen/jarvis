@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { isMirrorAttendee, mirrorEmailList, type MirrorEmails } from '../../google/calendar-mirror.js';
+import { attachVerifiedCalendarIdentity, readVerifiedCalendarIdentity } from '../../core/native-results.js';
 import { ToolFailure } from '../../core/tool-registry.js';
 import { GoogleApiError, type GoogleApiClient } from '../../google/api-client.js';
 import { copenhagenDateStart } from '../time.js';
@@ -72,6 +73,26 @@ function token(page: Row) {
   return next;
 }
 
+function googleReadOnly(accessRole: unknown): boolean | undefined {
+  if (accessRole === 'owner' || accessRole === 'writer') return false;
+  if (
+    accessRole === 'reader' ||
+    accessRole === 'freeBusyReader' ||
+    accessRole === 'none' ||
+    accessRole === 'writerWithoutPrivateAccess'
+  ) {
+    return true;
+  }
+  return undefined;
+}
+
+function withGoogleIdentity(event: Row, calendarId: string, readOnly: boolean | undefined): Row {
+  if (readOnly === undefined || typeof event.id !== 'string' || !event.id) return event;
+  const tagged: Row = { ...event };
+  attachVerifiedCalendarIdentity(tagged, { calendarId, eventId: event.id, readOnly });
+  return tagged;
+}
+
 // A calendar manager need not be its data owner. Use provider identities, never labels, colours or selection.
 // Only native consumer calendars qualify. In particular, imported ICS feeds can have an owner role too.
 async function googleCalendars(get: Get, work: readonly string[]) {
@@ -79,6 +100,7 @@ async function googleCalendars(get: Get, work: readonly string[]) {
     fields: 'nextPageToken,items(id,primary,accessRole,dataOwner,deleted)' });
   let primary: string | undefined;
   const owners = new Map<string, string>();
+  const roles = new Map<string, string>();
   const canonical = (address: string) => address.toLowerCase().replace(/@googlemail\.com$/u, '@gmail.com')
     .replace(/\+[^@]*@/u, '@').replace(/\.(?=[^@]*@)/gu, '');
   const consumer = (id: unknown) => typeof id === 'string' && /^[a-z0-9._+-]+@(?:gmail|googlemail)\.com$/iu.test(id) &&
@@ -97,19 +119,27 @@ async function googleCalendars(get: Get, work: readonly string[]) {
       if (!row || typeof row.id !== 'string' || !row.id) throw new Error('Invalid calendar');
       if (row.deleted || !['owner', 'writer', 'reader', 'writerWithoutPrivateAccess'].includes(String(row.accessRole))) continue;
       if (row.primary === true) {
-        if (row.accessRole === 'owner' && consumer(row.id)) primary = canonical(row.id);
+        if (row.accessRole === 'owner' && consumer(row.id)) {
+          primary = canonical(row.id);
+          roles.set('primary', String(row.accessRole));
+        }
       } else if (/^[a-z0-9_-]+@group\.calendar\.google\.com$/iu.test(row.id) && typeof row.dataOwner === 'string' && consumer(row.dataOwner)) {
         owners.set(row.id, canonical(row.dataOwner));
+        roles.set(row.id, String(row.accessRole));
       }
     }
     const next = token(result);
-    if (!next) return primary ? [...owners].filter(([, owner]) => owner === primary).map(([id]) => id) : undefined;
+    if (!next) {
+      return primary
+        ? { secondary: [...owners].filter(([, owner]) => owner === primary).map(([id]) => id), roles }
+        : undefined;
+    }
     params.set('pageToken', next);
   }
   throw new Error('Incomplete calendar discovery');
 }
 
-function googleCollection(get: Get, id: string): PersonalCalendar {
+function googleCollection(get: Get, id: string, knownAccessRole?: string): PersonalCalendar {
   const path = '/calendars/' + encodeURIComponent(id) + '/events';
   return {
     key: id === 'primary' ? id : 'google:' + id,
@@ -123,7 +153,10 @@ function googleCollection(get: Get, id: string): PersonalCalendar {
       return page.items.length > 0;
     },
     async exact(eventId) {
-      try { return await get(path + '/' + encodeURIComponent(eventId)); }
+      try {
+        const event = await get(path + '/' + encodeURIComponent(eventId));
+        return withGoogleIdentity(event, id, googleReadOnly(knownAccessRole));
+      }
       catch (error) {
         if (error instanceof GoogleApiError && error.kind === 'not-found') return undefined;
         throw error;
@@ -136,7 +169,11 @@ function googleCollection(get: Get, id: string): PersonalCalendar {
       do {
         const page = await get(calendarViewPath(from, to, 100, query, cursor, id, true));
         if (!Array.isArray(page.items) || page.items.length > 100) throw new Error('Invalid calendar page');
-        events.push(...page.items);
+        const readOnly = googleReadOnly(page.accessRole ?? knownAccessRole);
+        for (const raw of page.items) {
+          const row = record(raw);
+          events.push(row ? withGoogleIdentity(row, id, readOnly) : raw as Row);
+        }
         cursor = token(page);
         if (!cursor) return { events, incomplete: false, truncated: false };
         if (seen.has(cursor)) break;
@@ -202,13 +239,15 @@ export async function discoverCalendars(google: GoogleApiClient, signal: AbortSi
       if (scope) scope.current = entry;
     }
     const enabled = (google.calendarProviders ?? []).filter(provider => !pinned || provider.pollChanges !== false);
-    const [secondary, ...providers] = await Promise.all([
+    const [discovered, ...providers] = await Promise.all([
       entry.secondary, ...enabled.map(provider => discoverProvider(entry, provider, signal, work)),
     ] as const).catch(error => {
       if (scope?.current === entry) delete scope.current;
       throw error;
     });
-    const calendars = ['primary', ...(secondary ?? [])].map(id => googleCollection(get, id));
+    const calendars = ['primary', ...(discovered?.secondary ?? [])].map(
+      id => googleCollection(get, id, discovered?.roles.get(id)),
+    );
     const optional = new Set<PersonalCalendar>();
     for (const provider of providers) {
       if (!provider) continue;
@@ -236,8 +275,11 @@ export function calendarRef(key: string, id: string) {
 
 function qualify(key: string, event: Row): Row {
   if (typeof event.id !== 'string' || !event.id) throw new Error('Invalid calendar event');
-  return { ...event, id: calendarRef(key, event.id),
+  const qualified: Row = { ...event, id: calendarRef(key, event.id),
     ...(typeof event.recurringEventId === 'string' ? { recurringEventId: calendarRef(key, event.recurringEventId) } : {}) };
+  const identity = readVerifiedCalendarIdentity(event);
+  if (identity) attachVerifiedCalendarIdentity(qualified, identity);
+  return qualified;
 }
 
 export async function personalEvent(google: GoogleApiClient, { calendars, optional }: Selection, ref: string) {
