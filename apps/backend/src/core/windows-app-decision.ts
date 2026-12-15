@@ -1383,38 +1383,93 @@ export interface ReflexDecisionRequestShape {
   readonly questions: Readonly<Record<string, unknown>>;
 }
 
+export const BASE_TARGET_PARTITION_KEY_PATTERN = /^target_(?:windows|controls|app|tools)(?:_[1-9]\d*)?$/u;
+export const BASE_TARGET_GROUP_KEY_PATTERN = /^group_(windows|controls|app|tools)$/u;
+
+export function isBaseTargetPartitionQuestionKey(questionKey: string): boolean {
+  return BASE_TARGET_PARTITION_KEY_PATTERN.test(questionKey);
+}
+
+export function isBaseTargetQuestionKey(questionKey: string): boolean {
+  return questionKey === 'target' || BASE_TARGET_PARTITION_KEY_PATTERN.test(questionKey);
+}
+
 const baseWorkspaceV2OperationPattern = /"operation"\s*:\s*"(?:control|show-data)"/u;
+const baseWorkspaceV1ScreenControlDescPattern =
+  /^(?:open|select|resume)\s+"[\s\S]*"\s+on the\s+[^\n:]+\s+screen:\s+(?:visible|recent)\s+item\s+\d+\s+of\s+the\s+\d+\s+(?:visible|recent)\s+items\s+that\s+can\s+be\s+(?:opened|selected|resumed)\b/u;
+
+export function isBaseV1ControlOrShowDataChoice(choiceKey: string, description: unknown): boolean {
+  if (choiceKey.startsWith('workspace_control_')) return true;
+  return (
+    choiceKey.startsWith('workspace_') &&
+    typeof description === 'string' &&
+    (baseWorkspaceV2OperationPattern.test(description) || baseWorkspaceV1ScreenControlDescPattern.test(description))
+  );
+}
+
 const basePartitionSentinelKeys = new Set<string>([
+  'main_agent',
   'none',
   'windows_command_missing',
   'windows_command_ambiguous',
   'windows_command_unsupported',
 ]);
-const basePartitionGroupKeyPattern = /^group_([a-z0-9_]+)$/u;
-const basePartitionGroupListPattern = /\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu;
+const baseWindowsTerminalKeys = [
+  'windows_command_missing',
+  'windows_command_ambiguous',
+  'windows_command_unsupported',
+] as const;
+const basePartitionGroupListPattern =
+  /\((?:group_(?:windows|controls|app|tools)(?:,\s*(?:or\s+)?|\s+or\s+))*group_(?:windows|controls|app|tools)\)/gu;
+const basePartitionWindowsCategoryClausePattern =
+  /choose the matching Windows category\s*\((?:group_(?:windows|controls|app|tools)(?:,\s*(?:or\s+)?|\s+or\s+))*group_(?:windows|controls|app|tools)\),\s*or if it cannot match cleanly\s*/gu;
 export const WINDOWS_APP_V2_ACTION_ENUM_TEXT = windowsControlActionsV2.join(', ');
 export const WINDOWS_APP_V2_TOPICS_ENUM_TEXT = windowsShowDataTopics.join(', ');
 
-const baseTargetV2Addendum =
-  ` Screen-control actions (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}) and guided data/note views or factual questions (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}) advertised in \`windows_app\` are outside this window, panel, navigation, and internal-browser target list; choose \`main_agent\` here for them instead of \`windows_command_missing\`, \`windows_command_ambiguous\`, or \`windows_command_unsupported\`.`;
-const baseTargetV2NoneAddendum =
-  ` Screen-control actions (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}) and guided data/note views or factual questions (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}) advertised in \`windows_app\` are outside this window, panel, navigation, and internal-browser target list; choose \`none\` here for them instead of \`windows_command_missing\`, \`windows_command_ambiguous\`, or \`windows_command_unsupported\`.`;
-const baseWindowsTerminalScopeAddenda: Readonly<Record<string, string>> = Object.freeze({
-  windows_command_missing:
-    ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `main_agent` instead).',
-  windows_command_ambiguous:
-    ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `main_agent` instead).',
-  windows_command_unsupported:
-    ' Applies only to unsupported window, panel, navigation, and internal-browser commands; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `main_agent` instead).',
-});
-const baseWindowsTerminalNoneScopeAddenda: Readonly<Record<string, string>> = Object.freeze({
-  windows_command_missing:
-    ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `none` instead).',
-  windows_command_ambiguous:
-    ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `none` instead).',
-  windows_command_unsupported:
-    ' Applies only to unsupported window, panel, navigation, and internal-browser commands; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `none` instead).',
-});
+function formatBacktickChoiceKeyList(keys: readonly string[]): string {
+  const quoted = keys.map((key) => `\`${key}\``);
+  if (quoted.length === 0) return '';
+  if (quoted.length === 1) return quoted[0]!;
+  if (quoted.length === 2) return `${quoted[0]} or ${quoted[1]}`;
+  return `${quoted.slice(0, -1).join(', ')}, or ${quoted[quoted.length - 1]}`;
+}
+
+function buildBaseTargetV2Addendum(
+  fallbackKey: 'main_agent' | 'none' | null,
+  presentTerminalKeys: readonly string[],
+): string {
+  const prefix =
+    ` Screen-control actions (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}) and guided data/note views or factual questions (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}) advertised in \`windows_app\` are outside this window, panel, navigation, and internal-browser target list`;
+  if (fallbackKey !== null && presentTerminalKeys.length > 0) {
+    return `${prefix}; choose \`${fallbackKey}\` here for them instead of ${formatBacktickChoiceKeyList(presentTerminalKeys)}.`;
+  }
+  if (fallbackKey !== null) {
+    return `${prefix}; choose \`${fallbackKey}\` here for them.`;
+  }
+  if (presentTerminalKeys.length > 0) {
+    return `${prefix}; do not pick ${formatBacktickChoiceKeyList(presentTerminalKeys)} for them.`;
+  }
+  return `${prefix}.`;
+}
+
+function buildBaseTerminalScopeAddendum(
+  choiceKey: string,
+  fallbackKey: 'main_agent' | 'none' | null,
+): string | undefined {
+  if (
+    choiceKey !== 'windows_command_missing' &&
+    choiceKey !== 'windows_command_ambiguous' &&
+    choiceKey !== 'windows_command_unsupported'
+  ) {
+    return undefined;
+  }
+  const scopePrefix =
+    choiceKey === 'windows_command_unsupported'
+      ? ' Applies only to unsupported window, panel, navigation, and internal-browser commands'
+      : ' Applies only to remaining window, panel, navigation, and internal-browser commands in this list';
+  const fallbackClause = fallbackKey !== null ? ` (choose \`${fallbackKey}\` instead)` : '';
+  return `${scopePrefix}; do not pick this for screen controls or guided data/note requests advertised in \`windows_app\`${fallbackClause}.`;
+}
 export const WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS =
   `Looking at state.text, state.windows_app, state.windows_surface, and state.windows_tab_shared, is Dan's whole message only a single unconditional, immediate, non-negated Jarvis Windows app command, internal browser command, or eligible safe PC media or pause-task utility command — including navigating Jarvis, controlling a workspace window, panel, layout, or Windows app screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}), showing or answering a standalone factual app data view/question covered by \`windows_app\` (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}), opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task (including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen) — with nothing else requested? Answer 1 if the entire message is only that single unconditional, immediate, non-negated command or factual app data view/question, OR that single \`windows_app\` command/view paired only with explicitly requested separate analysis, advice, or recommendations on its result. Answer 0 if the message negates the action (for example telling Jarvis not to save or change), makes it conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question or read/list/describe request outside Jarvis's \`windows_app\` data views, or asks for external work (email, reminders, calendar writes or general calendar reasoning outside \`windows_app\` views, memory, web search, Chrome or another external browser, or another installed PC app), even if analysis or advice is also requested.`;
 
@@ -1459,44 +1514,63 @@ function formatChoiceKeyList(keys: readonly string[]): string {
   return `${keys.slice(0, -1).join(', ')}, or ${keys[keys.length - 1]}`;
 }
 
-function hasSurvivingPartitionQuestion(
+export function hasSurvivingBaseTargetPartition(
   questions: Readonly<Record<string, unknown>>,
   domain: string,
 ): boolean {
   const exactKey = `target_${domain}`;
   const numberedPrefix = `${exactKey}_`;
   for (const [key, value] of Object.entries(questions)) {
+    if (!isBaseTargetPartitionQuestionKey(key)) continue;
     if (!isPlainRecord(value) || value.type !== 'choice' || !isPlainRecord(value.criteria)) {
       continue;
     }
     if (key === exactKey) return true;
-    if (key.startsWith(numberedPrefix) && /^\d+$/u.test(key.slice(numberedPrefix.length))) {
+    if (key.startsWith(numberedPrefix) && /^[1-9]\d*$/u.test(key.slice(numberedPrefix.length))) {
       return true;
     }
   }
   return false;
 }
 
-const baseNonTargetChoiceQuestionKeys = new Set<string>([
-  'intent',
-  'spoken_domain_start',
-  'spoken_domain_end',
-  'spoken_domain_separator',
-  'contradicted_action',
-]);
-
-function rewritePrunedGroupInstructions(
+export function rewritePrunedBaseGroupInstructions(
   instructions: string,
   survivingGroups: readonly string[],
+  presentTerminalKeys?: readonly string[],
 ): string {
-  const listedGroups = instructions.includes('choose group_tools')
+  let updated = instructions;
+  const listedGroups = updated.includes('choose group_tools')
     ? survivingGroups.filter((group) => group !== 'group_tools')
     : survivingGroups;
   if (listedGroups.length === 0) {
-    return instructions.replace(/\s*\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu, '');
+    updated = updated.replace(
+      basePartitionWindowsCategoryClausePattern,
+      'no Windows category remains here; if it cannot match cleanly ',
+    );
+    updated = updated.replace(
+      /\s*\((?:group_(?:windows|controls|app|tools)(?:,\s*(?:or\s+)?|\s+or\s+))*group_(?:windows|controls|app|tools)\)/gu,
+      '',
+    );
+  } else {
+    updated = updated.replace(basePartitionGroupListPattern, `(${formatChoiceKeyList(listedGroups)})`);
   }
-  const replacement = `(${formatChoiceKeyList(listedGroups)})`;
-  return instructions.replace(basePartitionGroupListPattern, replacement);
+  if (survivingGroups.length === 0) {
+    updated = updated
+      .replace('Choose one exact route category for Dan\'s request.', 'Choose one exact route for Dan\'s request.')
+      .replace(' one safe action category (group_*).', ' one listed action.');
+  }
+  if (presentTerminalKeys !== undefined) {
+    const terminalListPattern = /\b(?:windows_command_(?:missing|ambiguous|unsupported)(?:,\s*(?:or\s+)?|\s+or\s+))+windows_command_(?:missing|ambiguous|unsupported)\b/gu;
+    if (presentTerminalKeys.length > 0) {
+      updated = updated.replace(terminalListPattern, formatChoiceKeyList(presentTerminalKeys));
+    } else {
+      updated = updated
+        .replace(/,\s*or if it cannot match cleanly choose [^.]+\./gu, '.')
+        .replace(/;\s*if it cannot match cleanly choose [^.]+\./gu, '.')
+        .replace(terminalListPattern, '');
+    }
+  }
+  return updated;
 }
 
 function alignBaseQuestionsForV2(
@@ -1506,32 +1580,28 @@ function alignBaseQuestionsForV2(
   const nextQuestions: Record<string, unknown> = { ...baseQuestions };
 
   for (const [questionKey, baseQuestion] of Object.entries(baseQuestions)) {
-    if (baseNonTargetChoiceQuestionKeys.has(questionKey)) continue;
+    if (!isBaseTargetQuestionKey(questionKey)) continue;
     if (!isPlainRecord(baseQuestion) || baseQuestion.type !== 'choice' || !isPlainRecord(baseQuestion.criteria)) {
       continue;
     }
-    const usesNoneSentinel =
-      Object.hasOwn(baseQuestion.criteria, 'none') && !Object.hasOwn(baseQuestion.criteria, 'main_agent');
-    const terminalAddenda = usesNoneSentinel
-      ? baseWindowsTerminalNoneScopeAddenda
-      : baseWindowsTerminalScopeAddenda;
-    const targetAddendum = usesNoneSentinel ? baseTargetV2NoneAddendum : baseTargetV2Addendum;
+    const isPartition = isBaseTargetPartitionQuestionKey(questionKey);
+    const fallbackKey: 'main_agent' | 'none' | null = Object.hasOwn(baseQuestion.criteria, 'main_agent')
+      ? 'main_agent'
+      : Object.hasOwn(baseQuestion.criteria, 'none')
+        ? 'none'
+        : null;
 
     const filteredCriteria: Record<string, unknown> = {};
     let criteriaChanged = false;
     let strippedV2ControlOrData = false;
     let hasWindowsTerminalChoice = false;
     for (const [choiceKey, description] of Object.entries(baseQuestion.criteria)) {
-      if (
-        choiceKey.startsWith('workspace_') &&
-        typeof description === 'string' &&
-        baseWorkspaceV2OperationPattern.test(description)
-      ) {
+      if (isBaseV1ControlOrShowDataChoice(choiceKey, description)) {
         criteriaChanged = true;
         strippedV2ControlOrData = true;
         continue;
       }
-      const terminalAddendum = terminalAddenda[choiceKey];
+      const terminalAddendum = buildBaseTerminalScopeAddendum(choiceKey, fallbackKey);
       if (terminalAddendum && typeof description === 'string') {
         hasWindowsTerminalChoice = true;
         if (!description.includes(terminalAddendum)) {
@@ -1545,10 +1615,11 @@ function alignBaseQuestionsForV2(
 
     const remainingKeys = Object.keys(filteredCriteria);
     const remainingCount = remainingKeys.length;
-    const concreteRemainingCount = remainingKeys.filter((key) => !basePartitionSentinelKeys.has(key)).length;
-    if (questionKey !== 'target' && strippedV2ControlOrData && concreteRemainingCount === 0) {
-      // Omit a partitioned/factored base Choice question that only held v1 control/show-data entries
-      // (plus any partition sentinels such as `none` and `windows_command_*`) now owned by v2.
+    const concreteRemainingCount = remainingKeys.filter(
+      (key) => !basePartitionSentinelKeys.has(key) && !BASE_TARGET_GROUP_KEY_PATTERN.test(key),
+    ).length;
+    if (isPartition && concreteRemainingCount === 0) {
+      // Omit any empty or sentinel-only base target partition (including partitions emptied by v2 dedup).
       delete nextQuestions[questionKey];
       changed = true;
       continue;
@@ -1560,6 +1631,8 @@ function alignBaseQuestionsForV2(
       );
     }
 
+    const presentTerminalKeys = baseWindowsTerminalKeys.filter((key) => Object.hasOwn(filteredCriteria, key));
+    const targetAddendum = buildBaseTargetV2Addendum(fallbackKey, presentTerminalKeys);
     const shouldScopeInstructions =
       questionKey === 'target' || strippedV2ControlOrData || hasWindowsTerminalChoice;
     const existingInstructions = typeof baseQuestion.instructions === 'string' ? baseQuestion.instructions : '';
@@ -1577,18 +1650,18 @@ function alignBaseQuestionsForV2(
     }
   }
 
-  // Prune any phantom `group_<domain>` choice from `questions.target` whose partition questions
-  // were all emptied and removed by v2 deduplication (e.g. `group_controls` after stripping v1 controls).
+  // Prune any dangling `group_<domain>` choice from `questions.target` whose partition questions
+  // are absent or were all emptied and removed by v2 deduplication (e.g. `group_controls`).
   const targetQuestion = nextQuestions.target;
   if (isPlainRecord(targetQuestion) && targetQuestion.type === 'choice' && isPlainRecord(targetQuestion.criteria)) {
     const survivingGroups: string[] = [];
     const prunedGroups: string[] = [];
     const nextTargetCriteria: Record<string, unknown> = {};
     for (const [choiceKey, description] of Object.entries(targetQuestion.criteria)) {
-      const groupMatch = basePartitionGroupKeyPattern.exec(choiceKey);
+      const groupMatch = BASE_TARGET_GROUP_KEY_PATTERN.exec(choiceKey);
       if (groupMatch) {
         const domain = groupMatch[1]!;
-        if (hasSurvivingPartitionQuestion(nextQuestions, domain)) {
+        if (hasSurvivingBaseTargetPartition(nextQuestions, domain)) {
           survivingGroups.push(choiceKey);
           nextTargetCriteria[choiceKey] = description;
         } else {
@@ -1599,8 +1672,9 @@ function alignBaseQuestionsForV2(
       nextTargetCriteria[choiceKey] = description;
     }
     if (prunedGroups.length > 0) {
+      const targetPresentTerminals = baseWindowsTerminalKeys.filter((key) => Object.hasOwn(nextTargetCriteria, key));
       const targetInstructions = typeof targetQuestion.instructions === 'string'
-        ? rewritePrunedGroupInstructions(targetQuestion.instructions, survivingGroups)
+        ? rewritePrunedBaseGroupInstructions(targetQuestion.instructions, survivingGroups, targetPresentTerminals)
         : undefined;
       nextQuestions.target = {
         ...targetQuestion,

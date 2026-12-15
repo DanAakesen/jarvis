@@ -1150,6 +1150,7 @@ export function createJevReflexClassifier(
           expectCompleteCommand = Object.hasOwn(activeRequest.questions, 'complete_command');
         } else if (v2Prepared.status === 'degraded') {
           activeRequest = v2Prepared.request;
+          const chosenDegradedLayout = rebuiltV2Layout ?? v2InitialLayout;
           const degradedTargetCriteria = record(record(activeRequest.questions.target)?.criteria);
           activeChoices = degradedTargetCriteria
             ? Object.assign(
@@ -1161,7 +1162,7 @@ export function createJevReflexClassifier(
               ),
             )
             : Object.create(null) as Record<string, string>;
-          activePartitions = v2InitialLayout.partitions.flatMap((partition) => {
+          activePartitions = chosenDegradedLayout.partitions.flatMap((partition) => {
             const partCriteria = record(record(activeRequest.questions[partition.key])?.criteria);
             if (!partCriteria) return [];
             return [{
@@ -1179,7 +1180,7 @@ export function createJevReflexClassifier(
           activeDomainByGroupChoice = Object.assign(
             Object.create(null) as Record<string, DecisionTargetDomain>,
             Object.fromEntries(
-              Object.entries(v2InitialLayout.domainByGroupChoice).filter(([groupKey]) =>
+              Object.entries(chosenDegradedLayout.domainByGroupChoice).filter(([groupKey]) =>
                 Object.hasOwn(activeChoices, groupKey)),
             ),
           );

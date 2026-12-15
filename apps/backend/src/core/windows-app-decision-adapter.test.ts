@@ -6594,7 +6594,7 @@ describe('windows-app-decision-adapter', () => {
       const windowCriteria: Record<string, string> = { none: 'No window action.' };
       const controlCriteria: Record<string, string> = {};
       const otherCriteria: Record<string, string> = {
-        main_agent: 'Ordinary conversation or non-command request.',
+        none: 'No app action.',
         windows_command_missing: 'Missing window or browser destination.',
         windows_command_ambiguous: 'Ambiguous window or browser command.',
         windows_command_unsupported: 'Unsupported window or browser command.',
@@ -6618,10 +6618,15 @@ describe('windows-app-decision-adapter', () => {
         questions: {
           addressed: { type: 'noul', instructions: 'Is the message addressed to Jarvis?' },
           intent: { type: 'choice', criteria: { action: 'Action', question: 'Question', other: 'Other' } },
-          target_group: {
+          target: {
             type: 'choice',
-            instructions: 'Pick the base target group.',
-            criteria: { windows: 'Window management', other: 'Navigation, panel, browser, or tools', main_agent: 'Other' },
+            instructions: 'Choose one exact route category for Dan\'s request. For a Jarvis Windows app or internal browser command, choose the matching Windows category (group_windows, group_controls, or group_app), or if it cannot match cleanly choose windows_command_missing, windows_command_ambiguous, or windows_command_unsupported instead of main_agent.',
+            criteria: {
+              main_agent: 'Other',
+              group_windows: 'Window management',
+              group_controls: 'Screen controls',
+              group_app: 'Navigation, panel, browser, or tools',
+            },
           },
           target_windows: {
             type: 'choice',
@@ -6631,9 +6636,9 @@ describe('windows-app-decision-adapter', () => {
           target_controls: {
             type: 'choice',
             instructions: 'Pick a v1 screen control action.',
-            criteria: controlCriteria,
+            criteria: { none: 'None', ...controlCriteria },
           },
-          target_other: {
+          target_app: {
             type: 'choice',
             instructions: 'Pick navigation, panel, browser, tool, or terminal status.',
             criteria: otherCriteria,
@@ -6658,15 +6663,21 @@ describe('windows-app-decision-adapter', () => {
       expect(preparedFactored.metrics.deduplicatedV1ControlTargets).toBe(150);
       expect(preparedFactored.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
       expect(preparedFactored.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
-      // Emptied v1-only factored `target_controls` is omitted cleanly; every window & other target is preserved.
+      // Emptied v1-only `#2553` `target_controls` is omitted cleanly; every window & app target is preserved.
       expect(Object.hasOwn(preparedFactored.request.questions, 'target_controls')).toBe(false);
+      const routerCriteria = (preparedFactored.request.questions.target as { criteria: Record<string, string> }).criteria;
+      expect(Object.hasOwn(routerCriteria, 'group_controls')).toBe(false);
+      expect(Object.hasOwn(routerCriteria, 'group_windows')).toBe(true);
+      expect(Object.hasOwn(routerCriteria, 'group_app')).toBe(true);
       const keptWindows = preparedFactored.request.questions.target_windows as { instructions: string; criteria: Record<string, string> };
-      const keptOther = preparedFactored.request.questions.target_other as { instructions: string; criteria: Record<string, string> };
+      const keptApp = preparedFactored.request.questions.target_app as { instructions: string; criteria: Record<string, string> };
       expect(Object.keys(keptWindows.criteria)).toEqual(Object.keys(windowCriteria));
       expect(keptWindows.instructions).toBe('Pick a window management action.');
-      expect(Object.keys(keptOther.criteria)).toEqual(Object.keys(otherCriteria));
-      expect(keptOther.criteria.windows_command_missing).toContain('windows_app');
-      expect(keptOther.instructions).toContain('windows_app');
+      expect(Object.keys(keptApp.criteria)).toEqual(Object.keys(otherCriteria));
+      expect(keptApp.criteria.windows_command_missing).toContain('windows_app');
+      expect(keptApp.instructions).toContain('windows_app');
+      expect(keptApp.instructions).toContain('choose `none` here');
+      expect(keptApp.instructions).not.toContain('main_agent');
       expect(preparedFactored.deduplicatedBaseTargets?.map((t) => t.choice)).toEqual(expectedNonControlBaseChoices);
     });
 
@@ -11097,12 +11108,12 @@ describe('windows-app-decision-adapter', () => {
             criteria: {
               main_agent: 'Main agent',
               group_controls: 'Screen controls on the active Windows page',
-              group_navigation: 'Switch Windows pages or focus windows',
+              group_app: 'Switch Windows pages or focus windows',
             },
           },
-          target_controls: { type: 'choice', question: 'Control part 1?', criteria: part1Criteria },
-          target_controls_2: { type: 'choice', question: 'Control part 2?', criteria: part2Criteria },
-          target_navigation: { type: 'choice', question: 'Navigation?', criteria: navCriteria },
+          target_controls_1: { type: 'choice', question: 'Control part 1?', criteria: { none: 'None', ...part1Criteria } },
+          target_controls_2: { type: 'choice', question: 'Control part 2?', criteria: { none: 'None', ...part2Criteria } },
+          target_app: { type: 'choice', question: 'Navigation?', criteria: { none: 'None', ...navCriteria } },
         },
       };
 
@@ -11117,12 +11128,12 @@ describe('windows-app-decision-adapter', () => {
         expect(prepared.status, `withMetadata=${String(withMetadata)}`).toBe('eligible');
         if (prepared.status !== 'eligible') return;
         const qs = prepared.request.questions;
-        expect(Object.hasOwn(qs, 'target_controls'), `no target_controls (${String(withMetadata)})`).toBe(false);
+        expect(Object.hasOwn(qs, 'target_controls_1'), `no target_controls_1 (${String(withMetadata)})`).toBe(false);
         expect(Object.hasOwn(qs, 'target_controls_2'), `no target_controls_2 (${String(withMetadata)})`).toBe(false);
         const topCriteria = (qs.target as { criteria: Record<string, string> }).criteria;
         expect(Object.hasOwn(topCriteria, 'group_controls'), `no orphan group_controls (${String(withMetadata)})`).toBe(false);
-        expect(Object.hasOwn(topCriteria, 'group_navigation'), `preserves group_navigation (${String(withMetadata)})`).toBe(true);
-        const navOutCriteria = (qs.target_navigation as { criteria: Record<string, string> }).criteria;
+        expect(Object.hasOwn(topCriteria, 'group_app'), `preserves group_app (${String(withMetadata)})`).toBe(true);
+        const navOutCriteria = (qs.target_app as { criteria: Record<string, string> }).criteria;
         for (const navKey of navKeys) {
           expect(Object.hasOwn(navOutCriteria, navKey), `preserves ${navKey} (${String(withMetadata)})`).toBe(true);
         }
@@ -14032,6 +14043,774 @@ describe('windows-app-decision-adapter', () => {
       }
       expect(noAuditEligible.sentCommands).toHaveLength(0);
       expect(noAuditDegraded.sentCommands).toHaveLength(0);
+    });
+  });
+
+  describe('19ea5223e independent review findings (strict #2553 target router/partition scoping, sentinels, pruning & real Chat/Voice)', () => {
+    it('(1-4) produces identical v2 scoping, exact dedup counts, and exact UTF-8 byte measurements with and without baseTargets across control-only & mixed numbered chunks, preserves contradicted_action collision / spoken_domain_* / unrelated Choices verbatim, and rejects non-target maxChoices independently of dedup', () => {
+      const snapshot: WorkspaceSnapshot = {
+        ...makeRichV2Snapshot({ revision: 'rev-19ea-scope', targetCount: 10, recentCount: 2 }),
+        windows: [
+          { viewId: 'win-1', title: 'Notes', state: 'open', front: true },
+          { viewId: 'win-2', title: 'Tasks', state: 'open', front: false },
+        ],
+      };
+      const realTargets = createWorkspaceReflexTargets({ ...workspaceCommandTool, moduleId: 'core' }, snapshot, {
+        windows: true,
+        health: true,
+      });
+      const controlTargets = realTargets.filter((t) => t.arguments.operation === 'control');
+      const windowTargets = realTargets.filter((t) =>
+        ['show', 'focus', 'minimise', 'restore', 'close', 'resize'].includes(String(t.arguments.operation)),
+      );
+      const healthTarget = realTargets.find(
+        (t) => t.arguments.operation === 'navigate' && t.arguments.page === 'health',
+      )!;
+      expect(controlTargets.length).toBeGreaterThanOrEqual(6);
+      expect(windowTargets.length).toBeGreaterThanOrEqual(2);
+      expect(healthTarget).toBeDefined();
+
+      const serializeTarget = (t: ReflexTarget): string =>
+        `${t.description ?? t.tool.name} with arguments ${JSON.stringify(
+          Object.fromEntries(Object.entries(t.arguments).filter(([k]) => k !== 'commandId')),
+        )}`;
+
+      const half = Math.ceil(controlTargets.length / 2);
+      const ctrlChunk1 = controlTargets.slice(0, half);
+      const ctrlChunk2 = controlTargets.slice(half);
+      const retainedMixedNonControl: ReflexTarget = {
+        choice: 'custom_non_v2_item',
+        tool: { ...workspaceCommandTool, moduleId: 'core' },
+        description: 'focus custom panel',
+        arguments: { operation: 'focus', viewId: 'win-custom' },
+      };
+
+      const collidedControlSummary = serializeTarget(controlTargets[0]!);
+      const buildPartitionedRequest = (mixedSecondControlChunk: boolean): ReflexDecisionRequestShape => ({
+        model: 'jev-test',
+        state: {
+          text: 'Turn on Dark mode',
+          windows_surface: 'settings',
+          windows_tab_shared: false,
+        },
+        questions: {
+          addressed: { type: 'noul', instructions: 'Addressed?' },
+          intent: {
+            type: 'choice',
+            instructions: 'Intent?',
+            criteria: { action: 'Action', question: 'Question', other: 'Other' },
+          },
+          contradicted_action: {
+            type: 'choice',
+            instructions: 'Did Dan contradict an executed action?',
+            criteria: {
+              none: 'None',
+              workspace_200: collidedControlSummary,
+            },
+          },
+          spoken_domain_start: {
+            type: 'choice',
+            instructions: 'Spoken domain start?',
+            criteria: { none: 'None', tok_0: 'Token 0: "news"', tok_1: 'Token 1: "dot"' },
+          },
+          spoken_domain_end: {
+            type: 'choice',
+            instructions: 'Spoken domain end?',
+            criteria: { none: 'None', tok_2: 'Token 2: "org"' },
+          },
+          spoken_domain_separator: {
+            type: 'choice',
+            instructions: 'Spoken domain separator?',
+            criteria: { none: 'None', sep_0: 'Separator "dot"' },
+          },
+          unrelated_custom_choice: {
+            type: 'choice',
+            instructions: 'Unrelated choice prompt.',
+            criteria: {
+              workspace_200: collidedControlSummary,
+              windows_command_missing: 'Unrelated literal key',
+              keep_custom: 'Keep verbatim',
+            },
+          },
+          target: {
+            type: 'choice',
+            instructions:
+              'Choose one exact route category for Dan\'s request. For a Jarvis Windows app or internal browser command, choose the matching Windows category (group_windows, group_controls, or group_app), or if it cannot match cleanly choose windows_command_missing, windows_command_ambiguous, or windows_command_unsupported instead of main_agent. For an eligible safe PC media or pause-task utility command, choose group_tools.',
+            criteria: {
+              main_agent: 'Main agent',
+              group_windows: 'Workspace window commands',
+              group_controls: 'Active screen controls',
+              group_app: 'App navigation and browser',
+              group_tools: 'Safe PC media or pause-task tools',
+              windows_command_missing: 'Missing target.',
+              windows_command_ambiguous: 'Ambiguous target.',
+              windows_command_unsupported: 'Unsupported target.',
+            },
+          },
+          target_windows: {
+            type: 'choice',
+            instructions: 'Window targets.',
+            criteria: {
+              none: 'None.',
+              windows_command_missing: 'Missing.',
+              windows_command_ambiguous: 'Ambiguous.',
+              windows_command_unsupported: 'Unsupported.',
+              ...Object.fromEntries(windowTargets.slice(0, 2).map((t) => [t.choice, serializeTarget(t)])),
+            },
+          },
+          target_controls_1: {
+            type: 'choice',
+            instructions: 'This question lists only part 1 of 2 of the controls targets.',
+            criteria: {
+              none: 'None in part 1 of 2.',
+              windows_command_missing: 'Missing.',
+              windows_command_ambiguous: 'Ambiguous.',
+              windows_command_unsupported: 'Unsupported.',
+              ...Object.fromEntries(ctrlChunk1.map((t) => [t.choice, serializeTarget(t)])),
+            },
+          },
+          target_controls_2: {
+            type: 'choice',
+            instructions: 'This question lists only part 2 of 2 of the controls targets.',
+            criteria: {
+              none: 'None in part 2 of 2.',
+              windows_command_missing: 'Missing.',
+              windows_command_ambiguous: 'Ambiguous.',
+              windows_command_unsupported: 'Unsupported.',
+              ...Object.fromEntries(ctrlChunk2.map((t) => [t.choice, serializeTarget(t)])),
+              ...(mixedSecondControlChunk
+                ? { [retainedMixedNonControl.choice]: serializeTarget(retainedMixedNonControl) }
+                : {}),
+            },
+          },
+          target_app: {
+            type: 'choice',
+            instructions: 'App targets.',
+            criteria: {
+              none: 'None.',
+              windows_command_missing: 'Missing.',
+              windows_command_ambiguous: 'Ambiguous.',
+              windows_command_unsupported: 'Unsupported.',
+              [healthTarget.choice]: serializeTarget(healthTarget),
+            },
+          },
+          target_tools: {
+            type: 'choice',
+            instructions: 'Utility tool targets.',
+            criteria: {
+              none: 'None.',
+              target_media_mute: 'pc_media with arguments {"action":"mute"}',
+              target_pause_1: 'pause_task with arguments {"taskId":"task-42"}',
+            },
+          },
+          whole_request: {
+            type: 'noul',
+            instructions:
+              'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single command — never questions, reads, lists, or calendar?',
+          },
+          needs_confirmation: { type: 'noul', instructions: 'Needs confirmation?' },
+        },
+      });
+
+      const suppliedTargetsBase: ReflexTarget[] = [
+        ...windowTargets.slice(0, 2),
+        ...ctrlChunk1,
+        ...ctrlChunk2,
+        healthTarget,
+        {
+          choice: 'target_media_mute',
+          tool: {
+            name: 'pc_media',
+            moduleId: 'pc',
+            description: 'Control PC media',
+            inputSchema: { type: 'object', properties: { action: { type: 'string' } }, required: ['action'] },
+            reflexSafe: true,
+            execute: async () => ({ ok: true }),
+          },
+          arguments: { action: 'mute' },
+        },
+        {
+          choice: 'target_pause_1',
+          tool: {
+            name: 'pause_task',
+            moduleId: 'tasks',
+            description: 'Pause a task',
+            inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'] },
+            reflexSafe: true,
+            execute: async () => ({ ok: true }),
+          },
+          arguments: { taskId: 'task-42' },
+        },
+      ];
+
+      // A. Control-only vs Mixed groups, comparing supplied `baseTargets` vs omitted `baseTargets`.
+      for (const mixedSecondControlChunk of [false, true] as const) {
+        const req = buildPartitionedRequest(mixedSecondControlChunk);
+        const targetsForCase = mixedSecondControlChunk
+          ? [...suppliedTargetsBase, retainedMixedNonControl]
+          : suppliedTargetsBase;
+
+        const harnessWith = createTestHarness({ snapshot });
+        const withTargets = windowsTurn.run(harnessWith.origin, () =>
+          prepareWindowsAppDecisionRequest(harnessWith.request, req, {
+            text: 'Turn on Dark mode',
+            channel: 'voice',
+            voiceMode: 'final',
+            turnId: `turn-19ea-with-${String(mixedSecondControlChunk)}`,
+            baseTargets: targetsForCase,
+          }),
+        );
+        const harnessWithout = createTestHarness({ snapshot });
+        const withoutTargets = windowsTurn.run(harnessWithout.origin, () =>
+          prepareWindowsAppDecisionRequest(harnessWithout.request, req, {
+            text: 'Turn on Dark mode',
+            channel: 'voice',
+            voiceMode: 'final',
+            turnId: `turn-19ea-without-${String(mixedSecondControlChunk)}`,
+          }),
+        );
+
+        expect(withTargets.status).toBe('eligible');
+        expect(withoutTargets.status).toBe('eligible');
+        if (withTargets.status !== 'eligible' || withoutTargets.status !== 'eligible') return;
+
+        // Supplied vs omitted baseTargets produce IDENTICAL outgoing Decision requests and exact dedup counts!
+        expect(withoutTargets.request).toEqual(withTargets.request);
+        expect(withTargets.metrics.deduplicatedV1ControlTargets).toBe(controlTargets.length);
+        expect(withoutTargets.metrics.deduplicatedV1ControlTargets).toBe(controlTargets.length);
+
+        // Exact serialized UTF-8 byte verification against actual JSON payload.
+        const actualWithBytes = Buffer.byteLength(JSON.stringify(withTargets.request), 'utf8');
+        const actualWithoutBytes = Buffer.byteLength(JSON.stringify(withoutTargets.request), 'utf8');
+        expect(withTargets.metrics.augmentedBytes).toBe(actualWithBytes);
+        expect(withoutTargets.metrics.augmentedBytes).toBe(actualWithoutBytes);
+
+        // Non-target Choice questions preserved verbatim despite workspace_200 collision & control-like summary.
+        expect(withTargets.request.questions.contradicted_action).toEqual(req.questions.contradicted_action);
+        expect(withTargets.request.questions.spoken_domain_start).toEqual(req.questions.spoken_domain_start);
+        expect(withTargets.request.questions.spoken_domain_end).toEqual(req.questions.spoken_domain_end);
+        expect(withTargets.request.questions.spoken_domain_separator).toEqual(req.questions.spoken_domain_separator);
+        expect(withTargets.request.questions.unrelated_custom_choice).toEqual(req.questions.unrelated_custom_choice);
+
+        // Partition & group reconciliation:
+        expect(Object.hasOwn(withTargets.request.questions, 'target_controls_1')).toBe(false);
+        const routerQ = withTargets.request.questions.target as { instructions: string; criteria: Record<string, string> };
+        if (mixedSecondControlChunk) {
+          expect(Object.hasOwn(withTargets.request.questions, 'target_controls_2')).toBe(true);
+          expect(Object.hasOwn(routerQ.criteria, 'group_controls')).toBe(true);
+          const ctrl2 = withTargets.request.questions.target_controls_2 as {
+            instructions: string;
+            criteria: Record<string, string>;
+          };
+          expect(Object.hasOwn(ctrl2.criteria, retainedMixedNonControl.choice)).toBe(true);
+          expect(ctrl2.instructions).toContain('choose `none` here');
+          expect(ctrl2.instructions).not.toContain('main_agent');
+        } else {
+          expect(Object.hasOwn(withTargets.request.questions, 'target_controls_2')).toBe(false);
+          expect(Object.hasOwn(routerQ.criteria, 'group_controls')).toBe(false);
+          expect(routerQ.instructions).toContain('(group_windows or group_app)');
+          expect(routerQ.instructions).not.toContain('group_controls');
+        }
+
+        // Windows partitions use `none` (never `main_agent`); `target_tools` has `none` and NO `windows_command_*` or `main_agent`.
+        for (const pKey of ['target_windows', 'target_app'] as const) {
+          const pq = withTargets.request.questions[pKey] as { instructions: string; criteria: Record<string, string> };
+          expect(Object.hasOwn(pq.criteria, 'none')).toBe(true);
+          expect(Object.hasOwn(pq.criteria, 'main_agent')).toBe(false);
+          expect(pq.instructions).toContain('choose `none` here');
+          expect(pq.instructions).not.toContain('main_agent');
+        }
+        const toolsQ = withTargets.request.questions.target_tools as { instructions: string; criteria: Record<string, string> };
+        expect(toolsQ).toEqual(req.questions.target_tools);
+        expect(Object.hasOwn(toolsQ.criteria, 'main_agent')).toBe(false);
+        expect(Object.hasOwn(toolsQ.criteria, 'windows_command_missing')).toBe(false);
+      }
+
+      // B. `maxChoices` rejection on a non-target Choice question (contradicted_action, spoken_domain_start, unrelated Choice)
+      //    independently of target dedup AND even when request bytes exceed maxRequestBytes.
+      for (const nonTargetKey of ['contradicted_action', 'spoken_domain_start', 'unrelated_custom_choice'] as const) {
+        const overCapCriteria: Record<string, string> = { none: 'None' };
+        for (let i = 0; i < 12; i += 1) {
+          overCapCriteria[`item_${i}`] = `Item ${i}`;
+        }
+        const nonTargetReq: ReflexDecisionRequestShape = {
+          ...buildPartitionedRequest(false),
+          questions: {
+            ...buildPartitionedRequest(false).questions,
+            [nonTargetKey]: {
+              type: 'choice',
+              instructions: `Over-cap ${nonTargetKey}`,
+              criteria: overCapCriteria,
+            },
+          },
+        };
+        const h = createTestHarness({ snapshot });
+        const res = windowsTurn.run(h.origin, () =>
+          prepareWindowsAppDecisionRequest(h.request, nonTargetReq, {
+            text: 'Turn on Dark mode',
+            channel: 'voice',
+            voiceMode: 'final',
+            turnId: `turn-19ea-maxc-${nonTargetKey}`,
+            maxChoices: 10,
+            maxRequestBytes: 4_096, // tight byte cap too -> must still fail with choice limit, NOT silently degrade!
+            baseTargets: suppliedTargetsBase,
+          }),
+        );
+        expect(res.status, nonTargetKey).toBe('error');
+        if (res.status === 'error') {
+          expect(res.error.reason, nonTargetKey).toBe('decision_choice_limit_exceeded');
+          expect(res.error.fallbackToPi, nonTargetKey).toBe(false);
+        }
+      }
+    });
+
+    it('(4) validates real Chat & Voice #2553 router, numbered chunks, pc_media/pause_task/health, spoken domains, contradicted_action workspace_200 collision, exact dedup & UTF-8 bytes, and untouched v1 routing', async () => {
+      const snapshot: WorkspaceSnapshot = {
+        ...makeRichV2Snapshot({ revision: 'rev-19ea-e2e', targetCount: 40, recentCount: 10 }),
+        windows: Array.from({ length: 12 }, (_, i) => ({
+          viewId: `win-${i + 1}`,
+          title: `Window ${i + 1}`,
+          state: 'open' as const,
+          front: i === 0,
+        })),
+      };
+
+      const mediaCalls: Array<Record<string, unknown>> = [];
+      const pauseCalls: Array<Record<string, unknown>> = [];
+      const browserCalls: Array<Record<string, unknown>> = [];
+      const workspaceCalls: Array<Record<string, unknown>> = [];
+
+      const mediaTool: RegisteredTool = {
+        name: 'pc_media',
+        moduleId: 'pc',
+        description: 'Control PC media playback and volume',
+        inputSchema: { type: 'object', properties: { action: { type: 'string' } }, required: ['action'] },
+        reflexSafe: true,
+        execute: async (rawArgs) => {
+          const args = rawArgs as Record<string, unknown>;
+          mediaCalls.push(args);
+          return { ok: true, action: args.action };
+        },
+      };
+      const pauseTool: RegisteredTool = {
+        name: 'pause_task',
+        moduleId: 'tasks',
+        description: 'Pause a running task',
+        inputSchema: { type: 'object', properties: { taskId: { type: 'string' } }, required: ['taskId'] },
+        reflexSafe: true,
+        execute: async (rawArgs) => {
+          const args = rawArgs as Record<string, unknown>;
+          pauseCalls.push(args);
+          return { ok: true, taskId: args.taskId };
+        },
+      };
+      const browserTool: RegisteredTool = {
+        name: 'browser_do',
+        moduleId: 'browser',
+        description: 'Open or act in the internal browser',
+        inputSchema: { type: 'object', properties: { url: { type: 'string' }, goal: { type: 'string' } } },
+        reflexSafe: true,
+        execute: async (rawArgs) => {
+          const args = rawArgs as Record<string, unknown>;
+          browserCalls.push(args);
+          return { status: 'completed', navigated: true, url: args.url };
+        },
+      };
+      const healthTool: RegisteredTool = {
+        name: 'health_query',
+        moduleId: 'health',
+        description: 'Query Apple Health data',
+        inputSchema: { type: 'object', properties: {} },
+        reflexSafe: false,
+        execute: async () => ({ ok: true }),
+      };
+      const wsTool: RegisteredTool = {
+        ...workspaceCommandTool,
+        moduleId: 'core',
+        execute: async (rawArgs) => {
+          const args = rawArgs as Record<string, unknown>;
+          workspaceCalls.push(args);
+          return { ok: true, operation: args.operation, page: args.page };
+        },
+      };
+      const registeredTools: RegisteredTool[] = [wsTool, mediaTool, pauseTool, browserTool, healthTool];
+
+      // Add 260 safe utility extra targets so `target_tools_1` + `target_tools_2` numbered chunks are created by real `#2553`!
+      const extraToolTargets: ReflexTarget[] = Array.from({ length: 260 }, (_, idx) => ({
+        choice: `util_tool_${idx + 1}`,
+        tool: {
+          name: 'quick_status',
+          moduleId: 'util',
+          description: `Quick status check ${idx + 1}`,
+          inputSchema: { type: 'object', properties: {} },
+          reflexSafe: true,
+          execute: async () => ({ ok: true, id: idx + 1 }),
+        },
+        arguments: { idx: idx + 1 },
+        description: `run quick status ${idx + 1}`,
+      }));
+
+      const makeFullReflexHarness = (snap: WorkspaceSnapshot) => {
+        const base = createTestHarness({ snapshot: snap });
+        const request = Object.assign(Object.create(base.request), {
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn(), fatal: vi.fn() },
+          routeOptions: { url: '/chat' },
+          compileValidationSchema: () => () => true,
+          server: Object.assign(Object.create(base.request.server), {
+            jarvisActivityHub: { publish: vi.fn() },
+            systemHealthDiagnostics: { record: vi.fn() },
+            taskStore: { list: async () => [{ id: 'task-alpha' }] },
+            jarvisTools: {
+              list: () => registeredTools,
+              get: (name: string) =>
+                registeredTools.find((t) => t.name === name) ?? base.request.server.jarvisTools.get(name),
+            },
+          }),
+        }) as FastifyRequest;
+        return { ...base, request };
+      };
+
+      const v2TargetsPreview = [
+        ...createReflexTargets(registeredTools, ['task-alpha'], 'Open news dot example dot org', snapshot, undefined, {
+          windows: true,
+          health: true,
+        }),
+        ...extraToolTargets,
+      ];
+      const expectedV1Controls = v2TargetsPreview.filter(
+        (t) => t.tool.name === 'workspace_command' && (t.arguments.operation === 'control' || t.arguments.operation === 'show-data'),
+      ).length;
+      expect(expectedV1Controls).toBeGreaterThanOrEqual(40);
+
+      const harness = makeFullReflexHarness(snapshot);
+      let capturedBody: ReflexDecisionRequestShape | undefined;
+      let capturedBytes: number;
+      const v2MetricsHistory: Array<{ deduplicatedV1ControlTargets: number; augmentedBytes: number }> = [];
+
+      type Scenario = 'pc_media' | 'pause_task' | 'health' | 'spoken_domain' | 'contradicted_collision' | 'v2_control';
+      let currentScenario: Scenario = 'pc_media';
+
+      const resolver = createDecisionResolver({
+        getProvider: async () => 'jev',
+        getJevApiKey: async () => 'test-key',
+        fetcher: async (_url, init) => {
+          const raw = String(init?.body ?? '');
+          capturedBytes = Buffer.byteLength(raw, 'utf8');
+          capturedBody = JSON.parse(raw) as ReflexDecisionRequestShape;
+          const qs = capturedBody.questions;
+
+          const partAnswers: Record<string, { type: 'choice'; choice: string; confidence: number }> = {};
+          for (const qKey of Object.keys(qs)) {
+            if (/^target_(?:windows|controls|app|tools)(?:_[1-9]\d*)?$/u.test(qKey)) {
+              partAnswers[qKey] = choice('none', 0.99);
+            }
+          }
+
+          const findChoice = (prefix: string, predicate: (desc: string) => boolean): [string, string] => {
+            for (const [qKey, qDef] of Object.entries(qs)) {
+              if (!qKey.startsWith(prefix)) continue;
+              const crit = (qDef as { criteria?: Record<string, string> }).criteria ?? {};
+              for (const [cKey, desc] of Object.entries(crit)) {
+                if (predicate(desc)) return [qKey, cKey];
+              }
+            }
+            throw new Error(`Choice not found under ${prefix}`);
+          };
+
+          const baseAnswers: Record<string, unknown> = {
+            addressed: noul(0.99),
+            intent: choice('action', 0.99),
+            needs_confirmation: noul(0.01),
+            whole_request: noul(0.99),
+            ...partAnswers,
+          };
+
+          if (Object.hasOwn(qs, 'spoken_domain_start')) {
+            baseAnswers.spoken_domain_start = choice('none', 0.99);
+            baseAnswers.spoken_domain_end = choice('none', 0.99);
+            baseAnswers.spoken_domain_separator = choice('none', 0.99);
+          }
+          if (Object.hasOwn(qs, 'contradicted_action')) {
+            baseAnswers.contradicted_action = choice('none', 0.99);
+          }
+
+          let responseBody: Record<string, unknown>;
+          if (currentScenario === 'pc_media') {
+            const [qKey, cKey] = findChoice('target_tools', (d) => d.includes('"action":"mute"'));
+            responseBody = makeNativeDecisionResponse(capturedBody, {
+              ...baseAnswers,
+              target: choice('group_tools', 0.99),
+              [qKey]: choice(cKey, 0.99),
+              win_app_route: choice('noncommand', 0.99),
+            });
+          } else if (currentScenario === 'pause_task') {
+            const [qKey, cKey] = findChoice('target_tools', (d) => d.includes('"taskId":"task-alpha"'));
+            responseBody = makeNativeDecisionResponse(capturedBody, {
+              ...baseAnswers,
+              target: choice('group_tools', 0.99),
+              [qKey]: choice(cKey, 0.99),
+              win_app_route: choice('noncommand', 0.99),
+            });
+          } else if (currentScenario === 'health') {
+            const [qKey, cKey] = findChoice('target_app', (d) => d.includes('"operation":"navigate"') && d.includes('"page":"health"'));
+            responseBody = makeNativeDecisionResponse(capturedBody, {
+              ...baseAnswers,
+              target: choice('group_app', 0.99),
+              [qKey]: choice(cKey, 0.99),
+              win_app_route: choice('noncommand', 0.99),
+            });
+          } else if (currentScenario === 'spoken_domain') {
+            const startCrit = (qs.spoken_domain_start as { criteria: Record<string, string> }).criteria;
+            const endCrit = (qs.spoken_domain_end as { criteria: Record<string, string> }).criteria;
+            const sepCrit = (qs.spoken_domain_separator as { criteria: Record<string, string> }).criteria;
+            const startTok = Object.entries(startCrit).find(([, v]) => v.includes('"news"'))![0];
+            const endTok = Object.entries(endCrit).find(([, v]) => v.includes('"org"'))![0];
+            const sepTok = Object.entries(sepCrit).find(([, v]) => v.includes('"dot"'))![0];
+            responseBody = makeNativeDecisionResponse(capturedBody, {
+              ...baseAnswers,
+              target: choice('group_app', 0.99),
+              target_app: choice('open_web_spoken', 0.99),
+              spoken_domain_start: choice(startTok, 0.99),
+              spoken_domain_end: choice(endTok, 0.99),
+              spoken_domain_separator: choice(sepTok, 0.99),
+              win_app_route: choice('noncommand', 0.99),
+            });
+          } else if (currentScenario === 'contradicted_collision') {
+            responseBody = makeNativeDecisionResponse(capturedBody, {
+              ...baseAnswers,
+              target: choice('main_agent', 0.99),
+              contradicted_action: choice('workspace_200', 0.98),
+              whole_request: noul(0.05),
+              win_app_route: choice('noncommand', 0.99),
+            });
+          } else {
+            // v2_control
+            responseBody = makeNativeDecisionResponse(capturedBody, {
+              ...baseAnswers,
+              target: choice('main_agent', 0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+            });
+          }
+          return new Response(JSON.stringify(responseBody), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+      const baseDecision = createJevReflexClassifier(resolver.resolve, resolver.fetch);
+      const wrappedClassifier: typeof baseDecision = {
+        classify: async (text, targets, signal, context) => {
+          const res = await baseDecision.classify(text, targets, signal, context);
+          if (res && !('failure' in res) && res.windowsV2) {
+            const prepared = res.windowsV2.prepared;
+            if (prepared.status === 'eligible' || prepared.status === 'degraded') {
+              v2MetricsHistory.push({
+                deduplicatedV1ControlTargets: prepared.metrics.deduplicatedV1ControlTargets,
+                augmentedBytes: prepared.metrics.augmentedBytes,
+              });
+            }
+          }
+          return res;
+        },
+      };
+
+      // Run scenarios across BOTH Chat and Voice!
+      const scenarios: Array<{
+        readonly name: Scenario;
+        readonly source: 'chat' | 'voice-final';
+        readonly text: string;
+        readonly streamingFinal?: boolean;
+      }> = [
+        { name: 'pc_media', source: 'chat', text: 'Mute the PC' },
+        { name: 'pause_task', source: 'voice-final', text: 'Pause task alpha' },
+        { name: 'health', source: 'chat', text: 'Go to the Health page' },
+        { name: 'spoken_domain', source: 'voice-final', text: 'Open news dot example dot org' },
+        { name: 'contradicted_collision', source: 'voice-final', text: 'Actually never mind', streamingFinal: true },
+        { name: 'v2_control', source: 'chat', text: 'Turn on Dark mode' },
+      ];
+
+      for (const sc of scenarios) {
+        currentScenario = sc.name;
+        capturedBody = undefined;
+        capturedBytes = 0;
+        v2MetricsHistory.length = 0;
+        const turnId = `turn-19ea-e2e-${sc.name}-${sc.source}`;
+
+        const runResult = await windowsTurn.run(harness.origin, async () => {
+          if (sc.streamingFinal) {
+            const collidedAction = {
+              id: 'workspace_200',
+              summary: 'open "Dark mode" on the settings screen with arguments {"operation":"control","ref":"sw_dark","action":"enable"}',
+            };
+            const targetsForTurn = [
+              ...createReflexTargets(registeredTools, ['task-alpha'], sc.text, snapshot, undefined, {
+                windows: true,
+                health: true,
+              }),
+              ...extraToolTargets,
+            ];
+            const classification = await wrappedClassifier.classify(sc.text, targetsForTurn, new AbortController().signal, {
+              final: true,
+              executed: [collidedAction.summary],
+              executedActions: [collidedAction],
+              windows: { surface: harness.origin.surface, sharedTab: false },
+              windowsV2: {
+                request: harness.request,
+                channel: 'voice',
+                voiceMode: 'final',
+                turnId,
+                origin: harness.origin,
+              },
+            });
+            return { kind: 'classification' as const, classification };
+          }
+          const turn = await runReflexTurn(
+            harness.request,
+            wrappedClassifier,
+            sc.text,
+            `msg-${turnId}`,
+            new AbortController().signal,
+            {
+              source: sc.source,
+              budgetMs: 2_000,
+              turnId,
+              extraWindowsTargets: () => extraToolTargets,
+            },
+          );
+          return { kind: 'turn' as const, turn };
+        });
+
+        expect(capturedBody, sc.name).toBeDefined();
+        const qs = capturedBody!.questions;
+        // Zero phantom target_controls* or group_controls; numbered target_tools_1 + target_tools_2 exist!
+        expect(Object.keys(qs).filter((k) => k.startsWith('target_controls')), sc.name).toEqual([]);
+        const routerCriteria = (qs.target as { criteria: Record<string, string> }).criteria;
+        expect(Object.hasOwn(routerCriteria, 'group_controls'), sc.name).toBe(false);
+        expect(Object.hasOwn(qs, 'target_windows'), sc.name).toBe(true);
+        expect(Object.hasOwn(qs, 'target_app'), sc.name).toBe(true);
+        expect(Object.hasOwn(qs, 'target_tools_1'), sc.name).toBe(true);
+        expect(Object.hasOwn(qs, 'target_tools_2'), sc.name).toBe(true);
+
+        // Verify per-question choice bounds <= 255 & sentinel accuracy on captured payload.
+        for (const [qKey, qDef] of Object.entries(qs)) {
+          const crit = (qDef as { type?: string; criteria?: Record<string, string> }).criteria;
+          if (crit) {
+            expect(Object.keys(crit).length, `${sc.name}:${qKey}`).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
+          }
+        }
+        for (const pKey of ['target_windows', 'target_app'] as const) {
+          const pq = qs[pKey] as { instructions: string; criteria: Record<string, string> };
+          expect(Object.hasOwn(pq.criteria, 'none'), `${sc.name}:${pKey}`).toBe(true);
+          expect(Object.hasOwn(pq.criteria, 'main_agent'), `${sc.name}:${pKey}`).toBe(false);
+          expect(pq.instructions, `${sc.name}:${pKey}`).toContain('choose `none` here');
+          expect(pq.instructions, `${sc.name}:${pKey}`).not.toContain('main_agent');
+        }
+        for (const pKey of ['target_tools_1', 'target_tools_2'] as const) {
+          const pq = qs[pKey] as { instructions: string; criteria: Record<string, string> };
+          expect(Object.hasOwn(pq.criteria, 'none'), `${sc.name}:${pKey}`).toBe(true);
+          expect(Object.hasOwn(pq.criteria, 'main_agent'), `${sc.name}:${pKey}`).toBe(false);
+          expect(Object.hasOwn(pq.criteria, 'windows_command_missing'), `${sc.name}:${pKey}`).toBe(false);
+          expect(pq.instructions, `${sc.name}:${pKey}`).not.toContain('windows_command_');
+        }
+
+        const latestMetrics = v2MetricsHistory.at(-1);
+        expect(latestMetrics?.deduplicatedV1ControlTargets, sc.name).toBe(expectedV1Controls);
+        expect(latestMetrics?.augmentedBytes, sc.name).toBe(capturedBytes);
+        expect(capturedBytes, sc.name).toBeLessThanOrEqual(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+
+        if (runResult.kind === 'classification') {
+          expect(runResult.classification).not.toBeNull();
+          expect(runResult.classification && !('failure' in runResult.classification)).toBe(true);
+          if (runResult.classification && !('failure' in runResult.classification)) {
+            expect(runResult.classification.contradictedAction).toBe('workspace_200');
+            const caCriteria = (qs.contradicted_action as { criteria: Record<string, string> }).criteria;
+            expect(caCriteria.workspace_200).toContain('"operation":"control"');
+          }
+        } else {
+          expect(runResult.turn, sc.name).not.toBeNull();
+          expect(runResult.turn?.outcome, sc.name).toBe('ok');
+        }
+      }
+
+      // Verify exact tool dispatches across all scenarios:
+      expect(mediaCalls).toEqual([{ action: 'mute' }]);
+      expect(pauseCalls).toEqual([{ taskId: 'task-alpha' }]);
+      expect(workspaceCalls).toHaveLength(1);
+      expect(workspaceCalls[0]).toMatchObject({ operation: 'navigate', page: 'health' });
+      expect(browserCalls).toHaveLength(1);
+      expect(browserCalls[0]).toMatchObject({ url: 'https://news.example.org/' });
+      expect(harness.sentCommands).toHaveLength(1);
+      expect(harness.sentCommands[0]).toMatchObject({ operation: 'control', action: 'enable' });
+
+      // Legacy v1 client snapshot keeps full `target_controls` + `group_controls` untouched!
+      const v1Snapshot: WorkspaceSnapshot = {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: 'w-1', title: 'Notes', state: 'open', front: true }],
+        contextPanelOpen: false,
+        controlContext: {
+          surface: 'notes',
+          revision: 'rev-v1-legacy',
+          targets: [
+            { ref: 'item-1', label: 'Daily Note', actions: ['open', 'select'] },
+            { ref: 'item-2', label: 'Project Plan', actions: ['open'] },
+          ],
+          recent: [],
+        },
+      };
+      const v1Harness = makeFullReflexHarness(v1Snapshot);
+      let v1Captured: ReflexDecisionRequestShape | undefined;
+      const v1Resolver = createDecisionResolver({
+        getProvider: async () => 'jev',
+        getJevApiKey: async () => 'test-key',
+        fetcher: async (_url, init) => {
+          v1Captured = JSON.parse(String(init?.body ?? '')) as ReflexDecisionRequestShape;
+          const ctrlCrit = (v1Captured.questions.target_controls as { criteria: Record<string, string> }).criteria;
+          const openDaily = Object.entries(ctrlCrit).find(([, d]) => d.includes('Daily Note') && d.includes('"action":"open"'))![0];
+          const parts: Record<string, { type: 'choice'; choice: string; confidence: number }> = {};
+          for (const qKey of Object.keys(v1Captured.questions)) {
+            if (/^target_(?:windows|controls|app|tools)(?:_[1-9]\d*)?$/u.test(qKey)) {
+              parts[qKey] = choice(qKey === 'target_controls' ? openDaily : 'none', 0.99);
+            }
+          }
+          const resp = makeNativeDecisionResponse(v1Captured, {
+            addressed: noul(0.99),
+            intent: choice('action', 0.99),
+            needs_confirmation: noul(0.01),
+            whole_request: noul(0.99),
+            target: choice('group_controls', 0.99),
+            ...parts,
+          });
+          return new Response(JSON.stringify(resp), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+      const v1Classifier = createJevReflexClassifier(v1Resolver.resolve, v1Resolver.fetch);
+      const v1Turn = await windowsTurn.run(v1Harness.origin, () =>
+        runReflexTurn(
+          v1Harness.request,
+          v1Classifier,
+          'Open Daily Note',
+          'msg-19ea-v1-untouched',
+          new AbortController().signal,
+          {
+            source: 'chat',
+            budgetMs: 2_000,
+            turnId: 'turn-19ea-v1-untouched',
+            extraWindowsTargets: () => extraToolTargets,
+          },
+        ),
+      );
+      expect(v1Turn).not.toBeNull();
+      expect(v1Captured).toBeDefined();
+      expect(Object.hasOwn(v1Captured!.questions, 'target_controls')).toBe(true);
+      expect(Object.hasOwn(v1Captured!.questions, 'win_app_route')).toBe(false);
+      expect(Object.hasOwn((v1Captured!.questions.target as { criteria: Record<string, string> }).criteria, 'group_controls')).toBe(true);
+      expect(workspaceCalls).toHaveLength(2);
+      expect(workspaceCalls[1]).toMatchObject({ operation: 'control', ref: 'item-1', action: 'open' });
     });
   });
 });

@@ -5654,5 +5654,206 @@ describe('windows-app-decision restored 37ee4e2e9 coverage & post-lookup show-da
       );
     }
   });
+
+  it('scopes base dedup/alignment strictly to target and real #2553 partitions, preserves contradicted_action collision / spoken_domain_* / unrelated Choices verbatim, never directs to absent keys, prunes empty/sentinel-only partitions, and enforces non-target choice bounds independently of dedup', () => {
+    const context = makeRichV2Context({
+      targets: [{ ref: 'sw_dark', label: 'Dark mode', actions: ['enable', 'disable'], checked: false }],
+    });
+    const aug = buildWindowsAppDecisionAugmentation({
+      text: 'Turn on Dark mode',
+      channel: 'voice',
+      snapshot: makeSnapshot(context),
+    });
+    expect(aug.eligible).toBe(true);
+    if (!aug.eligible) return;
+
+    const collidedSummary = 'open "Dark mode" on the settings screen with arguments {"operation":"control","ref":"sw_dark","action":"enable"}';
+    const unrelatedCriteria = Object.freeze({
+      workspace_200: collidedSummary,
+      windows_command_missing: 'Literal custom choice label',
+      keep_me: 'Unrelated choice option',
+    });
+    const spokenStartCriteria = Object.freeze({ none: 'None', tok_0: 'Token 0: "news"', tok_1: 'Token 1: "dot"' });
+    const contradictedCriteria = Object.freeze({ none: 'None', workspace_200: collidedSummary });
+
+    const baseRequest = {
+      model: 'jev-test',
+      state: { text: 'Turn on Dark mode' },
+      questions: {
+        addressed: { type: 'noul', instructions: 'Addressed?' },
+        intent: { type: 'choice', instructions: 'Intent?', criteria: { action: 'Action', question: 'Question', other: 'Other' } },
+        contradicted_action: {
+          type: 'choice',
+          instructions: 'Did Dan contradict an executed action?',
+          criteria: contradictedCriteria,
+        },
+        spoken_domain_start: {
+          type: 'choice',
+          instructions: 'Spoken domain start token?',
+          criteria: spokenStartCriteria,
+        },
+        spoken_domain_end: {
+          type: 'choice',
+          instructions: 'Spoken domain end token?',
+          criteria: { none: 'None', tok_2: 'Token 2: "org"' },
+        },
+        spoken_domain_separator: {
+          type: 'choice',
+          instructions: 'Spoken domain separator?',
+          criteria: { none: 'None', sep_0: 'Separator "dot"' },
+        },
+        custom_unrelated_choice: {
+          type: 'choice',
+          instructions: 'Pick an unrelated custom mode.',
+          criteria: unrelatedCriteria,
+        },
+        target: {
+          type: 'choice',
+          instructions:
+            'Choose one exact route category for Dan\'s request. For a Jarvis Windows app or internal browser command, choose the matching Windows category (group_controls), or if it cannot match cleanly choose windows_command_missing, windows_command_ambiguous, or windows_command_unsupported instead of main_agent. For an eligible safe PC media or pause-task utility command, choose group_tools.',
+          criteria: {
+            main_agent: 'Main agent',
+            group_controls: 'Screen controls',
+            group_windows: 'Dangling empty windows group',
+            group_tools: 'Safe PC utility tools',
+            windows_command_missing: 'Missing target.',
+            windows_command_ambiguous: 'Ambiguous target.',
+            windows_command_unsupported: 'Unsupported target.',
+          },
+        },
+        // Pre-emptied sentinel-only partition (zero concrete choices even before v1 stripping):
+        target_windows: {
+          type: 'choice',
+          instructions: 'Windows targets.',
+          criteria: {
+            none: 'None',
+            windows_command_missing: 'Missing.',
+          },
+        },
+        // Control-only numbered chunk 1 (becomes sentinel-only after v1 stripping -> deleted):
+        target_controls_1: {
+          type: 'choice',
+          instructions: 'Controls part 1 of 2.',
+          criteria: {
+            none: 'None',
+            windows_command_missing: 'Missing.',
+            workspace_200: collidedSummary,
+          },
+        },
+        // Mixed numbered chunk 2 (no windows_command_* sentinels -> must NOT mention absent windows_command_* or main_agent!):
+        target_controls_2: {
+          type: 'choice',
+          instructions: 'Controls part 2 of 2.',
+          criteria: {
+            none: 'None',
+            workspace_201: collidedSummary,
+            custom_non_v2_ctrl: 'Retained non-v2 item with arguments {"operation":"custom"}',
+          },
+        },
+        // Real #2553 tools partition (none only, NO main_agent, NO windows_command_*):
+        target_tools: {
+          type: 'choice',
+          instructions: 'Tools targets.',
+          criteria: {
+            none: 'None',
+            target_0: 'pc_media with arguments {"action":"mute"}',
+          },
+        },
+      },
+    };
+
+    const merged = augmentDecisionRequest(baseRequest, aug);
+
+    // 1. Non-target Choice questions preserved 100% verbatim (even on workspace_200 & control-like summary collision).
+    expect(merged.questions.contradicted_action).toEqual(baseRequest.questions.contradicted_action);
+    expect(merged.questions.spoken_domain_start).toEqual(baseRequest.questions.spoken_domain_start);
+    expect(merged.questions.spoken_domain_end).toEqual(baseRequest.questions.spoken_domain_end);
+    expect(merged.questions.spoken_domain_separator).toEqual(baseRequest.questions.spoken_domain_separator);
+    expect(merged.questions.custom_unrelated_choice).toEqual(baseRequest.questions.custom_unrelated_choice);
+
+    // 2. Empty/sentinel-only partitions removed (`target_windows` and `target_controls_1`); dangling `group_windows` pruned;
+    //    surviving mixed `target_controls_2` & `group_controls` and `target_tools` & `group_tools` retained.
+    expect(Object.hasOwn(merged.questions, 'target_windows')).toBe(false);
+    expect(Object.hasOwn(merged.questions, 'target_controls_1')).toBe(false);
+    expect(Object.hasOwn(merged.questions, 'target_controls_2')).toBe(true);
+    expect(Object.hasOwn(merged.questions, 'target_tools')).toBe(true);
+
+    const targetQ = merged.questions.target as { instructions: string; criteria: Record<string, string> };
+    expect(Object.hasOwn(targetQ.criteria, 'group_windows')).toBe(false);
+    expect(Object.hasOwn(targetQ.criteria, 'group_controls')).toBe(true);
+    expect(Object.hasOwn(targetQ.criteria, 'group_tools')).toBe(true);
+    expect(targetQ.instructions).toContain('(group_controls)');
+    expect(targetQ.instructions).not.toContain('group_windows');
+
+    // 3. Never direct to an absent key:
+    //    - `target_controls_2` has `none` and NO `main_agent` and NO `windows_command_*`.
+    const ctrl2Q = merged.questions.target_controls_2 as { instructions: string; criteria: Record<string, string> };
+    expect(Object.keys(ctrl2Q.criteria)).toEqual(['none', 'custom_non_v2_ctrl']);
+    expect(ctrl2Q.instructions).toContain('choose `none` here');
+    expect(ctrl2Q.instructions).not.toContain('main_agent');
+    expect(ctrl2Q.instructions).not.toContain('windows_command_');
+    //    - `target_tools` stays untouched with NO `main_agent` and NO `windows_command_*`.
+    expect(merged.questions.target_tools).toEqual(baseRequest.questions.target_tools);
+
+    // 4. When ALL Windows categories are pruned from `questions.target`, instructions contain no dangling category prompt.
+    const noWinGroupMerged = augmentDecisionRequest(
+      {
+        model: 'jev-test',
+        state: { text: 'Turn on Dark mode' },
+        questions: {
+          addressed: { type: 'noul', instructions: 'Addressed?' },
+          target: {
+            type: 'choice',
+            instructions:
+              'Choose one exact route category for Dan\'s request. For a Jarvis Windows app or internal browser command, choose the matching Windows category (group_controls), or if it cannot match cleanly choose windows_command_missing, windows_command_ambiguous, or windows_command_unsupported instead of main_agent.',
+            criteria: {
+              main_agent: 'Main agent',
+              group_controls: 'Controls',
+              windows_command_missing: 'Missing.',
+            },
+          },
+          target_controls: {
+            type: 'choice',
+            instructions: 'Controls.',
+            criteria: {
+              none: 'None',
+              windows_command_missing: 'Missing.',
+              workspace_0: collidedSummary,
+            },
+          },
+        },
+      },
+      aug,
+    );
+    expect(Object.hasOwn(noWinGroupMerged.questions, 'target_controls')).toBe(false);
+    const noWinTarget = noWinGroupMerged.questions.target as { instructions: string; criteria: Record<string, string> };
+    expect(Object.hasOwn(noWinTarget.criteria, 'group_controls')).toBe(false);
+    expect(noWinTarget.instructions).not.toContain('group_controls');
+    expect(noWinTarget.instructions).not.toContain('choose the matching Windows category');
+    expect(noWinTarget.instructions).not.toContain('windows_command_ambiguous');
+    expect(noWinTarget.instructions).not.toContain('windows_command_unsupported');
+    expect(noWinTarget.instructions).toContain('`windows_command_missing`');
+    expect(noWinTarget.instructions).toContain('choose `main_agent` here');
+
+    // 5. Non-target Choice question exceeding DECISION_CHOICE_MAX_OPTIONS (255) is rejected independently of dedup.
+    const hugeNonTargetCriteria: Record<string, string> = {};
+    for (let i = 0; i <= DECISION_CHOICE_MAX_OPTIONS; i += 1) {
+      hugeNonTargetCriteria[`opt_${i}`] = `Option ${i}`;
+    }
+    expect(() =>
+      augmentDecisionRequest(
+        {
+          model: 'jev-test',
+          state: { text: 'Turn on Dark mode' },
+          questions: {
+            addressed: { type: 'noul', instructions: 'Addressed?' },
+            contradicted_action: { type: 'choice', instructions: 'Contradicted?', criteria: hugeNonTargetCriteria },
+            target: { type: 'choice', instructions: 'Route', criteria: { main_agent: 'Main agent' } },
+          },
+        },
+        aug,
+      ),
+    ).toThrow(WindowsAppDecisionBudgetError);
+  });
 });
 

@@ -13,6 +13,7 @@ import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { isWindowsClientId, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { WINDOWS_DECISION_MAX_REQUEST_BYTES } from './windows-app-decision-contract.js';
 import {
+  BASE_TARGET_GROUP_KEY_PATTERN,
   DECISION_CHOICE_MAX_OPTIONS,
   WINDOWS_APP_DECISION_STATE_KEY,
   WINDOWS_APP_V2_ACTION_ENUM_TEXT,
@@ -22,6 +23,11 @@ import {
   augmentDecisionRequest,
   buildWindowsAppDecisionAugmentation,
   decodeWindowsAppDecision,
+  hasSurvivingBaseTargetPartition,
+  isBaseTargetPartitionQuestionKey,
+  isBaseTargetQuestionKey,
+  isBaseV1ControlOrShowDataChoice,
+  rewritePrunedBaseGroupInstructions,
   validateWindowsAppPlanAgainstSnapshot,
   type ReflexDecisionRequestShape,
   type WindowsAppControlPlanOutcome,
@@ -97,7 +103,6 @@ const DEGRADED_ROUTE_INSTRUCTIONS =
   'The originating Windows app screen state is currently unavailable. Choose noncommand for ordinary conversation or eligible non-app PC utility requests, analysis_only for analysis or planning beyond what the app displays, or show_data / control / unsupported_app_command / ambiguous_app_command if the owner is trying to read or act on the Jarvis Windows app itself.';
 const WINDOWS_BROWSER_TAB_ID_PATTERN = /^web-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const WINDOWS_ORIGIN_GRANT_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
-const BASE_CONTROLS_PARTITION_KEY_PATTERN = /^target_controls(?:_\d+)?$/u;
 
 function hasAsciiControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -106,9 +111,6 @@ function hasAsciiControlChar(value: string): boolean {
   }
   return false;
 }
-const FALLBACK_V1_SCREEN_CONTROL_DESC_PATTERN =
-  /^(?:open|select|resume)\s+"[\s\S]*"\s+on the\s+[^\n:]+\s+screen:\s+(?:visible|recent)\s+item\s+\d+\s+of\s+the\s+\d+\s+(?:visible|recent)\s+items\s+that\s+can\s+be\s+(?:opened|selected|resumed)\b/u;
-const FALLBACK_V1_WIRE_CONTROL_DESC_PATTERN = /"operation"\s*:\s*"(?:control|show-data)"/u;
 const DEGRADED_STRIPPED_APP_CHOICE_PATTERN =
   /^(?:workspace_|open_web_|open_url$|browser_|windows_command_|group_windows$|group_controls$|group_app$|group_browser$)/u;
 const DEGRADED_STRIPPED_APP_PARTITION_PATTERN = /^target_(?:windows|controls|app|browser)(?:_\d+)?$/u;
@@ -1073,63 +1075,13 @@ export function stripDuplicateV1ControlTargets<TTarget extends WindowsAppBaseRef
 }
 
 const BASE_PARTITION_SENTINEL_KEYS = new Set<string>([
+  'main_agent',
   'none',
   'windows_command_missing',
   'windows_command_ambiguous',
   'windows_command_unsupported',
 ]);
-const BASE_NON_TARGET_CHOICE_KEYS = new Set<string>([
-  'main_agent',
-  ...BASE_PARTITION_SENTINEL_KEYS,
-]);
-const BASE_PARTITION_GROUP_KEY_PATTERN = /^group_([a-z0-9_]+)$/u;
-const BASE_PARTITION_GROUP_LIST_PATTERN = /\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu;
-
-function formatAdapterGroupList(keys: readonly string[]): string {
-  if (keys.length === 0) return '';
-  if (keys.length === 1) return keys[0]!;
-  if (keys.length === 2) return `${keys[0]} or ${keys[1]}`;
-  return `${keys.slice(0, -1).join(', ')}, or ${keys[keys.length - 1]}`;
-}
-
-function hasSurvivingBasePartition(
-  questions: Readonly<Record<string, unknown>>,
-  domain: string,
-): boolean {
-  const exactKey = `target_${domain}`;
-  const numberedPrefix = `${exactKey}_`;
-  for (const [key, value] of Object.entries(questions)) {
-    if (!isPlainRecord(value) || value.type !== 'choice' || !isPlainRecord(value.criteria)) {
-      continue;
-    }
-    if (key === exactKey) return true;
-    if (key.startsWith(numberedPrefix) && /^\d+$/u.test(key.slice(numberedPrefix.length))) {
-      return true;
-    }
-  }
-  return false;
-}
-
-const BASE_NON_TARGET_QUESTION_KEYS = new Set<string>([
-  'intent',
-  'spoken_domain_start',
-  'spoken_domain_end',
-  'spoken_domain_separator',
-  'contradicted_action',
-]);
-
-function rewriteAdapterPrunedGroupInstructions(
-  instructions: string,
-  survivingGroups: readonly string[],
-): string {
-  const listedGroups = instructions.includes('choose group_tools')
-    ? survivingGroups.filter((group) => group !== 'group_tools')
-    : survivingGroups;
-  if (listedGroups.length === 0) {
-    return instructions.replace(/\s*\((?:group_[a-z0-9_]+(?:,\s*(?:or\s+)?|\s+or\s+))*group_[a-z0-9_]+\)/gu, '');
-  }
-  return instructions.replace(BASE_PARTITION_GROUP_LIST_PATTERN, `(${formatAdapterGroupList(listedGroups)})`);
-}
+const BASE_NON_TARGET_CHOICE_KEYS = BASE_PARTITION_SENTINEL_KEYS;
 
 function collectBaseChoiceKeys(
   questions: Readonly<Record<string, unknown>>,
@@ -1137,12 +1089,12 @@ function collectBaseChoiceKeys(
 ): Set<string> {
   const keys = new Set<string>();
   for (const [questionKey, question] of Object.entries(questions)) {
-    if (BASE_NON_TARGET_QUESTION_KEYS.has(questionKey) || !baseQuestionKeys.has(questionKey)) continue;
+    if (!isBaseTargetQuestionKey(questionKey) || !baseQuestionKeys.has(questionKey)) continue;
     if (!isPlainRecord(question) || question.type !== 'choice' || !isPlainRecord(question.criteria)) {
       continue;
     }
     for (const choiceKey of Object.keys(question.criteria)) {
-      if (BASE_NON_TARGET_CHOICE_KEYS.has(choiceKey) || BASE_PARTITION_GROUP_KEY_PATTERN.test(choiceKey)) {
+      if (BASE_NON_TARGET_CHOICE_KEYS.has(choiceKey) || BASE_TARGET_GROUP_KEY_PATTERN.test(choiceKey)) {
         continue;
       }
       keys.add(choiceKey);
@@ -1155,14 +1107,14 @@ function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionReq
   baseRequest: TRequest,
   removedChoices: ReadonlySet<string>,
 ): TRequest {
-  if (removedChoices.size === 0) return baseRequest;
   const nextQuestions: Record<string, unknown> = { ...baseRequest.questions };
   let changed = false;
   for (const [questionKey, question] of Object.entries(baseRequest.questions)) {
-    if (BASE_NON_TARGET_QUESTION_KEYS.has(questionKey)) continue;
+    if (!isBaseTargetQuestionKey(questionKey)) continue;
     if (!isPlainRecord(question) || question.type !== 'choice' || !isPlainRecord(question.criteria)) {
       continue;
     }
+    const isPartition = isBaseTargetPartitionQuestionKey(questionKey);
     const filteredCriteria: Record<string, unknown> = {};
     let questionChanged = false;
     for (const [choice, description] of Object.entries(question.criteria)) {
@@ -1172,19 +1124,20 @@ function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionReq
       }
       filteredCriteria[choice] = description;
     }
+    const concreteRemainingCount = Object.keys(filteredCriteria).filter(
+      (key) => !BASE_PARTITION_SENTINEL_KEYS.has(key) && !BASE_TARGET_GROUP_KEY_PATTERN.test(key),
+    ).length;
+    if (isPartition && concreteRemainingCount === 0) {
+      delete nextQuestions[questionKey];
+      changed = true;
+      continue;
+    }
     if (!questionChanged) continue;
     changed = true;
-    const concreteRemainingCount = Object.keys(filteredCriteria).filter(
-      (key) => !BASE_PARTITION_SENTINEL_KEYS.has(key),
-    ).length;
-    if (questionKey !== 'target' && concreteRemainingCount === 0) {
-      delete nextQuestions[questionKey];
-    } else {
-      nextQuestions[questionKey] = {
-        ...question,
-        criteria: filteredCriteria,
-      };
-    }
+    nextQuestions[questionKey] = {
+      ...question,
+      criteria: filteredCriteria,
+    };
   }
   const targetQuestion = nextQuestions.target;
   if (isPlainRecord(targetQuestion) && targetQuestion.type === 'choice' && isPlainRecord(targetQuestion.criteria)) {
@@ -1192,10 +1145,10 @@ function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionReq
     const prunedGroups: string[] = [];
     const nextTargetCriteria: Record<string, unknown> = {};
     for (const [choiceKey, description] of Object.entries(targetQuestion.criteria)) {
-      const groupMatch = BASE_PARTITION_GROUP_KEY_PATTERN.exec(choiceKey);
+      const groupMatch = BASE_TARGET_GROUP_KEY_PATTERN.exec(choiceKey);
       if (groupMatch) {
         const domain = groupMatch[1]!;
-        if (hasSurvivingBasePartition(nextQuestions, domain)) {
+        if (hasSurvivingBaseTargetPartition(nextQuestions, domain)) {
           survivingGroups.push(choiceKey);
           nextTargetCriteria[choiceKey] = description;
         } else {
@@ -1206,8 +1159,10 @@ function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionReq
       nextTargetCriteria[choiceKey] = description;
     }
     if (prunedGroups.length > 0) {
+      const targetPresentTerminals = (['windows_command_missing', 'windows_command_ambiguous', 'windows_command_unsupported'] as const)
+        .filter((key) => Object.hasOwn(nextTargetCriteria, key));
       const targetInstructions = typeof targetQuestion.instructions === 'string'
-        ? rewriteAdapterPrunedGroupInstructions(targetQuestion.instructions, survivingGroups)
+        ? rewritePrunedBaseGroupInstructions(targetQuestion.instructions, survivingGroups, targetPresentTerminals)
         : undefined;
       nextQuestions.target = {
         ...targetQuestion,
@@ -1230,11 +1185,11 @@ function countConcreteBaseTargetChoiceOptions(
 ): number {
   let count = 0;
   for (const [key, question] of Object.entries(questions)) {
-    if (BASE_NON_TARGET_QUESTION_KEYS.has(key)) continue;
+    if (!isBaseTargetQuestionKey(key)) continue;
     if (baseQuestionKeys && !baseQuestionKeys.has(key)) continue;
     if (isPlainRecord(question) && question.type === 'choice' && isPlainRecord(question.criteria)) {
       for (const choiceKey of Object.keys(question.criteria)) {
-        if (BASE_NON_TARGET_CHOICE_KEYS.has(choiceKey) || BASE_PARTITION_GROUP_KEY_PATTERN.test(choiceKey)) {
+        if (BASE_NON_TARGET_CHOICE_KEYS.has(choiceKey) || BASE_TARGET_GROUP_KEY_PATTERN.test(choiceKey)) {
           continue;
         }
         count += 1;
@@ -1717,27 +1672,13 @@ function collectFallbackDuplicateV1ControlChoices(
 ): ReadonlySet<string> {
   const removed = new Set<string>();
   for (const [questionKey, question] of Object.entries(questions)) {
-    if (BASE_NON_TARGET_QUESTION_KEYS.has(questionKey)) continue;
+    if (!isBaseTargetQuestionKey(questionKey)) continue;
     if (!isPlainRecord(question) || question.type !== 'choice' || !isPlainRecord(question.criteria)) continue;
-    const isControlsPartition = BASE_CONTROLS_PARTITION_KEY_PATTERN.test(questionKey);
     for (const [choiceKey, description] of Object.entries(question.criteria)) {
-      if (BASE_NON_TARGET_CHOICE_KEYS.has(choiceKey) || BASE_PARTITION_GROUP_KEY_PATTERN.test(choiceKey)) {
+      if (BASE_NON_TARGET_CHOICE_KEYS.has(choiceKey) || BASE_TARGET_GROUP_KEY_PATTERN.test(choiceKey)) {
         continue;
       }
-      if (isControlsPartition) {
-        removed.add(choiceKey);
-        continue;
-      }
-      if (choiceKey.startsWith('workspace_control_')) {
-        removed.add(choiceKey);
-        continue;
-      }
-      if (
-        choiceKey.startsWith('workspace_') &&
-        typeof description === 'string' &&
-        (FALLBACK_V1_WIRE_CONTROL_DESC_PATTERN.test(description) ||
-          FALLBACK_V1_SCREEN_CONTROL_DESC_PATTERN.test(description))
-      ) {
+      if (isBaseV1ControlOrShowDataChoice(choiceKey, description)) {
         removed.add(choiceKey);
       }
     }
@@ -1803,14 +1744,14 @@ function buildDegradedDecisionRequest<TRequest extends ReflexDecisionRequestShap
       ) {
         continue;
       }
-      if (key === 'target' || /^target_[a-z0-9_]+$/u.test(key)) {
+      if (isBaseTargetQuestionKey(key)) {
         candidateQuestions[key] = question;
         if (isPlainRecord(question) && question.type === 'choice' && isPlainRecord(question.criteria)) {
           for (const choiceKey of Object.keys(question.criteria)) {
             if (BASE_NON_TARGET_CHOICE_KEYS.has(choiceKey)) continue;
             if (DEGRADED_STRIPPED_APP_CHOICE_PATTERN.test(choiceKey)) {
               appChoiceKeys.add(choiceKey);
-            } else if (baseTargets && !BASE_PARTITION_GROUP_KEY_PATTERN.test(choiceKey) && !nonAppChoiceKeys.has(choiceKey)) {
+            } else if (baseTargets && !BASE_TARGET_GROUP_KEY_PATTERN.test(choiceKey) && !nonAppChoiceKeys.has(choiceKey)) {
               // Unknown concrete target choice not present in non-app baseTargets -> strip defensively.
               appChoiceKeys.add(choiceKey);
             }
@@ -2394,10 +2335,30 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     }
   } else {
     // Missing structured target metadata fallback: strip real `#2553` `workspace_0..N` v1 screen control
-    // choices across flat `target` and `target_controls*` partitions and prune emptied partitions / orphan `group_controls`.
+    // and show-data choices across flat `target` and target partitions and prune empty/sentinel-only
+    // partitions + dangling `group_*` choices.
     const fallbackRemoved = collectFallbackDuplicateV1ControlChoices(baseRequest.questions);
-    if (fallbackRemoved.size > 0) {
-      effectiveBaseRequest = removeChoicesFromBaseDecisionRequest(baseRequest, fallbackRemoved);
+    effectiveBaseRequest = removeChoicesFromBaseDecisionRequest(baseRequest, fallbackRemoved);
+  }
+
+  // Validate per-question choice bounds on non-target Choice questions (such as `contradicted_action`,
+  // `spoken_domain_*`, `intent`, or any unrelated Choice question) independently of target dedup and
+  // before size-overflow degradation can drop them.
+  for (const [questionKey, question] of Object.entries(effectiveBaseRequest.questions)) {
+    if (isBaseTargetQuestionKey(questionKey)) continue;
+    if (isPlainRecord(question) && question.type === 'choice' && isPlainRecord(question.criteria)) {
+      const optionCount = Object.keys(question.criteria).length;
+      if (optionCount > maxChoices || optionCount > DECISION_CHOICE_MAX_OPTIONS) {
+        return {
+          status: 'error',
+          error: makeTerminalError(
+            'failed',
+            'decision_choice_limit_exceeded',
+            `Choice question "${questionKey}" exceeded the provider choice-option limit (${optionCount} > ${Math.min(maxChoices, DECISION_CHOICE_MAX_OPTIONS)}), so nothing was changed.`,
+          ),
+          metrics: measureDecisionRequest(effectiveBaseRequest, baseMetrics.baseBytes, deduplicatedCount),
+        };
+      }
     }
   }
 
