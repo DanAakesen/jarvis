@@ -212,7 +212,7 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
 
 /// Identifies the exact runtime session, stream generation, and backend workspace `sessionId` that originated an async
 /// workspace request so late S1 completions or errors (including timeout/offline/409) never overwrite S2 state.
-public struct WorkspaceConnectionOrigin: Equatable, Sendable {
+public struct WorkspaceConnectionOrigin: Equatable, Hashable, Sendable {
     public let sessionGeneration: Int
     public let streamGeneration: Int
     public let sessionId: String?
