@@ -287,7 +287,6 @@ struct VoiceWindowPager: View {
                 singleRow
                 stackedRow
             }
-            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, VoiceDesign.pagerHorizontalInset)
             .padding(.vertical, VoiceDesign.pagerVerticalPadding)
             .frame(maxWidth: .infinity, minHeight: VoiceDesign.pagerHeight)

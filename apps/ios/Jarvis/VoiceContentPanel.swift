@@ -39,12 +39,12 @@ struct VoiceContentSlot: View {
                     language: language,
                     isExpanded: isExpanded,
                     allowsPreviousResult: allowsPreviousResult,
+                    onPagerHeightChange: { measuredPagerHeight = max(VoiceDesign.pagerHeight, $0) },
                     toggleExpanded: { setExpanded(!isExpanded) }
                 )
                 // A compact visual (such as an hourly chart or short text) fits tightly without a dead gap below it.
                 .frame(height: isExpanded ? maximumHeight : min(maximumHeight, neededHeight ?? maximumHeight))
                 .onPreferenceChange(VoiceSummarySizing.self) { summarySizings = $0 }
-                .onPreferenceChange(VoicePagerHeight.self) { measuredPagerHeight = max(VoiceDesign.pagerHeight, $0) }
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -79,13 +79,6 @@ private struct VoiceSummarySizing: PreferenceKey {
     }
 }
 
-private struct VoicePagerHeight: PreferenceKey {
-    static var defaultValue: CGFloat { VoiceDesign.pagerHeight }
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
 struct VoiceWindowBand: PreferenceKey {
     static let coordinateSpace = "sidebarReveal"
     static var defaultValue: ClosedRange<CGFloat>? { nil }
@@ -99,6 +92,7 @@ private struct VoiceVisualCarousel: View {
     let language: JarvisAppLanguage
     let isExpanded: Bool
     let allowsPreviousResult: Bool
+    let onPagerHeightChange: (CGFloat) -> Void
     let toggleExpanded: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -135,12 +129,8 @@ private struct VoiceVisualCarousel: View {
                 onClose: { runtime.closeSelectedVoiceVisual() }
             )
             .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { onPagerHeightChange($0) }
             .layoutPriority(1)
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(key: VoicePagerHeight.self, value: ceil(proxy.size.height))
-                }
-            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityAdjustableAction { direction in

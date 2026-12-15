@@ -1,3 +1,4 @@
+import Combine
 import JarvisCore
 import SwiftUI
 import UIKit
@@ -7,9 +8,8 @@ struct ContentView: View {
     @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
     @AppStorage("jarvis.appTheme") private var storedTheme = "system"
     @EnvironmentObject private var navigation: JarvisNavigationModel
-    @StateObject private var workspaceRuntime: WorkspaceRuntime
+    @StateObject private var sessionDependencies: SessionDependencies
     @StateObject private var voiceModel: VoiceScreenModel
-    @StateObject private var todayModel: JarvisTodayModel
     @StateObject private var healthSyncModel = JarvisHealthSyncModel()
     @Namespace private var carryOver
     @State private var chatHandoff: JarvisChatHandoff?
@@ -35,12 +35,14 @@ struct ContentView: View {
     /// window while a body is evaluated: that re-enters SwiftUI's update and freezes the shell (#2395).
     @State private var windowInsets: EdgeInsets?
     @StateObject private var keyboard = JarvisKeyboardObserver()
-    private let chatClient: JarvisClient?
-    private let startupError: String?
+    private var workspaceRuntime: WorkspaceRuntime { sessionDependencies.workspaceRuntime }
+    private var todayModel: JarvisTodayModel { sessionDependencies.todayModel }
+    private var chatClient: JarvisClient? { sessionDependencies.chatClient }
+    private var startupError: String? { sessionDependencies.startupError }
     private let onColdStartData: (@MainActor () -> Void)?
     private let fixtureMode: Bool
     private let navigationFixtureMode: Bool
-    private let settingsClient: JarvisSettingsClient?
+    private var settingsClient: JarvisSettingsClient? { sessionDependencies.settingsClient }
     @State private var notesClient: JarvisNotesClient?
     @State private var notesSelectedTab: JarvisNotesTab = .notes
     @State private var proactiveSelectedTab: JarvisProactiveTab = .log
@@ -150,51 +152,19 @@ struct ContentView: View {
             wrappedValue: fixtureMode || navigationFixtureMode
                 ? VoiceScreenModel(screenshotConnectionLost: voiceConnectionScreenshot) : .shared
         )
-        let resolvedClient: JarvisClient?
-        let resolvedStartupError: String?
-        if fixtureMode {
-            if calendarChangeFixture {
-                resolvedClient = try? JarvisFixtureScenario.makeClient(calendarChangeFixture: true)
-            } else {
-                resolvedClient = try? JarvisFixtureScenario.makeClient(emptyActivity: activityScreenshotState == "empty")
-            }
-            resolvedStartupError = resolvedClient == nil ? "Fixture preview is unavailable." : nil
-            settingsClient = try? JarvisFixtureScenario.makeSettingsClient()
-        } else if let client {
-            resolvedClient = client
-            resolvedStartupError = nil
-            settingsClient = JarvisSettingsClient(client: client)
-        } else {
-            do {
-                // Reads the current Keychain session per request; only the gate may open Microsoft sign-in.
-                let resolved = try JarvisComposition.makeClient(
-                    accessTokenProvider: JarvisUnavailableAccessTokenProvider()
-                )
-                resolvedClient = resolved
-                resolvedStartupError = nil
-                settingsClient = JarvisSettingsClient(client: resolved)
-            } catch {
-                resolvedClient = nil
-                resolvedStartupError = "Chat isn't configured."
-                settingsClient = nil
-            }
-        }
-        chatClient = resolvedClient
-        startupError = resolvedStartupError
-        _workspaceRuntime = StateObject(
-            wrappedValue: WorkspaceRuntime(client: resolvedClient)
-        )
         let todayNotesClient = Self.makeNotesClient(fixtureMode: fixtureMode)
         _notesClient = State(initialValue: todayNotesClient)
-        _todayModel = StateObject(wrappedValue: JarvisTodayModel(
-            dependencies: Self.makeTodayDependencies(
-                notes: todayNotesClient,
-                briefClient: resolvedClient.map { JarvisHomeBriefClient(client: $0) },
-                health: resolvedClient.map { JarvisHealthClient(client: $0) },
+        let todayFixtureData = navigationFixtureMode && arguments.contains("--ui-test-today")
+        _sessionDependencies = StateObject(
+            wrappedValue: SessionDependencies.make(
+                injectedClient: client,
                 fixtureMode: fixtureMode,
-                fixtureData: navigationFixtureMode && arguments.contains("--ui-test-today")
+                calendarChangeFixture: calendarChangeFixture,
+                emptyActivity: activityScreenshotState == "empty",
+                notesClient: todayNotesClient,
+                todayFixtureData: todayFixtureData
             )
-        ))
+        )
         _healthClient = State(initialValue: healthFixtureMode
             ? (healthState == nil ? JarvisHealthPreview.makeClient()
                 : try? JarvisHealthLiftFixture.makeClient(empty: healthState == "empty"))
@@ -1082,6 +1052,91 @@ struct ContentView: View {
             return JarvisFactoryClient(client: client)
         } catch {
             return nil
+        }
+    }
+
+    @MainActor
+    private final class SessionDependencies: ObservableObject {
+        let chatClient: JarvisClient?
+        let startupError: String?
+        let settingsClient: JarvisSettingsClient?
+        let workspaceRuntime: WorkspaceRuntime
+        let todayModel: JarvisTodayModel
+        private var workspaceRuntimeChange: AnyCancellable?
+        private var todayModelChange: AnyCancellable?
+
+        init(
+            chatClient: JarvisClient?,
+            startupError: String?,
+            settingsClient: JarvisSettingsClient?,
+            workspaceRuntime: WorkspaceRuntime,
+            todayModel: JarvisTodayModel
+        ) {
+            self.chatClient = chatClient
+            self.startupError = startupError
+            self.settingsClient = settingsClient
+            self.workspaceRuntime = workspaceRuntime
+            self.todayModel = todayModel
+            let publisher = objectWillChange
+            workspaceRuntimeChange = workspaceRuntime.objectWillChange.sink { _ in publisher.send() }
+            todayModelChange = todayModel.objectWillChange.sink { _ in publisher.send() }
+        }
+
+        static func make(
+            injectedClient: JarvisClient?,
+            fixtureMode: Bool,
+            calendarChangeFixture: Bool,
+            emptyActivity: Bool,
+            notesClient: JarvisNotesClient?,
+            todayFixtureData: Bool
+        ) -> SessionDependencies {
+            let resolvedClient: JarvisClient?
+            let resolvedStartupError: String?
+            let resolvedSettingsClient: JarvisSettingsClient?
+            if fixtureMode {
+                if calendarChangeFixture {
+                    resolvedClient = try? JarvisFixtureScenario.makeClient(calendarChangeFixture: true)
+                } else {
+                    resolvedClient = try? JarvisFixtureScenario.makeClient(emptyActivity: emptyActivity)
+                }
+                resolvedStartupError = resolvedClient == nil ? "Fixture preview is unavailable." : nil
+                resolvedSettingsClient = try? JarvisFixtureScenario.makeSettingsClient()
+            } else if let injectedClient {
+                resolvedClient = injectedClient
+                resolvedStartupError = nil
+                resolvedSettingsClient = JarvisSettingsClient(client: injectedClient)
+            } else {
+                do {
+                    // Reads the current Keychain session per request; only the gate may open Microsoft sign-in.
+                    let resolved = try JarvisComposition.makeClient(
+                        accessTokenProvider: JarvisUnavailableAccessTokenProvider()
+                    )
+                    resolvedClient = resolved
+                    resolvedStartupError = nil
+                    resolvedSettingsClient = JarvisSettingsClient(client: resolved)
+                } catch {
+                    resolvedClient = nil
+                    resolvedStartupError = "Chat isn't configured."
+                    resolvedSettingsClient = nil
+                }
+            }
+            let workspaceRuntime = WorkspaceRuntime(client: resolvedClient)
+            let todayModel = JarvisTodayModel(
+                dependencies: ContentView.makeTodayDependencies(
+                    notes: notesClient,
+                    briefClient: resolvedClient.map { JarvisHomeBriefClient(client: $0) },
+                    health: resolvedClient.map { JarvisHealthClient(client: $0) },
+                    fixtureMode: fixtureMode,
+                    fixtureData: todayFixtureData
+                )
+            )
+            return SessionDependencies(
+                chatClient: resolvedClient,
+                startupError: resolvedStartupError,
+                settingsClient: resolvedSettingsClient,
+                workspaceRuntime: workspaceRuntime,
+                todayModel: todayModel
+            )
         }
     }
 }

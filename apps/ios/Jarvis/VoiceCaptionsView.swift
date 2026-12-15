@@ -155,8 +155,8 @@ struct VoiceCaptionsView: View {
                                 .accessibilityLabel(spokenEntry(current))
                                 .accessibilityIdentifier("voice.captions.current")
                         }
-                        Color.clear.frame(height: VoiceDesign.controlRingWidth).id(Self.compactLatestID)
                     }
+                    .id(Self.compactLatestID)
                     .frame(maxWidth: .infinity)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { compactContentHeight = $0 }
                 }
