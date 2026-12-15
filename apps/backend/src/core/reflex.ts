@@ -51,6 +51,7 @@ import {
   type WindowsAppVoiceMode,
 } from './windows-app-decision-adapter.js';
 import {
+  DECISION_CHOICE_MAX_OPTIONS,
   WINDOWS_DECISION_MAX_REQUEST_BYTES,
   WINDOWS_OWNER_TEXT_MAX_CHARS,
   type ReflexDecisionRequestShape,
@@ -887,13 +888,12 @@ export function createJevReflexClassifier(
       const baseSpokenState = buildSpokenDomainChoiceState(
         spokenBrowserTool ? buildSpokenDomainTokenPlan(text) : null,
       );
-      if (baseSpokenState && (
+      if (!context?.windowsV2 && baseSpokenState && (
         Object.keys(baseSpokenState.startChoices).length > maxChoices ||
         Object.keys(baseSpokenState.endChoices).length > maxChoices ||
         Object.keys(baseSpokenState.separatorChoices).length > maxChoices
       )) {
-        return probeV2WithoutDecision(text, signal, context, tagJevFailure({ failure: 'invalid_answer' }, decision.provider) as JevFailure)
-          ?? { failure: 'invalid_answer' };
+        return { failure: 'invalid_answer' };
       }
       const baseLayout = buildDecisionTargetLayout(targets, hasWindowsCommands, maxChoices, baseSpokenState);
       if (!baseLayout && !context?.windowsV2) return { failure: 'invalid_answer' };
@@ -904,7 +904,7 @@ export function createJevReflexClassifier(
       const askWholeRequest = hasWindowsCommands || turnScopes.length > 0;
       const wholeRequestInstructions = turnScopes.length === 1 && !context?.windows
         ? `Looking only at state.text, is Dan's whole message only a request for Jarvis to ${turnScopes[0]}? Answer 1 only if doing exactly that leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else, such as a search, playing something, signing in, clicking or typing on a page, another website, Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it.`
-        : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, showing or answering a factual question from one of Jarvis\'s Windows app data views, opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task — including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single unconditional, immediate, non-negated command (or, when Windows app v2 state is provided, that single command paired only with explicitly requested separate analysis or advice on the result). Answer 0 if the message negates the action, makes it conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question outside Jarvis\'s Windows app data views, or asks for external work (email, reminders, calendar writes, memory, web search, Chrome or another external browser, or another installed PC app).';
+        : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task — including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single standalone command. Answer 0 if the message is a mixed request combining multiple actions, ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, Chrome or another external browser, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of a single command.';
 
       const buildRequestForLayout = (
         layout: DecisionTargetLayout,
@@ -1001,17 +1001,23 @@ export function createJevReflexClassifier(
         };
       };
 
-      const placeholderLayout: DecisionTargetLayout = {
-        targetChoices: Object.assign(
+      const buildUnboundedFlatLayout = (): DecisionTargetLayout => {
+        const flatChoices: Record<string, string> = Object.assign(
           Object.create(null) as Record<string, string>,
           { main_agent: 'Use the main Jarvis agent.' },
           buildDecisionTerminalCriteria(hasWindowsCommands),
-        ),
-        targetInstructions: 'Choose one exact route.',
-        partitions: [],
-        domainByGroupChoice: Object.create(null) as Record<string, DecisionTargetDomain>,
+        );
+        for (const target of targets) {
+          flatChoices[target.choice] = target.description ?? target.choice;
+        }
+        return {
+          targetChoices: flatChoices,
+          targetInstructions: 'Choose one exact route.',
+          partitions: [],
+          domainByGroupChoice: Object.create(null) as Record<string, DecisionTargetDomain>,
+        };
       };
-      const effectiveInitialLayout = baseLayout ?? placeholderLayout;
+      const effectiveInitialLayout = baseLayout ?? buildUnboundedFlatLayout();
       const baseRequest = buildRequestForLayout(effectiveInitialLayout, text.trim(), false, baseSpokenState);
 
       const v2Context = context?.windowsV2;
@@ -1029,22 +1035,15 @@ export function createJevReflexClassifier(
 
       if (v2Context) {
         // Anchor state.text, state.text_tokens, and v2 edit spans to the exact same raw owner text
-        // (preserving leading whitespace and CRLF).
+        // (preserving leading whitespace and CRLF). Run dedup/degraded preparation BEFORE choice/byte
+        // bound checks so discarded targets or degraded-stripped spoken_domain_* never spuriously reject.
         const v2OwnerText = v2Context.rawText ?? text;
         const v2SpokenState = buildSpokenDomainChoiceState(
           spokenBrowserTool ? buildSpokenDomainTokenPlan(v2OwnerText) : null,
         );
-        if (v2SpokenState && (
-          Object.keys(v2SpokenState.startChoices).length > maxChoices ||
-          Object.keys(v2SpokenState.endChoices).length > maxChoices ||
-          Object.keys(v2SpokenState.separatorChoices).length > maxChoices
-        )) {
-          return probeV2WithoutDecision(text, signal, context, tagJevFailure({ failure: 'invalid_answer' }, decision.provider) as JevFailure)
-            ?? { failure: 'invalid_answer' };
-        }
         const askV2CompleteCommand = isStreaming || v2Context.voiceMode === 'partial';
         const v2InitialLayout = buildDecisionTargetLayout(targets, hasWindowsCommands, maxChoices, v2SpokenState)
-          ?? placeholderLayout;
+          ?? buildUnboundedFlatLayout();
         const v2CandidateBaseRequest = buildRequestForLayout(
           v2InitialLayout,
           v2OwnerText,
@@ -1061,6 +1060,7 @@ export function createJevReflexClassifier(
             turnId: v2Context.turnId,
             origin: v2Context.origin,
             maxRequestBytes: v2MaxRequestBytes,
+            maxChoices,
             baseTargets: targets,
             // Deduplicate v1 control/show-data targets BEFORE partitioning on eligible v2 turns only so
             // eligible turns collapse to flat when <= 255 or partition cleanly without phantom groups,
@@ -1221,11 +1221,57 @@ export function createJevReflexClassifier(
         return failure;
       };
 
-      if (Object.keys(activeChoices).length > maxChoices) return v2FailureOrBare({ failure: 'invalid_answer' });
+      const v2LimitErrorOrBare = (
+        reason: 'decision_choice_limit_exceeded' | 'decision_request_too_large',
+        message: string,
+      ): ReflexClassification | JevFailure => {
+        if (v2Prepared && (v2Prepared.status === 'eligible' || v2Prepared.status === 'degraded')) {
+          return {
+            addressed: true,
+            intent: 'action',
+            confidence: 0,
+            needsConfirmation: false,
+            target: null,
+            windowsV2: {
+              prepared: {
+                status: 'error',
+                error: {
+                  kind: 'error',
+                  code: 'failed',
+                  reason,
+                  message,
+                  terminal: true,
+                  retryable: false,
+                  fallbackToPi: false,
+                  dispatchState: 'not_sent',
+                  dispatched: false,
+                },
+                metrics: v2Prepared.metrics,
+              },
+              metrics: v2Prepared.metrics,
+              providerAttempts: 0,
+            },
+          };
+        }
+        return { failure: 'invalid_answer' };
+      };
+
+      const effectiveMaxChoices = isActiveV2 ? Math.min(maxChoices, DECISION_CHOICE_MAX_OPTIONS) : maxChoices;
+      if (Object.keys(activeChoices).length > effectiveMaxChoices) {
+        return v2LimitErrorOrBare(
+          'decision_choice_limit_exceeded',
+          'The combined Windows screen Decision request exceeded the provider choice-option limit, so nothing was changed.',
+        );
+      }
       for (const question of Object.values(activeRequest.questions)) {
         const q = record(question);
         const qCriteria = q?.type === 'choice' ? record(q.criteria) : undefined;
-        if (qCriteria && Object.keys(qCriteria).length > maxChoices) return v2FailureOrBare({ failure: 'invalid_answer' });
+        if (qCriteria && Object.keys(qCriteria).length > effectiveMaxChoices) {
+          return v2LimitErrorOrBare(
+            'decision_choice_limit_exceeded',
+            'The combined Windows screen Decision request exceeded the provider choice-option limit, so nothing was changed.',
+          );
+        }
       }
       const effectiveMaxRequestBytes = isActiveV2
         ? Math.min(v2MaxRequestBytes, WINDOWS_DECISION_MAX_REQUEST_BYTES)
@@ -1236,7 +1282,10 @@ export function createJevReflexClassifier(
         effectiveMaxRequestBytes <= 0 ||
         Buffer.byteLength(body, 'utf8') > effectiveMaxRequestBytes
       ) {
-        return v2FailureOrBare({ failure: 'invalid_answer' });
+        return v2LimitErrorOrBare(
+          'decision_request_too_large',
+          'The combined Windows screen Decision request exceeded the single-request size bound, so nothing was changed.',
+        );
       }
 
       if (signal.aborted) return null;
@@ -1360,18 +1409,22 @@ export function createJevReflexClassifier(
       ]);
       let selectedContradiction = typeof contradictedAction === 'string' &&
         contradictedActionChoices.has(contradictedAction) ? contradictedAction : undefined;
+      const hasTargetQuestion = Object.hasOwn(activeRequest.questions, 'target');
       const intent = intentAnswer?.choice;
-      const choice = routeAnswer?.choice;
-      const routeConfidence = routeAnswer?.confidence;
-      if (!validProbability(addressed) || !validProbability(confirmation) ||
+      const choice = hasTargetQuestion ? routeAnswer?.choice : undefined;
+      const routeConfidence = hasTargetQuestion ? routeAnswer?.confidence : intentAnswer?.confidence;
+      if (!validProbability(addressed) ||
+          (Object.hasOwn(activeRequest.questions, 'needs_confirmation') && !validProbability(confirmation)) ||
           (expectCompleteCommand && !validProbability(completeCommand)) ||
           (Object.hasOwn(activeRequest.questions, 'whole_request') && !validProbability(wholeRequest)) ||
           (isStreaming && context?.final && context.executed!.length > 0 &&
            (selectedContradiction === undefined || validContradictionConfidence === undefined)) ||
           (intent !== 'action' && intent !== 'question' && intent !== 'other') ||
           !validProbability(intentAnswer?.confidence) ||
-          typeof choice !== 'string' || !Object.hasOwn(activeChoices, choice) ||
-          !validProbability(routeConfidence)) {
+          (hasTargetQuestion && (
+            typeof choice !== 'string' || !Object.hasOwn(activeChoices, choice) ||
+            !validProbability(routeConfidence)
+          ))) {
         return v2FailureOrBare({ failure: 'invalid_answer' });
       }
 
@@ -1381,11 +1434,14 @@ export function createJevReflexClassifier(
         selectedContradiction = 'none';
       }
       const completeCommandScore = validProbability(completeCommand) ? completeCommand : undefined;
-      let terminalCommand: WindowsCommandNoExecReason | undefined = terminalReasonFromChoice(choice);
-      let confidence = Math.min(intentAnswer.confidence, routeConfidence);
-      let resolvedChoice: string | undefined = choice;
+      let terminalCommand: WindowsCommandNoExecReason | undefined =
+        typeof choice === 'string' ? terminalReasonFromChoice(choice) : undefined;
+      let confidence = validProbability(routeConfidence)
+        ? Math.min(intentAnswer.confidence, routeConfidence)
+        : intentAnswer.confidence;
+      let resolvedChoice: string | undefined = typeof choice === 'string' ? choice : undefined;
 
-      if (activePartitions.length > 0) {
+      if (hasTargetQuestion && activePartitions.length > 0 && typeof choice === 'string') {
         const partitionResults: Array<{
           readonly partition: DecisionTargetPartition;
           readonly choice: string;
@@ -1585,7 +1641,7 @@ export function createJevReflexClassifier(
         addressed: addressed >= reflexAddressedThreshold,
         intent,
         confidence,
-        needsConfirmation: confirmation >= reflexConfirmationThreshold,
+        needsConfirmation: validProbability(confirmation) ? confirmation >= reflexConfirmationThreshold : false,
         ...(completeCommandScore === undefined ? {} : { completeCommand: completeCommandScore >= reflexCompleteCommandThreshold }),
         ...(validProbability(wholeRequest) ? {
           wholeRequest: wholeRequest >= reflexCompleteCommandThreshold,

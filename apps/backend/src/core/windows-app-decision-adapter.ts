@@ -79,6 +79,7 @@ export type WindowsAppVoiceMode = 'partial' | 'final';
 const VOICE_PARTIAL_DEFERRED_ACTIONS = new Set<string>(workspaceControlExtendedActions);
 const DEGRADED_ROUTE_QUESTION_KEY = 'win_app_route';
 const DEFAULT_AMBIGUITY_MARGIN = 0.15;
+const WHOLE_REQUEST_NEGATIVE_THRESHOLD = 0.1;
 const DEFAULT_TURN_LEDGER_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_TURN_LEDGER_MAX_ENTRIES = 2048;
 const DEFAULT_TURN_LEDGER_MAX_ACTIONS_PER_TURN = 32;
@@ -169,6 +170,7 @@ export interface WindowsAppDecisionPreparationOptions<
   readonly recentContext?: WindowsAppDecisionRecentContext;
   readonly commandTarget?: 'desktop';
   readonly maxRequestBytes?: number;
+  readonly maxChoices?: number;
   /**
    * Optional base reflex target list (for example from `createReflexTargets` / `createWorkspaceReflexTargets`).
    * When provided for an eligible v2 turn, v1 `workspace_command` `operation: 'control'` (including stale-revision
@@ -1822,8 +1824,11 @@ function buildDegradedDecisionRequest<TRequest extends ReflexDecisionRequestShap
         { ...baseRequest, questions: candidateQuestions } as TRequest,
         appChoiceKeys,
       );
-      for (const [key, question] of Object.entries(sanitized.questions)) {
-        questions[key] = question;
+      const sanitizedKeys = new Set(Object.keys(sanitized.questions));
+      if (countConcreteBaseTargetChoiceOptions(sanitized.questions, sanitizedKeys) > 0) {
+        for (const [key, question] of Object.entries(sanitized.questions)) {
+          questions[key] = question;
+        }
       }
     }
   }
@@ -1924,6 +1929,7 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
   baseRequest: TRequest,
   baseMetrics: WindowsAppDecisionRequestMetrics,
   maxRequestBytes: number,
+  maxChoices: number,
   origin: WindowsTurnOrigin,
   sessionId: string,
   turnId: string,
@@ -1947,6 +1953,7 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
     };
   }
   const effectiveMaxRequestBytes = Math.min(maxRequestBytes, WINDOWS_DECISION_MAX_REQUEST_BYTES);
+  const effectiveMaxChoices = Math.min(maxChoices, DECISION_CHOICE_MAX_OPTIONS);
   let degradedRequest = buildDegradedDecisionRequest(
     baseRequest,
     channel,
@@ -1959,9 +1966,9 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
   let metrics = measureDecisionRequest(degradedRequest, baseMetrics.baseBytes, 0);
   if (
     metrics.augmentedBytes > effectiveMaxRequestBytes ||
-    metrics.largestChoiceQuestionOptions > DECISION_CHOICE_MAX_OPTIONS
+    metrics.largestChoiceQuestionOptions > effectiveMaxChoices
   ) {
-    // Under a tight byte ceiling, drop optional non-app route tables before giving up so
+    // Under a tight byte or choice ceiling, drop optional non-app route tables before giving up so
     // bounded owner context (`text`, `situation`, `already_executed`) and `win_app_route` stay intact.
     degradedRequest = buildDegradedDecisionRequest(
       baseRequest,
@@ -1975,19 +1982,19 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
     metrics = measureDecisionRequest(degradedRequest, baseMetrics.baseBytes, 0);
     if (
       metrics.augmentedBytes > effectiveMaxRequestBytes ||
-      metrics.largestChoiceQuestionOptions > DECISION_CHOICE_MAX_OPTIONS
+      metrics.largestChoiceQuestionOptions > effectiveMaxChoices
     ) {
       const terminalError =
-        metrics.augmentedBytes > effectiveMaxRequestBytes
+        metrics.largestChoiceQuestionOptions > effectiveMaxChoices
           ? makeTerminalError(
-              'failed',
-              'decision_request_too_large',
-              'The combined Windows screen Decision request exceeded the single-request size bound, so nothing was changed.',
-            )
-          : makeTerminalError(
               'failed',
               'decision_choice_limit_exceeded',
               'The combined Windows screen Decision request exceeded the provider choice-option limit, so nothing was changed.',
+            )
+          : makeTerminalError(
+              'failed',
+              'decision_request_too_large',
+              'The combined Windows screen Decision request exceeded the single-request size bound, so nothing was changed.',
             );
       return {
         status: 'error',
@@ -2034,7 +2041,7 @@ function isDegradableBrokerCode(code: WindowsV2ErrorCode): boolean {
 function validateStaticPreparationOptions<TRequest extends ReflexDecisionRequestShape>(
   options: WindowsAppDecisionPreparationOptions<TRequest>,
   baseMetrics: WindowsAppDecisionRequestMetrics,
-): { ok: true; maxRequestBytes: number; channel: WindowsAppDecisionChannel } | { ok: false; result: PreparedWindowsAppDecisionError } {
+): { ok: true; maxRequestBytes: number; maxChoices: number; channel: WindowsAppDecisionChannel } | { ok: false; result: PreparedWindowsAppDecisionError } {
   const requestedMaxRequestBytes = options.maxRequestBytes ?? DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES;
   if (!Number.isFinite(requestedMaxRequestBytes) || requestedMaxRequestBytes <= 0) {
     return {
@@ -2048,6 +2055,20 @@ function validateStaticPreparationOptions<TRequest extends ReflexDecisionRequest
   }
   // Hard 256 KiB serialized ceiling cannot be raised by caller configuration (including degraded paths).
   const maxRequestBytes = Math.min(requestedMaxRequestBytes, WINDOWS_DECISION_MAX_REQUEST_BYTES);
+
+  const requestedMaxChoices = options.maxChoices ?? DECISION_CHOICE_MAX_OPTIONS;
+  if (!Number.isInteger(requestedMaxChoices) || requestedMaxChoices <= 0) {
+    return {
+      ok: false,
+      result: {
+        status: 'error',
+        error: makeTerminalError('failed', 'invalid_choice_limit', 'The Decision choice-option limit is invalid.'),
+        metrics: baseMetrics,
+      },
+    };
+  }
+  // Hard 255-option per-choice ceiling cannot be raised by caller configuration (including degraded paths).
+  const maxChoices = Math.min(requestedMaxChoices, DECISION_CHOICE_MAX_OPTIONS);
 
   const channel: WindowsAppDecisionChannel = options.channel ?? 'chat';
   if (channel !== 'chat' && channel !== 'voice') {
@@ -2107,7 +2128,7 @@ function validateStaticPreparationOptions<TRequest extends ReflexDecisionRequest
       },
     };
   }
-  return { ok: true, maxRequestBytes, channel };
+  return { ok: true, maxRequestBytes, maxChoices, channel };
 }
 
 export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecisionRequestShape>(
@@ -2120,7 +2141,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
   if (!validatedOptions.ok) {
     return validatedOptions.result;
   }
-  const { maxRequestBytes, channel } = validatedOptions;
+  const { maxRequestBytes, maxChoices, channel } = validatedOptions;
 
   const ownerOrigin = resolveAuthenticatedOwnerOrigin(request, options.origin);
   if (!ownerOrigin.ok) {
@@ -2178,6 +2199,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
         baseRequest,
         baseMetrics,
         maxRequestBytes,
+        maxChoices,
         ownerOrigin.origin,
         degradedSessionScope,
         turnId,
@@ -2217,6 +2239,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
         baseRequest,
         baseMetrics,
         maxRequestBytes,
+        maxChoices,
         ownerOrigin.origin,
         bound.value.sessionId,
         turnId,
@@ -2289,6 +2312,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
         baseRequest,
         baseMetrics,
         maxRequestBytes,
+        maxChoices,
         ownerOrigin.origin,
         bound.value.sessionId,
         turnId,
@@ -2424,6 +2448,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
       effectiveBaseRequest,
       baseMetrics,
       maxRequestBytes,
+      maxChoices,
       ownerOrigin.origin,
       bound.value.sessionId,
       turnId,
@@ -2487,6 +2512,17 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     : Math.max(0, initialConcreteChoicesBefore - mergedConcreteChoicesAfter);
 
   const metrics = measureDecisionRequest(mergedRequest, baseMetrics.baseBytes, totalDeduplicated);
+  if (metrics.largestChoiceQuestionOptions > maxChoices) {
+    return {
+      status: 'error',
+      error: makeTerminalError(
+        'failed',
+        'decision_choice_limit_exceeded',
+        'The combined Windows screen Decision request exceeded the provider choice-option limit, so nothing was changed.',
+      ),
+      metrics,
+    };
+  }
   if (metrics.augmentedBytes > maxRequestBytes) {
     return degradeForSizeOverflow();
   }
@@ -2799,6 +2835,18 @@ function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestS
     }
   }
 
+  if (Object.hasOwn(prepared.request.questions, 'whole_request') || answers.whole_request !== undefined) {
+    if (!isValidNoulAnswer(answers.whole_request)) {
+      return recordIfTerminal(
+        makeTerminalError(
+          'failed',
+          'decision_invalid_answer',
+          'The degraded Windows Decision response returned an invalid whole_request score, so nothing was changed.',
+        ),
+      );
+    }
+  }
+
   const route = parseChoiceAnswer(answers[DEGRADED_ROUTE_QUESTION_KEY]);
   if (!route.ok || !Object.hasOwn(DEGRADED_ROUTE_CRITERIA, route.choice)) {
     return recordIfTerminal(
@@ -2919,6 +2967,18 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
     }
   }
 
+  const hasWholeRequestGate =
+    Object.hasOwn(prepared.request.questions, 'whole_request') || answers.whole_request !== undefined;
+  if (hasWholeRequestGate && !isValidNoulAnswer(answers.whole_request)) {
+    return recordPreDispatch(
+      makeTerminalError(
+        'failed',
+        'decision_invalid_answer',
+        'The Decision response returned an invalid whole_request score, so nothing was changed.',
+      ),
+    );
+  }
+
   const decoded = decodeWindowsAppDecision(prepared.augmentation, answers, {
     currentClientId: activeOrigin.clientId,
     ...(options.thresholds ? { thresholds: options.thresholds } : {}),
@@ -3011,22 +3071,24 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
 
   // Enforce whole_request unconditionally on ALL matched commands — including when `separatePiAnalysisRequested` is true,
   // so separate analysis can never bypass negation, conditional/delayed requests, external actions, or authorization.
-  if (Object.hasOwn(prepared.request.questions, 'whole_request') || answers.whole_request !== undefined) {
-    if (!isValidNoulAnswer(answers.whole_request)) {
+  // Distinguish uncertain whole_request (`0.10 < noul < 0.85` -> terminal `ambiguous`) from clear negative
+  // (`<= 0.10` -> terminal `unsupported` / `partial_request`), and never send a matched mutation to PI on a negative.
+  if (hasWholeRequestGate && isValidNoulAnswer(answers.whole_request)) {
+    if (answers.whole_request.noul <= WHOLE_REQUEST_NEGATIVE_THRESHOLD) {
       return recordPreDispatch(
         makeTerminalError(
-          'failed',
-          'decision_invalid_answer',
-          'The Decision response returned an invalid whole_request score, so nothing was changed.',
+          'unsupported',
+          'partial_request',
+          'Only part of the request matched a Windows command, so nothing was changed.',
         ),
       );
     }
     if (answers.whole_request.noul < thresholds.completeCommand) {
       return recordPreDispatch(
         makeTerminalError(
-          'unsupported',
-          'partial_request',
-          'Only part of the request matched a Windows command, so nothing was changed.',
+          'ambiguous',
+          'whole_request_uncertain',
+          'It was unclear whether the whole request was a single Windows command, so nothing was changed.',
         ),
       );
     }

@@ -15,7 +15,11 @@ import {
 import type { ToolCallStore } from '../core/tool-calls.js';
 import type { RegisteredTool } from '../core/tool-registry.js';
 import type { WindowsBrowserFrame } from '../core/windows-browser.js';
-import type { ReflexDecisionRequestShape } from '../core/windows-app-decision.js';
+import {
+  WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS,
+  type ReflexDecisionRequestShape,
+} from '../core/windows-app-decision.js';
+import { lookupSequentialWindowsAppDecisionOutcome } from '../core/windows-app-decision-adapter.js';
 import { windowsOriginForMessage, windowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
@@ -3408,6 +3412,218 @@ describe('GPT-Live authoritative client events', () => {
       expect(workspaceCommandsSent).toHaveLength(1);
       expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'control', ref: 'dark_mode', action: 'enable' });
       expect(piInputs).toHaveLength(1);
+    }, 30_000);
+
+    it('pins starting dispatchOrigin while revoking mid-utterance windowsTabGrant and records group.id in app.windowsAppTurnLedger for once-only replay protection', async () => {
+      const writes: Array<{ id: string; role: string; text: string }> = [];
+      const store = {
+        createSession: async () => ({ id: '903', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          const id = String(4000 + writes.length);
+          writes.push({ id, role: input.role, text: input.text });
+          return {
+            id,
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+          } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+
+      const logs: string[] = [];
+      const decisionBodies: ReflexDecisionRequestShape[] = [];
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'jev',
+        getJevApiKey: async () => 'test-key',
+        fetcher: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          decisionBodies.push(body);
+          return new Response(
+            JSON.stringify(
+              makeAnswers(body, {
+                addressed: noulAnswer(0.99),
+                intent: choiceAnswer('action', 0.99),
+                target: choiceAnswer('main_agent', 0.96),
+                whole_request: noulAnswer(0.99),
+                win_app_route: choiceAnswer('control', 0.99),
+                win_app_control_action: choiceAnswer('enable', 0.99),
+                win_app_control_target: choiceAnswer('t_0', 0.99),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
+
+      const piInputs: ConversationAgentInput[] = [];
+      const relay = await startRelay(
+        store,
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            yield 'PI fallback.';
+          },
+        },
+        logs,
+        {
+          reflexClassifier,
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+          modules: [{ id: 'workspace-v2-voice', tools: [workspaceCommandTool], registerRoutes: async () => {} }],
+        },
+      );
+
+      const lease = crypto.randomUUID();
+      const grantA = crypto.randomUUID();
+      const tabId = `web-${crypto.randomUUID()}`;
+      const workspaceCommandsSent: WorkspaceCommand[] = [];
+      const connection = relay.broker.connect(
+        relay.owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            const cmd = data.command as WorkspaceCommand;
+            workspaceCommandsSent.push(cmd);
+            setImmediate(() =>
+              relay.broker.acknowledge(
+                relay.owner,
+                connection.sessionId,
+                cmd.commandId,
+                true,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                lease,
+              ),
+            );
+          }
+          return true;
+        },
+        false,
+        lease,
+      );
+      const snapshotWithTab: WorkspaceSnapshot = {
+        ...v2Snapshot,
+        windows: [...v2Snapshot.windows, { viewId: tabId, title: 'Docs', state: 'open' }],
+      };
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, snapshotWithTab, lease);
+
+      // Start call bound to browser tab + grantA.
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId },
+        windowsTabGrant: grantA,
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'session.input_audio.append'), 'voice audio forwarded');
+      expect(relay.broker.windowsBrowser.isRevoked(grantA)).toBe(false);
+
+      const send = (event: Record<string, unknown>) => relay.upstreamSockets[0]!.send(JSON.stringify(event));
+      const commentary = () => relay.upstreamEvents.filter(e => e.type === 'session.commentary.append');
+
+      // Start utterance 1 under browser + grantA, then revoke grantA mid-utterance via jarvis.voice.windows.context
+      // before the delegation quiet window completes!
+      send({
+        type: 'session.input_transcript.delta',
+        event_id: 'ev-rev-1',
+        delta: 'Turn on Dark mode',
+        start_ms: 0,
+        end_ms: 100,
+      });
+      send({
+        type: 'session.delegation.created',
+        event_id: 'del-rev-1',
+        offset_ms: 150,
+        delegation: { id: 'del-v2-revoke', target: 'client' },
+      });
+      await settle(liveSockets);
+
+      // Mid-utterance context update switches to desktop (dropping grantA -> immediate revocation).
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.windows.context',
+        revision: 1,
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      await until(
+        () => relay.received.some((e) => e.type === 'jarvis.voice.windows.context.result' && e.revision === 1),
+        'context update ack',
+      );
+      expect(relay.broker.windowsBrowser.isRevoked(grantA)).toBe(true);
+
+      await until(() => commentary().length >= 1, 'commentary for del-v2-revoke');
+
+      // Utterance 1 kept pinned starting surface 'browser' while stripping revoked grantA (windows_tab_shared === false).
+      expect(decisionBodies).toHaveLength(1);
+      expect(decisionBodies[0]!.state.windows_surface).toBe('browser');
+      expect(decisionBodies[0]!.state.windows_tab_shared).toBe(false);
+      expect((decisionBodies[0]!.questions.whole_request as { instructions: string }).instructions).toBe(
+        WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS,
+      );
+      expect(workspaceCommandsSent).toHaveLength(1);
+      expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'control', ref: 'dark_mode', action: 'enable' });
+      expect(piInputs).toHaveLength(0);
+
+      // Extract the real group.id from the relay's voice.pi_turn_started log and verify app.windowsAppTurnLedger recorded it.
+      const turnStartedLog = logs
+        .map((line) => { try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; } })
+        .find((entry) => entry?.msg === 'voice.pi_turn_started' && entry.delegationId === 'del-v2-revoke');
+      expect(typeof turnStartedLog?.groupId).toBe('string');
+      const groupId1 = String(turnStartedLog!.groupId);
+
+      const pinnedOrigin: WindowsTurnOrigin = {
+        clientId: lease,
+        ownerId: relay.owner,
+        surface: 'browser',
+        tabId,
+      };
+      const fakeReq = {
+        principal: { objectId: relay.owner },
+        server: relay.app,
+      } as unknown as Parameters<typeof lookupSequentialWindowsAppDecisionOutcome>[0];
+      const ledgerHit = windowsTurn.run(pinnedOrigin, () =>
+        lookupSequentialWindowsAppDecisionOutcome(fakeReq, {
+          text: 'Turn on Dark mode',
+          channel: 'voice',
+          voiceMode: 'final',
+          turnId: groupId1,
+          origin: pinnedOrigin,
+          turnLedger: relay.app.windowsAppTurnLedger,
+        }),
+      );
+      expect(ledgerHit.status).toBe('replay');
+      if (ledgerHit.status === 'replay') {
+        expect(ledgerHit.outcome.kind).toBe('control_applied');
+        expect(ledgerHit.outcome.dispatched).toBe(true);
+      }
+
+      // Utterance 2 picks up the new 'desktop' context + fresh group.id and executes cleanly once.
+      send({
+        type: 'session.input_transcript.delta',
+        event_id: 'ev-rev-2',
+        delta: 'Turn on Dark mode',
+        start_ms: 400,
+        end_ms: 500,
+      });
+      send({
+        type: 'session.delegation.created',
+        event_id: 'del-rev-2',
+        offset_ms: 550,
+        delegation: { id: 'del-v2-after-revoke', target: 'client' },
+      });
+      await until(() => commentary().length >= 2, 'commentary for del-v2-after-revoke');
+      expect(decisionBodies).toHaveLength(2);
+      expect(decisionBodies[1]!.state.windows_surface).toBe('desktop');
+      expect(decisionBodies[1]!.state.windows_tab_shared).toBe(false);
+      expect(workspaceCommandsSent).toHaveLength(2);
+      const turnStartedLog2 = logs
+        .map((line) => { try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; } })
+        .find((entry) => entry?.msg === 'voice.pi_turn_started' && entry.delegationId === 'del-v2-after-revoke');
+      expect(typeof turnStartedLog2?.groupId).toBe('string');
+      expect(turnStartedLog2?.groupId).not.toBe(groupId1);
     }, 30_000);
   });
 });

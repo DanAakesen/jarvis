@@ -6,6 +6,7 @@ import {
   WINDOWS_APP_DECISION_STATE_KEY,
   WINDOWS_APP_OPAQUE_SELECTION_REF,
   WINDOWS_APP_V2_ACTION_ENUM_TEXT,
+  WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS,
   WINDOWS_DRAFT_TEXT_MAX_LENGTH,
   WINDOWS_NOTE_TITLE_MAX_LENGTH,
   WINDOWS_OWNER_TEXT_MAX_CHARS,
@@ -4036,8 +4037,12 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       expect(targetQ.criteria[termKey]).toContain('main_agent');
     }
 
-    // whole_request acknowledges single v2 commands in windows_app
+    // whole_request acknowledges single v2 commands in windows_app using consistent numeric 1/0 wording
     expect(wholeQ.instructions).toContain('windows_app');
+    expect(wholeQ.instructions).toContain('answer 1');
+    expect(wholeQ.instructions).toContain('Answer 0');
+    expect(wholeQ.instructions).not.toContain('answer yes');
+    expect(wholeQ.instructions).not.toContain('Answer no');
 
     // Parallel questions are self-contained from shared state: ZERO `win_app_*` question-ID references in any prompt text.
     for (const [qKey, qVal] of Object.entries(merged.questions)) {
@@ -4049,6 +4054,35 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         }
       }
     }
+  });
+
+  it('reconciles the real #2553 reflex Windows whole_request prompt into one consistent numeric 1/0 v2 rule without contradictory v1 exclusions', () => {
+    const v1ReflexWholeRequest =
+      'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command, or an eligible safe PC media or pause-task utility command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task — including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that single standalone command. Answer 0 if the message is a mixed request combining multiple actions, ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, Chrome or another external browser, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of a single command.';
+
+    const aligned = alignWholeRequestQuestionForV2({
+      type: 'noul',
+      instructions: v1ReflexWholeRequest,
+    }) as { type: string; instructions: string };
+
+    expect(aligned.instructions).toBe(WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS);
+    // Zero contradictory v1-only text or yes/no wording remains
+    expect(aligned.instructions).not.toContain('Looking only at state.text, state.windows_surface, and state.windows_tab_shared');
+    expect(aligned.instructions).not.toContain('a question or request to read/list/describe information');
+    expect(aligned.instructions).not.toContain('answer yes');
+    expect(aligned.instructions).not.toContain('Answer no');
+    // Consistent numeric 1/0 rule covering windows_app controls, factual show-data, and all safety guards
+    expect(aligned.instructions).toContain('Looking at state.text, state.windows_app, state.windows_surface, and state.windows_tab_shared');
+    expect(aligned.instructions).toContain('Answer 1');
+    expect(aligned.instructions).toContain('Answer 0');
+    expect(aligned.instructions).toContain(WINDOWS_APP_V2_ACTION_ENUM_TEXT);
+    expect(aligned.instructions).toContain('standalone factual app data view/question covered by `windows_app`');
+    expect(aligned.instructions).toContain('negates the action');
+    expect(aligned.instructions).toContain('conditional or delayed/later');
+    expect(aligned.instructions).toContain('combines multiple actions');
+
+    // Idempotent when called repeatedly
+    expect(alignWholeRequestQuestionForV2(aligned)).toEqual(aligned);
   });
 
   it('rejects any non-whitespace past tok_47 when tokensTruncated across append, replace text/match, and note title, while allowing exact full spans and quote/tail/block payloads', () => {

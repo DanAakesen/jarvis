@@ -1415,28 +1415,41 @@ const baseWindowsTerminalNoneScopeAddenda: Readonly<Record<string, string>> = Ob
   windows_command_unsupported:
     ' Applies only to unsupported window, panel, navigation, and internal-browser commands; do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `none` instead).',
 });
+export const WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS =
+  `Looking at state.text, state.windows_app, state.windows_surface, and state.windows_tab_shared, is Dan's whole message only a single unconditional, immediate, non-negated Jarvis Windows app command, internal browser command, or eligible safe PC media or pause-task utility command — including navigating Jarvis, controlling a workspace window, panel, layout, or Windows app screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}), showing or answering a standalone factual app data view/question covered by \`windows_app\` (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}), opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task (including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen) — with nothing else requested? Answer 1 if the entire message is only that single unconditional, immediate, non-negated command or factual app data view/question, OR that single \`windows_app\` command/view paired only with explicitly requested separate analysis, advice, or recommendations on its result. Answer 0 if the message negates the action (for example telling Jarvis not to save or change), makes it conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question or read/list/describe request outside Jarvis's \`windows_app\` data views, or asks for external work (email, reminders, calendar writes or general calendar reasoning outside \`windows_app\` views, memory, web search, Chrome or another external browser, or another installed PC app), even if analysis or advice is also requested.`;
+
 const baseWholeRequestV2Addendum =
-  ` When \`text\` is a single unconditional, immediate, non-negated Windows app screen-control action (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}) or factual app data view/question (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}) covered by \`windows_app\` — even when absent from the base target list — answer yes if it is standalone OR paired only with explicitly requested separate analysis, advice, or recommendations on the result. Answer no if \`text\` negates the action (for example telling Jarvis not to save or change), makes it conditional or delayed/later, combines a second action, or asks for external work (email, reminders, calendar writes, memory, web search, external browser, or another installed PC app), even if analysis or advice is also requested.`;
+  ` Looking at state.text and state.windows_app, answer 1 when state.text is a single unconditional, immediate, non-negated Windows app control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}) or factual app data view/question (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}) covered by \`windows_app\`, standalone or paired only with explicitly requested separate analysis. Answer 0 if it negates the action, is conditional or delayed/later, combines multiple actions, is conversation, asks outside \`windows_app\` views, or asks for external work (email, reminders, calendar writes, memory, web search, external browser, other PC apps).`;
+
+const reflexWindowsWholeRequestPattern = /Looking only at state\.text|state\.windows_surface|questions, reads, lists, or calendar/u;
 const baseNeedsConfirmationV2Addendum =
   ' Reversible Windows v2 controls (open, select, resume, activate, enable, disable, staged append/replace/grow/shrink/move-before/move-after edits), read-only `show-data` queries, and explicit user-requested save actions on a visible draft/layout need no extra confirmation; still answer yes for any destructive, irreversible, external, credential/permission, spending, or unrequested save action.';
 
 /**
- * Aligns a base `whole_request` noul question with Windows v2 screen-control actions and factual
- * `show-data` queries before final request byte measurement (used by both eligible and degraded v2 paths).
+ * Reconciles a base `whole_request` noul question with Windows v2 screen-control actions and factual
+ * `show-data` queries as one consistent numeric 1/0 rule before final request byte measurement
+ * (used by both eligible and degraded v2 paths; leaves v1 requests untouched).
  */
 export function alignWholeRequestQuestionForV2(question: unknown): unknown {
+  if (!isPlainRecord(question) || question.type !== 'noul' || typeof question.instructions !== 'string') {
+    return question;
+  }
   if (
-    isPlainRecord(question) &&
-    question.type === 'noul' &&
-    typeof question.instructions === 'string' &&
-    !question.instructions.includes(baseWholeRequestV2Addendum)
+    question.instructions === WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS ||
+    question.instructions.includes(baseWholeRequestV2Addendum)
   ) {
+    return question;
+  }
+  if (reflexWindowsWholeRequestPattern.test(question.instructions)) {
     return {
       ...question,
-      instructions: `${question.instructions}${baseWholeRequestV2Addendum}`,
+      instructions: WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS,
     };
   }
-  return question;
+  return {
+    ...question,
+    instructions: `${question.instructions}${baseWholeRequestV2Addendum}`,
+  };
 }
 
 function formatChoiceKeyList(keys: readonly string[]): string {

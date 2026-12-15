@@ -43,6 +43,7 @@ import {
   WINDOWS_APP_DECISION_QUESTION_PREFIX,
   WINDOWS_APP_DECISION_STATE_KEY,
   WINDOWS_APP_OPAQUE_SELECTION_REF,
+  WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS,
   type ReflexDecisionRequestShape,
   type WindowsAppShowDataPlanOutcome,
 } from './windows-app-decision.js';
@@ -2994,10 +2995,11 @@ describe('windows-app-decision-adapter', () => {
         fallbackToPi: true,
       });
 
-      // 6c. Voice final stops on contradicted action or partial-only whole_request (af1044f43 rules).
-      for (const [label, extraAnswers, expectedReason] of [
-        ['contradicted', { complete_command: noul(0.98), contradicted_action: choice('prior_act', 0.94) }, 'contradicted_by_final_transcript'],
-        ['whole_request', { complete_command: noul(0.98), whole_request: noul(0.35) }, 'partial_request'],
+      // 6c. Voice final stops on contradicted action, uncertain whole_request (ambiguous), and clear negative whole_request (partial_request).
+      for (const [label, extraAnswers, expectedCode, expectedReason] of [
+        ['contradicted', { complete_command: noul(0.98), contradicted_action: choice('prior_act', 0.94) }, 'refused', 'contradicted_by_final_transcript'],
+        ['whole_request_uncertain', { complete_command: noul(0.98), whole_request: noul(0.35) }, 'ambiguous', 'whole_request_uncertain'],
+        ['whole_request_negative', { complete_command: noul(0.98), whole_request: noul(0.05) }, 'unsupported', 'partial_request'],
       ] as const) {
         const rawVoice = makeBaseDecisionRequest(appendText, { voice: true });
         const voiceQuestions: Record<string, unknown> = { ...rawVoice.questions };
@@ -3008,7 +3010,7 @@ describe('windows-app-decision-adapter', () => {
             criteria: { none: 'No contradiction', prior_act: 'Contradicted prior action' },
           };
         }
-        if (label === 'whole_request') {
+        if (label.startsWith('whole_request')) {
           voiceQuestions.whole_request = { type: 'noul', question: 'Whole request satisfied?' };
         }
         const baseVoice: ReflexDecisionRequestShape = { ...rawVoice, questions: voiceQuestions };
@@ -3037,6 +3039,7 @@ describe('windows-app-decision-adapter', () => {
         );
         expect(res.outcome.kind).toBe('error');
         if (res.outcome.kind === 'error') {
+          expect(res.outcome.code).toBe(expectedCode);
           expect(res.outcome.reason).toBe(expectedReason);
           expect(res.outcome.dispatchState).toBe('not_sent');
           expect(res.outcome.fallbackToPi).toBe(false);
@@ -13355,6 +13358,680 @@ describe('windows-app-decision-adapter', () => {
         dispatchState: 'not_sent',
         fallbackToPi: false,
       });
+    });
+  });
+
+  describe('5354ddabc independent review: reconciled v2 whole_request, degraded activeChoices & effective caps, uncertain vs clear negative, missing principal & audit store', () => {
+    function createReflexTestHarness(options?: {
+      readonly snapshot?: WorkspaceSnapshot;
+      readonly stale?: boolean;
+      readonly omitPrincipal?: boolean;
+      readonly omitToolCallStore?: boolean;
+    }): TestHarness {
+      const base = createTestHarness(options?.snapshot ? { snapshot: options.snapshot } : undefined);
+      if (options?.stale) {
+        base.setNow(Date.parse('2026-03-29T10:31:00.000Z'));
+      }
+      const safeWorkspaceTool: RegisteredTool = {
+        name: 'workspace_command',
+        moduleId: 'workspace',
+        description: 'Workspace command',
+        inputSchema: { type: 'object', properties: {} },
+        reflexSafe: true,
+        execute: async () => ({ ok: true }),
+      };
+      const serverOverrides: Record<string, unknown> = {
+        jarvisActivityHub: { publish: vi.fn() },
+        systemHealthDiagnostics: { record: vi.fn() },
+        jarvisTools: {
+          list: () => [safeWorkspaceTool],
+          get: (name: string) => (name === 'workspace_command' ? safeWorkspaceTool : base.request.server.jarvisTools.get(name)),
+        },
+        ...(options?.omitToolCallStore ? { toolCallStore: undefined } : {}),
+      };
+      const request = Object.assign(Object.create(base.request), {
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        routeOptions: { url: '/chat' },
+        ...(options?.omitPrincipal ? { principal: undefined } : {}),
+        server: Object.assign(Object.create(base.request.server), serverOverrides),
+      }) as FastifyRequest;
+      return { ...base, request };
+    }
+
+    it('(1) sends one reconciled numeric 1/0 whole_request payload on eligible & degraded v2 Chat/Voice turns while keeping v1 #2553 whole_request unchanged', async () => {
+      const capturedBodies: Array<{ label: string; body: ReflexDecisionRequestShape }> = [];
+      let currentLabel = 'init';
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'jev',
+        getJevApiKey: async () => 'test-key',
+        fetcher: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          capturedBodies.push({ label: currentLabel, body });
+          const hasV2Route = Object.hasOwn(body.questions, 'win_app_route');
+          const hasTarget = Object.hasOwn(body.questions, 'target');
+          return new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice('other', 0.98),
+                ...(hasTarget ? { target: choice('main_agent', 0.97) } : {}),
+                whole_request: noul(0.03),
+                ...(hasV2Route ? { win_app_route: choice('noncommand', 0.99) } : {}),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      const classifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
+
+      // 1a. Eligible v2 Chat & Voice turns
+      const v2Harness = createReflexTestHarness({ snapshot: makeRichV2Snapshot() });
+      currentLabel = 'v2-chat-eligible';
+      const v2ChatRes = await windowsTurn.run(v2Harness.origin, () =>
+        runReflexTurn(v2Harness.request, classifier, 'Show my steps today', 'msg-5354-v2-chat', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 2_000,
+          turnId: 'turn-5354-v2-chat',
+        }),
+      );
+      expect(v2ChatRes).toBeNull();
+
+      currentLabel = 'v2-voice-eligible';
+      const v2VoiceRes = await windowsTurn.run(v2Harness.origin, () =>
+        runReflexTurn(v2Harness.request, classifier, 'Show my steps today', 'msg-5354-v2-voice', new AbortController().signal, {
+          source: 'voice-final',
+          budgetMs: 2_000,
+          turnId: 'turn-5354-v2-voice',
+        }),
+      );
+      expect(v2VoiceRes).toBeNull();
+
+      // 1b. Degraded v2 Chat turn (stale snapshot -> degraded win_app_route)
+      const degradedHarness = createReflexTestHarness({
+        snapshot: makeRichV2Snapshot(),
+        stale: true,
+      });
+      currentLabel = 'v2-chat-degraded';
+      const v2DegradedRes = await windowsTurn.run(degradedHarness.origin, () =>
+        runReflexTurn(degradedHarness.request, classifier, 'Hello Jarvis', 'msg-5354-v2-deg', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 2_000,
+          turnId: 'turn-5354-v2-deg',
+        }),
+      );
+      expect(v2DegradedRes).toBeNull();
+
+      // 1c. Unchanged v1 client turn
+      const v1Harness = createReflexTestHarness({ snapshot: makeV1Snapshot() });
+      currentLabel = 'v1-chat';
+      const v1Res = await windowsTurn.run(v1Harness.origin, () =>
+        runReflexTurn(v1Harness.request, classifier, 'Hello Jarvis', 'msg-5354-v1', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 2_000,
+          turnId: 'turn-5354-v1',
+        }),
+      );
+      expect(v1Res).toBeNull();
+
+      const byLabel = new Map(capturedBodies.map((entry) => [entry.label, entry.body]));
+      for (const label of ['v2-chat-eligible', 'v2-voice-eligible', 'v2-chat-degraded'] as const) {
+        const wholeQ = byLabel.get(label)!.questions.whole_request as { instructions: string };
+        expect(wholeQ.instructions, `exact full v2 whole_request payload for ${label}`).toBe(
+          WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS,
+        );
+        expect(wholeQ.instructions).not.toContain('Looking only at state.text, state.windows_surface, and state.windows_tab_shared');
+        expect(wholeQ.instructions).not.toContain('answer yes');
+        expect(wholeQ.instructions).not.toContain('Answer no');
+        expect(wholeQ.instructions).not.toContain('a question or request to read/list/describe information');
+      }
+
+      const v1WholeQ = byLabel.get('v1-chat')!.questions.whole_request as { instructions: string };
+      expect(v1WholeQ.instructions).toContain('Looking only at state.text, state.windows_surface, and state.windows_tab_shared');
+      expect(v1WholeQ.instructions).toContain('a question or request to read/list/describe information');
+      expect(v1WholeQ.instructions).not.toBe(WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS);
+    });
+
+    it('(2) recomputes degraded activeChoices cleanly when target is removed, enforces caller & hard maxChoices/maxRequestBytes after dedup/degraded, and fails explicitly with zero silent PI or substitute', async () => {
+      const staleHarness = createReflexTestHarness({
+        snapshot: makeRichV2Snapshot(),
+        stale: true,
+      });
+
+      // Build oversized non-app targets (> 256 KiB and > 255 choices if not stripped) passed via extraWindowsTargets.
+      const dummyTool: RegisteredTool = {
+        name: 'pc_media_control',
+        moduleId: 'pc',
+        description: 'PC media control',
+        inputSchema: { type: 'object', properties: {} },
+        reflexSafe: true,
+        execute: async () => ({ ok: true }),
+      };
+      const hugeNonAppTargets: ReflexTarget[] = Array.from({ length: 280 }, (_, idx) => ({
+        choice: `pc_bulk_extra_${idx}`,
+        description: `Safe bulk utility ${idx} ${'x'.repeat(1000)}`,
+        tool: dummyTool,
+        arguments: { operation: 'noop', idx },
+      }));
+
+      let calls = 0;
+      let routeToReturn: 'noncommand' | 'control' = 'noncommand';
+      const seenBodies: ReflexDecisionRequestShape[] = [];
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'jev',
+        getJevApiKey: async () => 'test-key',
+        fetcher: async (_url, init) => {
+          calls += 1;
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          seenBodies.push(body);
+          return new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice(routeToReturn === 'noncommand' ? 'other' : 'action', 0.99),
+                whole_request: noul(routeToReturn === 'noncommand' ? 0.04 : 0.95),
+                win_app_route: choice(routeToReturn, 0.99),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      const classifier = createJevReflexClassifier(decisions.resolve, decisions.fetch, {
+        maxRequestBytes: 32_768,
+        maxChoices: 6, // Exactly fits minimal 6-choice win_app_route once oversized target is removed!
+      });
+
+      // 2a. Degraded minimal route (target removed, activeChoices = {}): clear ordinary conversation reaches PI cleanly!
+      routeToReturn = 'noncommand';
+      const chatConv = await windowsTurn.run(staleHarness.origin, () =>
+        runReflexTurn(staleHarness.request, classifier, 'How is the weather today?', 'msg-5354-deg-conv', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 2_000,
+          turnId: 'turn-5354-deg-conv',
+          extraWindowsTargets: () => hugeNonAppTargets,
+        }),
+      );
+      expect(chatConv).toBeNull();
+      expect(calls).toBe(1);
+      expect(staleHarness.sentCommands).toHaveLength(0);
+      expect(Object.hasOwn(seenBodies[0]!.questions, 'target')).toBe(false);
+      expect(Object.hasOwn(seenBodies[0]!.questions, 'win_app_route')).toBe(true);
+      expect(measureDecisionRequest(seenBodies[0]!).largestChoiceQuestionOptions).toBeLessThanOrEqual(6);
+
+      // 2b. Degraded minimal route: app command stops with explicit degraded error, 0 dispatches, 0 PI, never executes substitute.
+      routeToReturn = 'control';
+      const chatCmd = await windowsTurn.run(staleHarness.origin, () =>
+        runReflexTurn(staleHarness.request, classifier, 'Turn on Dark mode', 'msg-5354-deg-cmd', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 2_000,
+          turnId: 'turn-5354-deg-cmd',
+          extraWindowsTargets: () => hugeNonAppTargets,
+        }),
+      );
+      expect(chatCmd).not.toBeNull();
+      expect(chatCmd?.terminalStatus).toBe('stale');
+      expect(chatCmd?.result).toMatchObject({ reason: 'stale_snapshot', fallbackToPi: false, dispatched: false });
+      expect(calls).toBe(2);
+      expect(staleHarness.sentCommands).toHaveLength(0);
+
+      // 2c. Smaller caller maxChoices = 5 (< 6 options in win_app_route): fails explicitly on degraded with 0 Decision calls & 0 PI.
+      const tooSmallChoiceClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch, {
+        maxChoices: 5,
+      });
+      const degChoiceFail = await windowsTurn.run(staleHarness.origin, () =>
+        runReflexTurn(staleHarness.request, tooSmallChoiceClassifier, 'Hello Jarvis', 'msg-5354-deg-choice-fail', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 2_000,
+          turnId: 'turn-5354-deg-choice-fail',
+        }),
+      );
+      expect(degChoiceFail).not.toBeNull();
+      expect(degChoiceFail?.result).toMatchObject({
+        reason: 'decision_choice_limit_exceeded',
+        terminal: true,
+        fallbackToPi: false,
+        dispatched: false,
+      });
+      expect(calls).toBe(2);
+
+      // 2d. Smaller caller maxChoices = 6 on eligible v2 turn (win_app_control_action has > 6 choices): explicit decision_choice_limit_exceeded, 0 calls, 0 PI.
+      const freshHarness = createReflexTestHarness({ snapshot: makeRichV2Snapshot() });
+      const eligibleChoiceFail = await windowsTurn.run(freshHarness.origin, () =>
+        runReflexTurn(freshHarness.request, classifier, 'Turn on Dark mode', 'msg-5354-el-choice-fail', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 2_000,
+          turnId: 'turn-5354-el-choice-fail',
+        }),
+      );
+      expect(eligibleChoiceFail).not.toBeNull();
+      expect(eligibleChoiceFail?.result).toMatchObject({
+        reason: 'decision_choice_limit_exceeded',
+        terminal: true,
+        fallbackToPi: false,
+        dispatched: false,
+      });
+      expect(calls).toBe(2);
+      expect(freshHarness.sentCommands).toHaveLength(0);
+
+      // 2e. Smaller caller maxRequestBytes too small even for minimal degraded route -> explicit decision_request_too_large, 0 calls, 0 PI.
+      const tinyByteClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch, {
+        maxRequestBytes: 512,
+      });
+      const tinyByteFail = await windowsTurn.run(freshHarness.origin, () =>
+        runReflexTurn(freshHarness.request, tinyByteClassifier, 'Turn on Dark mode', 'msg-5354-byte-fail', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 2_000,
+          turnId: 'turn-5354-byte-fail',
+        }),
+      );
+      expect(tinyByteFail).not.toBeNull();
+      expect(tinyByteFail?.result).toMatchObject({
+        reason: 'decision_request_too_large',
+        terminal: true,
+        fallbackToPi: false,
+        dispatched: false,
+      });
+      expect(calls).toBe(2);
+
+      // 2f. Eligible turn with > 256 KiB of duplicate v1 control targets: dedup runs BEFORE byte/choice checks so eligible v2 succeeds!
+      const dupV1Targets: WindowsAppBaseReflexTarget[] = Array.from({ length: 300 }, (_, idx) => ({
+        choice: `workspace_dup_ctrl_${idx}`,
+        tool: { name: 'workspace_command' },
+        arguments: { operation: 'control', ref: 'dark_mode', action: 'enable', revision: 7, pad: 'z'.repeat(1000) },
+      }));
+      const baseWithHugeDups: ReflexDecisionRequestShape = {
+        ...makeBaseDecisionRequest('Turn on Dark mode'),
+        questions: {
+          ...makeBaseDecisionRequest('Turn on Dark mode').questions,
+          target: {
+            type: 'choice',
+            instructions: 'Choose target.',
+            criteria: {
+              main_agent: 'Main assistant.',
+              ...Object.fromEntries(dupV1Targets.map((t) => [t.choice, `Duplicate v1 control ${'p'.repeat(1000)}`])),
+            },
+          },
+        },
+      };
+      expect(Buffer.byteLength(JSON.stringify(baseWithHugeDups), 'utf8')).toBeGreaterThan(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+      const dedupPrep = windowsTurn.run(freshHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(freshHarness.request, baseWithHugeDups, {
+          text: 'Turn on Dark mode',
+          channel: 'chat',
+          turnId: 'turn-5354-dedup-first',
+          baseTargets: dupV1Targets,
+        }),
+      );
+      expect(dedupPrep.status).toBe('eligible');
+      if (dedupPrep.status === 'eligible') {
+        expect(dedupPrep.metrics.augmentedBytes).toBeLessThanOrEqual(WINDOWS_DECISION_MAX_REQUEST_BYTES);
+        expect(dedupPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
+        expect(dedupPrep.metrics.deduplicatedV1ControlTargets).toBe(300);
+      }
+    });
+
+    it('(3) distinguishes uncertain whole_request (ambiguous), clear negative negated/mixed mutation (unsupported, never PI), and legitimate noncommand/pi_analysis across real Chat and Voice', async () => {
+      const harness = createReflexTestHarness({ snapshot: makeRichV2Snapshot() });
+      let nextAnswers: (body: ReflexDecisionRequestShape) => Record<string, unknown> = () => ({});
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'jev',
+        getJevApiKey: async () => 'test-key',
+        fetcher: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          return new Response(
+            JSON.stringify(makeNativeDecisionResponse(body, nextAnswers(body))),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      const classifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
+
+      for (const source of ['chat', 'voice-final'] as const) {
+        // 3a. Uncertain whole_request (0.45) on matched control WITH separatePiAnalysisRequested (0.96) -> ambiguous, zero bypass, 0 dispatches, 0 PI.
+        nextAnswers = () => ({
+          addressed: noul(0.99),
+          intent: choice('action', 0.99),
+          target: choice('main_agent', 0.96),
+          whole_request: noul(0.45),
+          win_app_route: choice('control', 0.99),
+          win_app_control_action: choice('enable', 0.99),
+          win_app_control_target: choice('t_0', 0.99),
+          win_app_pi_analysis: noul(0.96),
+        });
+        const uncertainRes = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(harness.request, classifier, 'Turn on Dark mode and maybe advise me', `msg-5354-unc-${source}`, new AbortController().signal, {
+            source,
+            budgetMs: 2_000,
+            turnId: `turn-5354-unc-${source}`,
+          }),
+        );
+        expect(uncertainRes).not.toBeNull();
+        expect(uncertainRes?.terminalStatus).toBe('ambiguous');
+        expect(uncertainRes?.result).toMatchObject({
+          code: 'ambiguous',
+          reason: 'whole_request_uncertain',
+          fallbackToPi: false,
+          dispatched: false,
+        });
+
+        // 3b. Clear negative whole_request (0.05) on negated/mixed mutation WITH separatePiAnalysisRequested (0.96) -> unsupported / partial_request, NEVER sent to PI.
+        nextAnswers = () => ({
+          addressed: noul(0.99),
+          intent: choice('action', 0.99),
+          target: choice('main_agent', 0.96),
+          whole_request: noul(0.05),
+          win_app_route: choice('control', 0.99),
+          win_app_control_action: choice('save', 0.99),
+          win_app_control_target: choice('t_1', 0.99),
+          win_app_explicit_save: noul(0.99),
+          win_app_pi_analysis: noul(0.96),
+        });
+        const negatedRes = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(harness.request, classifier, "Don't save the draft and email Bob", `msg-5354-neg-${source}`, new AbortController().signal, {
+            source,
+            budgetMs: 2_000,
+            turnId: `turn-5354-neg-${source}`,
+          }),
+        );
+        expect(negatedRes).not.toBeNull();
+        expect(negatedRes?.terminalStatus).toBe('unsupported');
+        expect(negatedRes?.result).toMatchObject({
+          code: 'unsupported',
+          reason: 'partial_request',
+          fallbackToPi: false,
+          dispatched: false,
+        });
+
+        // 3c. Legitimate noncommand & pi_analysis handoff with clear negative whole_request (0.04) -> null (clean PI handoff).
+        for (const piScore of [0.05, 0.96] as const) {
+          nextAnswers = () => ({
+            addressed: noul(0.99),
+            intent: choice('question', 0.98),
+            target: choice('main_agent', 0.97),
+            whole_request: noul(0.04),
+            win_app_route: choice('noncommand', 0.99),
+            win_app_pi_analysis: noul(piScore),
+          });
+          const handoffRes = await windowsTurn.run(harness.origin, () =>
+            runReflexTurn(harness.request, classifier, 'Should I reschedule my week?', `msg-5354-pi-${piScore}-${source}`, new AbortController().signal, {
+              source,
+              budgetMs: 2_000,
+              turnId: `turn-5354-pi-${piScore}-${source}`,
+            }),
+          );
+          expect(handoffRes).toBeNull();
+        }
+      }
+
+      // 3d. Malformed whole_request (NaN) fails closed even when win_app_route is noncommand (eligible and degraded).
+      const preparedEligible = windowsTurn.run(harness.origin, () =>
+        prepareWindowsAppDecisionRequest(harness.request, makeBaseDecisionRequest('Hello'), {
+          text: 'Hello',
+          channel: 'chat',
+          turnId: 'turn-5354-bad-whole-el',
+        }),
+      );
+      expect(preparedEligible.status).toBe('eligible');
+      if (preparedEligible.status === 'eligible') {
+        const badWholeOutcome = await windowsTurn.run(harness.origin, () =>
+          executeWindowsAppDecisionOutcome(
+            harness.request,
+            preparedEligible,
+            makeNativeDecisionResponse(preparedEligible.request, {
+              win_app_route: choice('noncommand', 0.99),
+              whole_request: { type: 'noul', noul: Number.NaN },
+            }),
+            new AbortController().signal,
+            { timeZone: OWNER_ZONE },
+          ),
+        );
+        expect(badWholeOutcome).toMatchObject({
+          kind: 'error',
+          code: 'failed',
+          reason: 'decision_invalid_answer',
+          fallbackToPi: false,
+          dispatched: false,
+        });
+      }
+      expect(harness.sentCommands).toHaveLength(0);
+    });
+
+    it('(4) enforces missing principal across Chat HTTP 401 and eligible/degraded/error, and enforces missing toolCallStore across eligible, degraded, and error on real Chat & Voice turns', async () => {
+      // 4a. Real Chat HTTP route rejects missing principal with 401 (production turn authorization preserved).
+      const chatConfig = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+      const chatApp = buildApp(
+        chatConfig,
+        createLogger({ ...chatConfig, logLevel: 'silent' } as unknown as typeof chatConfig, undefined, new Writable({ write(_c, _e, cb) { cb(); } })),
+      );
+      await chatApp.ready();
+      try {
+        const unauthRes = await chatApp.inject({
+          method: 'POST',
+          url: '/api/conversation/message',
+          payload: { text: 'Turn on Dark mode' },
+        });
+        expect(unauthRes.statusCode).toBe(401);
+      } finally {
+        await chatApp.close();
+      }
+
+      // 4b. Direct prepare / execute / runReflexTurn with missing principal across eligible, degraded, and error -> zero context, zero dispatches.
+      const unauthHarness = createReflexTestHarness({ snapshot: makeRichV2Snapshot(), omitPrincipal: true });
+      const prepUnauth = windowsTurn.run(unauthHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(unauthHarness.request, makeBaseDecisionRequest('Turn on Dark mode'), {
+          text: 'Turn on Dark mode',
+          channel: 'chat',
+          turnId: 'turn-5354-unauth',
+        }),
+      );
+      expect(prepUnauth.status).toBe('ineligible');
+      if (prepUnauth.status === 'ineligible') {
+        expect(prepUnauth.reason).toBe('unauthorized');
+      }
+
+      // Prepare under authenticated owner, then strip principal before executeWindowsAppDecisionOutcome (eligible + degraded).
+      const authedEligibleHarness = createReflexTestHarness({ snapshot: makeRichV2Snapshot() });
+      const prepAuthedEl = windowsTurn.run(authedEligibleHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(authedEligibleHarness.request, makeBaseDecisionRequest('Turn on Dark mode'), {
+          text: 'Turn on Dark mode',
+          channel: 'chat',
+          turnId: 'turn-5354-strip-el',
+        }),
+      );
+      expect(prepAuthedEl.status).toBe('eligible');
+      if (prepAuthedEl.status === 'eligible') {
+        const strippedReq = { ...authedEligibleHarness.request, principal: undefined } as unknown as FastifyRequest;
+        const execUnauthEl = await windowsTurn.run(authedEligibleHarness.origin, () =>
+          executeWindowsAppDecisionOutcome(
+            strippedReq,
+            prepAuthedEl,
+            makeNativeDecisionResponse(prepAuthedEl.request, {
+              whole_request: noul(0.99),
+              win_app_route: choice('control', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+            }),
+            new AbortController().signal,
+            { timeZone: OWNER_ZONE },
+          ),
+        );
+        expect(execUnauthEl).toMatchObject({
+          kind: 'error',
+          code: 'refused',
+          reason: 'unauthorized',
+          fallbackToPi: false,
+          dispatched: false,
+        });
+      }
+
+      const authedDegHarness = createReflexTestHarness({ snapshot: makeRichV2Snapshot(), stale: true });
+      const prepAuthedDeg = windowsTurn.run(authedDegHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(authedDegHarness.request, makeBaseDecisionRequest('Turn on Dark mode'), {
+          text: 'Turn on Dark mode',
+          channel: 'chat',
+          turnId: 'turn-5354-strip-deg',
+        }),
+      );
+      expect(prepAuthedDeg.status).toBe('degraded');
+      if (prepAuthedDeg.status === 'degraded') {
+        const strippedReq = { ...authedDegHarness.request, principal: undefined } as unknown as FastifyRequest;
+        const execUnauthDeg = await windowsTurn.run(authedDegHarness.origin, () =>
+          executeWindowsAppDecisionOutcome(
+            strippedReq,
+            prepAuthedDeg,
+            makeNativeDecisionResponse(prepAuthedDeg.request, {
+              whole_request: noul(0.99),
+              win_app_route: choice('control', 0.99),
+            }),
+            new AbortController().signal,
+            { timeZone: OWNER_ZONE },
+          ),
+        );
+        expect(execUnauthDeg).toMatchObject({
+          kind: 'error',
+          code: 'refused',
+          reason: 'unauthorized',
+          fallbackToPi: false,
+          dispatched: false,
+        });
+      }
+
+      // runReflexTurn with missing principal never dispatches or leaks v2 state.
+      let unauthDecisionCalls = 0;
+      const unauthDecisions = createDecisionResolver({
+        getProvider: async () => 'jev',
+        getJevApiKey: async () => 'test-key',
+        fetcher: async (_url, init) => {
+          unauthDecisionCalls += 1;
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          expect(Object.hasOwn(body.state, WINDOWS_APP_DECISION_STATE_KEY)).toBe(false);
+          return new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice('action', 0.99),
+                target: choice('main_agent', 0.97),
+                whole_request: noul(0.99),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      const unauthClassifier = createJevReflexClassifier(unauthDecisions.resolve, unauthDecisions.fetch);
+      const unauthTurnRes = await windowsTurn.run(unauthHarness.origin, () =>
+        runReflexTurn(unauthHarness.request, unauthClassifier, 'Turn on Dark mode', 'msg-5354-unauth-run', new AbortController().signal, {
+          source: 'chat',
+          budgetMs: 2_000,
+          turnId: 'turn-5354-unauth-run',
+        }),
+      );
+      expect(unauthTurnRes).toBeNull();
+      expect(unauthHarness.sentCommands).toHaveLength(0);
+      expect(unauthDecisionCalls).toBeLessThanOrEqual(1);
+
+      // 4c. Missing toolCallStore across eligible, degraded, and error on real Chat & Voice turns.
+      let auditCalls = 0;
+      let auditRoute: 'control' | 'noncommand' = 'control';
+      const auditDecisions = createDecisionResolver({
+        getProvider: async () => 'jev',
+        getJevApiKey: async () => 'test-key',
+        fetcher: async (_url, init) => {
+          auditCalls += 1;
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          return new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice(auditRoute === 'control' ? 'action' : 'other', 0.99),
+                ...(Object.hasOwn(body.questions, 'target') ? { target: choice('main_agent', 0.97) } : {}),
+                whole_request: noul(auditRoute === 'control' ? 0.99 : 0.04),
+                win_app_route: choice(auditRoute, 0.99),
+                ...(auditRoute === 'control' && Object.hasOwn(body.questions, 'win_app_control_action')
+                  ? {
+                      win_app_control_action: choice('enable', 0.99),
+                      win_app_control_target: choice('t_0', 0.99),
+                    }
+                  : {}),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      const auditClassifier = createJevReflexClassifier(auditDecisions.resolve, auditDecisions.fetch);
+
+      const noAuditEligible = createReflexTestHarness({ snapshot: makeRichV2Snapshot(), omitToolCallStore: true });
+      const noAuditDegraded = createReflexTestHarness({ snapshot: makeRichV2Snapshot(), stale: true, omitToolCallStore: true });
+
+      for (const source of ['chat', 'voice-final'] as const) {
+        // Eligible matched control -> explicit audit_unavailable terminal error, 0 dispatches, 0 PI.
+        auditRoute = 'control';
+        const elCmd = await windowsTurn.run(noAuditEligible.origin, () =>
+          runReflexTurn(noAuditEligible.request, auditClassifier, 'Turn on Dark mode', `msg-5354-noaudit-el-${source}`, new AbortController().signal, {
+            source,
+            budgetMs: 2_000,
+            turnId: `turn-5354-noaudit-el-${source}`,
+          }),
+        );
+        expect(elCmd).not.toBeNull();
+        expect(elCmd?.terminalStatus).toBe('failed');
+        expect(elCmd?.result).toMatchObject({ reason: 'audit_unavailable', fallbackToPi: false, dispatched: false });
+        expect(noAuditEligible.sentCommands).toHaveLength(0);
+
+        // Eligible ordinary conversation -> hands off to PI cleanly with 0 dispatches.
+        auditRoute = 'noncommand';
+        const elConv = await windowsTurn.run(noAuditEligible.origin, () =>
+          runReflexTurn(noAuditEligible.request, auditClassifier, 'Hello Jarvis', `msg-5354-noaudit-elconv-${source}`, new AbortController().signal, {
+            source,
+            budgetMs: 2_000,
+            turnId: `turn-5354-noaudit-elconv-${source}`,
+          }),
+        );
+        expect(elConv).toBeNull();
+
+        // Degraded app command -> explicit degraded terminal error, 0 dispatches, 0 PI.
+        auditRoute = 'control';
+        const degCmd = await windowsTurn.run(noAuditDegraded.origin, () =>
+          runReflexTurn(noAuditDegraded.request, auditClassifier, 'Turn on Dark mode', `msg-5354-noaudit-deg-${source}`, new AbortController().signal, {
+            source,
+            budgetMs: 2_000,
+            turnId: `turn-5354-noaudit-deg-${source}`,
+          }),
+        );
+        expect(degCmd).not.toBeNull();
+        expect(degCmd?.terminalStatus).toBe('stale');
+        expect(degCmd?.result).toMatchObject({ reason: 'stale_snapshot', fallbackToPi: false, dispatched: false });
+        expect(noAuditDegraded.sentCommands).toHaveLength(0);
+
+        // Degraded ordinary conversation -> hands off to PI cleanly with 0 dispatches.
+        auditRoute = 'noncommand';
+        const degConv = await windowsTurn.run(noAuditDegraded.origin, () =>
+          runReflexTurn(noAuditDegraded.request, auditClassifier, 'Hello Jarvis', `msg-5354-noaudit-degconv-${source}`, new AbortController().signal, {
+            source,
+            budgetMs: 2_000,
+            turnId: `turn-5354-noaudit-degconv-${source}`,
+          }),
+        );
+        expect(degConv).toBeNull();
+
+        // Error state (overlong owner text > 20,000 UTF-16) -> explicit terminal error, 0 Decision calls, 0 dispatches, 0 PI.
+        const callsBeforeErr = auditCalls;
+        const errRes = await windowsTurn.run(noAuditEligible.origin, () =>
+          runReflexTurn(noAuditEligible.request, auditClassifier, 'a'.repeat(WINDOWS_OWNER_TEXT_MAX_CHARS + 1), `msg-5354-noaudit-err-${source}`, new AbortController().signal, {
+            source,
+            budgetMs: 2_000,
+            turnId: `turn-5354-noaudit-err-${source}`,
+          }),
+        );
+        expect(errRes).not.toBeNull();
+        expect(errRes?.terminalStatus).toBe('unsupported');
+        expect(errRes?.result).toMatchObject({ reason: 'input_exceeds_decision_bound', fallbackToPi: false, dispatched: false });
+        expect(auditCalls).toBe(callsBeforeErr);
+      }
+      expect(noAuditEligible.sentCommands).toHaveLength(0);
+      expect(noAuditDegraded.sentCommands).toHaveLength(0);
     });
   });
 });
