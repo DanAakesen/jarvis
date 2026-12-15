@@ -774,7 +774,10 @@ function registerVoiceRoute(
       // timed from here, so its log covers Decision, the open and the read rather than only the handover to speech.
       const fastPathStartedAt = clock.now();
       const fastPathRun = group.windowsOrigin && app.reflexClassifier
-        ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, group.windowsOrigin, captureSignal)
+        ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, group.windowsOrigin, captureSignal, {
+          turnId: group.id,
+          turnLedger: app.windowsAppTurnLedger,
+        })
         : undefined;
       const iphoneCapture = !group.windowsOrigin && iphoneVision
         ? await iphoneVision.capture(group.id, turnText, captureSignal)

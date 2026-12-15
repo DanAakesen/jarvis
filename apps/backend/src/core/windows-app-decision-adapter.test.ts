@@ -1,5 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
-import type { FastifyRequest } from 'fastify';
+import { randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   isWorkspaceCommand,
   isWorkspaceSnapshot,
@@ -8,6 +10,14 @@ import {
   type WorkspaceControlTargetEntry,
   type WorkspaceSnapshot,
 } from '@jarvis/contracts';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { createLogger } from '../logging.js';
+import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js';
+import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
+import { createConversationModule } from './conversation.js';
+import type { ConversationStore } from './conversation-store.js';
+import type { ToolCallStore } from './tool-calls.js';
 import {
   DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
   WindowsAppDecisionTurnLedger,
@@ -26,7 +36,12 @@ import {
   type ReflexDecisionRequestShape,
   type WindowsAppShowDataPlanOutcome,
 } from './windows-app-decision.js';
-import { createWorkspaceReflexTargets, type ReflexTarget } from './reflex.js';
+import {
+  createJevReflexClassifier,
+  createWorkspaceReflexTargets,
+  startWindowsVoiceFastPath,
+  type ReflexTarget,
+} from './reflex.js';
 import { runModelToolCall } from './tool-origin.js';
 import { ToolFailure, type RegisteredTool } from './tool-registry.js';
 import { type VaultNoteHistoryReader } from '../vault/index.js';
@@ -3126,6 +3141,700 @@ describe('windows-app-decision-adapter', () => {
         expect(refusalRes.outcome.dispatchState).toBe('sent_refused');
         expect(refusalRes.outcome.fallbackToPi).toBe(false);
       }
+    });
+  });
+
+  describe('real Chat and Voice pipeline integration (#2563 + #2553 + df73dd0ae)', () => {
+    const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+    const apps: FastifyInstance[] = [];
+    let sessionSeq = 900;
+
+    afterEach(async () => {
+      await Promise.all(apps.splice(0).map((app) => app.close()));
+    });
+
+    interface IntegratedOptions {
+      readonly clientVersion?: 1 | 2;
+      readonly snapshot?: WorkspaceSnapshot;
+      readonly onDecision: (req: ReflexDecisionRequestShape, attempt: number) => Response | Promise<Response>;
+      readonly workspaceAck?: (command: WorkspaceCommand) => { applied: boolean; reason?: string; outcome?: 'applied' | 'refused' | 'failed' };
+      readonly stepsToday?: number;
+    }
+
+    function createIntegratedWindowsPipeline(options: IntegratedOptions) {
+      const owner = config.auth.ownerObjectId;
+      const decisionRequests: ReflexDecisionRequestShape[] = [];
+      const workspaceCommandsSent: WorkspaceCommand[] = [];
+      const browserOpens: Array<Record<string, unknown>> = [];
+      const auditRows: Array<Record<string, unknown>> = [];
+      const logs: Array<Record<string, unknown>> = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const messages: Array<{ id: string; sessionId: string; role: string; text: string; replyToTurnId?: string }> = [];
+      let decisionCalls = 0;
+
+      const store = {
+        getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
+          const message = {
+            id: String(messages.length + 1),
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+            ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}),
+          };
+          messages.push(message);
+          return message;
+        },
+        getDanMessagesAfter: async () => [],
+        readRecentUserMessages: async () => [],
+      } as unknown as ConversationStore;
+
+      const piAgent: ConversationAgent = {
+        async *stream(input) {
+          piInputs.push(input);
+          yield 'PI analysis reply.';
+        },
+      };
+
+      const fetcher = (async (_url: unknown, init?: RequestInit) => {
+        decisionCalls += 1;
+        const parsed = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+        decisionRequests.push(parsed);
+        return options.onDecision(parsed, decisionCalls);
+      }) as typeof fetch;
+
+      const reflexClassifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        fetcher,
+      );
+
+      const healthQueryTool: RegisteredTool = {
+        name: 'health_query',
+        moduleId: 'health',
+        description: 'Health query stub',
+        inputSchema: { type: 'object', properties: {} },
+        execute: async () => ({
+          status: 'available',
+          items: [{ metric_date: new Date().toISOString().slice(0, 10), value: options.stepsToday ?? 8420 }],
+          total: 1,
+          limit: 200,
+          offset: 0,
+          coverage: { hasMore: false },
+        }),
+      };
+
+      const browserAgent = createBrowserAgent(
+        { decide: vi.fn(async () => ({ operation: 'done' as const, confidence: 1 })) },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) },
+      );
+
+      const logger = createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
+        write(chunk: Buffer, _encoding, done) {
+          for (const line of chunk.toString().split('\n').filter(Boolean)) {
+            logs.push(JSON.parse(line) as Record<string, unknown>);
+          }
+          done();
+        },
+      }));
+
+      const app = buildApp(config, logger, {
+        modules: [
+          createConversationModule(),
+          createBrowserAgentModule(browserAgent),
+          { id: 'workspace-v2-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+          { id: 'health', tools: [healthQueryTool], registerRoutes: async () => {} },
+        ],
+        auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+        conversationStore: store,
+        piAgent,
+        reflexClassifier,
+        ownerTimeZone: OWNER_ZONE,
+        toolCallStore: { record: async (row: Record<string, unknown>) => { auditRows.push(row); } } as unknown as ToolCallStore,
+      });
+      apps.push(app);
+
+      const broker = app.workspaceCommands;
+      const lease = randomUUID();
+      const tabId = `web-${randomUUID()}`;
+      const isV2 = (options.clientVersion ?? 2) === 2;
+      const connection = broker.connect(
+        owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            const command = data.command;
+            workspaceCommandsSent.push(command);
+            const verdict = options.workspaceAck
+              ? options.workspaceAck(command)
+              : { applied: true as const };
+            setImmediate(() => {
+              broker.acknowledge(
+                owner,
+                connection.sessionId,
+                command.commandId,
+                verdict.applied,
+                verdict.applied ? undefined : verdict.reason,
+                verdict.applied ? undefined : verdict.outcome,
+                undefined,
+                undefined,
+                lease,
+              );
+            });
+          }
+          return true;
+        },
+        false,
+        lease,
+      );
+
+      const defaultV2Snapshot: WorkspaceSnapshot = {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: 'view-notes', title: 'Notes', state: 'open', front: true }],
+        contextPanelOpen: false,
+        controlContext: {
+          version: 2,
+          surface: 'notes',
+          revision: 'rev-10',
+          targets: [
+            {
+              ref: 'nav_cal',
+              label: 'Calendar',
+              actions: ['select'],
+            },
+            {
+              ref: 'note_draft',
+              label: 'Meeting Notes',
+              actions: ['append', 'replace', 'save'],
+            },
+            {
+              ref: 'task_row_1',
+              label: 'Ship v2 integration',
+              actions: ['open', 'select'],
+            },
+          ],
+          recent: [
+            {
+              ref: 'rec_1',
+              label: 'Previous Sprint Note',
+              actions: ['resume'],
+            },
+          ],
+          showData: [...fullShowDataCapabilities],
+        },
+      };
+
+      const defaultV1Snapshot: WorkspaceSnapshot = {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: 'view-notes', title: 'Notes', state: 'open', front: true }],
+        contextPanelOpen: false,
+        controlContext: {
+          surface: 'notes',
+          revision: 'rev-v1',
+          targets: [
+            { ref: 'nav_cal', label: 'Calendar', actions: ['select'] },
+            { ref: 'task_row_1', label: 'Ship v2 integration', actions: ['open', 'select'] },
+          ],
+          recent: [{ ref: 'rec_1', label: 'Previous Sprint Note', actions: ['resume'] }],
+        },
+      };
+
+      expect(
+        broker.updateSnapshot(
+          owner,
+          connection.sessionId,
+          options.snapshot ?? (isV2 ? defaultV2Snapshot : defaultV1Snapshot),
+          lease,
+        ),
+      ).toBe(true);
+
+      broker.windowsBrowser.connect(owner, connection.sessionId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        if (frame.kind === 'open') browserOpens.push(frame as unknown as Record<string, unknown>);
+        setImmediate(() => {
+          broker.windowsBrowser.receipt(
+            owner,
+            connection.sessionId,
+            frame.id,
+            frame.tabId,
+            true,
+            frame.kind === 'open'
+              ? { tabId: frame.tabId }
+              : {
+                  tabId: frame.tabId,
+                  snapshotId: randomUUID(),
+                  title: 'YouTube',
+                  url: 'https://www.youtube.com/',
+                  text: 'YouTube Home',
+                  elements: [{ index: 0, role: 'link', name: 'Home', value: '' }],
+                },
+          );
+        });
+        return true;
+      });
+
+      const sessionId = String(++sessionSeq);
+      const headers = { authorization: 'Bearer a.b.c', 'content-type': 'application/json' };
+
+      const chatTurn = async (text: string) => {
+        const res = await app.inject({
+          method: 'POST',
+          url: `/conversation/sessions/${sessionId}/turns`,
+          headers,
+          payload: {
+            text,
+            windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+          },
+        });
+        const events = res.body.split('\n\n').filter(Boolean).map((frame) => ({
+          name: /^event: (.*)$/mu.exec(frame)![1]!,
+          data: JSON.parse(/^data: (.*)$/mu.exec(frame)![1]!) as Record<string, unknown>,
+        }));
+        const replyText = events
+          .filter((event) => event.name === 'delta' && typeof event.data.text === 'string')
+          .map((event) => String(event.data.text))
+          .join('');
+        return { statusCode: res.statusCode, events, replyText };
+      };
+
+      const voiceOrigin: WindowsTurnOrigin = {
+        ownerId: owner,
+        clientId: lease,
+        surface: 'desktop',
+        tabId,
+      };
+
+      const makeVoiceRequest = (): FastifyRequest => ({
+        principal: { objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' },
+        routeOptions: { url: '/voice/relay' },
+        compileValidationSchema: () => () => true,
+        log: app.log,
+        server: app,
+      } as unknown as FastifyRequest);
+
+      return {
+        app,
+        owner,
+        connection,
+        headers,
+        reflexClassifier,
+        decisionRequests,
+        getDecisionCalls: () => decisionCalls,
+        workspaceCommandsSent,
+        browserOpens,
+        auditRows,
+        logs,
+        piInputs,
+        chatTurn,
+        voiceOrigin,
+        makeVoiceRequest,
+      };
+    }
+
+    it('Chat entrypoint: runs ONE Decision request for v2 control (deduplicating v1 controls), preserves privacy & timing, and skips PI', async () => {
+      const secretLine = 'SECRET-NOTE-LINE-99';
+      const pipe = createIntegratedWindowsPipeline({
+        onDecision: (req) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(req, {
+                intent: choice('action', 0.98),
+                target: choice('main_agent', 0.95),
+                whole_request: noul(0.98),
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('append', 0.99),
+                win_app_control_target: choice('t_1', 0.99),
+                win_app_text_span: choice('quote_0', 0.99),
+                win_app_explicit_save: noul(0.02),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      });
+
+      const res = await pipe.chatTurn(`Append "${secretLine}" to my note`);
+
+      expect(res.statusCode).toBe(200);
+      expect(pipe.getDecisionCalls()).toBe(1);
+      expect(pipe.piInputs).toHaveLength(0);
+      expect(pipe.workspaceCommandsSent).toHaveLength(1);
+      expect(pipe.workspaceCommandsSent[0]).toMatchObject({
+        operation: 'control',
+        revision: 'rev-10',
+        ref: 'note_draft',
+        action: 'append',
+        text: secretLine,
+      });
+
+      // Verify single Decision request carried v2 questions and stripped duplicate v1 control choices.
+      const sentReq = pipe.decisionRequests[0]!;
+      expect(Object.keys(sentReq.questions)).toEqual(expect.arrayContaining(['target', 'win_app_route']));
+      const targetCriteria = (sentReq.questions.target as { criteria: Record<string, string> }).criteria;
+      const v1ControlChoices = Object.values(targetCriteria).filter((desc) => desc.includes('"operation":"control"'));
+      expect(v1ControlChoices).toHaveLength(0);
+
+      // Privacy: reply, audit rows, and structured logs must NEVER leak the secret draft text.
+      expect(res.replyText).toContain('Added text to');
+      expect(res.replyText).not.toContain(secretLine);
+      expect(JSON.stringify(pipe.auditRows)).not.toContain(secretLine);
+      expect(pipe.auditRows).toContainEqual(expect.objectContaining({
+        tool: 'workspace_command',
+        arguments: expect.objectContaining({ redacted: true, operation: 'control', action: 'append', ref: 'note_draft' }),
+        outcome: 'ok',
+      }));
+      expect(JSON.stringify(pipe.logs)).not.toContain(secretLine);
+
+      // Timing logs preserved across reflex_targets, jev, reflex_action, and chat.fast_path_turn.
+      expect(pipe.logs.some((entry) => entry.msg === 'chat.latency' && entry.phase === 'reflex_targets')).toBe(true);
+      expect(pipe.logs.some((entry) => entry.msg === 'chat.latency' && entry.phase === 'jev')).toBe(true);
+      expect(pipe.logs.some((entry) => entry.msg === 'chat.latency' && entry.phase === 'reflex_action')).toBe(true);
+      expect(pipe.logs.some((entry) => entry.msg === 'chat.fast_path_turn' && entry.terminalStatus === 'completed')).toBe(true);
+    });
+
+    it('Chat entrypoint: handles standalone show-data (intent=question) without PI and hands off explicit separatePiAnalysisRequested to PI with fastPathNote', async () => {
+      // 1. Standalone factual data question (intent='question') -> 1 Decision, 1 show-data dispatch, 0 PI calls.
+      const standalone = createIntegratedWindowsPipeline({
+        stepsToday: 8420,
+        onDecision: (req) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(req, {
+                intent: choice('question', 0.98),
+                target: choice('main_agent', 0.97),
+                whole_request: noul(0.98),
+                win_app_route: choice('show_data', 0.99),
+                win_app_data_topic: choice('steps', 0.99),
+                win_app_data_mode: choice('data', 0.99),
+                win_app_data_period: choice('today', 0.98),
+                win_app_pi_analysis: noul(0.05),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      });
+
+      const standaloneRes = await standalone.chatTurn('How many steps did I walk today?');
+      expect(standaloneRes.statusCode).toBe(200);
+      expect(standalone.getDecisionCalls()).toBe(1);
+      expect(standalone.workspaceCommandsSent).toHaveLength(1);
+      expect(standalone.workspaceCommandsSent[0]).toMatchObject({
+        operation: 'show-data',
+        topic: 'steps',
+        period: 'today',
+      });
+      expect(standalone.piInputs).toHaveLength(0);
+      expect(standaloneRes.replyText).toContain('8,420');
+
+      // 2. Mixed request with explicit separate PI analysis (whole_request=0.25, win_app_pi_analysis=0.95):
+      // executes show-data ONCE and hands factual receipt to PI via fastPathNote without rejecting as partial_request.
+      const mixed = createIntegratedWindowsPipeline({
+        stepsToday: 6150,
+        onDecision: (req) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(req, {
+                intent: choice('question', 0.96),
+                target: choice('main_agent', 0.96),
+                whole_request: noul(0.25),
+                win_app_route: choice('show_data', 0.98),
+                win_app_data_topic: choice('steps', 0.98),
+                win_app_data_mode: choice('data', 0.98),
+                win_app_data_period: choice('today', 0.98),
+                win_app_pi_analysis: noul(0.95),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      });
+
+      const mixedRes = await mixed.chatTurn('Show my steps today and explain why I am behind my goal');
+      expect(mixedRes.statusCode).toBe(200);
+      expect(mixed.getDecisionCalls()).toBe(1);
+      expect(mixed.workspaceCommandsSent).toHaveLength(1);
+      expect(mixed.workspaceCommandsSent[0]).toMatchObject({
+        operation: 'show-data',
+        topic: 'steps',
+        period: 'today',
+      });
+      expect(mixed.piInputs).toHaveLength(1);
+      expect(mixed.piInputs[0]?.fastPathNote).toContain('Windows v2 show-data (steps) applied');
+      expect(mixed.piInputs[0]?.fastPathNote).toContain('6,150');
+      expect(mixedRes.replyText).toContain('PI analysis reply.');
+    });
+
+    it('Chat entrypoint: preserves normal conversation, #2553 web open fall-through from the SAME Decision response, and #2553 PI visible-only boundary', async () => {
+      // 1. Normal conversation -> 1 Decision, 0 workspace/browser dispatches, 1 PI call.
+      const chatPipe = createIntegratedWindowsPipeline({
+        onDecision: (req) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(req, {
+                intent: choice('question', 0.99),
+                target: choice('main_agent', 0.99),
+                whole_request: noul(0.05),
+                win_app_route: choice('noncommand', 0.99),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      });
+      const convoRes = await chatPipe.chatTurn('What is the capital of Denmark?');
+      expect(convoRes.statusCode).toBe(200);
+      expect(chatPipe.getDecisionCalls()).toBe(1);
+      expect(chatPipe.workspaceCommandsSent).toHaveLength(0);
+      expect(chatPipe.browserOpens).toHaveLength(0);
+      expect(chatPipe.piInputs).toHaveLength(1);
+
+      // 2. #2553 internal browser open on negotiated v2 client -> v2 returns noncommand, base target open_web_youtube runs from the SAME single Decision call.
+      const webPipe = createIntegratedWindowsPipeline({
+        onDecision: (req) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(req, {
+                intent: choice('action', 0.99),
+                target: choice('open_web_youtube', 0.99),
+                whole_request: noul(0.99),
+                win_app_route: choice('noncommand', 0.98),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      });
+      const webRes = await webPipe.chatTurn('Open YouTube');
+      expect(webRes.statusCode).toBe(200);
+      expect(webPipe.getDecisionCalls()).toBe(1);
+      expect(webPipe.browserOpens).toHaveLength(1);
+      expect(webPipe.piInputs).toHaveLength(0);
+      expect(webRes.replyText).toBe('Opened YouTube.');
+
+      // 3. #2553 PI workspace_command boundary: allows visible open/select, refuses recent/resume, rejects forged v2 show-data/append.
+      const piToolReq = {
+        ...webPipe.makeVoiceRequest(),
+        headers: { 'x-jarvis-pi': 'turn' },
+        agentPrincipal: { id: 'pi-agent', kind: 'agent' },
+      } as unknown as FastifyRequest;
+      await expect(
+        windowsTurn.run(webPipe.voiceOrigin, () =>
+          workspaceCommandTool.execute(
+            { commandId: randomUUID(), operation: 'control', revision: 'rev-10', ref: 'task_row_1', action: 'open' },
+            piToolReq,
+            new AbortController().signal,
+          ),
+        ),
+      ).resolves.toMatchObject({ applied: true });
+
+      await expect(
+        windowsTurn.run(webPipe.voiceOrigin, () =>
+          workspaceCommandTool.execute(
+            { commandId: randomUUID(), operation: 'control', revision: 'rev-10', ref: 'rec_1', action: 'resume' },
+            piToolReq,
+            new AbortController().signal,
+          ),
+        ),
+      ).rejects.toThrow(/visible/iu);
+
+      await expect(
+        windowsTurn.run(webPipe.voiceOrigin, () =>
+          workspaceCommandTool.execute(
+            { commandId: randomUUID(), operation: 'show-data', topic: 'steps', period: 'today' },
+            piToolReq,
+            new AbortController().signal,
+          ),
+        ),
+      ).rejects.toThrow();
+    });
+
+    it('Chat entrypoint: returns terminal errors for v2 app failures with zero PI fallback and zero 429 retry', async () => {
+      // 1. Unsupported v2 command -> 1 Decision, 0 dispatches, 0 PI calls, terminal reply.
+      const unsupportedPipe = createIntegratedWindowsPipeline({
+        onDecision: (req) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(req, {
+                intent: choice('action', 0.97),
+                target: choice('main_agent', 0.96),
+                whole_request: noul(0.98),
+                win_app_route: choice('unsupported_app_command', 0.97),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      });
+      const unsupRes = await unsupportedPipe.chatTurn('Delete my entire Windows workspace');
+      expect(unsupRes.statusCode).toBe(200);
+      expect(unsupportedPipe.getDecisionCalls()).toBe(1);
+      expect(unsupportedPipe.workspaceCommandsSent).toHaveLength(0);
+      expect(unsupportedPipe.piInputs).toHaveLength(0);
+      expect(unsupRes.replyText.toLowerCase()).toContain('not supported');
+
+      // 2. Client refusal on negotiated df73dd0ae v2 -> 1 Decision, 1 dispatch, 0 retries, 0 PI calls.
+      const refusedPipe = createIntegratedWindowsPipeline({
+        workspaceAck: () => ({ applied: false, outcome: 'refused', reason: 'Draft revision changed' }),
+        onDecision: (req) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(req, {
+                intent: choice('action', 0.98),
+                target: choice('main_agent', 0.96),
+                whole_request: noul(0.99),
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('save', 0.99),
+                win_app_control_target: choice('t_1', 0.99),
+                win_app_explicit_save: noul(0.99),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      });
+      const refusedRes = await refusedPipe.chatTurn('Save the note');
+      expect(refusedRes.statusCode).toBe(200);
+      expect(refusedPipe.getDecisionCalls()).toBe(1);
+      expect(refusedPipe.workspaceCommandsSent).toHaveLength(1);
+      expect(refusedPipe.piInputs).toHaveLength(0);
+      expect(refusedRes.replyText.length).toBeGreaterThan(0);
+
+      // 3. Decision HTTP 429 on eligible v2 turn -> single attempt ONLY (zero silent 429 retry).
+      const rateLimitedPipe = createIntegratedWindowsPipeline({
+        onDecision: () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } }),
+      });
+      await rateLimitedPipe.chatTurn('Save the note');
+      expect(rateLimitedPipe.getDecisionCalls()).toBe(1);
+      expect(rateLimitedPipe.workspaceCommandsSent).toHaveLength(0);
+    });
+
+    it('Voice entrypoint (startWindowsVoiceFastPath): enforces single dispatch across partial -> final, replay dedup, concurrent coalescing, and new turnId', async () => {
+      const pipe = createIntegratedWindowsPipeline({
+        onDecision: (req) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(req, {
+                intent: choice('action', 0.98),
+                target: choice('main_agent', 0.96),
+                whole_request: noul(0.98),
+                complete_command: noul(0.97),
+                win_app_route: choice('control', 0.99),
+                win_app_control_action: choice('save', 0.99),
+                win_app_control_target: choice('t_1', 0.99),
+                win_app_explicit_save: noul(0.99),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      });
+
+      const voiceReq = pipe.makeVoiceRequest();
+      const signal = new AbortController().signal;
+
+      // 1. Voice partial for a mutation ('save') -> defers cleanly with 0 dispatches (Decision receives complete_command).
+      const partialOutcome = await startWindowsVoiceFastPath(
+        voiceReq,
+        pipe.reflexClassifier,
+        'Save my meeting notes',
+        'voice-msg-1',
+        pipe.voiceOrigin,
+        signal,
+        { mode: 'partial', turnId: 'voice-group-1', turnLedger: pipe.app.windowsAppTurnLedger },
+      );
+      expect(partialOutcome).toEqual({});
+      expect(pipe.getDecisionCalls()).toBe(1);
+      expect(Object.hasOwn(pipe.decisionRequests[0]!.questions, 'complete_command')).toBe(true);
+      expect(pipe.workspaceCommandsSent).toHaveLength(0);
+
+      // 2. Voice final on the SAME turnId -> dispatches ONCE.
+      const finalOutcome = await startWindowsVoiceFastPath(
+        voiceReq,
+        pipe.reflexClassifier,
+        'Save my meeting notes',
+        'voice-msg-1',
+        pipe.voiceOrigin,
+        signal,
+        { mode: 'final', turnId: 'voice-group-1', turnLedger: pipe.app.windowsAppTurnLedger },
+      );
+      expect(finalOutcome.terminalStatus).toBe('completed');
+      expect(finalOutcome.reply).toContain('Saved');
+      expect(pipe.workspaceCommandsSent).toHaveLength(1);
+
+      // 3. Replay on the SAME turnId -> blocked by app.windowsAppTurnLedger (0 extra dispatches).
+      const replayOutcome = await startWindowsVoiceFastPath(
+        voiceReq,
+        pipe.reflexClassifier,
+        'Save my meeting notes',
+        'voice-msg-1b',
+        pipe.voiceOrigin,
+        signal,
+        { mode: 'final', turnId: 'voice-group-1', turnLedger: pipe.app.windowsAppTurnLedger },
+      );
+      expect(replayOutcome.terminalStatus).toBe('refused');
+      expect(pipe.workspaceCommandsSent).toHaveLength(1);
+
+      // 4. Concurrent identical calls on a fresh turnId -> coalesced to ONE Decision call and ONE broker dispatch.
+      const callsBeforeCoalesce = pipe.getDecisionCalls();
+      const [firstConcurrent, secondConcurrent] = await Promise.all([
+        startWindowsVoiceFastPath(
+          voiceReq,
+          pipe.reflexClassifier,
+          'Save my meeting notes',
+          'voice-msg-2a',
+          pipe.voiceOrigin,
+          signal,
+          { mode: 'final', turnId: 'voice-group-2', turnLedger: pipe.app.windowsAppTurnLedger },
+        ),
+        startWindowsVoiceFastPath(
+          voiceReq,
+          pipe.reflexClassifier,
+          'Save my meeting notes',
+          'voice-msg-2b',
+          pipe.voiceOrigin,
+          signal,
+          { mode: 'final', turnId: 'voice-group-2', turnLedger: pipe.app.windowsAppTurnLedger },
+        ),
+      ]);
+      expect(pipe.getDecisionCalls() - callsBeforeCoalesce).toBe(1);
+      expect(pipe.workspaceCommandsSent).toHaveLength(2);
+      expect(firstConcurrent.terminalStatus).toBe('completed');
+      expect(secondConcurrent.terminalStatus).toBe('completed');
+    });
+
+    it('preserves legacy v1 clients separately without v2 augmentation across Chat and Voice', async () => {
+      const legacyPipe = createIntegratedWindowsPipeline({
+        clientVersion: 1,
+        onDecision: (req) => {
+          const criteria = (req.questions.target as { criteria: Record<string, string> }).criteria;
+          const selectCalendarChoice = Object.entries(criteria).find(([, desc]) =>
+            desc.includes('"operation":"control"') && desc.includes('"ref":"nav_cal"'),
+          )?.[0];
+          expect(selectCalendarChoice).toBeDefined();
+          return new Response(
+            JSON.stringify({
+              answers: {
+                addressed: noul(0.99),
+                intent: choice('action', 0.99),
+                target: choice(selectCalendarChoice!, 0.99),
+                whole_request: noul(0.99),
+                needs_confirmation: noul(0.01),
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+
+      const legacyRes = await legacyPipe.chatTurn('Switch to Calendar');
+      expect(legacyRes.statusCode).toBe(200);
+      expect(legacyPipe.getDecisionCalls()).toBe(1);
+      expect(legacyPipe.piInputs).toHaveLength(0);
+      expect(legacyPipe.workspaceCommandsSent).toHaveLength(1);
+      expect(legacyPipe.workspaceCommandsSent[0]).toMatchObject({
+        operation: 'control',
+        revision: 'rev-v1',
+        ref: 'nav_cal',
+        action: 'select',
+      });
+      // No win_app_* questions or forced complete_command were added to the legacy v1 request.
+      expect(Object.keys(legacyPipe.decisionRequests[0]!.questions).some((key) =>
+        key.startsWith(WINDOWS_APP_DECISION_QUESTION_PREFIX),
+      )).toBe(false);
+      expect(legacyRes.replyText).toBe('Selected Calendar.');
     });
   });
 });

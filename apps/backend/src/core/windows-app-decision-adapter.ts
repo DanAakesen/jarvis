@@ -1267,7 +1267,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
   }
 
   const broker = request.server.workspaceCommands;
-  if (!broker) {
+  if (!broker || typeof broker.bindWindowsControlV2 !== 'function') {
     return { status: 'ineligible', reason: 'broker_unavailable', request: baseRequest, metrics: baseMetrics };
   }
 
@@ -1825,6 +1825,8 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   }
 
   // Enforce af1044f43 whole_request rule on matched commands (compound requests must not silently execute only a fragment).
+  // When Decision explicitly signaled `separatePiAnalysisRequested`, the caller executes the v2 command and hands
+  // the remaining requested analysis to PI via fastPathNote rather than rejecting the turn as a partial fragment.
   if (Object.hasOwn(prepared.request.questions, 'whole_request') || answers.whole_request !== undefined) {
     if (!isValidNoulAnswer(answers.whole_request)) {
       return makeTerminalError(
@@ -1833,7 +1835,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
         'The Decision response returned an invalid whole_request score, so nothing was changed.',
       );
     }
-    if (answers.whole_request.noul < thresholds.completeCommand) {
+    if (!decoded.separatePiAnalysisRequested && answers.whole_request.noul < thresholds.completeCommand) {
       return makeTerminalError(
         'unsupported',
         'partial_request',

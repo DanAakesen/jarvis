@@ -21,6 +21,22 @@ import {
 import type { DecisionProviderId, DecisionTarget, DecisionTargetResolver } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import { sharedVoiceTab, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import {
+  executeWindowsAppDecisionOutcome,
+  measureDecisionRequest,
+  prepareWindowsAppDecisionRequest,
+  WindowsAppDecisionTurnLedger,
+  type NativeDecisionResponseOrAnswers,
+  type PreparedWindowsAppDecisionResult,
+  type WindowsAppDecisionExecutionError,
+  type WindowsAppDecisionRequestMetrics,
+  type WindowsAppDecisionTurnOutcome,
+  type WindowsAppVoiceMode,
+} from './windows-app-decision-adapter.js';
+import type {
+  ReflexDecisionRequestShape,
+  WindowsAppDecisionChannel,
+} from './windows-app-decision.js';
 
 const requestTimeoutMs = 1_200;
 const maxResponseBytes = 256 * 1024;
@@ -94,6 +110,23 @@ export interface ReflexTarget {
   readonly turnScope?: string;
 }
 
+export interface WindowsV2ReflexContext {
+  readonly request: FastifyRequest;
+  readonly channel: WindowsAppDecisionChannel;
+  readonly voiceMode?: WindowsAppVoiceMode;
+  readonly turnId: string;
+  readonly origin: WindowsTurnOrigin;
+  /** Exact untrimmed owner text so draft append/replace commands preserve leading/trailing whitespace and newlines. */
+  readonly rawText?: string;
+  readonly turnLedger?: WindowsAppDecisionTurnLedger;
+}
+
+export interface WindowsV2ClassificationPayload {
+  readonly prepared: PreparedWindowsAppDecisionResult<ReflexDecisionRequestShape>;
+  readonly rawResponse?: NativeDecisionResponseOrAnswers;
+  readonly metrics: WindowsAppDecisionRequestMetrics;
+}
+
 export interface ReflexClassification {
   readonly addressed: boolean;
   readonly intent: 'action' | 'question' | 'other';
@@ -106,6 +139,8 @@ export interface ReflexClassification {
   readonly target: ReflexTarget | null;
   /** Set when Decision identifies a Windows app or browser command that cannot execute (zero tool calls, zero PI). */
   readonly terminalCommand?: WindowsCommandNoExecReason;
+  /** Set on negotiated Windows v2 turns so executeReflexAction resolves v2 control/show-data from the same Decision response. */
+  readonly windowsV2?: WindowsV2ClassificationPayload;
   /** Which decision provider answered (for comparing providers in the logs). */
   readonly provider?: DecisionProviderId;
 }
@@ -120,6 +155,8 @@ export interface ReflexContext {
     readonly surface: WindowsTurnOrigin['surface'];
     readonly sharedTab: boolean;
   };
+  /** Present on Windows turns so Decision augments the same single request with #2563 v2 control/show-data questions when negotiated. */
+  readonly windowsV2?: WindowsV2ReflexContext;
 }
 
 export interface ReflexClassifier {
@@ -408,7 +445,7 @@ export function createJevReflexClassifier(
           };
         }
       }
-      const body = JSON.stringify({
+      const baseRequest: ReflexDecisionRequestShape = {
         model,
         state: {
           text: text.trim(),
@@ -418,7 +455,86 @@ export function createJevReflexClassifier(
           ...(context?.windows ? { windows_surface: context.windows.surface, windows_tab_shared: context.windows.sharedTab } : {}),
         },
         questions,
-      });
+      };
+
+      const v2Context = context?.windowsV2;
+      let v2Prepared: PreparedWindowsAppDecisionResult<ReflexDecisionRequestShape> | undefined;
+      let activeRequest: ReflexDecisionRequestShape = baseRequest;
+      let activeTargets: readonly ReflexTarget[] = targets;
+      let activeChoices: Record<string, string> = choices;
+      let singleAttemptOnly = false;
+      let expectCompleteCommand = isStreaming;
+
+      if (v2Context) {
+        const v2CandidateBaseRequest: ReflexDecisionRequestShape =
+          v2Context.channel === 'voice' && !Object.hasOwn(baseRequest.questions, 'complete_command')
+            ? {
+              ...baseRequest,
+              questions: {
+                ...baseRequest.questions,
+                complete_command: {
+                  type: 'noul',
+                  instructions: 'Does the latest stable transcript contain a new, complete command not already listed as executed?',
+                },
+              },
+            }
+            : baseRequest;
+
+        v2Prepared = prepareWindowsAppDecisionRequest(v2Context.request, v2CandidateBaseRequest, {
+          text: v2Context.rawText ?? text,
+          channel: v2Context.channel,
+          ...(v2Context.voiceMode !== undefined ? { voiceMode: v2Context.voiceMode } : {}),
+          turnId: v2Context.turnId,
+          origin: v2Context.origin,
+          baseTargets: targets,
+        });
+
+        if (v2Prepared.status === 'error') {
+          return {
+            addressed: true,
+            intent: 'action',
+            confidence: 1,
+            needsConfirmation: false,
+            target: null,
+            windowsV2: {
+              prepared: v2Prepared,
+              metrics: v2Prepared.metrics ?? measureDecisionRequest(baseRequest),
+            },
+          };
+        }
+
+        if (v2Prepared.status === 'eligible') {
+          const targetQuestion = record(v2Prepared.request.questions.target);
+          const augmentedTargetQuestion = targetQuestion && typeof targetQuestion.instructions === 'string'
+            ? {
+              ...targetQuestion,
+              instructions: `${targetQuestion.instructions} Windows v2 screen controls (open, select, resume, append, replace, save, clear, undo, filter, switch, toggle) and app data views/queries (show-data) are answered via the win_app_* questions; choose main_agent in target when win_app_route handles the command.`,
+            }
+            : v2Prepared.request.questions.target;
+          activeRequest = {
+            ...v2Prepared.request,
+            questions: {
+              ...v2Prepared.request.questions,
+              target: augmentedTargetQuestion,
+            },
+          };
+          activeTargets = (v2Prepared.deduplicatedBaseTargets ?? targets) as readonly ReflexTarget[];
+          const strippedCriteria = record(record(activeRequest.questions.target)?.criteria);
+          activeChoices = strippedCriteria
+            ? Object.fromEntries(
+              Object.entries(strippedCriteria).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+            )
+            : choices;
+          singleAttemptOnly = true;
+          expectCompleteCommand = isStreaming || v2Context.channel === 'voice';
+        } else if (v2Prepared.status === 'degraded') {
+          activeRequest = v2Prepared.request;
+          singleAttemptOnly = true;
+          expectCompleteCommand = v2Context.channel === 'voice';
+        }
+      }
+
+      const body = JSON.stringify(activeRequest);
 
       let response: Response;
       try {
@@ -434,6 +550,10 @@ export function createJevReflexClassifier(
           signal: requestSignal,
         });
         if (response.status === 429) {
+          if (singleAttemptOnly) {
+            await response.body?.cancel().catch(() => {});
+            return jevFailureFromStatus(429);
+          }
           const delay = retryDelay(response.headers.get('retry-after'));
           await response.body?.cancel().catch(() => {});
           if (delay === undefined || delay >= requestTimeoutMs) return jevFailureFromStatus(429);
@@ -474,14 +594,37 @@ export function createJevReflexClassifier(
       }
       const answers = record(payload?.answers);
       if (!answers) return { failure: 'invalid_answer' };
+
+      if (v2Prepared?.status === 'degraded') {
+        const degradedAddressed = answer(answers, 'addressed', 'noul')?.noul;
+        const degradedComplete = expectCompleteCommand
+          ? answer(answers, 'complete_command', 'noul')?.noul
+          : undefined;
+        return {
+          addressed: validProbability(degradedAddressed) ? degradedAddressed >= reflexAddressedThreshold : true,
+          intent: 'action',
+          confidence: 1,
+          needsConfirmation: false,
+          ...(validProbability(degradedComplete)
+            ? { completeCommand: degradedComplete >= reflexCompleteCommandThreshold }
+            : {}),
+          target: null,
+          windowsV2: {
+            prepared: v2Prepared,
+            rawResponse: { answers },
+            metrics: v2Prepared.metrics,
+          },
+        };
+      }
+
       const addressed = answer(answers, 'addressed', 'noul')?.noul;
       const intentAnswer = answer(answers, 'intent', 'choice');
       const routeAnswer = answer(answers, 'target', 'choice');
       const confirmation = answer(answers, 'needs_confirmation', 'noul')?.noul;
-      const wholeRequest = Object.hasOwn(questions, 'whole_request')
+      const wholeRequest = Object.hasOwn(activeRequest.questions, 'whole_request')
         ? answer(answers, 'whole_request', 'noul')?.noul
         : undefined;
-      const completeCommand = isStreaming
+      const completeCommand = expectCompleteCommand
         ? answer(answers, 'complete_command', 'noul')?.noul
         : undefined;
       const contradictionAnswer = isStreaming && context?.final && context.executed!.length > 0
@@ -502,13 +645,13 @@ export function createJevReflexClassifier(
       const choice = routeAnswer?.choice;
       const routeConfidence = routeAnswer?.confidence;
       if (!validProbability(addressed) || !validProbability(confirmation) ||
-          (isStreaming && !validProbability(completeCommand)) ||
-          (Object.hasOwn(questions, 'whole_request') && !validProbability(wholeRequest)) ||
+          (expectCompleteCommand && !validProbability(completeCommand)) ||
+          (Object.hasOwn(activeRequest.questions, 'whole_request') && !validProbability(wholeRequest)) ||
           (isStreaming && context?.final && context.executed!.length > 0 &&
            (selectedContradiction === undefined || validContradictionConfidence === undefined)) ||
           (intent !== 'action' && intent !== 'question' && intent !== 'other') ||
           !validProbability(intentAnswer?.confidence) ||
-          typeof choice !== 'string' || !Object.hasOwn(choices, choice) ||
+          typeof choice !== 'string' || !Object.hasOwn(activeChoices, choice) ||
           !validProbability(routeConfidence)) {
         return { failure: 'invalid_answer' };
       }
@@ -526,7 +669,7 @@ export function createJevReflexClassifier(
               : undefined;
       const target = choice === 'main_agent' || terminalCommand !== undefined
         ? null
-        : targets.find((item) => item.choice === choice) ?? null;
+        : activeTargets.find((item) => item.choice === choice) ?? null;
       return {
         addressed: addressed >= reflexAddressedThreshold,
         intent,
@@ -538,6 +681,13 @@ export function createJevReflexClassifier(
           contradictedAction: selectedContradiction === 'none' ? null : selectedContradiction,
         }),
         ...(terminalCommand ? { terminalCommand } : {}),
+        ...(v2Prepared?.status === 'eligible' ? {
+          windowsV2: {
+            prepared: v2Prepared,
+            rawResponse: { answers },
+            metrics: v2Prepared.metrics,
+          },
+        } : {}),
         target,
       };
   };
@@ -625,13 +775,303 @@ function resolveWindowsNoExecTerminal(
   return null;
 }
 
+function mapWindowsV2ErrorTerminalStatus(error: WindowsAppDecisionExecutionError): WindowsCommandTerminalStatus {
+  if (error.dispatchState === 'uncertain' || error.outcomeUnknown === true) return 'unverified';
+  switch (error.code) {
+    case 'stale':
+      return 'stale';
+    case 'ambiguous':
+      return 'ambiguous';
+    case 'unsupported':
+      return 'unsupported';
+    case 'refused':
+      return 'refused';
+    case 'unavailable':
+      return error.reason === 'target_not_visible' ||
+        error.reason === 'not_found' ||
+        error.reason === 'target_not_advertised'
+        ? 'missing'
+        : 'failed';
+    case 'failed':
+    default:
+      return 'failed';
+  }
+}
+
+function windowsV2ControlReply(
+  outcome: Extract<WindowsAppDecisionTurnOutcome, { kind: 'control_applied' }>,
+  prepared: WindowsV2ClassificationPayload['prepared'],
+): string {
+  const action = outcome.plan.command.action;
+  const boundTargets = prepared.status === 'eligible'
+    ? [...prepared.binding.controlContext.targets, ...(prepared.binding.controlContext.recent ?? [])]
+    : [];
+  const label = boundTargets.find((entry) => entry.ref === outcome.receipt.ref)?.label?.trim();
+  const safeTarget = label && label.length <= 120 ? label : 'that control';
+  switch (action) {
+    case 'activate':
+      return `Activated ${safeTarget}.`;
+    case 'enable':
+      return `Turned on ${safeTarget}.`;
+    case 'disable':
+      return `Turned off ${safeTarget}.`;
+    case 'grow':
+      return `Made ${safeTarget} larger.`;
+    case 'shrink':
+      return `Made ${safeTarget} smaller.`;
+    case 'move-before':
+      return `Moved ${safeTarget} earlier in the layout.`;
+    case 'move-after':
+      return `Moved ${safeTarget} later in the layout.`;
+    case 'append':
+      return `Added text to ${safeTarget}.`;
+    case 'replace':
+      return `Updated text in ${safeTarget}.`;
+    case 'save':
+      return `Saved ${safeTarget}.`;
+    case 'select':
+      return `Selected ${safeTarget}.`;
+    case 'resume':
+      return `Resumed ${safeTarget}.`;
+    case 'open':
+    default:
+      return `Opened ${safeTarget}.`;
+  }
+}
+
+function windowsV2ErrorResult(error: WindowsAppDecisionExecutionError): ReflexActionResult {
+  const terminalStatus = mapWindowsV2ErrorTerminalStatus(error);
+  const outcome: ToolCallOutcome = error.code === 'failed' || error.code === 'unavailable' ? 'error' : 'refused';
+  return {
+    tool: error.dispatched ? 'workspace_command' : 'windows_command',
+    arguments: { redacted: true, status: terminalStatus, reason: error.reason },
+    result: { redacted: true, status: terminalStatus, reason: error.reason, dispatched: error.dispatched },
+    outcome,
+    terminalStatus,
+    reply: error.message,
+    note: `Fast path resolved Windows v2 command as ${terminalStatus} (${error.reason}): ${error.message}`,
+  };
+}
+
+async function recordWindowsV2Audit(
+  request: FastifyRequest,
+  messageId: string,
+  source: 'chat' | 'voice',
+  activityId: string,
+  activityMessage: { readonly messageId?: string },
+  auditArguments: Readonly<Record<string, unknown>>,
+  auditResult: Readonly<Record<string, unknown>>,
+  outcome: ToolCallOutcome,
+): Promise<boolean> {
+  if (!request.server.toolCallStore) return true;
+  try {
+    await request.server.toolCallStore.record({
+      messageId,
+      tool: 'workspace_command',
+      arguments: auditArguments,
+      result: auditResult,
+      outcome,
+    });
+    return true;
+  } catch {
+    request.server.jarvisActivityHub.publish({ type: 'failed', activityId, source, ...activityMessage });
+    return false;
+  }
+}
+
+async function executeWindowsV2ReflexAction(
+  v2: WindowsV2ClassificationPayload,
+  request: FastifyRequest,
+  messageId: string,
+  signal: AbortSignal,
+  turnLedger?: WindowsAppDecisionTurnLedger,
+): Promise<{ readonly handled: false } | { readonly handled: true; readonly result: ReflexActionResult | null }> {
+  if (signal.aborted) return { handled: true, result: null };
+  if (v2.prepared.status === 'error') {
+    return { handled: true, result: windowsV2ErrorResult(v2.prepared.error) };
+  }
+  if (v2.prepared.status === 'ineligible') {
+    return { handled: false };
+  }
+
+  const source: 'chat' | 'voice' = request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat';
+  const activityId = randomUUID();
+  const activityMessage = /^[1-9][0-9]{0,18}$/.test(messageId) && BigInt(messageId) <= 9223372036854775807n
+    ? { messageId } : {};
+
+  let outcome: WindowsAppDecisionTurnOutcome;
+  try {
+    outcome = await executeWindowsAppDecisionOutcome(
+      request,
+      v2.prepared,
+      v2.rawResponse,
+      signal,
+      {
+        timeZone: request.server.ownerTimeZone ?? 'Europe/Copenhagen',
+        turnLedger: turnLedger ?? request.server.windowsAppTurnLedger,
+      },
+    );
+  } catch {
+    if (signal.aborted) return { handled: true, result: null };
+    return {
+      handled: true,
+      result: {
+        tool: 'windows_command',
+        arguments: { redacted: true, status: 'failed', reason: 'unexpected_error' },
+        result: { redacted: true, status: 'failed', reason: 'unexpected_error' },
+        outcome: 'error',
+        terminalStatus: 'failed',
+        reply: 'The Windows app command failed unexpectedly. Nothing was retried.',
+        note: 'Fast path failed to execute Windows v2 command unexpectedly.',
+      },
+    };
+  }
+
+  if (outcome.kind === 'noncommand') {
+    return { handled: false };
+  }
+  if (outcome.kind === 'pi_analysis' || outcome.kind === 'deferred_partial') {
+    return { handled: true, result: null };
+  }
+  if (outcome.kind === 'error') {
+    if (outcome.dispatched) {
+      const terminalStatus = mapWindowsV2ErrorTerminalStatus(outcome);
+      const toolOutcome: ToolCallOutcome = outcome.code === 'failed' || outcome.code === 'unavailable' ? 'error' : 'refused';
+      await recordWindowsV2Audit(
+        request, messageId, source, activityId, activityMessage,
+        { redacted: true, operation: 'windows_v2', reason: outcome.reason },
+        { redacted: true, status: terminalStatus, reason: outcome.reason, dispatchState: outcome.dispatchState },
+        toolOutcome,
+      );
+      if (toolOutcome === 'error') request.server.systemHealthDiagnostics.record('failed');
+    }
+    return { handled: true, result: windowsV2ErrorResult(outcome) };
+  }
+
+  request.server.jarvisActivityHub.publish({
+    type: 'tool-call-started', activityId, source, toolName: 'workspace_command', ...activityMessage,
+  });
+
+  if (outcome.kind === 'control_applied') {
+    // Privacy: audit stores only redacted structural metadata, never draft text or selection match.
+    const auditArgs = {
+      redacted: true,
+      operation: 'control',
+      action: outcome.plan.command.action,
+      ref: outcome.plan.command.ref,
+    };
+    const auditResult = {
+      redacted: true,
+      applied: true,
+      action: outcome.receipt.action,
+      ref: outcome.receipt.ref,
+      ...(outcome.receipt.revision !== undefined ? { revision: outcome.receipt.revision } : {}),
+    };
+    const recorded = await recordWindowsV2Audit(
+      request, messageId, source, activityId, activityMessage, auditArgs, auditResult, 'ok',
+    );
+    if (!recorded) {
+      return {
+        handled: true,
+        result: {
+          tool: 'workspace_command',
+          arguments: auditArgs,
+          result: auditResult,
+          outcome: 'error',
+          terminalStatus: 'unverified',
+          reply: 'I ran that Windows command, but could not record its result, so I cannot confirm its status. I did not try again.',
+          note: 'Windows v2 control may have completed, but its result could not be recorded.',
+        },
+      };
+    }
+    request.server.jarvisActivityHub.publish({
+      type: 'tool-call-finished', activityId, source, toolName: 'workspace_command', outcome: 'ok', ...activityMessage,
+    });
+    const reply = windowsV2ControlReply(outcome, v2.prepared);
+    const note = `Windows v2 control (${outcome.plan.command.action}) applied: ${reply}`;
+    return {
+      handled: true,
+      result: {
+        tool: 'workspace_command',
+        arguments: auditArgs,
+        result: auditResult,
+        outcome: 'ok',
+        note,
+        ...(outcome.separatePiAnalysisRequested ? {} : { reply, terminalStatus: 'completed' as const }),
+      },
+    };
+  }
+
+  // outcome.kind === 'show_data_applied'
+  // Privacy: audit stores only redacted topic/period/scope/filter metadata, never notePath or availability slots.
+  const showReq = outcome.plan.request;
+  const auditArgs = {
+    redacted: true,
+    operation: 'show-data',
+    topic: showReq.topic,
+    ...('period' in showReq && showReq.period !== undefined ? { period: showReq.period } : {}),
+    ...('scope' in showReq && showReq.scope !== undefined ? { scope: showReq.scope } : {}),
+    ...('filter' in showReq && showReq.filter !== undefined ? { filter: showReq.filter } : {}),
+  };
+  const auditResult = {
+    redacted: true,
+    applied: true,
+    topic: outcome.receipt.topic,
+    intent: outcome.intent,
+  };
+  const recorded = await recordWindowsV2Audit(
+    request, messageId, source, activityId, activityMessage, auditArgs, auditResult, 'ok',
+  );
+  if (!recorded) {
+    return {
+      handled: true,
+      result: {
+        tool: 'workspace_command',
+        arguments: auditArgs,
+        result: auditResult,
+        outcome: 'error',
+        terminalStatus: 'unverified',
+        reply: 'I opened that Windows data view, but could not record its result, so I cannot confirm its status. I did not try again.',
+        note: 'Windows v2 show-data may have completed, but its result could not be recorded.',
+      },
+    };
+  }
+  request.server.jarvisActivityHub.publish({
+    type: 'tool-call-finished', activityId, source, toolName: 'workspace_command', outcome: 'ok', ...activityMessage,
+  });
+  const reply = outcome.answer.trim() || `Showed ${showReq.topic} in the Windows app.`;
+  const note = `Windows v2 show-data (${showReq.topic}) applied: ${reply}`;
+  return {
+    handled: true,
+    result: {
+      tool: 'workspace_command',
+      arguments: auditArgs,
+      result: auditResult,
+      outcome: 'ok',
+      note,
+      ...(outcome.separatePiAnalysisRequested ? {} : { reply, terminalStatus: 'completed' as const }),
+    },
+  };
+}
+
 export async function executeReflexAction(
   classification: ReflexClassification | null,
   request: FastifyRequest,
   messageId: string,
   signal: AbortSignal,
   mode: 'partial' | 'final' | 'undo' = 'final',
+  options?: { readonly turnLedger?: WindowsAppDecisionTurnLedger },
 ): Promise<ReflexActionResult | null> {
+  if (classification?.windowsV2) {
+    const v2Outcome = await executeWindowsV2ReflexAction(
+      classification.windowsV2,
+      request,
+      messageId,
+      signal,
+      options?.turnLedger,
+    );
+    if (v2Outcome.handled) return v2Outcome.result;
+  }
   const noExecTerminal = resolveWindowsNoExecTerminal(classification, signal, mode);
   if (noExecTerminal) return noExecTerminal;
   if (reflexSkipReason(classification, request, signal, mode)) return null;
@@ -1348,7 +1788,7 @@ async function raceWithAbort<T>(operation: Promise<T>, signal: AbortSignal): Pro
 }
 
 export interface ReflexTurnOptions {
-  readonly source: 'chat' | 'voice-final';
+  readonly source: 'chat' | 'voice-partial' | 'voice-final';
   /** How long target building and the decision may take; the action itself runs to its own receipt. */
   readonly budgetMs: number;
   readonly onLatency?: (phase: 'reflex_targets' | 'jev' | 'reflex_action', startedAt: number) => void;
@@ -1356,6 +1796,35 @@ export interface ReflexTurnOptions {
   readonly turnEnding?: boolean;
   /** Optional additive Windows command targets supplied by future #2563 modules (show-data/edits). */
   readonly extraWindowsTargets?: WindowsCommandTargetProvider;
+  /** Exact untrimmed owner text so v2 draft append/replace commands preserve formatting. */
+  readonly rawText?: string;
+  /** Logical turn ID used for once-only dispatch across Voice partial/final or overlapping calls (defaults to messageId). */
+  readonly turnId?: string;
+  /** Explicit turn ledger override (defaults to request.server.windowsAppTurnLedger). */
+  readonly turnLedger?: WindowsAppDecisionTurnLedger;
+}
+
+const inFlightWindowsV2Turns = new WeakMap<WindowsAppDecisionTurnLedger, Map<string, Promise<ReflexActionResult | null>>>();
+
+function coalesceWindowsV2Run(
+  ledger: WindowsAppDecisionTurnLedger,
+  coalesceKey: string,
+  serialKey: string,
+  work: () => Promise<ReflexActionResult | null>,
+): Promise<ReflexActionResult | null> {
+  let active = inFlightWindowsV2Turns.get(ledger);
+  if (!active) {
+    active = new Map();
+    inFlightWindowsV2Turns.set(ledger, active);
+  }
+  const existing = active.get(coalesceKey);
+  if (existing) return existing;
+  const run = ledger.runSerialized(serialKey, work).finally(() => {
+    const current = inFlightWindowsV2Turns.get(ledger);
+    if (current?.get(coalesceKey) === run) current.delete(coalesceKey);
+  });
+  active.set(coalesceKey, run);
+  return run;
 }
 
 /**
@@ -1370,77 +1839,111 @@ export async function runReflexTurn(
   signal: AbortSignal,
   options: ReflexTurnOptions,
 ): Promise<ReflexActionResult | null> {
-  const budgetController = new AbortController();
-  const timeout = setTimeout(() => budgetController.abort(), options.budgetMs);
-  const classificationSignal = AbortSignal.any([signal, budgetController.signal]);
-  const startedAt = performance.now();
-  let attempted = false;
-  let classification: ReflexClassification | null = null;
-  let action: ReflexActionResult | null = null;
-  let failureReason: string | undefined;
-  let failedProvider: DecisionProviderId | undefined;
-  let decisionMs: number | undefined;
-  let actionMs: number | undefined;
-  try {
-    const targetsStartedAt = performance.now();
-    let targets: ReflexTarget[];
-    try {
-      const resolvedTargets = await raceWithAbort(
-        reflexTargets(request, text, {
-          turnEnding: options.turnEnding !== false,
-          ...(options.extraWindowsTargets ? { extraWindowsTargets: options.extraWindowsTargets } : {}),
-        }),
-        classificationSignal,
-      );
-      if (resolvedTargets === undefined) return null;
-      targets = resolvedTargets;
-    } finally {
-      options.onLatency?.('reflex_targets', targetsStartedAt);
-    }
-    if (classificationSignal.aborted) return null;
+  const origin = windowsTurn.getStore();
+  const windows = origin !== undefined && origin.ownerId === request.principal?.objectId;
+  const turnId = options.turnId ?? messageId;
+  const rawText = options.rawText ?? text;
+  const turnLedger = options.turnLedger ?? request.server.windowsAppTurnLedger;
 
-    const origin = windowsTurn.getStore();
-    const windows = origin !== undefined && origin.ownerId === request.principal?.objectId;
-    const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
-    const windowsContext: ReflexContext | undefined = windows && options.turnEnding !== false
-      ? { windows: { surface: origin.surface, sharedTab } }
-      : undefined;
-
-    const jevStartedAt = performance.now();
-    attempted = true;
+  const executeTurn = async (): Promise<ReflexActionResult | null> => {
+    const budgetController = new AbortController();
+    const timeout = setTimeout(() => budgetController.abort(), options.budgetMs);
+    const classificationSignal = AbortSignal.any([signal, budgetController.signal]);
+    const startedAt = performance.now();
+    let attempted = false;
+    let classification: ReflexClassification | null = null;
+    let action: ReflexActionResult | null = null;
+    let failureReason: string | undefined;
+    let failedProvider: DecisionProviderId | undefined;
+    let decisionMs: number | undefined;
+    let actionMs: number | undefined;
     try {
-      const result = await raceWithAbort(
-        classifier.classify(text, targets, classificationSignal, windowsContext),
-        classificationSignal,
-      );
-      if (result === undefined) return null;
-      if (isJevFailure(result)) {
-        failureReason = result.failure;
-        failedProvider = result.provider;
-      } else classification = result;
+      const targetsStartedAt = performance.now();
+      let targets: ReflexTarget[];
+      try {
+        const resolvedTargets = await raceWithAbort(
+          reflexTargets(request, text, {
+            turnEnding: options.turnEnding !== false,
+            ...(options.extraWindowsTargets ? { extraWindowsTargets: options.extraWindowsTargets } : {}),
+          }),
+          classificationSignal,
+        );
+        if (resolvedTargets === undefined) return null;
+        targets = resolvedTargets;
+      } finally {
+        options.onLatency?.('reflex_targets', targetsStartedAt);
+      }
+      if (classificationSignal.aborted) return null;
+
+      const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
+      const v2Channel: WindowsAppDecisionChannel = options.source === 'chat' ? 'chat' : 'voice';
+      const v2VoiceMode: WindowsAppVoiceMode | undefined = options.source === 'voice-partial'
+        ? 'partial'
+        : options.source === 'voice-final'
+          ? 'final'
+          : undefined;
+      const windowsContext: ReflexContext | undefined = windows && options.turnEnding !== false
+        ? {
+          windows: { surface: origin.surface, sharedTab },
+          windowsV2: {
+            request,
+            channel: v2Channel,
+            ...(v2VoiceMode !== undefined ? { voiceMode: v2VoiceMode } : {}),
+            turnId,
+            origin,
+            rawText,
+            ...(turnLedger ? { turnLedger } : {}),
+          },
+        }
+        : undefined;
+
+      const jevStartedAt = performance.now();
+      attempted = true;
+      try {
+        const result = await raceWithAbort(
+          classifier.classify(text, targets, classificationSignal, windowsContext),
+          classificationSignal,
+        );
+        if (result === undefined) return null;
+        if (isJevFailure(result)) {
+          failureReason = result.failure;
+          failedProvider = result.provider;
+        } else classification = result;
+      } finally {
+        options.onLatency?.('jev', jevStartedAt);
+      }
+      if (classificationSignal.aborted) return null;
+      decisionMs = performance.now() - startedAt;
+      const actionStartedAt = performance.now();
+      const executionMode: 'partial' | 'final' = options.source === 'voice-partial' ? 'partial' : 'final';
+      action = await executeReflexAction(classification, request, messageId, signal, executionMode, {
+        ...(turnLedger ? { turnLedger } : {}),
+      });
+      // The action is timed apart from the decision: for a browser open it is the native open, its receipt and one read.
+      if (action && action.tool !== 'windows_command') {
+        actionMs = performance.now() - actionStartedAt;
+        options.onLatency?.('reflex_action', actionStartedAt);
+      }
+      return action;
+    } catch {
+      // Reflex is best effort; the agent stream owns the response.
+      return null;
     } finally {
-      options.onLatency?.('jev', jevStartedAt);
+      if (attempted) {
+        logReflexDecision(request, classification, options.source, startedAt, classificationSignal, action, failureReason, failedProvider,
+          { decisionMs: decisionMs ?? performance.now() - startedAt, ...(actionMs === undefined ? {} : { actionMs }) });
+      }
+      clearTimeout(timeout);
     }
-    if (classificationSignal.aborted) return null;
-    decisionMs = performance.now() - startedAt;
-    const actionStartedAt = performance.now();
-    action = await executeReflexAction(classification, request, messageId, signal);
-    // The action is timed apart from the decision: for a browser open it is the native open, its receipt and one read.
-    if (action && action.tool !== 'windows_command') {
-      actionMs = performance.now() - actionStartedAt;
-      options.onLatency?.('reflex_action', actionStartedAt);
-    }
-    return action;
-  } catch {
-    // Reflex is best effort; the agent stream owns the response.
-    return null;
-  } finally {
-    if (attempted) {
-      logReflexDecision(request, classification, options.source, startedAt, classificationSignal, action, failureReason, failedProvider,
-        { decisionMs: decisionMs ?? performance.now() - startedAt, ...(actionMs === undefined ? {} : { actionMs }) });
-    }
-    clearTimeout(timeout);
+  };
+
+  if (windows && options.turnEnding !== false && turnLedger) {
+    const serialKey = `${origin.ownerId.toLowerCase()}\u0000${origin.clientId}\u0000${turnId}`;
+    const textDigest = createHash('sha256').update(rawText, 'utf8').digest('hex');
+    const coalesceKey = `${serialKey}\u0000${options.source}\u0000${textDigest}`;
+    return coalesceWindowsV2Run(turnLedger, coalesceKey, serialKey, executeTurn);
   }
+  return executeTurn();
 }
 
 /** What the Windows fast path leaves for a turn: a finished reply (PI never starts), a note for PI, or nothing. */
@@ -1466,6 +1969,12 @@ export function windowsFastPathOutcome(action: ReflexActionResult | null): Windo
   return note ? { note } : {};
 }
 
+export interface WindowsVoiceFastPathOptions {
+  readonly mode?: WindowsAppVoiceMode;
+  readonly turnId?: string;
+  readonly turnLedger?: WindowsAppDecisionTurnLedger;
+}
+
 /**
  * The Voice side of the Windows fast path: the same Decision targets and checks as Chat, started as soon as the owner's
  * message is stored. The turn waits for the returned outcome. A tab shared with the call is the turn's shared tab, as it
@@ -1478,14 +1987,20 @@ export function startWindowsVoiceFastPath(
   messageId: string,
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
+  options: WindowsVoiceFastPathOptions = {},
 ): Promise<WindowsFastPathOutcome> {
   const finish = registerChatReflex(messageId);
   const shared = sharedVoiceTab(origin);
   const turnRequest = shared
     ? Object.assign(Object.create(request) as FastifyRequest, { requireSharedScreenContext: true, sharedScreenContext: shared })
     : request;
+  const source: 'voice-partial' | 'voice-final' = options.mode === 'partial' ? 'voice-partial' : 'voice-final';
   const run = windowsTurn.run(origin, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
-    source: 'voice-final', budgetMs: windowsReflexBudgetMs,
+    source,
+    budgetMs: windowsReflexBudgetMs,
+    rawText: text,
+    ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+    ...(options.turnLedger !== undefined ? { turnLedger: options.turnLedger } : {}),
   }));
   void run.then(finish, () => finish(null));
   return run.then(windowsFastPathOutcome, () => ({}));

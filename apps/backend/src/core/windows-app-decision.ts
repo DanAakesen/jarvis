@@ -1434,7 +1434,11 @@ export function validateWindowsAppPlanAgainstSnapshot(
     return null;
   }
 
-  if (effectivePeriod !== undefined && advertised.topic !== 'note' && !advertised.periods?.includes(effectivePeriod)) {
+  if (
+    effectivePeriod !== undefined &&
+    advertised.topic !== 'note' &&
+    !(advertised.periods as readonly WindowsShowDataPeriod[] | undefined)?.includes(effectivePeriod)
+  ) {
     return terminalError('stale', 'show_data_missing_in_current_snapshot', 'That period is no longer advertised.');
   }
   if (plan.request.topic === 'tasks') {
@@ -1946,7 +1950,7 @@ function decodeShowDataPlan(
         );
       }
       const candidatePeriod = rawPeriod as WindowsShowDataPeriod;
-      if (!advertised.periods?.includes(candidatePeriod)) {
+      if (!(advertised.periods as readonly WindowsShowDataPeriod[] | undefined)?.includes(candidatePeriod)) {
         return terminalError(
           'unsupported',
           'period_not_advertised',
@@ -1957,7 +1961,10 @@ function decodeShowDataPlan(
     } else {
       // Validate effective resolver default period against the advertised snapshot periods.
       const defaultPeriod = windowsDefaultPeriodByTopic[nonNoteTopic];
-      if (defaultPeriod !== undefined && !advertised.periods?.includes(defaultPeriod)) {
+      if (
+        defaultPeriod !== undefined &&
+        !(advertised.periods as readonly WindowsShowDataPeriod[] | undefined)?.includes(defaultPeriod)
+      ) {
         return terminalError(
           'unsupported',
           'period_not_advertised',
