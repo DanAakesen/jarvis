@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import {
   isWorkspaceCommand,
-  type WorkspaceControlShowDataCapability,
+  isWorkspaceControlContext,
+  isWorkspaceSnapshot,
+  type WorkspaceControlContext,
+  type WorkspaceSnapshot,
 } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
@@ -12,10 +15,8 @@ import {
   assertSnapshotSupportsShowData,
   resolveWindowsShowData,
   validateWindowsDataRequest,
-  type WindowsCapabilitySnapshotV2,
   type WindowsDataRequest,
   type WindowsShowDataCommand,
-  type WindowsShowDataTopicCapability,
 } from './windows-show-data.js';
 import { assertValidTimeZone } from './windows-show-data-time.js';
 import {
@@ -24,7 +25,6 @@ import {
   type WindowsShowDataV2PrecheckRequest,
   type WindowsShowDataV2Receipt,
   type WindowsShowDataV2Request,
-  type WorkspaceControlContextV2,
 } from './workspace-control-v2.js';
 
 export interface WindowsShowDataAdapterOptions {
@@ -126,56 +126,28 @@ export function preserveGenericViewPeriodOmission(
 }
 
 /**
- * Translates a contract-validated `@jarvis/contracts` v2 `WorkspaceControlContext` into the resolver's
- * `WindowsCapabilitySnapshotV2` shape without mutating standalone resolver files or fabricating unadvertised capabilities.
- * Both `version` and `showData` are optional on `WorkspaceControlContext`; this fails closed when either is missing.
- *
- * Temporary compatibility shim for pre-fix standalone `windows-show-data.ts`: maps canonical wire `muscle: true`
- * and `{ topic: 'note' }` to `muscles: true` / `{ topic: 'note', notePath: true }`. Collapses to direct pass-through
- * `{ version: 2, showData: context.showData }` once the corrected standalone resolver commit lands.
+ * Validates and passes through an actual live `WorkspaceSnapshot` or v2 `WorkspaceControlContext`
+ * directly to the show-data resolver using `@jarvis/contracts` wire validators, without mutating
+ * or fabricating capability flags (such as `notePath` or `muscles`).
+ * Fails closed when `version !== 2` or `showData` is missing or empty.
  */
 export function buildResolverShowDataSnapshot(
-  context: WorkspaceControlContextV2,
-): WindowsCapabilitySnapshotV2 | undefined {
-  if (context.version !== 2 || !Array.isArray(context.showData) || context.showData.length === 0) {
-    return undefined;
+  input: WorkspaceSnapshot | WorkspaceControlContext,
+): WorkspaceSnapshot | WorkspaceControlContext | undefined {
+  if (isWorkspaceSnapshot(input)) {
+    const context = input.controlContext;
+    if (context?.version !== 2 || !Array.isArray(context.showData) || context.showData.length === 0) {
+      return undefined;
+    }
+    return input;
   }
-  const capabilities: WindowsShowDataTopicCapability[] = context.showData.map(
-    (entry: WorkspaceControlShowDataCapability): WindowsShowDataTopicCapability => {
-      switch (entry.topic) {
-        case 'steps':
-        case 'sleep':
-        case 'usage':
-          return {
-            topic: entry.topic,
-            ...(entry.periods ? { periods: entry.periods } : {}),
-          };
-        case 'training':
-          return {
-            topic: 'training',
-            ...(entry.periods ? { periods: entry.periods } : {}),
-            ...(entry.muscle === true ? { muscles: true } : {}),
-          };
-        case 'tasks':
-          return {
-            topic: 'tasks',
-            ...(entry.periods ? { periods: entry.periods } : {}),
-            ...(entry.scopes ? { scopes: entry.scopes } : {}),
-            ...(entry.filters ? { filters: entry.filters } : {}),
-          };
-        case 'calendar':
-          return {
-            topic: 'calendar',
-            ...(entry.periods ? { periods: entry.periods } : {}),
-            ...(entry.filters ? { filters: entry.filters } : {}),
-          };
-        case 'note':
-          // The wire contract advertises `{ topic: 'note' }` with no extra keys; the resolver expects `notePath: true`.
-          return { topic: 'note', notePath: true };
-      }
-    },
-  );
-  return { version: 2, showData: capabilities };
+  if (isWorkspaceControlContext(input)) {
+    if (input.version !== 2 || !Array.isArray(input.showData) || input.showData.length === 0) {
+      return undefined;
+    }
+    return input;
+  }
+  return undefined;
 }
 
 function toBrokerPrecheckRequest(input: WindowsDataRequest): WindowsShowDataV2PrecheckRequest {
@@ -388,7 +360,14 @@ export async function resolveAndDispatchWindowsShowData(
   if (options.expectedRevision !== undefined && binding.revision !== options.expectedRevision) {
     throw new WindowsV2Refusal('stale_revision', 'The Windows screen changed since it was read, so nothing was shown.');
   }
-  const initialSnapshot = buildResolverShowDataSnapshot(binding.controlContext);
+  const liveInitial = broker.readBoundWindowsControlV2Snapshot(
+    binding,
+    options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : undefined,
+  );
+  if (!liveInitial.ok) {
+    throw new WindowsV2Refusal(liveInitial.code, liveInitial.reason);
+  }
+  const initialSnapshot = buildResolverShowDataSnapshot(liveInitial.value);
   if (!initialSnapshot) {
     throw new WindowsV2Refusal(
       'capability_unavailable',
@@ -416,8 +395,8 @@ export async function resolveAndDispatchWindowsShowData(
     throw new ToolFailure('Workspace command was cancelled.');
   }
 
-  // Recheck exact originating client, SSE session, freshness, version 2, and revision on fresh context after async resolution.
-  const fresh = broker.readBoundWindowsControlV2Context(
+  // Recheck exact originating client, SSE session, freshness, version 2, and revision on the fresh live snapshot after async resolution.
+  const fresh = broker.readBoundWindowsControlV2Snapshot(
     binding,
     options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : undefined,
   );

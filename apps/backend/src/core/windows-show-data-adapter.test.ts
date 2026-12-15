@@ -3,7 +3,10 @@ import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import {
   isWorkspaceCommand,
+  isWorkspaceControlContext,
+  isWorkspaceNotePath,
   isWorkspaceSnapshot,
+  type WorkspaceControlContext,
   type WorkspaceControlShowDataCapability,
   type WorkspaceSnapshot,
 } from '@jarvis/contracts';
@@ -11,7 +14,10 @@ import { ToolFailure, ToolRefusal, type JarvisTool, type RegisteredTool, type To
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { WindowsV2Refusal, WorkspaceCommandBroker } from './workspace-commands.js';
 import { WindowsShowDataError } from './windows-show-data.js';
-import { resolveAndDispatchWindowsShowData } from './windows-show-data-adapter.js';
+import {
+  buildResolverShowDataSnapshot,
+  resolveAndDispatchWindowsShowData,
+} from './windows-show-data-adapter.js';
 
 const OWNER_ID = '12bcfab7-49ba-4cf7-8be7-780a13911f93';
 const WINDOWS_CLIENT_ID = '11111111-1111-4111-8111-111111111111';
@@ -934,5 +940,139 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       );
       expect(failHarness.sent).toHaveLength(0);
     }
+  });
+
+  it('passes through actual live WorkspaceSnapshot or validated WorkspaceControlContext matching useGuidedView.ts without manufacturing muscles/notePath flags', async () => {
+    const liveSnapshot = makeV2Snapshot({ showData: FULL_CONTRACT_SHOW_DATA });
+    const liveContext = liveSnapshot.controlContext!;
+    expect(isWorkspaceSnapshot(liveSnapshot)).toBe(true);
+    expect(isWorkspaceControlContext(liveContext)).toBe(true);
+
+    // 1. Direct pass-through of both full WorkspaceSnapshot and validated WorkspaceControlContext without fabricating flags.
+    const passedSnapshot = buildResolverShowDataSnapshot(liveSnapshot);
+    expect(passedSnapshot).toBe(liveSnapshot);
+    const passedContext = buildResolverShowDataSnapshot(liveContext);
+    expect(passedContext).toBe(liveContext);
+
+    const snapshotTraining = (passedSnapshot as WorkspaceSnapshot).controlContext!.showData!.find((c) => c.topic === 'training') as Record<string, unknown>;
+    const snapshotNote = (passedSnapshot as WorkspaceSnapshot).controlContext!.showData!.find((c) => c.topic === 'note') as Record<string, unknown>;
+    expect(snapshotTraining).toEqual({ topic: 'training', periods: ['week', 'month', 'last_month'], muscle: true });
+    expect(Object.hasOwn(snapshotTraining, 'muscles')).toBe(false);
+    expect(snapshotNote).toEqual({ topic: 'note' });
+    expect(Object.hasOwn(snapshotNote, 'notePath')).toBe(false);
+
+    // 2. Fabricated resolver-only flags (`muscles: true` / `notePath: true`) fail shared @jarvis/contracts validators and return undefined.
+    const fabricatedTrainingContext = {
+      ...liveContext,
+      showData: [{ topic: 'training', periods: ['week'], muscles: true }],
+    } as unknown as WorkspaceControlContext;
+    const fabricatedNoteSnapshot = {
+      ...liveSnapshot,
+      controlContext: {
+        ...liveContext,
+        showData: [{ topic: 'note', notePath: true }],
+      },
+    } as unknown as WorkspaceSnapshot;
+    expect(isWorkspaceControlContext(fabricatedTrainingContext)).toBe(false);
+    expect(isWorkspaceSnapshot(fabricatedNoteSnapshot)).toBe(false);
+    expect(buildResolverShowDataSnapshot(fabricatedTrainingContext)).toBeUndefined();
+    expect(buildResolverShowDataSnapshot(fabricatedNoteSnapshot)).toBeUndefined();
+
+    // 3. End-to-end adapter execution against real df73dd0ae useGuidedView.ts capabilities:
+    //    training muscle:true + { topic: 'note' } (with special-character noteTitle) pass final shared wire validation.
+    const trainingSpy = vi.fn(async () => ({
+      items: [{
+        gymDay: '2026-04-18',
+        title: 'Upper Body',
+        muscleGroups: ['Chest'],
+      }],
+    }));
+    const trainingHarness = createCrossModuleHarness({
+      snapshot: liveSnapshot,
+      tools: [makeTool('gym_sessions', trainingSpy)],
+      autoAck: (broker, sessionId, commandId) => {
+        broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+      },
+    });
+    const trainingResult = await windowsTurn.run(trainingHarness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        trainingHarness.request,
+        { topic: 'training', period: 'week', muscle: 'chest', intent: 'data' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-train-muscle' },
+      ),
+    );
+    expect(trainingResult.receipt).toMatchObject({ applied: true, topic: 'training', period: 'week' });
+    const trainingWire = (trainingHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
+    expect(trainingWire).toEqual({
+      commandId: 'cmd-train-muscle',
+      operation: 'show-data',
+      topic: 'training',
+      period: 'week',
+      muscle: 'Chest',
+    });
+    expect(isWorkspaceCommand(trainingWire)).toBe(true);
+
+    // Omitting `muscle: true` on training fails closed before tool call or dispatch.
+    const noMuscleSpy = vi.fn(async () => ({ items: [] }));
+    const noMuscleHarness = createCrossModuleHarness({
+      snapshot: makeV2Snapshot({ showData: [{ topic: 'training', periods: ['week', 'month', 'last_month'] }] }),
+      tools: [makeTool('gym_sessions', noMuscleSpy)],
+    });
+    await expect(windowsTurn.run(noMuscleHarness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        noMuscleHarness.request,
+        { topic: 'training', period: 'week', muscle: 'chest', intent: 'data' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen' },
+      ),
+    )).rejects.toMatchObject({ v2Code: 'capability_unavailable' });
+    expect(noMuscleSpy).not.toHaveBeenCalled();
+    expect(noMuscleHarness.sent).toHaveLength(0);
+
+    // Note resolution against `{ topic: 'note' }` with special-character noteTitle passes final shared validators.
+    const noteUrls: string[] = [];
+    const noteHarness = createCrossModuleHarness({
+      snapshot: liveSnapshot,
+      inject: ({ url }) => {
+        noteUrls.push(url);
+        if (url.startsWith('/notes?')) {
+          return {
+            statusCode: 200,
+            body: {
+              notes: [{
+                path: 'Personal/Sprint Plan.md',
+                title: 'Sprint? #1 100% Plan',
+                updatedAt: '2026-04-18T10:00:00.000Z',
+              }],
+              hasMore: false,
+            },
+          };
+        }
+        return { statusCode: 404, body: {} };
+      },
+      autoAck: (broker, sessionId, commandId) => {
+        broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+      },
+    });
+    const noteResult = await windowsTurn.run(noteHarness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        noteHarness.request,
+        { topic: 'note', noteTitle: 'Sprint? #1 100% Plan', intent: 'view' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-note-special' },
+      ),
+    );
+    expect(noteUrls[0]).toContain(`query=${encodeURIComponent('Sprint? #1 100% Plan')}`);
+    expect(noteResult.receipt).toMatchObject({ applied: true, topic: 'note' });
+    const noteWire = (noteHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
+    expect(noteWire).toEqual({
+      commandId: 'cmd-note-special',
+      operation: 'show-data',
+      topic: 'note',
+      notePath: 'Personal/Sprint Plan.md',
+    });
+    expect(isWorkspaceNotePath(noteWire.notePath)).toBe(true);
+    expect(isWorkspaceCommand(noteWire)).toBe(true);
   });
 });
