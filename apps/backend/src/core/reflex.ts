@@ -22,9 +22,15 @@ import {
   reflexAddressedThreshold,
   reflexCompleteCommandThreshold,
   reflexConfirmationThreshold,
+  tagJevFailure,
   type JevFailure,
 } from './jev.js';
-import type { DecisionProviderId, DecisionTarget, DecisionTargetResolver } from './decision-provider.js';
+import {
+  resolveSingleAttemptDecisionFetch,
+  type DecisionProviderId,
+  type DecisionTarget,
+  type DecisionTargetResolver,
+} from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import { sharedVoiceTab, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import {
@@ -463,6 +469,10 @@ export interface WindowsV2ClassificationPayload {
   readonly prepared: PreparedWindowsAppDecisionResult<ReflexDecisionRequestShape>;
   readonly rawResponse?: NativeDecisionResponseOrAnswers;
   readonly metrics: WindowsAppDecisionRequestMetrics;
+  /** Exact number of HTTP provider attempts performed for this v2 Decision turn (0 on pre-provider error, 1 on live attempt). */
+  readonly providerAttempts?: number;
+  /** Typed Decision provider failure when the single v2 attempt failed (logged for telemetry while returning a terminal receipt). */
+  readonly failure?: JevFailure;
 }
 
 export interface ReflexClassification {
@@ -615,6 +625,27 @@ export async function findChatReflexReplay(
       outcome: 'refused',
       result: { refused: `Not repeated: the fast path already ran ${action.tool} for this message (${action.outcome}).`, fastPath: { outcome: action.outcome, result: action.result } },
       note: `Not repeated, so nothing new was done by this call. ${action.note} Tell Dan this outcome; if it is not confirmed, say so and ask before trying again.`,
+    };
+  }
+  // Windows v2 fast-path commands store redacted audit arguments, so fingerprint equality alone cannot match a raw PI
+  // `workspace_command` call on the same message (for example when `separatePiAnalysisRequested` hands analysis to PI).
+  // Never allow PI to dispatch a second `workspace_command` for a message the fast path already acted on or settled terminally.
+  const actionResultRecord = record(action.result);
+  if (
+    tool === 'workspace_command' &&
+    (action.tool === 'workspace_command' || action.tool === 'windows_command') &&
+    (action.outcome !== 'refused' ||
+      actionResultRecord?.dispatched === true ||
+      actionResultRecord?.terminal === true)
+  ) {
+    return {
+      tool,
+      outcome: 'refused',
+      result: {
+        refused: `Not repeated: the fast path already handled ${action.tool} for this message (${action.outcome}).`,
+        fastPath: { outcome: action.outcome, result: action.result },
+      },
+      note: `Not repeated, so nothing new was done by this call. ${action.note} Tell Dan this outcome and do not dispatch another workspace command for this message.`,
     };
   }
   return null;
@@ -914,6 +945,7 @@ export function createJevReflexClassifier(
             windowsV2: {
               prepared: v2Prepared,
               metrics: v2Prepared.metrics ?? measureDecisionRequest(baseRequest),
+              providerAttempts: 0,
             },
           };
         }
@@ -967,22 +999,50 @@ export function createJevReflexClassifier(
         }
       }
 
-      if (Object.keys(activeChoices).length > maxChoices) return { failure: 'invalid_answer' };
+      const isActiveV2 = v2Prepared?.status === 'eligible' || v2Prepared?.status === 'degraded';
+      let providerAttempts = 0;
+      const v2FailureOrBare = (failure: JevFailure): ReflexClassification | JevFailure => {
+        const tagged = tagJevFailure(failure, decision.provider) as JevFailure;
+        if (v2Prepared && (v2Prepared.status === 'eligible' || v2Prepared.status === 'degraded')) {
+          return {
+            addressed: true,
+            intent: 'action',
+            confidence: 0,
+            needsConfirmation: false,
+            target: null,
+            windowsV2: {
+              prepared: v2Prepared,
+              rawResponse: tagged,
+              metrics: v2Prepared.metrics,
+              providerAttempts,
+              failure: tagged,
+            },
+          };
+        }
+        return failure;
+      };
+
+      if (Object.keys(activeChoices).length > maxChoices) return v2FailureOrBare({ failure: 'invalid_answer' });
       for (const question of Object.values(activeRequest.questions)) {
         const q = record(question);
         const qCriteria = q?.type === 'choice' ? record(q.criteria) : undefined;
-        if (qCriteria && Object.keys(qCriteria).length > maxChoices) return { failure: 'invalid_answer' };
+        if (qCriteria && Object.keys(qCriteria).length > maxChoices) return v2FailureOrBare({ failure: 'invalid_answer' });
       }
-      const effectiveMaxRequestBytes =
-        v2Prepared && (v2Prepared.status === 'eligible' || v2Prepared.status === 'degraded')
-          ? Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES)
-          : maxRequestBytes;
+      const effectiveMaxRequestBytes = isActiveV2
+        ? Math.min(maxRequestBytes, DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES)
+        : maxRequestBytes;
       const body = JSON.stringify(activeRequest);
-      if (Buffer.byteLength(body) > effectiveMaxRequestBytes) return { failure: 'invalid_answer' };
+      if (Buffer.byteLength(body) > effectiveMaxRequestBytes) return v2FailureOrBare({ failure: 'invalid_answer' });
+
+      if (signal.aborted) return null;
+      // Windows v2 turns use a strict single-attempt transport: never loop Microsoft Foundry hosts on 404
+      // and never automatically retry HTTP 429 inside a turn.
+      const effectiveFetcher = singleAttemptOnly ? resolveSingleAttemptDecisionFetch(fetcher) : fetcher;
 
       let response: Response;
       try {
-        response = await fetcher(endpoint, {
+        providerAttempts += 1;
+        response = await effectiveFetcher(endpoint, {
           method: 'POST',
           redirect: 'error',
           headers: {
@@ -996,7 +1056,7 @@ export function createJevReflexClassifier(
         if (response.status === 429) {
           if (singleAttemptOnly) {
             await response.body?.cancel().catch(() => {});
-            return jevFailureFromStatus(429);
+            return v2FailureOrBare(jevFailureFromStatus(429));
           }
           const delay = retryDelay(response.headers.get('retry-after'));
           await response.body?.cancel().catch(() => {});
@@ -1005,7 +1065,8 @@ export function createJevReflexClassifier(
             return signal.aborted ? null : { failure: 'timeout' };
           }
           await wait(delay, requestSignal);
-          response = await fetcher(endpoint, {
+          providerAttempts += 1;
+          response = await effectiveFetcher(endpoint, {
             method: 'POST',
             redirect: 'error',
             headers: {
@@ -1019,25 +1080,25 @@ export function createJevReflexClassifier(
         }
       } catch {
         if (signal.aborted) return null;
-        return requestSignal.aborted ? { failure: 'timeout' } : { failure: 'network_error' };
+        return v2FailureOrBare(requestSignal.aborted ? { failure: 'timeout' } : { failure: 'network_error' });
       }
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
-        return jevFailureFromStatus(response.status);
+        return v2FailureOrBare(jevFailureFromStatus(response.status));
       }
       if (!response.headers.get('content-type')?.toLowerCase().includes('application/json')) {
         await response.body?.cancel().catch(() => {});
-        return { failure: 'invalid_answer' };
+        return v2FailureOrBare({ failure: 'invalid_answer' });
       }
       let payload: Record<string, unknown> | undefined;
       try {
         payload = record(await readBounded(response));
       } catch {
         if (signal.aborted) return null;
-        return requestSignal.aborted ? { failure: 'timeout' } : { failure: 'invalid_answer' };
+        return v2FailureOrBare(requestSignal.aborted ? { failure: 'timeout' } : { failure: 'invalid_answer' });
       }
       const answers = record(payload?.answers);
-      if (!answers) return { failure: 'invalid_answer' };
+      if (!answers) return v2FailureOrBare({ failure: 'invalid_answer' });
 
       if (v2Prepared?.status === 'degraded') {
         const degradedAddressed = answer(answers, 'addressed', 'noul')?.noul;
@@ -1057,6 +1118,7 @@ export function createJevReflexClassifier(
             prepared: v2Prepared,
             rawResponse: { answers },
             metrics: v2Prepared.metrics,
+            providerAttempts,
           },
         };
       }
@@ -1097,7 +1159,7 @@ export function createJevReflexClassifier(
           !validProbability(intentAnswer?.confidence) ||
           typeof choice !== 'string' || !Object.hasOwn(activeChoices, choice) ||
           !validProbability(routeConfidence)) {
-        return { failure: 'invalid_answer' };
+        return v2FailureOrBare({ failure: 'invalid_answer' });
       }
 
       if (isStreaming && context?.final && context.executed!.length > 0 &&
@@ -1124,7 +1186,7 @@ export function createJevReflexClassifier(
           const partConfidence = partAnswer?.confidence;
           if (typeof partChoice !== 'string' || !Object.hasOwn(partition.criteria, partChoice) ||
               !validProbability(partConfidence)) {
-            return { failure: 'invalid_answer' };
+            return v2FailureOrBare({ failure: 'invalid_answer' });
           }
           const partTerminal = terminalReasonFromChoice(partChoice);
           partitionResults.push({
@@ -1227,7 +1289,7 @@ export function createJevReflexClassifier(
       };
       const isSpokenWebChoice = resolvedChoice === spokenWebChoices.current || resolvedChoice === spokenWebChoices.newTab;
       if (isSpokenWebChoice) {
-        if (!activeSpokenState || !spokenBrowserTool) return { failure: 'invalid_answer' };
+        if (!activeSpokenState || !spokenBrowserTool) return v2FailureOrBare({ failure: 'invalid_answer' });
         const spoken = readSpokenDomainAnswers();
         if (!spoken) {
           // Malformed/missing/out-of-membership spoken_domain_* reply on an address decision: fail closed as
@@ -1325,6 +1387,7 @@ export function createJevReflexClassifier(
             prepared: v2Prepared,
             rawResponse: { answers },
             metrics: v2Prepared.metrics,
+            providerAttempts,
           },
         } : {}),
         target,
@@ -1531,14 +1594,28 @@ function windowsV2ErrorOutcomeAndStatus(error: WindowsAppDecisionExecutionError)
   return { terminalStatus, outcome, status: outcome === 'refused' ? 'refused' : 'failed' };
 }
 
-function windowsV2ErrorResult(error: WindowsAppDecisionExecutionError): ReflexActionResult {
+function windowsV2ErrorResult(
+  error: WindowsAppDecisionExecutionError,
+  providerAttempts?: number,
+): ReflexActionResult {
   const { terminalStatus, outcome, status } = windowsV2ErrorOutcomeAndStatus(error);
+  const receiptBase = {
+    redacted: true,
+    code: error.code,
+    reason: error.reason,
+    terminal: true,
+    retryable: false,
+    fallbackToPi: false,
+    dispatchState: error.dispatchState,
+    dispatched: error.dispatched,
+    ...(providerAttempts !== undefined ? { decisionCalls: providerAttempts } : {}),
+  };
   return {
     tool: error.dispatched ? 'workspace_command' : 'windows_command',
     arguments: { redacted: true, status, reason: error.reason },
     result: outcome === 'refused'
-      ? { redacted: true, status: 'refused', reason: error.reason, refused: error.message, dispatched: error.dispatched }
-      : { redacted: true, status, reason: error.reason, dispatched: error.dispatched },
+      ? { ...receiptBase, status: 'refused', refused: error.message }
+      : { ...receiptBase, status },
     outcome,
     terminalStatus,
     reply: error.message,
@@ -1581,10 +1658,26 @@ async function executeWindowsV2ReflexAction(
 ): Promise<{ readonly handled: false } | { readonly handled: true; readonly result: ReflexActionResult | null }> {
   if (signal.aborted) return { handled: true, result: null };
   if (v2.prepared.status === 'error') {
-    return { handled: true, result: windowsV2ErrorResult(v2.prepared.error) };
+    return { handled: true, result: windowsV2ErrorResult(v2.prepared.error, v2.providerAttempts ?? 0) };
   }
   if (v2.prepared.status === 'ineligible') {
     return { handled: false };
+  }
+  if (v2.providerAttempts !== undefined && v2.providerAttempts > 1) {
+    return {
+      handled: true,
+      result: windowsV2ErrorResult({
+        kind: 'error',
+        code: 'failed',
+        reason: 'decision_multiple_attempts',
+        message: 'The Decision provider attempted more than one call for a single Windows v2 turn, so nothing was changed.',
+        terminal: true,
+        retryable: false,
+        fallbackToPi: false,
+        dispatchState: 'not_sent',
+        dispatched: false,
+      }, v2.providerAttempts),
+    };
   }
 
   const source: 'chat' | 'voice' = request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat';
@@ -1637,7 +1730,7 @@ async function executeWindowsV2ReflexAction(
       );
       if (toolOutcome === 'error') request.server.systemHealthDiagnostics.record('failed');
     }
-    return { handled: true, result: windowsV2ErrorResult(outcome) };
+    return { handled: true, result: windowsV2ErrorResult(outcome, v2.providerAttempts) };
   }
 
   request.server.jarvisActivityHub.publish({
@@ -2702,7 +2795,13 @@ export async function runReflexTurn(
         if (isJevFailure(result)) {
           failureReason = result.failure;
           failedProvider = result.provider;
-        } else classification = result;
+        } else {
+          classification = result;
+          if (result?.windowsV2?.failure) {
+            failureReason = result.windowsV2.failure.failure;
+            failedProvider = result.windowsV2.failure.provider;
+          }
+        }
       } finally {
         options.onLatency?.('jev', jevStartedAt);
       }
@@ -2811,9 +2910,17 @@ export function reflexTurnNote(action: ReflexActionResult | null): string | unde
   if (!action) return undefined;
   if (action.outcome === 'refused') {
     // A browser refusal can come after the page was already opened, so PI hears it rather than starting over blind.
-    if (!browserTools.has(action.tool)) return undefined;
-    return `[The fast decision path tried ${action.tool} for this message and it was refused: ${action.note} ` +
-      'Do not repeat the same browser work blindly; check the page or ask Dan before trying again.]';
+    if (browserTools.has(action.tool)) {
+      return `[The fast decision path tried ${action.tool} for this message and it was refused: ${action.note} ` +
+        'Do not repeat the same browser work blindly; check the page or ask Dan before trying again.]';
+    }
+    const resultRecord = record(action.result);
+    if ((action.tool === 'windows_command' || action.tool === 'workspace_command') &&
+        (resultRecord?.dispatched === true || resultRecord?.terminal === true)) {
+      return `[The fast decision path already rejected or attempted this Windows command: ${action.note} ` +
+        'Do not retry or dispatch another workspace command automatically; report the outcome clearly to Dan.]';
+    }
+    return undefined;
   }
   return `[Already acted on for this message by the fast decision path, before this turn: ${action.note} ` +
     'Do not repeat it or redo it another way. Tell Dan the outcome as the receipt states it, and only handle any part of his request it did not cover. ' +

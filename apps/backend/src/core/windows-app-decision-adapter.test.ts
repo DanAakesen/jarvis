@@ -17,6 +17,10 @@ import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
+import {
+  createDecisionResolver,
+  createSingleAttemptDecisionSender,
+} from './decision-provider.js';
 import { confirmToolCall, type ToolCallStore } from './tool-calls.js';
 import { classifyResultStatus } from '../pi/action-outcome.js';
 import {
@@ -44,6 +48,7 @@ import {
   createReflexTargets,
   createWorkspaceReflexTargets,
   executeReflexAction,
+  findChatReflexReplay,
   runReflexTurn,
   startWindowsVoiceFastPath,
   windowsFastPathOutcome,
@@ -4065,13 +4070,16 @@ describe('windows-app-decision-adapter', () => {
       expect(refusedPipe.piInputs).toHaveLength(0);
       expect(refusedRes.replyText.length).toBeGreaterThan(0);
 
-      // 3. Decision HTTP 429 on eligible v2 turn -> single attempt ONLY (zero silent 429 retry).
+      // 3. Decision HTTP 429 on eligible v2 turn -> single attempt ONLY (zero silent 429 retry, typed failure receipt, zero PI fallback).
       const rateLimitedPipe = createIntegratedWindowsPipeline({
         onDecision: () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } }),
       });
-      await rateLimitedPipe.chatTurn('Save the note');
+      const rateLimitedRes = await rateLimitedPipe.chatTurn('Save the note');
+      expect(rateLimitedRes.statusCode).toBe(200);
       expect(rateLimitedPipe.getDecisionCalls()).toBe(1);
       expect(rateLimitedPipe.workspaceCommandsSent).toHaveLength(0);
+      expect(rateLimitedPipe.piInputs).toHaveLength(0);
+      expect(rateLimitedRes.replyText.toLowerCase()).toContain('rate limited');
     });
 
     it('Voice entrypoint (startWindowsVoiceFastPath): enforces single dispatch across partial -> final, replay dedup, concurrent coalescing, and new turnId', async () => {
@@ -8855,6 +8863,468 @@ describe('windows-app-decision-adapter', () => {
         });
         expect(harness.sentCommands).toHaveLength(0);
         expect(utilityCalls).toHaveLength(0);
+      }
+    });
+  });
+
+  describe('real backend Chat & Decision provider v2 integration (#2563)', () => {
+    it('createSingleAttemptDecisionSender enforces max 1 provider attempt with typed JevFailure receipts and zero retry on 429, Microsoft 404, malformed JSON, and pre-fetch abort', async () => {
+      // 1. HTTP 429 -> single attempt, typed decision_rate_limited, zero dispatch/PI fallback.
+      const h429 = createTestHarness();
+      let calls429 = 0;
+      const sender429 = createSingleAttemptDecisionSender(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async () => {
+          calls429 += 1;
+          return new Response('slow down', { status: 429, headers: { 'retry-after': '0' } });
+        },
+      );
+      const res429 = await windowsTurn.run(h429.origin, () =>
+        runWindowsAppDecisionTurn(
+          h429.request,
+          makeBaseDecisionRequest('Turn on Dark mode'),
+          sender429,
+          new AbortController().signal,
+          { text: 'Turn on Dark mode', timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(calls429).toBe(1);
+      expect(res429.decisionCalls).toBe(1);
+      expect(res429.outcome).toMatchObject({
+        kind: 'error',
+        code: 'unavailable',
+        reason: 'decision_rate_limited',
+        terminal: true,
+        retryable: false,
+        fallbackToPi: false,
+        dispatchState: 'not_sent',
+        dispatched: false,
+      });
+      expect(h429.sentCommands).toHaveLength(0);
+
+      // 2. Microsoft multi-host HTTP 404 through real createDecisionResolver -> single attempt ONLY (no host fallback loop), typed decision_http_404.
+      let msFetchCalls = 0;
+      const msDecisions = createDecisionResolver({
+        getProvider: async () => 'microsoft',
+        getJevApiKey: async () => undefined,
+        microsoft: {
+          hosts: [
+            'https://foundry-a.services.ai.azure.com',
+            'https://foundry-b.services.ai.azure.com',
+          ],
+          deployment: 'decision-1',
+          getToken: async () => 'ms-test-token',
+        },
+        fetcher: async () => {
+          msFetchCalls += 1;
+          return new Response('not found', { status: 404 });
+        },
+      });
+      const h404 = createTestHarness();
+      const sender404 = createSingleAttemptDecisionSender(msDecisions.resolve, msDecisions.fetch);
+      const res404 = await windowsTurn.run(h404.origin, () =>
+        runWindowsAppDecisionTurn(
+          h404.request,
+          makeBaseDecisionRequest('Turn on Dark mode'),
+          sender404,
+          new AbortController().signal,
+          { text: 'Turn on Dark mode', timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(msFetchCalls).toBe(1);
+      expect(res404.decisionCalls).toBe(1);
+      expect(res404.outcome).toMatchObject({
+        kind: 'error',
+        code: 'unavailable',
+        reason: 'decision_http_404',
+        terminal: true,
+        retryable: false,
+        fallbackToPi: false,
+        dispatchState: 'not_sent',
+      });
+      expect(h404.sentCommands).toHaveLength(0);
+
+      // Standard non-v2 decisions.fetch still performs Microsoft multi-host failover on 404.
+      let legacyFallbackCalls = 0;
+      const legacyDecisions = createDecisionResolver({
+        getProvider: async () => 'microsoft',
+        getJevApiKey: async () => undefined,
+        microsoft: {
+          hosts: [
+            'https://foundry-a.services.ai.azure.com',
+            'https://foundry-b.services.ai.azure.com',
+          ],
+          deployment: 'decision-1',
+          getToken: async () => 'ms-test-token',
+        },
+        fetcher: async () => {
+          legacyFallbackCalls += 1;
+          return legacyFallbackCalls === 1
+            ? new Response('not found', { status: 404 })
+            : new Response(JSON.stringify({ answers: {} }), { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+      });
+      const legacyTarget = await legacyDecisions.resolve();
+      expect(legacyTarget).toBeDefined();
+      const legacyRes = await legacyDecisions.fetch(legacyTarget!.endpoint, {
+        method: 'POST',
+        body: '{}',
+      });
+      expect(legacyRes.status).toBe(200);
+      expect(legacyFallbackCalls).toBe(2);
+
+      // 3. Malformed JSON response -> single attempt, typed decision_invalid_answer.
+      const hBadJson = createTestHarness();
+      let badJsonCalls = 0;
+      const senderBadJson = createSingleAttemptDecisionSender(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async () => {
+          badJsonCalls += 1;
+          return new Response('not-json', { status: 200, headers: { 'content-type': 'text/plain' } });
+        },
+      );
+      const resBadJson = await windowsTurn.run(hBadJson.origin, () =>
+        runWindowsAppDecisionTurn(
+          hBadJson.request,
+          makeBaseDecisionRequest('Turn on Dark mode'),
+          senderBadJson,
+          new AbortController().signal,
+          { text: 'Turn on Dark mode', timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(badJsonCalls).toBe(1);
+      expect(resBadJson.decisionCalls).toBe(1);
+      expect(resBadJson.outcome).toMatchObject({
+        kind: 'error',
+        code: 'failed',
+        reason: 'decision_invalid_answer',
+        terminal: true,
+        retryable: false,
+        fallbackToPi: false,
+      });
+
+      // 4. Already-aborted signal before fetch -> 0 provider attempts, cancelled terminal receipt.
+      const hAbort = createTestHarness();
+      let abortFetchCalls = 0;
+      const senderAbort = createSingleAttemptDecisionSender(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async () => {
+          abortFetchCalls += 1;
+          return new Response('{}', { status: 200 });
+        },
+      );
+      const aborted = new AbortController();
+      aborted.abort();
+      const resAbort = await windowsTurn.run(hAbort.origin, () =>
+        runWindowsAppDecisionTurn(
+          hAbort.request,
+          makeBaseDecisionRequest('Turn on Dark mode'),
+          senderAbort,
+          aborted.signal,
+          { text: 'Turn on Dark mode', timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(abortFetchCalls).toBe(0);
+      expect(resAbort.decisionCalls).toBe(0);
+      expect(resAbort.outcome).toMatchObject({
+        kind: 'error',
+        code: 'unavailable',
+        reason: 'cancelled',
+        terminal: true,
+        retryable: false,
+        fallbackToPi: false,
+      });
+    });
+
+    it('real Chat route exercises v1 navigation, safe PC tool, v2 control + separatePiAnalysis replay guard, ordinary conversation, and Microsoft 404/malformed base failure receipts with zero duplicate PI action', async () => {
+      const chatConfig = loadConfig({
+        STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net',
+      });
+      const owner = chatConfig.auth.ownerObjectId;
+
+      const workspaceCommandsSent: WorkspaceCommand[] = [];
+      const pcMediaCalls: Array<Record<string, unknown>> = [];
+      const piInputs: ConversationAgentInput[] = [];
+      const messages: Array<{ id: string; sessionId: string; role: string; text: string; replyToTurnId?: string }> = [];
+      const decisionBodies: ReflexDecisionRequestShape[] = [];
+      let decisionFetchCalls = 0;
+      let nextDecisionHandler: (body: ReflexDecisionRequestShape) => Response = () => new Response('unset', { status: 500 });
+
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'microsoft',
+        getJevApiKey: async () => undefined,
+        microsoft: {
+          hosts: [
+            'https://foundry-chat-a.services.ai.azure.com',
+            'https://foundry-chat-b.services.ai.azure.com',
+          ],
+          deployment: 'decision-1',
+          getToken: async () => 'ms-test-token',
+        },
+        fetcher: async (_url, init) => {
+          decisionFetchCalls += 1;
+          const parsed = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          decisionBodies.push(parsed);
+          return nextDecisionHandler(parsed);
+        },
+      });
+      const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
+
+      const store = {
+        getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; replyToTurnId?: string }) => {
+          const message = {
+            id: String(messages.length + 1),
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+            ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}),
+          };
+          messages.push(message);
+          return message;
+        },
+        getDanMessagesAfter: async () => [],
+        readRecentUserMessages: async () => [],
+      } as unknown as ConversationStore;
+
+      const pcMediaTool: RegisteredTool = {
+        name: 'pc_media',
+        moduleId: 'pc',
+        description: 'Control PC media playback',
+        inputSchema: { type: 'object', properties: { action: { type: 'string' } } },
+        reflexSafe: true,
+        execute: async (args) => {
+          pcMediaCalls.push(args as Record<string, unknown>);
+          return { ok: true, applied: true, action: (args as { action?: string }).action ?? 'play_pause' };
+        },
+      };
+
+      const browserAgent = createBrowserAgent(
+        { decide: vi.fn(async () => ({ operation: 'done' as const, confidence: 1 })) },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) },
+      );
+
+      let duplicatePiReplayObserved: unknown;
+      let duplicatePcMediaReplayObserved: unknown;
+      const app = buildApp(chatConfig, createLogger({ ...chatConfig, logLevel: 'silent' } as typeof chatConfig), {
+        modules: [
+          createConversationModule(),
+          createBrowserAgentModule(browserAgent),
+          { id: 'workspace-v2-real', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+          { id: 'pc', tools: [pcMediaTool], registerRoutes: async () => {} },
+        ],
+        auth: async () => ({ objectId: owner, tenantId: chatConfig.auth.tenantId, displayName: 'Owner' }),
+        conversationStore: store,
+        piAgent: {
+          async *stream(input) {
+            piInputs.push(input);
+            if (input.fastPathNote?.includes('pc_media')) {
+              duplicatePcMediaReplayObserved = await findChatReflexReplay(
+                input.messageId,
+                'pc_media',
+                { action: 'play_pause' },
+              );
+            }
+            if (input.fastPathNote?.includes('Windows v2 control')) {
+              // Simulate PI attempting a duplicate workspace_command on the same messageId after v2 already applied it.
+              duplicatePiReplayObserved = await findChatReflexReplay(
+                input.messageId,
+                'workspace_command',
+                { operation: 'control', ref: 'sw_dark', action: 'enable' },
+              );
+            }
+            yield 'PI follow-up analysis.';
+          },
+        },
+        reflexClassifier,
+        ownerTimeZone: OWNER_ZONE,
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+      });
+      try {
+        const lease = randomUUID();
+        const connection = app.workspaceCommands.connect(
+          owner,
+          (event, data) => {
+            if (event === 'workspace-command' && 'command' in data) {
+              const cmd = data.command as WorkspaceCommand;
+              workspaceCommandsSent.push(cmd);
+              setImmediate(() =>
+                app.workspaceCommands.acknowledge(
+                  owner,
+                  connection.sessionId,
+                  cmd.commandId,
+                  true,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  lease,
+                ),
+              );
+            }
+            return true;
+          },
+          false,
+          lease,
+          2,
+        );
+        app.workspaceCommands.updateSnapshot(owner, connection.sessionId, makeRichV2Snapshot({ revision: 'rev-chat-real' }), lease);
+
+        const sendChat = async (text: string) => {
+          const res = await app.inject({
+            method: 'POST',
+            url: '/conversation/sessions/999/turns',
+            headers: {
+              authorization: 'Bearer a.b.c',
+              'content-type': 'application/json',
+            },
+            payload: {
+              text,
+              windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+            },
+          });
+          expect(res.statusCode).toBe(200);
+          return res.body;
+        };
+
+        const selectBaseTarget = (
+          body: ReflexDecisionRequestShape,
+          matcher: (desc: string) => boolean,
+        ): Record<string, unknown> => {
+          const directCriteria = (body.questions.target as { criteria: Record<string, string> }).criteria;
+          const directKey = Object.entries(directCriteria).find(([, desc]) => matcher(desc))?.[0];
+          if (directKey) return { target: choice(directKey, 0.99) };
+          for (const [qKey, q] of Object.entries(body.questions)) {
+            if (!qKey.startsWith('target_')) continue;
+            const criteria = (q as { criteria?: Record<string, string> }).criteria;
+            if (!criteria) continue;
+            const matchKey = Object.entries(criteria).find(([, desc]) => matcher(desc))?.[0];
+            if (matchKey) {
+              const domain = qKey.replace(/^target_/u, '').replace(/_\d+$/u, '');
+              return {
+                target: choice(`group_${domain}`, 0.99),
+                [qKey]: choice(matchKey, 0.99),
+              };
+            }
+          }
+          throw new Error(`No base target matched in questions: ${Object.keys(body.questions).join(', ')}`);
+        };
+
+        // A. v1 navigation (win_app_route = noncommand, base target = navigate) -> 1 Decision, 1 navigate command, 0 PI calls.
+        nextDecisionHandler = (body) =>
+          new Response(
+            JSON.stringify(makeNativeDecisionResponse(body, {
+              addressed: noul(0.99),
+              intent: choice('action', 0.99),
+              ...selectBaseTarget(body, (desc) => desc.includes('"operation":"navigate"') && desc.includes('"page":"daily"')),
+              whole_request: noul(0.99),
+              win_app_route: choice('noncommand', 0.99),
+            })),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        await sendChat('Open Calendar');
+        expect(decisionFetchCalls).toBe(1);
+        expect(workspaceCommandsSent).toHaveLength(1);
+        expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'navigate', page: 'daily' });
+        expect(piInputs).toHaveLength(0);
+
+        // B. Safe PC tool (pc_media) preserved after v2 legacy control dedup -> 1 Decision, 1 pc_media execution, PI only narrates via fastPathNote with replay guard blocking duplicate execution.
+        nextDecisionHandler = (body) =>
+          new Response(
+            JSON.stringify(makeNativeDecisionResponse(body, {
+              addressed: noul(0.99),
+              intent: choice('action', 0.99),
+              ...selectBaseTarget(body, (desc) => desc.includes('"action":"play_pause"')),
+              whole_request: noul(0.99),
+              win_app_route: choice('noncommand', 0.99),
+            })),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        await sendChat('Pause playback');
+        expect(decisionFetchCalls).toBe(2);
+        expect(pcMediaCalls).toHaveLength(1);
+        expect(pcMediaCalls[0]).toMatchObject({ action: 'play_pause' });
+        expect(piInputs).toHaveLength(1);
+        expect(piInputs[0]?.fastPathNote).toContain('pc_media');
+        expect(duplicatePcMediaReplayObserved).toMatchObject({
+          tool: 'pc_media',
+          outcome: 'ok',
+        });
+
+        // C. v2 control + separatePiAnalysisRequested=true -> 1 control dispatch, PI runs ONCE with fastPathNote, and findChatReflexReplay blocks duplicate workspace_command on same messageId.
+        nextDecisionHandler = (body) =>
+          new Response(
+            JSON.stringify(makeNativeDecisionResponse(body, {
+              addressed: noul(0.99),
+              intent: choice('action', 0.99),
+              target: choice('main_agent', 0.96),
+              whole_request: noul(0.25),
+              win_app_route: choice('control', 0.99),
+              win_app_control_action: choice('enable', 0.99),
+              win_app_control_target: choice('t_0', 0.99),
+              win_app_pi_analysis: noul(0.95),
+            })),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        const mixedBody = await sendChat('Turn on Dark mode and explain why dark themes save OLED battery');
+        expect(decisionFetchCalls).toBe(3);
+        expect(workspaceCommandsSent).toHaveLength(2);
+        expect(workspaceCommandsSent[1]).toMatchObject({ operation: 'control', ref: 'sw_dark', action: 'enable' });
+        expect(piInputs).toHaveLength(2);
+        expect(piInputs[1]?.fastPathNote).toContain('Windows v2 control');
+        expect(duplicatePiReplayObserved).toMatchObject({
+          tool: 'workspace_command',
+          outcome: 'refused',
+          result: expect.objectContaining({ refused: expect.stringContaining('Not repeated') }),
+        });
+        expect(mixedBody).toContain('PI follow-up analysis.');
+
+        // D. Ordinary conversation (win_app_route=noncommand, target=main_agent) -> reaches PI normally with 0 new workspace commands.
+        nextDecisionHandler = (body) =>
+          new Response(
+            JSON.stringify(makeNativeDecisionResponse(body, {
+              addressed: noul(0.99),
+              intent: choice('question', 0.98),
+              target: choice('main_agent', 0.99),
+              whole_request: noul(0.99),
+              win_app_route: choice('noncommand', 0.99),
+            })),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        const chatBody = await sendChat('What is the capital of Denmark?');
+        expect(decisionFetchCalls).toBe(4);
+        expect(workspaceCommandsSent).toHaveLength(2);
+        expect(piInputs).toHaveLength(3);
+        expect(chatBody).toContain('PI follow-up analysis.');
+
+        // E. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 HTTP attempt (no host fallback loop), typed failure receipt, 0 PI fallback.
+        nextDecisionHandler = () => new Response('not found', { status: 404 });
+        const err404Body = await sendChat('Turn on Dark mode');
+        expect(decisionFetchCalls).toBe(5);
+        expect(workspaceCommandsSent).toHaveLength(2);
+        expect(piInputs).toHaveLength(3);
+        expect(err404Body).toContain('nothing was changed');
+
+        // F. Malformed base question answer (invalid target choice) on eligible v2 turn -> 1 attempt, typed invalid-answer receipt, 0 PI fallback.
+        nextDecisionHandler = (body) =>
+          new Response(
+            JSON.stringify({
+              answers: {
+                ...makeNativeDecisionResponse(body, { win_app_route: choice('control', 0.99) }).answers,
+                target: 'not-a-valid-choice-object',
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        const malformedBody = await sendChat('Turn on Dark mode');
+        expect(decisionFetchCalls).toBe(6);
+        expect(workspaceCommandsSent).toHaveLength(2);
+        expect(piInputs).toHaveLength(3);
+        expect(malformedBody.toLowerCase()).toContain('malformed answer');
+      } finally {
+        await app.close();
       }
     });
   });

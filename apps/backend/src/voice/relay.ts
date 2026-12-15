@@ -803,6 +803,7 @@ function registerVoiceRoute(
       const fastPathStartedAt = clock.now();
       const fastPathRun = dispatchOrigin && app.reflexClassifier
         ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, dispatchOrigin, captureSignal, {
+          mode: 'final',
           turnId: group.id,
           turnLedger: app.windowsAppTurnLedger,
         })

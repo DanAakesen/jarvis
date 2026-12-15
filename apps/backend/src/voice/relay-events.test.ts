@@ -6,13 +6,20 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ConversationAgentInput } from '../core/chat-agent.js';
-import type { ReflexClassifier } from '../core/reflex.js';
+import { createDecisionResolver } from '../core/decision-provider.js';
+import {
+  createJevReflexClassifier,
+  findChatReflexReplay,
+  type ReflexClassifier,
+} from '../core/reflex.js';
 import type { ToolCallStore } from '../core/tool-calls.js';
+import type { RegisteredTool } from '../core/tool-registry.js';
 import type { WindowsBrowserFrame } from '../core/windows-browser.js';
+import type { ReflexDecisionRequestShape } from '../core/windows-app-decision.js';
 import { windowsOriginForMessage, windowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
-import { failureCopy } from '@jarvis/contracts';
+import { failureCopy, type WorkspaceCommand, type WorkspaceSnapshot } from '@jarvis/contracts';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from './pi-voice.js';
@@ -2665,5 +2672,459 @@ describe('GPT-Live authoritative client events', () => {
       });
       expect(logs.join('')).not.toContain('Private');
     }, 20_000);
+  });
+
+  describe('real /voice relay Windows v2 Decision integration (#2563)', () => {
+    const choiceAnswer = (choice: string, confidence = 0.99) => ({ type: 'choice' as const, choice, confidence });
+    const noulAnswer = (noul: number) => ({ type: 'noul' as const, noul });
+    const makeAnswers = (
+      req: ReflexDecisionRequestShape,
+      overrides: Record<string, unknown>,
+    ): { answers: Record<string, unknown> } => {
+      const answers: Record<string, unknown> = {};
+      for (const [key, q] of Object.entries(req.questions)) {
+        if (Object.hasOwn(overrides, key)) {
+          answers[key] = overrides[key];
+          continue;
+        }
+        const type = (q as { type?: string }).type;
+        if (type === 'noul') {
+          const positive = key === 'addressed' || key === 'whole_request' || key === 'complete_command' || key === 'win_app_single_action';
+          answers[key] = noulAnswer(positive ? 0.98 : 0.02);
+        } else if (type === 'choice') {
+          const criteria = (q as { criteria: Record<string, string> }).criteria;
+          const fallback = Object.hasOwn(criteria, 'none')
+            ? 'none'
+            : Object.hasOwn(criteria, 'unspecified')
+              ? 'unspecified'
+              : Object.hasOwn(criteria, 'main_agent')
+                ? 'main_agent'
+                : Object.keys(criteria)[0]!;
+          answers[key] = choiceAnswer(fallback, 0.98);
+        }
+      }
+      for (const [key, value] of Object.entries(overrides)) {
+        if (!Object.hasOwn(answers, key)) {
+          answers[key] = value;
+        }
+      }
+      return { answers };
+    };
+
+    const v2Snapshot: WorkspaceSnapshot = {
+      contextPanelOpen: false,
+      view: { page: 'home' },
+      device: { kind: 'desktop' },
+      windows: [{ viewId: 'win-notes', title: 'Notes', state: 'open', front: true }],
+      controlContext: {
+        version: 2,
+        revision: 'rev-voice-v2',
+        surface: 'home',
+        targets: [
+          { ref: 'dark_mode', label: 'Dark mode', actions: ['enable', 'disable'], checked: false },
+        ],
+        recent: [],
+        showData: [{ topic: 'steps', periods: ['today', 'week'] }],
+      },
+    };
+
+    it('routes v2 control, v2 show-data, v1 navigation, safe PC tool, separate PI analysis replay guard, ordinary conversation, and single-attempt 429/Microsoft-404/incomplete failure receipts through real /voice relay', async () => {
+      const writes: Array<{ id: string; role: string; text: string }> = [];
+      const store = {
+        createSession: async () => ({ id: '901', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          const id = String(2000 + writes.length);
+          writes.push({ id, role: input.role, text: input.text });
+          return {
+            id,
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+          } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+
+      const decisionBodies: ReflexDecisionRequestShape[] = [];
+      let decisionFetchCalls = 0;
+      let nextDecisionHandler: (body: ReflexDecisionRequestShape) => Response = () => new Response('unset', { status: 500 });
+      const decisions = createDecisionResolver({
+        getProvider: async () => 'microsoft',
+        getJevApiKey: async () => undefined,
+        microsoft: {
+          hosts: [
+            'https://foundry-voice-a.services.ai.azure.com',
+            'https://foundry-voice-b.services.ai.azure.com',
+          ],
+          deployment: 'decision-1',
+          getToken: async () => 'ms-test-token',
+        },
+        fetcher: async (_url, init) => {
+          decisionFetchCalls += 1;
+          const body = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          decisionBodies.push(body);
+          return nextDecisionHandler(body);
+        },
+      });
+      const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
+
+      const pcMediaCalls: Array<Record<string, unknown>> = [];
+      const pcMediaTool: RegisteredTool = {
+        name: 'pc_media',
+        moduleId: 'pc',
+        description: 'Control PC media playback',
+        inputSchema: { type: 'object', properties: { action: { type: 'string' } } },
+        reflexSafe: true,
+        execute: async (args) => {
+          pcMediaCalls.push(args as Record<string, unknown>);
+          return { ok: true, applied: true, action: (args as { action?: string }).action ?? 'play_pause' };
+        },
+      };
+
+      const healthQueryTool: RegisteredTool = {
+        name: 'health_query',
+        moduleId: 'health',
+        description: 'Health query stub',
+        inputSchema: { type: 'object', properties: {} },
+        execute: async () => ({
+          status: 'available',
+          items: [{ metric_date: new Date().toISOString().slice(0, 10), value: 6540 }],
+          coverage: {
+            returned: 1,
+            hasMore: false,
+            next: null,
+            sourceCompleteness: 'unknown' as const,
+          },
+        }),
+      };
+
+      const piInputs: ConversationAgentInput[] = [];
+      let duplicateVoicePiReplay: unknown;
+      let duplicateVoicePcMediaReplay: unknown;
+      const relay = await startRelay(
+        store,
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            if (input.fastPathNote?.includes('pc_media')) {
+              duplicateVoicePcMediaReplay = await findChatReflexReplay(
+                input.messageId,
+                'pc_media',
+                { action: 'play_pause' },
+              );
+            }
+            if (input.fastPathNote?.includes('Windows v2 control')) {
+              duplicateVoicePiReplay = await findChatReflexReplay(
+                input.messageId,
+                'workspace_command',
+                { operation: 'control', ref: 'dark_mode', action: 'enable' },
+              );
+            }
+            yield 'PI voice answer.';
+          },
+        },
+        undefined,
+        {
+          reflexClassifier,
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+          modules: [
+            { id: 'workspace-v2-voice', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+            { id: 'pc', tools: [pcMediaTool], registerRoutes: async () => {} },
+            { id: 'health', tools: [healthQueryTool], registerRoutes: async () => {} },
+          ],
+        },
+      );
+
+      const lease = crypto.randomUUID();
+      const workspaceCommandsSent: WorkspaceCommand[] = [];
+      const connection = relay.broker.connect(
+        relay.owner,
+        (event, data) => {
+          if (event === 'workspace-command' && 'command' in data) {
+            const cmd = data.command as WorkspaceCommand;
+            workspaceCommandsSent.push(cmd);
+            setImmediate(() =>
+              relay.broker.acknowledge(
+                relay.owner,
+                connection.sessionId,
+                cmd.commandId,
+                true,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                lease,
+              ),
+            );
+          }
+          return true;
+        },
+        false,
+        lease,
+        2,
+      );
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, v2Snapshot, lease);
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'session.input_audio.append'), 'voice audio forwarded');
+
+      const send = (event: Record<string, unknown>) => relay.upstreamSockets[0]!.send(JSON.stringify(event));
+      const commentary = () => relay.upstreamEvents.filter(e => e.type === 'session.commentary.append');
+      let cursorMs = 0;
+      let eventSeq = 0;
+      const runUtterance = async (parts: string[], delegationId: string) => {
+        const before = commentary().length;
+        for (const delta of parts) {
+          eventSeq += 1;
+          send({
+            type: 'session.input_transcript.delta',
+            event_id: `ev-${eventSeq}`,
+            delta,
+            start_ms: cursorMs,
+            end_ms: cursorMs + 100,
+          });
+          cursorMs += 100;
+        }
+        eventSeq += 1;
+        send({
+          type: 'session.delegation.created',
+          event_id: `del-${eventSeq}`,
+          offset_ms: cursorMs,
+          delegation: { id: delegationId, target: 'client' },
+        });
+        cursorMs += 200;
+        await until(() => commentary().length > before, `commentary for ${delegationId}`);
+        return commentary().at(-1) as { delegation_id: string; content: string };
+      };
+
+      // 1. Multi-delta v2 control utterance -> single Decision call with complete_command + whole_request + target, 1 dispatch, 0 PI calls.
+      nextDecisionHandler = (body) => {
+        expect(Object.hasOwn(body.questions, 'complete_command')).toBe(true);
+        expect(Object.hasOwn(body.questions, 'whole_request')).toBe(true);
+        expect(Object.hasOwn(body.questions, 'target')).toBe(true);
+        expect(Object.hasOwn(body.questions, 'win_app_route')).toBe(true);
+        return new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            target: choiceAnswer('main_agent', 0.96),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('control', 0.99),
+            win_app_control_action: choiceAnswer('enable', 0.99),
+            win_app_control_target: choiceAnswer('t_0', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      };
+      const c1 = await runUtterance(['Turn on ', 'Dark mode'], 'del-v2-control');
+      expect(decisionFetchCalls).toBe(1);
+      expect(workspaceCommandsSent).toHaveLength(1);
+      expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'control', ref: 'dark_mode', action: 'enable' });
+      expect(piInputs).toHaveLength(0);
+      expect(c1.delegation_id).toBe('del-v2-control');
+
+      // 2. v2 show-data (data) -> 1 Decision call, 1 health_query + 1 show-data dispatch, grounded commentary, 0 PI calls.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('question', 0.98),
+            target: choiceAnswer('main_agent', 0.96),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('show_data', 0.99),
+            win_app_data_topic: choiceAnswer('steps', 0.99),
+            win_app_data_mode: choiceAnswer('data', 0.99),
+            win_app_data_period: choiceAnswer('today', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const c2 = await runUtterance(['Show my steps today'], 'del-v2-show-data');
+      expect(decisionFetchCalls).toBe(2);
+      expect(workspaceCommandsSent).toHaveLength(2);
+      expect(workspaceCommandsSent[1]).toMatchObject({ operation: 'show-data', topic: 'steps', period: 'today' });
+      expect(c2.content).toContain('6,540');
+      expect(piInputs).toHaveLength(0);
+
+      const selectBaseTarget = (
+        body: ReflexDecisionRequestShape,
+        matcher: (desc: string) => boolean,
+      ): Record<string, unknown> => {
+        const directCriteria = (body.questions.target as { criteria: Record<string, string> }).criteria;
+        const directKey = Object.entries(directCriteria).find(([, desc]) => matcher(desc))?.[0];
+        if (directKey) return { target: choiceAnswer(directKey, 0.99) };
+        for (const [qKey, q] of Object.entries(body.questions)) {
+          if (!qKey.startsWith('target_')) continue;
+          const criteria = (q as { criteria?: Record<string, string> }).criteria;
+          if (!criteria) continue;
+          const matchKey = Object.entries(criteria).find(([, desc]) => matcher(desc))?.[0];
+          if (matchKey) {
+            const domain = qKey.replace(/^target_/u, '').replace(/_\d+$/u, '');
+            return {
+              target: choiceAnswer(`group_${domain}`, 0.99),
+              [qKey]: choiceAnswer(matchKey, 0.99),
+            };
+          }
+        }
+        throw new Error(`No base target matched in questions: ${Object.keys(body.questions).join(', ')}`);
+      };
+
+      // 3. v1 navigation (win_app_route=noncommand, base target=navigate) -> 1 Decision call, 1 navigate command, 0 PI calls.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            ...selectBaseTarget(body, (desc) => desc.includes('"operation":"navigate"') && desc.includes('"page":"daily"')),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('noncommand', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      await runUtterance(['Go to Calendar'], 'del-v1-nav');
+      expect(decisionFetchCalls).toBe(3);
+      expect(workspaceCommandsSent).toHaveLength(3);
+      expect(workspaceCommandsSent[2]).toMatchObject({ operation: 'navigate', page: 'daily' });
+      expect(piInputs).toHaveLength(0);
+
+      // 4. Safe PC tool (pc_media) preserved after v2 dedup -> 1 Decision call, 1 pc_media execution, PI narrates via fastPathNote with replay guard blocking duplicate execution.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            ...selectBaseTarget(body, (desc) => desc.includes('"action":"play_pause"')),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('noncommand', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      await runUtterance(['Pause media'], 'del-pc-media');
+      expect(decisionFetchCalls).toBe(4);
+      expect(pcMediaCalls).toHaveLength(1);
+      expect(pcMediaCalls[0]).toMatchObject({ action: 'play_pause' });
+      expect(piInputs).toHaveLength(1);
+      expect(piInputs[0]?.fastPathNote).toContain('pc_media');
+      expect(duplicateVoicePcMediaReplay).toMatchObject({
+        tool: 'pc_media',
+        outcome: 'ok',
+      });
+
+      // 5. v2 control + separatePiAnalysisRequested=true -> 1 control dispatch, PI runs ONCE with fastPathNote, replay guard blocks duplicate workspace_command.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            target: choiceAnswer('main_agent', 0.96),
+            whole_request: noulAnswer(0.25),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('control', 0.99),
+            win_app_control_action: choiceAnswer('enable', 0.99),
+            win_app_control_target: choiceAnswer('t_0', 0.99),
+            win_app_pi_analysis: noulAnswer(0.95),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const c5 = await runUtterance(['Turn on Dark mode and tell me why OLED likes dark mode'], 'del-v2-pi-analysis');
+      expect(decisionFetchCalls).toBe(5);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(2);
+      expect(piInputs[1]?.fastPathNote).toContain('Windows v2 control');
+      expect(duplicateVoicePiReplay).toMatchObject({
+        tool: 'workspace_command',
+        outcome: 'refused',
+        result: expect.objectContaining({ refused: expect.stringContaining('Not repeated') }),
+      });
+      expect(c5.content).toBe('PI voice answer.');
+
+      // 6. Ordinary conversation (win_app_route=noncommand, target=main_agent) -> reaches PI normally.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('question', 0.98),
+            target: choiceAnswer('main_agent', 0.99),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('noncommand', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const c6 = await runUtterance(['What is the weather on Mars?'], 'del-ordinary');
+      expect(decisionFetchCalls).toBe(6);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(3);
+      expect(c6.content).toBe('PI voice answer.');
+
+      // 7. HTTP 429 on eligible v2 turn -> EXACTLY 1 attempt (zero retry), typed failure commentary, 0 dispatches, 0 PI fallback.
+      nextDecisionHandler = () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } });
+      const c7 = await runUtterance(['Turn on Dark mode'], 'del-429');
+      expect(decisionFetchCalls).toBe(7);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(3);
+      expect(c7.content.toLowerCase()).toContain('rate limited');
+
+      // 8. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 attempt (no host fallback loop), typed 404 commentary, 0 PI fallback.
+      nextDecisionHandler = () => new Response('not found', { status: 404 });
+      const c8 = await runUtterance(['Turn on Dark mode'], 'del-ms-404');
+      expect(decisionFetchCalls).toBe(8);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(3);
+      expect(c8.content).toContain('nothing was changed');
+
+      // 9. Incomplete Voice final (complete_command = 0.10) -> 1 attempt, 0 dispatches, hands off to PI as noncommand (incomplete_voice_command).
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            target: choiceAnswer('main_agent', 0.96),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.10),
+            win_app_route: choiceAnswer('control', 0.99),
+            win_app_control_action: choiceAnswer('enable', 0.99),
+            win_app_control_target: choiceAnswer('t_0', 0.99),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const c9 = await runUtterance(['Turn on Dark...'], 'del-incomplete');
+      expect(decisionFetchCalls).toBe(9);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(4);
+      expect(c9.content).toBe('PI voice answer.');
+
+      // 10. Contradicted Voice final (contradicted_action != none) -> 1 attempt, terminal refusal commentary, 0 dispatches, 0 PI fallback.
+      nextDecisionHandler = (body) =>
+        new Response(
+          JSON.stringify(makeAnswers(body, {
+            addressed: noulAnswer(0.99),
+            intent: choiceAnswer('action', 0.99),
+            target: choiceAnswer('main_agent', 0.96),
+            whole_request: noulAnswer(0.99),
+            complete_command: noulAnswer(0.99),
+            win_app_route: choiceAnswer('control', 0.99),
+            win_app_control_action: choiceAnswer('enable', 0.99),
+            win_app_control_target: choiceAnswer('t_0', 0.99),
+            contradicted_action: choiceAnswer('action_0', 0.96),
+          })),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      const c10 = await runUtterance(['Turn on Dark mode, actually never mind'], 'del-contradicted');
+      expect(decisionFetchCalls).toBe(10);
+      expect(workspaceCommandsSent).toHaveLength(4);
+      expect(piInputs).toHaveLength(4);
+      expect(c10.content).toContain('nothing was changed');
+    }, 30_000);
   });
 });

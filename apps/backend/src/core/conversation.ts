@@ -762,6 +762,7 @@ return {
               turnEnding: attachmentIds.length === 0 && visualContext === undefined,
               rawText: request.body.text,
               turnId: userMessage.id,
+              turnLedger: app.windowsAppTurnLedger,
             }));
             void reflex.then(finishReflex, () => finishReflex(null));
             // On Windows PI starts after the fast path and is told what it did, so it never opens the same thing twice.
