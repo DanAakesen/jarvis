@@ -10,7 +10,7 @@ import {
   type JevFailure,
 } from './jev.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
-import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { isWindowsClientId, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { WINDOWS_DECISION_MAX_REQUEST_BYTES } from './windows-app-decision-contract.js';
 import {
   DECISION_CHOICE_MAX_OPTIONS,
@@ -131,15 +131,17 @@ export interface WindowsAppDecisionPreparationOptions {
   readonly maxRequestBytes?: number;
   /**
    * Optional base reflex target list (for example from `createReflexTargets` / `createWorkspaceReflexTargets`).
-   * When provided for an eligible v2 turn, duplicate v1 `workspace_command` `operation: 'control'` choices
-   * already covered by the bound v2 `controlContext` are stripped from the combined Decision request and
-   * returned cleanly via `deduplicatedBaseTargets` so final routing never offers duplicate targets for the same v2 control.
+   * When provided for an eligible v2 turn, v1 `workspace_command` `operation: 'control'` (including stale-revision
+   * controls) and `operation: 'show-data'` choices—plus any base choices removed by `augmentDecisionRequest`—are
+   * stripped from the combined Decision request and returned cleanly via `deduplicatedBaseTargets` so final routing
+   * stays aligned with merged criteria while preserving PC, navigation/window, and browser targets.
    */
   readonly baseTargets?: readonly WindowsAppBaseReflexTarget[];
 }
 
 export type WindowsAppDecisionIneligibleReason =
   | 'missing_origin'
+  | 'invalid_origin'
   | 'unauthorized'
   | 'broker_unavailable'
   | 'v1_client'
@@ -573,9 +575,9 @@ function mapShowDataErrorCode(code: WindowsShowDataError['code']): WindowsAppDec
 }
 
 /**
- * Strips duplicate v1 `workspace_command` `operation: 'control'` reflex targets whose `(ref, action)` is
- * already represented by the bound v2 `controlContext`, while preserving all non-control workspace targets
- * (window management, layout, context panel, page/settings navigation) and non-workspace targets.
+ * Strips v2-owned `workspace_command` `operation: 'control'` (including stale-revision controls) and
+ * `operation: 'show-data'` reflex targets, while preserving all non-v2 workspace targets (window management,
+ * layout, context panel, page/settings navigation), PC targets, and browser targets.
  */
 export function stripDuplicateV1ControlTargets<TTarget extends WindowsAppBaseReflexTarget>(
   targets: readonly TTarget[],
@@ -585,25 +587,21 @@ export function stripDuplicateV1ControlTargets<TTarget extends WindowsAppBaseRef
   readonly removedChoices: ReadonlySet<string>;
   readonly removedCount: number;
 } {
-  const covered = new Set<string>();
-  for (const entry of [...controlContext.targets, ...controlContext.recent]) {
-    for (const action of entry.actions) {
-      covered.add(`${entry.ref}\0${action}`);
-    }
+  if (controlContext.version !== 2) {
+    return {
+      targets: [...targets],
+      removedChoices: new Set<string>(),
+      removedCount: 0,
+    };
   }
-
   const kept: TTarget[] = [];
   const removedChoices = new Set<string>();
   for (const target of targets) {
     const args = target.arguments;
-    const isDuplicateV1Control =
+    const isV2OwnedWorkspaceTarget =
       target.tool.name === 'workspace_command' &&
-      args.operation === 'control' &&
-      typeof args.ref === 'string' &&
-      typeof args.action === 'string' &&
-      (args.revision === undefined || args.revision === controlContext.revision) &&
-      covered.has(`${args.ref}\0${args.action}`);
-    if (isDuplicateV1Control) {
+      (args.operation === 'control' || args.operation === 'show-data');
+    if (isV2OwnedWorkspaceTarget) {
       removedChoices.add(target.choice);
     } else {
       kept.push(target);
@@ -615,6 +613,23 @@ export function stripDuplicateV1ControlTargets<TTarget extends WindowsAppBaseRef
     removedChoices,
     removedCount: removedChoices.size,
   });
+}
+
+function collectBaseChoiceKeys(
+  questions: Readonly<Record<string, unknown>>,
+  baseQuestionKeys: ReadonlySet<string>,
+): Set<string> {
+  const keys = new Set<string>();
+  for (const [questionKey, question] of Object.entries(questions)) {
+    if (questionKey === 'intent' || !baseQuestionKeys.has(questionKey)) continue;
+    if (!isPlainRecord(question) || question.type !== 'choice' || !isPlainRecord(question.criteria)) {
+      continue;
+    }
+    for (const choiceKey of Object.keys(question.criteria)) {
+      keys.add(choiceKey);
+    }
+  }
+  return keys;
 }
 
 function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionRequestShape>(
@@ -703,15 +718,49 @@ export function measureDecisionRequest(
   });
 }
 
+function isValidWindowsTurnOrigin(origin: unknown): origin is WindowsTurnOrigin {
+  if (!isPlainRecord(origin)) return false;
+  if (typeof origin.ownerId !== 'string' || origin.ownerId.trim().length === 0 || origin.ownerId !== origin.ownerId.trim()) {
+    return false;
+  }
+  if (!isWindowsClientId(origin.clientId)) return false;
+  if (origin.surface !== 'widget' && origin.surface !== 'desktop' && origin.surface !== 'browser') {
+    return false;
+  }
+  if (origin.surface === 'browser') {
+    if (typeof origin.tabId !== 'string' || origin.tabId.trim().length === 0 || origin.tabId !== origin.tabId.trim()) {
+      return false;
+    }
+  } else if (
+    origin.tabId !== undefined &&
+    (typeof origin.tabId !== 'string' || origin.tabId.trim().length === 0 || origin.tabId !== origin.tabId.trim())
+  ) {
+    return false;
+  }
+  if (
+    origin.grant !== undefined &&
+    (typeof origin.grant !== 'string' || origin.grant.trim().length === 0 || origin.grant !== origin.grant.trim())
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function resolveAuthenticatedOwnerOrigin(
   request: FastifyRequest,
   explicitOrigin: WindowsTurnOrigin | undefined,
-): { readonly ok: true; readonly origin: WindowsTurnOrigin } | { readonly ok: false; readonly reason: 'missing_origin' | 'unauthorized' } {
+):
+  | { readonly ok: true; readonly origin: WindowsTurnOrigin }
+  | { readonly ok: false; readonly reason: 'missing_origin' | 'invalid_origin' | 'unauthorized' } {
   const activeOrigin = windowsTurn.getStore();
   if (!activeOrigin) return { ok: false, reason: 'missing_origin' };
+  if (!isValidWindowsTurnOrigin(activeOrigin)) {
+    return { ok: false, reason: 'invalid_origin' };
+  }
   if (
-    explicitOrigin &&
-    (activeOrigin.ownerId !== explicitOrigin.ownerId ||
+    explicitOrigin !== undefined &&
+    (!isValidWindowsTurnOrigin(explicitOrigin) ||
+      activeOrigin.ownerId !== explicitOrigin.ownerId ||
       activeOrigin.clientId !== explicitOrigin.clientId ||
       activeOrigin.surface !== explicitOrigin.surface ||
       (activeOrigin.tabId ?? null) !== (explicitOrigin.tabId ?? null) ||
@@ -742,6 +791,22 @@ function verifyActiveOriginMatchesPrepared(
         'refused',
         'originating_client_mismatch',
         'Only an active authenticated Windows turn can execute version 2 workspace commands.',
+      ),
+    };
+  }
+  if (
+    !isValidWindowsTurnOrigin(activeOrigin) ||
+    !isValidWindowsTurnOrigin(expectedOrigin) ||
+    expectedOrigin.ownerId !== expectedOwnerId ||
+    expectedOrigin.clientId !== expectedClientId ||
+    expectedOrigin.surface !== expectedSurface
+  ) {
+    return {
+      ok: false,
+      error: makeTerminalError(
+        'refused',
+        'invalid_origin',
+        'The active Windows turn origin is invalid, so nothing was changed.',
       ),
     };
   }
@@ -877,9 +942,6 @@ function resolveThresholds(thresholds: Partial<WindowsAppDecisionThresholds> | u
  */
 export function bridgeShowDataPlanToResolverRequest(
   plan: WindowsAppShowDataPlanOutcome,
-  options?: {
-    readonly baseIntent?: 'action' | 'question' | 'other';
-  },
 ): BridgedShowDataResolverRequest {
   const raw = plan.request as unknown as Record<string, unknown>;
   if (!isPlainRecord(raw)) {
@@ -933,11 +995,9 @@ export function bridgeShowDataPlanToResolverRequest(
     );
   }
 
-  const mixedAnswerAndShow =
-    plan.intent === 'data' ||
-    options?.baseIntent === 'question' ||
-    plan.separatePiAnalysisRequested === true;
-  const effectiveIntent: 'view' | 'data' = mixedAnswerAndShow ? 'data' : 'view';
+  // Preserve planner-decided intent verbatim (do not coerce pure view -> data from baseIntent or separatePiAnalysisRequested).
+  const effectiveIntent: 'view' | 'data' = plan.intent;
+  const mixedAnswerAndShow = effectiveIntent === 'data';
   const forwarded: Record<string, unknown> = { ...raw, intent: effectiveIntent };
   const resolverInput = preserveGenericViewPeriodOmission(
     raw as { readonly period?: unknown },
@@ -1094,20 +1154,6 @@ function unwrapNativeDecisionAnswersStrict(
   return { ok: true, answers: responseOrFailure };
 }
 
-function extractCertainBaseDecisionIntent(
-  answers: Readonly<Record<string, unknown>>,
-  minConfidence: number,
-  minMargin: number,
-): 'action' | 'question' | 'other' | undefined {
-  const parsed = parseChoiceAnswer(answers.intent);
-  if (!parsed.ok) return undefined;
-  if (!isCertainChoice(parsed, minConfidence, minMargin)) return undefined;
-  if (parsed.choice === 'action' || parsed.choice === 'question' || parsed.choice === 'other') {
-    return parsed.choice;
-  }
-  return undefined;
-}
-
 function buildDegradedDecisionRequest<TRequest extends ReflexDecisionRequestShape>(
   baseRequest: TRequest,
   channel: WindowsAppDecisionChannel,
@@ -1147,9 +1193,9 @@ function mapBudgetErrorToTerminalError(error: WindowsAppDecisionBudgetError): Wi
   switch (error.code) {
     case 'owner_text_exceeds_bound':
       return makeTerminalError(
-        'failed',
-        'owner_text_exceeds_bound',
-        'That message exceeds the single-request Windows Decision text bound, so nothing was changed.',
+        'unsupported',
+        'input_exceeds_decision_bound',
+        'That message exceeds the maximum length supported for a single Windows app Decision request, so nothing was changed.',
       );
     case 'choice_option_limit_exceeded':
       return makeTerminalError(
@@ -1164,6 +1210,37 @@ function mapBudgetErrorToTerminalError(error: WindowsAppDecisionBudgetError): Wi
         'The combined Windows screen Decision request exceeded the single-request size bound, so nothing was changed.',
       );
   }
+}
+
+function classifyMergeFailure(
+  baseRequest: ReflexDecisionRequestShape,
+  augmentation: WindowsAppDecisionEligibleAugmentation,
+): WindowsAppDecisionExecutionError {
+  const hasStateKeyCollision = Object.keys(augmentation.statePatch).some((key) =>
+    Object.hasOwn(baseRequest.state, key),
+  );
+  const hasQuestionKeyCollision = Object.keys(augmentation.questions).some((key) =>
+    Object.hasOwn(baseRequest.questions, key),
+  );
+  if (!hasStateKeyCollision && !hasQuestionKeyCollision && Object.hasOwn(baseRequest.state, 'text')) {
+    const existingText = baseRequest.state.text;
+    if (
+      existingText !== undefined &&
+      (typeof existingText !== 'string' ||
+        (existingText !== augmentation.ownerText && existingText !== augmentation.ownerText.trim()))
+    ) {
+      return makeTerminalError(
+        'failed',
+        'owner_text_mismatch',
+        'The base Decision request text did not match the Windows owner message, so nothing was changed.',
+      );
+    }
+  }
+  return makeTerminalError(
+    'failed',
+    'decision_request_collision',
+    'The Windows app Decision augmentation collided with the base Decision request.',
+  );
 }
 
 function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestShape>(
@@ -1184,9 +1261,9 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
     return {
       status: 'error',
       error: makeTerminalError(
-        'failed',
-        'owner_text_exceeds_bound',
-        'That message exceeds the single-request Windows Decision text bound, so nothing was changed.',
+        'unsupported',
+        'input_exceeds_decision_bound',
+        'That message exceeds the maximum length supported for a single Windows app Decision request, so nothing was changed.',
       ),
       metrics: baseMetrics,
     };
@@ -1377,8 +1454,17 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     };
   }
 
+  const prepSelectionGuard =
+    bound.value.snapshotSelection?.viewId
+      ? {
+          expectedSelection: bound.value.snapshotSelection.text,
+          expectedSelectionViewId: bound.value.snapshotSelection.viewId,
+        }
+      : undefined;
+
   const liveSnapshot = broker.readBoundWindowsControlV2Snapshot(bound.value, {
     ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
+    ...(prepSelectionGuard ? { selectionGuard: prepSelectionGuard } : {}),
     requireActiveTurn: true,
   });
   if (!liveSnapshot.ok) {
@@ -1432,9 +1518,9 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
       return {
         status: 'error',
         error: makeTerminalError(
-          'failed',
-          'owner_text_exceeds_bound',
-          'That message exceeds the single-request Windows Decision text bound, so nothing was changed.',
+          'unsupported',
+          'input_exceeds_decision_bound',
+          'That message exceeds the maximum length supported for a single Windows app Decision request, so nothing was changed.',
         ),
         metrics: baseMetrics,
       };
@@ -1468,7 +1554,34 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     return { status: 'ineligible', reason, request: baseRequest, metrics: baseMetrics };
   }
 
+  // Ensure bound snapshot selection and planner augmentation selection share one coherent active window viewId.
+  if (augmentation.snapshotSelection !== undefined) {
+    const boundSelection = bound.value.snapshotSelection;
+    const augViewId =
+      typeof augmentation.selectionWindowViewId === 'string' && augmentation.selectionWindowViewId.length > 0
+        ? augmentation.selectionWindowViewId
+        : undefined;
+    if (
+      !boundSelection ||
+      !boundSelection.viewId ||
+      !augViewId ||
+      boundSelection.text !== augmentation.snapshotSelection ||
+      boundSelection.viewId !== augViewId
+    ) {
+      return {
+        status: 'error',
+        error: makeTerminalError(
+          'stale',
+          'stale_selection',
+          'The active Windows selection window changed while preparing the command, so nothing was changed.',
+        ),
+        metrics: baseMetrics,
+      };
+    }
+  }
+
   const baseQuestionKeys = new Set(Object.keys(baseRequest.questions));
+  const baseChoiceKeysBefore = collectBaseChoiceKeys(baseRequest.questions, baseQuestionKeys);
   const baseTargetChoicesBefore = countBaseTargetChoiceOptions(baseRequest.questions, baseQuestionKeys);
 
   let deduplicatedBaseTargets: readonly WindowsAppBaseReflexTarget[] | undefined;
@@ -1494,39 +1607,32 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     }
     return {
       status: 'error',
-      error: makeTerminalError(
-        'failed',
-        'decision_request_collision',
-        'The Windows app Decision augmentation collided with the base Decision request.',
-      ),
+      error: classifyMergeFailure(effectiveBaseRequest, augmentation),
       metrics: baseMetrics,
     };
+  }
+
+  // Align deduplicatedBaseTargets with any additional base choices stripped by augmentDecisionRequest.
+  if (deduplicatedBaseTargets !== undefined && baseChoiceKeysBefore.size > 0) {
+    const mergedBaseChoiceKeys = collectBaseChoiceKeys(mergedRequest.questions, baseQuestionKeys);
+    const removedByMerge = new Set<string>();
+    for (const choiceKey of baseChoiceKeysBefore) {
+      if (!mergedBaseChoiceKeys.has(choiceKey)) {
+        removedByMerge.add(choiceKey);
+      }
+    }
+    if (removedByMerge.size > 0) {
+      deduplicatedBaseTargets = Object.freeze(
+        deduplicatedBaseTargets.filter((target) => !removedByMerge.has(target.choice)),
+      );
+      deduplicatedCount = (options.baseTargets?.length ?? 0) - deduplicatedBaseTargets.length;
+    }
   }
 
   const mergedTargetChoicesAfter = countBaseTargetChoiceOptions(mergedRequest.questions, baseQuestionKeys);
   const totalDeduplicated = Math.max(deduplicatedCount, Math.max(0, baseTargetChoicesBefore - mergedTargetChoicesAfter));
 
   const metrics = measureDecisionRequest(mergedRequest, baseMetrics.baseBytes, totalDeduplicated);
-  if (metrics.largestChoiceQuestionOptions > DECISION_CHOICE_MAX_OPTIONS) {
-    const choiceErr = makeTerminalError(
-      'failed',
-      'decision_choice_limit_exceeded',
-      'The combined Windows screen Decision request exceeded the provider choice-option limit, so nothing was changed.',
-    );
-    return prepareDegradedDecisionResult(
-      baseRequest,
-      baseMetrics,
-      maxRequestBytes,
-      ownerOrigin.origin,
-      bound.value.sessionId,
-      turnId,
-      channel,
-      options.voiceMode,
-      options.text,
-      rawTextHash,
-      choiceErr,
-    );
-  }
   if (metrics.augmentedBytes > maxRequestBytes) {
     const sizeErr = makeTerminalError(
       'failed',
@@ -1801,7 +1907,6 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   }
   const answers = unwrapped.answers;
   const thresholds = resolveThresholds(options.thresholds);
-  const baseIntent = extractCertainBaseDecisionIntent(answers, thresholds.choiceConfidence, thresholds.choiceMargin);
 
   // Explicit Voice completeness gate before trusting any matched command.
   if (prepared.channel === 'voice') {
@@ -1949,21 +2054,49 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
     });
   }
 
-  const selectionGuard =
+  let selectionGuard: { readonly expectedSelection: string; readonly expectedSelectionViewId: string } | undefined;
+  if (
     decoded.kind === 'control' &&
     decoded.command.action === 'replace' &&
-    didReplaceUseSnapshotSelection(decoded) &&
-    typeof decoded.command.match === 'string' &&
-    decoded.command.match.length > 0
-      ? {
-          expectedSelection: decoded.command.match,
-          ...(typeof decoded.selectionWindowViewId === 'string' && decoded.selectionWindowViewId.length > 0
-            ? { expectedSelectionViewId: decoded.selectionWindowViewId }
-            : prepared.binding.snapshotSelection?.viewId
-              ? { expectedSelectionViewId: prepared.binding.snapshotSelection.viewId }
-              : {}),
-        }
-      : undefined;
+    didReplaceUseSnapshotSelection(decoded)
+  ) {
+    const boundSelection = prepared.binding.snapshotSelection;
+    const boundViewId =
+      typeof boundSelection?.viewId === 'string' && boundSelection.viewId.length > 0
+        ? boundSelection.viewId
+        : undefined;
+    const augmentationViewId =
+      typeof prepared.augmentation.selectionWindowViewId === 'string' &&
+      prepared.augmentation.selectionWindowViewId.length > 0
+        ? prepared.augmentation.selectionWindowViewId
+        : undefined;
+    const plannedViewId =
+      typeof decoded.selectionWindowViewId === 'string' && decoded.selectionWindowViewId.length > 0
+        ? decoded.selectionWindowViewId
+        : undefined;
+    if (
+      typeof decoded.command.match !== 'string' ||
+      decoded.command.match.length === 0 ||
+      !boundSelection ||
+      boundSelection.text !== decoded.command.match ||
+      !boundViewId ||
+      !augmentationViewId ||
+      !plannedViewId ||
+      boundViewId !== augmentationViewId ||
+      plannedViewId !== boundViewId
+    ) {
+      return makeTerminalError(
+        'stale',
+        'stale_selection',
+        'The active Windows selection window changed since it was read, so nothing was changed.',
+        { dispatchState: 'not_sent' },
+      );
+    }
+    selectionGuard = {
+      expectedSelection: decoded.command.match,
+      expectedSelectionViewId: boundViewId,
+    };
+  }
 
   // Re-read the EXACT originating bound SSE session's live v2 snapshot with active-turn enforcement before any data lookup or dispatch.
   const liveSnapshot = broker.readBoundWindowsControlV2Snapshot(prepared.binding, {
@@ -2015,44 +2148,19 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       return validatedBrokerRequest.error;
     }
 
-    let brokerRequest: WindowsControlV2Request = validatedBrokerRequest.request;
-    if (validatedBrokerRequest.request.action === 'replace' && didReplaceUseSnapshotSelection(decoded)) {
-      const boundSelectionViewId = prepared.binding.snapshotSelection?.viewId;
-      const plannedSelectionViewId =
-        typeof decoded.selectionWindowViewId === 'string' && decoded.selectionWindowViewId.length > 0
-          ? decoded.selectionWindowViewId
-          : undefined;
-      if (
-        plannedSelectionViewId !== undefined &&
-        boundSelectionViewId !== undefined &&
-        plannedSelectionViewId !== boundSelectionViewId
-      ) {
-        return makeTerminalError(
-          'stale',
-          'stale_selection',
-          'The active Windows selection window changed since it was read, so nothing was changed.',
-          { dispatchState: 'not_sent' },
-        );
-      }
-      const expectedSelectionViewId = plannedSelectionViewId ?? boundSelectionViewId;
-      if (!expectedSelectionViewId) {
-        return makeTerminalError(
-          'stale',
-          'stale_selection',
-          'The active Windows selection window could not be verified, so nothing was changed.',
-          { dispatchState: 'not_sent' },
-        );
-      }
-      brokerRequest = {
-        ...validatedBrokerRequest.request,
-        expectedSelection: validatedBrokerRequest.request.match,
-        expectedSelectionViewId,
-      };
-    }
+    const brokerRequest: WindowsControlV2Request =
+      selectionGuard && validatedBrokerRequest.request.action === 'replace'
+        ? {
+            ...validatedBrokerRequest.request,
+            expectedSelection: selectionGuard.expectedSelection,
+            expectedSelectionViewId: selectionGuard.expectedSelectionViewId,
+          }
+        : validatedBrokerRequest.request;
 
     try {
       const receipt = await broker.dispatchWindowsControlV2(prepared.binding, brokerRequest, signal, {
         ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
+        ...(selectionGuard ? { selectionGuard } : {}),
         requireActiveTurn: true,
       });
       if (!isConfirmedControlReceipt(receipt, prepared.binding, brokerRequest)) {
@@ -2089,9 +2197,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   // decoded.kind === 'show-data'
   let bridged: BridgedShowDataResolverRequest;
   try {
-    bridged = bridgeShowDataPlanToResolverRequest(decoded, {
-      ...(baseIntent !== undefined ? { baseIntent } : {}),
-    });
+    bridged = bridgeShowDataPlanToResolverRequest(decoded);
   } catch (error) {
     if (error instanceof WindowsShowDataError) {
       return makeTerminalError(mapShowDataErrorCode(error.code), error.code, error.message, {
