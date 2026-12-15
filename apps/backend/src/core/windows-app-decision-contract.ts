@@ -536,7 +536,8 @@ export interface SnapshotSelectionExtraction {
 }
 
 /**
- * Extracts real bounded `selection` from the originating snapshot's front window.
+ * Extracts real bounded `selection` from the originating snapshot's single non-minimised
+ * `front: true` window with a nonblank `viewId`. Never falls back to background windows.
  * Enforces the 2048 UTF-8 byte cap and shared `isWorkspaceControlText` guard.
  * Never reads or forwards `window.content` (draft body contents).
  */
@@ -546,44 +547,32 @@ export function extractRealSnapshotSelection(
   const windows = snapshot?.windows;
   if (!Array.isArray(windows) || windows.length === 0) return {};
 
-  const visibleWindows = windows.filter((window) => window.state !== 'minimised');
-  const frontWindows = visibleWindows.filter((window) => window.front === true);
+  const frontWindows = windows.filter((window) => window.state !== 'minimised' && window.front === true);
   if (frontWindows.length > 1) {
     return { selectionInvalidReason: 'ambiguous_windows' };
   }
   const frontWindow = frontWindows[0];
+  if (!frontWindow) return {};
 
-  let selectedWindow: WorkspaceSnapshotWindow | undefined = frontWindow;
-  if (!selectedWindow) {
-    const withSelection = visibleWindows.filter(
-      (window) => typeof window.selection === 'string' && window.selection.trim().length > 0,
-    );
-    if (withSelection.length === 1) {
-      selectedWindow = withSelection[0];
-    } else if (withSelection.length > 1) {
-      return { selectionInvalidReason: 'ambiguous_windows' };
-    } else if (visibleWindows.length === 1) {
-      selectedWindow = visibleWindows[0];
-    }
+  const activeWindowViewId = frontWindow.viewId;
+  if (typeof activeWindowViewId !== 'string' || activeWindowViewId.trim().length === 0) {
+    return {};
   }
-
-  if (!selectedWindow) return {};
-  const activeWindowViewId = selectedWindow.viewId;
-  if (typeof selectedWindow.selection !== 'string' || selectedWindow.selection.trim().length === 0) {
+  if (typeof frontWindow.selection !== 'string' || frontWindow.selection.trim().length === 0) {
     return { activeWindowViewId };
   }
   if (
-    selectedWindow.selection.length > WINDOWS_DRAFT_TEXT_MAX_LENGTH ||
-    Buffer.byteLength(selectedWindow.selection, 'utf8') > WINDOWS_SNAPSHOT_SELECTION_MAX_UTF8_BYTES
+    frontWindow.selection.length > WINDOWS_DRAFT_TEXT_MAX_LENGTH ||
+    Buffer.byteLength(frontWindow.selection, 'utf8') > WINDOWS_SNAPSHOT_SELECTION_MAX_UTF8_BYTES
   ) {
     return { activeWindowViewId, selectionInvalidReason: 'too_long' };
   }
-  if (!isWorkspaceControlText(selectedWindow.selection)) {
+  if (!isWorkspaceControlText(frontWindow.selection)) {
     return { activeWindowViewId, selectionInvalidReason: 'forbidden_controls' };
   }
   return {
     activeWindowViewId,
-    text: selectedWindow.selection,
+    text: frontWindow.selection,
   };
 }
 

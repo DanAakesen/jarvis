@@ -14,6 +14,7 @@ import {
   buildWindowsAppDecisionAugmentation,
   decodeWindowsAppDecision,
   extractOwnerTextSpans,
+  extractRealSnapshotSelection,
   isSpanSafeUnderQuoteAmbiguity,
   isValidWindowsFreeDurationMinutes,
   isWindowsControlContextV2,
@@ -1920,6 +1921,420 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         reason: tc.expectedReason,
         terminal: true,
         fallbackToPi: false,
+      });
+    }
+  });
+
+  it('requires exactly one non-minimised front:true window with nonblank viewId for snapshot selection and refuses missing selectionWindowViewId on revalidation', () => {
+    const secretSelection = 'CONFIDENTIAL_BG_SELECTION_TOKEN';
+    const secretDraftBody = 'CONFIDENTIAL_DRAFT_BODY_TOKEN';
+
+    const noFrontCases: readonly {
+      readonly label: string;
+      readonly windows: NonNullable<WindowsAppDecisionSnapshot['windows']>;
+    }[] = [
+      {
+        label: 'single visible non-front window with selection (front: false)',
+        windows: [
+          {
+            viewId: 'notes_window_a',
+            title: 'Draft A',
+            front: false,
+            selection: secretSelection,
+            content: secretDraftBody,
+          },
+        ],
+      },
+      {
+        label: 'single visible non-front window with selection (front omitted)',
+        windows: [
+          {
+            viewId: 'notes_window_a',
+            title: 'Draft A',
+            selection: secretSelection,
+            content: secretDraftBody,
+          },
+        ],
+      },
+      {
+        label: 'two visible non-front windows with selection',
+        windows: [
+          { viewId: 'notes_window_a', title: 'Draft A', front: false, selection: secretSelection },
+          { viewId: 'notes_window_b', title: 'Draft B', front: false, selection: `${secretSelection}_2` },
+        ],
+      },
+      {
+        label: 'minimised front window with selection',
+        windows: [
+          {
+            viewId: 'notes_window_a',
+            title: 'Draft A',
+            front: true,
+            state: 'minimised',
+            selection: secretSelection,
+            content: secretDraftBody,
+          },
+        ],
+      },
+      {
+        label: 'front window with empty viewId',
+        windows: [
+          {
+            viewId: '',
+            title: 'Draft A',
+            front: true,
+            selection: secretSelection,
+            content: secretDraftBody,
+          },
+        ],
+      },
+      {
+        label: 'front window with whitespace-only viewId',
+        windows: [
+          {
+            viewId: '   \t ',
+            title: 'Draft A',
+            front: true,
+            selection: secretSelection,
+            content: secretDraftBody,
+          },
+        ],
+      },
+    ];
+
+    for (const tc of noFrontCases) {
+      const snap = makeSnapshot(makeRichV2Context(), tc.windows);
+      expect(extractRealSnapshotSelection(snap), tc.label).toEqual({});
+
+      const aug = buildWindowsAppDecisionAugmentation({
+        text: 'change that to four sets',
+        snapshot: snap,
+      });
+      expect(aug.eligible, tc.label).toBe(true);
+      if (!aug.eligible) continue;
+      expect(aug.snapshotSelection, tc.label).toBeUndefined();
+      expect(aug.selectionWindowViewId, tc.label).toBeUndefined();
+
+      const serialized = JSON.stringify({ statePatch: aug.statePatch, questions: aug.questions });
+      expect(serialized, tc.label).not.toContain(secretSelection);
+      expect(serialized, tc.label).not.toContain(secretDraftBody);
+      expect(serialized, tc.label).not.toContain('Jev');
+      expect(serialized, tc.label).not.toContain('TypeSafe');
+
+      const winState = aug.statePatch[WINDOWS_APP_DECISION_STATE_KEY] as {
+        snapshot_selection: { present: boolean; invalid_reason?: string };
+      };
+      expect(winState.snapshot_selection, tc.label).toEqual({ present: false });
+
+      const decodedMissing = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('missing_selection'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_3'),
+          win_app_text_end: choice('tok_4'),
+        }),
+        { currentSnapshot: snap },
+      );
+      expect(decodedMissing, tc.label).toMatchObject({
+        kind: 'error',
+        code: 'unavailable',
+        reason: 'missing_snapshot_selection',
+        fallbackToPi: false,
+      });
+      if (decodedMissing.kind === 'error') {
+        expect(decodedMissing.message, tc.label).not.toContain(secretSelection);
+      }
+
+      // Even if a forged answer selects snapshot_selection, decoder refuses cleanly
+      const decodedDirect = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('snapshot_selection'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_3'),
+          win_app_text_end: choice('tok_4'),
+        }),
+        { currentSnapshot: snap },
+      );
+      expect(decodedDirect, `${tc.label} direct`).toMatchObject({
+        kind: 'error',
+        fallbackToPi: false,
+      });
+    }
+
+    // Positive: exactly one non-minimised front:true window with nonblank viewId (alongside background & minimised windows)
+    const positiveSnapshot = makeSnapshot(makeRichV2Context(), [
+      {
+        viewId: 'notes_window_min',
+        title: 'Minimised Draft',
+        front: true,
+        state: 'minimised',
+        selection: 'MINIMISED_SELECTION',
+      },
+      {
+        viewId: 'notes_window_bg',
+        title: 'Background Draft',
+        front: false,
+        selection: 'BG_SELECTION',
+      },
+      {
+        viewId: 'notes_window_a',
+        title: 'Front Draft',
+        front: true,
+        selection: secretSelection,
+        content: secretDraftBody,
+      },
+    ]);
+
+    expect(extractRealSnapshotSelection(positiveSnapshot)).toEqual({
+      activeWindowViewId: 'notes_window_a',
+      text: secretSelection,
+    });
+
+    const positiveAug = buildWindowsAppDecisionAugmentation({
+      text: 'change that to four sets',
+      snapshot: positiveSnapshot,
+    });
+    expect(positiveAug.eligible).toBe(true);
+    if (!positiveAug.eligible) return;
+    const positiveSerialized = JSON.stringify({
+      statePatch: positiveAug.statePatch,
+      questions: positiveAug.questions,
+    });
+    expect(positiveSerialized).not.toContain(secretSelection);
+    expect(positiveSerialized).not.toContain(secretDraftBody);
+    expect(positiveSerialized).not.toContain('MINIMISED_SELECTION');
+    expect(positiveSerialized).not.toContain('BG_SELECTION');
+
+    const positivePlan = decodeWindowsAppDecision(
+      positiveAug,
+      baseAnswers({
+        win_app_route: choice('control'),
+        win_app_control_target: choice('t_4'),
+        win_app_control_action: choice('replace'),
+        win_app_match_source: choice('snapshot_selection'),
+        win_app_text_span: choice('token_range'),
+        win_app_text_start: choice('tok_3'),
+        win_app_text_end: choice('tok_4'),
+      }),
+      { currentSnapshot: positiveSnapshot },
+    );
+    expect(positivePlan.kind).toBe('control');
+    if (positivePlan.kind !== 'control') return;
+    expect(positivePlan.selectionMatchRequired).toBe(true);
+    expect(positivePlan.selectionWindowViewId).toBe('notes_window_a');
+    expect(positivePlan.command).toMatchObject({
+      action: 'replace',
+      match: secretSelection,
+      text: 'four sets',
+    });
+    expect(validateWindowsAppPlanAgainstSnapshot(positivePlan, positiveSnapshot)).toBeNull();
+
+    // Forged augmentation carrying snapshotSelection without a nonblank selectionWindowViewId must fail decode
+    const forgedAugWithoutViewId = { ...positiveAug };
+    delete (forgedAugWithoutViewId as { selectionWindowViewId?: string }).selectionWindowViewId;
+    expect(
+      decodeWindowsAppDecision(
+        forgedAugWithoutViewId,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('snapshot_selection'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_3'),
+          win_app_text_end: choice('tok_4'),
+        }),
+      ),
+    ).toMatchObject({
+      kind: 'error',
+      code: 'unavailable',
+      reason: 'missing_snapshot_selection',
+      fallbackToPi: false,
+    });
+
+    // Losing focus with IDENTICAL revision, selection text, and viewId must fail stale
+    const lostFocusSnapshot = makeSnapshot(makeRichV2Context(), [
+      {
+        viewId: 'notes_window_a',
+        title: 'Front Draft',
+        front: false,
+        selection: secretSelection,
+      },
+    ]);
+    expect(validateWindowsAppPlanAgainstSnapshot(positivePlan, lostFocusSnapshot)).toMatchObject({
+      kind: 'error',
+      code: 'stale',
+      reason: 'snapshot_selection_changed',
+      fallbackToPi: false,
+    });
+
+    // Becoming minimised with IDENTICAL revision, selection text, and viewId must fail stale
+    const minimisedSameWindowSnapshot = makeSnapshot(makeRichV2Context(), [
+      {
+        viewId: 'notes_window_a',
+        title: 'Front Draft',
+        front: true,
+        state: 'minimised',
+        selection: secretSelection,
+      },
+    ]);
+    expect(
+      validateWindowsAppPlanAgainstSnapshot(positivePlan, minimisedSameWindowSnapshot),
+    ).toMatchObject({
+      kind: 'error',
+      code: 'stale',
+      reason: 'snapshot_selection_changed',
+      fallbackToPi: false,
+    });
+
+    // Multiple non-minimised front windows on decoder and revalidation must fail cleanly
+    const multiFrontSnapshot = makeSnapshot(makeRichV2Context(), [
+      { viewId: 'notes_window_a', title: 'Draft A', front: true, selection: secretSelection },
+      { viewId: 'notes_window_b', title: 'Draft B', front: true, selection: secretSelection },
+    ]);
+    expect(extractRealSnapshotSelection(multiFrontSnapshot)).toEqual({
+      selectionInvalidReason: 'ambiguous_windows',
+    });
+    const multiFrontAug = buildWindowsAppDecisionAugmentation({
+      text: 'change that to four sets',
+      snapshot: multiFrontSnapshot,
+    });
+    expect(multiFrontAug.eligible).toBe(true);
+    if (multiFrontAug.eligible) {
+      expect(multiFrontAug.snapshotSelection).toBeUndefined();
+      expect(multiFrontAug.selectionWindowViewId).toBeUndefined();
+      expect(multiFrontAug.snapshotSelectionInvalidReason).toBe('ambiguous_windows');
+      const multiFrontDecoded = decodeWindowsAppDecision(
+        multiFrontAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('missing_selection'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_3'),
+          win_app_text_end: choice('tok_4'),
+        }),
+        { currentSnapshot: multiFrontSnapshot },
+      );
+      expect(multiFrontDecoded).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'snapshot_selection_ambiguous',
+        fallbackToPi: false,
+      });
+    }
+    expect(validateWindowsAppPlanAgainstSnapshot(positivePlan, multiFrontSnapshot)).toMatchObject({
+      kind: 'error',
+      code: 'stale',
+      reason: 'snapshot_selection_changed',
+      fallbackToPi: false,
+    });
+
+    // Empty viewId on revalidation must fail stale
+    const emptyIdSnapshot = makeSnapshot(makeRichV2Context(), [
+      { viewId: '', title: 'Draft A', front: true, selection: secretSelection },
+    ]);
+    expect(validateWindowsAppPlanAgainstSnapshot(positivePlan, emptyIdSnapshot)).toMatchObject({
+      kind: 'error',
+      code: 'stale',
+      reason: 'snapshot_selection_changed',
+      fallbackToPi: false,
+    });
+
+    // Missing or blank selectionWindowViewId on a selection-dependent replace plan must be REFUSED
+    const planWithoutViewId = { ...positivePlan };
+    delete (planWithoutViewId as { selectionWindowViewId?: string }).selectionWindowViewId;
+    expect(validateWindowsAppPlanAgainstSnapshot(planWithoutViewId, positiveSnapshot)).toMatchObject({
+      kind: 'error',
+      code: 'refused',
+      reason: 'snapshot_selection_invalid',
+      fallbackToPi: false,
+    });
+    expect(
+      validateWindowsAppPlanAgainstSnapshot(
+        { ...planWithoutViewId, selectionWindowViewId: '   ' },
+        positiveSnapshot,
+      ),
+    ).toMatchObject({
+      kind: 'error',
+      code: 'refused',
+      reason: 'snapshot_selection_invalid',
+      fallbackToPi: false,
+    });
+
+    // Unrelated actions, explicit quoted text edits, and show-data period behavior remain unaffected when no window is front
+    const explicitReplaceAug = buildWindowsAppDecisionAugmentation({
+      text: 'Replace "old line" with "new line"',
+      snapshot: lostFocusSnapshot,
+    });
+    expect(explicitReplaceAug.eligible).toBe(true);
+    if (explicitReplaceAug.eligible) {
+      const explicitReplacePlan = decodeWindowsAppDecision(
+        explicitReplaceAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('quote_0'),
+          win_app_text_span: choice('quote_1'),
+        }),
+        { currentSnapshot: lostFocusSnapshot },
+      );
+      expect(explicitReplacePlan).toMatchObject({
+        kind: 'control',
+        command: { action: 'replace', match: 'old line', text: 'new line' },
+      });
+    }
+
+    const activateAug = buildWindowsAppDecisionAugmentation({
+      text: 'Go back',
+      snapshot: lostFocusSnapshot,
+    });
+    expect(activateAug.eligible).toBe(true);
+    if (activateAug.eligible) {
+      const activatePlan = decodeWindowsAppDecision(
+        activateAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_0'),
+          win_app_control_action: choice('activate'),
+        }),
+        { currentSnapshot: lostFocusSnapshot },
+      );
+      expect(activatePlan).toMatchObject({
+        kind: 'control',
+        command: { ref: 'btn_back', action: 'activate' },
+      });
+    }
+
+    const showDataAug = buildWindowsAppDecisionAugmentation({
+      text: 'How were my steps this week?',
+      snapshot: lostFocusSnapshot,
+    });
+    expect(showDataAug.eligible).toBe(true);
+    if (showDataAug.eligible) {
+      const showDataPlan = decodeWindowsAppDecision(
+        showDataAug,
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('steps'),
+          win_app_data_mode: choice('data'),
+          win_app_data_period: choice('week'),
+        }),
+        { currentSnapshot: lostFocusSnapshot },
+      );
+      expect(showDataPlan).toMatchObject({
+        kind: 'show-data',
+        request: { topic: 'steps', period: 'week', intent: 'data' },
       });
     }
   });
