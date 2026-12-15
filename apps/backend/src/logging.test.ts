@@ -1850,4 +1850,65 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
   });
+
+  it('exports only allowlisted voice.control_timing codes and strips IDs, payloads, URLs, labels, and client clocks', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+
+    const outcomes = [
+      'completed', 'missing', 'ambiguous', 'unsupported', 'stale', 'refused',
+      'failed', 'unverified', 'no_match', 'decision_unavailable', 'cancelled', 'superseded',
+    ] as const;
+    for (const outcome of outcomes) {
+      logger.info({
+        revision: 2,
+        deltaToDecisionMs: -45,
+        decisionMs: 110,
+        outcome,
+        clientTimingNegotiated: true,
+        quietShortened: false,
+        prepReused: true,
+        itemId: 'item-secret',
+        sessionId: 'session-secret',
+        url: 'https://secret.example/',
+        label: 'Secret Label',
+        clientClockMs: 99999,
+      }, 'voice.control_timing');
+    }
+    // Omitted durations remain absent (no invented zeros) and unrecognized legacy outcomes are dropped.
+    logger.info({ revision: 1, outcome: 'cancelled', clientTimingNegotiated: true }, 'voice.control_timing');
+    logger.info({ revision: 1, outcome: 'intercepted', clientTimingNegotiated: true }, 'voice.control_timing');
+
+    for (let i = 0; i < outcomes.length; i += 1) {
+      const parsed = JSON.parse(records[i]!) as Record<string, unknown>;
+      expect(parsed).toMatchObject({
+        revision: 2,
+        deltaToDecisionMs: -45,
+        decisionMs: 110,
+        outcome: outcomes[i],
+        clientTimingNegotiated: true,
+        quietShortened: false,
+        prepReused: true,
+        msg: 'voice.control_timing',
+      });
+      for (const forbidden of ['itemId', 'sessionId', 'url', 'label', 'clientClockMs', 'decisionToDispatchMs', 'dispatchToReceiptMs']) {
+        expect(parsed).not.toHaveProperty(forbidden);
+      }
+    }
+    const omittedLog = JSON.parse(records[outcomes.length]!) as Record<string, unknown>;
+    expect(omittedLog.outcome).toBe('cancelled');
+    expect(omittedLog).not.toHaveProperty('deltaToDecisionMs');
+    expect(omittedLog).not.toHaveProperty('decisionMs');
+
+    const droppedOutcomeLog = JSON.parse(records[outcomes.length + 1]!) as Record<string, unknown>;
+    expect(droppedOutcomeLog).not.toHaveProperty('outcome');
+
+    expect(records.join('')).not.toContain('secret');
+    expect(records.join('')).not.toContain('Secret');
+    expect(records.join('')).not.toContain('clientClockMs');
+    expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
+    expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('clientClockMs');
+  });
 });

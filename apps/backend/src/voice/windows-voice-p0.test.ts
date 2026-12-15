@@ -20,6 +20,7 @@ import { createVirtualClock, settle } from './virtual-clock.testkit.js';
 import {
   classifyFastPathTimingOutcome,
   createWindowsVoiceControlTiming,
+  WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES,
   WINDOWS_VOICE_CONTROL_TIMING_VERSION,
 } from './windows-control-timing.js';
 import {
@@ -231,10 +232,10 @@ function registerDesktopSession(
 }
 
 describe('P0 #2581 Windows Voice control timing contract v1', () => {
-  it('negotiates timingVersion: 1 only on Windows origins and respects local opt-in', () => {
+  it('negotiates numeric timingVersion: 1 only once on Windows origins and respects local opt-in', () => {
     const sent: Record<string, unknown>[] = [];
     const logs: string[] = [];
-    const logger = createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
+    const logger = createLogger({ ...config, logLevel: 'info' }, undefined, new Writable({
       write(chunk: Buffer, _encoding, done) { logs.push(chunk.toString()); done(); },
     }));
 
@@ -244,7 +245,7 @@ describe('P0 #2581 Windows Voice control timing contract v1', () => {
       sendClient: (event) => sent.push(event),
       log: logger,
     });
-    expect(disabled.negotiate(WINDOWS_VOICE_CONTROL_TIMING_VERSION, true)).toBe(true);
+    expect(disabled.negotiate(WINDOWS_VOICE_CONTROL_TIMING_VERSION, true)).toBe(false);
     expect(disabled.canEmitClientEvent()).toBe(false);
     disabled.recordDelta('item-1', 900);
     const disabledAttempt = disabled.beginAttempt('item-1');
@@ -254,6 +255,27 @@ describe('P0 #2581 Windows Voice control timing contract v1', () => {
     expect(sent).toHaveLength(0);
     expect(logs).toHaveLength(0);
 
+    // Every invalid/non-Windows/string/missing negotiation settles negatively and cannot be upgraded later.
+    for (const [raw, isWindows] of [
+      [1, false],
+      [2, true],
+      ['1', true],
+      [undefined, true],
+      [null, true],
+    ] as const) {
+      const candidate = createWindowsVoiceControlTiming({
+        enabled: true,
+        now: () => 1000,
+        sendClient: (event) => sent.push(event),
+        log: logger,
+      });
+      expect(candidate.negotiate(raw, isWindows)).toBe(false);
+      expect(candidate.canEmitClientEvent()).toBe(false);
+      // Late valid attempt after first-audio negotiation must not enable timing.
+      expect(candidate.negotiate(1, true)).toBe(false);
+      expect(candidate.canEmitClientEvent()).toBe(false);
+    }
+
     let nowMs = 1000;
     const enabled = createWindowsVoiceControlTiming({
       enabled: true,
@@ -261,15 +283,7 @@ describe('P0 #2581 Windows Voice control timing contract v1', () => {
       sendClient: (event) => sent.push(event),
       log: logger,
     });
-    // Non-Windows origin or mismatched version never negotiates client emission.
-    expect(enabled.negotiate(1, false)).toBe(false);
-    expect(enabled.canEmitClientEvent()).toBe(false);
-    expect(enabled.negotiate(2, true)).toBe(false);
-    expect(enabled.canEmitClientEvent()).toBe(false);
-    expect(enabled.negotiate(undefined, true)).toBe(false);
-    expect(enabled.canEmitClientEvent()).toBe(false);
-
-    // Valid Windows timingVersion: 1 negotiates cleanly.
+    // Valid numeric timingVersion: 1 on Windows negotiates cleanly once.
     expect(enabled.negotiate(1, true)).toBe(true);
     expect(enabled.canEmitClientEvent()).toBe(true);
 
@@ -295,17 +309,17 @@ describe('P0 #2581 Windows Voice control timing contract v1', () => {
       decisionMs: 140,
       decisionToDispatchMs: 15,
       dispatchToReceiptMs: 60,
-      outcome: 'intercepted',
+      outcome: 'completed',
     });
     expect(sent).toEqual([event]);
 
-    // Audit server logs: zero IDs, zero payloads/URLs/labels.
+    // Audit server logs: zero IDs, zero payloads/URLs/labels, no client clock fields.
     expect(logs).toHaveLength(1);
     const parsedLog = JSON.parse(logs[0]!) as Record<string, unknown>;
     expect(parsedLog.msg).toBe('voice.control_timing');
     expect(logs[0]).not.toContain('item-secret-999');
     expect(logs[0]).not.toContain('Opened Settings');
-    for (const forbiddenKey of ['itemId', 'sessionId', 'groupId', 'delegationId', 'clientId', 'ownerId', 'tabId', 'grant', 'url', 'label']) {
+    for (const forbiddenKey of ['itemId', 'sessionId', 'groupId', 'delegationId', 'clientId', 'ownerId', 'tabId', 'grant', 'url', 'label', 'clientClockMs']) {
       expect(parsedLog).not.toHaveProperty(forbiddenKey);
     }
     expect(parsedLog.revision).toBe(2);
@@ -313,48 +327,85 @@ describe('P0 #2581 Windows Voice control timing contract v1', () => {
     expect(parsedLog.decisionMs).toBe(140);
     expect(parsedLog.decisionToDispatchMs).toBe(15);
     expect(parsedLog.dispatchToReceiptMs).toBe(60);
-    expect(parsedLog.outcome).toBe('intercepted');
+    expect(parsedLog.outcome).toBe('completed');
     expect(parsedLog.clientTimingNegotiated).toBe(true);
     expect(parsedLog.quietShortened).toBe(true);
     expect(parsedLog.prepReused).toBe(true);
   });
 
-  it('distinguishes intercepted, intercepted_no_exec, pi_handoff, superseded, unavailable, and unknown outcomes', () => {
+  it('preserves the exact 12-code desktop outcome set without collapsing failures/refusals or inventing zero durations', () => {
+    expect(WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES).toEqual([
+      'completed', 'missing', 'ambiguous', 'unsupported', 'stale', 'refused',
+      'failed', 'unverified', 'no_match', 'decision_unavailable', 'cancelled', 'superseded',
+    ]);
+
     expect(classifyFastPathTimingOutcome(
       { reply: 'Done', terminalStatus: 'completed' },
       { decisionStarted: true, decisionUnavailable: false, dispatched: true, hasReceipt: true },
-    )).toBe('intercepted');
+    )).toBe('completed');
     expect(classifyFastPathTimingOutcome(
       { reply: 'Not on this screen', terminalStatus: 'missing' },
       { decisionStarted: true, decisionUnavailable: false, dispatched: false, hasReceipt: false },
-    )).toBe('intercepted_no_exec');
+    )).toBe('missing');
+    expect(classifyFastPathTimingOutcome(
+      { reply: 'Which one?', terminalStatus: 'ambiguous' },
+      { decisionStarted: true, decisionUnavailable: false, dispatched: false, hasReceipt: false },
+    )).toBe('ambiguous');
+    expect(classifyFastPathTimingOutcome(
+      { reply: 'Not supported', terminalStatus: 'unsupported' },
+      { decisionStarted: true, decisionUnavailable: false, dispatched: false, hasReceipt: false },
+    )).toBe('unsupported');
+    expect(classifyFastPathTimingOutcome(
+      { reply: 'View changed', terminalStatus: 'stale' },
+      { decisionStarted: true, decisionUnavailable: false, dispatched: false, hasReceipt: false },
+    )).toBe('stale');
+    expect(classifyFastPathTimingOutcome(
+      { reply: 'Confirmation required', terminalStatus: 'refused' },
+      { decisionStarted: true, decisionUnavailable: false, dispatched: true, hasReceipt: true },
+    )).toBe('refused');
+    expect(classifyFastPathTimingOutcome(
+      { reply: 'Action failed', terminalStatus: 'failed' },
+      { decisionStarted: true, decisionUnavailable: false, dispatched: true, hasReceipt: true },
+    )).toBe('failed');
+    expect(classifyFastPathTimingOutcome(
+      { reply: 'Command failed before dispatch', terminalStatus: 'failed' },
+      { decisionStarted: true, decisionUnavailable: false, dispatched: false, hasReceipt: false },
+    )).toBe('failed');
+    expect(classifyFastPathTimingOutcome(
+      { reply: 'Decision unavailable', terminalStatus: 'failed' },
+      { decisionStarted: true, decisionUnavailable: true, dispatched: false, hasReceipt: false },
+    )).toBe('decision_unavailable');
+    expect(classifyFastPathTimingOutcome(
+      { reply: 'Opened, not verified', terminalStatus: 'unverified' },
+      { decisionStarted: true, decisionUnavailable: false, dispatched: true, hasReceipt: true },
+    )).toBe('unverified');
+    // Unproven non-status action must never claim completed.
+    expect(classifyFastPathTimingOutcome(
+      { note: 'Background note without terminalStatus' },
+      { decisionStarted: true, decisionUnavailable: false, dispatched: false, hasReceipt: false },
+    )).toBe('unverified');
     expect(classifyFastPathTimingOutcome(
       undefined,
       { decisionStarted: true, decisionUnavailable: false, dispatched: false, hasReceipt: false },
-    )).toBe('pi_handoff');
+    )).toBe('no_match');
     expect(classifyFastPathTimingOutcome(
       undefined,
       { decisionStarted: true, decisionUnavailable: true, dispatched: false, hasReceipt: false },
-    )).toBe('unavailable');
+    )).toBe('decision_unavailable');
     expect(classifyFastPathTimingOutcome(
-      { reply: 'Opened, not verified', terminalStatus: 'unverified' },
-      { decisionStarted: true, decisionUnavailable: false, dispatched: true, hasReceipt: false },
-    )).toBe('unknown');
-    expect(classifyFastPathTimingOutcome(
-      { reply: 'Command failed without receipt', terminalStatus: 'failed' },
-      { decisionStarted: true, decisionUnavailable: false, dispatched: true, hasReceipt: false },
-    )).toBe('unknown');
-    expect(classifyFastPathTimingOutcome(
-      { reply: 'Unavailable before dispatch', terminalStatus: 'failed' },
-      { decisionStarted: true, decisionUnavailable: false, dispatched: false, hasReceipt: false },
-    )).toBe('unavailable');
+      undefined,
+      { decisionStarted: false, decisionUnavailable: false, dispatched: false, hasReceipt: false },
+    )).toBe('unverified');
 
     const sent: Record<string, unknown>[] = [];
+    const logs: string[] = [];
     const tracker = createWindowsVoiceControlTiming({
       enabled: true,
       now: () => 500,
       sendClient: (event) => sent.push(event),
-      log: createLogger({ ...config, logLevel: 'fatal' }),
+      log: createLogger({ ...config, logLevel: 'info' }, undefined, new Writable({
+        write(chunk: Buffer, _encoding, done) { logs.push(chunk.toString()); done(); },
+      })),
     });
     tracker.negotiate(1, true);
     tracker.recordDelta('item-a', 400);
@@ -362,13 +413,40 @@ describe('P0 #2581 Windows Voice control timing contract v1', () => {
     abandoned.abandon();
     expect(sent).toHaveLength(0);
 
+    // Superseded mid-Decision omits decisionMs/decisionToDispatchMs/dispatchToReceiptMs (no invented zeros).
     const active = tracker.beginAttempt('item-a');
     active.hooks.onDecisionStart?.(450);
     tracker.supersedeActive('item-a');
     expect(sent).toHaveLength(0);
     tracker.supersedeActive('item-b');
     expect(sent).toHaveLength(1);
-    expect(sent[0]?.outcome).toBe('superseded');
+    expect(sent[0]).toEqual({
+      type: 'jarvis.voice.control_timing',
+      itemId: 'item-a',
+      revision: 1,
+      deltaToDecisionMs: 50,
+      outcome: 'superseded',
+    });
+    expect(sent[0]).not.toHaveProperty('decisionMs');
+    expect(sent[0]).not.toHaveProperty('decisionToDispatchMs');
+    expect(sent[0]).not.toHaveProperty('dispatchToReceiptMs');
+
+    // Cancelled before Decision start omits both deltaToDecisionMs and decisionMs (no invented zeros).
+    tracker.recordDelta('item-b', 490);
+    const cancelledAttempt = tracker.beginAttempt('item-b');
+    const cancelledEvent = cancelledAttempt.finish({ kind: 'cancelled' });
+    expect(cancelledEvent).toEqual({
+      type: 'jarvis.voice.control_timing',
+      itemId: 'item-b',
+      revision: 1,
+      outcome: 'cancelled',
+    });
+    expect(cancelledEvent).not.toHaveProperty('deltaToDecisionMs');
+    expect(cancelledEvent).not.toHaveProperty('decisionMs');
+    const cancelledLog = JSON.parse(logs[logs.length - 1]!) as Record<string, unknown>;
+    expect(cancelledLog.outcome).toBe('cancelled');
+    expect(cancelledLog).not.toHaveProperty('deltaToDecisionMs');
+    expect(cancelledLog).not.toHaveProperty('decisionMs');
   });
 });
 
@@ -552,7 +630,14 @@ describe('P0 #2581 side-effect-free incremental prep and conservative quiet wait
 });
 
 describe('P0 #2581 Windows Voice relay integration', () => {
-  it('negotiates timingVersion: 1 without forwarding to Foundry, runs single Decision call, and emits ID-free timing', async () => {
+  function deriveClientTimingVersion(ready: Record<string, unknown> | undefined, developerOptIn = true): number | undefined {
+    if (!developerOptIn || !ready) return undefined;
+    return typeof ready.timingVersion === 'number' && ready.timingVersion === WINDOWS_VOICE_CONTROL_TIMING_VERSION
+      ? ready.timingVersion
+      : undefined;
+  }
+
+  it('advertises timingVersion: 1 on ready, derives client negotiation from ready without forwarding to Foundry, runs single Decision call, and emits ID-free completed timing', async () => {
     const logs: string[] = [];
     let classifyCalls = 0;
     const reflexClassifier: ReflexClassifier = {
@@ -589,13 +674,20 @@ describe('P0 #2581 Windows Voice relay integration', () => {
       },
     });
 
-    // Initial Windows audio append carries timingVersion: 1.
+    // Desktop client reads ready.timingVersion and only sends numeric 1 when advertised and opted in.
+    const ready = harness.received.find((e) => e.type === 'jarvis.session.ready');
+    expect(ready?.timingVersion).toBe(1);
+    expect(JSON.stringify(ready)).not.toContain(harness.owner);
+    expect(JSON.stringify(ready)).not.toContain('token');
+    const negotiatedVersion = deriveClientTimingVersion(ready, true);
+    expect(negotiatedVersion).toBe(1);
+
     harness.client.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
     harness.client.send(JSON.stringify({
       type: 'jarvis.voice.input_audio.append',
       audio: LOUD_AUDIO,
       windowsOrigin: { sessionId, surface: 'desktop' },
-      timingVersion: 1,
+      ...(negotiatedVersion !== undefined ? { timingVersion: negotiatedVersion } : {}),
     }));
     await until(() => harness.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'forwarded audio');
 
@@ -632,14 +724,14 @@ describe('P0 #2581 Windows Voice relay integration', () => {
       type: 'jarvis.voice.control_timing',
       itemId: expectedItemId,
       revision: 3,
-      outcome: 'intercepted',
+      outcome: 'completed',
     });
     expect(typeof timingEvent?.deltaToDecisionMs).toBe('number');
     expect((timingEvent?.decisionMs as number) >= 0).toBe(true);
     expect((timingEvent?.decisionToDispatchMs as number) >= 0).toBe(true);
     expect((timingEvent?.dispatchToReceiptMs as number) >= 0).toBe(true);
 
-    // Server log must be ID-free and payload-free.
+    // Server log must be ID-free, payload-free, and free of client clocks.
     const timingLogLine = logs.find((line) => line.includes('voice.control_timing'));
     expect(timingLogLine).toBeDefined();
     expect(timingLogLine).not.toContain(expectedItemId);
@@ -647,10 +739,11 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     expect(timingLogLine).not.toContain('del-1');
     expect(timingLogLine).not.toContain(sessionId);
     expect(timingLogLine).not.toContain('Calendar');
+    expect(timingLogLine).not.toContain('clientClock');
   });
 
-  it('tolerates older Windows clients without timingVersion and never sends jarvis.voice.control_timing', async () => {
-    const reflexClassifier: ReflexClassifier = {
+  it('rejects disabled, missing, string, invalid, late, and non-Windows negotiation without forwarding timingVersion or emitting timing events', async () => {
+    const navClassifier: ReflexClassifier = {
       classify: async (_text, targets) => {
         const navTarget = targets.find((t: ReflexTarget) => t.choice.startsWith('workspace_'));
         return navTarget
@@ -668,39 +761,238 @@ describe('P0 #2581 Windows Voice relay integration', () => {
           : null;
       },
     };
+
+    const negativeCases: Array<{
+      name: string;
+      backendEnabled: boolean;
+      windows: boolean;
+      firstTimingVersion?: unknown;
+      secondTimingVersion?: unknown;
+    }> = [
+      { name: 'backend disabled (even if client sends 1)', backendEnabled: false, windows: true, firstTimingVersion: 1 },
+      { name: 'missing timingVersion', backendEnabled: true, windows: true },
+      { name: 'string "1"', backendEnabled: true, windows: true, firstTimingVersion: '1' },
+      { name: 'invalid numeric 2', backendEnabled: true, windows: true, firstTimingVersion: 2 },
+      { name: 'late 1 on second audio append', backendEnabled: true, windows: true, secondTimingVersion: 1 },
+      { name: 'non-Windows origin with 1', backendEnabled: true, windows: false, firstTimingVersion: 1 },
+    ];
+
+    for (const [index, testCase] of negativeCases.entries()) {
+      const harness = await startWindowsVoiceRelay({
+        windowsControlTimingEnabled: testCase.backendEnabled,
+        windowsIncrementalPrepEnabled: false,
+        reflexClassifier: navClassifier,
+      });
+      const ready = harness.received.find((e) => e.type === 'jarvis.session.ready');
+      if (testCase.backendEnabled) {
+        expect(ready?.timingVersion, testCase.name).toBe(1);
+      } else {
+        expect(ready && 'timingVersion' in ready, testCase.name).toBe(false);
+        expect(deriveClientTimingVersion(ready, true), testCase.name).toBeUndefined();
+      }
+
+      const desktop = testCase.windows
+        ? registerDesktopSession(harness.broker, harness.owner, {
+          onCommand: (command) => {
+            setImmediate(() => {
+              harness.broker.acknowledge(harness.owner, desktop!.sessionId, command.commandId, true);
+            });
+          },
+        })
+        : undefined;
+
+      harness.client.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      harness.client.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: LOUD_AUDIO,
+        ...(desktop ? { windowsOrigin: { sessionId: desktop.sessionId, surface: 'desktop' } } : {}),
+        ...(testCase.firstTimingVersion !== undefined ? { timingVersion: testCase.firstTimingVersion } : {}),
+      }));
+      if (testCase.secondTimingVersion !== undefined) {
+        harness.client.send(JSON.stringify({
+          type: 'jarvis.voice.input_audio.append',
+          audio: LOUD_AUDIO,
+          timingVersion: testCase.secondTimingVersion,
+        }));
+      }
+      const expectedAppends = testCase.secondTimingVersion !== undefined ? 2 : 1;
+      await until(
+        () => harness.upstreamEvents.filter((e) => e.type === 'session.input_audio.append').length >= expectedAppends,
+        `audio forwarded (${testCase.name})`,
+      );
+      for (const forwarded of harness.upstreamEvents.filter((e) => e.type === 'session.input_audio.append')) {
+        expect(forwarded, testCase.name).toEqual({ type: 'session.input_audio.append', audio: LOUD_AUDIO });
+      }
+
+      harness.upstream.send(JSON.stringify({
+        type: 'session.input_transcript.delta',
+        event_id: `neg-${index}`,
+        delta: 'Open Calendar',
+        start_ms: 0,
+        end_ms: 100,
+      }));
+      harness.upstream.send(JSON.stringify({
+        type: 'session.delegation.created',
+        event_id: `del-ev-${index}`,
+        offset_ms: 150,
+        delegation: { id: `del-${index}`, target: 'client' },
+      }));
+      await sleep(VOICE_TURN_QUIET_MS + 200);
+      await until(
+        () => harness.upstreamEvents.some((e) => e.type === 'session.commentary.append') || harness.piTurns.length > 0,
+        `turn finished (${testCase.name})`,
+      );
+
+      expect(harness.received.some((e) => e.type === 'jarvis.voice.control_timing'), testCase.name).toBe(false);
+    }
+  });
+
+  it('preserves distinct refused, failed, no_match, decision_unavailable, and superseded outcomes on the real relay with no invented zero durations', async () => {
+    const logs: string[] = [];
+    let mode: 'refused' | 'failed' | 'no_match' | 'decision_unavailable' | 'hang' = 'refused';
+    let releaseHang: (() => void) | undefined;
+    const reflexClassifier: ReflexClassifier = {
+      classify: async (_text, targets, signal) => {
+        if (mode === 'hang') {
+          await new Promise<void>((resolve) => {
+            releaseHang = resolve;
+            signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return null;
+        }
+        clock.runTo(clock.now() + 30);
+        if (mode === 'decision_unavailable') return null;
+        if (mode === 'no_match') {
+          return {
+            addressed: false,
+            intent: 'other',
+            target: null,
+            confidence: 0.99,
+            needsConfirmation: false,
+            completeCommand: false,
+            wholeRequest: false,
+          };
+        }
+        const navTarget = targets.find((t: ReflexTarget) => t.choice.startsWith('workspace_'));
+        return navTarget
+          ? {
+            addressed: true,
+            intent: 'action',
+            target: navTarget,
+            confidence: 0.99,
+            needsConfirmation: mode === 'refused',
+            completeCommand: true,
+            wholeRequest: true,
+          }
+          : null;
+      },
+    };
     const harness = await startWindowsVoiceRelay({
       windowsControlTimingEnabled: true,
       windowsIncrementalPrepEnabled: false,
       reflexClassifier,
+      logs,
     });
     const { sessionId } = registerDesktopSession(harness.broker, harness.owner, {
       onCommand: (command) => {
         setImmediate(() => {
-          harness.broker.acknowledge(harness.owner, sessionId, command.commandId, true);
+          clock.runTo(clock.now() + 15);
+          harness.broker.acknowledge(harness.owner, sessionId, command.commandId, false, 'Target unavailable', 'error');
         });
       },
     });
 
-    // Legacy client sends no timingVersion.
+    const ready = harness.received.find((e) => e.type === 'jarvis.session.ready');
+    const timingVersion = deriveClientTimingVersion(ready, true);
+    expect(timingVersion).toBe(1);
+
     harness.client.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
     harness.client.send(JSON.stringify({
       type: 'jarvis.voice.input_audio.append',
       audio: LOUD_AUDIO,
       windowsOrigin: { sessionId, surface: 'desktop' },
+      timingVersion,
     }));
-    await until(() => harness.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'legacy audio');
-    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'legacy-1', delta: 'Open Calendar', start_ms: 0, end_ms: 100 }));
-    harness.upstream.send(JSON.stringify({
-      type: 'session.delegation.created',
-      event_id: 'del-ev-legacy',
-      offset_ms: 150,
-      delegation: { id: 'del-legacy', target: 'client' },
-    }));
-    await sleep(VOICE_TURN_QUIET_MS + 200);
-    await until(() => harness.upstreamEvents.some((e) => e.type === 'session.commentary.append'), 'legacy commentary');
+    await until(() => harness.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'outcome audio');
 
-    expect(harness.received.some((e) => e.type === 'jarvis.voice.control_timing')).toBe(false);
-    expect(harness.piTurns).toHaveLength(0);
+    const timingEvents = () => harness.received.filter((e) => e.type === 'jarvis.voice.control_timing');
+
+    // 1. Confirmation refusal -> refused (never collapsed into failed or completed, no dispatch/receipt zeros).
+    mode = 'refused';
+    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-0', delta: 'Delete draft', start_ms: 0, end_ms: 50 }));
+    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-0', offset_ms: 70, delegation: { id: 'odel-0', target: 'client' } }));
+    await sleep(VOICE_TURN_QUIET_MS + 200);
+    await until(() => timingEvents().length === 1, 'refused timing');
+    expect(timingEvents()[0]).toMatchObject({ outcome: 'refused', revision: 1 });
+    expect((timingEvents()[0]?.decisionMs as number) >= 0).toBe(true);
+    expect(timingEvents()[0]).not.toHaveProperty('decisionToDispatchMs');
+    expect(timingEvents()[0]).not.toHaveProperty('dispatchToReceiptMs');
+
+    // 2. Execution failure -> failed (never completed, never collapsed into refused).
+    mode = 'failed';
+    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-1', delta: 'Open Calendar', start_ms: 100, end_ms: 150 }));
+    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-1', offset_ms: 170, delegation: { id: 'odel-1', target: 'client' } }));
+    await sleep(VOICE_TURN_QUIET_MS + 200);
+    await until(() => timingEvents().length === 2, 'failed timing');
+    expect(timingEvents()[1]).toMatchObject({ outcome: 'failed', revision: 1 });
+    expect((timingEvents()[1]?.decisionMs as number) >= 0).toBe(true);
+    expect((timingEvents()[1]?.dispatchToReceiptMs as number) >= 0).toBe(true);
+
+    // 3. Non-command -> no_match with dispatch/receipt omitted (no invented zeros).
+    mode = 'no_match';
+    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-2a', delta: 'Tell me ', start_ms: 200, end_ms: 250 }));
+    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-2b', delta: 'a story', start_ms: 250, end_ms: 300 }));
+    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-2', offset_ms: 320, delegation: { id: 'odel-2', target: 'client' } }));
+    await sleep(VOICE_TURN_QUIET_MS + 200);
+    await until(() => timingEvents().length === 3, 'no_match timing');
+    expect(timingEvents()[2]).toMatchObject({ outcome: 'no_match', revision: 2 });
+    expect(timingEvents()[2]).not.toHaveProperty('decisionToDispatchMs');
+    expect(timingEvents()[2]).not.toHaveProperty('dispatchToReceiptMs');
+
+    // 4. Decision null -> decision_unavailable with dispatch/receipt omitted.
+    mode = 'decision_unavailable';
+    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-3', delta: 'Something else', start_ms: 400, end_ms: 450 }));
+    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-3', offset_ms: 470, delegation: { id: 'odel-3', target: 'client' } }));
+    await sleep(VOICE_TURN_QUIET_MS + 200);
+    await until(() => timingEvents().length === 4, 'decision_unavailable timing');
+    expect(timingEvents()[3]).toMatchObject({ outcome: 'decision_unavailable', revision: 1 });
+    expect(timingEvents()[3]).not.toHaveProperty('decisionToDispatchMs');
+    expect(timingEvents()[3]).not.toHaveProperty('dispatchToReceiptMs');
+
+    // 5. Superseded mid-Decision -> superseded with decisionMs omitted (no invented zero!).
+    mode = 'hang';
+    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-4', delta: 'Open Notes', start_ms: 500, end_ms: 550 }));
+    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-4', offset_ms: 570, delegation: { id: 'odel-4', target: 'client' } }));
+    await sleep(VOICE_TURN_QUIET_MS + 50);
+    await until(() => releaseHang !== undefined, 'hung Decision started');
+
+    mode = 'no_match';
+    harness.upstream.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'o-5', delta: 'Actually never mind', start_ms: 700, end_ms: 750 }));
+    harness.upstream.send(JSON.stringify({ type: 'session.delegation.created', event_id: 'od-5', offset_ms: 770, delegation: { id: 'odel-5', target: 'client' } }));
+    await until(() => timingEvents().some((e) => e.outcome === 'superseded'), 'superseded timing');
+    const superseded = timingEvents().find((e) => e.outcome === 'superseded')!;
+    expect(superseded.revision).toBe(1);
+    expect(superseded).not.toHaveProperty('decisionMs');
+    expect(superseded).not.toHaveProperty('decisionToDispatchMs');
+    expect(superseded).not.toHaveProperty('dispatchToReceiptMs');
+
+    await sleep(VOICE_TURN_QUIET_MS + 200);
+    await until(() => timingEvents().length === 6, 'replacement turn timing');
+
+    // Every emitted outcome belongs to the closed 12-code desktop set and logs contain no IDs/payloads/clocks.
+    for (const ev of timingEvents()) {
+      expect(WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES).toContain(ev.outcome);
+    }
+    const controlLogs = logs.filter((line) => line.includes('voice.control_timing'));
+    expect(controlLogs.length).toBeGreaterThanOrEqual(6);
+    for (const line of controlLogs) {
+      expect(line).not.toContain(sessionId);
+      expect(line).not.toContain('Delete draft');
+      expect(line).not.toContain('Open Calendar');
+      expect(line).not.toContain('Open Notes');
+      expect(line).not.toContain('Target unavailable');
+      expect(line).not.toContain('clientClock');
+    }
   });
 
   it('stops active continuous scroll promptly without swallowing trailing words from a later delta', async () => {
@@ -772,13 +1064,17 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     });
     expect(harness.broker.windowsBrowserScrollState(seededOrigin, tabId)?.continuousScrollActive).toBe(true);
 
+    const ready = harness.received.find((e) => e.type === 'jarvis.session.ready');
+    const timingVersion = deriveClientTimingVersion(ready, true);
+    expect(timingVersion).toBe(1);
+
     harness.client.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
     harness.client.send(JSON.stringify({
       type: 'jarvis.voice.input_audio.append',
       audio: LOUD_AUDIO,
       windowsOrigin: { sessionId, surface: 'browser', tabId },
       windowsTabGrant: grant,
-      timingVersion: 1,
+      timingVersion,
     }));
     await until(() => harness.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'scroll audio');
 
@@ -799,7 +1095,7 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     expect(harness.received.find((e) => e.type === 'jarvis.voice.control_timing')).toMatchObject({
       itemId: String(stopDelta?.itemId ?? ''),
       revision: 1,
-      outcome: 'intercepted',
+      outcome: 'completed',
     });
 
     // Case 2: if a trailing continuation arrives within the 250ms stop window, quiet wait resets to full 1500ms

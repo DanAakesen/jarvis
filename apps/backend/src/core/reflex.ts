@@ -3649,7 +3649,7 @@ export async function runReflexTurn(
           }
         }
       } finally {
-        options.timingHooks?.onDecisionEnd?.(options.timingHooks.now());
+        if (!runSignal.aborted) options.timingHooks?.onDecisionEnd?.(options.timingHooks.now());
         options.onLatency?.('jev', jevStartedAt);
       }
       if (classificationSignal.aborted) {
@@ -3746,6 +3746,17 @@ export interface WindowsFastPathOutcome {
   readonly answerNote?: string;
 }
 
+function deriveActionTerminalStatus(action: ReflexActionResult): WindowsCommandTerminalStatus {
+  if (action.terminalStatus) return action.terminalStatus;
+  if (action.outcome === 'ok') return 'completed';
+  if (action.outcome === 'refused') return 'refused';
+  if (action.result && typeof action.result === 'object' &&
+      (action.result as Record<string, unknown>).outcomeUnknown === true) {
+    return 'unverified';
+  }
+  return 'failed';
+}
+
 /** The outcome of a fast-path action for its turn: its own reply when it ends the turn, otherwise PI's note. */
 export function windowsFastPathOutcome(action: ReflexActionResult | null): WindowsFastPathOutcome {
   if (action?.reply) {
@@ -3757,7 +3768,11 @@ export function windowsFastPathOutcome(action: ReflexActionResult | null): Windo
     };
   }
   const note = reflexTurnNote(action);
-  return note ? { note } : {};
+  if (!note || !action) return {};
+  return {
+    note,
+    terminalStatus: deriveActionTerminalStatus(action),
+  };
 }
 
 export interface WindowsVoiceFastPathOptions {
@@ -3924,7 +3939,7 @@ export async function tryStopActiveWindowsContinuousScroll(
     options?.timingHooks?.onDecisionUnavailable?.();
     return null;
   } finally {
-    options?.timingHooks?.onDecisionEnd?.(options.timingHooks.now());
+    if (!signal.aborted) options?.timingHooks?.onDecisionEnd?.(options.timingHooks.now());
   }
   if (!classification || isJevFailure(classification)) {
     options?.timingHooks?.onDecisionUnavailable?.();

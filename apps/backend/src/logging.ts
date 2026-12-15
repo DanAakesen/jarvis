@@ -6,6 +6,7 @@ import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
+import { WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES } from './voice/windows-control-timing.js';
 import { brainGatewayStages, brainLogReasons, brainTickOutcomes, isBrainFailureDetail, reflectionFailureReasons, vaultMapOutcomes, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
@@ -369,7 +370,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
         fields[key] = value;
       }
     }
-    if (['intercepted', 'intercepted_no_exec', 'pi_handoff', 'superseded', 'unavailable', 'unknown'].includes(String(input.outcome))) {
+    if ((WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES as readonly string[]).includes(String(input.outcome))) {
       fields.outcome = input.outcome;
     }
     for (const key of ['clientTimingNegotiated', 'quietShortened', 'prepReused'] as const) {

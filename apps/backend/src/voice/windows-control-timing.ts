@@ -1,32 +1,42 @@
 import type { FastifyBaseLogger } from 'fastify';
 import type { WindowsFastPathOutcome } from '../core/reflex.js';
 
-/** Proposed P0 Voice control timing contract version negotiated on initial Windows audio append. */
+/** Proposed P0 Voice control timing contract version advertised on ready and negotiated on initial Windows audio append. */
 export const WINDOWS_VOICE_CONTROL_TIMING_VERSION = 1 as const;
 
 /**
- * Closed outcome set for P0 timing contract v1: measures genuine intercepts while distinguishing
- * unavailable Decision/dispatch states, superseded turns, and unknown/unverified outcomes.
+ * Closed 12-code outcome set matching the Windows desktop voice timing client (`apps/windows/electron/voice-timing.mjs`).
+ * Only `completed` represents proven execution success; failures, refusals, and unverified states remain distinct.
  */
-export type WindowsVoiceControlTimingOutcome =
-  | 'intercepted'
-  | 'intercepted_no_exec'
-  | 'pi_handoff'
-  | 'superseded'
-  | 'unavailable'
-  | 'unknown';
+export const WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES = [
+  'completed',
+  'missing',
+  'ambiguous',
+  'unsupported',
+  'stale',
+  'refused',
+  'failed',
+  'unverified',
+  'no_match',
+  'decision_unavailable',
+  'cancelled',
+  'superseded',
+] as const;
+
+export type WindowsVoiceControlTimingOutcome = (typeof WINDOWS_VOICE_CONTROL_TIMING_OUTCOMES)[number];
 
 /**
  * Optional outbound event for Windows clients that negotiated `timingVersion: 1` when backend
- * timing is opted in. All durations come from one server monotonic clock; `deltaToDecisionMs`
- * may be negative when speculative Decision work starts before a later delta arrives.
+ * timing is opted in. All present durations come from one server monotonic clock; missing stages
+ * are omitted rather than zero-filled. `deltaToDecisionMs` may be negative when speculative
+ * Decision work starts before a later delta arrives.
  */
 export interface WindowsVoiceControlTimingEvent {
   readonly type: 'jarvis.voice.control_timing';
   readonly itemId: string;
   readonly revision: number;
-  readonly deltaToDecisionMs: number;
-  readonly decisionMs: number;
+  readonly deltaToDecisionMs?: number;
+  readonly decisionMs?: number;
   readonly decisionToDispatchMs?: number;
   readonly dispatchToReceiptMs?: number;
   readonly outcome: WindowsVoiceControlTimingOutcome;
@@ -49,9 +59,10 @@ export interface WindowsVoiceControlTimingAttemptMeta {
 
 export type WindowsVoiceControlTimingResolution =
   | { readonly kind: 'fast_path'; readonly fastPath: WindowsFastPathOutcome | undefined }
+  | { readonly kind: 'cancelled' }
   | { readonly kind: 'superseded' }
-  | { readonly kind: 'unavailable' }
-  | { readonly kind: 'unknown' };
+  | { readonly kind: 'decision_unavailable' }
+  | { readonly kind: 'unverified' };
 
 export interface WindowsVoiceControlTimingAttempt {
   readonly hooks: WindowsVoiceControlTimingHooks;
@@ -89,33 +100,20 @@ export function classifyFastPathTimingOutcome(
     readonly hasReceipt: boolean;
   },
 ): WindowsVoiceControlTimingOutcome {
-  if (fastPath?.reply) {
-    switch (fastPath.terminalStatus) {
-      case 'unverified':
-        return 'unknown';
-      case 'completed':
-        return 'intercepted';
-      case 'failed':
-        if (!state.dispatched) return 'unavailable';
-        return state.hasReceipt ? 'intercepted' : 'unknown';
-      case 'missing':
-      case 'ambiguous':
-      case 'unsupported':
-      case 'refused':
-      case 'stale':
-        return state.dispatched ? 'intercepted' : 'intercepted_no_exec';
-      default:
-        return 'intercepted';
+  if (fastPath?.terminalStatus) {
+    if (fastPath.terminalStatus === 'failed' && state.decisionUnavailable && !state.dispatched) {
+      return 'decision_unavailable';
     }
+    return fastPath.terminalStatus;
   }
-  if (fastPath?.note) return 'intercepted';
-  if (state.decisionUnavailable) return 'unavailable';
-  if (!state.decisionStarted) return 'unknown';
-  return 'pi_handoff';
+  if (state.decisionUnavailable) return 'decision_unavailable';
+  if (!state.decisionStarted) return 'unverified';
+  if (fastPath?.reply || fastPath?.note) return 'unverified';
+  return 'no_match';
 }
 
 export interface WindowsVoiceControlTimingTracker {
-  /** Evaluates optional `timingVersion` on the initial Windows `jarvis.voice.input_audio.append` frame. */
+  /** Evaluates optional `timingVersion` on the initial Windows `jarvis.voice.input_audio.append` frame only. */
   readonly negotiate: (rawTimingVersion: unknown, isWindowsOrigin: boolean) => boolean;
   /** True only when backend opt-in AND Windows `timingVersion: 1` negotiation both succeeded. */
   readonly canEmitClientEvent: () => boolean;
@@ -130,7 +128,7 @@ export interface WindowsVoiceControlTimingTracker {
   ) => WindowsVoiceControlTimingAttempt;
   /** Marks any unfinished active attempt (optionally excluding `exceptItemId`) as superseded. */
   readonly supersedeActive: (exceptItemId?: string) => void;
-  /** Finishes any unfinished active attempt without sending frames to a closing socket. */
+  /** Finishes any unfinished active attempt as cancelled without sending frames to a closing socket. */
   readonly close: () => void;
 }
 
@@ -139,6 +137,7 @@ export function createWindowsVoiceControlTiming(
 ): WindowsVoiceControlTimingTracker {
   const { enabled, now, sendClient, log } = options;
   const items = new Map<string, ItemDeltaState>();
+  let negotiationSettled = false;
   let negotiated = false;
   let boundWindows = false;
   let activeAttempt: { readonly itemId: string; readonly attempt: WindowsVoiceControlTimingAttempt } | undefined;
@@ -154,8 +153,13 @@ export function createWindowsVoiceControlTiming(
   };
 
   const negotiate = (rawTimingVersion: unknown, isWindowsOrigin: boolean): boolean => {
+    if (negotiationSettled) return false;
+    negotiationSettled = true;
     boundWindows = isWindowsOrigin;
-    negotiated = isWindowsOrigin && rawTimingVersion === WINDOWS_VOICE_CONTROL_TIMING_VERSION;
+    negotiated = enabled &&
+      isWindowsOrigin &&
+      typeof rawTimingVersion === 'number' &&
+      rawTimingVersion === WINDOWS_VOICE_CONTROL_TIMING_VERSION;
     return negotiated;
   };
 
@@ -217,42 +221,45 @@ export function createWindowsVoiceControlTiming(
         if (activeAttempt?.attempt === attempt) activeAttempt = undefined;
         if (!enabled) return undefined;
 
-        const completedAt = now();
         const latestDelta = items.get(itemId) ?? initialDelta;
         const revision = Math.max(1, latestDelta?.revision ?? 1);
-        const effectiveDecisionStart = decisionStartAt ?? completedAt;
-        const effectiveDecisionEnd = decisionEndAt ?? (decisionStartAt !== undefined ? completedAt : effectiveDecisionStart);
-        const referenceDeltaAt = latestDelta?.latestDeltaAt ?? effectiveDecisionStart;
 
-        const deltaToDecisionMs = Math.round(effectiveDecisionStart - referenceDeltaAt);
-        const decisionMs = Math.max(0, Math.round(effectiveDecisionEnd - effectiveDecisionStart));
-        const decisionToDispatchMs = dispatchAt !== undefined
-          ? Math.max(0, Math.round(dispatchAt - effectiveDecisionEnd))
+        // Omit unmeasured durations rather than inventing synthetic zeros.
+        const deltaToDecisionMs = latestDelta !== undefined && decisionStartAt !== undefined
+          ? Math.round(decisionStartAt - latestDelta.latestDeltaAt)
+          : undefined;
+        const decisionMs = decisionStartAt !== undefined && decisionEndAt !== undefined
+          ? Math.max(0, Math.round(decisionEndAt - decisionStartAt))
+          : undefined;
+        const decisionToDispatchMs = decisionEndAt !== undefined && dispatchAt !== undefined
+          ? Math.max(0, Math.round(dispatchAt - decisionEndAt))
           : undefined;
         const dispatchToReceiptMs = dispatchAt !== undefined && receiptAt !== undefined
           ? Math.max(0, Math.round(receiptAt - dispatchAt))
           : undefined;
 
         const outcome: WindowsVoiceControlTimingOutcome =
-          resolution.kind === 'superseded'
-            ? 'superseded'
-            : resolution.kind === 'unavailable'
-              ? 'unavailable'
-              : resolution.kind === 'unknown'
-                ? 'unknown'
-                : classifyFastPathTimingOutcome(resolution.fastPath, {
-                  decisionStarted: decisionStartAt !== undefined,
-                  decisionUnavailable,
-                  dispatched: dispatchAt !== undefined,
-                  hasReceipt: receiptAt !== undefined,
-                });
+          resolution.kind === 'cancelled'
+            ? 'cancelled'
+            : resolution.kind === 'superseded'
+              ? 'superseded'
+              : resolution.kind === 'decision_unavailable'
+                ? 'decision_unavailable'
+                : resolution.kind === 'unverified'
+                  ? 'unverified'
+                  : classifyFastPathTimingOutcome(resolution.fastPath, {
+                    decisionStarted: decisionStartAt !== undefined,
+                    decisionUnavailable,
+                    dispatched: dispatchAt !== undefined,
+                    hasReceipt: receiptAt !== undefined,
+                  });
 
         const event: WindowsVoiceControlTimingEvent = {
           type: 'jarvis.voice.control_timing',
           itemId,
           revision,
-          deltaToDecisionMs,
-          decisionMs,
+          ...(deltaToDecisionMs !== undefined ? { deltaToDecisionMs } : {}),
+          ...(decisionMs !== undefined ? { decisionMs } : {}),
           ...(decisionToDispatchMs !== undefined ? { decisionToDispatchMs } : {}),
           ...(dispatchToReceiptMs !== undefined ? { dispatchToReceiptMs } : {}),
           outcome,
@@ -261,8 +268,8 @@ export function createWindowsVoiceControlTiming(
         // Never log IDs (itemId/sessionId/groupId/delegationId/tabId/grant), payloads, URLs, or labels.
         log.info({
           revision,
-          deltaToDecisionMs,
-          decisionMs,
+          ...(deltaToDecisionMs !== undefined ? { deltaToDecisionMs } : {}),
+          ...(decisionMs !== undefined ? { decisionMs } : {}),
           ...(decisionToDispatchMs !== undefined ? { decisionToDispatchMs } : {}),
           ...(dispatchToReceiptMs !== undefined ? { dispatchToReceiptMs } : {}),
           outcome,
@@ -289,7 +296,7 @@ export function createWindowsVoiceControlTiming(
   };
 
   const close = (): void => {
-    activeAttempt?.attempt.finish({ kind: 'unknown' }, { emitToClient: false });
+    activeAttempt?.attempt.finish({ kind: 'cancelled' }, { emitToClient: false });
     activeAttempt = undefined;
     items.clear();
   };

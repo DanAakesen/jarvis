@@ -1,5 +1,8 @@
 import { WindowsVoiceVision } from './windows-vision.js';
-import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
+import {
+  createWindowsVoiceControlTiming,
+  WINDOWS_VOICE_CONTROL_TIMING_VERSION,
+} from './windows-control-timing.js';
 import { createWindowsVoiceIncrementalPrep } from './windows-incremental-prep.js';
 import { IphoneVoiceVision, type VoiceFrameCaptioner } from './iphone-vision.js';
 import { isWindowsClientId, withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
@@ -900,7 +903,12 @@ function registerVoiceRoute(
         const superseded = pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
           termination.isActive;
         if (superseded) timingAttempt?.finish({ kind: 'superseded' });
-        else timingAttempt?.finish({ kind: 'unknown' }, { emitToClient: false });
+        else {
+          timingAttempt?.finish(
+            { kind: 'cancelled' },
+            { emitToClient: !controller.signal.aborted && termination.isActive },
+          );
+        }
         // The fast path's reply was ready but is never spoken: the call ended or Dan's newer turn took over.
         if (fastPath?.reply) {
           log.info({
@@ -1158,7 +1166,14 @@ function registerVoiceRoute(
         diagnostics.clearWatchdog();
         diagnostics.stage('session_started');
         flushQueuedProviderEvents();
-        sendClient({ type: 'jarvis.session.ready', windowsVision:true, windowsVoiceContextUpdates: true, sessionId, audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 } });
+        sendClient({
+          type: 'jarvis.session.ready',
+          windowsVision: true,
+          windowsVoiceContextUpdates: true,
+          ...(windowsControlTimingEnabled ? { timingVersion: WINDOWS_VOICE_CONTROL_TIMING_VERSION } : {}),
+          sessionId,
+          audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 },
+        });
         refreshActivity('microphone_active');
         if (sessionId && statusAnnouncer) {
           unregisterVisionVoice = visionWatch?.registerVoice(
