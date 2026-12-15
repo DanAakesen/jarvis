@@ -142,6 +142,22 @@ function makeNowFeed(overrides: Partial<NowFeedSnapshot> = {}): NowFeedSnapshot 
   };
 }
 
+function makeHistoryMessage(
+  overrides: Partial<ConversationHistoryMessage> & Pick<ConversationHistoryMessage, 'id' | 'role' | 'text' | 'at'>,
+): ConversationHistoryMessage {
+  return {
+    sessionId: 'chat-1',
+    channel: 'chat',
+    language: 'en',
+    model: overrides.role === 'jarvis' ? 'jarvis-pi' : null,
+    interrupted: false,
+    voiceMinutes: null,
+    toolCalls: [],
+    attachments: [],
+    ...overrides,
+  };
+}
+
 describe('owner shared greeting and continuity', () => {
   it('parses real createVaultPiContext p0.md output as untrusted data, supports P0-only in Chat, and never recites P0 aloud in Voice', async () => {
     const vault = createVaultPiContext({
@@ -339,16 +355,12 @@ describe('owner shared greeting and continuity', () => {
     nowMs += 60_000;
     const newerChatReplyAt = new Date(nowMs - 10_000);
     const history: ConversationHistoryMessage[] = [
-      {
+      makeHistoryMessage({
         id: 'm-chat-reply',
-        sessionId: 'chat-1',
         role: 'jarvis',
         text: '14 degrees and partly cloudy in Copenhagen.',
         at: newerChatReplyAt,
-        channel: 'chat',
-        model: 'jarvis-pi',
-        toolCalls: [],
-      },
+      }),
     ];
     const ordinaryTurn = continuity.buildPiTurnNotes({
       channel: 'chat',
@@ -423,16 +435,12 @@ describe('owner shared greeting and continuity', () => {
     });
     const proactiveQuestion = 'Dentist invoice arrived — matches open task "Pay dentist invoice". Have you already paid it? (Due Friday)';
     const sameSessionHistory: ConversationHistoryMessage[] = [
-      {
+      makeHistoryMessage({
         id: 'm-proactive-1',
-        sessionId: 'chat-1',
         role: 'jarvis',
         text: proactiveQuestion,
         at: new Date(nowMs - 15 * 60_000),
-        channel: 'chat',
-        model: 'pi',
-        toolCalls: [],
-      },
+      }),
     ];
 
     // Even 15 min later with no toolCalls, no direct Voice, and trailing text after '?', continuity reaches PI when proactiveContext is absent.
@@ -453,34 +461,24 @@ describe('owner shared greeting and continuity', () => {
 
     // A short intervening clarification keeps the original question and clarification in continuity so a brief authorship confirmation resolves cleanly.
     const clarifiedHistory: ConversationHistoryMessage[] = [
-      {
+      makeHistoryMessage({
         id: 'm-proactive-addr',
-        sessionId: 'chat-1',
         role: 'jarvis',
         text: 'You had a task to change your delivery address. The address and contact number were changed. Did you make both changes?',
         at: new Date(nowMs - 8 * 60_000),
-        channel: 'chat',
-        model: 'pi',
-        toolCalls: [],
-      },
-      {
+      }),
+      makeHistoryMessage({
         id: 'm-owner-clarify',
-        sessionId: 'chat-1',
-        role: 'user',
+        role: 'dan',
         text: 'Which contact number?',
         at: new Date(nowMs - 6 * 60_000),
-        channel: 'chat',
-      },
-      {
+      }),
+      makeHistoryMessage({
         id: 'm-jarvis-clarify',
-        sessionId: 'chat-1',
         role: 'jarvis',
         text: 'The backup number ending in 42.',
         at: new Date(nowMs - 5 * 60_000),
-        channel: 'chat',
-        model: 'pi',
-        toolCalls: [],
-      },
+      }),
     ];
     const afterClarification = continuity.buildPiTurnNotes({
       channel: 'chat',
