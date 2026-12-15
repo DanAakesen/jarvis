@@ -60,6 +60,9 @@ final class WorkspaceRuntime: ObservableObject {
     private var isRunActive = false
     private var keepStreamOpenInBackground = false
     private var streamTask: Task<Void, Never>?
+    private var pendingSnapshotTask: Task<Void, Never>?
+    private var snapshotPublishSequence: UInt64 = 0
+    private var capabilityPublishState = WorkspaceCapabilityPublishState()
     private let suspensionCoordinator = WorkspaceBackgroundSuspensionCoordinator()
     private var phoneCommands = WorkspacePhoneCommandCoordinator()
     private var deviceLookups: [String: Task<Void, Never>] = [:]
@@ -78,6 +81,10 @@ final class WorkspaceRuntime: ObservableObject {
         .default
     }
 
+    private var effectivePhoneLookupsAvailable: Bool {
+        phoneCommands.phoneLookupsAvailable && UIApplication.shared.applicationState == .active
+    }
+
     init(client: JarvisClient?) {
         self.client = client
         workspacesClient = client.map(JarvisWorkspacesClient.init(client:))
@@ -90,6 +97,24 @@ final class WorkspaceRuntime: ObservableObject {
         let generation = sessionGeneration
         isRunActive = true
         startStreamIfNeeded()
+        let willResignTask = Task { @MainActor [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: UIApplication.willResignActiveNotification) {
+                guard let self, generation == self.sessionGeneration else { return }
+                self.setAppActive(false)
+            }
+        }
+        let didBecomeActiveTask = Task { @MainActor [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification) {
+                guard let self, generation == self.sessionGeneration else { return }
+                if !self.phoneCommands.isBackgrounded {
+                    self.setAppActive(true)
+                }
+            }
+        }
+        defer {
+            willResignTask.cancel()
+            didBecomeActiveTask.cancel()
+        }
         let (stream, continuation) = AsyncStream<Void>.makeStream()
         await withTaskCancellationHandler {
             for await _ in stream {}
@@ -128,10 +153,18 @@ final class WorkspaceRuntime: ObservableObject {
             startStreamIfNeeded()
         }
         let republishCapabilities: (@MainActor @Sendable () async -> Void)?
-        if keepStreamOpen, let sessionToRepublish = activeSessionID, workspaceClient != nil {
+        if keepStreamOpen,
+           let sessionToRepublish = activeSessionID,
+           workspaceClient != nil,
+           capabilityPublishState.shouldPublish(available: false) {
+            let origin = currentConnectionOrigin(sessionId: sessionToRepublish)
             republishCapabilities = { [weak self] in
                 guard let self else { return }
-                try? await self.registerCurrentSnapshot(sessionId: sessionToRepublish)
+                await self.awaitSerializedSnapshotPublish(
+                    origin: origin,
+                    updateStatusOnSuccess: false,
+                    updateStatusOnError: false
+                )
             }
         } else {
             republishCapabilities = nil
@@ -146,6 +179,33 @@ final class WorkspaceRuntime: ObservableObject {
             name: "jarvis.workspace.background.refuse",
             extraWork: republishCapabilities
         )
+    }
+
+    /// Handles foreground `.inactive` / `.active` transitions without lock (e.g. Control Center, Notification Center,
+    /// app switcher, system permission prompts, or Face ID sheet dismissal). Going inactive drains and refuses
+    /// unexpired in-flight phone commands and omits phone-only capabilities without closing `/now/events`; returning
+    /// active republishes phone-only capabilities once genuinely active and unlocked.
+    func setAppActive(_ active: Bool) {
+        let nowMilliseconds = Int64(Date().timeIntervalSince1970 * 1_000)
+        let pending = phoneCommands.setAppActive(active, nowMilliseconds: nowMilliseconds)
+        for command in pending {
+            deviceLookups.removeValue(forKey: command.commandId)?.cancel()
+        }
+        if let workspaceClient {
+            for command in pending {
+                trackPhoneRefusal(command, reason: command.inactiveRefusalReason, using: workspaceClient)
+            }
+        } else {
+            for command in pending {
+                phoneCommands.finishAcknowledgement(commandId: command.commandId)
+            }
+        }
+        guard !phoneCommands.isBackgrounded else { return }
+        guard let sessionToRepublish = activeSessionID, workspaceClient != nil else { return }
+        let targetAvailable = effectivePhoneLookupsAvailable
+        guard capabilityPublishState.shouldPublish(available: targetAvailable) else { return }
+        let origin = currentConnectionOrigin(sessionId: sessionToRepublish)
+        enqueueSnapshotPublish(origin: origin, updateStatusOnSuccess: true, updateStatusOnError: true)
     }
 
     func setLocked(_ locked: Bool) {
@@ -164,18 +224,35 @@ final class WorkspaceRuntime: ObservableObject {
                 phoneCommands.finishAcknowledgement(commandId: command.commandId)
             }
         }
+        // When already backgrounded without keeping `/now/events` open, the stream is already closing or closed:
+        // never start a redundant capability-republish suspension that supersedes the active closing cycle.
+        if phoneCommands.isBackgrounded && !keepStreamOpenInBackground {
+            if !pending.isEmpty && suspensionCoordinator.activeSuspendToken == nil {
+                startIndependentBackgroundSuspension(name: "jarvis.workspace.lock.refuse")
+            }
+            return
+        }
         guard locked != wasLocked || !pending.isEmpty else { return }
         guard let sessionToRepublish = activeSessionID, workspaceClient != nil else { return }
+        let targetAvailable = effectivePhoneLookupsAvailable
+        let needsRepublish = capabilityPublishState.shouldPublish(available: targetAvailable)
+        guard needsRepublish || !pending.isEmpty else { return }
+        let origin = currentConnectionOrigin(sessionId: sessionToRepublish)
         if locked || phoneCommands.isBackgrounded || !pending.isEmpty {
+            let extraWork: (@MainActor @Sendable () async -> Void)? = needsRepublish ? { [weak self] in
+                guard let self else { return }
+                await self.awaitSerializedSnapshotPublish(
+                    origin: origin,
+                    updateStatusOnSuccess: false,
+                    updateStatusOnError: false
+                )
+            } : nil
             startIndependentBackgroundSuspension(
                 name: "jarvis.workspace.lock.capabilities",
-                extraWork: { [weak self] in
-                    guard let self else { return }
-                    try? await self.registerCurrentSnapshot(sessionId: sessionToRepublish)
-                }
+                extraWork: extraWork
             )
         } else {
-            republishCapabilitiesInForeground(sessionId: sessionToRepublish)
+            enqueueSnapshotPublish(origin: origin, updateStatusOnSuccess: true, updateStatusOnError: true)
         }
     }
 
@@ -185,24 +262,98 @@ final class WorkspaceRuntime: ObservableObject {
         suspensionCoordinator.markForegroundResumed()
         if streamTask == nil {
             startStreamIfNeeded()
-        } else if let sessionToRepublish = activeSessionID {
-            republishCapabilitiesInForeground(sessionId: sessionToRepublish, isAppActive: true)
+        } else if let sessionToRepublish = activeSessionID,
+                  capabilityPublishState.shouldPublish(available: effectivePhoneLookupsAvailable) {
+            let origin = currentConnectionOrigin(sessionId: sessionToRepublish)
+            enqueueSnapshotPublish(origin: origin, updateStatusOnSuccess: true, updateStatusOnError: true)
         }
     }
 
-    private func republishCapabilitiesInForeground(sessionId: String, isAppActive: Bool? = nil) {
-        let generation = sessionGeneration
-        Task { [weak self] in
-            guard let self, generation == self.sessionGeneration else { return }
+    private func currentConnectionOrigin(sessionId: String? = nil) -> WorkspaceConnectionOrigin {
+        WorkspaceConnectionOrigin(
+            sessionGeneration: sessionGeneration,
+            streamGeneration: streamGeneration,
+            sessionId: sessionId ?? activeSessionID
+        )
+    }
+
+    private func matches(_ origin: WorkspaceConnectionOrigin) -> Bool {
+        origin.matches(
+            sessionGeneration: sessionGeneration,
+            streamGeneration: streamGeneration,
+            sessionID: activeSessionID
+        )
+    }
+
+    private func resetSnapshotPublishingForNewStreamOrSession() {
+        pendingSnapshotTask?.cancel()
+        pendingSnapshotTask = nil
+        snapshotPublishSequence &+= 1
+        capabilityPublishState.reset()
+    }
+
+    /// Serializes and coalesces snapshot registrations within one `(sessionGeneration, streamGeneration, sessionId)`
+    /// origin so rapid capability flips (lock/unlock/inactive/active) never land out of order on the backend, while
+    /// discarding late successes or errors once a newer stream or session takes over.
+    @discardableResult
+    private func enqueueSnapshotPublish(
+        origin: WorkspaceConnectionOrigin,
+        force: Bool = false,
+        updateStatusOnSuccess: Bool,
+        updateStatusOnError: Bool,
+        ignoreNoActiveConnection: Bool = false
+    ) -> Task<Void, Never> {
+        snapshotPublishSequence &+= 1
+        let sequence = snapshotPublishSequence
+        let queuedAvailable = effectivePhoneLookupsAvailable
+        capabilityPublishState.recordQueued(available: queuedAvailable)
+        let previous = pendingSnapshotTask
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, self.matches(origin) else { return }
+            // Coalesce superseded intermediate publishes queued for the same session so only the latest truth sends.
+            if !force && sequence != self.snapshotPublishSequence {
+                return
+            }
+            let currentAvailable = self.effectivePhoneLookupsAvailable
             do {
-                try await self.registerCurrentSnapshot(sessionId: sessionId, isAppActive: isAppActive)
-                guard generation == self.sessionGeneration else { return }
-                self.connectionStatus = .connected
+                try await self.registerCurrentSnapshot(origin: origin, available: currentAvailable)
+                guard !Task.isCancelled, self.matches(origin) else { return }
+                if updateStatusOnSuccess {
+                    self.connectionStatus = .connected
+                }
             } catch {
-                guard generation == self.sessionGeneration else { return }
-                self.updateConnectionStatus(for: error, sessionId: sessionId)
+                guard !Task.isCancelled, self.matches(origin) else { return }
+                self.capabilityPublishState.recordFailedOrSkipped(available: currentAvailable)
+                if ignoreNoActiveConnection,
+                   let workspaceError = error as? JarvisWorkspaceClientError,
+                   workspaceError == .noActiveConnection {
+                    return
+                }
+                if updateStatusOnError {
+                    self.updateConnectionStatus(for: error, origin: origin)
+                }
             }
         }
+        pendingSnapshotTask = task
+        return task
+    }
+
+    private func awaitSerializedSnapshotPublish(
+        origin: WorkspaceConnectionOrigin,
+        force: Bool = false,
+        updateStatusOnSuccess: Bool,
+        updateStatusOnError: Bool,
+        ignoreNoActiveConnection: Bool = false
+    ) async {
+        let task = enqueueSnapshotPublish(
+            origin: origin,
+            force: force,
+            updateStatusOnSuccess: updateStatusOnSuccess,
+            updateStatusOnError: updateStatusOnError,
+            ignoreNoActiveConnection: ignoreNoActiveConnection
+        )
+        await task.value
     }
 
     private func startStreamIfNeeded() {
@@ -215,6 +366,7 @@ final class WorkspaceRuntime: ObservableObject {
         let sessionGen = sessionGeneration
         streamGeneration += 1
         let streamGen = streamGeneration
+        resetSnapshotPublishingForNewStreamOrSession()
         connectionStatus = .connecting
         streamTask = Task { [weak self] in
             await self?.runEventLoop(sessionGeneration: sessionGen, streamGeneration: streamGen)
@@ -224,6 +376,7 @@ final class WorkspaceRuntime: ObservableObject {
     private func stopStream() {
         streamGeneration += 1
         activeSessionID = nil
+        resetSnapshotPublishingForNewStreamOrSession()
         streamTask?.cancel()
         streamTask = nil
     }
@@ -319,21 +472,30 @@ final class WorkspaceRuntime: ObservableObject {
                 case .workspaceReady(let sessionId, let host):
                     activeSessionID = sessionId
                     trustedBlobHost = host
-                    do {
-                        try await registerCurrentSnapshot(sessionId: sessionId)
-                        guard !Task.isCancelled, generation == sessionGeneration, streamGen == streamGeneration else { return }
-                        connectionStatus = .connected
-                    } catch {
-                        guard !Task.isCancelled, generation == sessionGeneration, streamGen == streamGeneration else { return }
-                        updateConnectionStatus(for: error, sessionId: sessionId)
-                    }
+                    resetSnapshotPublishingForNewStreamOrSession()
+                    let origin = WorkspaceConnectionOrigin(
+                        sessionGeneration: generation,
+                        streamGeneration: streamGen,
+                        sessionId: sessionId
+                    )
+                    await awaitSerializedSnapshotPublish(
+                        origin: origin,
+                        force: true,
+                        updateStatusOnSuccess: true,
+                        updateStatusOnError: true
+                    )
                 case .workspaceCommand(let command, let expiresAtMilliseconds, let host, let commandSessionID):
                     let resolvedSessionID = commandSessionID ?? activeSessionID
+                    let origin = WorkspaceConnectionOrigin(
+                        sessionGeneration: generation,
+                        streamGeneration: streamGen,
+                        sessionId: resolvedSessionID
+                    )
                     if WorkspacePhoneCommandKind(operation: command.operation) != nil {
                         startDeviceLookup(
                             command,
                             expiresAt: expiresAtMilliseconds,
-                            sessionId: resolvedSessionID,
+                            origin: origin,
                             using: workspaceClient
                         )
                     } else {
@@ -341,7 +503,7 @@ final class WorkspaceRuntime: ObservableObject {
                             command,
                             expiresAtMilliseconds: expiresAtMilliseconds,
                             trustedBlobHost: host,
-                            sessionId: resolvedSessionID
+                            origin: origin
                         )
                     }
                 case .workspaceCancel(let id):
@@ -349,6 +511,7 @@ final class WorkspaceRuntime: ObservableObject {
                     deviceLookups.removeValue(forKey: id)?.cancel()
                 case .connectionInterrupted:
                     activeSessionID = nil
+                    resetSnapshotPublishingForNewStreamOrSession()
                     phoneCommands.connectionInterrupted()
                     cancelDeviceLookups()
                     connectionStatus = .reconnecting
@@ -359,8 +522,13 @@ final class WorkspaceRuntime: ObservableObject {
             guard !Task.isCancelled, generation == sessionGeneration, streamGen == streamGeneration else { return }
             connectionStatus = .offline
         } catch {
-            guard !Task.isCancelled, generation == sessionGeneration, streamGen == streamGeneration else { return }
-            updateConnectionStatus(for: error)
+            let streamOrigin = WorkspaceConnectionOrigin(
+                sessionGeneration: generation,
+                streamGeneration: streamGen,
+                sessionId: nil
+            )
+            guard !Task.isCancelled, matches(streamOrigin) else { return }
+            updateConnectionStatus(for: error, origin: streamOrigin)
         }
     }
 
@@ -409,38 +577,29 @@ final class WorkspaceRuntime: ObservableObject {
     /// Tells the backend this phone is the device Dan is using now. Commands addressed to the active device go to
     /// the one that reported last, so Voice calls this when it opens, or a browser tab could receive what Jarvis shows.
     func reportActive() {
-        let generation = sessionGeneration
-        Task {
-            guard generation == sessionGeneration else { return }
-            do {
-                try await registerCurrentSnapshot()
-                guard generation == sessionGeneration else { return }
-                connectionStatus = .connected
-            } catch {
-                guard generation == sessionGeneration else { return }
-                // Before the stream is ready there is nothing to report to; the ready event reports the snapshot itself.
-                if let workspaceError = error as? JarvisWorkspaceClientError, workspaceError == .noActiveConnection { return }
-                updateConnectionStatus(for: error)
-            }
-        }
+        guard let sessionId = activeSessionID else { return }
+        let origin = currentConnectionOrigin(sessionId: sessionId)
+        enqueueSnapshotPublish(
+            origin: origin,
+            force: true,
+            updateStatusOnSuccess: true,
+            updateStatusOnError: true,
+            ignoreNoActiveConnection: true
+        )
     }
 
     func userDismissedView() {
         guard presentedView != nil || voiceVisuals?.entries.isEmpty == false else { return }
         presentedView = nil
         voiceVisuals?.dismissAll()
-        let generation = sessionGeneration
-        Task {
-            guard generation == sessionGeneration else { return }
-            do {
-                try await registerCurrentSnapshot()
-                guard generation == sessionGeneration else { return }
-                connectionStatus = .connected
-            } catch {
-                guard generation == sessionGeneration else { return }
-                updateConnectionStatus(for: error)
-            }
-        }
+        guard let sessionId = activeSessionID else { return }
+        let origin = currentConnectionOrigin(sessionId: sessionId)
+        enqueueSnapshotPublish(
+            origin: origin,
+            force: true,
+            updateStatusOnSuccess: true,
+            updateStatusOnError: true
+        )
     }
 
     func beginVoiceVisuals() {
@@ -542,15 +701,14 @@ final class WorkspaceRuntime: ObservableObject {
             guard knownViews[action.windowId] != nil else { return false }
             dismiss(viewId: action.windowId)
         }
-        let generation = sessionGeneration
-        Task {
-            guard generation == sessionGeneration else { return }
-            do {
-                try await registerCurrentSnapshot()
-            } catch {
-                guard generation == sessionGeneration else { return }
-                updateConnectionStatus(for: error)
-            }
+        if let sessionId = activeSessionID {
+            let origin = currentConnectionOrigin(sessionId: sessionId)
+            enqueueSnapshotPublish(
+                origin: origin,
+                force: true,
+                updateStatusOnSuccess: false,
+                updateStatusOnError: true
+            )
         }
         return true
     }
@@ -564,7 +722,7 @@ final class WorkspaceRuntime: ObservableObject {
     private func startDeviceLookup(
         _ command: WorkspaceCommand,
         expiresAt: Int64,
-        sessionId: String?,
+        origin: WorkspaceConnectionOrigin,
         using client: JarvisWorkspaceClient
     ) {
         let nowMilliseconds = Int64(Date().timeIntervalSince1970 * 1_000)
@@ -573,7 +731,7 @@ final class WorkspaceRuntime: ObservableObject {
             expiresAtMilliseconds: expiresAt,
             nowMilliseconds: nowMilliseconds,
             isAppActive: UIApplication.shared.applicationState == .active,
-            sessionId: sessionId
+            sessionId: origin.sessionId
         ) {
         case .ignore:
             return
@@ -663,8 +821,10 @@ final class WorkspaceRuntime: ObservableObject {
                     )
                     if sent, !lookup.result.places.isEmpty, let deadline = JarvisAppleMapsStore.shared.expiration(for: id) {
                         // The conversation stores the lookup ID. The picture and ranked matches share the phone cache lifetime.
-                        Task {
+                        Task { [weak self] in
+                            guard let self, self.matches(origin) else { return }
                             if let bytes = try? await makeSharedMapPreview(lookup.result),
+                               self.matches(origin),
                                JarvisAppleMapsStore.shared.result(for: id) != nil {
                                 try? await client.publishMapCard(
                                     lookupId: id,
@@ -678,7 +838,7 @@ final class WorkspaceRuntime: ObservableObject {
                     }
                 } catch {
                     if !Task.isCancelled, let error = error as? JarvisWorkspaceClientError, error == .staleConnection {
-                        updateConnectionStatus(for: error, sessionId: commandSessionID)
+                        updateConnectionStatus(for: error, origin: origin)
                     }
                 }
             }
@@ -766,10 +926,9 @@ final class WorkspaceRuntime: ObservableObject {
         _ command: WorkspaceCommand,
         expiresAtMilliseconds: Int64,
         trustedBlobHost: String?,
-        sessionId: String?
+        origin: WorkspaceConnectionOrigin
     ) async {
         guard let workspaceClient else { return }
-        let generation = sessionGeneration
         guard Double(expiresAtMilliseconds) > Date().timeIntervalSince1970 * 1_000 else { return }
         let result = apply(command, trustedBlobHost: trustedBlobHost ?? self.trustedBlobHost)
         do {
@@ -777,24 +936,22 @@ final class WorkspaceRuntime: ObservableObject {
                 command: command,
                 expiresAtMilliseconds: expiresAtMilliseconds,
                 trustedBlobHost: trustedBlobHost ?? self.trustedBlobHost,
-                sessionId: sessionId,
+                sessionId: origin.sessionId,
                 using: workspaceClient
             ) { _, _ in result }
         } catch {
-            guard !Task.isCancelled, generation == sessionGeneration else { return }
-            updateConnectionStatus(for: error, sessionId: sessionId)
+            guard !Task.isCancelled, matches(origin) else { return }
+            updateConnectionStatus(for: error, origin: origin)
             return
         }
-        guard !Task.isCancelled, generation == sessionGeneration else { return }
+        guard !Task.isCancelled, matches(origin) else { return }
         if result == .applied {
-            do {
-                try await registerCurrentSnapshot(sessionId: sessionId)
-                guard !Task.isCancelled, generation == sessionGeneration else { return }
-                connectionStatus = .connected
-            } catch {
-                guard !Task.isCancelled, generation == sessionGeneration else { return }
-                updateConnectionStatus(for: error, sessionId: sessionId)
-            }
+            await awaitSerializedSnapshotPublish(
+                origin: origin,
+                force: true,
+                updateStatusOnSuccess: true,
+                updateStatusOnError: true
+            )
         }
     }
 
@@ -876,8 +1033,8 @@ final class WorkspaceRuntime: ObservableObject {
         }
     }
 
-    private func registerCurrentSnapshot(sessionId: String? = nil, isAppActive: Bool? = nil) async throws {
-        guard let workspaceClient else { return }
+    private func registerCurrentSnapshot(origin: WorkspaceConnectionOrigin, available: Bool) async throws {
+        guard let workspaceClient, matches(origin) else { return }
         let entries = voiceVisuals?.entries ?? [presentedView].compactMap { $0 }
         // Snapshots accept 32 windows. Include the selection and its neighbours in a long call.
         let selectedIndex = entries.firstIndex { $0.viewId == presentedView?.viewId } ?? 0
@@ -887,7 +1044,7 @@ final class WorkspaceRuntime: ObservableObject {
         }
         let device = phoneCommands.deviceCapabilities(
             label: "iPhone",
-            isAppActive: isAppActive ?? (UIApplication.shared.applicationState == .active)
+            isAppActive: available
         )
         try await workspaceClient.register(
             WorkspaceSnapshot(
@@ -895,8 +1052,11 @@ final class WorkspaceRuntime: ObservableObject {
                 contextPanelOpen: false,
                 device: device
             ),
-            sessionId: sessionId
+            sessionId: origin.sessionId
         )
+        if matches(origin) {
+            capabilityPublishState.recordPublished(available: available)
+        }
     }
 
     private func workspaceTitle(for view: GeneratedView) -> String {
@@ -919,12 +1079,10 @@ final class WorkspaceRuntime: ObservableObject {
         }
     }
 
-    private func updateConnectionStatus(for error: any Error, sessionId: String? = nil) {
+    private func updateConnectionStatus(for error: any Error, origin: WorkspaceConnectionOrigin) {
+        guard matches(origin) else { return }
         if let workspaceError = error as? JarvisWorkspaceClientError,
            workspaceError == .staleConnection || workspaceError == .noActiveConnection {
-            if let sessionId, let activeSessionID, sessionId != activeSessionID {
-                return
-            }
             connectionStatus = .stale
             return
         }

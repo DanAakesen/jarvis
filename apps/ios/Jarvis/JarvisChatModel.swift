@@ -119,6 +119,7 @@ struct PendingDispatchedSubmission {
     let sessionID: String?
     let text: String
     let attachments: [PendingChatAttachment]
+    let uploadedAttachmentIDs: [String]
     let visualFrame: PendingVisualFrame?
     let draftRevision: UUID?
     let priorServerMessageIDs: Set<String>
@@ -128,6 +129,7 @@ struct PendingDispatchedSubmission {
         sessionID: String?,
         text: String,
         attachments: [PendingChatAttachment],
+        uploadedAttachmentIDs: [String] = [],
         visualFrame: PendingVisualFrame?,
         draftRevision: UUID?,
         priorServerMessageIDs: Set<String>,
@@ -136,6 +138,7 @@ struct PendingDispatchedSubmission {
         self.sessionID = sessionID
         self.text = text
         self.attachments = attachments
+        self.uploadedAttachmentIDs = uploadedAttachmentIDs
         self.visualFrame = visualFrame
         self.draftRevision = draftRevision
         self.priorServerMessageIDs = priorServerMessageIDs
@@ -207,7 +210,7 @@ final class JarvisBackgroundTaskLease: @unchecked Sendable {
     }
 }
 
-private final class TurnRecoveryObserverToken: @unchecked Sendable {
+fileprivate final class TurnRecoveryObserverToken: @unchecked Sendable {
     private let remove: @Sendable () -> Void
 
     init(remove: @escaping @Sendable () -> Void) {
@@ -290,7 +293,7 @@ final class JarvisChatTurnRecoveryStore {
         ledger.isCurrent(epoch: epoch) && ledger.hasPreAckSubmission
     }
 
-    func observeStateChanges(_ handler: @escaping () -> Void) -> TurnRecoveryObserverToken {
+    fileprivate func observeStateChanges(_ handler: @escaping () -> Void) -> TurnRecoveryObserverToken {
         let id = UUID()
         stateObservers[id] = handler
         return TurnRecoveryObserverToken { [weak self] in
@@ -1154,7 +1157,8 @@ final class JarvisChatModel: ObservableObject {
     func dismissTurnNotice() {
         unconfirmedTurnID = nil
         turnNotice = nil
-        clearPendingSubmissionRecovery()
+        // Keep unresolved pending-submission recovery intact when the user dismisses an offline/unconfirmed banner
+        // so the next foreground or reconnect pass still reconciles the dispatched turn without losing state.
         if actionError == nil {
             failedTurn = nil
         }
@@ -1728,9 +1732,11 @@ final class JarvisChatModel: ObservableObject {
             return
         }
 
-        var priorServerMessageIDs = Set(messages.filter { $0.sessionID != "local" }.map(\.id))
+        var priorServerMessageIDs = Set(
+            messages.filter { $0.sessionID != "local" && (sessionID == nil || $0.sessionID == sessionID) }.map(\.id)
+        )
+        var attachmentIDs: [String] = []
         do {
-            var attachmentIDs: [String] = []
             if !attachments.isEmpty { statusLine = JarvisChatLocalization.string(.thinkingAttachments, language: appLanguage) }
             for attachment in attachments {
                 if let uploaded = uploadedAttachmentIDs[attachment.id] {
@@ -1760,12 +1766,13 @@ final class JarvisChatModel: ObservableObject {
                 )
             }
             let revision = await sharedDraft?.revision(for: submission)
-            priorServerMessageIDs = Set(messages.filter { $0.sessionID != "local" }.map(\.id))
+            priorServerMessageIDs = Set(messages.filter { $0.sessionID == sessionID && $0.sessionID != "local" }.map(\.id))
             inFlightUndispatchedSubmission = nil
             inFlightDispatchedSubmission = PendingDispatchedSubmission(
                 sessionID: sessionID,
                 text: text,
                 attachments: attachments,
+                uploadedAttachmentIDs: attachmentIDs,
                 visualFrame: visualFrame,
                 draftRevision: draftRevision,
                 priorServerMessageIDs: priorServerMessageIDs
@@ -1798,6 +1805,7 @@ final class JarvisChatModel: ObservableObject {
                 submissionRegistrationID: submissionRegistrationID,
                 retry: retry,
                 draftRevision: draftRevision,
+                uploadedAttachmentIDs: attachmentIDs,
                 priorServerMessageIDs: priorServerMessageIDs
             )
         }
@@ -1839,6 +1847,7 @@ final class JarvisChatModel: ObservableObject {
         submissionRegistrationID: UUID,
         retry: FailedTurn,
         draftRevision: UUID?,
+        uploadedAttachmentIDs: [String] = [],
         priorServerMessageIDs: Set<String> = []
     ) async {
         endSendHandoffBackgroundTask()
@@ -1879,6 +1888,7 @@ final class JarvisChatModel: ObservableObject {
                 sessionID: resolvedSessionID,
                 text: retry.text,
                 attachments: retry.attachments,
+                uploadedAttachmentIDs: uploadedAttachmentIDs,
                 visualFrame: retry.visualFrame,
                 draftRevision: draftRevision,
                 priorServerMessageIDs: priorServerMessageIDs
@@ -1898,6 +1908,7 @@ final class JarvisChatModel: ObservableObject {
                 sessionID: resolvedSessionID,
                 text: retry.text,
                 attachments: retry.attachments,
+                uploadedAttachmentIDs: uploadedAttachmentIDs,
                 visualFrame: retry.visualFrame,
                 draftRevision: draftRevision,
                 priorServerMessageIDs: priorServerMessageIDs
@@ -1966,9 +1977,10 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
-    /// Reconciles an ambiguous transport drop after `POST /turns` was dispatched by checking active turns and history
-    /// for the exact submission session via `ChatDispatchedSubmissionReconciler`. Never automatically reposts,
-    /// preserves recovery across offline/failed reads and unanswered owner rows, and never clobbers a newer draft.
+    /// Reconciles an ambiguous transport drop after `POST /turns` was dispatched by checking active turns and paged
+    /// session-scoped history for the exact submission session via `ChatDispatchedSubmissionReconciler`. Never
+    /// replaces the unified timeline with a session slice, never automatically reposts, preserves recovery across
+    /// offline/failed reads and unanswered owner rows, and never clobbers a newer draft.
     private func resolvePendingDispatchedSubmissionIfNeeded() async {
         guard !lifecycle.isObservationSuspended else { return }
         adoptSharedTurnRecovery()
@@ -1977,7 +1989,7 @@ final class JarvisChatModel: ObservableObject {
             PendingDispatchedSubmissionDescriptor(
                 sessionID: $0.sessionID,
                 text: $0.text,
-                attachmentCount: $0.attachments.count,
+                submittedAttachmentIDs: $0.uploadedAttachmentIDs,
                 priorMessageIDs: $0.priorServerMessageIDs
             )
         }
@@ -1989,23 +2001,33 @@ final class JarvisChatModel: ObservableObject {
             reattachActiveTurn: { targetSessionID in
                 await self.reattachActiveTurnIfNeeded(preferredSessionID: targetSessionID)
             },
-            fetchHistory: {
-                await self.refreshHistory(.afterTurn)
+            fetchSessionHistoryPage: { targetSessionID, before in
+                await self.fetchSessionHistoryPageForReconciliation(sessionID: targetSessionID, before: before)
             }
         )
         switch reconciliation {
         case .deferred:
             return
-        case .reattached, .confirmedComplete:
+        case .reattached:
             clearPendingSubmissionRecovery()
             failedTurn = nil
             dismissTurnNotice()
+        case .confirmedComplete:
+            clearPendingSubmissionRecovery()
+            failedTurn = nil
+            dismissTurnNotice()
+            if !lifecycle.isObservationSuspended {
+                _ = await refreshHistory(.afterTurn)
+            }
         case .pendingReply(let messageID):
             // Owner row is saved without a linked reply yet: keep recovery pending without offering resubmission.
             actionError = nil
             failedTurn = nil
             unconfirmedTurnID = messageID
             turnNotice = chatCopy(.turnUnconfirmed)
+            if !lifecycle.isObservationSuspended {
+                _ = await refreshHistory(.afterTurn)
+            }
         case .unknown:
             // Failed read or no positive correlation: keep recovery pending for the next activation without retry.
             actionError = nil
@@ -2028,6 +2050,15 @@ final class JarvisChatModel: ObservableObject {
             unconfirmedTurnID = nil
             turnNotice = chatCopy(.turnUnconfirmed)
             failedTurn = failed
+        }
+    }
+
+    private func fetchSessionHistoryPageForReconciliation(sessionID: String, before: String?) async -> ChatHistoryPage? {
+        guard let client, !lifecycle.isObservationSuspended else { return nil }
+        do {
+            return try await client.history(limit: 50, before: before, sessionId: sessionID)
+        } catch {
+            return nil
         }
     }
 

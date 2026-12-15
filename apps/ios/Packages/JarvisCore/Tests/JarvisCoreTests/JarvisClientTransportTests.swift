@@ -1293,6 +1293,110 @@ final class JarvisClientTransportTests: XCTestCase {
         await transport.finishStream(index: 1)
     }
 
+    func testWorkspaceClientSupersededStreamStopsReconnectLoopAndIsolatesConcurrentRegisterAndAck() async throws {
+        let s1 = "11111111-1111-1111-1111-111111111111"
+        let s2 = "22222222-2222-2222-2222-222222222222"
+        let transport = WorkspaceReconnectTransport(streamSessions: [s1, s2])
+        let sleepClock = GatedWorkspaceClock(now: Date(timeIntervalSince1970: 1_000))
+        let expiresAt: Int64 = 1_060_000
+        let client = JarvisWorkspaceClient(
+            client: try JarvisClient(
+                configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+                transport: transport,
+                tokenStore: FakeTokenStore(token: "session.fixture.token"),
+                accessTokenProvider: FakeAccessTokenProvider(token: "entra.fixture.token")
+            ),
+            clock: sleepClock
+        )
+
+        var stream1 = client.events().makeAsyncIterator()
+        guard case .workspaceReady(let ready1, _) = try await stream1.next() else {
+            return XCTFail("Expected workspaceReady on stream 1")
+        }
+        XCTAssertEqual(ready1, s1)
+        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session) = try await stream1.next() else {
+            return XCTFail("Expected command on stream 1")
+        }
+
+        // Drop stream 1 with a network error so it enters reconnect backoff sleep.
+        await transport.failStream(index: 0, error: HTTPTransportFailure.network)
+        guard case .connectionInterrupted = try await stream1.next() else {
+            return XCTFail("Expected initial connectionInterrupted before superseding stream 2 starts")
+        }
+        await sleepClock.waitUntilSleeping()
+
+        // Start stream 2 while stream 1 is sleeping in its reconnect loop.
+        var stream2 = client.events().makeAsyncIterator()
+        guard case .workspaceReady(let ready2, _) = try await stream2.next() else {
+            return XCTFail("Expected workspaceReady on stream 2")
+        }
+        XCTAssertEqual(ready2, s2)
+        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session) = try await stream2.next() else {
+            return XCTFail("Expected command on stream 2")
+        }
+
+        // Superseded stream 1 must terminate immediately without another connectionInterrupted or a 3rd /now/events open.
+        let trailingEvent = try await stream1.next()
+        XCTAssertNil(trailingEvent, "Superseded stream 1 must terminate cleanly without reconnecting or yielding connectionInterrupted")
+        let openedStreams = await transport.openedStreamCount()
+        XCTAssertEqual(openedStreams, 2, "Superseded stream 1 must not open another /now/events connection")
+
+        // Concurrent register + ack for S1 and S2: S1 rejects locally as stale without touching S2; S2 succeeds.
+        func attempt(_ work: @Sendable () async throws -> Void) async -> Result<Void, any Error> {
+            do {
+                try await work()
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }
+        async let staleRegister = attempt {
+            try await client.register(
+                WorkspaceSnapshot(windows: [], contextPanelOpen: false, device: WorkspaceDevice(kind: .phone, label: "iPhone")),
+                sessionId: s1
+            )
+        }
+        async let staleAck = attempt {
+            try await client.acknowledge(
+                commandId: cmd1.commandId,
+                expiresAtMilliseconds: expiresAt,
+                applied: false,
+                outcome: .refused,
+                reason: "Stale session refusal.",
+                sessionId: cmd1Session
+            )
+        }
+        async let liveRegister: Void = client.register(
+            WorkspaceSnapshot(windows: [], contextPanelOpen: false, device: WorkspaceDevice(kind: .phone, label: "iPhone")),
+            sessionId: s2
+        )
+        async let liveAck: Void = client.acknowledge(
+            commandId: cmd2.commandId,
+            expiresAtMilliseconds: expiresAt,
+            applied: true,
+            sessionId: cmd2Session
+        )
+
+        if case .failure(let error) = await staleRegister {
+            XCTAssertEqual(error as? JarvisWorkspaceClientError, .staleConnection)
+        } else {
+            XCTFail("Expected staleConnection for S1 register")
+        }
+        if case .failure(let error) = await staleAck {
+            XCTAssertEqual(error as? JarvisWorkspaceClientError, .staleConnection)
+        } else {
+            XCTFail("Expected staleConnection for S1 ack")
+        }
+        try await liveRegister
+        try await liveAck
+
+        let ackSessions = await transport.recordedAckSessionIDs()
+        let registerSessions = await transport.recordedRegisterSessionIDs()
+        XCTAssertEqual(ackSessions, [s2])
+        XCTAssertEqual(registerSessions, [s2])
+        await transport.finishStream(index: 1)
+    }
+
     private func makeClient(
         transport: FakeHTTPTransport,
         tokenStore: FakeTokenStore = FakeTokenStore(),
@@ -1427,12 +1531,37 @@ private struct FixedWorkspaceClock: WorkspaceClock {
     }
 }
 
+private actor GatedWorkspaceClock: WorkspaceClock {
+    private let fixedNow: Date
+    private var sleeping = false
+    private var sleepWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(now: Date) {
+        self.fixedNow = now
+    }
+
+    func now() async -> Date { fixedNow }
+
+    func sleep(for duration: Duration) async throws {
+        sleeping = true
+        sleepWaiters.forEach { $0.resume() }
+        sleepWaiters.removeAll()
+        try await Task.sleep(for: .seconds(60))
+    }
+
+    func waitUntilSleeping() async {
+        if sleeping { return }
+        await withCheckedContinuation { sleepWaiters.append($0) }
+    }
+}
+
 private actor WorkspaceReconnectTransport: HTTPTransport {
     private let streamSessions: [String]
     private let holdFirstAckFor409: Bool
     private var nextStreamIndex = 0
     private var continuations: [Int: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
     private var ackSessionIDs: [String] = []
+    private var registerSessionIDs: [String] = []
     private var didHoldFirstAck = false
     private var heldAckStarted = false
     private var heldAckStartWaiters: [CheckedContinuation<Void, Never>] = []
@@ -1444,6 +1573,14 @@ private actor WorkspaceReconnectTransport: HTTPTransport {
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if request.url.path.hasSuffix("/register") {
+            if let body = request.body,
+               let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let sessionId = object["sessionId"] as? String {
+                registerSessionIDs.append(sessionId)
+            }
+            return HTTPResponse(statusCode: 204, body: Data())
+        }
         if request.url.path.hasSuffix("/ack") {
             if let body = request.body,
                let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
@@ -1483,8 +1620,20 @@ private actor WorkspaceReconnectTransport: HTTPTransport {
         continuations.removeValue(forKey: index)?.finish()
     }
 
+    func failStream(index: Int, error: any Error) {
+        continuations.removeValue(forKey: index)?.finish(throwing: error)
+    }
+
+    func openedStreamCount() -> Int {
+        nextStreamIndex
+    }
+
     func recordedAckSessionIDs() -> [String] {
         ackSessionIDs
+    }
+
+    func recordedRegisterSessionIDs() -> [String] {
+        registerSessionIDs
     }
 
     func waitForHeldAck() async {

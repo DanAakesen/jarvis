@@ -523,18 +523,18 @@ public enum ChatActiveTurnReattachOutcome: Equatable, Sendable {
 public struct PendingDispatchedSubmissionDescriptor: Equatable, Sendable {
     public let sessionID: String?
     public let text: String
-    public let attachmentCount: Int
+    public let submittedAttachmentIDs: [String]
     public let priorMessageIDs: Set<String>
 
     public init(
         sessionID: String?,
         text: String,
-        attachmentCount: Int = 0,
+        submittedAttachmentIDs: [String] = [],
         priorMessageIDs: Set<String>
     ) {
         self.sessionID = sessionID
         self.text = text
-        self.attachmentCount = attachmentCount
+        self.submittedAttachmentIDs = submittedAttachmentIDs
         self.priorMessageIDs = priorMessageIDs
     }
 }
@@ -549,18 +549,20 @@ public enum ChatDispatchedSubmissionReconciliation: Equatable, Sendable {
 }
 
 /// Shared async reconciliation seam used by `JarvisChatModel` after an ambiguous post-dispatch transport drop.
-/// Checks active turns first for the exact submission session, then reconciles against unified history only when
-/// active-turn lookup definitively reports no active turn. Failed active-turn or history reads, missing positive
-/// correlation, and truncated pages all yield `.unknown` so pending recovery stays intact without auto-resubmission.
+/// Checks active turns first for the exact submission session, then pages session-scoped server history via
+/// `sessionId` + `before` cursor without replacing the unified timeline. Failed active-turn or history reads,
+/// missing positive correlation, or exhausting the page bound before reaching `priorMessageIDs` all yield `.unknown`
+/// so pending recovery stays intact without auto-resubmission.
 public enum ChatDispatchedSubmissionReconciler {
     @MainActor
     public static func reconcile(
         pending: PendingDispatchedSubmissionDescriptor?,
         fallbackSessionID: String?,
+        maxPages: Int = 10,
         isSending: @MainActor () -> Bool,
         isSuspended: @MainActor () -> Bool,
         reattachActiveTurn: @MainActor (_ targetSessionID: String?) async -> ChatActiveTurnReattachOutcome,
-        fetchHistory: @MainActor () async -> ChatHistoryPage?
+        fetchSessionHistoryPage: @MainActor (_ sessionID: String, _ before: String?) async -> ChatHistoryPage?
     ) async -> ChatDispatchedSubmissionReconciliation {
         guard !isSuspended() else { return .deferred }
         let targetSessionID = pending?.sessionID ?? fallbackSessionID
@@ -576,27 +578,47 @@ public enum ChatDispatchedSubmissionReconciler {
         case .noActiveTurn:
             if isSending() { return .reattached }
         }
-        guard let page = await fetchHistory() else {
+        guard let pending, let sessionID = targetSessionID, !sessionID.isEmpty else {
             return .unknown
         }
-        guard !Task.isCancelled, !isSuspended() else { return .deferred }
-        guard let pending else {
-            return .unknown
+
+        let pageLimit = max(1, maxPages)
+        var accumulatedIDs = Set<String>()
+        var accumulatedMessages: [ChatHistoryMessage] = []
+        var cursor: String?
+        var seenCursors = Set<String>()
+
+        for _ in 0..<pageLimit {
+            guard !Task.isCancelled, !isSuspended() else { return .deferred }
+            guard let page = await fetchSessionHistoryPage(sessionID, cursor) else {
+                return .unknown
+            }
+            guard !Task.isCancelled, !isSuspended() else { return .deferred }
+            for message in page.messages where accumulatedIDs.insert(message.id).inserted {
+                accumulatedMessages.append(message)
+            }
+            let combined = ChatHistoryPage(messages: accumulatedMessages, nextCursor: page.nextCursor)
+            switch combined.dispatchedSubmissionStatus(
+                sessionID: sessionID,
+                submittedText: pending.text,
+                submittedAttachmentIDs: pending.submittedAttachmentIDs,
+                priorMessageIDs: pending.priorMessageIDs
+            ) {
+            case .confirmedComplete(let messageID):
+                return .confirmedComplete(userMessageID: messageID)
+            case .acceptedWithoutReply(let messageID):
+                return .pendingReply(userMessageID: messageID)
+            case .absent:
+                return .absent
+            case .unknown:
+                guard let nextCursor = page.nextCursor,
+                      !nextCursor.isEmpty,
+                      seenCursors.insert(nextCursor).inserted else {
+                    return .unknown
+                }
+                cursor = nextCursor
+            }
         }
-        switch page.dispatchedSubmissionStatus(
-            sessionID: targetSessionID,
-            submittedText: pending.text,
-            submittedAttachmentCount: pending.attachmentCount,
-            priorMessageIDs: pending.priorMessageIDs
-        ) {
-        case .confirmedComplete(let messageID):
-            return .confirmedComplete(userMessageID: messageID)
-        case .acceptedWithoutReply(let messageID):
-            return .pendingReply(userMessageID: messageID)
-        case .unknown:
-            return .unknown
-        case .absent:
-            return .absent
-        }
+        return .unknown
     }
 }

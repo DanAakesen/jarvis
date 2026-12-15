@@ -501,45 +501,68 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         hungAckGate.open()
     }
 
-    func testPhoneCommandCoordinatorCapabilitiesTrackBackgroundLockAndActiveState() {
+    func testPhoneCommandCoordinatorCapabilitiesTrackBackgroundLockAndActiveState() throws {
         var coordinator = WorkspacePhoneCommandCoordinator()
         let now: Int64 = 1_700_000_000_000
         let expires = now + 20_000
 
-        // Active, unlocked foreground advertises full phone lookup capabilities.
+        func encodedKeys(_ device: WorkspaceDevice) throws -> [String: Any] {
+            let data = try JSONEncoder().encode(device)
+            return try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        // Active, unlocked foreground advertises full phone lookup capabilities as true.
         let activeCaps = coordinator.deviceCapabilities(isAppActive: true)
         XCTAssertEqual(activeCaps.kind, .phone)
         XCTAssertEqual(activeCaps.appleMaps, true)
         XCTAssertEqual(activeCaps.appleMapsNearby, true)
         XCTAssertEqual(activeCaps.appleMapsNearest, true)
         XCTAssertEqual(activeCaps.preciseLocation, true)
+        let activeJSON = try encodedKeys(activeCaps)
+        XCTAssertEqual(activeJSON["kind"] as? String, "phone")
+        XCTAssertEqual(activeJSON["appleMaps"] as? Bool, true)
+        XCTAssertEqual(activeJSON["appleMapsNearby"] as? Bool, true)
+        XCTAssertEqual(activeJSON["appleMapsNearest"] as? Bool, true)
+        XCTAssertEqual(activeJSON["preciseLocation"] as? Bool, true)
 
-        // Inactive app (e.g. cover/transition) disables lookup flags and refuses immediately without prompting.
+        // Inactive app (e.g. cover/transition/Face ID sheet) omits all four lookup flags (nil) while keeping kind == .phone.
         let inactiveCaps = coordinator.deviceCapabilities(isAppActive: false)
         XCTAssertEqual(inactiveCaps.kind, .phone)
-        XCTAssertEqual(inactiveCaps.appleMaps, false)
-        XCTAssertEqual(inactiveCaps.appleMapsNearby, false)
-        XCTAssertEqual(inactiveCaps.appleMapsNearest, false)
-        XCTAssertEqual(inactiveCaps.preciseLocation, false)
+        XCTAssertNil(inactiveCaps.appleMaps)
+        XCTAssertNil(inactiveCaps.appleMapsNearby)
+        XCTAssertNil(inactiveCaps.appleMapsNearest)
+        XCTAssertNil(inactiveCaps.preciseLocation)
+        let inactiveJSON = try encodedKeys(inactiveCaps)
+        XCTAssertEqual(inactiveJSON["kind"] as? String, "phone")
+        XCTAssertNil(inactiveJSON["appleMaps"])
+        XCTAssertNil(inactiveJSON["appleMapsNearby"])
+        XCTAssertNil(inactiveJSON["appleMapsNearest"])
+        XCTAssertNil(inactiveJSON["preciseLocation"])
 
-        // Background Voice/CarPlay keeps kind == .phone but advertises all four phone lookup flags as false.
+        // Background Voice/CarPlay keeps kind == .phone and omits all four phone lookup flags (never sends false).
         _ = coordinator.suspendForBackground(nowMilliseconds: now)
         let backgroundCaps = coordinator.deviceCapabilities(isAppActive: true)
         XCTAssertEqual(backgroundCaps.kind, .phone)
-        XCTAssertEqual(backgroundCaps.appleMaps, false)
-        XCTAssertEqual(backgroundCaps.appleMapsNearby, false)
-        XCTAssertEqual(backgroundCaps.appleMapsNearest, false)
-        XCTAssertEqual(backgroundCaps.preciseLocation, false)
+        XCTAssertNil(backgroundCaps.appleMaps)
+        XCTAssertNil(backgroundCaps.appleMapsNearby)
+        XCTAssertNil(backgroundCaps.appleMapsNearest)
+        XCTAssertNil(backgroundCaps.preciseLocation)
+        let backgroundJSON = try encodedKeys(backgroundCaps)
+        XCTAssertEqual(backgroundJSON["kind"] as? String, "phone")
+        XCTAssertNil(backgroundJSON["appleMaps"])
+        XCTAssertNil(backgroundJSON["appleMapsNearby"])
+        XCTAssertNil(backgroundJSON["appleMapsNearest"])
+        XCTAssertNil(backgroundJSON["preciseLocation"])
 
-        // Locking while backgrounded keeps capabilities false; resuming while still locked keeps them false.
+        // Locking while backgrounded keeps capabilities omitted; resuming while still locked keeps them omitted.
         _ = coordinator.setLocked(true, nowMilliseconds: now + 100)
         coordinator.resumeFromBackground()
         let lockedForegroundCaps = coordinator.deviceCapabilities(isAppActive: true)
         XCTAssertEqual(lockedForegroundCaps.kind, .phone)
-        XCTAssertEqual(lockedForegroundCaps.appleMaps, false)
-        XCTAssertEqual(lockedForegroundCaps.appleMapsNearby, false)
-        XCTAssertEqual(lockedForegroundCaps.appleMapsNearest, false)
-        XCTAssertEqual(lockedForegroundCaps.preciseLocation, false)
+        XCTAssertNil(lockedForegroundCaps.appleMaps)
+        XCTAssertNil(lockedForegroundCaps.appleMapsNearby)
+        XCTAssertNil(lockedForegroundCaps.appleMapsNearest)
+        XCTAssertNil(lockedForegroundCaps.preciseLocation)
 
         // Phone lookups arriving while locked are refused immediately (never starting CoreLocation/MapKit).
         let lockedCmd = WorkspaceCommand(commandId: "loc-locked", operation: "current-location", fields: ["target": .string("phone")])
@@ -568,6 +591,242 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         XCTAssertTrue(coordinator.hasInFlightAcknowledgements)
         coordinator.finishAcknowledgement(commandId: "map-lock-drain")
         XCTAssertFalse(coordinator.hasInFlightAcknowledgements)
+    }
+
+    @MainActor
+    func testBackgroundSuspensionCurrentCycleStillProtectsEarlierOutstandingAcks() async {
+        let ack1Gate = AsyncGate()
+        let ack2Gate = AsyncGate()
+        let lease1Done = AsyncGate()
+        let lease2Done = AsyncGate()
+        let coordinator = WorkspaceBackgroundSuspensionCoordinator(
+            drainTimeout: .seconds(5),
+            sleep: { _ in try await Task.sleep(for: .seconds(60)) }
+        )
+        let state = SuspensionTestRecorder()
+        state.isBackgrounded = true
+
+        _ = coordinator.trackAcknowledgement {
+            await ack1Gate.wait()
+            state.ack1Completed = true
+        }
+        _ = coordinator.beginSuspension(
+            endLease: {
+                Task { @MainActor in
+                    state.lease1Ended += 1
+                    lease1Done.open()
+                }
+            },
+            shouldCloseStream: { state.isBackgrounded },
+            closeStream: { state.streamCloses += 1 }
+        )
+        await Task.yield()
+
+        // Supersede C1 with foreground -> C2 while ack1 is still in flight.
+        state.isBackgrounded = false
+        coordinator.markForegroundResumed()
+        state.isBackgrounded = true
+        _ = coordinator.trackAcknowledgement {
+            await ack2Gate.wait()
+        }
+        _ = coordinator.beginSuspension(
+            endLease: {
+                Task { @MainActor in
+                    state.lease2Ended += 1
+                    lease2Done.open()
+                }
+            },
+            shouldCloseStream: { state.isBackgrounded },
+            closeStream: { state.streamCloses += 1 }
+        )
+        await Task.yield()
+
+        // Finishing C2's own ack first must NOT close the stream while earlier ack1 is still in flight.
+        ack2Gate.open()
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(state.streamCloses, 0)
+        XCTAssertEqual(state.lease1Ended, 0)
+        XCTAssertEqual(state.lease2Ended, 0)
+
+        // Finishing ack1 lets C1 end L1 and C2 close the stream once and end L2.
+        ack1Gate.open()
+        await lease1Done.wait()
+        await lease2Done.wait()
+        XCTAssertTrue(state.ack1Completed)
+        XCTAssertEqual(state.lease1Ended, 1)
+        XCTAssertEqual(state.lease2Ended, 1)
+        XCTAssertEqual(state.streamCloses, 1)
+    }
+
+    @MainActor
+    func testBackgroundSuspensionCancelsDrainTimerAndExtraWorkOnExpiryAndCancelAll() async {
+        let ack1Gate = AsyncGate()
+        let ack1CancelledGate = AsyncGate()
+        let extraWorkCancelled = AsyncGate()
+        let timerCancelled = AsyncGate()
+        let extraWork2Cancelled = AsyncGate()
+        let lease1Done = AsyncGate()
+        let lease2Done = AsyncGate()
+        let state = SuspensionTestRecorder()
+        let coordinator = WorkspaceBackgroundSuspensionCoordinator(
+            drainTimeout: .seconds(5),
+            sleep: { _ in
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch is CancellationError {
+                    timerCancelled.open()
+                    throw CancellationError()
+                }
+            }
+        )
+
+        _ = coordinator.trackAcknowledgement {
+            do {
+                try await Task.sleep(for: .seconds(60))
+            } catch is CancellationError {
+                state.ack1Cancelled = true
+                ack1CancelledGate.open()
+            }
+            await ack1Gate.wait()
+        }
+        let token1 = coordinator.beginSuspension(
+            endLease: {
+                Task { @MainActor in
+                    state.lease1Ended += 1
+                    lease1Done.open()
+                }
+            },
+            extraWork: {
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch is CancellationError {
+                    extraWorkCancelled.open()
+                }
+            },
+            shouldCloseStream: { true },
+            closeStream: { state.streamCloses += 1 }
+        )
+        await Task.yield()
+
+        // Expiring token1 cancels its timer and extraWork, ends its lease once, and closes the current stream
+        // without cancelling the tracked acknowledgement owned by the runtime.
+        coordinator.handleLeaseExpired(
+            token: token1,
+            shouldCloseStream: { true },
+            closeStream: { state.streamCloses += 1 }
+        )
+        await lease1Done.wait()
+        await extraWorkCancelled.wait()
+        await timerCancelled.wait()
+        XCTAssertEqual(state.lease1Ended, 1)
+        XCTAssertEqual(state.streamCloses, 1)
+        XCTAssertFalse(state.ack1Cancelled)
+
+        // Starting a second cycle and calling cancelAll cancels acks, extraWork, and ends L2 exactly once.
+        _ = coordinator.beginSuspension(
+            endLease: {
+                Task { @MainActor in
+                    state.lease2Ended += 1
+                    lease2Done.open()
+                }
+            },
+            extraWork: {
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch is CancellationError {
+                    extraWork2Cancelled.open()
+                }
+            },
+            shouldCloseStream: { true },
+            closeStream: { state.streamCloses += 1 }
+        )
+        await Task.yield()
+
+        coordinator.cancelAll()
+        ack1Gate.open()
+        await ack1CancelledGate.wait()
+        await lease2Done.wait()
+        await extraWork2Cancelled.wait()
+        XCTAssertTrue(state.ack1Cancelled)
+        XCTAssertEqual(state.lease1Ended, 1)
+        XCTAssertEqual(state.lease2Ended, 1)
+        XCTAssertEqual(state.streamCloses, 1)
+        XCTAssertFalse(coordinator.hasInFlightAcknowledgements)
+    }
+
+    func testWorkspaceConnectionOriginRejectsStaleGenerationsAndSessions() {
+        let originS1 = WorkspaceConnectionOrigin(sessionGeneration: 1, streamGeneration: 1, sessionId: "s1")
+        XCTAssertTrue(originS1.matches(sessionGeneration: 1, streamGeneration: 1, sessionID: "s1"))
+        // Newer session ID, newer stream generation, or reset session generation all reject late S1 completions/errors.
+        XCTAssertFalse(originS1.matches(sessionGeneration: 1, streamGeneration: 1, sessionID: "s2"))
+        XCTAssertFalse(originS1.matches(sessionGeneration: 1, streamGeneration: 2, sessionID: "s1"))
+        XCTAssertFalse(originS1.matches(sessionGeneration: 2, streamGeneration: 1, sessionID: "s1"))
+        XCTAssertFalse(originS1.matches(sessionGeneration: 1, streamGeneration: 1, sessionID: nil))
+
+        // Stream-level origin (before workspace-ready assigns a sessionId) matches while same stream is active.
+        let preReadyOrigin = WorkspaceConnectionOrigin(sessionGeneration: 1, streamGeneration: 2, sessionId: nil)
+        XCTAssertTrue(preReadyOrigin.matches(sessionGeneration: 1, streamGeneration: 2, sessionID: nil))
+        XCTAssertTrue(preReadyOrigin.matches(sessionGeneration: 1, streamGeneration: 2, sessionID: "s2"))
+        XCTAssertFalse(preReadyOrigin.matches(sessionGeneration: 1, streamGeneration: 3, sessionID: "s2"))
+    }
+
+    func testInactiveWithoutLockAndFaceIDUnlockCapabilityPublishState() {
+        var coordinator = WorkspacePhoneCommandCoordinator()
+        let now: Int64 = 1_700_000_000_000
+        let expires = now + 20_000
+
+        // Active lookup in foreground.
+        let cmd = WorkspaceCommand(commandId: "loc-inactive", operation: "current-location", fields: ["target": .string("phone")])
+        let expected = PendingPhoneCommand(commandId: "loc-inactive", kind: .currentLocation, expiresAtMilliseconds: expires)
+        XCTAssertEqual(
+            coordinator.begin(command: cmd, expiresAtMilliseconds: expires, nowMilliseconds: now, isAppActive: true),
+            .startLookup(expected)
+        )
+
+        // Transitioning to .inactive without locking drains the lookup and omits capability flags.
+        XCTAssertEqual(coordinator.setAppActive(false, nowMilliseconds: now + 50), [expected])
+        XCTAssertFalse(coordinator.isLocked)
+        XCTAssertFalse(coordinator.isAppActive)
+        let inactiveCaps = coordinator.deviceCapabilities()
+        XCTAssertEqual(inactiveCaps.kind, .phone)
+        XCTAssertNil(inactiveCaps.appleMaps)
+        XCTAssertNil(inactiveCaps.preciseLocation)
+        coordinator.finishAcknowledgement(commandId: "loc-inactive")
+
+        // Returning active restores capabilities.
+        XCTAssertTrue(coordinator.setAppActive(true, nowMilliseconds: now + 100).isEmpty)
+        XCTAssertEqual(coordinator.deviceCapabilities().preciseLocation, true)
+
+        // Capability publish state handles Face ID unlock race while suppressing duplicate writes/suspensions.
+        var publishState = WorkspaceCapabilityPublishState()
+        XCTAssertTrue(publishState.shouldPublish(available: true))
+        publishState.recordQueued(available: true)
+        XCTAssertFalse(publishState.shouldPublish(available: true))
+        publishState.recordPublished(available: true)
+        XCTAssertFalse(publishState.shouldPublish(available: true))
+
+        // Background or inactive queues unavailable (false). A redundant setLocked(true) sees inFlight == false -> skip.
+        XCTAssertTrue(publishState.shouldPublish(available: false))
+        publishState.recordQueued(available: false)
+        XCTAssertFalse(publishState.shouldPublish(available: false))
+
+        // Rapid Face ID unlock / didBecomeActive while false publish is still in flight MUST queue true!
+        XCTAssertTrue(publishState.shouldPublish(available: true))
+        publishState.recordQueued(available: true)
+        // Even if the earlier false publish finishes and calls recordPublished(false), inFlight stays true!
+        publishState.recordPublished(available: false)
+        XCTAssertEqual(publishState.inFlightLookupsAvailable, true)
+        // If the true publish fails transiently, recordFailedOrSkipped clears inFlight so next signal retries.
+        publishState.recordFailedOrSkipped(available: true)
+        XCTAssertTrue(publishState.shouldPublish(available: true))
+        publishState.recordQueued(available: true)
+        publishState.recordPublished(available: true)
+        XCTAssertFalse(publishState.shouldPublish(available: true))
+
+        // New stream/session resets state cleanly.
+        publishState.reset()
+        XCTAssertTrue(publishState.shouldPublish(available: true))
     }
 }
 

@@ -538,7 +538,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             completePage.dispatchedSubmissionStatus(
                 sessionID: "12",
                 submittedText: "   ",
-                submittedAttachmentCount: 0,
+                submittedAttachmentIDs: [],
                 priorMessageIDs: priorIDs
             ),
             .unknown
@@ -600,7 +600,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         let pending = PendingDispatchedSubmissionDescriptor(
             sessionID: "12",
             text: submitted,
-            attachmentCount: 0,
+            submittedAttachmentIDs: [],
             priorMessageIDs: ["10", "11"]
         )
         var ledger = ChatTurnRecoveryLedger<PendingDispatchedSubmissionDescriptor>(initialEpoch: 1)
@@ -618,7 +618,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
                 recordedSessionLookups.append(session)
                 return .lookupFailed
             },
-            fetchHistory: {
+            fetchSessionHistoryPage: { _, _ in
                 historyReads += 1
                 return nil
             }
@@ -635,7 +635,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             isSending: { false },
             isSuspended: { false },
             reattachActiveTurn: { _ in .noActiveTurn },
-            fetchHistory: {
+            fetchSessionHistoryPage: { _, _ in
                 historyReads += 1
                 return nil
             }
@@ -663,7 +663,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             isSending: { false },
             isSuspended: { false },
             reattachActiveTurn: { _ in .noActiveTurn },
-            fetchHistory: { ownerOnlyWithNoisePage }
+            fetchSessionHistoryPage: { _, _ in ownerOnlyWithNoisePage }
         )
         XCTAssertEqual(pendingOwnerResult, .pendingReply(userMessageID: "42"))
         XCTAssertFalse(
@@ -685,7 +685,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             isSending: { false },
             isSuspended: { false },
             reattachActiveTurn: { _ in .noActiveTurn },
-            fetchHistory: { confirmedPage }
+            fetchSessionHistoryPage: { _, _ in confirmedPage }
         )
         XCTAssertEqual(confirmedResult, .confirmedComplete(userMessageID: "42"))
         XCTAssertTrue(ledger.clearPendingSubmission(epoch: 1))
@@ -726,7 +726,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         let pending = PendingDispatchedSubmissionDescriptor(
             sessionID: "12",
             text: submitted,
-            attachmentCount: 0,
+            submittedAttachmentIDs: [],
             priorMessageIDs: ["10"]
         )
         // Only Voice, different-session, and unrelated same-session rows exist after prior watermark "10".
@@ -755,13 +755,175 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
                 )
                 return selected == nil ? .noActiveTurn : .attached
             },
-            fetchHistory: { absentPage }
+            fetchSessionHistoryPage: { _, _ in absentPage }
         )
 
         XCTAssertEqual(result, .absent)
         // Untouched draft retains the unsent text without any automatic resubmission.
         XCTAssertTrue(draft.restore(submitted, revision: consumedRevision))
         XCTAssertEqual(draft.text, submitted)
+    }
+
+    @MainActor
+    func testDispatchedSubmissionRequiresExactAttachmentIDsAndPagesSessionHistoryPastFiftyRows() async throws {
+        func makeAttachment(_ id: String) -> [String: Any] {
+            [
+                "id": id,
+                "name": "\(id).jpg",
+                "contentType": "image/jpeg",
+                "sizeBytes": 128,
+            ]
+        }
+        func makePage(_ rows: [[String: Any]], nextCursor: String? = nil) throws -> ChatHistoryPage {
+            var payload: [String: Any] = ["messages": rows]
+            if let nextCursor { payload["nextCursor"] = nextCursor }
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return try JSONDecoder().decode(ChatHistoryPage.self, from: data)
+        }
+        func makeRow(
+            _ id: String,
+            sessionID: String,
+            role: String,
+            text: String,
+            replyToTurnID: String? = nil,
+            attachmentIDs: [String] = []
+        ) -> [String: Any] {
+            var item: [String: Any] = [
+                "id": id,
+                "sessionId": sessionID,
+                "channel": "chat",
+                "language": "en",
+                "role": role,
+                "text": text,
+                "at": "2026-11-22T12:00:00Z",
+                "interrupted": false,
+                "toolCalls": [],
+                "attachments": attachmentIDs.map(makeAttachment),
+            ]
+            item["replyToTurnId"] = replyToTurnID
+            return item
+        }
+
+        // 1. Same text + same attachment count (1) with a DIFFERENT attachment ID must NOT match.
+        let unrelatedAttachmentPage = try makePage([
+            makeRow("10", sessionID: "12", role: "dan", text: "Earlier"),
+            makeRow("42", sessionID: "12", role: "dan", text: "Analyze this", attachmentIDs: ["att-other"]),
+            makeRow("43", sessionID: "12", role: "jarvis", text: "Analyzed other", replyToTurnID: "42"),
+        ])
+        XCTAssertEqual(
+            unrelatedAttachmentPage.dispatchedSubmissionStatus(
+                sessionID: "12",
+                submittedText: "Analyze this",
+                submittedAttachmentIDs: ["att-mine"],
+                priorMessageIDs: ["10"]
+            ),
+            .absent,
+            "Unrelated attachment ID with identical count must never satisfy exact attachment reconciliation"
+        )
+        // Zero-attachment submission must NOT match a server row carrying an attachment.
+        XCTAssertEqual(
+            unrelatedAttachmentPage.dispatchedSubmissionStatus(
+                sessionID: "12",
+                submittedText: "Analyze this",
+                submittedAttachmentIDs: [],
+                priorMessageIDs: ["10"]
+            ),
+            .absent,
+            "Zero-attachment submission must require zero server attachments"
+        )
+        // Exact attachment ID match (including attachment-only turn with empty text) confirms completion.
+        let exactAttachmentPage = try makePage([
+            makeRow("10", sessionID: "12", role: "dan", text: "Earlier"),
+            makeRow("44", sessionID: "12", role: "dan", text: "", attachmentIDs: ["att-mine"]),
+            makeRow("45", sessionID: "12", role: "jarvis", text: "Looks good", replyToTurnID: "44"),
+        ])
+        XCTAssertEqual(
+            exactAttachmentPage.dispatchedSubmissionStatus(
+                sessionID: "12",
+                submittedText: "",
+                submittedAttachmentIDs: ["att-mine"],
+                priorMessageIDs: ["10"]
+            ),
+            .confirmedComplete(userMessageID: "44")
+        )
+
+        // 2. Session-scoped paging past >50 rows links a reply on page 1 to the owner row on page 2.
+        var page1Rows: [[String: Any]] = (101...150).map { index in
+            makeRow("\(index)", sessionID: "12", role: "jarvis", text: "Noise \(index)", replyToTurnID: nil)
+        }
+        page1Rows.append(makeRow("151", sessionID: "12", role: "jarvis", text: "Cross-page reply", replyToTurnID: "42"))
+        let page1 = try makePage(page1Rows, nextCursor: "cursor-page-2")
+        let page2 = try makePage([
+            makeRow("10", sessionID: "12", role: "dan", text: "Prior watermark"),
+            makeRow("42", sessionID: "12", role: "dan", text: "Analyze this", attachmentIDs: ["att-mine"]),
+        ], nextCursor: nil)
+
+        var requestedCursors: [String?] = []
+        var requestedSessions: [String] = []
+        let pending = PendingDispatchedSubmissionDescriptor(
+            sessionID: "12",
+            text: "Analyze this",
+            submittedAttachmentIDs: ["att-mine"],
+            priorMessageIDs: ["10"]
+        )
+        let pagedComplete = await ChatDispatchedSubmissionReconciler.reconcile(
+            pending: pending,
+            fallbackSessionID: "12",
+            isSending: { false },
+            isSuspended: { false },
+            reattachActiveTurn: { _ in .noActiveTurn },
+            fetchSessionHistoryPage: { sessionID, before in
+                requestedSessions.append(sessionID)
+                requestedCursors.append(before)
+                return before == nil ? page1 : page2
+            }
+        )
+        XCTAssertEqual(requestedSessions, ["12", "12"])
+        XCTAssertEqual(requestedCursors, [nil, "cursor-page-2"])
+        XCTAssertEqual(pagedComplete, .confirmedComplete(userMessageID: "42"))
+
+        // 3. Paging past >50 unrelated rows down to prior watermark "10" proves genuine absence,
+        // while exhausted paging without reaching prior watermark returns .unknown and keeps recovery intact.
+        let absentPage1 = try makePage(
+            (201...255).map { makeRow("\($0)", sessionID: "12", role: "jarvis", text: "Other \($0)") },
+            nextCursor: "cursor-older"
+        )
+        let absentPage2 = try makePage([
+            makeRow("10", sessionID: "12", role: "dan", text: "Prior watermark"),
+        ], nextCursor: nil)
+        let pagedAbsent = await ChatDispatchedSubmissionReconciler.reconcile(
+            pending: pending,
+            fallbackSessionID: "12",
+            isSending: { false },
+            isSuspended: { false },
+            reattachActiveTurn: { _ in .noActiveTurn },
+            fetchSessionHistoryPage: { _, before in before == nil ? absentPage1 : absentPage2 }
+        )
+        XCTAssertEqual(pagedAbsent, .absent)
+
+        // Exhausting maxPages without reaching prior watermark stays .unknown so dismissing an offline banner
+        // never clears unresolved recovery before reconnect.
+        var ledger = ChatTurnRecoveryLedger<PendingDispatchedSubmissionDescriptor>(initialEpoch: 1)
+        XCTAssertTrue(ledger.markPendingSubmission(sessionID: "12", payload: pending, epoch: 1))
+        var pageFetchCount = 0
+        let exhaustedResult = await ChatDispatchedSubmissionReconciler.reconcile(
+            pending: ledger.pendingSubmission,
+            fallbackSessionID: ledger.pendingSubmissionSessionID,
+            isSending: { false },
+            isSuspended: { false },
+            maxPages: 2,
+            reattachActiveTurn: { _ in .noActiveTurn },
+            fetchSessionHistoryPage: { _, _ in
+                pageFetchCount += 1
+                return try? makePage(
+                    [makeRow("\(300 + pageFetchCount)", sessionID: "12", role: "jarvis", text: "Busy session")],
+                    nextCursor: "next-\(pageFetchCount)"
+                )
+            }
+        )
+        XCTAssertEqual(pageFetchCount, 2)
+        XCTAssertEqual(exhaustedResult, .unknown)
+        XCTAssertTrue(ledger.hasPendingSubmissionRecovery)
     }
 
     func testPreDispatchLeaseExpiryCancellationPreservesRetryWithoutDowngradingDispatchedRecovery() {

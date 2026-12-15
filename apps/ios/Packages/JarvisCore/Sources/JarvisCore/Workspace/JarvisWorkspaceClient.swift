@@ -27,7 +27,7 @@ public final class JarvisWorkspaceClient: Sendable {
                 var attempt = 0
                 do {
                     while !Task.isCancelled {
-                        await connection.beginStream(order: streamOrder)
+                        guard await connection.beginStream(order: streamOrder) else { break }
                         do {
                             let response = try await client.performChatStream(
                                 method: .get,
@@ -37,24 +37,36 @@ public final class JarvisWorkspaceClient: Sendable {
                             try await consume(response, streamOrder: streamOrder, continuation: continuation)
                         } catch {
                             await connection.clear(forStreamOrder: streamOrder)
+                            guard await connection.isCurrentStream(order: streamOrder) else { break }
                             guard Self.shouldReconnect(after: error) else { throw error }
                             continuation.yield(.connectionInterrupted)
                         }
 
-                        guard !Task.isCancelled else { break }
+                        guard !Task.isCancelled, await connection.isCurrentStream(order: streamOrder) else { break }
                         attempt += 1
-                        try await clock.sleep(for: policy.delay(afterAttempt: attempt))
+                        do {
+                            try await clock.sleep(for: policy.delay(afterAttempt: attempt))
+                        } catch {
+                            guard await connection.isCurrentStream(order: streamOrder) else { break }
+                            throw error
+                        }
+                        guard !Task.isCancelled, await connection.isCurrentStream(order: streamOrder) else { break }
                     }
-                    await connection.clear(forStreamOrder: streamOrder)
+                    await connection.finishStream(order: streamOrder)
                     continuation.finish()
                 } catch {
-                    await connection.clear(forStreamOrder: streamOrder)
+                    await connection.finishStream(order: streamOrder)
                     continuation.finish(throwing: error)
+                }
+            }
+            Task {
+                await self.connection.registerCanceller(forStreamOrder: streamOrder) {
+                    task.cancel()
                 }
             }
             continuation.onTermination = { _ in
                 task.cancel()
-                Task { await self.connection.clear(forStreamOrder: streamOrder) }
+                Task { await self.connection.finishStream(order: streamOrder) }
             }
         }
     }
@@ -244,7 +256,9 @@ public final class JarvisWorkspaceClient: Sendable {
         var streamTrustedBlobHost: String?
         for try await bytes in response.body {
             try Task.checkCancellation()
+            guard await connection.isCurrentStream(order: streamOrder) else { return }
             for event in parser.append(bytes) {
+                guard await connection.isCurrentStream(order: streamOrder) else { return }
                 try await emit(
                     event,
                     streamOrder: streamOrder,
@@ -255,6 +269,7 @@ public final class JarvisWorkspaceClient: Sendable {
             }
         }
         for event in parser.finish() {
+            guard await connection.isCurrentStream(order: streamOrder) else { return }
             try await emit(
                 event,
                 streamOrder: streamOrder,
@@ -305,11 +320,13 @@ public final class JarvisWorkspaceClient: Sendable {
             }
             streamSessionID = ready.sessionId
             streamTrustedBlobHost = ready.trustedBlobHost
-            await connection.setSessionID(
+            guard await connection.setSessionID(
                 ready.sessionId,
                 trustedBlobHost: ready.trustedBlobHost,
                 forStreamOrder: streamOrder
-            )
+            ) else {
+                return
+            }
             decoded = .workspaceReady(sessionId: ready.sessionId, trustedBlobHost: ready.trustedBlobHost)
         case "workspace-command":
             guard let command = try? JSONDecoder().decode(WorkspaceCommandEvent.self, from: Data(event.data.utf8)),
@@ -398,6 +415,7 @@ private final class WorkspaceStreamOrderCounter: @unchecked Sendable {
 
 private actor WorkspaceConnectionState {
     private var activeStreamOrder: UInt64 = 0
+    private var cancellers: [UInt64: @Sendable () -> Void] = [:]
     private var sessionId: String?
     private var trustedBlobHost: String?
 
@@ -408,20 +426,50 @@ private actor WorkspaceConnectionState {
         sessionId == value
     }
 
-    func beginStream(order: UInt64) {
-        guard order >= activeStreamOrder else { return }
-        activeStreamOrder = order
+    func isCurrentStream(order: UInt64) -> Bool {
+        order == activeStreamOrder
+    }
+
+    func beginStream(order: UInt64) -> Bool {
+        guard order >= activeStreamOrder else { return false }
+        if order > activeStreamOrder {
+            activeStreamOrder = order
+            let superseded = cancellers.filter { $0.key < order }
+            for key in superseded.keys {
+                cancellers.removeValue(forKey: key)
+            }
+            for cancel in superseded.values {
+                cancel()
+            }
+        }
+        sessionId = nil
+        trustedBlobHost = nil
+        return true
+    }
+
+    func registerCanceller(forStreamOrder order: UInt64, cancel: @escaping @Sendable () -> Void) {
+        if order < activeStreamOrder {
+            cancel()
+            return
+        }
+        cancellers[order] = cancel
+    }
+
+    func setSessionID(_ value: String, trustedBlobHost: String?, forStreamOrder order: UInt64) -> Bool {
+        guard order == activeStreamOrder else { return false }
+        sessionId = value
+        self.trustedBlobHost = trustedBlobHost
+        return true
+    }
+
+    func clear(forStreamOrder order: UInt64) {
+        guard order == activeStreamOrder else { return }
         sessionId = nil
         trustedBlobHost = nil
     }
 
-    func setSessionID(_ value: String, trustedBlobHost: String?, forStreamOrder order: UInt64) {
-        guard order == activeStreamOrder else { return }
-        sessionId = value
-        self.trustedBlobHost = trustedBlobHost
-    }
-
-    func clear(forStreamOrder order: UInt64) {
+    func finishStream(order: UInt64) {
+        cancellers.removeValue(forKey: order)
         guard order == activeStreamOrder else { return }
         sessionId = nil
         trustedBlobHost = nil

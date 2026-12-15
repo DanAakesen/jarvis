@@ -55,13 +55,14 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
 
     public private(set) var isBackgrounded = false
     public private(set) var isLocked = false
+    public private(set) var isAppActive = true
     public private(set) var pendingCommands: [String: PendingPhoneCommand] = [:]
     public private(set) var inFlightAcknowledgements: [String: PendingPhoneCommand] = [:]
     private var settledCommands: [String: Int64] = [:]
 
-    /// True only when the app is neither backgrounded nor behind the lock cover.
+    /// True only when the app is active in the foreground and unlocked.
     public var phoneLookupsAvailable: Bool {
-        !isBackgrounded && !isLocked
+        !isBackgrounded && !isLocked && isAppActive
     }
 
     public var hasInFlightAcknowledgements: Bool {
@@ -71,18 +72,20 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
     public init() {}
 
     /// Builds the device capability snapshot that matches what the phone can actually execute right now.
-    /// Keeps `kind == .phone` so Voice/CarPlay and non-location workspace commands stay connected, while disabling
-    /// phone-only Apple Maps and precise-location flags whenever the app is backgrounded, locked, or inactive so the
-    /// server picks server-capable lookups up front instead of routing to the phone first.
-    public func deviceCapabilities(label: String = "iPhone", isAppActive: Bool) -> WorkspaceDevice {
-        let lookupsAvailable = phoneLookupsAvailable && isAppActive
+    /// Keeps `kind == .phone` so Voice/CarPlay and non-location workspace commands stay connected, while omitting
+    /// phone-only Apple Maps and precise-location flags (`nil`, never `false`, per `isWorkspaceDevice` contract)
+    /// whenever the app is backgrounded, locked, or inactive so the server picks server-capable lookups up front.
+    public func deviceCapabilities(label: String = "iPhone", isAppActive: Bool? = nil) -> WorkspaceDevice {
+        let active = isAppActive ?? self.isAppActive
+        let lookupsAvailable = !isBackgrounded && !isLocked && active
+        let capability: Bool? = lookupsAvailable ? true : nil
         return WorkspaceDevice(
             kind: .phone,
             label: label,
-            appleMaps: lookupsAvailable,
-            appleMapsNearby: lookupsAvailable,
-            appleMapsNearest: lookupsAvailable,
-            preciseLocation: lookupsAvailable
+            appleMaps: capability,
+            appleMapsNearby: capability,
+            appleMapsNearest: capability,
+            preciseLocation: capability
         )
     }
 
@@ -142,25 +145,30 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
         pendingCommands.removeValue(forKey: commandId)
     }
 
-    /// Transitions to background: marks `isBackgrounded = true` and moves all unexpired in-flight phone commands
-    /// into `inFlightAcknowledgements` so the caller cancels their local lookups and refuses them (`outcome: .refused`)
-    /// before closing `/now/events`.
+    /// Transitions to background: marks `isBackgrounded = true` and `isAppActive = false`, and moves all unexpired
+    /// in-flight phone commands into `inFlightAcknowledgements` so the caller cancels their local lookups and refuses
+    /// them (`outcome: .refused`) before closing `/now/events`.
     public mutating func suspendForBackground(nowMilliseconds: Int64) -> [PendingPhoneCommand] {
         isBackgrounded = true
-        pruneSettled(nowMilliseconds: nowMilliseconds)
-        let drained = pendingCommands.values
-            .filter { $0.expiresAtMilliseconds > nowMilliseconds }
-            .sorted { $0.commandId < $1.commandId }
-        for command in drained {
-            settledCommands[command.commandId] = command.expiresAtMilliseconds
-            inFlightAcknowledgements[command.commandId] = command
-        }
-        pendingCommands.removeAll()
-        return drained
+        isAppActive = false
+        return drainUnexpiredPendingCommands(nowMilliseconds: nowMilliseconds)
     }
 
     public mutating func resumeFromBackground() {
         isBackgrounded = false
+        isAppActive = true
+    }
+
+    /// Updates foreground active state (for example `.inactive` without Face ID lock during Control Center,
+    /// Notification Center, app switcher, or system permission prompts). Going inactive drains unexpired in-flight
+    /// phone commands without closing `/now/events`.
+    public mutating func setAppActive(_ active: Bool, nowMilliseconds: Int64) -> [PendingPhoneCommand] {
+        isAppActive = active
+        if active {
+            isBackgrounded = false
+            return []
+        }
+        return drainUnexpiredPendingCommands(nowMilliseconds: nowMilliseconds)
     }
 
     /// Updates lock-cover state. Locking drains unexpired in-flight phone commands for explicit refusal without
@@ -168,16 +176,7 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
     public mutating func setLocked(_ locked: Bool, nowMilliseconds: Int64) -> [PendingPhoneCommand] {
         isLocked = locked
         guard locked else { return [] }
-        pruneSettled(nowMilliseconds: nowMilliseconds)
-        let drained = pendingCommands.values
-            .filter { $0.expiresAtMilliseconds > nowMilliseconds }
-            .sorted { $0.commandId < $1.commandId }
-        for command in drained {
-            settledCommands[command.commandId] = command.expiresAtMilliseconds
-            inFlightAcknowledgements[command.commandId] = command
-        }
-        pendingCommands.removeAll()
-        return drained
+        return drainUnexpiredPendingCommands(nowMilliseconds: nowMilliseconds)
     }
 
     public mutating func connectionInterrupted() {
@@ -187,9 +186,23 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
     public mutating func reset() {
         isBackgrounded = false
         isLocked = false
+        isAppActive = true
         pendingCommands.removeAll()
         inFlightAcknowledgements.removeAll()
         settledCommands.removeAll()
+    }
+
+    private mutating func drainUnexpiredPendingCommands(nowMilliseconds: Int64) -> [PendingPhoneCommand] {
+        pruneSettled(nowMilliseconds: nowMilliseconds)
+        let drained = pendingCommands.values
+            .filter { $0.expiresAtMilliseconds > nowMilliseconds }
+            .sorted { $0.commandId < $1.commandId }
+        for command in drained {
+            settledCommands[command.commandId] = command.expiresAtMilliseconds
+            inFlightAcknowledgements[command.commandId] = command
+        }
+        pendingCommands.removeAll()
+        return drained
     }
 
     private mutating func pruneSettled(nowMilliseconds: Int64) {
@@ -197,18 +210,126 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
     }
 }
 
-/// Coordinates tracked phone-command acknowledgements and independent per-cycle background suspension drains so
-/// `/now/events` never closes before claimed, drained, or immediate-refusal acks settle, and rapid
-/// `background -> foreground -> background` transitions never cancel older acks or end a newer cycle's task lease.
-@MainActor
-public final class WorkspaceBackgroundSuspensionCoordinator {
-    private struct TrackedAck {
-        let wait: Task<Void, Never>
-        let cancel: () -> Void
+/// Identifies the exact runtime session, stream generation, and backend workspace `sessionId` that originated an async
+/// workspace request so late S1 completions or errors (including timeout/offline/409) never overwrite S2 state.
+public struct WorkspaceConnectionOrigin: Equatable, Sendable {
+    public let sessionGeneration: Int
+    public let streamGeneration: Int
+    public let sessionId: String?
+
+    public init(sessionGeneration: Int, streamGeneration: Int, sessionId: String?) {
+        self.sessionGeneration = sessionGeneration
+        self.streamGeneration = streamGeneration
+        self.sessionId = sessionId
     }
 
+    public func matches(
+        sessionGeneration currentSessionGeneration: Int,
+        streamGeneration currentStreamGeneration: Int,
+        sessionID currentSessionID: String?
+    ) -> Bool {
+        guard sessionGeneration == currentSessionGeneration,
+              streamGeneration == currentStreamGeneration else {
+            return false
+        }
+        if let sessionId {
+            return currentSessionID == sessionId
+        }
+        return true
+    }
+}
+
+/// Tracks the last published and currently queued/in-flight phone-lookup capability state for the active workspace
+/// session so rapid background/lock/inactive/Face ID unlock transitions never skip a needed `true` re-publish while
+/// avoiding duplicate writes or duplicate background suspensions.
+public struct WorkspaceCapabilityPublishState: Equatable, Sendable {
+    public private(set) var lastPublishedLookupsAvailable: Bool?
+    public private(set) var inFlightLookupsAvailable: Bool?
+
+    public init() {}
+
+    public func shouldPublish(available: Bool, force: Bool = false) -> Bool {
+        if force { return true }
+        if let inFlightLookupsAvailable {
+            return inFlightLookupsAvailable != available
+        }
+        return lastPublishedLookupsAvailable != available
+    }
+
+    public mutating func recordQueued(available: Bool) {
+        inFlightLookupsAvailable = available
+    }
+
+    public mutating func recordPublished(available: Bool) {
+        lastPublishedLookupsAvailable = available
+        if inFlightLookupsAvailable == available {
+            inFlightLookupsAvailable = nil
+        }
+    }
+
+    public mutating func recordFailedOrSkipped(available: Bool) {
+        if inFlightLookupsAvailable == available {
+            inFlightLookupsAvailable = nil
+        }
+    }
+
+    public mutating func reset() {
+        lastPublishedLookupsAvailable = nil
+        inFlightLookupsAvailable = nil
+    }
+}
+
+/// Coordinates tracked phone-command acknowledgements and independent per-cycle background suspension drains so
+/// `/now/events` never closes before claimed, drained, or immediate-refusal acks settle, and rapid
+/// `background -> foreground -> background` transitions never cancel older acks, deadlock earlier cycles on newer
+/// acks, or end a newer cycle's task lease.
+@MainActor
+public final class WorkspaceBackgroundSuspensionCoordinator {
+    @MainActor
+    private struct TrackedAck {
+        let sequence: UInt64
+        let wait: Task<Void, Never>
+        let cancel: @MainActor @Sendable () -> Void
+    }
+
+    @MainActor
+    private final class SuspensionCycle {
+        let token: UUID
+        private let endLease: @Sendable () -> Void
+        private var leaseEnded = false
+        var frozenAckCutoff: UInt64?
+        var suspensionTask: Task<Void, Never>?
+        var timerTask: Task<Void, Never>?
+        var drainTask: Task<Void, Never>?
+        var finishWait: (() -> Void)?
+
+        init(token: UUID, endLease: @escaping @Sendable () -> Void) {
+            self.token = token
+            self.endLease = endLease
+        }
+
+        func finishLeaseOnce() {
+            guard !leaseEnded else { return }
+            leaseEnded = true
+            endLease()
+        }
+
+        func cancelWorkAndResumeWait() {
+            timerTask?.cancel()
+            timerTask = nil
+            drainTask?.cancel()
+            drainTask = nil
+            suspensionTask?.cancel()
+            suspensionTask = nil
+            let finish = finishWait
+            finishWait = nil
+            finish?()
+        }
+    }
+
+    private var ackSequence: UInt64 = 0
     private var inFlightAcks: [UUID: TrackedAck] = [:]
-    private var activeLeases: [UUID: @Sendable () -> Void] = [:]
+    private var cycles: [UUID: SuspensionCycle] = [:]
     private var currentSuspendToken: UUID?
     private let drainTimeout: Duration
     private let sleep: @Sendable (Duration) async throws -> Void
@@ -229,11 +350,13 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
         _ operation: @escaping @MainActor @Sendable () async -> Void
     ) -> Task<Void, Never> {
         let id = UUID()
+        ackSequence += 1
+        let sequence = ackSequence
         let work = Task<Void, Never> { @MainActor [weak self] in
             defer { self?.inFlightAcks.removeValue(forKey: id) }
             await operation()
         }
-        inFlightAcks[id] = TrackedAck(wait: work, cancel: { work.cancel() })
+        inFlightAcks[id] = TrackedAck(sequence: sequence, wait: work, cancel: { work.cancel() })
         return work
     }
 
@@ -242,6 +365,8 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
         _ operation: @escaping @MainActor @Sendable () async throws -> Void
     ) -> Task<Void, any Error> {
         let id = UUID()
+        ackSequence += 1
+        let sequence = ackSequence
         let work = Task<Void, any Error> { @MainActor in
             try await operation()
         }
@@ -249,12 +374,13 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
             _ = try? await work.value
             self?.inFlightAcks.removeValue(forKey: id)
         }
-        inFlightAcks[id] = TrackedAck(wait: wait, cancel: { work.cancel() })
+        inFlightAcks[id] = TrackedAck(sequence: sequence, wait: wait, cancel: { work.cancel() })
         return work
     }
 
     /// Starts an independent background suspension cycle with its own token and lease.
-    /// Does not cancel older pending acknowledgements or interfere with another cycle's lease.
+    /// Freezes any superseded cycle's ack cutoff so it finishes only its own earlier work without capturing newer
+    /// cycle acks, while this new current cycle still protects all outstanding earlier acks plus its own.
     @discardableResult
     public func beginSuspension(
         token: UUID = UUID(),
@@ -263,47 +389,57 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
         shouldCloseStream: @escaping @MainActor @Sendable () -> Bool,
         closeStream: @escaping @MainActor @Sendable () -> Void
     ) -> UUID {
+        freezeCurrentCycleIfNeeded()
         currentSuspendToken = token
-        activeLeases[token] = endLease
-        Task { @MainActor [weak self] in
+        let cycle = SuspensionCycle(token: token, endLease: endLease)
+        cycles[token] = cycle
+        cycle.suspensionTask = Task { @MainActor [weak self] in
             defer {
                 if let self {
-                    self.activeLeases.removeValue(forKey: token)
+                    self.cycles.removeValue(forKey: token)
                     if self.currentSuspendToken == token {
                         self.currentSuspendToken = nil
                     }
                 }
-                endLease()
+                cycle.finishLeaseOnce()
             }
-            await self?.waitForDrain(extraWork: extraWork)
-            if let self, self.currentSuspendToken == token, shouldCloseStream() {
+            await self?.waitForDrain(cycle: cycle, extraWork: extraWork)
+            guard !Task.isCancelled, let self, self.currentSuspendToken == token else { return }
+            if shouldCloseStream() {
                 closeStream()
             }
         }
         return token
     }
 
-    /// Marks foreground return so any still-draining earlier background cycle will finish its acks and end its own
-    /// lease without closing the foreground stream.
+    /// Marks foreground return so any still-draining earlier background cycle finishes only its already-owned acks
+    /// and ends its own lease without closing the foreground stream or capturing future cycles' acks.
     public func markForegroundResumed() {
+        freezeCurrentCycleIfNeeded()
         currentSuspendToken = nil
     }
 
-    /// Handles synchronous OS background-task expiration for one exact suspension cycle.
+    /// Handles synchronous OS background-task expiration for one exact suspension cycle, cancelling that cycle's
+    /// drain/timer/extraWork tasks without cancelling other cycles' pending acknowledgements.
     public func handleLeaseExpired(
         token: UUID,
         shouldCloseStream: () -> Bool,
         closeStream: () -> Void
     ) {
-        activeLeases.removeValue(forKey: token)
-        guard currentSuspendToken == token else { return }
-        currentSuspendToken = nil
-        if shouldCloseStream() {
+        let cycle = cycles.removeValue(forKey: token)
+        let wasCurrent = currentSuspendToken == token
+        if wasCurrent {
+            currentSuspendToken = nil
+        }
+        cycle?.cancelWorkAndResumeWait()
+        cycle?.finishLeaseOnce()
+        if wasCurrent && shouldCloseStream() {
             closeStream()
         }
     }
 
-    /// Cancels all tracked acknowledgements and ends every active lease (session reset or runtime teardown only).
+    /// Cancels all tracked acknowledgements, cancels every cycle's drain/timer/extraWork tasks, and ends every active
+    /// lease (session reset or runtime teardown only).
     public func cancelAll() {
         currentSuspendToken = nil
         let tracked = Array(inFlightAcks.values)
@@ -311,43 +447,89 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
         for item in tracked {
             item.cancel()
         }
-        let leases = Array(activeLeases.values)
-        activeLeases.removeAll()
-        for endLease in leases {
-            endLease()
+        let activeCycles = Array(cycles.values)
+        cycles.removeAll()
+        for cycle in activeCycles {
+            cycle.cancelWorkAndResumeWait()
+            cycle.finishLeaseOnce()
         }
     }
 
+    private func freezeCurrentCycleIfNeeded() {
+        guard let existingToken = currentSuspendToken,
+              let existingCycle = cycles[existingToken],
+              existingCycle.frozenAckCutoff == nil else {
+            return
+        }
+        existingCycle.frozenAckCutoff = ackSequence
+    }
+
+    private func pendingAcknowledgements(for cycle: SuspensionCycle, excluding awaited: Set<UUID>) -> [(UUID, TrackedAck)] {
+        let isCurrent = currentSuspendToken == cycle.token
+        let cutoff = cycle.frozenAckCutoff
+        return inFlightAcks
+            .filter { id, tracked in
+                guard !awaited.contains(id) else { return false }
+                if isCurrent {
+                    return true
+                }
+                if let cutoff {
+                    return tracked.sequence <= cutoff
+                }
+                return false
+            }
+            .sorted { $0.value.sequence < $1.value.sequence }
+    }
+
     private func waitForDrain(
+        cycle: SuspensionCycle,
         extraWork: (@MainActor @Sendable () async -> Void)?
     ) async {
-        guard !inFlightAcks.isEmpty || extraWork != nil else { return }
+        guard !Task.isCancelled else { return }
+        guard extraWork != nil || !pendingAcknowledgements(for: cycle, excluding: []).isEmpty else { return }
         let sleep = self.sleep
         let drainTimeout = self.drainTimeout
         let once = ResumeOnce()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let timerTask = Task {
-                try? await sleep(drainTimeout)
+            let finish: @Sendable () -> Void = {
                 once.run { continuation.resume() }
             }
-            Task { @MainActor [weak self] in
+            cycle.finishWait = finish
+            let drainTask = Task { @MainActor [weak self] in
                 defer {
-                    timerTask.cancel()
-                    once.run { continuation.resume() }
+                    cycle.timerTask?.cancel()
+                    cycle.timerTask = nil
+                    cycle.drainTask = nil
+                    cycle.finishWait = nil
+                    finish()
                 }
                 if let extraWork {
+                    guard !Task.isCancelled else { return }
                     await extraWork()
                 }
                 var awaited = Set<UUID>()
                 while let self, !Task.isCancelled {
-                    let pending = self.inFlightAcks.filter { !awaited.contains($0.key) }
+                    let pending = self.pendingAcknowledgements(for: cycle, excluding: awaited)
                     guard !pending.isEmpty else { break }
                     for (id, tracked) in pending {
+                        guard !Task.isCancelled else { return }
                         awaited.insert(id)
                         await tracked.wait.value
                     }
                 }
             }
+            cycle.drainTask = drainTask
+            cycle.timerTask = Task {
+                try? await sleep(drainTimeout)
+                guard !Task.isCancelled else { return }
+                drainTask.cancel()
+                finish()
+            }
         }
+        cycle.timerTask?.cancel()
+        cycle.timerTask = nil
+        cycle.drainTask?.cancel()
+        cycle.drainTask = nil
+        cycle.finishWait = nil
     }
 }

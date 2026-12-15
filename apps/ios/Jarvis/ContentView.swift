@@ -386,6 +386,8 @@ struct ContentView: View {
                     workspaceRuntime.setLocked(backgroundPaused)
                     if scenePhase == .background {
                         workspaceRuntime.suspendForBackground(keepStreamOpen: voiceModel.isSessionActive)
+                    } else {
+                        workspaceRuntime.setAppActive(scenePhase == .active)
                     }
                     await workspaceRuntime.run()
                 }
@@ -509,6 +511,8 @@ struct ContentView: View {
                 } else {
                     if phase == .background {
                         workspaceRuntime.suspendForBackground(keepStreamOpen: voiceModel.isSessionActive)
+                    } else if phase == .inactive {
+                        workspaceRuntime.setAppActive(false)
                     }
                     proactiveSettingsModel.flush()
                     var transaction = Transaction()
