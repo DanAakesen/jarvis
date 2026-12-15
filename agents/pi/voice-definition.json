@@ -5,6 +5,7 @@
   "sku": "GlobalStandard",
   "capacity": 10,
   "instructionsFile": "voice-instructions.md",
+  "backendStartupGreeting": true,
   "audio": {
     "format": {
       "type": "audio/pcm",
