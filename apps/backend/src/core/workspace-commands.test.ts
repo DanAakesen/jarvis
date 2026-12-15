@@ -790,4 +790,32 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
       await app.close();
     }
   }, 20_000);
+
+  it('maps real v1 and df73dd0ae workspace refusal receipts to accurate terminal statuses without utterance heuristics (#2553)', async () => {
+    const { workspaceCommandTerminal } = await import('./reflex.js');
+    const args = { operation: 'control', ref: 'edit-home', action: 'select' };
+    const cases: Array<[string, string]> = [
+      // v1 receipts
+      ['The screen changed before that action could run. Read the screen again before acting.', 'stale'],
+      ['The screen does not offer that control.', 'missing'],
+      ['Only a visible select or open control on the current screen can run here.', 'unsupported'],
+      // df73dd0ae real Windows client refusal receipts
+      ['That control is no longer on screen. Read the screen again before acting.', 'stale'],
+      ['That item is no longer on screen.', 'stale'],
+      ['The menu changed before that action could be applied.', 'stale'],
+      ['Edit Home is no longer visible on screen.', 'stale'],
+      ['That note is no longer open.', 'stale'],
+      ['That window has closed.', 'stale'],
+      ['The workspace window is closed.', 'stale'],
+      ['That action is not available on this screen.', 'unsupported'],
+      ['That action is unavailable.', 'unsupported'],
+      ['The workspace could not apply the command.', 'refused'],
+    ];
+    for (const [refused, expectedStatus] of cases) {
+      expect(workspaceCommandTerminal('Edit Home', args, 'refused', { refused }), refused).toEqual({
+        status: expectedStatus,
+        reply: refused,
+      });
+    }
+  });
 });

@@ -25,9 +25,10 @@ import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserReq
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
 import {
-  browserSharedTerminal, createJevReflexClassifier, findChatReflexReplay, reflexTurnNote, registerChatReflex,
-  runReflexTurn, startWindowsVoiceFastPath, webOpenReply, webOpenTerminal, windowsFastPathOutcome,
-  windowsReflexBudgetMs, windowsTerminalChoices, workspaceCommandTerminal, type ReflexClassifier,
+  browserSharedTerminal, createJevReflexClassifier, findChatReflexReplay, maxDecisionChoices,
+  maxDecisionRequestBytes, reflexTurnNote, registerChatReflex, runReflexTurn, startWindowsVoiceFastPath,
+  webOpenReply, webOpenTerminal, windowsFastPathOutcome, windowsReflexBudgetMs, windowsTerminalChoices,
+  workspaceCommandTerminal, type ReflexClassifier,
 } from './reflex.js';
 import { extractExplicitWebUrls, listWindowsWebDestinations } from './web-destinations.js';
 
@@ -789,8 +790,16 @@ describe('Windows pane operations', () => {
     expect(noActResult.result).not.toContain('call again with mode "act"');
 
     // When an action WAS taken, hitting the step limit throws an outcomeUnknown failure saying actions already ran.
+    let actedStep = 0;
     const actedAgent = createBrowserAgent(
-      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
+      {
+        decide: async () => {
+          actedStep += 1;
+          return actedStep === 1
+            ? { operation: 'click', targetIndex: 0, confidence: 1 }
+            : { operation: 'done', confidence: 1 };
+        },
+      },
       { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
       { maxSteps: 2 },
     );
@@ -2114,24 +2123,49 @@ describe('opening one web destination through the Windows Decision fast path, in
   });
 
   it('uses model-driven semantics without hardcoded language matching, resolves terminal no-exec statuses directly, and respects scope boundaries', async () => {
-    // Pure structural URL extraction: extracts explicit https?/www URLs, rejects userinfo, emails, filenames, and control chars.
+    // Pure structural URL/domain extraction: explicit https?/www URLs, bare domains, and spoken dot-separated domains.
     expect(extractExplicitWebUrls('Åbn https://example.org/docs og www.dr.dk')).toEqual([
       { id: 'url', name: 'example.org', url: 'https://example.org/docs' },
       { id: 'url_2', name: 'dr.dk', url: 'https://www.dr.dk/' },
     ]);
-    expect(extractExplicitWebUrls('Open dan@example.com https://user:pass@example.org/ report.pdf Node.js')).toEqual([]);
+    expect(extractExplicitWebUrls('dr.dk')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('open D R dot D K in a new tab')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('open B B C dot co dot U K and åbn example punktum org')).toEqual([
+      { id: 'url', name: 'bbc.co.uk', url: 'https://bbc.co.uk/' },
+      { id: 'url_2', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    // Deduplicates canonical root hosts (youtube.com) while preserving explicit subpaths, and caps at 4 destinations.
+    expect(extractExplicitWebUrls('youtube.com and youtube.com/watch?v=abc')).toEqual([
+      { id: 'url', name: 'YouTube', url: 'https://youtube.com/watch?v=abc' },
+    ]);
+    expect(extractExplicitWebUrls('a.dk b.dk c.dk d.dk e.dk')).toHaveLength(4);
+    // Rejects emails, credentialed URLs, localhost/IPs/reserved TLDs, non-web file extensions, and malformed hosts.
+    expect(extractExplicitWebUrls(
+      'Open dan@example.com https://user:pass@example.org/ localhost 127.0.0.1 printer.local report.pdf Node.js main.ts notes.md index.html ..bad',
+    )).toEqual([]);
     expect(listWindowsWebDestinations('任意言語のメッセージ').map(({ id }) => id)).toEqual(['youtube', 'orca']);
 
-    // Mixed command + separately requested analysis (wholeRequest: false) or non-command (main_agent) goes to PI with 0 tool calls.
+    // Hard negatives: external browsers, installed PC apps, questions, describe-only requests, ordinary conversation,
+    // and mixed command + separately requested analysis (wholeRequest: false) stay on PI with 0 fast-path dispatches.
     for (const [text, choice, wholeRequest] of [
       ['Open YouTube and summarize the top videos', 'open_web_youtube', false],
+      ['Open dr.dk and compare the top three headlines', 'open_web_url', false],
       ['What is YouTube?', 'main_agent', true],
+      ['Open YouTube in Chrome', 'main_agent', true],
+      ['Launch Spotify', 'main_agent', true],
+      ['What options are in Edit Home?', 'main_agent', true],
+      ['How is my day looking?', 'main_agent', true],
       ['Åbn YouTube og søg efter jazz', 'open_web_youtube', false],
     ] as const) {
-      const { panel, request, decision } = fixture();
+      const { panel, chrome, request, decision } = fixture();
       const action = await chat(request(), decision(choice, wholeRequest), text, `9307${text.length}`);
       expect(action, text).toBeNull();
       expect(panel, text).not.toHaveBeenCalled();
+      expect(chrome, text).not.toHaveBeenCalled();
     }
 
     // Identified Windows commands with missing, ambiguous, unsupported, confirmation-required, or low-confidence return
@@ -2221,24 +2255,25 @@ describe('opening one web destination through the Windows Decision fast path, in
         } }), { status: 200, headers: { 'content-type': 'application/json' } });
       }) as typeof fetch,
     );
-    const cases: Array<[answer: unknown, opens: boolean, reason: string]> = [
-      [{ type: 'noul', noul: 1 }, true, 'executed'],
-      [{ type: 'noul', noul: 0.9 }, true, 'executed'],
-      [{ type: 'noul', noul: 0.89 }, false, 'partial_request'],
-      [{ type: 'noul', noul: 0 }, false, 'partial_request'],
-      [undefined, false, 'invalid_answer'],
-      [{ type: 'noul', noul: '1' }, false, 'invalid_answer'],
-      [{ type: 'noul', noul: -0.1 }, false, 'invalid_answer'],
-      [{ type: 'noul', noul: 1.5 }, false, 'invalid_answer'],
-      [{ type: 'choice', choice: 'yes', confidence: 1 }, false, 'invalid_answer'],
-      ['yes', false, 'invalid_answer'],
+    const cases: Array<[answer: unknown, expectedReply: string | undefined, opens: boolean, reason: string]> = [
+      [{ type: 'noul', noul: 1 }, 'Opened YouTube.', true, 'executed'],
+      [{ type: 'noul', noul: 0.9 }, 'Opened YouTube.', true, 'executed'],
+      [{ type: 'noul', noul: 0.89 }, 'That command is ambiguous on the current screen, so I did not act. Please specify which target you want.', false, 'ambiguous'],
+      [{ type: 'noul', noul: 0.1 }, undefined, false, 'partial_request'],
+      [{ type: 'noul', noul: 0 }, undefined, false, 'partial_request'],
+      [undefined, undefined, false, 'invalid_answer'],
+      [{ type: 'noul', noul: '1' }, undefined, false, 'invalid_answer'],
+      [{ type: 'noul', noul: -0.1 }, undefined, false, 'invalid_answer'],
+      [{ type: 'noul', noul: 1.5 }, undefined, false, 'invalid_answer'],
+      [{ type: 'choice', choice: 'yes', confidence: 1 }, undefined, false, 'invalid_answer'],
+      ['yes', undefined, false, 'invalid_answer'],
     ];
-    for (const [index, [answer, opens, reason]] of cases.entries()) {
+    for (const [index, [answer, expectedReply, opens, reason]] of cases.entries()) {
       const { panel, request } = fixture();
       const turnRequest = request();
       const label = JSON.stringify(answer) ?? 'missing';
       const action = await chat(turnRequest, classifier(answer), 'Could you pull up you tube for me?', `9316${index}`);
-      expect(action?.reply, label).toBe(opens ? 'Opened YouTube.' : undefined);
+      expect(action?.reply, label).toBe(expectedReply);
       expect(panel.mock.calls.filter(([, op]) => op.kind === 'open'), label).toHaveLength(opens ? 1 : 0);
       expect(turnRequest.log.info, label).toHaveBeenCalledWith(expect.objectContaining({ reason }), 'reflex.decision');
     }
@@ -2251,7 +2286,7 @@ describe('opening one web destination through the Windows Decision fast path, in
     expect(bodies[0]!.state).toMatchObject({ windows_surface: 'desktop', windows_tab_shared: false });
     const question = (bodies[0]!.questions as Record<string, { type: string; instructions: string }>).whole_request!;
     expect(question.type).toBe('noul');
-    expect(question.instructions).toContain("only a single Windows app or internal browser command");
+    expect(question.instructions).toContain('only a single standalone Jarvis Windows app or internal browser command');
     expect(question.instructions).not.toMatch(/route|you chose/u);
 
     // Terminal no-exec answer from real Jev resolves directly without running any tool.
@@ -3294,8 +3329,398 @@ describe('the real Windows Chat turn for a web destination', () => {
       tabId: directTab,
       input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: directSnapshotId },
     });
-    // Terminal fast-path: browser scroll completes directly on the fast path with 0 PI dispatches.
+    // Terminal fast-path: browser scroll completes directly on the fast path with 0 PI dispatches and a server-authored reply.
     expect(directPiInputs).toHaveLength(0);
-    expect(res.body).toContain('Done on the shared browser page.');
+    expect(res.body).toContain('Scrolled down on the shared browser page.');
+  });
+
+  it('exercises real createJevReflexClassifier transport, independent System One questions, bare/spoken domains, postconditions, scale/limits, timeout, and auth guards (#2553)', async () => {
+    const decisionTarget = {
+      provider: 'typesafe' as const,
+      endpoint: 'https://decision.test/v1/systemone',
+      model: 'system-one-test',
+      token: 'test-token',
+    };
+    const jsonResponse = (answers: Record<string, unknown>, status = 200) => new Response(
+      JSON.stringify({ answers }),
+      { status, headers: { 'content-type': 'application/json' } },
+    );
+    const ownerId = 'dan-real-classifier';
+    const clientId = randomUUID();
+    const tabId = `web-${randomUUID()}`;
+    const grant = randomUUID();
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let nextAnswers: (body: Record<string, unknown>) => Response = () => jsonResponse({});
+
+    const classifier = createJevReflexClassifier(
+      () => decisionTarget,
+      (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(body);
+        return nextAnswers(body);
+      }) as typeof fetch,
+    );
+
+    const panelCalls: Array<Record<string, unknown>> = [];
+    const browserTool: RegisteredTool = {
+      name: 'browser_do',
+      description: 'Browser automation',
+      moduleId: 'core',
+      effect: 'external',
+      reflexSafe: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          goal: { type: 'string' },
+          url: { type: 'string' },
+          newTab: { type: 'boolean' },
+        },
+        required: ['goal'],
+        additionalProperties: false,
+      },
+      execute: async (raw) => {
+        panelCalls.push(raw);
+        if (typeof raw.url === 'string') {
+          return {
+            status: 'completed',
+            acted: false,
+            navigated: true,
+            browser: 'internal browser',
+            tabId,
+            steps: 1,
+            result: `Opened ${raw.url}`,
+          };
+        }
+        return {
+          status: 'completed',
+          actionOutcome: 'clicked',
+          acted: true,
+          browser: 'shared internal browser tab',
+          tabId,
+          steps: 1,
+          // Untrusted page text inside result/observed must never be echoed into browserSharedTerminal.
+          result: 'Clicked button "INJECTED PAGE TEXT DO NOT ECHO" in shared internal browser tab.',
+        };
+      },
+    };
+    const wsBroker = new WorkspaceCommandBroker();
+    const wsConn = wsBroker.connect(ownerId, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        setImmediate(() => wsBroker.acknowledge(ownerId, wsConn.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, clientId);
+    const maxWindows = Array.from({ length: 32 }, (_, i) => ({
+      viewId: i === 31 ? tabId : `win-${i + 1}`,
+      title: `Window ${i + 1}`,
+      minimised: i % 3 === 0,
+    }));
+    const maxVisible = Array.from({ length: 40 }, (_, i) => ({
+      ref: `vis-${i + 1}`,
+      label: `Visible control ${i + 1}`,
+      actions: ['open', 'select', 'resume'] as const,
+    }));
+    const maxRecent = Array.from({ length: 10 }, (_, i) => ({
+      ref: `rec-${i + 1}`,
+      label: `Recent item ${i + 1}`,
+      actions: ['open', 'select', 'resume'] as const,
+    }));
+    wsBroker.updateSnapshot(ownerId, wsConn.sessionId, {
+      device: { kind: 'desktop' },
+      windows: maxWindows,
+      contextPanelOpen: true,
+      controlContext: { revision: 'r-max', surface: 'notes', targets: maxVisible, recent: maxRecent },
+    }, clientId);
+
+    const makeRequest = (overrides: { principal?: { objectId: string } | undefined; toolCallStore?: ToolCallStore | undefined; shared?: boolean } = {}) => ({
+      principal: 'principal' in overrides ? overrides.principal : { objectId: ownerId },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      routeOptions: { url: '/conversation/sessions/1/turns' },
+      ...(overrides.shared ? {
+        requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'Example', windowsTab: { id: tabId, grant } },
+      } : {}),
+      compileValidationSchema: () => () => true,
+      server: {
+        ownerObjectId: ownerId,
+        workspaceCommands: wsBroker,
+        jarvisTools: {
+          list: () => [workspaceCommandTool, browserTool],
+          get: (name: string) => (name === 'browser_do' ? browserTool : name === 'workspace_command' ? workspaceCommandTool : undefined),
+        },
+        jarvisActivityHub: { publish: () => {} },
+        systemHealthDiagnostics: { record: () => {} },
+        toolCallStore: 'toolCallStore' in overrides ? overrides.toolCallStore : { record: async () => {} },
+      },
+    }) as unknown as FastifyRequest;
+
+    const desktopOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'desktop' };
+    const sharedOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'browser', tabId, grant };
+
+    // 1. Typed bare domain (`dr.dk`) + max 40 visible + 32 windows + 10 recent: single Decision call, within choice & byte caps.
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'open_web_url', confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+    });
+    const bareRes = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'dr.dk', '99001', AbortSignal.timeout(5_000), { source: 'chat', budgetMs: windowsReflexBudgetMs }));
+    expect(bareRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened dr.dk.' });
+    expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://dr.dk/', url: 'https://dr.dk/' });
+    const maxBody = sentBodies.at(-1)!;
+    const maxQuestions = maxBody.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+    const offeredChoices = Object.keys(maxQuestions.target!.criteria!);
+    expect(offeredChoices.length).toBeGreaterThan(300);
+    expect(offeredChoices.length).toBeLessThanOrEqual(maxDecisionChoices);
+    expect(Buffer.byteLength(JSON.stringify(maxBody))).toBeLessThanOrEqual(maxDecisionRequestBytes);
+    // Independent System One `whole_request` question reads only shared `state`, never references sibling `target` choices.
+    expect(maxQuestions.whole_request?.instructions).not.toMatch(/listed choices|target criteria|target question|you chose/iu);
+    expect(maxQuestions.whole_request?.instructions).toMatch(/missing, ambiguous, or unsupported/iu);
+
+    // 2. Spoken domain (`open D R dot D K in a new tab`): opens explicit new unshared tab (`newTab: true`, no blind grant).
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'open_web_url_new_tab', confidence: 0.96 },
+      whole_request: { type: 'noul', noul: 0.97 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+    });
+    const spokenRes = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open D R dot D K in a new tab', '99002', AbortSignal.timeout(5_000), { source: 'voice-final', budgetMs: windowsReflexBudgetMs }));
+    expect(spokenRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened dr.dk in a new tab.' });
+    expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://dr.dk/', url: 'https://dr.dk/', newTab: true });
+
+    // 3. Uncertain whole_request score (0.5) on a Windows command resolves as terminal `ambiguous` (no PI fallback, 0 dispatches).
+    const beforeUncertain = panelCalls.length;
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.97 },
+      target: { type: 'choice', choice: windowsTerminalChoices.missing, confidence: 0.95 },
+      whole_request: { type: 'noul', noul: 0.5 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+    });
+    const uncertainRes = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open the missing draft', '99003', AbortSignal.timeout(5_000), { source: 'chat', budgetMs: windowsReflexBudgetMs }));
+    expect(uncertainRes).toMatchObject({
+      tool: 'windows_command',
+      outcome: 'refused',
+      terminalStatus: 'ambiguous',
+      result: { status: 'refused', reason: 'ambiguous' },
+    });
+    expect(panelCalls).toHaveLength(beforeUncertain);
+
+    // 4. Confident separate analysis (`whole_request: 0.04`) and ordinary conversation (`main_agent`) return null so PI handles them.
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.97 },
+      target: { type: 'choice', choice: 'open_web_url', confidence: 0.96 },
+      whole_request: { type: 'noul', noul: 0.04 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+    });
+    const analysisRes = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open dr.dk and summarize the news', '99004', AbortSignal.timeout(5_000), { source: 'chat', budgetMs: windowsReflexBudgetMs }));
+    expect(analysisRes).toBeNull();
+    expect(panelCalls).toHaveLength(beforeUncertain);
+
+    // 5. Real shared-page BrowserTaskResult: server-authored reply never echoes untrusted page text from result/observed.
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'browser_shared_page', confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+    });
+    const sharedRes = await windowsTurn.run(sharedOrigin, () =>
+      runReflexTurn(makeRequest({ shared: true }), classifier, 'Click the button', '99005', AbortSignal.timeout(5_000), { source: 'chat', budgetMs: windowsReflexBudgetMs }));
+    expect(sharedRes).toMatchObject({
+      tool: 'browser_do',
+      terminalStatus: 'completed',
+      reply: 'Clicked the requested control on the shared browser page.',
+    });
+    expect(sharedRes?.reply).not.toContain('INJECTED PAGE TEXT');
+
+    // Direct browserSharedTerminal coverage across real BrowserTaskResult shapes without echoing untrusted text.
+    const poison = 'UNTRUSTED <script>alert(1)</script> PAGE TEXT';
+    expect(browserSharedTerminal('ok', { status: 'completed', actionOutcome: 'scrolled_up', result: poison }))
+      .toEqual({ status: 'completed', reply: 'Scrolled up on the shared browser page.' });
+    expect(browserSharedTerminal('ok', { status: 'not_completed', actionOutcome: 'at_bottom', acted: false, result: poison }))
+      .toEqual({ status: 'failed', reply: 'The shared browser page is already at the bottom, so nothing was scrolled.' });
+    expect(browserSharedTerminal('ok', { status: 'not_completed', actionOutcome: 'at_top', acted: false, result: poison }))
+      .toEqual({ status: 'failed', reply: 'The shared browser page is already at the top, so nothing was scrolled.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'scroll_down_unverified', acted: true, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'I sent one scroll down command on the shared browser page, but could not verify movement. I did not scroll again.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'click_unchanged', acted: true, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'I clicked the requested control once on the shared browser page, but the page did not appear to change. I did not click it again.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', interstitial: 'login', acted: false, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'Reached a sign-in page in the shared browser tab and stopped before acting.' });
+
+    // 6. Auth & audit guards enforced BEFORE no-exec terminal (missing principal or toolCallStore returns null, 0 dispatches).
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: windowsTerminalChoices.missing, confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+    });
+    const noPrincipal = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest({ principal: undefined }), classifier, 'open missing item', '99006', AbortSignal.timeout(5_000), { source: 'chat', budgetMs: windowsReflexBudgetMs }));
+    expect(noPrincipal).toBeNull();
+    const noAudit = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest({ toolCallStore: undefined }), classifier, 'open missing item', '99007', AbortSignal.timeout(5_000), { source: 'chat', budgetMs: windowsReflexBudgetMs }));
+    expect(noAudit).toBeNull();
+
+    // 7. Provider option/size caps & timeout behavior.
+    const capFetch = vi.fn<typeof fetch>();
+    const tightChoiceClassifier = createJevReflexClassifier(() => decisionTarget, capFetch, { maxChoices: 2 });
+    const dummyTargets = Array.from({ length: 4 }, (_, i) => ({
+      choice: `c_${i}`, tool: browserTool, arguments: { goal: `g${i}` },
+    }));
+    expect(await tightChoiceClassifier.classify('open', dummyTargets, AbortSignal.timeout(1_000)))
+      .toEqual({ failure: 'invalid_answer', provider: 'typesafe' });
+    const tightSizeClassifier = createJevReflexClassifier(() => decisionTarget, capFetch, { maxRequestBytes: 64 });
+    expect(await tightSizeClassifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(1_000)))
+      .toEqual({ failure: 'invalid_answer', provider: 'typesafe' });
+    expect(capFetch).not.toHaveBeenCalled();
+
+    const http400Classifier = createJevReflexClassifier(
+      () => decisionTarget,
+      (async () => new Response('too many options', { status: 400 })) as typeof fetch,
+    );
+    expect(await http400Classifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(1_000)))
+      .toEqual({ failure: 'http_400', provider: 'typesafe' });
+
+    const timeoutClassifier = createJevReflexClassifier(
+      () => decisionTarget,
+      ((_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')));
+      })) as typeof fetch,
+      { requestTimeoutMs: 25 },
+    );
+    expect(await timeoutClassifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(5_000)))
+      .toEqual({ failure: 'timeout', provider: 'typesafe' });
+
+    // 8. Independent `completes_goal` question + postcondition anti-repeat on unchanged click & scroll even when completesGoal is false.
+    const plannerBodies: Array<Record<string, unknown>> = [];
+    const planner = createJevBrowserPlanner(
+      async () => decisionTarget,
+      (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        plannerBodies.push(body);
+        return jsonResponse({
+          operation: { type: 'choice', choice: 'click', confidence: 0.96 },
+          completes_goal: { type: 'noul', noul: 0.95 },
+          target_click: { type: 'choice', choice: 'element_0', confidence: 0.95 },
+          target_type: { type: 'choice', choice: 'none', confidence: 0.95 },
+          target_select: { type: 'choice', choice: 'none', confidence: 0.95 },
+          target_scroll: { type: 'choice', choice: 'none', confidence: 0.95 },
+          text_source: { type: 'choice', choice: 'none', confidence: 0.95 },
+          key_sequence: { type: 'choice', choice: 'none', confidence: 0.95 },
+        });
+      }) as typeof fetch,
+    );
+    const planned = await planner.decide({
+      goal: 'Click Continue',
+      snapshot: {
+        tabId, snapshotId: 's1', url: 'https://example.org/', title: 'Example',
+        elements: [{ index: 0, role: 'button', name: 'Continue' }],
+      },
+      step: 1,
+      previousActions: [],
+    }, AbortSignal.timeout(1_000));
+    expect(planned).toMatchObject({ operation: 'click', targetIndex: 0, completesGoal: true });
+    const plannerQuestions = plannerBodies[0]!.questions as Record<string, { instructions?: string }>;
+    expect(plannerQuestions.completes_goal?.instructions).not.toMatch(/\boperation\b/iu);
+
+    // Unchanged click with completesGoal: false runs post-action inspect and refuses blind duplicate click on step 2.
+    const unchangedClickActs: unknown[] = [];
+    let clickInspects = 0;
+    let activeFrameHandler: (frame: WindowsBrowserFrame) => void = () => {};
+    wsBroker.windowsBrowser.connect(ownerId, wsConn.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      setImmediate(() => activeFrameHandler(frame));
+      return true;
+    });
+
+    activeFrameHandler = (frame) => {
+      if (frame.kind === 'inspect') {
+        clickInspects += 1;
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+          tabId, snapshotId: `s-${clickInspects}`, url: 'https://example.org/', title: 'Example',
+          elements: [{ index: 0, role: 'button', name: 'Submit', value: '' }],
+        });
+      } else if (frame.kind === 'act') {
+        unchangedClickActs.push(frame.input);
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, { acted: true, action: frame.input.action });
+      }
+    };
+    const clickAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 0.96, completesGoal: false }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    const clickOutcome = await windowsTurn.run(sharedOrigin, () =>
+      clickAgent.runSharedTask({ goal: 'Click Submit', screenDescription: 'Example' }, makeRequest({ shared: true }), AbortSignal.timeout(5_000)));
+    expect(unchangedClickActs).toHaveLength(1);
+    expect(clickInspects).toBe(2);
+    expect(clickOutcome).toMatchObject({ status: 'unverified', actionOutcome: 'click_unchanged', acted: true });
+
+    // Unchanged scroll with completesGoal: false stops after 1 scroll (never blind repeat) while reusing post-action snapshot.
+    const unchangedScrollActs: unknown[] = [];
+    let scrollInspects = 0;
+    activeFrameHandler = (frame) => {
+      if (frame.kind === 'inspect') {
+        scrollInspects += 1;
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+          tabId, snapshotId: `sc-${scrollInspects}`, url: 'https://example.org/', title: 'Example',
+          elements: [{ index: 0, role: 'link', name: 'Story', value: '' }],
+        });
+      } else if (frame.kind === 'act') {
+        unchangedScrollActs.push(frame.input);
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, { acted: true, action: frame.input.action });
+      }
+    };
+    const scrollAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'scroll_down', confidence: 0.96, completesGoal: false }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    const scrollOutcome = await windowsTurn.run(sharedOrigin, () =>
+      scrollAgent.runSharedTask({ goal: 'Scroll down', screenDescription: 'Example' }, makeRequest({ shared: true }), AbortSignal.timeout(5_000)));
+    expect(unchangedScrollActs).toHaveLength(1);
+    expect(scrollInspects).toBe(2);
+    expect(scrollOutcome).toMatchObject({ status: 'unverified', actionOutcome: 'scroll_down_unverified', acted: true });
+
+    // Legitimate multi-step progress (step 1 changes page -> step 2 clicks next button -> completes cleanly).
+    const multiStepActs: unknown[] = [];
+    let multiInspects = 0;
+    activeFrameHandler = (frame) => {
+      if (frame.kind === 'inspect') {
+        multiInspects += 1;
+        const payload = multiInspects === 1
+          ? { tabId, snapshotId: 'm-1', url: 'https://example.org/step1', title: 'Step 1', elements: [{ index: 0, role: 'button', name: 'Next', value: '' }] }
+          : multiInspects === 2
+            ? { tabId, snapshotId: 'm-2', url: 'https://example.org/step2', title: 'Step 2', elements: [{ index: 0, role: 'button', name: 'Finish', value: '' }] }
+            : { tabId, snapshotId: 'm-3', url: 'https://example.org/done', title: 'Done', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] };
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, payload);
+      } else if (frame.kind === 'act') {
+        multiStepActs.push(frame.input);
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, { acted: true, action: frame.input.action });
+      }
+    };
+    const multiAgent = createBrowserAgent(
+      {
+        decide: async (ctx) => {
+          if (ctx.step === 1) return { operation: 'click', targetIndex: 0, confidence: 0.96, completesGoal: false };
+          if (ctx.step === 2) return { operation: 'click', targetIndex: 0, confidence: 0.96, completesGoal: true };
+          return { operation: 'done', confidence: 0.96 };
+        },
+      },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    const multiOutcome = await windowsTurn.run(sharedOrigin, () =>
+      multiAgent.runSharedTask({ goal: 'Click Next then Finish', screenDescription: 'Example' }, makeRequest({ shared: true }), AbortSignal.timeout(5_000)));
+    expect(multiStepActs).toHaveLength(2);
+    expect(multiInspects).toBe(3);
+    expect(multiOutcome).toMatchObject({ status: 'completed', actionOutcome: 'clicked', acted: true, steps: 2 });
   });
 });

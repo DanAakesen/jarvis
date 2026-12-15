@@ -442,6 +442,7 @@ function createTestHarness(options?: {
     server: {
       ownerObjectId: OWNER_ID,
       workspaceCommands: broker,
+      toolCallStore: { record: vi.fn().mockResolvedValue(undefined) },
       jarvisTools: {
         list: () => [],
         get: (name: string) => tools.get(name),
@@ -5057,19 +5058,21 @@ describe('windows-app-decision-adapter', () => {
       };
 
       const promptWithUrls =
-        '  \nReplace "14:00" with "15:30" in the reply draft, or check https://docs.example.com/q2 and https://status.example.org/ops\n  ';
-      // Large multibyte raw text (~16k chars, ~37k+ UTF-8 bytes) with leading/trailing whitespace, Danish, CJK, 4-byte emoji,
-      // explicit URLs, and quoted spans so UTF-8 byte expansion is explicitly measured apart from character/token limits.
+        '  \nReplace "14:00" with "15:30" in the reply draft, or check https://docs.example.com/q2, dr.dk, and D R dot D K\n  ';
+      // Large multibyte raw text (~14.8k chars, ~34.7k+ UTF-8 bytes) with leading/trailing whitespace, Danish, CJK, 4-byte emoji,
+      // explicit URLs, bare/spoken domains (from #2553 07ed8511b), and quoted spans so UTF-8 byte expansion is explicitly measured
+      // apart from character/token limits. (Note: above ~15.9k dense CJK+emoji chars + max 32 windows, the pessimistic 1.5 tok/non-ASCII
+      // upper bound reaches the 32,768 per-question ceiling even while @4 ch/tok stays ~17.6K and UTF-8 bytes stay ~112 KiB < 256 KiB.)
       const multibyteChunk = 'Opfølgning 日本語メモ 🚀📊 — ÆØÅ résumé 한국어テスト ';
       const largeMultibytePrompt =
-        `  \nReplace "14:00" with "15:30" in the reply draft and check https://docs.example.com/q2 and https://status.example.org/ops\n` +
-        `${multibyteChunk.repeat(380)}\n  `;
-      expect(largeMultibytePrompt.length).toBeGreaterThan(15_000);
+        `  \nReplace "14:00" with "15:30" in the reply draft and check https://docs.example.com/q2, dr.dk, and D R dot D K\n` +
+        `${multibyteChunk.repeat(350)}\n  `;
+      expect(largeMultibytePrompt.length).toBeGreaterThan(14_000);
       expect(largeMultibytePrompt.length).toBeLessThanOrEqual(20_000);
       expect(Buffer.byteLength(largeMultibytePrompt, 'utf8')).toBeGreaterThan(largeMultibytePrompt.length * 1.8);
 
       const webDestinations = listWindowsWebDestinations(promptWithUrls);
-      expect(webDestinations.length).toBeGreaterThanOrEqual(4); // 2 trusted sites + 2 explicit URLs
+      expect(webDestinations.length).toBeGreaterThanOrEqual(4); // 2 trusted sites + explicit URL + bare/spoken domain
 
       const realisticTools: readonly RegisteredTool[] = [
         { ...workspaceCommandTool, moduleId: 'core' },
