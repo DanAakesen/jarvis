@@ -133,7 +133,7 @@ export function monthlyTraining(rows: HistoricalWorkout[]) {
     for (const key of [bucket - 1, bucket, bucket + 1]) {
       for (const candidate of manual.get(key) ?? []) {
         const delta = Math.abs(candidate.row.started!.getTime() - start);
-        if (!used.has(candidate) && candidate.category === item.category && delta <= workoutMatchWindow && delta < distance) {
+        if (!used.has(candidate) && candidate.category === item.category && delta < workoutMatchWindow && delta < distance) {
           nearest = candidate;
           distance = delta;
         }

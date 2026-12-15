@@ -90,7 +90,7 @@ export function trainingProgress(now: Date, targets: StoredTrainingTargets, work
     let distance = Number.POSITIVE_INFINITY;
     for (const candidate of manualEntries) {
       const delta = Math.abs(candidate.ms - entry.ms);
-      if (!usedManual.has(candidate) && candidate.kind === entry.kind && delta <= workoutMatchWindowMs && delta < distance) {
+      if (!usedManual.has(candidate) && candidate.kind === entry.kind && delta < workoutMatchWindowMs && delta < distance) {
         nearest = candidate;
         distance = delta;
       }

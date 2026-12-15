@@ -117,4 +117,3 @@ test('settings_changed is a valid /now/events SSE event with empty data only', (
   assert.equal(isNowSseEvent({ event: 'settings_changed', data: null }), false);
   assert.equal(isNowSseEvent({ event: 'settings_changed', data: [] }), false);
 });
-

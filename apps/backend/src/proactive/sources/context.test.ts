@@ -66,15 +66,17 @@ describe('proactive narrow workout counting', () => {
       { id: 'w-cycle', workout_type: 'Cycling', start_at: '2026-11-17T08:00:00.000Z' },
       { id: 'w-hiit', workout_type: 'High Intensity Interval Training', start_at: '2026-11-18T08:00:00.000Z' },
       { id: 'w-core', workout_type: 'Core Training', start_at: '2026-11-18T09:00:00.000Z' },
-      // Counted synced gym (matches manual gym within 2h => counts once)
-      { id: 'w-gym-1', workout_type: 'HKWorkoutActivityType(rawValue: 50)', start_at: '2026-11-19T16:15:00.000Z' },
+      // Counted synced gym (just inside 2h of manual gym => counts once)
+      { id: 'w-gym-1', workout_type: 'HKWorkoutActivityType(rawValue: 50)', start_at: '2026-11-19T17:59:59.000Z' },
       // Counted synced treadmill run; bare equipment without run evidence is excluded
       { id: 'w-treadmill-bare', workout_type: 'Treadmill', start_at: '2026-11-19T07:00:00.000Z' },
       { id: 'w-run-1', workout_type: 'Treadmill Run', start_at: '2026-11-20T07:00:00.000Z' },
     ];
     const manual = [
-      // Deduplicates against w-gym-1
+      // Deduplicates against w-gym-1 (7199s < 7200s)
       { id: 'm-gym-1', sessionType: 'strength', muscleGroups: ['Chest', 'Triceps'], startedAt: '2026-11-19T16:00:00.000Z' },
+      // Exactly 2h after w-run-1 (7200s) must not deduplicate
+      { id: 'm-run-2h', sessionType: 'cardio', muscleGroups: ['Cardio'], title: 'Morning run', startedAt: '2026-11-20T09:00:00.000Z' },
       // Distinct manual gym session counts
       { id: 'm-gym-2', sessionType: 'other', muscleGroups: ['Back'], startedAt: '2026-11-20T11:00:00.000Z' },
       // Generic manual cardio, treadmill walk, and walking to gym are excluded
@@ -84,7 +86,7 @@ describe('proactive narrow workout counting', () => {
 
     const progress = trainingProgress(now, targets, workouts, manual, [], true);
     expect(progress.gym.actual).toBe(2);
-    expect(progress.run.actual).toBe(1);
+    expect(progress.run.actual).toBe(2);
   });
 
   it('emits only counted gym sessions and runs for today training:workouts facts', () => {

@@ -15,7 +15,7 @@ describe('all-time training', () => {
     manual = false,
     activeKcal: number | null = null,
     extra: { activityIdentifier?: string | null; title?: string | null } = {},
-  ) => ({ day, started: new Date(day + 'T' + hour + ':00Z'), kind, manual, activeKcal, ...extra });
+  ) => ({ day, started: new Date(`${day}T${hour.length === 5 ? `${hour}:00` : hour}Z`), kind, manual, activeKcal, ...extra });
 
   it('counts only gym and run workouts and deduplicates a manual + synced session within two hours', () => {
     expect(monthlyTraining([
@@ -23,14 +23,17 @@ describe('all-time training', () => {
       workout('2026-10-30', '08:00', 'Outdoor Walk'),
       // Manual-only gym split counts
       workout('2026-10-31', '09:00', 'legs_core', true),
-      // Walk + manual gym + synced strength (within 2h) + synced run => 1 day, 2 workouts
+      // Walk + manual gym + synced strength (just inside 2h) + synced run => 1 day, 2 workouts
       workout('2026-11-01', '08:00', 'HKWorkoutActivityType(rawValue: 52)', false, 180),
-      workout('2026-11-01', '10:00', 'strength', true),
-      workout('2026-11-01', '10:15', 'HKWorkoutActivityType(rawValue: 50)', false, 320),
+      workout('2026-11-01', '10:00:00', 'strength', true),
+      workout('2026-11-01', '11:59:59', 'HKWorkoutActivityType(rawValue: 50)', false, 320),
       workout('2026-11-01', '16:00', 'Treadmill Run', false, 410),
+      // Exactly 2h apart (7200s) must not merge
+      workout('2026-11-02', '10:00:00', 'cardio', true, null, { title: 'Morning run' }),
+      workout('2026-11-02', '12:00:00', 'Treadmill Run', false, 400),
     ])).toEqual([
       { month: '2026-10', days: 1, total: 1, activeKcal: null, measuredWorkouts: 0 },
-      { month: '2026-11', days: 1, total: 2, activeKcal: 730, measuredWorkouts: 2 },
+      { month: '2026-11', days: 2, total: 4, activeKcal: 1130, measuredWorkouts: 3 },
     ]);
   });
 
