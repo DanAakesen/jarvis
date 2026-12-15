@@ -9,7 +9,8 @@ import type { ConversationAgentInput } from '../core/chat-agent.js';
 import type { ReflexClassifier } from '../core/reflex.js';
 import type { ToolCallStore } from '../core/tool-calls.js';
 import type { WindowsBrowserFrame } from '../core/windows-browser.js';
-import { windowsOriginForMessage, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { windowsOriginForMessage, windowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
 import { failureCopy } from '@jarvis/contracts';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
@@ -61,6 +62,7 @@ async function until(check: () => boolean, label: string, attempts = 800) {
 
 async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?: string[], extra: {
   reflexClassifier?: ReflexClassifier; toolCallStore?: ToolCallStore; modules?: BackendModule[];
+  piAuth?: Parameters<typeof buildApp>[2] extends { piAuth?: infer T } ? T : never;
 } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   const upstreamSockets: WebSocket[] = [];
@@ -95,6 +97,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       piAgent,
       ...(extra.reflexClassifier ? { reflexClassifier: extra.reflexClassifier } : {}),
       ...(extra.toolCallStore ? { toolCallStore: extra.toolCallStore } : {}),
+      ...(extra.piAuth ? { piAuth: extra.piAuth } : {}),
       modules: [...(extra.modules ?? []), createVoiceRelayModule({
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
@@ -126,7 +129,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       upstreamSockets.length === 1,
     'GPT-Live relay readiness',
   );
-  return { browser, received, upstreamEvents, upstreamSockets, broker: app.workspaceCommands, owner: config.auth.ownerObjectId };
+  return { app, browser, received, upstreamEvents, upstreamSockets, broker: app.workspaceCommands, owner: config.auth.ownerObjectId };
 }
 
 describe('GPT-Live authoritative client events', () => {
@@ -833,15 +836,17 @@ describe('GPT-Live authoritative client events', () => {
       const logs: string[] = [];
       const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
       const browserAgent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
+      let decisionCalls = 0;
       const relay = await startRelay(storeFor('720'), {
         async *stream(input) { order.push('pi'); inputs.push(input); yield 'PI answered.'; },
       }, logs, {
         reflexClassifier: {
           classify: async (_text, targets) => {
+            decisionCalls += 1;
             order.push('decision');
             await later(30);
             return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-              target: targets.find(({ choice }) => choice === 'open_web_address') ?? null };
+              target: decisionCalls === 1 ? targets.find(({ choice }) => choice === 'open_web_orca') ?? null : null };
           },
         },
         toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
@@ -915,6 +920,186 @@ describe('GPT-Live authoritative client events', () => {
       expect(frames.filter(({ kind }) => kind === 'open')).toHaveLength(1);
     }, 20_000);
 
+    it('proves Voice dispatch counts across browser open, shared-tab scroll, workspace nav, terminal errors, and PI pass-through (#2553)', async () => {
+      const inputs: ConversationAgentInput[] = [];
+      const workspaceSent: Array<Record<string, unknown>> = [];
+      const logs: string[] = [];
+      let scrolled = false;
+      let decisionStep = 0;
+      const browserAgent = createBrowserAgent(
+        { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true }) },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' as const }) },
+      );
+      const relay = await startRelay(storeFor('72058'), {
+        async *stream(input) { inputs.push(input); yield 'PI answered.'; },
+      }, logs, {
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            decisionStep += 1;
+            if (decisionStep === 1) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
+            }
+            if (decisionStep === 2) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ choice }) => choice === 'open_web_orca_new_tab') ?? null };
+            }
+            if (decisionStep === 3) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ choice }) => choice === 'browser_shared_page') ?? null };
+            }
+            if (decisionStep === 4) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: targets.find(({ arguments: a }) => a.operation === 'navigate' && a.page === 'notes') ?? null };
+            }
+            if (decisionStep === 5) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null, terminalCommand: 'missing' };
+            }
+            if (decisionStep === 6) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null, terminalCommand: 'ambiguous' };
+            }
+            if (decisionStep === 7) {
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null, terminalCommand: 'unsupported' };
+            }
+            if (decisionStep === 8) {
+              return { addressed: true, intent: 'question', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                target: null };
+            }
+            return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: false,
+              target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
+          },
+        },
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        modules: [
+          createBrowserAgentModule(browserAgent),
+          { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+        ],
+      });
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      const lease = crypto.randomUUID(), tabId = 'web-' + crypto.randomUUID(), grant = crypto.randomUUID();
+      const connection: { sessionId: string } = relay.broker.connect(relay.owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          workspaceSent.push(data.command as unknown as Record<string, unknown>);
+          setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, data.command.commandId, true));
+        }
+        return true;
+      }, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Start' }], contextPanelOpen: false,
+      }, lease);
+      const frames: WindowsBrowserFrame[] = [];
+      const tabUrls = new Map<string, string>([[tabId, 'https://www.youtube.com/']]);
+      const scrollSnapshotId = crypto.randomUUID();
+      let scrollInspectCount = 0;
+      relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        frames.push(frame);
+        if (frame.kind === 'open') tabUrls.set(frame.tabId, frame.url);
+        if (frame.kind === 'act') scrolled = true;
+        const isScrollInspect = frame.kind === 'inspect' && frame.tabId === tabId && frames.length > 4;
+        if (isScrollInspect) scrollInspectCount += 1;
+        setImmediate(() => relay.broker.windowsBrowser.receipt(
+          relay.owner, connection.sessionId, frame.id, frame.tabId, true,
+          frame.kind === 'open'
+            ? { tabId: frame.tabId }
+            : frame.kind === 'act'
+              ? { acted: true, action: 'scroll' }
+              : {
+                tabId: frame.tabId,
+                snapshotId: isScrollInspect && scrollInspectCount === 1 ? scrollSnapshotId : crypto.randomUUID(),
+                title: 'Page',
+                url: tabUrls.get(frame.tabId) ?? 'https://www.youtube.com/',
+                elements: [
+                  { index: 0, role: 'scroll area', name: 'Page', value: scrolled ? 'more above and below' : 'more below' },
+                  { index: 1, role: 'link', name: 'Home', value: '' },
+                ],
+              },
+        ));
+        return true;
+      });
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId },
+        windowsTabGrant: grant,
+      }));
+
+      // 1. Plain v1 open in the active shared tab -> 1 open + 1 inspect, 0 PI dispatches.
+      say(relay, 't58-yt', 'Open YouTube', 0, 120);
+      delegate(relay, 'del-t58-yt', 120);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-yt'), 'YouTube voice open');
+      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-yt')?.content).toContain('Opened YouTube.');
+      expect(frames.map(f => f.kind)).toEqual(['open', 'inspect']);
+      expect(frames[0]).toMatchObject({ kind: 'open', tabId, url: 'https://www.youtube.com/', create: false });
+      expect(inputs).toHaveLength(0);
+
+      // 2. Plain v1 new-tab open -> fresh unshared tab (create: true), 0 PI dispatches.
+      const beforeOrca = frames.length;
+      say(relay, 't58-orca', 'Open Orca in a new tab', 300, 450);
+      delegate(relay, 'del-t58-orca', 450);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-orca'), 'Orca new tab voice open');
+      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-orca')?.content).toContain('Opened Orca in a new tab.');
+      const orcaFrames = frames.slice(beforeOrca);
+      expect(orcaFrames.map(f => f.kind)).toEqual(['open', 'inspect']);
+      expect(orcaFrames[0]).toMatchObject({ kind: 'open', url: 'https://orca.dev/', create: true });
+      expect(orcaFrames[0]!.tabId).not.toBe(tabId);
+      expect(inputs).toHaveLength(0);
+
+      // 3. Model-driven scroll on the still-shared tab -> finishes directly on fast path, 0 PI dispatches!
+      const beforeScroll = frames.length;
+      say(relay, 't58-scroll', 'Move down a bit', 600, 720);
+      delegate(relay, 'del-t58-scroll', 720);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-scroll'), 'shared-tab voice scroll');
+      const scrollFrames = frames.slice(beforeScroll);
+      expect(scrollFrames.map(f => f.kind)).toEqual(['inspect', 'act', 'inspect']);
+      expect(scrollFrames[1]).toMatchObject({
+        kind: 'act',
+        tabId,
+        input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: scrollSnapshotId },
+      });
+      expect(inputs).toHaveLength(0);
+
+      // 4. Workspace navigation command -> finishes directly on fast path, 0 PI dispatches!
+      const beforeNav = workspaceSent.length;
+      say(relay, 't58-nav', 'Go to Notes', 900, 1020);
+      delegate(relay, 'del-t58-nav', 1020);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'del-t58-nav'), 'workspace nav voice');
+      expect(commentary(relay).find(e => e.delegation_id === 'del-t58-nav')?.content).toContain('Opened Notes.');
+      expect(workspaceSent.slice(beforeNav)).toEqual([expect.objectContaining({ operation: 'navigate', page: 'notes' })]);
+      expect(inputs).toHaveLength(0);
+
+      // 5-7. Terminal no-exec statuses (missing, ambiguous, unsupported) -> clear spoken result, 0 tool calls, 0 PI dispatches!
+      const beforeNoExecFrames = frames.length;
+      const beforeNoExecWs = workspaceSent.length;
+      for (const [id, from, label] of [['missing', 1200, 'Click the missing thing'], ['ambiguous', 1500, 'Open the item'], ['unsupported', 1800, 'Do unsupported action']] as const) {
+        say(relay, `t58-${id}`, label, from, from + 100);
+        delegate(relay, `del-t58-${id}`, from + 100);
+        await until(() => commentary(relay).some(e => e.delegation_id === `del-t58-${id}`), `voice terminal ${id}`);
+        expect(commentary(relay).find(e => e.delegation_id === `del-t58-${id}`)?.content).toEqual(expect.any(String));
+      }
+      expect(frames).toHaveLength(beforeNoExecFrames);
+      expect(workspaceSent).toHaveLength(beforeNoExecWs);
+      expect(inputs).toHaveLength(0);
+
+      // 8-9. Normal non-command + separately requested analysis beyond app data -> PI runs once for each, 0 fast-path tool calls!
+      say(relay, 't58-q', 'What is the weather?', 2100, 2200);
+      delegate(relay, 'del-t58-q', 2200);
+      await until(() => inputs.length === 1, 'non-command PI voice turn');
+      say(relay, 't58-analyze', 'Open YouTube and summarize my feed', 2400, 2500);
+      delegate(relay, 'del-t58-analyze', 2500);
+      await until(() => inputs.length === 2, 'analysis PI voice turn');
+      expect(frames).toHaveLength(beforeNoExecFrames);
+      expect(workspaceSent).toHaveLength(beforeNoExecWs);
+      expect(decisionStep).toBe(9);
+      const fastPathLogs = logs.flatMap(c => c.split('\n').filter(Boolean))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(({ msg }) => msg === 'voice.fast_path_turn');
+      expect(fastPathLogs.map(({ terminalStatus }) => terminalStatus))
+        .toEqual(['completed', 'completed', 'completed', 'completed', 'missing', 'ambiguous', 'unsupported']);
+    }, 30_000);
+
     it('takes the Windows context handshake, and later shares, switches and unshares, only from the next utterance (#2553)', async () => {
       let count = 0;
       const store = {
@@ -944,7 +1129,7 @@ describe('GPT-Live authoritative client events', () => {
       relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
         device: { kind: 'desktop' }, windows: [{ viewId: first, title: 'Forecast' }, { viewId: second, title: 'Docs' }],
         contextPanelOpen: true,
-        controlContext: { revision: 'r-1', surface: 'tasks', targets: [{ ref: 'p1', label: 'Go to Proactive page in Jarvis', actions: ['select'] }] },
+        controlContext: { revision: 'r-1', surface: 'tasks', targets: [{ ref: 'p1', label: 'Go to Proactive page in Jarvis', actions: ['select'] }], recent: [] },
       }, lease);
       // A later, foreign Windows app of the same owner: the call never moves to it.
       const foreign = relay.broker.connect(relay.owner, () => true, false, crypto.randomUUID());
@@ -994,8 +1179,9 @@ describe('GPT-Live authoritative client events', () => {
       await expect(read(first, grant)).rejects.toThrow(/Sharing ended/u);
       delegate(relay, 'heard', 400);
       await until(() => inputs.length === 2, 'the utterance heard before the switch');
-      // That utterance keeps where it was bound; the old share is still revoked for it.
-      expect(bound[1]).toMatchObject({ tabId: first, grant });
+      // That utterance keeps its bound tab (no silent retarget to second), and strips the revoked grant at dispatch.
+      expect(bound[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: first });
+      expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
       expect((await turn('switched', 600)).origin).toMatchObject({ clientId: lease, tabId: second, grant: next });
 
       // A duplicate or reordered revision changes nothing and keeps the current share.
@@ -1050,7 +1236,7 @@ describe('GPT-Live authoritative client events', () => {
         { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
       const relay = await startRelay(store, { async *stream() { yield 'PI answered.'; } }, undefined, {
         reflexClassifier: { classify: async (_text, targets) => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false,
-          wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_address') ?? null }) },
+          wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_orca') ?? null }) },
         toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
         modules: [createBrowserAgentModule(browserAgent)],
       });
@@ -1202,6 +1388,377 @@ describe('GPT-Live authoritative client events', () => {
         windowsTabGrant: grantA,
       }));
       expect(await closed).toBe(1008);
+    }, 30_000);
+
+    it('exposes bounded >12 mixed Windows controls (late rail, picker, open rows) to Voice Decision and PI fallback with validation and replay dedupe (#2553)', async () => {
+      const [{ createPiAuth }, { coreModule }] = await Promise.all([
+        import('../auth/pi-credential.js'), import('../core/index.js'),
+      ]);
+      const piAuth = createPiAuth(config.auth.tenantId, 'A'.repeat(43));
+      const lease = crypto.randomUUID();
+      const commands: Array<Record<string, unknown>> = [];
+      const toolResults: Array<Record<string, unknown>> = [];
+      const inputs: ConversationAgentInput[] = [];
+      let decisionPick: ((targets: readonly { choice: string; arguments: Readonly<Record<string, unknown>> }[]) => string | undefined) | undefined;
+      let plan: Array<Record<string, unknown>> = [];
+      const relay = await startRelay(storeFor('725'), {
+        async *stream(input) {
+          inputs.push(input);
+          for (const command of plan) {
+            const response = await relay.app.inject({
+              method: 'POST', url: '/tools/workspace_command',
+              headers: {
+                authorization: `Bearer ${piAuth.dispatch.token}`, 'content-type': 'application/json',
+                'x-jarvis-message-id': input.messageId, 'x-jarvis-pi': 'turn',
+              },
+              payload: { commandId: crypto.randomUUID(), ...command },
+            });
+            toolResults.push(response.json() as Record<string, unknown>);
+          }
+          yield 'Done.';
+        },
+      }, [], {
+        modules: [coreModule],
+        piAuth,
+        toolCallStore: { record: async () => {} } as never,
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            const picked = decisionPick?.(targets);
+            const match = picked ? targets.find(({ choice }) => choice === picked) ?? null : null;
+            return match
+              ? { addressed: true, intent: 'action' as const, confidence: 0.96, needsConfirmation: false, wholeRequest: true, target: match }
+              : { addressed: true, intent: 'action' as const, confidence: 0.4, needsConfirmation: false, wholeRequest: true, target: null };
+          },
+        },
+      });
+      const connection: { sessionId: string } = relay.broker.connect(relay.owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          const command = data.command as unknown as Record<string, unknown>;
+          commands.push(command);
+          setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, String(command.commandId), true));
+        }
+        return true;
+      }, false, lease);
+      const foreign = relay.broker.connect(relay.owner, () => true, false, crypto.randomUUID());
+      relay.broker.updateSnapshot(relay.owner, foreign.sessionId, {
+        device: { kind: 'desktop' }, windows: [], contextPanelOpen: false,
+        controlContext: { revision: 'r-other', surface: 'home', targets: [{ ref: 'evil', label: 'Foreign', actions: ['select'] }], recent: [] },
+      });
+      const mixedTargets = [
+        { ref: 'side-chat', label: 'Open Chat beside this page', actions: ['select'] as const },
+        { ref: 'edit-home', label: 'Edit Home', actions: ['select'] as const },
+        { ref: 'steps-picker', label: 'Steps', actions: ['select'] as const },
+        { ref: 'draft-1', label: 'Draft: Morning brief', actions: ['select'] as const },
+        ...Array.from({ length: 11 }, (_, index) => ({
+          ref: `rail-${index + 5}`, label: `Rail option ${index + 5}`, actions: ['select'] as const,
+        })),
+        { ref: 'rail-chat', label: 'Go to full Chat page in Jarvis', actions: ['select'] as const },
+        { ref: 'rail-search', label: 'Go to Search page in Jarvis', actions: ['select'] as const },
+        { ref: 'note-1', label: 'Note (selected) · Weekly plan', actions: ['open'] as const },
+        { ref: 'note-2', label: 'Note · Shopping list', actions: ['open'] as const },
+      ];
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [], contextPanelOpen: false,
+        controlContext: {
+          revision: 'r-voice-1', surface: 'notes', targets: mixedTargets,
+          recent: [{ ref: 'rec-open', label: 'Recent note: Hidden', actions: ['open'] }],
+        },
+      }, lease);
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      const voiceTurn = async (id: string, transcript: string, from: number) => {
+        const before = inputs.length;
+        say(relay, `${id}-in`, transcript, from, from + 100);
+        delegate(relay, id, from + 100);
+        await until(() => inputs.length > before, `voice PI turn ${id}`);
+        return inputs.at(-1)!;
+      };
+
+      // Turn 1 (PI fallback): late rail Search select + relative note open work; recent/resume/wrong-action/stale are refused.
+      plan = [
+        { operation: 'control', revision: 'r-voice-1', ref: 'rail-search', action: 'select' },
+        { operation: 'control', revision: 'r-voice-1', ref: 'note-2', action: 'open' },
+        { operation: 'control', revision: 'r-voice-1', ref: 'rec-open', action: 'open' },
+        { operation: 'control', revision: 'r-voice-1', ref: 'rail-search', action: 'open' },
+        { operation: 'control', revision: 'r-stale', ref: 'note-2', action: 'open' },
+      ];
+      const fallbackTurn = await voiceTurn('v1', 'Open the note below that', 0);
+      expect(fallbackTurn.windowsScreen).toContain('16. "Go to full Chat page in Jarvis" ref=rail-chat actions=select');
+      expect(fallbackTurn.windowsScreen).toContain('17. "Go to Search page in Jarvis" ref=rail-search actions=select');
+      expect(fallbackTurn.windowsScreen).toContain('18. "Note (selected) · Weekly plan" ref=note-1 actions=open (open 1/2)');
+      expect(fallbackTurn.windowsScreen).toContain('19. "Note · Shopping list" ref=note-2 actions=open (open 2/2)');
+      expect(fallbackTurn.windowsScreen).not.toContain('Foreign');
+      expect(fallbackTurn.windowsScreen).not.toContain('Hidden');
+      expect(toolResults.slice(0, 2)).toEqual([
+        expect.objectContaining({ outcome: 'ok', result: expect.objectContaining({ applied: true, ref: 'rail-search', action: 'select' }) }),
+        expect.objectContaining({ outcome: 'ok', result: expect.objectContaining({ applied: true, ref: 'note-2', action: 'open' }) }),
+      ]);
+      for (const refused of toolResults.slice(2, 5)) expect(refused.outcome).toBe('refused');
+
+      // Turn 2 (describe-only picker question): zero workspace commands sent while Edit Home/Steps picker & draft choices are listed.
+      const beforeDescribe = commands.length;
+      plan = [];
+      const describeTurn = await voiceTurn('v2', 'What options are in the Steps picker?', 400);
+      expect(describeTurn.windowsScreen).toContain('"Edit Home" ref=edit-home actions=select');
+      expect(describeTurn.windowsScreen).toContain('"Steps" ref=steps-picker actions=select');
+      expect(describeTurn.windowsScreen).toContain('"Draft: Morning brief" ref=draft-1 actions=select');
+      expect(commands.length).toBe(beforeDescribe);
+
+      // Turn 3 (Decision fast path on Voice): runs full Chat rail select once and finishes directly with 0 PI dispatches.
+      const beforeFastPath = commands.length;
+      const beforePiCount = inputs.length;
+      decisionPick = (targets) => targets.find(({ arguments: args }) =>
+        args.operation === 'control' && args.ref === 'rail-chat' && args.action === 'select')?.choice;
+      plan = [{ operation: 'control', revision: 'r-voice-1', ref: 'rail-chat', action: 'select' }];
+      say(relay, 'v3-in', 'Go to the Chat page', 800, 900);
+      delegate(relay, 'v3', 900);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'v3'), 'voice fast-path turn v3');
+      decisionPick = undefined;
+      expect(commentary(relay).find(e => e.delegation_id === 'v3')?.content).toBe('Selected Go to full Chat page in Jarvis.');
+      expect(inputs).toHaveLength(beforePiCount);
+      expect(commands.slice(beforeFastPath)).toEqual([
+        expect.objectContaining({ operation: 'control', revision: 'r-voice-1', ref: 'rail-chat', action: 'select' }),
+      ]);
+    }, 30_000);
+
+    it('pins starting Windows surface/tab for the whole turn, enforces next-utterance updates, and strips revoked grants (#2553)', async () => {
+      const { coreModule } = await import('../core/index.js');
+      const lease = crypto.randomUUID();
+      const tab1 = `web-${crypto.randomUUID()}`;
+      const tab2 = `web-${crypto.randomUUID()}`;
+      const grant1 = crypto.randomUUID();
+      const grant1b = crypto.randomUUID();
+      const grant2a = crypto.randomUUID();
+      const grant2b = crypto.randomUUID();
+      const grant2c = crypto.randomUUID();
+      const grant2 = crypto.randomUUID();
+      const grant3 = crypto.randomUUID();
+      const inputs: ConversationAgentInput[] = [];
+      const piOrigins: Array<WindowsTurnOrigin | undefined> = [];
+      const offeredToDecision: Array<string[]> = [];
+      let browserDoCalls = 0;
+      const seenToolOrigins: Array<WindowsTurnOrigin | undefined> = [];
+      let onClassifyStart: (() => Promise<void>) | undefined;
+      const relay = await startRelay(storeFor('726'), {
+        async *stream(input) {
+          inputs.push(input);
+          piOrigins.push(windowsOriginForMessage(relay.owner, input.messageId));
+          yield 'Handled by PI.';
+        },
+      }, [], {
+        modules: [coreModule, {
+          id: 'test-browser',
+          registerRoutes: async () => {},
+          tools: [{
+            name: 'browser_do',
+            description: 'Browser automation stub',
+            reflexSafe: true,
+            inputSchema: {
+              type: 'object',
+              properties: { goal: { type: 'string' }, url: { type: 'string' }, newTab: { type: 'boolean' } },
+              required: ['goal'],
+              additionalProperties: false,
+            },
+            execute: async () => {
+              browserDoCalls += 1;
+              const origin = windowsTurn.getStore();
+              seenToolOrigins.push(origin);
+              if (!origin?.grant || relay.broker.windowsBrowser.isRevoked(origin.grant)) {
+                throw new Error('Revoked or missing grant reached browser_do');
+              }
+              return {
+                status: 'completed',
+                actionOutcome: 'scrolled_down',
+                acted: true,
+                browser: 'shared internal browser tab',
+                tabId: origin.tabId ?? tab1,
+                steps: 1,
+                result: 'Scrolled down.',
+              };
+            },
+          }],
+        }],
+        toolCallStore: { record: async () => {} } as never,
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            offeredToDecision.push(targets.map(({ choice }) => choice));
+            if (onClassifyStart) {
+              const hook = onClassifyStart;
+              onClassifyStart = undefined;
+              await hook();
+            }
+            const sharedTarget = targets.find(({ choice }) => choice === 'browser_shared_page');
+            if (sharedTarget) {
+              return {
+                addressed: true, intent: 'action' as const, confidence: 0.96,
+                needsConfirmation: false, wholeRequest: true, target: sharedTarget,
+              };
+            }
+            return {
+              addressed: true, intent: 'action' as const, confidence: 0.96,
+              needsConfirmation: false, wholeRequest: false, target: null,
+            };
+          },
+        },
+      });
+      const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: tab1, title: 'Tab 1' }, { viewId: tab2, title: 'Tab 2' }],
+        contextPanelOpen: true,
+      }, lease);
+
+      const sendUpdate = async (revision: number, origin: Record<string, unknown>, tabGrant?: string) => {
+        const before = relay.received.filter(e => e.type === 'jarvis.voice.windows.context.result').length;
+        relay.browser.send(JSON.stringify({
+          type: 'jarvis.voice.windows.context', revision, windowsOrigin: origin,
+          ...(tabGrant ? { windowsTabGrant: tabGrant } : {}),
+        }));
+        await until(() => relay.received.filter(e => e.type === 'jarvis.voice.windows.context.result').length > before,
+          `context result ${revision}`);
+        return relay.received.filter(e => e.type === 'jarvis.voice.windows.context.result').at(-1);
+      };
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      // Bind call on desktop (no tab, no grant).
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+
+      // Case 1: desktop -> browser(tab2, grant2a) mid-utterance BEFORE fast path:
+      // must stay pinned to desktop (never converted into a browser turn or granted tab2).
+      say(relay, 'desk-mid-in', 'Scroll down', 0, 100);
+      await until(() => heard(relay, 'Scroll down'), 'partial heard on desktop');
+      expect(await sendUpdate(1, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant2a))
+        .toMatchObject({ revision: 1, applied: true });
+      delegate(relay, 'desk-mid', 100);
+      await until(() => inputs.length === 1, 'desktop turn stays desktop at PI');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[0]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'desktop' });
+      expect(inputs[0]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 2: desktop -> browser(tab2, grant2b) BETWEEN fast path and PI:
+      // must STILL stay pinned to desktop when PI starts.
+      expect(await sendUpdate(2, { sessionId: connection.sessionId, surface: 'desktop' }))
+        .toMatchObject({ revision: 2, applied: true });
+      onClassifyStart = async () => {
+        expect(await sendUpdate(3, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant2b))
+          .toMatchObject({ revision: 3, applied: true });
+      };
+      say(relay, 'desk-between-in', 'Check my day', 200, 300);
+      await until(() => heard(relay, 'Check my day'), 'partial heard before between-fast-path-and-PI switch');
+      delegate(relay, 'desk-between', 300);
+      await until(() => inputs.length === 2, 'desktop turn stays desktop after switch between fast path and PI');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'desktop' });
+      expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 3: widget -> browser(tab2, grant2c) mid-utterance:
+      // must stay pinned to widget (never converted into a browser turn).
+      expect(await sendUpdate(4, { sessionId: connection.sessionId, surface: 'widget' }))
+        .toMatchObject({ revision: 4, applied: true });
+      say(relay, 'widget-mid-in', 'Scroll down', 400, 500);
+      await until(() => heard(relay, 'Scroll down'), 'partial heard on widget');
+      expect(await sendUpdate(5, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant2c))
+        .toMatchObject({ revision: 5, applied: true });
+      delegate(relay, 'widget-mid', 500);
+      await until(() => inputs.length === 3, 'widget turn stays widget at PI');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[2]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'widget' });
+
+      // Case 4: unshared browser(tab1) -> shared browser(tab1, grant1) mid-utterance:
+      // next-utterance rule forbids mid-utterance grant escalation; the NEXT utterance receives grant1.
+      expect(await sendUpdate(6, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }))
+        .toMatchObject({ revision: 6, applied: true });
+      say(relay, 'esc-mid-in', 'Scroll down', 600, 700);
+      await until(() => heard(relay, 'Scroll down'), 'partial heard on unshared tab1');
+      expect(await sendUpdate(7, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant1))
+        .toMatchObject({ revision: 7, applied: true });
+      delegate(relay, 'esc-mid', 700);
+      await until(() => inputs.length === 4, 'unshared tab1 does not escalate mid-utterance');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(0);
+      expect(piOrigins[3]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+
+      // Next utterance starts on shared browser(tab1, grant1) -> runs fast-path shared action cleanly.
+      say(relay, 'next-shared-in', 'Scroll down', 800, 900);
+      await until(() => heard(relay, 'Scroll down'), 'next utterance on shared tab1');
+      delegate(relay, 'next-shared', 900);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'next-shared'), 'next utterance uses grant1');
+      expect(commentary(relay).find(e => e.delegation_id === 'next-shared')?.content)
+        .toBe('Scrolled down on the shared browser page.');
+      expect(browserDoCalls).toBe(1);
+      expect(seenToolOrigins[0]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1, grant: grant1 });
+
+      // Case 5: shared browser(tab1, grant1) -> grant replacement browser(tab1, grant1b) mid-utterance:
+      // grant1 is revoked immediately and grant1b is NOT substituted mid-utterance; next utterance uses grant1b.
+      say(relay, 'sub-mid-in', 'Scroll again', 1000, 1100);
+      await until(() => heard(relay, 'Scroll again'), 'partial heard before grant replacement');
+      expect(await sendUpdate(8, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant1b))
+        .toMatchObject({ revision: 8, applied: true });
+      delegate(relay, 'sub-mid', 1100);
+      await until(() => inputs.length === 5, 'replaced grant stripped without substitution');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(1);
+      expect(piOrigins[4]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+      expect(inputs[4]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 6: shared browser(tab1, grant1b) -> unshared browser(tab1) mid-utterance -> revoked grant stripped.
+      say(relay, 'unshare-mid-in', 'Scroll once more', 1200, 1300);
+      await until(() => heard(relay, 'Scroll once more'), 'partial heard before unshare');
+      expect(await sendUpdate(9, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }))
+        .toMatchObject({ revision: 9, applied: true });
+      delegate(relay, 'unshare-mid', 1300);
+      await until(() => inputs.length === 6, 'unshared turn reaches PI without revoked grant');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(1);
+      expect(piOrigins[5]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+
+      // Case 7: shared browser(tab1, grant2) -> shared browser(tab2, grant3) mid-utterance:
+      // stays pinned to unshared tab1 (no retarget to tab2, no revoked grant2, no substituted grant3).
+      expect(await sendUpdate(10, { sessionId: connection.sessionId, surface: 'browser', tabId: tab1 }, grant2))
+        .toMatchObject({ revision: 10, applied: true });
+      say(relay, 'switch-mid-in', 'Scroll this page', 1400, 1500);
+      await until(() => heard(relay, 'Scroll this page'), 'partial heard before tab switch');
+      expect(await sendUpdate(11, { sessionId: connection.sessionId, surface: 'browser', tabId: tab2 }, grant3))
+        .toMatchObject({ revision: 11, applied: true });
+      delegate(relay, 'switch-mid', 1500);
+      await until(() => inputs.length === 7, 'tab-switched turn preserves tab1 without revoked grant');
+      expect(offeredToDecision.at(-1)).not.toContain('browser_shared_page');
+      expect(browserDoCalls).toBe(1);
+      expect(piOrigins[6]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab1 });
+      expect(inputs[6]?.windowsVoiceTabShared).toBeUndefined();
+
+      // Case 8: same-client SSE reconnect (`connection` closes, new SSE `connection2` connects with the same
+      // `windowsClientId` and posts snapshot) preserves the unchanged Voice tab grant (`grant3` on `tab2`) cleanly
+      // without revoking it, and delivers the next shared browser turn to `connection2`.
+      connection.close();
+      const connection2 = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection2.sessionId, {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: tab1, title: 'Tab 1' }, { viewId: tab2, title: 'Tab 2' }],
+        contextPanelOpen: true,
+      }, lease);
+      expect(await sendUpdate(12, { sessionId: connection2.sessionId, surface: 'browser', tabId: tab2 }, grant3))
+        .toMatchObject({ revision: 12, applied: true });
+      expect(relay.broker.windowsBrowser.isRevoked(grant3)).toBe(false);
+      say(relay, 'reconnect-shared-in', 'Scroll down', 1600, 1700);
+      await until(() => heard(relay, 'Scroll down'), 'utterance after same-client SSE reconnect');
+      delegate(relay, 'reconnect-shared', 1700);
+      await until(() => commentary(relay).some(e => e.delegation_id === 'reconnect-shared'),
+        'reconnected SSE preserves unchanged grant3');
+      expect(commentary(relay).find(e => e.delegation_id === 'reconnect-shared')?.content)
+        .toBe('Scrolled down on the shared browser page.');
+      expect(browserDoCalls).toBe(2);
+      expect(seenToolOrigins[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: tab2, grant: grant3 });
     }, 30_000);
 
     it('times a PI Voice turn on the relay clock, from the handover to PI to the spoken answer', async () => {

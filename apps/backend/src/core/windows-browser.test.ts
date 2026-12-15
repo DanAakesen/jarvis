@@ -11,6 +11,7 @@ import { createConversationModule } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
 import type { ToolCallStore } from './tool-calls.js';
 import { createBrowserAgent, createBrowserAgentModule, createJevBrowserPlanner } from './browser-agent.js';
+import type { DecisionTarget } from './decision-provider.js';
 import {
   isInternalBrowserConfirmationKeySequence,
   isIrreversibleKeySequence,
@@ -18,16 +19,22 @@ import {
   isSafeKeySequence,
 } from './keyboard-actions.js';
 import { confirmToolCall } from './tool-calls.js';
+import { classifyResultStatus } from '../pi/action-outcome.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
-import { WorkspaceCommandBroker } from './workspace-commands.js';
+import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
 import {
-  createJevReflexClassifier, findChatReflexReplay, reflexTurnNote, registerChatReflex, runReflexTurn, startWindowsVoiceFastPath,
-  webOpenReply, windowsFastPathOutcome, windowsReflexBudgetMs, type ReflexClassifier,
+  browserSharedTerminal, createJevReflexClassifier, createReflexTargets, findChatReflexReplay, maxDecisionChoices,
+  maxDecisionRequestBytes, reflexTurnNote, registerChatReflex, runReflexTurn, spokenWebChoices,
+  startWindowsVoiceFastPath, webOpenReply, webOpenTerminal, windowsFastPathOutcome, windowsReflexBudgetMs,
+  windowsTerminalChoices, workspaceCommandTerminal, type ReflexClassifier, type ReflexTarget,
+  type WindowsCommandTargetProvider,
 } from './reflex.js';
-import { namesTrustedWebDestination, webOpenRequest } from './web-destinations.js';
+import {
+  buildSpokenDomainTokenPlan, extractExplicitWebUrls, listWindowsWebDestinations, resolveSpokenWebDestination,
+} from './web-destinations.js';
 
 describe('Windows pane operations', () => {
   it('accepts one exact owner/session/tab acknowledgement and cancels abandoned operations', async () => {
@@ -481,17 +488,15 @@ describe('Windows pane operations', () => {
     for (let i = 0; i < 6; i += 1) await Promise.resolve();
     expect(sent.map((f) => f.kind)).toEqual(['open']);
 
-    // Acknowledge open -> now inspect is sent (selectTab, runClause, done verification) -> completes.
+    // Acknowledge open -> now inspect is sent (selectTab reused by step 1, then done verification) -> completes.
     expect(channel.receipt('owner', sessionId, sent[0]!.id, tabId, true, { tabId })).toBe(true);
     await waitForSent(2);
     expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect']);
     const snap = { tabId, snapshotId: randomUUID(), title: 'Example', url: 'https://example.org/', elements: [] };
     expect(channel.receipt('owner', sessionId, sent[1]!.id, tabId, true, snap)).toBe(true);
     await waitForSent(3);
+    expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect', 'inspect']);
     expect(channel.receipt('owner', sessionId, sent[2]!.id, tabId, true, snap)).toBe(true);
-    await waitForSent(4);
-    expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect', 'inspect', 'inspect']);
-    expect(channel.receipt('owner', sessionId, sent[3]!.id, tabId, true, snap)).toBe(true);
     await expect(runPromise).resolves.toMatchObject({ status: 'completed', tabId });
   });
 
@@ -789,8 +794,16 @@ describe('Windows pane operations', () => {
     expect(noActResult.result).not.toContain('call again with mode "act"');
 
     // When an action WAS taken, hitting the step limit throws an outcomeUnknown failure saying actions already ran.
+    let actedStep = 0;
     const actedAgent = createBrowserAgent(
-      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
+      {
+        decide: async () => {
+          actedStep += 1;
+          return actedStep === 1
+            ? { operation: 'click', targetIndex: 0, confidence: 1 }
+            : { operation: 'done', confidence: 1 };
+        },
+      },
       { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
       { maxSteps: 2 },
     );
@@ -1414,7 +1427,7 @@ describe('Windows pane operations', () => {
     let sharedBody: Record<string, unknown> | undefined;
     let unsharedBody: Record<string, unknown> | undefined;
     const capturePlanner = (store: (body: Record<string, unknown>) => void) => createJevBrowserPlanner(
-      async () => ({ endpoint: 'https://jev.invalid/decide', model: 'jev', token: 'tok' }),
+      async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev', token: 'tok' }),
       (async (_url: unknown, init?: RequestInit) => {
         store(JSON.parse(String(init?.body)) as Record<string, unknown>);
         return new Response(JSON.stringify({
@@ -1430,7 +1443,7 @@ describe('Windows pane operations', () => {
     );
     await windowsTurn.run(origin, () =>
       sharedPlannerAgent.runSharedTask({ goal: 'Press Ctrl+L then Enter', screenDescription: 'Docs tab' }, sharedRequest, new AbortController().signal));
-    const sharedKeyCriteria = ((sharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence.criteria);
+    const sharedKeyCriteria = ((sharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence!.criteria);
     const sharedLabels = Object.entries(sharedKeyCriteria).filter(([k]) => k !== 'none').map(([, v]) => v);
     expect(sharedLabels).toContain('Tab');
     expect(sharedLabels).toContain('Ctrl+A');
@@ -1455,14 +1468,14 @@ describe('Windows pane operations', () => {
     const unsharedDo = createBrowserAgentModule(unsharedPlannerAgent).tools.find((t) => t.name === 'browser_do')!;
     await windowsTurn.run(origin, () =>
       unsharedDo.execute({ goal: 'Open docs and click Guide', url: 'https://example.org/docs' }, unsharedReq, new AbortController().signal));
-    const unsharedKeyCriteria = ((unsharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence.criteria);
+    const unsharedKeyCriteria = ((unsharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence!.criteria);
     expect(Object.keys(unsharedKeyCriteria)).toEqual(['none']);
   });
 
   it('marks abort or run deadline during the first in-flight open or act as outcomeUnknown instead of ToolRefusal', async () => {
     const tabId = 'web-' + randomUUID();
     const grant = randomUUID();
-    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+    const origin: WindowsTurnOrigin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser', tabId };
 
     // 1. User abort while FIRST open is in flight through WindowsBrowserChannel (rethrows outcomeUnknown before abort branch).
     const channel = new WindowsBrowserChannel();
@@ -1881,29 +1894,32 @@ describe('opening one web destination through the Windows Decision fast path, in
     }) as unknown as FastifyRequest;
     const offered: Array<Array<{ choice: string; arguments: Readonly<Record<string, unknown>> }>> = [];
     /**
-     * Decision's stand-in: it records the choices it was given and picks one by name (or the main agent), and says
-     * whether that choice is the whole request.
+     * Decision's stand-in: it records the choices it was given and picks one by name (or a terminal Windows command choice
+     * or the main agent), and says whether that choice is the whole request.
      */
-    const decision = (choice: string, wholeRequest = true): ReflexClassifier => ({
+    const decision = (
+      choice: string,
+      wholeRequest = true,
+      overrides: Partial<{ confidence: number; needsConfirmation: boolean; intent: 'action' | 'question' | 'other'; addressed: boolean }> = {},
+    ): ReflexClassifier => ({
       classify: async (_text, targets) => {
         offered.push(targets.map(({ choice: id, arguments: args }) => ({ choice: id, arguments: args })));
-        return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest,
-          target: targets.find(({ choice: id }) => id === choice) ?? null };
+        const terminalCommand = choice === windowsTerminalChoices.missing ? 'missing'
+          : choice === windowsTerminalChoices.ambiguous ? 'ambiguous'
+            : choice === windowsTerminalChoices.unsupported ? 'unsupported'
+              : undefined;
+        return {
+          addressed: overrides.addressed ?? true,
+          intent: overrides.intent ?? 'action',
+          confidence: overrides.confidence ?? 0.95,
+          needsConfirmation: overrides.needsConfirmation ?? false,
+          wholeRequest,
+          target: terminalCommand ? null : targets.find(({ choice: id }) => id === choice) ?? null,
+          ...(terminalCommand ? { terminalCommand } : {}),
+        };
       },
     });
-    /**
-     * A mistaken Decision: it takes the site's open if offered, otherwise any browser or PC app choice, and calls it the
-     * whole request with full confidence. Only the server's own checks stand between it and opening the wrong thing.
-     */
-    const mistaken: ReflexClassifier = {
-      classify: async (_text, targets) => {
-        offered.push(targets.map(({ choice: id, arguments: args }) => ({ choice: id, arguments: args })));
-        return { addressed: true, intent: 'action', confidence: 1, needsConfirmation: false, wholeRequest: true,
-          target: targets.find(({ choice: id }) => id === 'open_web_address') ??
-            targets.find(({ tool }) => tool.name === 'browser_do' || tool.name === 'pc_open') ?? null };
-      },
-    };
-    return { panel, chrome, decide, request, rows, activityEvents, offered, decision, mistaken };
+    return { panel, chrome, decide, request, rows, activityEvents, offered, decision };
   }
 
   const chat = (request: FastifyRequest, classifier: ReflexClassifier, text: string, messageId: string, origin: WindowsTurnOrigin | null = desktop) =>
@@ -1911,31 +1927,33 @@ describe('opening one web destination through the Windows Decision fast path, in
   const voice = (request: FastifyRequest, classifier: ReflexClassifier, text: string, messageId: string, origin: WindowsTurnOrigin = desktop) =>
     startWindowsVoiceFastPath(request, classifier, text, messageId, origin, new AbortController().signal);
 
-  it('opens a named, bare or written destination from cold Chat and Voice only at its verified address, and ends the turn from the receipt', async () => {
-    const cases: Array<[text: string, url: string, name: string]> = [
-      ['Open YouTube', 'https://www.youtube.com/', 'YouTube'],
-      ['go to YouTube', 'https://www.youtube.com/', 'YouTube'],
-      ['open youtube.com', 'https://www.youtube.com/', 'YouTube'],
-      ['Could you pull up you tube for me?', 'https://www.youtube.com/', 'YouTube'],
-      ['Kan du åbne YouTube for mig?', 'https://www.youtube.com/', 'YouTube'],
-      ['Jarvis, please open the Orca website.', 'https://orca.dev/', 'Orca'],
-      ['Open https://www.youtube.com/', 'https://www.youtube.com/', 'YouTube'],
-      ['Open www.youtube.com', 'https://www.youtube.com/', 'YouTube'],
-      ['Open Orca', 'https://orca.dev/', 'Orca'],
-      ['go to orca.dev', 'https://orca.dev/', 'Orca'],
-      ['Open https://example.org/docs', 'https://example.org/docs', 'example.org'],
+  it('opens a named, bare or written destination from cold Chat and Voice only at its verified address without hardcoded language routing', async () => {
+    const cases: Array<[text: string, choice: string, url: string, name: string]> = [
+      ['Open YouTube', 'open_web_youtube', 'https://www.youtube.com/', 'YouTube'],
+      ['go to YouTube', 'open_web_youtube', 'https://www.youtube.com/', 'YouTube'],
+      ['open youtube.com', 'open_web_youtube', 'https://www.youtube.com/', 'YouTube'],
+      ['Could you pull up you tube for me?', 'open_web_youtube', 'https://www.youtube.com/', 'YouTube'],
+      ['Kan du åbne YouTube for mig?', 'open_web_youtube', 'https://www.youtube.com/', 'YouTube'],
+      ['Jarvis, please open the Orca website.', 'open_web_orca', 'https://orca.dev/', 'Orca'],
+      ['Open https://www.youtube.com/', 'open_web_youtube', 'https://www.youtube.com/', 'YouTube'],
+      ['Open www.youtube.com', 'open_web_youtube', 'https://www.youtube.com/', 'YouTube'],
+      ['Open Orca', 'open_web_orca', 'https://orca.dev/', 'Orca'],
+      ['go to orca.dev', 'open_web_orca', 'https://orca.dev/', 'Orca'],
+      ['Open https://example.org/docs', 'open_web_url', 'https://example.org/docs', 'example.org'],
     ];
-    for (const [index, [text, url, name]] of cases.entries()) {
+    for (const [index, [text, choice, url, name]] of cases.entries()) {
       for (const channel of ['chat', 'voice'] as const) {
         const { panel, chrome, decide, request, rows, offered, decision } = fixture({ inspect: (op) => page(op.tabId, url) });
         const messageId = `9301${index}${channel === 'chat' ? 1 : 2}`;
         const label = `${channel}: ${text}`;
-        const reply = channel === 'chat'
-          ? (await chat(request(), decision('open_web_address'), text, messageId))?.reply
-          : (await voice(request('/voice/relay'), decision('open_web_address'), text, messageId)).reply;
-        // The verified address is the only choice: no generic browser task and no PC app may take the same words.
-        expect(offered, label).toEqual([[{ choice: 'open_web_address', arguments: { goal: `Open ${url}`, url } }]]);
-        expect(reply, label).toBe(`Opened ${name}.`);
+        const outcome = channel === 'chat'
+          ? await chat(request(), decision(choice), text, messageId)
+          : await voice(request('/voice/relay'), decision(choice), text, messageId);
+        // Trusted sites and explicit URLs are offered as typed choices; regex PC app scraping is never offered on Windows.
+        expect(offered.at(-1)!.filter(({ arguments: args }) => args.target === 'app'), label).toEqual([]);
+        expect(offered.at(-1), label).toContainEqual({ choice, arguments: { goal: `Open ${url}`, url } });
+        expect(outcome?.reply, label).toBe(`Opened ${name}.`);
+        expect(outcome?.terminalStatus, label).toBe('completed');
         expect(panel.mock.calls.map(([, op]) => op), label).toEqual([
           { kind: 'open', tabId: expect.stringMatching(/^web-/u), url, create: true },
           { kind: 'inspect', tabId: expect.stringMatching(/^web-/u) },
@@ -1949,29 +1967,28 @@ describe('opening one web destination through the Windows Decision fast path, in
     // From an unshared originating internal browser tab, the destination opens in that tab (create: false).
     const { panel, request, decision } = fixture();
     const tabId = 'web-' + randomUUID();
-    const action = await chat(request(), decision('open_web_address'), 'Open YouTube', '9302', { ...desktop, surface: 'browser', tabId });
-    expect(action).toMatchObject({ reply: 'Opened YouTube.', result: { status: 'completed', tabId } });
+    const action = await chat(request(), decision('open_web_youtube'), 'Open YouTube', '9302', { ...desktop, surface: 'browser', tabId });
+    expect(action).toMatchObject({ reply: 'Opened YouTube.', terminalStatus: 'completed', result: { status: 'completed', tabId } });
     expect(panel.mock.calls[0]?.[1]).toEqual({ kind: 'open', tabId, url: 'https://www.youtube.com/', create: false });
 
     // PI never runs for these turns; if anything asks again for the same message it gets the receipt, not a second open.
     const finish = registerChatReflex('9303');
     const repeat = fixture();
-    finish(await chat(repeat.request(), repeat.decision('open_web_address'), 'Open YouTube', '9303'));
+    finish(await chat(repeat.request(), repeat.decision('open_web_youtube'), 'Open YouTube', '9303'));
     await expect(findChatReflexReplay('9303', 'browser_do', { goal: 'Open YouTube', url: 'https://www.youtube.com/watch' }))
       .resolves.toMatchObject({ outcome: 'refused', result: { fastPath: { outcome: 'ok' } } });
     expect(repeat.panel).toHaveBeenCalledTimes(2);
   });
 
   it('opens an explicit new tab fresh in the originating app, never in the tab Dan is on or under its share, in Chat and Voice (#2553)', async () => {
-    const cases: Array<[text: string, url: string, name: string]> = [
-      ['Open YouTube in a new tab', 'https://www.youtube.com/', 'YouTube'],
-      ['open youtube.com in a new browser tab please', 'https://www.youtube.com/', 'YouTube'],
-      ['Åbn Orca i en ny fane', 'https://orca.dev/', 'Orca'],
-      ['Open https://example.org/docs in a new tab', 'https://example.org/docs', 'example.org'],
+    const cases: Array<[text: string, choice: string, url: string, name: string]> = [
+      ['Open YouTube in a new tab', 'open_web_youtube_new_tab', 'https://www.youtube.com/', 'YouTube'],
+      ['open youtube.com in a new browser tab please', 'open_web_youtube_new_tab', 'https://www.youtube.com/', 'YouTube'],
+      ['Åbn Orca i en ny fane', 'open_web_orca_new_tab', 'https://orca.dev/', 'Orca'],
+      ['Open https://example.org/docs in a new tab', 'open_web_url_new_tab', 'https://example.org/docs', 'example.org'],
     ];
     let index = 0;
-    for (const [text, url, name] of cases) {
-      expect(webOpenRequest(text), text).toEqual({ name, url, newTab: true });
+    for (const [text, choice, url, name] of cases) {
       for (const channel of ['chat', 'voice'] as const) {
         for (const tab of ['none', 'unshared', 'shared'] as const) {
           const label = `${channel}, ${tab} tab: ${text}`;
@@ -1980,11 +1997,12 @@ describe('opening one web destination through the Windows Decision fast path, in
           const grant = randomUUID();
           const origin: WindowsTurnOrigin = tab === 'none' ? desktop : { ...desktop, surface: 'browser', tabId };
           const messageId = `9316${index += 1}`;
-          const reply = channel === 'chat'
-            ? (await chat(request('/chat', tab === 'shared' ? { id: tabId, grant } : undefined), decision('open_web_address'), text, messageId, origin))?.reply
-            : (await voice(request('/voice/relay'), decision('open_web_address'), text, messageId, tab === 'shared' ? { ...origin, grant } : origin)).reply;
-          expect(offered, label).toEqual([[{ choice: 'open_web_address', arguments: { goal: `Open ${url}`, url, newTab: true } }]]);
-          expect(reply, label).toBe(`Opened ${name} in a new tab.`);
+          const outcome = channel === 'chat'
+            ? await chat(request('/chat', tab === 'shared' ? { id: tabId, grant } : undefined), decision(choice), text, messageId, origin)
+            : await voice(request('/voice/relay'), decision(choice), text, messageId, tab === 'shared' ? { ...origin, grant } : origin);
+          expect(offered.at(-1), label).toContainEqual({ choice, arguments: { goal: `Open ${url}`, url, newTab: true } });
+          expect(outcome?.reply, label).toBe(`Opened ${name} in a new tab.`);
+          expect(outcome?.terminalStatus, label).toBe('completed');
           // The same Windows app, as its desktop: no tab of its own and no grant, so the open makes a fresh tab.
           const fresh = panel.mock.calls[0]![1].tabId;
           expect(fresh, label).not.toBe(tabId);
@@ -1998,52 +2016,54 @@ describe('opening one web destination through the Windows Decision fast path, in
       }
     }
 
-    // Never success on a wrong, absent or refused receipt for the new tab: an unconfirmed open is said to be unknown, and a
-    // refusal (here the tab limit) leaves the turn to PI with that refusal, never a second open.
+    // Never success on a wrong, absent or refused receipt for the new tab: every identified command returns a clear
+    // terminal reply directly (zero PI fallback, zero retry).
     const unknown = 'I asked the browser to open YouTube in a new tab, but it did not confirm, so I cannot tell whether it opened. ' +
       'I did not try again; check the browser first.';
-    for (const [open, outcome, reply] of [
-      [(op: WindowsBrowserRequest) => ({ tabId: `${op.tabId}-other` }), 'error', unknown],
-      [() => undefined, 'error', unknown],
-      [() => { throw new ToolRefusal('The internal browser already has its most tabs open.'); }, 'refused', undefined],
+    for (const [open, outcome, terminalStatus, reply] of [
+      [(op: WindowsBrowserRequest) => ({ tabId: `${op.tabId}-other` }), 'error', 'unverified', unknown],
+      [() => undefined, 'error', 'unverified', unknown],
+      [() => { throw new ToolRefusal('The internal browser already has its most tabs open.'); }, 'refused', 'refused',
+        'I did not open YouTube in a new tab: The internal browser already has its most tabs open.'],
     ] as const) {
       const { panel, request, decision } = fixture({ open });
-      const action = await chat(request(), decision('open_web_address'), 'Open YouTube in a new tab', `9317${index += 1}`);
-      expect(action).toMatchObject({ outcome });
-      expect(action?.reply).toBe(reply);
+      const action = await chat(request(), decision('open_web_youtube_new_tab'), 'Open YouTube in a new tab', `9317${index += 1}`);
+      expect(action).toMatchObject({ outcome, terminalStatus, reply });
       expect(panel.mock.calls.filter(([, op]) => op.kind === 'open')).toHaveLength(1);
     }
 
     // PI never runs, and a repeat for the same message gets the receipt instead of a second new tab.
     const finish = registerChatReflex('93180');
     const repeat = fixture();
-    finish(await chat(repeat.request(), repeat.decision('open_web_address'), 'Open YouTube in a new tab', '93180'));
+    finish(await chat(repeat.request(), repeat.decision('open_web_youtube_new_tab'), 'Open YouTube in a new tab', '93180'));
     await expect(findChatReflexReplay('93180', 'browser_do', { goal: 'Open YouTube', url: 'https://www.youtube.com/', newTab: true }))
       .resolves.toMatchObject({ outcome: 'refused', result: { fastPath: { outcome: 'ok' } } });
     expect(repeat.panel.mock.calls.filter(([, op]) => op.kind === 'open')).toHaveLength(1);
 
-    // The widget has no internal browser to open a tab in.
+    // The widget has no internal browser to open a tab in; Decision can return windows_command_unsupported directly.
     const widget = fixture();
-    await chat(widget.request(), widget.decision('open_web_address'), 'Open YouTube in a new tab', '93181', { ...desktop, surface: 'widget' });
-    expect(widget.offered.at(-1)!.filter(({ choice }) => choice === 'open_web_address')).toEqual([]);
+    const widgetAction = await chat(widget.request(), widget.decision(windowsTerminalChoices.unsupported),
+      'Open YouTube in a new tab', '93181', { ...desktop, surface: 'widget' });
+    expect(widget.offered.at(-1)!.filter(({ choice }) => choice.startsWith('open_web_'))).toEqual([]);
+    expect(widgetAction).toMatchObject({ terminalStatus: 'unsupported', reply: expect.stringMatching(/not supported in the compact widget/iu) });
     expect(widget.panel).not.toHaveBeenCalled();
   });
 
-  it('reuses the tab Dan last selected for a plain open from the desktop, in Chat and Voice, and opens nothing when the app’s tabs are unknown (#2553)', async () => {
+  it('reuses the tab Dan last selected for a plain open from the desktop, in Chat and Voice, and returns terminal unsupported when the app’s tabs are unknown (#2553)', async () => {
     const selected = 'web-' + randomUUID();
     let index = 0;
-    for (const [text, url, name] of [
-      ['Open youtube.com', 'https://www.youtube.com/', 'YouTube'],
-      ['go to https://example.org/docs', 'https://example.org/docs', 'example.org'],
-      ['Kan du åbne YouTube for mig?', 'https://www.youtube.com/', 'YouTube'],
+    for (const [text, choice, url, name] of [
+      ['Open youtube.com', 'open_web_youtube', 'https://www.youtube.com/', 'YouTube'],
+      ['go to https://example.org/docs', 'open_web_url', 'https://example.org/docs', 'example.org'],
+      ['Kan du åbne YouTube for mig?', 'open_web_youtube', 'https://www.youtube.com/', 'YouTube'],
     ] as const) {
       for (const channel of ['chat', 'voice'] as const) {
         const label = `${channel}: ${text}`;
         const { panel, chrome, decide, request, decision } = fixture({ inspect: (op) => page(op.tabId, url) }, selected);
         const messageId = `9319${index += 1}`;
         const reply = channel === 'chat'
-          ? (await chat(request(), decision('open_web_address'), text, messageId))?.reply
-          : (await voice(request('/voice/relay'), decision('open_web_address'), text, messageId)).reply;
+          ? (await chat(request(), decision(choice), text, messageId))?.reply
+          : (await voice(request('/voice/relay'), decision(choice), text, messageId)).reply;
         expect(reply, label).toBe(`Opened ${name}.`);
         expect(panel.mock.calls.map(([turn, op]) => ({ turn, op })), label).toEqual([
           { turn: desktop, op: { kind: 'open', tabId: selected, url, create: false } },
@@ -2055,20 +2075,21 @@ describe('opening one web destination through the Windows Decision fast path, in
     }
     // An explicit new tab still makes a fresh one beside it.
     const fresh = fixture({}, selected);
-    await chat(fresh.request(), fresh.decision('open_web_address'), 'Open YouTube in a new tab', '93195');
+    await chat(fresh.request(), fresh.decision('open_web_youtube_new_tab'), 'Open YouTube in a new tab', '93195');
     expect(fresh.panel.mock.calls[0]?.[1]).toEqual({ kind: 'open', tabId: expect.not.stringMatching(selected), url: 'https://www.youtube.com/', create: true });
-    // The app has not reported its tabs: nothing opens and the refusal goes to PI, never a guessed or new tab.
+    // The app has not reported its tabs: nothing opens and the fast path returns a clear terminal unsupported reply (no PI fallback).
     for (const channel of ['chat', 'voice'] as const) {
       const unknown = fixture({}, 'unreported');
       const action = channel === 'chat'
-        ? await chat(unknown.request(), unknown.decision('open_web_address'), 'Open YouTube', `93196${channel}`)
-        : await voice(unknown.request('/voice/relay'), unknown.decision('open_web_address'), 'Open YouTube', `93196${channel}`);
-      expect(action?.reply, channel).toBeUndefined();
+        ? await chat(unknown.request(), unknown.decision('open_web_youtube'), 'Open YouTube', `93196${channel}`)
+        : await voice(unknown.request('/voice/relay'), unknown.decision('open_web_youtube'), 'Open YouTube', `93196${channel}`);
+      expect(action?.terminalStatus, channel).toBe('unsupported');
+      expect(action?.reply, channel).toContain('has not reported its internal browser tabs');
       expect(unknown.panel, channel).not.toHaveBeenCalled();
     }
   });
 
-  it('opens the destination in the tab shared with the turn, in Chat and Voice, and stops on a consent page without acting', async () => {
+  it('opens the destination or runs shared-tab actions directly on the fast path, and stops on a consent page without acting', async () => {
     const consent = (op: WindowsBrowserRequest) => ({ tabId: op.tabId, snapshotId: randomUUID(), title: 'Before you continue to YouTube',
       url: 'https://consent.youtube.com/m', elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }] });
     for (const channel of ['chat', 'voice'] as const) {
@@ -2077,175 +2098,492 @@ describe('opening one web destination through the Windows Decision fast path, in
       const grant = randomUUID();
       const origin = { ...desktop, surface: 'browser' as const, tabId };
       const turnRequest = channel === 'chat' ? request('/chat', { id: tabId, grant }) : request('/voice/relay');
-      const reply = channel === 'chat'
-        ? (await chat(turnRequest, decision('open_web_address'), 'Open YouTube', `9304${channel}`, origin))?.reply
-        : (await voice(turnRequest, decision('open_web_address'), 'Open YouTube', `9304${channel}`, { ...origin, grant })).reply;
-      expect(offered, channel).toEqual([[{ choice: 'open_web_address', arguments: { goal: 'Open https://www.youtube.com/', url: 'https://www.youtube.com/' } }]]);
+      const outcome = channel === 'chat'
+        ? await chat(turnRequest, decision('open_web_youtube'), 'Open YouTube', `9304${channel}`, origin)
+        : await voice(turnRequest, decision('open_web_youtube'), 'Open YouTube', `9304${channel}`, { ...origin, grant });
+      expect(offered.at(-1), channel).toContainEqual({ choice: 'open_web_youtube', arguments: { goal: 'Open https://www.youtube.com/', url: 'https://www.youtube.com/' } });
+      expect(offered.at(-1), channel).toContainEqual({ choice: 'browser_shared_page', arguments: { goal: 'Open YouTube' } });
       expect(panel.mock.calls.map(([turn, op]) => ({ grant: turn.grant, ...op })), channel).toEqual([
         { grant, kind: 'open', tabId, url: 'https://www.youtube.com/', create: false },
         { grant, kind: 'inspect', tabId },
       ]);
       expect(decide, channel).not.toHaveBeenCalled();
       expect(chrome, channel).not.toHaveBeenCalled();
-      expect(reply, channel).toBe('Opened YouTube, but it is showing a consent page. I left it there without clicking anything.');
+      expect(outcome?.reply, channel).toBe('Opened YouTube, but it is showing a consent page. I left it there without clicking anything.');
+      expect(outcome?.terminalStatus, channel).toBe('unverified');
       expect(turnRequest.log.warn, channel).toHaveBeenCalledWith({ reason: 'fast_path_stopped', surface: 'shared_internal_browser' }, 'browser_do.opened_unverified');
       expect(turnRequest.log.info, channel).toHaveBeenCalledWith(
         { surface: 'shared_internal_browser', openMs: expect.any(Number), readMs: expect.any(Number) }, 'browser_do.fast_open');
     }
 
-    // An ordinary task on the shared tab keeps its generic browser choice.
+    // On a shared tab, Decision receives both open_web_* and browser_shared_page; choosing browser_shared_page finishes directly.
     const ordinary = fixture();
     const tabId = 'web-' + randomUUID();
-    await chat(ordinary.request('/chat', { id: tabId, grant: randomUUID() }), ordinary.decision('main_agent'), 'Scroll down', '9305',
-      { ...desktop, surface: 'browser', tabId });
-    expect(ordinary.offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { goal: 'Scroll down' } }]);
+    const sharedAction = await chat(ordinary.request('/chat', { id: tabId, grant: randomUUID() }),
+      ordinary.decision('browser_shared_page'), 'Scroll down', '9305', { ...desktop, surface: 'browser', tabId });
+    expect(ordinary.offered.at(-1)).toContainEqual({ choice: 'browser_shared_page', arguments: { goal: 'Scroll down' } });
+    expect(ordinary.offered.at(-1)).toContainEqual({ choice: 'open_web_youtube', arguments: { goal: 'Open https://www.youtube.com/', url: 'https://www.youtube.com/' } });
+    expect(sharedAction).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: expect.any(String) });
   });
 
-  it('offers the open only for a whole request to open one listed site, so even a mistaken Decision opens nothing else, in Chat and Voice, shared or not', async () => {
-    // Each names a listed site or an address, but asks for more, something else, or not in a plain open.
-    const ineligible = [
-      'Open YouTube and search for jazz', 'Open YouTube, then play some jazz', 'Open YouTube or Orca', 'Open youtube.com or vimeo.com',
-      "Don't open YouTube", 'Do not open YouTube', 'Never open Orca', 'Remind me to open YouTube', 'Open YouTube at 5 pm',
-      'Open YouTube tomorrow', 'Open YouTube in 10 minutes', 'Open YouTube if it is up', 'What is YouTube?', 'Is Orca down?',
-      'Tell me about Orca', 'Open YouTube?', 'Open YouTube in Chrome', 'Open YouTube in Edge', 'Open YouTube in Firefox',
-      'Open YouTube in the external browser', 'Open youtube.com/feed/subscriptions',
-      'Pause the YouTube video', 'Click the first YouTube result', 'Search YouTube for jazz', 'Sign in to Orca',
-      'Open https://www.youtube.com/ and click Sign in', 'Open https://www.youtube.com/ in Chrome', 'Open YouTube at https://vimeo.com/',
-      'Can you open https://www.youtube.com/?', "Don't open https://www.youtube.com/", 'Remind me to open https://www.youtube.com/',
-      'Open https://www.dr.dk/nyheder/indland/kæmpe-køer-på-motorvejen-efter-ulykke-ved-køge-bugt-politiet-efterlyser-vidner-til-uheldet-på-e45',
-      `Open YouTube ${'please '.repeat(30)}`, 'Open dan@example.com', 'Open https://user:pass@example.org/',
-      'Åbn YouTube og søg efter jazz', 'Åbn ikke YouTube', 'Mind mig om at åbne YouTube', 'Åbn YouTube i Chrome',
-      'Åbn YouTube klokken 17', 'Hvad er Orca?', 'Åbn Orca-appen',
-      // A new tab is only a place to open one site, never more of the request or a second new tab.
-      'Open YouTube in a new tab and search for jazz', "Don't open YouTube in a new tab", 'Open YouTube in a new tab in Chrome',
-      'Open YouTube in a new tab in a new tab', 'Open a new tab', 'Open YouTube in a new window', 'Remind me to open YouTube in a new tab',
-      'Åbn YouTube i en ny fane og søg efter jazz', 'Åbn ikke YouTube i en ny fane',
-    ];
-    let index = 0;
-    for (const text of ineligible) {
-      expect(webOpenRequest(text), text).toBeUndefined();
-      for (const channel of ['chat', 'voice'] as const) {
-        for (const shared of [false, true]) {
-          const label = `${channel}${shared ? ', shared tab' : ''}: ${text}`;
-          const { panel, chrome, request, offered, mistaken } = fixture();
-          const tabId = 'web-' + randomUUID();
-          const grant = randomUUID();
-          const origin: WindowsTurnOrigin = shared ? { ...desktop, surface: 'browser', tabId } : desktop;
-          const messageId = `9306${index += 1}`;
-          const finish = registerChatReflex(messageId);
-          if (channel === 'chat') {
-            finish(await chat(request('/chat', shared ? { id: tabId, grant } : undefined), mistaken, text, messageId, origin));
-          } else {
-            await voice(request('/voice/relay'), mistaken, text, messageId, shared ? { ...origin, grant } : origin);
-          }
-          const choices = offered.at(-1)!;
-          // Checked before Decision answers: no open, and no PC app or browser task that could open the site instead.
-          expect(choices.filter(({ choice }) => choice === 'open_web_address'), label).toEqual([]);
-          expect(choices.filter(({ arguments: args }) => args.target === 'app'), label).toEqual([]);
-          // Only a shared tab keeps its page task, which acts on the page already there and has no address to open.
-          expect(choices, label).toEqual(shared ? [{ choice: expect.any(String), arguments: { goal: text.trim() } }] : []);
-          expect(panel.mock.calls.filter(([, op]) => op.kind === 'open'), label).toEqual([]);
-          expect(chrome, label).not.toHaveBeenCalled();
-        }
-      }
+  it('uses model-driven semantics without hardcoded language matching, resolves terminal no-exec statuses directly, and respects scope boundaries', async () => {
+    // Pure structural URL/domain extraction: explicit https?/www URLs (including path/query/fragment) and bare domains.
+    // Spoken separator words are never matched by a static dictionary here; Decision resolves them language-independently.
+    expect(extractExplicitWebUrls('Åbn https://example.org/docs?lang=da&v=2#sec og www.dr.dk/nyheder#top')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/docs?lang=da&v=2#sec' },
+      { id: 'url_2', name: 'dr.dk', url: 'https://www.dr.dk/nyheder#top' },
+    ]);
+    expect(extractExplicitWebUrls('dr.dk and example.org/docs?a=1#frag')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+      { id: 'url_2', name: 'example.org', url: 'https://example.org/docs?a=1#frag' },
+    ]);
+    // Preserves bare query/fragment URLs, deduplicates overlapping spans (`www.example.org?lang=da` never also offers
+    // stripped root `https://www.example.org/`), keeps sentence `?` separate, and stops cleanly at CJK script boundaries.
+    expect(extractExplicitWebUrls('example.org?lang=da and example.org#section-3')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/?lang=da' },
+      { id: 'url_2', name: 'example.org', url: 'https://example.org/#section-3' },
+    ]);
+    expect(extractExplicitWebUrls('www.example.org?lang=da and www.example.org?lang=da')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://www.example.org/?lang=da' },
+    ]);
+    expect(extractExplicitWebUrls('Can you open example.org?')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    expect(extractExplicitWebUrls('dr.dkを開いて 「example.org」を開いて')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+      { id: 'url_2', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    // Explicit `https?://` script boundaries (both trailing and leading CJK) extract cleanly without retargeting
+    // legitimate Unicode hosts (IDN labels/TLDs) or dropping Unicode `/path`, `?query`, or `#fragment`.
+    expect(extractExplicitWebUrls('https://example.orgを開いて')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    expect(extractExplicitWebUrls('https://dr.dkを開いて')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('開いてhttps://example.org')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    expect(extractExplicitWebUrls('www.drドットdkを開いて')).toEqual([]);
+    const wwwCjkSpokenPlan = buildSpokenDomainTokenPlan('www.drドットdkを開いて')!;
+    expect(wwwCjkSpokenPlan).not.toBeNull();
+    expect(wwwCjkSpokenPlan.tokens).toEqual(['www.dr', 'ドット', 'dk', 'を開いて']);
+    expect(resolveSpokenWebDestination(wwwCjkSpokenPlan, { startIndex: 0, endIndex: 2, separator: 'ドット' })).toEqual({
+      id: 'spoken',
+      name: 'dr.dk',
+      url: 'https://www.dr.dk/',
+    });
+    expect(extractExplicitWebUrls('https://日本語.jpを開いて')).toEqual([
+      { id: 'url', name: 'xn--wgv71a119e.jp', url: 'https://xn--wgv71a119e.jp/' },
+    ]);
+    expect(extractExplicitWebUrls('https://日本語.jp/パス?q=検索#見出し')).toEqual([
+      {
+        id: 'url',
+        name: 'xn--wgv71a119e.jp',
+        url: 'https://xn--wgv71a119e.jp/%E3%83%91%E3%82%B9?q=%E6%A4%9C%E7%B4%A2#%E8%A6%8B%E5%87%BA%E3%81%97',
+      },
+    ]);
+    expect(extractExplicitWebUrls('https://example.org/パス?q=テスト#見出し')).toEqual([
+      {
+        id: 'url',
+        name: 'example.org',
+        url: 'https://example.org/%E3%83%91%E3%82%B9?q=%E3%83%86%E3%82%B9%E3%83%88#%E8%A6%8B%E5%87%BA%E3%81%97',
+      },
+    ]);
+    expect(extractExplicitWebUrls('https://bücher.example.org/über?k=ø#æ')).toEqual([
+      {
+        id: 'url',
+        name: 'xn--bcher-kva.example.org',
+        url: 'https://xn--bcher-kva.example.org/%C3%BCber?k=%C3%B8#%C3%A6',
+      },
+    ]);
+    expect(extractExplicitWebUrls('https://example.みんな')).toEqual([
+      { id: 'url', name: 'example.xn--q9jyb4c', url: 'https://example.xn--q9jyb4c/' },
+    ]);
+    expect(extractExplicitWebUrls('https://example.みんな/パス?q=東京#見出し')).toEqual([
+      {
+        id: 'url',
+        name: 'example.xn--q9jyb4c',
+        url: 'https://example.xn--q9jyb4c/%E3%83%91%E3%82%B9?q=%E6%9D%B1%E4%BA%AC#%E8%A6%8B%E5%87%BA%E3%81%97',
+      },
+    ]);
+    expect(extractExplicitWebUrls('www.example.org/パス?q=東京#見出し')).toEqual([
+      {
+        id: 'url',
+        name: 'example.org',
+        url: 'https://www.example.org/%E3%83%91%E3%82%B9?q=%E6%9D%B1%E4%BA%AC#%E8%A6%8B%E5%87%BA%E3%81%97',
+      },
+    ]);
+    expect(extractExplicitWebUrls('開いてhttps://example.org')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    expect(extractExplicitWebUrls('https://日本語.jpを開いて')).toEqual([
+      { id: 'url', name: 'xn--wgv71a119e.jp', url: 'https://xn--wgv71a119e.jp/' },
+    ]);
+    // Mixed-script scheme / www-with-path URLs never offer truncated wrong hosts before non-space script + ASCII continuations.
+    expect(extractExplicitWebUrls('https://www.drドットdkを開いて')).toEqual([]);
+    expect(extractExplicitWebUrls('https://bbc.coドットukを開いて')).toEqual([]);
+    expect(extractExplicitWebUrls('www.bbc.coドットuk/news')).toEqual([]);
+    expect(extractExplicitWebUrls('bbc.coドットukを開いて')).toEqual([]);
+    // Ordinary sentence-ending / wrapper punctuation around bare domains is preserved while spaced `.` and malformed separators stay rejected.
+    expect(extractExplicitWebUrls('Open dr.dk.')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('Open example.org.')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    expect(extractExplicitWebUrls('Open "dr.dk".')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('Open dr.dk. Please.')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('Hey Jarvis. dr.dk')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('Open dr.dk . com')).toEqual([]);
+    expect(extractExplicitWebUrls('Open dr.dk .org')).toEqual([]);
+    expect(extractExplicitWebUrls('Open dr.dk..')).toEqual([]);
+    expect(extractExplicitWebUrls('Open "dr.dk".com')).toEqual([]);
+    // Malformed explicit URLs are still claimed and rejected so bare-domain scanning never leaks fragments.
+    expect(extractExplicitWebUrls(
+      'https://user:pass@example.org https://example.org.. https://example.org.123 https://example.org:abc',
+    )).toEqual([]);
+    // Missing-plan deterministic protection: bare domains adjacent to `dot..` / `dot.` or inside > 32 token
+    // utterances are never extracted as unguarded clipped literals, while explicit `https://` URLs stay usable.
+    expect(extractExplicitWebUrls('news dot.. bbc.co.uk')).toEqual([]);
+    expect(extractExplicitWebUrls('news dot. bbc.co.uk')).toEqual([]);
+    expect(extractExplicitWebUrls('open news dot.. bbc.co.uk')).toEqual([]);
+    expect(extractExplicitWebUrls('open news dot. bbc.co.uk')).toEqual([]);
+    const filler33 = Array.from({ length: 33 }, (_, i) => `word${i}`).join(' ');
+    expect(extractExplicitWebUrls(`${filler33} news dot bbc.co.uk`)).toEqual([]);
+    expect(extractExplicitWebUrls(`${filler33} one.two.three dot example dot com`)).toEqual([]);
+    expect(extractExplicitWebUrls(`${filler33} open https://example.org`)).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    // Rejects RFC 2606 reserved `.example` and incomplete scheme-less 2-label `www.<label>` fragments in mixed addresses.
+    expect(extractExplicitWebUrls('öffne docs.example punkt org')).toEqual([]);
+    expect(extractExplicitWebUrls('open www.dr dot dk and open www.bbc dot co dot uk')).toEqual([]);
+    expect(extractExplicitWebUrls('open D R dot D K in a new tab')).toEqual([]);
+    expect(extractExplicitWebUrls('öffne example punkt org und ouvre example point com')).toEqual([]);
+    // Rejects malformed bare-domain continuations instead of silently clipping a valid prefix.
+    expect(extractExplicitWebUrls(
+      'example.com.123 example.com.a example.com.. example.com:abc example.com.invalid',
+    )).toEqual([]);
+    // Deduplicates canonical root hosts (youtube.com) while preserving explicit subpaths, and caps at 4 destinations.
+    expect(extractExplicitWebUrls('youtube.com and youtube.com/watch?v=abc')).toEqual([
+      { id: 'url', name: 'YouTube', url: 'https://youtube.com/watch?v=abc' },
+    ]);
+    expect(extractExplicitWebUrls('a.dk b.dk c.dk d.dk e.dk')).toHaveLength(4);
+    // Rejects emails, credentialed URLs, localhost/IPs/reserved TLDs, non-web file extensions, and malformed hosts.
+    expect(extractExplicitWebUrls(
+      'Open dan@example.com https://user:pass@example.org/ localhost 127.0.0.1 printer.local report.pdf Node.js main.ts notes.md index.html ..bad',
+    )).toEqual([]);
+    expect(listWindowsWebDestinations('任意言語のメッセージ').map(({ id }) => id)).toEqual(['youtube', 'orca']);
+
+    // Direct structural spoken-domain validation: rejects over-bound or malformed continuations without clipping.
+    const fiveLabelPlan = buildSpokenDomainTokenPlan('open one dot two dot three dot example dot com')!;
+    expect(fiveLabelPlan).not.toBeNull();
+    // Full 5-label span exceeds maxSpokenDomainLabels (4) -> null.
+    expect(resolveSpokenWebDestination(fiveLabelPlan, { startIndex: 1, endIndex: 9, separator: 'dot' })).toBeNull();
+    // Clipped 4-label prefix (`one.two.three.example`) and suffix (`two.three.example.com`) -> null (adjacent separator).
+    expect(resolveSpokenWebDestination(fiveLabelPlan, { startIndex: 1, endIndex: 7, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(fiveLabelPlan, { startIndex: 3, endIndex: 9, separator: 'dot' })).toBeNull();
+    const longSpelledPlan = buildSpokenDomainTokenPlan('open a b c d e f g h i j k l m dot com')!;
+    expect(resolveSpokenWebDestination(longSpelledPlan, { startIndex: 1, endIndex: 15, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(longSpelledPlan, { startIndex: 2, endIndex: 15, separator: 'dot' })).toBeNull();
+    // Clipped 11-of-13 and 1-of-13 suffix bypasses of the 12-letter spelled limit must also be rejected.
+    expect(resolveSpokenWebDestination(longSpelledPlan, { startIndex: 3, endIndex: 15, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(longSpelledPlan, { startIndex: 13, endIndex: 15, separator: 'dot' })).toBeNull();
+    // Malformed `dot..` separator and inconsistent dotted runs (`a. d dot com`, `d r. dot d k`, `D R dot D. K`)
+    // are rejected outright, while valid consistent initials (`D. R. dot D. K.`) and ordinary final sentence
+    // punctuation (`open D R dot D K.`) continue to resolve cleanly.
+    const malformedDotPlan = buildSpokenDomainTokenPlan('open example dot.. com')!;
+    expect(malformedDotPlan.separators.map((s) => s.value)).not.toContain('dot');
+    expect(malformedDotPlan.separators.map((s) => s.value)).not.toContain('dot..');
+    expect(resolveSpokenWebDestination(malformedDotPlan, { startIndex: 1, endIndex: 3, separator: 'dot..' })).toBeNull();
+    const consistentInitialsPlan = buildSpokenDomainTokenPlan('open D. R. dot D. K.')!;
+    expect(resolveSpokenWebDestination(consistentInitialsPlan, { startIndex: 1, endIndex: 5, separator: 'dot' })).toEqual({
+      id: 'spoken',
+      name: 'dr.dk',
+      url: 'https://dr.dk/',
+    });
+    const finalSentencePeriodPlan = buildSpokenDomainTokenPlan('open D R dot D K.')!;
+    expect(resolveSpokenWebDestination(finalSentencePeriodPlan, { startIndex: 1, endIndex: 5, separator: 'dot' })).toEqual({
+      id: 'spoken',
+      name: 'dr.dk',
+      url: 'https://dr.dk/',
+    });
+    expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open a. d dot com')!, { startIndex: 1, endIndex: 4, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open d r. dot d k')!, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open D R dot D. K')!, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
+    expect(resolveSpokenWebDestination(buildSpokenDomainTokenPlan('open D R dot D K. i ny fane')!, { startIndex: 1, endIndex: 5, separator: 'dot' })).toBeNull();
+    // Clipped right dotted initial (`D. R. dot D. K. X.` selected through `K.`) is rejected symmetrically with
+    // `prevDottedInitial`, while plain trailing Danish `i` (`open D. R. dot D. K. i ny fane`) remains unaffected.
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('open D. R. dot D. K. X.')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('open D. R. dot D. K. i ny fane')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'dr.dk', url: 'https://dr.dk/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('open A. B. C. D. E. F. G. H. I. J. K. L. M. dot com')!,
+      { startIndex: 3, endIndex: 15, separator: 'dot' },
+    )).toBeNull();
+    // Valid IDN spelled letters (`æ ø dot dk`) resolve to punycode without inventing suffixes.
+    const idnSpelledPlan = buildSpokenDomainTokenPlan('open æ ø dot dk')!;
+    expect(resolveSpokenWebDestination(idnSpelledPlan, { startIndex: 1, endIndex: 4, separator: 'dot' })).toEqual({
+      id: 'spoken',
+      name: 'xn--6ca0b.dk',
+      url: 'https://xn--6ca0b.dk/',
+    });
+    // CJK quotes & script boundaries resolve without inventing suffixes.
+    const cjkQuotedPlan = buildSpokenDomainTokenPlan('「exampleドットcom」を開いて')!;
+    expect(resolveSpokenWebDestination(cjkQuotedPlan, { startIndex: 0, endIndex: 2, separator: 'ドット' })).toEqual({
+      id: 'spoken',
+      name: 'example.com',
+      url: 'https://example.com/',
+    });
+    const cjkSpelledPlan = buildSpokenDomainTokenPlan('D R ドット D K。')!;
+    expect(resolveSpokenWebDestination(cjkSpelledPlan, { startIndex: 0, endIndex: 4, separator: 'ドット' })).toEqual({
+      id: 'spoken',
+      name: 'dr.dk',
+      url: 'https://dr.dk/',
+    });
+    // Over-bound token count (> 32 tokens) is rejected outright rather than silently truncated.
+    expect(buildSpokenDomainTokenPlan(Array.from({ length: 35 }, (_, i) => `t${i}`).join(' '))).toBeNull();
+    // Preserves true sentence/clause punctuation (`?`, `:`) on spoken domains while rejecting attached and split
+    // unsupported URL continuations (query, port, fragment, path) without clipping.
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Can you open example dot com?')!,
+      { startIndex: 3, endIndex: 5, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'example.com', url: 'https://example.com/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Kan du åbne dr dot dk?')!,
+      { startIndex: 3, endIndex: 5, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'dr.dk', url: 'https://dr.dk/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open news dot bbc.co.uk?')!,
+      { startIndex: 1, endIndex: 3, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'news.bbc.co.uk', url: 'https://news.bbc.co.uk/' });
+    // Spelled multi-token labels enforce the same interior-punctuation and split-continuation guards as single-token labels.
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open D R dot D K: 8080')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open D R dot D K? lang=da')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open D R: dot D K')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open D R? dot D K')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toBeNull();
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Can you open D R dot D K?')!,
+      { startIndex: 3, endIndex: 7, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'dr.dk', url: 'https://dr.dk/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open D R dot D K: now')!,
+      { startIndex: 1, endIndex: 5, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'dr.dk', url: 'https://dr.dk/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open example dot org: now')!,
+      { startIndex: 1, endIndex: 3, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'example.org', url: 'https://example.org/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Can you open example dot com ?')!,
+      { startIndex: 3, endIndex: 5, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'example.com', url: 'https://example.com/' });
+    for (const [text, startIndex, endIndex] of [
+      ['Open example dot com?lang=da', 1, 3],
+      ['Open example dot com:8080', 1, 3],
+      ['Open example dot com#sec', 1, 3],
+      ['Open example dot com/docs', 1, 3],
+      ['Open example dot org: 8080', 1, 3],
+      ['Open example? dot com', 1, 3],
+      ['Open example: dot com', 1, 3],
+      ['open example dot com # sec', 1, 3],
+      ['open example dot com : 8080', 1, 3],
+      ['open example dot com ? lang=da', 1, 3],
+      ['open example dot com / docs', 1, 3],
+    ] as const) {
+      expect(resolveSpokenWebDestination(
+        buildSpokenDomainTokenPlan(text)!,
+        { startIndex, endIndex, separator: 'dot' },
+      ), text).toBeNull();
     }
 
-    // A request Decision does not judge to be only the open opens nothing, however it is phrased.
-    for (const text of ['Open YouTube', 'Could you pull up you tube for me?']) {
-      const { panel, request, decision } = fixture();
-      const messageId = `9307${text.length}`;
-      const finish = registerChatReflex(messageId);
-      const action = await chat(request(), decision('open_web_address', false), text, messageId);
-      finish(action);
+    // Hard negatives: external browsers, installed PC apps, questions, describe-only requests, ordinary conversation,
+    // and mixed command + separately requested analysis (wholeRequest: false) stay on PI with 0 fast-path dispatches.
+    for (const [text, choice, wholeRequest] of [
+      ['Open YouTube and summarize the top videos', 'open_web_youtube', false],
+      ['Open dr.dk and compare the top three headlines', 'open_web_url', false],
+      ['What is YouTube?', 'main_agent', true],
+      ['Open YouTube in Chrome', 'main_agent', true],
+      ['Launch Spotify', 'main_agent', true],
+      ['What options are in Edit Home?', 'main_agent', true],
+      ['How is my day looking?', 'main_agent', true],
+      ['Åbn YouTube og søg efter jazz', 'open_web_youtube', false],
+    ] as const) {
+      const { panel, chrome, request, decision } = fixture();
+      const action = await chat(request(), decision(choice, wholeRequest), text, `9307${text.length}`);
       expect(action, text).toBeNull();
       expect(panel, text).not.toHaveBeenCalled();
-      await expect(findChatReflexReplay(messageId, 'browser_do', { goal: text, url: 'https://www.youtube.com/' })).resolves.toBeNull();
+      expect(chrome, text).not.toHaveBeenCalled();
     }
 
+    // Identified Windows commands with missing, ambiguous, unsupported, confirmation-required, or low-confidence return
+    // clear terminal results directly with canonical refusal status + reason (0 tool calls, 0 PI fallback/retry).
+    const terminalCases: Array<[
+      string,
+      Parameters<ReturnType<typeof fixture>['decision']>,
+      string,
+      string,
+    ]> = [
+      ['missing', [windowsTerminalChoices.missing], 'missing', 'missing'],
+      ['missing-low-confidence', [windowsTerminalChoices.missing, true, { confidence: 0.6 }], 'ambiguous', 'ambiguous'],
+      ['ambiguous', [windowsTerminalChoices.ambiguous], 'ambiguous', 'ambiguous'],
+      ['unsupported', [windowsTerminalChoices.unsupported], 'unsupported', 'unsupported'],
+      ['confirmation-required', ['open_web_youtube', true, { needsConfirmation: true }], 'refused', 'confirmation_required'],
+      ['low-confidence', ['open_web_youtube', true, { confidence: 0.6 }], 'ambiguous', 'ambiguous'],
+    ];
+    for (const [index, [label, args, status, reason]] of terminalCases.entries()) {
+      const { panel, chrome, decide, rows, activityEvents, request, decision } = fixture();
+      const action = await chat(request(), decision(...args), 'Do the Windows command', `9308${index}`);
+      expect(action, label).toMatchObject({
+        tool: 'windows_command',
+        outcome: 'refused',
+        terminalStatus: status,
+        arguments: { status: 'refused', reason },
+        result: { status: 'refused', reason, refused: action?.reply },
+        reply: expect.any(String),
+      });
+      const result = action!.result as { status: string; reason: string; refused: string };
+      expect(classifyResultStatus(result.status), label).toBe('not_done');
+      const refusedConfirmation = confirmToolCall('windows_command', action!.outcome, action!.result);
+      expect(refusedConfirmation, label).toBe(`Not done. ${action!.reply}`);
+      expect(refusedConfirmation, label).not.toMatch(/^Done\b/u);
+      const statusConfirmation = confirmToolCall('windows_command', 'ok', action!.result);
+      expect(statusConfirmation, label).toBe(`Not done. ${reason}`);
+      expect(statusConfirmation, label).not.toMatch(/^Done\b/u);
+      expect(windowsFastPathOutcome(action), label).toEqual({
+        reply: action!.reply,
+        terminalStatus: status,
+        answerNote: expect.stringMatching(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u),
+      });
+      expect(panel, label).not.toHaveBeenCalled();
+      expect(chrome, label).not.toHaveBeenCalled();
+      expect(decide, label).not.toHaveBeenCalled();
+      expect(rows, label).toEqual([]);
+      expect(activityEvents, label).toEqual([]);
+    }
+
+    // Typed receipt mappers cover every terminal status without guesswork.
+    expect(webOpenTerminal('YouTube', 'refused', { refused: 'Blocked.' })).toMatchObject({ status: 'refused' });
+    expect(browserSharedTerminal('refused', { refused: 'The page changed before the action ran.' })).toMatchObject({ status: 'stale' });
+    expect(workspaceCommandTerminal('Note · Weekly plan', { operation: 'control', action: 'open' }, 'refused', { refused: 'The screen changed since I last looked.' })).toMatchObject({ status: 'stale' });
+    expect(workspaceCommandTerminal('Note · Weekly plan', { operation: 'control', action: 'open' }, 'refused', { refused: 'The screen does not offer that control.' })).toMatchObject({ status: 'missing' });
+    expect(workspaceCommandTerminal('Note · Weekly plan', { operation: 'control', action: 'open' }, 'error', { failure: 'Timed out.', outcomeUnknown: true })).toMatchObject({ status: 'unverified' });
+
+    // No internal browser on the compact widget, another shared screen is PI's, iPhone/web keep their own route,
+    // another owner's origin is not this turn's Windows app, and an attachment/chosen picture keeps the turn for PI.
     const { panel, chrome, request, offered, decision } = fixture();
-    const webChoices = () => offered.at(-1)!.filter(({ choice }) => choice === 'open_web_address');
-    // A PC app keeps its own choice when no website is named, and an explicit app is an app, not the site.
-    await chat(request(), decision('main_agent'), 'Open Spotify', '9308');
-    expect(offered.at(-1)).toEqual([{ choice: expect.any(String), arguments: { target: 'app', value: 'Spotify' } }]);
-    for (const [text, value] of [['Open the Orca app', 'Orca app'], ['Open the YouTube app', 'YouTube app']]) {
-      await chat(request(), decision('main_agent'), text!, '9309');
-      expect(offered.at(-1), text).toEqual([{ choice: expect.any(String), arguments: { target: 'app', value } }]);
-    }
-    expect(namesTrustedWebDestination('Open the Orca app')).toBe(true);
-    // A site Jarvis does not know, a file name or a library name is never guessed.
-    for (const text of ['Open Vimeo', 'Open vimeo.com', 'Open report.pdf', 'Open Node.js']) {
-      await chat(request(), decision('open_web_address'), text, '9310');
-      expect(webChoices(), text).toEqual([]);
-    }
-    // No internal browser on the compact widget, another shared screen is PI's, iPhone and web keep their own route,
-    // another owner's origin is not this turn's Windows app, and an attachment or chosen picture keeps the turn for PI.
-    await chat(request(), decision('open_web_address'), 'Open YouTube', '9311', { ...desktop, surface: 'widget' });
+    const webChoices = () => offered.at(-1)!.filter(({ choice }) => choice.startsWith('open_web_'));
+    await chat(request(), decision('main_agent'), 'Open YouTube', '9311', { ...desktop, surface: 'widget' });
     expect(webChoices()).toEqual([]);
-    await chat(request('/chat', undefined, true), decision('open_web_address'), 'Open YouTube', '9312');
+    await chat(request('/chat', undefined, true), decision('main_agent'), 'Open YouTube', '9312');
     expect(webChoices()).toEqual([]);
-    await chat(request(), decision('open_web_address'), 'Open YouTube', '9313', null);
+    await chat(request(), decision('main_agent'), 'Open YouTube', '9313', null);
     expect(webChoices()).toEqual([]);
-    await chat(request(), decision('open_web_address'), 'Open YouTube', '9314', { ...desktop, ownerId: 'someone-else' });
+    await chat(request(), decision('main_agent'), 'Open YouTube', '9314', { ...desktop, ownerId: 'someone-else' });
     expect(webChoices()).toEqual([]);
-    await windowsTurn.run(desktop, () => runReflexTurn(request(), decision('open_web_address'), 'Open YouTube', '9315',
+    await windowsTurn.run(desktop, () => runReflexTurn(request(), decision('main_agent'), 'Open YouTube', '9315',
       new AbortController().signal, { source: 'chat', budgetMs: windowsReflexBudgetMs, turnEnding: false }));
     expect(webChoices()).toEqual([]);
     expect(panel).not.toHaveBeenCalled();
     expect(chrome).not.toHaveBeenCalled();
   });
 
-  it('asks Decision a self-contained whole-request question and opens only on a clear yes in its real answer', async () => {
+  it('asks Decision a self-contained whole-request question with terminal Windows choices and acts only on valid answers', async () => {
     const bodies: Array<Record<string, unknown>> = [];
-    const classifier = (wholeRequest: unknown) => createJevReflexClassifier(
+    const classifier = (wholeRequest: unknown, targetChoice = 'open_web_youtube') => createJevReflexClassifier(
       async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev', token: 'tok' }),
       (async (_url: unknown, init?: RequestInit) => {
-        bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        bodies.push(body);
+        const questions = body.questions as Record<string, unknown>;
+        const spokenDefaults = questions.spoken_domain_start
+          ? {
+              spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.99 },
+              spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+              spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+            }
+          : {};
         return new Response(JSON.stringify({ answers: {
           addressed: { type: 'noul', noul: 1 },
           intent: { type: 'choice', choice: 'action', confidence: 1 },
-          target: { type: 'choice', choice: 'open_web_address', confidence: 1 },
+          target: { type: 'choice', choice: targetChoice, confidence: 1 },
           needs_confirmation: { type: 'noul', noul: 0 },
+          ...spokenDefaults,
           ...(wholeRequest === undefined ? {} : { whole_request: wholeRequest }),
         } }), { status: 200, headers: { 'content-type': 'application/json' } });
       }) as typeof fetch,
     );
-    const cases: Array<[answer: unknown, opens: boolean, reason: string]> = [
-      [{ type: 'noul', noul: 1 }, true, 'executed'],
-      [{ type: 'noul', noul: 0.9 }, true, 'executed'],
-      [{ type: 'noul', noul: 0.89 }, false, 'partial_request'],
-      [{ type: 'noul', noul: 0 }, false, 'partial_request'],
-      [undefined, false, 'invalid_answer'],
-      [{ type: 'noul', noul: '1' }, false, 'invalid_answer'],
-      [{ type: 'noul', noul: -0.1 }, false, 'invalid_answer'],
-      [{ type: 'noul', noul: 1.5 }, false, 'invalid_answer'],
-      [{ type: 'choice', choice: 'yes', confidence: 1 }, false, 'invalid_answer'],
-      ['yes', false, 'invalid_answer'],
+    const cases: Array<[answer: unknown, expectedReply: string | undefined, opens: boolean, reason: string]> = [
+      [{ type: 'noul', noul: 1 }, 'Opened YouTube.', true, 'executed'],
+      [{ type: 'noul', noul: 0.9 }, 'Opened YouTube.', true, 'executed'],
+      [{ type: 'noul', noul: 0.89 }, 'That command is ambiguous on the current screen, so I did not act. Please specify which target you want.', false, 'ambiguous'],
+      [{ type: 'noul', noul: 0.1 }, undefined, false, 'partial_request'],
+      [{ type: 'noul', noul: 0 }, undefined, false, 'partial_request'],
+      [undefined, undefined, false, 'invalid_answer'],
+      [{ type: 'noul', noul: '1' }, undefined, false, 'invalid_answer'],
+      [{ type: 'noul', noul: -0.1 }, undefined, false, 'invalid_answer'],
+      [{ type: 'noul', noul: 1.5 }, undefined, false, 'invalid_answer'],
+      [{ type: 'choice', choice: 'yes', confidence: 1 }, undefined, false, 'invalid_answer'],
+      ['yes', undefined, false, 'invalid_answer'],
     ];
-    for (const [index, [answer, opens, reason]] of cases.entries()) {
+    for (const [index, [answer, expectedReply, opens, reason]] of cases.entries()) {
       const { panel, request } = fixture();
       const turnRequest = request();
       const label = JSON.stringify(answer) ?? 'missing';
       const action = await chat(turnRequest, classifier(answer), 'Could you pull up you tube for me?', `9316${index}`);
-      expect(action?.reply, label).toBe(opens ? 'Opened YouTube.' : undefined);
+      expect(action?.reply, label).toBe(expectedReply);
       expect(panel.mock.calls.filter(([, op]) => op.kind === 'open'), label).toHaveLength(opens ? 1 : 0);
       expect(turnRequest.log.info, label).toHaveBeenCalledWith(expect.objectContaining({ reason }), 'reflex.decision');
     }
-    // The question names the destination and the internal open itself, so it stands without the chosen route.
+    // The real Jev request offers terminal no-exec choices, Windows surface state, and a self-contained whole_request check.
+    const targetQuestion = (bodies[0]!.questions as Record<string, { criteria: Record<string, string> }>).target!;
+    expect(Object.keys(targetQuestion.criteria)).toEqual(expect.arrayContaining([
+      'open_web_youtube', 'open_web_youtube_new_tab', 'open_web_orca', 'open_web_orca_new_tab',
+      windowsTerminalChoices.missing, windowsTerminalChoices.ambiguous, windowsTerminalChoices.unsupported, 'main_agent',
+    ]));
+    expect(bodies[0]!.state).toMatchObject({ windows_surface: 'desktop', windows_tab_shared: false });
     const question = (bodies[0]!.questions as Record<string, { type: string; instructions: string }>).whole_request!;
     expect(question.type).toBe('noul');
-    expect(question.instructions).toContain("Is Dan's whole message only a request for Jarvis to open YouTube (https://www.youtube.com/) in the Jarvis internal browser?");
-    expect(question.instructions).toMatch(/Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it/u);
+    expect(question.instructions).toContain('only a single standalone Jarvis Windows app or internal browser command');
     expect(question.instructions).not.toMatch(/route|you chose/u);
-    // Shared with this turn, the question says so; a turn with nothing that ends it is not asked at all.
+
+    // Terminal no-exec answer from real Jev resolves directly without running any tool.
+    const missingTurn = fixture();
+    const missingAction = await chat(missingTurn.request(), classifier({ type: 'noul', noul: 1 }, windowsTerminalChoices.missing),
+      'Click the missing button', '93169');
+    expect(missingAction).toMatchObject({ tool: 'windows_command', terminalStatus: 'missing', reply: expect.any(String) });
+    expect(missingTurn.panel).not.toHaveBeenCalled();
+
+    // Shared tab sets windows_tab_shared: true and still asks whole_request for shared-tab commands.
     const { request } = fixture();
     const tabId = 'web-' + randomUUID();
-    await chat(request('/chat', { id: tabId, grant: randomUUID() }), classifier({ type: 'noul', noul: 1 }), 'Open YouTube', '93170',
-      { ...desktop, surface: 'browser', tabId });
-    expect((bodies.at(-1)!.questions as Record<string, { instructions: string }>).whole_request!.instructions)
-      .toContain('in the Jarvis internal browser, in the tab Dan shared with this turn?');
-    await chat(request('/chat', { id: tabId, grant: randomUUID() }), classifier(undefined), 'Scroll down', '93171',
-      { ...desktop, surface: 'browser', tabId });
-    expect(bodies.at(-1)!.questions).not.toHaveProperty('whole_request');
+    await chat(request('/chat', { id: tabId, grant: randomUUID() }), classifier({ type: 'noul', noul: 1 }, 'browser_shared_page'),
+      'Scroll down', '93171', { ...desktop, surface: 'browser', tabId });
+    expect(bodies.at(-1)!.state).toMatchObject({ windows_surface: 'browser', windows_tab_shared: true });
+    expect(bodies.at(-1)!.questions).toHaveProperty('whole_request');
   });
 
   it('never reports success on a mismatched, missing, denied or refused receipt, mismatched read tab, or failed read', async () => {
@@ -2265,8 +2603,8 @@ describe('opening one web destination through the Windows Decision fast path, in
     ];
     for (const [receipts, message, reply] of cases) {
       const { panel, decide, request, decision } = fixture(receipts);
-      const action = await chat(request(), decision('open_web_address'), 'Open YouTube', '9312');
-      expect(action).toMatchObject({ outcome: 'error', result: { failure: expect.stringMatching(message), outcomeUnknown: true }, reply });
+      const action = await chat(request(), decision('open_web_youtube'), 'Open YouTube', '9312');
+      expect(action).toMatchObject({ outcome: 'error', terminalStatus: 'unverified', result: { failure: expect.stringMatching(message), outcomeUnknown: true }, reply });
       expect(panel.mock.calls.filter(([, op]) => op.kind === 'open')).toHaveLength(1);
       expect(decide).not.toHaveBeenCalled();
     }
@@ -2275,15 +2613,19 @@ describe('opening one web destination through the Windows Decision fast path, in
       .toBe('Opened YouTube, but the page did not finish loading in time for me to check it. I did nothing else and did not try again.');
     // A failure the browser reports before doing anything is said as such.
     const failed = fixture({ open: () => { throw new ToolFailure('The internal browser pane is currently unavailable.'); } });
-    await expect(chat(failed.request(), failed.decision('open_web_address'), 'Open YouTube', '9313'))
-      .resolves.toMatchObject({ outcome: 'error', reply: 'I could not open YouTube: the browser did not accept the request.' });
-    // A refusal did nothing: PI explains it, told what happened so it does not repeat it blindly.
+    await expect(chat(failed.request(), failed.decision('open_web_youtube'), 'Open YouTube', '9313'))
+      .resolves.toMatchObject({ outcome: 'error', terminalStatus: 'failed', reply: 'I could not open YouTube: the browser did not accept the request.' });
+    // A refusal returns a clear terminal reply directly (zero PI fallback, zero retry).
     for (const reason of ['Nothing was opened.', 'Permission denied by Windows browser host.']) {
       const refused = fixture({ open: () => { throw new ToolRefusal(reason); } });
-      const action = await chat(refused.request(), refused.decision('open_web_address'), 'Open YouTube', '9314');
-      expect(action).toMatchObject({ outcome: 'refused', result: { refused: reason } });
-      expect(action?.reply).toBeUndefined();
-      expect(windowsFastPathOutcome(action)).toEqual({ note: expect.stringMatching(/was refused.*Do not repeat the same browser work blindly/u) });
+      const action = await chat(refused.request(), refused.decision('open_web_youtube'), 'Open YouTube', '9314');
+      expect(action).toMatchObject({ outcome: 'refused', terminalStatus: 'refused', result: { refused: reason },
+        reply: `I did not open YouTube: ${reason}` });
+      expect(windowsFastPathOutcome(action)).toEqual({
+        reply: `I did not open YouTube: ${reason}`,
+        terminalStatus: 'refused',
+        answerNote: expect.stringMatching(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u),
+      });
       expect(refused.decide).not.toHaveBeenCalled();
     }
   });
@@ -2366,7 +2708,7 @@ describe('opening one web destination through the Windows Decision fast path, in
       const { panel, chrome, decide, request, rows, activityEvents, decision } = fixture({
         inspect: (op) => item.snapshot(op.tabId),
       });
-      const action = await chat(request(), decision('open_web_address'), 'Open https://www.youtube.com/', `9320-${index}`);
+      const action = await chat(request(), decision('open_web_youtube'), 'Open https://www.youtube.com/', `9320-${index}`);
       expect(action, item.name).toMatchObject({
         tool: 'browser_do',
         outcome: 'ok',
@@ -2404,7 +2746,7 @@ describe('opening one web destination through the Windows Decision fast path, in
         elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }],
       }),
     });
-    const voiceOutcome = await startWindowsVoiceFastPath(voice.request('/voice/relay'), voice.decision('open_web_address'),
+    const voiceOutcome = await startWindowsVoiceFastPath(voice.request('/voice/relay'), voice.decision('open_web_youtube'),
       'Open https://www.youtube.com/', '9321', desktop, new AbortController().signal);
     expect(voice.panel.mock.calls.map(([, op]) => op.kind)).toEqual(['open', 'inspect']);
     expect(voice.decide).not.toHaveBeenCalled();
@@ -2412,8 +2754,11 @@ describe('opening one web destination through the Windows Decision fast path, in
     expect(voice.activityEvents).toContainEqual(expect.objectContaining({
       type: 'tool-call-finished', source: 'voice', toolName: 'browser_do', outcome: 'ok', status: 'opened_unverified',
     }));
-    expect(voiceOutcome).toEqual({ reply: 'Opened YouTube, but it is showing a consent page. I left it there without clicking anything.',
-      answerNote: expect.stringMatching(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u) });
+    expect(voiceOutcome).toEqual({
+      reply: 'Opened YouTube, but it is showing a consent page. I left it there without clicking anything.',
+      terminalStatus: 'unverified',
+      answerNote: expect.stringMatching(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u),
+    });
   });
 
 
@@ -2494,10 +2839,17 @@ describe('the real Windows Chat turn for a web destination', () => {
    * stand-ins: the app answers each browser frame with a receipt, as the real client does over its receipt route. With
    * `holdOpen` the open's receipt waits for `releaseOpen`, so a test can steer while the fast path runs.
    */
-  async function windowsChatApp(options: { wholeRequest?: boolean; holdOpen?: boolean } = {}) {
+  async function windowsChatApp(options: {
+    wholeRequest?: boolean;
+    holdOpen?: boolean;
+    classify?: ReflexClassifier['classify'];
+    workspaceAck?: boolean;
+    openFailure?: 'refused' | 'unverified' | 'failed';
+  } = {}) {
     const owner = config.auth.ownerObjectId;
     const order: string[] = [];
     const logs: Array<Record<string, unknown>> = [];
+    const workspaceCommandsSent: Array<Record<string, unknown>> = [];
     const messages: Array<{ id: string; sessionId: string; role: string; text: string; replyToTurnId?: string }> = [];
     const store = {
       getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
@@ -2513,10 +2865,11 @@ describe('the real Windows Chat turn for a web destination', () => {
     const piInputs: ConversationAgentInput[] = [];
     const piAgent: ConversationAgent = { async *stream(input) { order.push('pi'); piInputs.push(input); yield 'PI answered.'; } };
     const reflexClassifier: ReflexClassifier = {
-      classify: async (_text, targets) => {
+      classify: async (text, targets, signal, context) => {
         order.push('decision');
+        if (options.classify) return options.classify(text, targets, signal, context);
         return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: options.wholeRequest ?? true,
-          target: targets.find(({ choice }) => choice === 'open_web_address') ?? null };
+          target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
       },
     };
     const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
@@ -2529,7 +2882,11 @@ describe('the real Windows Chat turn for a web destination', () => {
       },
     }));
     const app = buildApp(config, logger, {
-      modules: [createConversationModule(), createBrowserAgentModule(browserAgent)],
+      modules: [
+        createConversationModule(),
+        createBrowserAgentModule(browserAgent),
+        { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+      ],
       auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
       conversationStore: store, piAgent, reflexClassifier,
       toolCallStore: { record: async (row: unknown) => { rows.push(row); } } as unknown as ToolCallStore,
@@ -2542,7 +2899,8 @@ describe('the real Windows Chat turn for a web destination', () => {
     // The app applies each workspace command (the browser progress view) and acknowledges it, as the real client does.
     const connection: { sessionId: string } = broker.connect(owner, (event, data) => {
       if (event === 'workspace-command' && 'command' in data) {
-        setImmediate(() => broker.acknowledge(owner, connection.sessionId, data.command.commandId, true));
+        workspaceCommandsSent.push(data.command as unknown as Record<string, unknown>);
+        setImmediate(() => broker.acknowledge(owner, connection.sessionId, data.command.commandId, options.workspaceAck ?? true));
       }
       return true;
     }, false, lease);
@@ -2556,10 +2914,17 @@ describe('the real Windows Chat turn for a web destination', () => {
       if (frame.kind === 'cancel') return true;
       frames.push(frame);
       order.push(frame.kind);
-      void (frame.kind === 'open' ? openReleased : Promise.resolve()).then(() => setImmediate(() =>
+      if (frame.kind === 'open' && options.openFailure === 'failed') return false;
+      void (frame.kind === 'open' ? openReleased : Promise.resolve()).then(() => setImmediate(() => {
+        if (frame.kind === 'open' && options.openFailure) {
+          broker.windowsBrowser.receipt(owner, connection.sessionId, frame.id, frame.tabId, false,
+            { reason: options.openFailure === 'refused' ? 'tab_limit' : 'unavailable' });
+          return;
+        }
         broker.windowsBrowser.receipt(owner, connection.sessionId, frame.id, frame.tabId, true,
           frame.kind === 'open' ? { tabId: frame.tabId } : { tabId: frame.tabId, snapshotId: randomUUID(), title: 'YouTube',
-            url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] })));
+            url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] });
+      }));
       return true;
     });
     const headers = { authorization: 'Bearer a.b.c', 'content-type': 'application/json' };
@@ -2582,7 +2947,7 @@ describe('the real Windows Chat turn for a web destination', () => {
       }));
     };
     const steer = (text: string) => app.inject({ method: 'POST', url: `/conversation/sessions/${session}/steer`, headers, payload: { text } });
-    return { turn, steer, releaseOpen: () => releaseOpen(), messages, order, frames, piInputs, rows, logs, decide, tabId, grant };
+    return { turn, steer, releaseOpen: () => releaseOpen(), messages, order, frames, piInputs, rows, logs, decide, tabId, grant, workspaceCommandsSent, broker, connection, lease, owner };
   }
 
   async function windowsChat(text: string, options: { shared: boolean; wholeRequest: boolean }) {
@@ -2630,7 +2995,12 @@ describe('the real Windows Chat turn for a web destination', () => {
   });
 
   it('opens an explicit new tab from a shared tab as a fresh unshared tab of the same app, never touching the shared one (#2553)', async () => {
-    const turn = await windowsChatApp();
+    const turn = await windowsChatApp({
+      classify: async (_text, targets) => ({
+        addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+        target: targets.find(({ choice }) => choice === 'open_web_youtube_new_tab') ?? null,
+      }),
+    });
     const events = await turn.turn('Open YouTube in a new tab', { shared: true });
     expect(turn.order).toEqual(['decision', 'open', 'inspect']);
     expect(turn.piInputs).toEqual([]);
@@ -2650,19 +3020,103 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(JSON.stringify(turn.logs)).not.toContain(fresh);
   });
 
-  it('leaves a request that is more than the open to PI, which runs once and opens nothing first', async () => {
-    const turn = await windowsChat('Open YouTube and search for jazz', { shared: false, wholeRequest: true });
-    expect(turn.order).toEqual(['decision', 'pi']);
-    expect(turn.frames).toEqual([]);
-    expect(turn.piInputs).toHaveLength(1);
-    expect(turn.piInputs[0]?.fastPathNote).toBeUndefined();
-    expect(turn.messages.at(-1)?.text).toBe('PI answered.');
-    expect(turn.logs.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ executed: false, reason: 'no_target' });
-    // Offered, but Decision does not call it the whole request: still nothing opens.
-    const declined = await windowsChat('Could you pull up you tube for me?', { shared: false, wholeRequest: false });
+  it('leaves non-commands and separately requested analysis beyond app data to PI, which runs once and opens nothing first', async () => {
+    const nonCommand = await windowsChatApp({
+      classify: async () => ({
+        addressed: true, intent: 'question', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null,
+      }),
+    });
+    await nonCommand.turn('What is YouTube?');
+    expect(nonCommand.order).toEqual(['decision', 'pi']);
+    expect(nonCommand.frames).toEqual([]);
+    expect(nonCommand.piInputs).toHaveLength(1);
+    expect(nonCommand.piInputs[0]?.fastPathNote).toBeUndefined();
+    expect(nonCommand.messages.at(-1)?.text).toBe('PI answered.');
+    expect(nonCommand.logs.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ executed: false, reason: 'not_action' });
+    // Offered, but Decision marks wholeRequest false (command + separately requested analysis): PI runs once, fast path runs nothing.
+    const declined = await windowsChat('Open YouTube and summarize the top videos', { shared: false, wholeRequest: false });
     expect(declined.order).toEqual(['decision', 'pi']);
     expect(declined.frames).toEqual([]);
+    expect(declined.piInputs).toHaveLength(1);
     expect(declined.logs.find(({ msg }) => msg === 'reflex.decision')).toMatchObject({ executed: false, reason: 'partial_request' });
+  });
+
+  it('proves Chat dispatch counts across all Windows command terminal statuses and PI pass-throughs', async () => {
+    let scripted: ((targets: Parameters<ReflexClassifier['classify']>[1]) => ReturnType<ReflexClassifier['classify']>) | undefined;
+    const chat = await windowsChatApp({
+      classify: async (_text, targets) => scripted!(targets),
+    });
+    // Seed a live workspace snapshot with navigation + visible control so workspace commands are offered.
+    chat.broker.updateSnapshot(chat.owner, chat.connection.sessionId, {
+      device: { kind: 'desktop' },
+      windows: [{ viewId: chat.tabId, title: 'Start' }],
+      contextPanelOpen: false,
+      controlContext: { revision: 'r-chat-1', surface: 'notes', targets: [{ ref: 'note-1', label: 'Note · Weekly plan', actions: ['open'] }], recent: [] },
+    } as WorkspaceSnapshot, chat.lease);
+
+    // 1. Executed Windows navigation -> Decision=1, workspace_command=1, PI=0, completed.
+    scripted = async (targets) => ({
+      addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+      target: targets.find(({ arguments: a }) => a.operation === 'navigate' && a.page === 'notes') ?? null,
+    });
+    const navEvents = await chat.turn('Go to Notes');
+    expect(navEvents.find(({ name }) => name === 'delta')?.data).toEqual({ text: 'Opened Notes.' });
+    expect(chat.piInputs).toHaveLength(0);
+    expect(chat.workspaceCommandsSent).toHaveLength(1);
+
+    // 2. Executed visible control -> Decision+1, workspace_command+1, PI=0, completed.
+    scripted = async (targets) => ({
+      addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+      target: targets.find(({ arguments: a }) => a.operation === 'control' && a.ref === 'note-1') ?? null,
+    });
+    const ctrlEvents = await chat.turn('Open Weekly plan');
+    expect(ctrlEvents.find(({ name }) => name === 'delta')?.data).toEqual({ text: 'Opened Note · Weekly plan.' });
+    expect(chat.piInputs).toHaveLength(0);
+    expect(chat.workspaceCommandsSent).toHaveLength(2);
+
+    // 3. Terminal no-exec statuses (missing, ambiguous, unsupported, confirmation-required -> refused, low-confidence -> ambiguous) -> 0 tool calls, 0 PI dispatches.
+    const beforeFrames = chat.frames.length;
+    const beforeWorkspace = chat.workspaceCommandsSent.length;
+    const noExecChecks: Array<[string, Parameters<ReflexClassifier['classify']>[1] extends infer T ? (targets: T) => ReturnType<ReflexClassifier['classify']> : never, string]> = [
+      ['missing', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'missing' }), 'missing'],
+      ['ambiguous', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'ambiguous' }), 'ambiguous'],
+      ['unsupported', async () => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null, terminalCommand: 'unsupported' }), 'unsupported'],
+      ['confirmation-refused', async (targets) => ({ addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: true, wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null }), 'refused'],
+      ['low-confidence-ambiguous', async (targets) => ({ addressed: true, intent: 'action', confidence: 0.5, needsConfirmation: false, wholeRequest: true, target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null }), 'ambiguous'],
+    ];
+    for (const [label, fn, expectedStatus] of noExecChecks) {
+      scripted = fn;
+      const ev = await chat.turn(`Terminal ${label}`);
+      expect(ev.find(({ name }) => name === 'delta')?.data, label).toEqual({ text: expect.any(String) });
+      expect(chat.logs.filter(({ msg }) => msg === 'chat.fast_path_turn').at(-1), label).toMatchObject({ terminalStatus: expectedStatus });
+    }
+    expect(chat.frames).toHaveLength(beforeFrames);
+    expect(chat.workspaceCommandsSent).toHaveLength(beforeWorkspace);
+    expect(chat.piInputs).toHaveLength(0);
+
+    // 4. Executed browser open refusal, unverified receipt & delivery failure -> terminal reply directly, 0 PI dispatches, 1 attempt.
+    for (const [openFailure, expectedStatus] of [['refused', 'refused'], ['unverified', 'unverified'], ['failed', 'failed']] as const) {
+      const failChat = await windowsChatApp({ openFailure });
+      const ev = await failChat.turn('Open YouTube');
+      expect(ev.find(({ name }) => name === 'delta')?.data, openFailure).toEqual({ text: expect.any(String) });
+      expect(failChat.frames.filter(({ kind }) => kind === 'open'), openFailure).toHaveLength(1);
+      expect(failChat.piInputs, openFailure).toHaveLength(0);
+      expect(failChat.logs.filter(({ msg }) => msg === 'chat.fast_path_turn').at(-1), openFailure)
+        .toMatchObject({ terminalStatus: expectedStatus });
+    }
+
+    // 5. Normal non-command + separately requested analysis -> PI dispatches increment by 1 each, 0 fast-path tool calls.
+    scripted = async () => ({ addressed: true, intent: 'question', confidence: 0.95, needsConfirmation: false, wholeRequest: true, target: null });
+    await chat.turn('What is on my schedule?');
+    expect(chat.piInputs).toHaveLength(1);
+    scripted = async (targets) => ({
+      addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: false,
+      target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null,
+    });
+    await chat.turn('Open YouTube and analyze my watch habits');
+    expect(chat.piInputs).toHaveLength(2);
+    expect(chat.frames).toHaveLength(beforeFrames);
+    expect(chat.workspaceCommandsSent).toHaveLength(beforeWorkspace);
   });
 
   it('leaves a turn with a picture Dan chose to PI whole, without opening anything', async () => {
@@ -2692,9 +3146,16 @@ describe('the real Windows Chat turn for a web destination', () => {
   });
 
   it('tells the next PI turn of the same session, once, what a turn PI never saw opened', async () => {
-    const chat = await windowsChatApp();
+    let pickOpen = true;
+    const chat = await windowsChatApp({
+      classify: async (_text, targets) => ({
+        addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+        target: pickOpen ? targets.find(({ choice }) => choice === 'open_web_youtube') ?? null : null,
+      }),
+    });
     await chat.turn('Open YouTube');
     const openedTab = chat.frames[0]!.tabId;
+    pickOpen = false;
     // Another session never hears of it.
     await chat.turn('Search for jazz there', { sessionId: '999' });
     await chat.turn('Search for jazz there');
@@ -2711,5 +3172,3273 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(chat.messages.filter(({ role }) => role === 'jarvis').map(({ text }) => text))
       .toEqual(['Opened YouTube.', 'PI answered.', 'PI answered.', 'PI answered.']);
     expect(JSON.stringify(chat.logs).toLowerCase()).not.toContain('youtube');
+  });
+
+  it('handles model-driven browser completion, PI new-tab navigation state, single-action receipts, anti-duplicate click, and confirmed scroll-area contract (#2553)', async () => {
+    // 1. PI browser_do with url + newTab:true opens a fresh unshared tab and passes navigatedUrl to planner so model-driven done verifies without phrase routing.
+    const sharedTabId = 'web-' + randomUUID();
+    const sharedGrant = randomUUID();
+    const drPanels: Array<{ grant: string | undefined; op: WindowsBrowserRequest }> = [];
+    const drDecide = vi.fn(async (input: { navigatedUrl?: string; step: number }) => ({
+      operation: 'done' as const,
+      confidence: 0.97,
+      completesGoal: true,
+      ...(input.navigatedUrl ? {} : {}),
+    }));
+    const drVerify = vi.fn(async () => ({ status: 'complete' as const }));
+    const drAgent = createBrowserAgent({ decide: drDecide }, { generateText: async () => null, verifyCompletion: drVerify });
+    const drTool = createBrowserAgentModule(drAgent).tools.find((t) => t.name === 'browser_do')!;
+    const drOrigin = { ownerId: config.auth.ownerObjectId, clientId: randomUUID(), surface: 'browser' as const, tabId: sharedTabId };
+    const drReq = {
+      principal: { objectId: config.auth.ownerObjectId },
+      server: {
+        ownerObjectId: config.auth.ownerObjectId,
+        workspaceCommands: {
+          requestWindowsBrowser: async (o: typeof drOrigin & { grant?: string }, op: WindowsBrowserRequest) => {
+            drPanels.push({ grant: o.grant, op });
+            if (op.kind === 'open') return { tabId: op.tabId };
+            return {
+              tabId: op.tabId, snapshotId: randomUUID(), title: 'DR', url: 'https://www.dr.dk/',
+              elements: [{ index: 0, role: 'link', name: 'Nyheder', value: '' }],
+            };
+          },
+          execute: async () => undefined,
+        },
+        jarvisTools: { get: vi.fn() },
+        settingsStore: undefined,
+      },
+      sharedScreenContext: { screenDescription: 'YouTube', windowsTab: { id: sharedTabId, grant: sharedGrant } },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+    const drFallback = await windowsTurn.run(drOrigin, () =>
+      drTool.execute({ goal: 'Open DR.dk in a new tab', url: 'https://www.dr.dk/', newTab: true }, drReq, new AbortController().signal));
+    expect(drFallback).toMatchObject({ status: 'completed', steps: 1 });
+    expect(drPanels[0]!.op).toMatchObject({ kind: 'open', url: 'https://www.dr.dk/', create: true });
+    expect(drPanels[0]!.op.tabId).not.toBe(sharedTabId);
+    expect(drPanels[0]!.grant).toBeUndefined();
+    expect(drPanels[1]!.grant).toBeUndefined();
+    // Initial inspect from selectTab is reused by step 1 before deciding, and navigatedUrl is provided to the planner.
+    expect(drDecide).toHaveBeenCalledTimes(1);
+    expect(drDecide.mock.calls[0]?.[0]).toMatchObject({ navigatedUrl: 'https://www.dr.dk/', step: 1 });
+    expect(drVerify).toHaveBeenCalledTimes(1);
+
+    // 2. Model-driven single click (completesGoal: true) on a shared tab: verifies dismissal in 1 step, anti-duplicate blocks re-click, follow-up low confidence returns honest unverified.
+    const cookieTabId = 'web-' + randomUUID();
+    const cookieGrant = randomUUID();
+    const cookieOrigin = { ownerId: config.auth.ownerObjectId, clientId: randomUUID(), surface: 'browser' as const, tabId: cookieTabId };
+    let bannerDismissed = false;
+    let cookieDismissesOnClick = true;
+    const cookieOps: WindowsBrowserRequest[] = [];
+    const cookieReq = (withGrant = true) => ({
+      principal: { objectId: config.auth.ownerObjectId },
+      server: {
+        ownerObjectId: config.auth.ownerObjectId,
+        workspaceCommands: {
+          requestWindowsBrowser: async (o: typeof cookieOrigin & { grant?: string }, op: WindowsBrowserRequest) => {
+            if (!withGrant && o.grant) throw new Error('unexpected grant');
+            cookieOps.push(op);
+            if (op.kind === 'act') {
+              if (cookieDismissesOnClick) bannerDismissed = true;
+              return { acted: true, action: op.input.action };
+            }
+            return {
+              tabId: cookieTabId,
+              snapshotId: randomUUID(),
+              title: 'DR',
+              url: 'https://www.dr.dk/',
+              elements: bannerDismissed
+                ? [{ index: 0, role: 'link', name: 'Nyheder', value: '' }]
+                : [{ index: 0, role: 'button', name: 'Tillad alle', value: '' }, { index: 1, role: 'link', name: 'Nyheder', value: '' }],
+            };
+          },
+          execute: async () => undefined,
+        },
+        jarvisTools: { get: vi.fn() },
+        settingsStore: undefined,
+      },
+      ...(withGrant ? {
+        requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: cookieTabId, grant: cookieGrant } },
+      } : {}),
+      log: { info: vi.fn(), warn: vi.fn() },
+    }) as unknown as FastifyRequest;
+
+    // 2a. Dismissed cleanly after 1 act + post-action inspect when model sets completesGoal: true (any phrasing/language, zero regexes).
+    let cookieStep = 0;
+    const clickAgent = createBrowserAgent(
+      { decide: async () => (cookieStep += 1) === 1 ? { operation: 'click', targetIndex: 0, confidence: 0.95, completesGoal: true } : null },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+    );
+    const clickOk = await windowsTurn.run(cookieOrigin, () =>
+      clickAgent.runSharedTask({ goal: 'Godkend cookies nu', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
+    expect(clickOk).toMatchObject({ status: 'completed', acted: true, steps: 1 });
+    expect(cookieOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(cookieStep).toBe(1);
+
+    // 2b. Unchanged control + step-2 low confidence -> honest unverified, acted: true, 1 click only (no duplicate click or raw tool error).
+    bannerDismissed = false;
+    cookieDismissesOnClick = false;
+    cookieOps.length = 0;
+    cookieStep = 0;
+    const clickUnchanged = await windowsTurn.run(cookieOrigin, () =>
+      clickAgent.runSharedTask({ goal: 'Godkend cookies nu', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
+    expect(clickUnchanged).toMatchObject({ status: 'unverified', verification: 'unavailable', acted: true });
+    expect(cookieOps.filter((op) => op.kind === 'act')).toHaveLength(1);
+    expect(cookieOps.filter((op) => op.kind === 'inspect')).toHaveLength(2);
+
+    // 2c. Unchanged control + step-2 tries to click the exact same control again -> anti-duplicate guard stops without a second act.
+    bannerDismissed = false;
+    cookieDismissesOnClick = false;
+    cookieOps.length = 0;
+    const repeatClickAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 0.95, completesGoal: true }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+    );
+    const repeatStopped = await windowsTurn.run(cookieOrigin, () =>
+      repeatClickAgent.runSharedTask({ goal: 'Godkend cookies nu', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
+    expect(repeatStopped).toMatchObject({ status: 'unverified', acted: true, steps: 2 });
+    expect(cookieOps.filter((op) => op.kind === 'act')).toHaveLength(1);
+
+    // 2d. Multi-step goal (completesGoal: false) continues to step 2 instead of stopping after step 1.
+    bannerDismissed = false;
+    cookieDismissesOnClick = true;
+    cookieOps.length = 0;
+    let multiStep = 0;
+    const multiAgent = createBrowserAgent(
+      {
+        decide: async () => {
+          multiStep += 1;
+          return multiStep === 1
+            ? { operation: 'click', targetIndex: 0, confidence: 0.95, completesGoal: false }
+            : { operation: 'done', confidence: 0.96, completesGoal: true };
+        },
+      },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    const multiDone = await windowsTurn.run(cookieOrigin, () =>
+      multiAgent.runSharedTask({ goal: 'Accept cookies and check Nyheder', screenDescription: 'DR' }, cookieReq(true), new AbortController().signal));
+    expect(multiDone).toMatchObject({ status: 'completed', steps: 2 });
+    expect(multiStep).toBe(2);
+
+    // 2e. Unshared tab still refuses button clicks.
+    const unsharedTool = createBrowserAgentModule(clickAgent).tools.find((t) => t.name === 'browser_do')!;
+    cookieOps.length = 0;
+    cookieStep = 0;
+    await expect(windowsTurn.run(cookieOrigin, () =>
+      unsharedTool.execute({ goal: 'Click Tillad alle' }, cookieReq(false), new AbortController().signal)))
+      .rejects.toThrow(/not shared/iu);
+    expect(cookieOps.filter((op) => op.kind === 'act')).toHaveLength(0);
+
+    // 3. Confirmed scroll area contract (root "Page", inner scroll areas, direction hints, action_unavailable, non-scroll refusal, legacy absence).
+    const runScrollCase = async (options: {
+      goal: string;
+      elements: Array<{ index: number; role: string; name: string; value: string }>;
+      decision: { operation: 'scroll_down' | 'scroll_up' | 'click'; targetIndex?: number; confidence: number; completesGoal?: boolean };
+      actOutcome?: 'ok' | 'action_unavailable' | 'sharing_ended';
+      viaPiTool?: boolean;
+    }) => {
+      const sTab = 'web-' + randomUUID();
+      const sGrant = randomUUID();
+      const sOrigin = { ownerId: config.auth.ownerObjectId, clientId: randomUUID(), surface: 'browser' as const, tabId: sTab };
+      const sOps: WindowsBrowserRequest[] = [];
+      const firstSnapshotId = randomUUID();
+      let inspectCount = 0;
+      const channel = new WindowsBrowserChannel();
+      channel.connect(config.auth.ownerObjectId, sOrigin.clientId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        sOps.push(frame);
+        setImmediate(() => {
+          if (frame.kind === 'act') {
+            if (options.actOutcome === 'action_unavailable') {
+              channel.receipt(config.auth.ownerObjectId, sOrigin.clientId, frame.id, frame.tabId, false, { reason: 'action_unavailable' });
+              return;
+            }
+            if (options.actOutcome === 'sharing_ended') {
+              channel.receipt(config.auth.ownerObjectId, sOrigin.clientId, frame.id, frame.tabId, false, { reason: 'sharing_ended' });
+              return;
+            }
+            channel.receipt(config.auth.ownerObjectId, sOrigin.clientId, frame.id, frame.tabId, true, { acted: true, action: 'scroll' });
+            return;
+          }
+          inspectCount += 1;
+          channel.receipt(config.auth.ownerObjectId, sOrigin.clientId, frame.id, frame.tabId, true, {
+            tabId: sTab,
+            snapshotId: inspectCount === 1 ? firstSnapshotId : randomUUID(),
+            title: 'DR',
+            url: 'https://www.dr.dk/',
+            elements: options.elements,
+          });
+        });
+        return true;
+      });
+      const sReq = {
+        principal: { objectId: config.auth.ownerObjectId },
+        server: {
+          ownerObjectId: config.auth.ownerObjectId,
+          workspaceCommands: {
+            requestWindowsBrowser: (o: typeof sOrigin, op: WindowsBrowserRequest, signal: AbortSignal) =>
+              channel.request(o.ownerId, o.clientId, op, signal, sGrant),
+            execute: async () => undefined,
+          },
+          jarvisTools: { get: vi.fn() },
+          settingsStore: undefined,
+        },
+        requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: sTab, grant: sGrant } },
+        log: { info: vi.fn(), warn: vi.fn() },
+      } as unknown as FastifyRequest;
+      const scrollAgent = createBrowserAgent(
+        { decide: async () => options.decision },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+      );
+      const piSharedTool = createBrowserAgentModule(scrollAgent).tools.find((t) => t.name === 'browser_do_shared')!;
+      const run = () => windowsTurn.run(sOrigin, () => options.viaPiTool
+        ? piSharedTool.execute({ goal: options.goal }, sReq, new AbortController().signal)
+        : scrollAgent.runSharedTask({ goal: options.goal, screenDescription: 'DR' }, sReq, new AbortController().signal));
+      return { run, sOps, firstSnapshotId, channel, sOrigin, sTab, sGrant };
+    };
+
+    // 3a. Root "Page" scroll area at index 0 (ordinary index, same snapshotId) via PI tool path, existing acted:true receipt confirms >=1px movement.
+    const rootScroll = await runScrollCase({
+      goal: 'Move down a bit',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true },
+      viaPiTool: true,
+    });
+    await expect(rootScroll.run()).resolves.toMatchObject({ status: 'completed', acted: true, steps: 1 });
+    expect(rootScroll.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(rootScroll.sOps[1]).toMatchObject({
+      kind: 'act',
+      input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: rootScroll.firstSnapshotId },
+    });
+
+    // 3b. Named inner scroll region ("Comments") uses its own index & same snapshotId.
+    const innerScroll = await runScrollCase({
+      goal: 'Look further down inside the comments pane',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'scroll area', name: 'Comments', value: 'more above and below' },
+        { index: 2, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'scroll_down', targetIndex: 1, confidence: 0.94, completesGoal: true },
+    });
+    await expect(innerScroll.run()).resolves.toMatchObject({ status: 'completed', acted: true, steps: 1 });
+    expect(innerScroll.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(innerScroll.sOps[1]).toMatchObject({
+      kind: 'act',
+      input: { action: 'scroll', direction: 'down', elementIndex: 1, snapshotId: innerScroll.firstSnapshotId },
+    });
+
+    // 3c. Direction hint prevents impossible move ("more above" blocks scroll_down; "more below" blocks scroll_up) with 0 act calls.
+    const hintBlockedDown = await runScrollCase({
+      goal: 'Move down',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more above' },
+        { index: 1, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true },
+    });
+    await expect(hintBlockedDown.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
+    expect(hintBlockedDown.sOps.map((op) => op.kind)).toEqual(['inspect']);
+
+    const hintBlockedUp = await runScrollCase({
+      goal: 'Move up',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'scroll_up', confidence: 0.95, completesGoal: true },
+    });
+    await expect(hintBlockedUp.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
+    expect(hintBlockedUp.sOps.map((op) => op.kind)).toEqual(['inspect']);
+
+    // 3d. Edge action_unavailable returns not_completed (acted: false) and is NEVER treated as share revocation.
+    const edgeUnavailable = await runScrollCase({
+      goal: 'Move down',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true },
+      actOutcome: 'action_unavailable',
+    });
+    await expect(edgeUnavailable.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
+    expect(edgeUnavailable.sOps.map((op) => op.kind)).toEqual(['inspect', 'act']);
+
+    // 3e. True sharing_ended stays a ToolRefusal (share revocation boundary preserved).
+    const revoked = await runScrollCase({
+      goal: 'Move down',
+      elements: [{ index: 0, role: 'scroll area', name: 'Page', value: 'more below' }],
+      decision: { operation: 'scroll_down', targetIndex: 0, confidence: 0.95, completesGoal: true },
+      actOutcome: 'sharing_ended',
+    });
+    await expect(revoked.run()).rejects.toThrow(/Sharing ended/iu);
+
+    // 3f. Non-scroll actions on a scroll area are refused server-side with 0 act calls.
+    const clickScrollArea = await runScrollCase({
+      goal: 'Activate Page',
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'link', name: 'Nyheder', value: '' },
+      ],
+      decision: { operation: 'click', targetIndex: 0, confidence: 0.95, completesGoal: true },
+    });
+    await expect(clickScrollArea.run()).rejects.toThrow(/scroll area can only be scrolled/iu);
+    expect(clickScrollArea.sOps.filter((op) => op.kind === 'act')).toHaveLength(0);
+
+    // 3g. Never infer first arbitrary element is root: legacy snapshot (link at index 0) and locked-root inner region (Comments at index 0) send no elementIndex.
+    const legacyScroll = await runScrollCase({
+      goal: 'Move down',
+      elements: [{ index: 0, role: 'link', name: 'Nyheder', value: '' }],
+      decision: { operation: 'scroll_down', confidence: 0.95, completesGoal: true },
+    });
+    await expect(legacyScroll.run()).resolves.toMatchObject({ status: 'unverified', acted: true, steps: 1 });
+    expect(legacyScroll.sOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(legacyScroll.sOps[1]).toMatchObject({ kind: 'act', input: { action: 'scroll', direction: 'down' } });
+    expect((legacyScroll.sOps[1] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('elementIndex');
+
+    const lockedRoot = await runScrollCase({
+      goal: 'Move down',
+      elements: [{ index: 0, role: 'scroll area', name: 'Comments', value: 'more below' }],
+      decision: { operation: 'scroll_down', confidence: 0.95, completesGoal: true },
+      actOutcome: 'action_unavailable',
+    });
+    await expect(lockedRoot.run()).resolves.toMatchObject({ status: 'not_completed', acted: false, steps: 1 });
+    expect((lockedRoot.sOps[1] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('elementIndex');
+
+    // 3h. Direct Chat Decision fast path (POST /conversation/sessions/:id/turns) executes root "Page" scroll area directly and passes fastPathNote to PI.
+    const directScrollOps: WindowsBrowserRequest[] = [];
+    const directSnapshotId = randomUUID();
+    let directInspects = 0;
+    const directTab = 'web-' + randomUUID();
+    const directGrant = randomUUID();
+    const directOwner = config.auth.ownerObjectId;
+    const directLogger = createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
+      write(_chunk, _encoding, done) { done(); },
+    }));
+    const directPiInputs: ConversationAgentInput[] = [];
+    const directPiAgent: ConversationAgent = {
+      async *stream(input) {
+        directPiInputs.push(input);
+        yield 'Scrolled down.';
+      },
+    };
+    const directApp = buildApp(config, directLogger, {
+      modules: [
+        createConversationModule(),
+        createBrowserAgentModule(createBrowserAgent(
+          { decide: async () => ({ operation: 'scroll_down', targetIndex: 0, confidence: 0.96, completesGoal: true }) },
+          { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+        )),
+      ],
+      auth: async () => ({ objectId: directOwner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      conversationStore: {
+        getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        addMessage: async (m: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => ({ id: 'm-' + randomUUID(), ...m, at: new Date() }),
+        getDanMessagesAfter: async () => [],
+        readRecentUserMessages: async () => [],
+      } as unknown as ConversationStore,
+      piAgent: directPiAgent,
+      reflexClassifier: {
+        classify: async (_text, targets) => ({
+          addressed: true,
+          intent: 'action',
+          confidence: 0.95,
+          needsConfirmation: false,
+          wholeRequest: true,
+          target: targets.find(({ choice }) => choice === 'browser_shared_page') ?? null,
+        }),
+      },
+      toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+    });
+    apps.push(directApp);
+    const directLease = randomUUID();
+    const directConn: { sessionId: string } = directApp.workspaceCommands.connect(directOwner, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        setImmediate(() => directApp.workspaceCommands.acknowledge(directOwner, directConn.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, directLease);
+    directApp.workspaceCommands.updateSnapshot(directOwner, directConn.sessionId, {
+      device: { kind: 'desktop' }, windows: [{ viewId: directTab, title: 'DR' }], contextPanelOpen: false,
+    } as WorkspaceSnapshot, directLease);
+    directApp.workspaceCommands.windowsBrowser.connect(directOwner, directConn.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      directScrollOps.push(frame);
+      setImmediate(() => {
+        if (frame.kind === 'act') {
+          directApp.workspaceCommands.windowsBrowser.receipt(
+            directOwner, directConn.sessionId, frame.id, frame.tabId, true,
+            { acted: true, action: 'scroll' },
+          );
+          return;
+        }
+        directInspects += 1;
+        directApp.workspaceCommands.windowsBrowser.receipt(
+          directOwner, directConn.sessionId, frame.id, frame.tabId, true,
+          {
+            tabId: directTab,
+            snapshotId: directInspects === 1 ? directSnapshotId : randomUUID(),
+            title: 'DR',
+            url: 'https://www.dr.dk/',
+            elements: [
+              { index: 0, role: 'scroll area', name: 'Page', value: directInspects === 1 ? 'more below' : 'more above and below' },
+              { index: 1, role: 'link', name: 'Nyheder', value: '' },
+            ],
+          },
+        );
+      });
+      return true;
+    });
+    const res = await directApp.inject({
+      method: 'POST',
+      url: '/conversation/sessions/758/turns',
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+      payload: {
+        text: 'Scroll down on the page',
+        windowsOrigin: { sessionId: directConn.sessionId, surface: 'browser', tabId: directTab },
+        sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: directTab, grant: directGrant } },
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(directScrollOps.map((op) => op.kind)).toEqual(['inspect', 'act', 'inspect']);
+    expect(directScrollOps[1]).toMatchObject({
+      kind: 'act',
+      tabId: directTab,
+      input: { action: 'scroll', direction: 'down', elementIndex: 0, snapshotId: directSnapshotId },
+    });
+    // Terminal fast-path: browser scroll completes directly on the fast path with 0 PI dispatches and a server-authored reply.
+    expect(directPiInputs).toHaveLength(0);
+    expect(res.body).toContain('Scrolled down on the shared browser page.');
+  });
+
+  it('exercises real createJevReflexClassifier transport, independent System One questions, bare/spoken domains, postconditions, scale/limits, timeout, and auth guards (#2553)', async () => {
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://decision.test/v1/systemone',
+      model: 'system-one-test',
+      token: 'test-token',
+    };
+    const jsonResponse = (answers: Record<string, unknown>, status = 200) => new Response(
+      JSON.stringify({ answers }),
+      { status, headers: { 'content-type': 'application/json' } },
+    );
+    const ownerId = 'dan-real-classifier';
+    const clientId = randomUUID();
+    const tabId = `web-${randomUUID()}`;
+    const grant = randomUUID();
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let nextAnswers: (body: Record<string, unknown>) => Response = () => jsonResponse({});
+
+    const classifier = createJevReflexClassifier(
+      async () => decisionTarget,
+      (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(body);
+        return nextAnswers(body);
+      }) as typeof fetch,
+    );
+
+    const panelCalls: Array<Record<string, unknown>> = [];
+    const browserTool: RegisteredTool = {
+      name: 'browser_do',
+      description: 'Browser automation',
+      moduleId: 'core',
+      reflexSafe: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          goal: { type: 'string' },
+          url: { type: 'string' },
+          newTab: { type: 'boolean' },
+        },
+        required: ['goal'],
+        additionalProperties: false,
+      },
+      execute: async (input) => {
+        const raw = input as Record<string, unknown>;
+        panelCalls.push(raw);
+        if (typeof raw.url === 'string') {
+          return {
+            status: 'completed',
+            acted: false,
+            navigated: true,
+            browser: 'internal browser',
+            tabId,
+            steps: 1,
+            result: `Opened ${raw.url}`,
+          };
+        }
+        return {
+          status: 'completed',
+          actionOutcome: 'clicked',
+          acted: true,
+          browser: 'shared internal browser tab',
+          tabId,
+          steps: 1,
+          // Untrusted page text inside result/observed must never be echoed into browserSharedTerminal.
+          result: 'Clicked button "INJECTED PAGE TEXT DO NOT ECHO" in shared internal browser tab.',
+        };
+      },
+    };
+    const pcMediaCalls: unknown[] = [];
+    const pcMediaTool: RegisteredTool = {
+      name: 'pc_media',
+      moduleId: 'core',
+      description: 'Control PC media playback',
+      reflexSafe: true,
+      inputSchema: { type: 'object', properties: { action: { type: 'string' } }, required: ['action'], additionalProperties: false },
+      execute: async (input) => { pcMediaCalls.push(input); return { ok: true }; },
+    };
+    const pauseTaskTool: RegisteredTool = {
+      name: 'pause_task',
+      moduleId: 'core',
+      description: 'Pause the active task',
+      reflexSafe: true,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => ({ ok: true }),
+    };
+    const extraSafeTool: RegisteredTool = {
+      name: 'quick_status',
+      moduleId: 'core',
+      description: 'Quick safe utility check',
+      reflexSafe: true,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => ({ ok: true }),
+    };
+    const extra2563Calls: unknown[] = [];
+    const extra2563Tool: RegisteredTool = {
+      name: 'windows_show_data',
+      moduleId: 'core',
+      description: 'Show app data (#2563 provider extension)',
+      reflexSafe: true,
+      inputSchema: { type: 'object', properties: { view: { type: 'string' } }, required: ['view'], additionalProperties: false },
+      execute: async (input) => { extra2563Calls.push(input); return { ok: true }; },
+    };
+    const allTools = [workspaceCommandTool, browserTool, pcMediaTool, pauseTaskTool, extraSafeTool, extra2563Tool];
+    const wsCommandsSent: Array<Record<string, unknown>> = [];
+    const wsBroker = new WorkspaceCommandBroker();
+    const wsConn = wsBroker.connect(ownerId, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        wsCommandsSent.push(data.command as unknown as Record<string, unknown>);
+        setImmediate(() => wsBroker.acknowledge(ownerId, wsConn.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, clientId);
+    const maxWindows = Array.from({ length: 32 }, (_, i) => ({
+      viewId: i === 31 ? tabId : `win-${i + 1}`,
+      title: `Window ${i + 1}`,
+      minimised: i % 3 === 0,
+    }));
+    const maxVisible = Array.from({ length: 40 }, (_, i) => ({
+      ref: `vis-${i + 1}`,
+      label: `Visible control ${i + 1}`,
+      actions: ['open', 'select', 'resume'] as const,
+    }));
+    const maxRecent = Array.from({ length: 10 }, (_, i) => ({
+      ref: `rec-${i + 1}`,
+      label: `Recent item ${i + 1}`,
+      actions: ['open', 'select', 'resume'] as const,
+    }));
+    wsBroker.updateSnapshot(ownerId, wsConn.sessionId, {
+      device: { kind: 'desktop' },
+      windows: maxWindows,
+      contextPanelOpen: true,
+      controlContext: { revision: 'r-max', surface: 'notes', targets: maxVisible, recent: maxRecent },
+    }, clientId);
+
+    const provide2563Targets: WindowsCommandTargetProvider = () => [{
+      choice: 'ext_2563_show_today',
+      tool: extra2563Tool,
+      arguments: { view: 'today' },
+      description: 'Show today summary (#2563 extension)',
+      windowsCommand: true,
+      turnReply: () => 'Showed today summary.',
+      turnStatus: () => 'completed',
+      turnScope: 'show today summary',
+    }];
+    const makeRequest = (overrides: { principal?: { objectId: string } | undefined; toolCallStore?: ToolCallStore | undefined; shared?: boolean } = {}) => ({
+      headers: {},
+      principal: 'principal' in overrides ? overrides.principal : { objectId: ownerId },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      routeOptions: { url: '/conversation/sessions/1/turns' },
+      ...(overrides.shared ? {
+        requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'Example', windowsTab: { id: tabId, grant } },
+      } : {}),
+      compileValidationSchema: () => () => true,
+      server: {
+        ownerObjectId: ownerId,
+        workspaceCommands: wsBroker,
+        jarvisTools: {
+          list: () => allTools,
+          get: (name: string) => allTools.find((t) => t.name === name),
+        },
+        jarvisActivityHub: { publish: () => {} },
+        systemHealthDiagnostics: { record: () => {} },
+        toolCallStore: 'toolCallStore' in overrides ? overrides.toolCallStore : { record: async () => {} },
+      },
+    }) as unknown as FastifyRequest;
+    const chatTurn = (source: 'chat' | 'voice-final' = 'chat') => ({
+      source,
+      budgetMs: 5_000,
+      extraWindowsTargets: provide2563Targets,
+    });
+
+    const desktopOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'desktop' };
+    const sharedOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'browser', tabId, grant };
+
+    const partitionedAnswers = (
+      body: Record<string, unknown>,
+      overrides: {
+        route: string;
+        wholeRequest?: number;
+        partitionOverrides?: Record<string, { choice: string; confidence?: number }>;
+        extra?: Record<string, unknown>;
+      },
+    ) => {
+      const questions = body.questions as Record<string, { type: string; criteria?: Record<string, string> }>;
+      const answers: Record<string, unknown> = {
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        target: { type: 'choice', choice: overrides.route, confidence: 0.97 },
+        whole_request: { type: 'noul', noul: overrides.wholeRequest ?? 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+      };
+      for (const key of Object.keys(questions)) {
+        if (key.startsWith('target_')) {
+          const picked = overrides.partitionOverrides?.[key];
+          answers[key] = { type: 'choice', choice: picked?.choice ?? 'none', confidence: picked?.confidence ?? 0.97 };
+        } else if (key.startsWith('spoken_domain_')) {
+          answers[key] = { type: 'choice', choice: 'none', confidence: 0.99 };
+        }
+      }
+      return jsonResponse({ ...answers, ...(overrides.extra ?? {}) });
+    };
+
+    // 1. Worst-case outbound request: 32 windows + 40 visible + 10 recent + nav/settings + browser (shared + trusted +
+    //    4 explicit URLs + spoken) + PC media + extra safe tools + #2563 provider + terminal choices.
+    //    Must fit in ONE Decision request with EVERY choice question <= 255 options (provider schema max) and ZERO clipping!
+    const fourUrlsText = 'open https://a.example.org https://b.example.org https://c.example.org https://d.example.org/docs?q=1#top';
+    let lastWindowChoice = '';
+    let lastVisibleChoice = '';
+    let lastRecentChoice = '';
+    let fourthUrlChoice = '';
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, { type: string; criteria?: Record<string, string> }>;
+      const allOfferedEntries: Array<[string, string, string]> = [];
+      for (const [qKey, q] of Object.entries(questions)) {
+        if (!qKey.startsWith('target_') || !q.criteria) continue;
+        for (const [cKey, desc] of Object.entries(q.criteria)) {
+          if (cKey !== 'none' && !cKey.startsWith('windows_command_')) {
+            allOfferedEntries.push([qKey, cKey, desc]);
+          }
+        }
+      }
+      lastWindowChoice = allOfferedEntries.find(([q, , d]) => q.startsWith('target_windows') && d.includes(tabId) && d.includes('"operation":"focus"'))?.[1] ?? '';
+      lastVisibleChoice = allOfferedEntries.find(([q, , d]) => q.startsWith('target_controls') && d.includes('"ref":"vis-40"') && d.includes('"action":"open"'))?.[1] ?? '';
+      lastRecentChoice = allOfferedEntries.find(([q, , d]) => q.startsWith('target_controls') && d.includes('"ref":"rec-10"') && d.includes('"action":"resume"'))?.[1] ?? '';
+      fourthUrlChoice = allOfferedEntries.find(([q, , d]) => q.startsWith('target_app') && d.includes('https://d.example.org/docs?q=1#top') && !d.includes('"newTab":true'))?.[1] ?? '';
+      return partitionedAnswers(body, {
+        route: 'group_app',
+        partitionOverrides: { target_app: { choice: fourthUrlChoice } },
+      });
+    };
+    const callsBeforeMax = sentBodies.length;
+    const fourthUrlRes = await windowsTurn.run(sharedOrigin, () =>
+      runReflexTurn(makeRequest({ shared: true }), classifier, fourUrlsText, '99001', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(sentBodies.length).toBe(callsBeforeMax + 1);
+    {
+      const maxBody = sentBodies.at(-1)!;
+      const questions = maxBody.questions as Record<string, { type: string; instructions?: string; criteria?: Record<string, string> }>;
+      expect(maxDecisionChoices).toBe(255);
+      // Every single `choice` question in the outbound Decision request must obey the 255-option provider hard limit.
+      for (const [qKey, q] of Object.entries(questions)) {
+        if (q.type === 'choice' && q.criteria) {
+          expect(Object.keys(q.criteria).length, `question ${qKey} option count`).toBeLessThanOrEqual(255);
+          expect(Object.keys(q.criteria).length, `question ${qKey} option count`).toBeLessThanOrEqual(maxDecisionChoices);
+        }
+      }
+      const allOfferedEntries: Array<[string, string, string]> = [];
+      for (const [qKey, q] of Object.entries(questions)) {
+        if (!qKey.startsWith('target_') || !q.criteria) continue;
+        for (const [cKey, desc] of Object.entries(q.criteria)) {
+          if (cKey !== 'none' && !cKey.startsWith('windows_command_')) {
+            allOfferedEntries.push([qKey, cKey, desc]);
+          }
+        }
+      }
+      expect(allOfferedEntries.length).toBeGreaterThan(380);
+      expect(lastWindowChoice).not.toBe('');
+      expect(lastVisibleChoice).not.toBe('');
+      expect(lastRecentChoice).not.toBe('');
+      expect(fourthUrlChoice).not.toBe('');
+      expect(allOfferedEntries.some(([q, c]) => q.startsWith('target_app') && c === 'browser_shared_page')).toBe(true);
+      expect(allOfferedEntries.some(([q, c]) => q.startsWith('target_app') && c === 'ext_2563_show_today')).toBe(true);
+      expect(allOfferedEntries.some(([q, , d]) => q.startsWith('target_app') && d.includes('go to the Jarvis '))).toBe(true);
+      expect(allOfferedEntries.some(([q, , d]) => q.startsWith('target_app') && d.includes('section of Jarvis settings'))).toBe(true);
+      expect(allOfferedEntries.some(([q, , d]) => q.startsWith('target_tools') && d.includes('"action":"play_pause"'))).toBe(true);
+      expect(allOfferedEntries.some(([q, , d]) => q.startsWith('target_tools') && d.includes('pause_task'))).toBe(true);
+      expect(allOfferedEntries.some(([q, , d]) => q.startsWith('target_tools') && d.includes('quick_status'))).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(maxBody))).toBeLessThanOrEqual(maxDecisionRequestBytes);
+      // Independent System One questions read only shared `state`, never reference sibling questions.
+      expect(questions.whole_request?.instructions).not.toMatch(/listed choices|target criteria|target question|you chose/iu);
+      expect(questions.whole_request?.instructions).toMatch(/missing, ambiguous, or unsupported/iu);
+      expect(questions.target?.instructions).not.toMatch(/parallel category question|sibling/iu);
+    }
+    expect(fourthUrlRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened d.example.org.' });
+    expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://d.example.org/docs?q=1#top', url: 'https://d.example.org/docs?q=1#top' });
+
+    // 1b. Selecting late targets across partitioned domains (32nd window, 40th visible control, 10th recent control,
+    //     #2563 extension target) — each resolves in 1 single Decision call.
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: 'group_windows',
+      partitionOverrides: { target_windows: { choice: lastWindowChoice } },
+    });
+    const win32Res = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'focus Window 32', '99001a', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(win32Res).toMatchObject({ tool: 'workspace_command', terminalStatus: 'completed' });
+    expect(wsCommandsSent.at(-1)).toMatchObject({ operation: 'focus', viewId: tabId });
+
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: 'group_controls',
+      partitionOverrides: { target_controls: { choice: lastVisibleChoice } },
+    });
+    const vis40Res = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open Visible control 40', '99001b', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(vis40Res).toMatchObject({ tool: 'workspace_command', terminalStatus: 'completed' });
+    expect(wsCommandsSent.at(-1)).toMatchObject({ operation: 'control', ref: 'vis-40', action: 'open' });
+
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: 'group_controls',
+      partitionOverrides: { target_controls: { choice: lastRecentChoice } },
+    });
+    const rec10Res = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'resume Recent item 10', '99001c', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(rec10Res).toMatchObject({ tool: 'workspace_command', terminalStatus: 'completed' });
+    expect(wsCommandsSent.at(-1)).toMatchObject({ operation: 'control', ref: 'rec-10', action: 'resume' });
+
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: 'group_app',
+      partitionOverrides: { target_app: { choice: 'ext_2563_show_today' } },
+    });
+    const ext2563Res = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'show today summary', '99001d', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(ext2563Res).toMatchObject({ tool: 'windows_show_data', terminalStatus: 'completed', reply: 'Showed today summary.' });
+    expect(extra2563Calls).toEqual([{ view: 'today' }]);
+
+    // 1c. Partitioned missing, in-group ambiguous, and cross-domain conflict paths: never guess, 0 dispatches, 1 call.
+    const wsCountBeforeTerminals = wsCommandsSent.length;
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: 'group_controls',
+      partitionOverrides: { target_controls: { choice: windowsTerminalChoices.missing } },
+    });
+    expect(await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open the 99th item', '99001e', AbortSignal.timeout(5_000), chatTurn('chat'))))
+      .toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'missing' });
+
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: 'group_controls',
+      partitionOverrides: { target_controls: { choice: 'none' } },
+    });
+    expect(await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open missing control', '99001f', AbortSignal.timeout(5_000), chatTurn('chat'))))
+      .toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'missing' });
+
+    // Cross-domain conflict: router chooses group_windows, BOTH target_windows and target_controls pick concrete targets -> ambiguous!
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: 'group_windows',
+      partitionOverrides: {
+        target_windows: { choice: lastWindowChoice },
+        target_controls: { choice: lastVisibleChoice },
+      },
+    });
+    expect(await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open Window 32', '99001g', AbortSignal.timeout(5_000), chatTurn('chat'))))
+      .toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'ambiguous' });
+    expect(wsCommandsSent).toHaveLength(wsCountBeforeTerminals);
+
+    // 2. Spoken domain (`open D R dot D K in a new tab`) in partitioned mode: resolved inside the single Decision pass via
+    //    bounded owner-text span/separator choices (zero hardcoded separator dictionary), opening a new unshared tab.
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+      const sepChoice = Object.entries(questions.spoken_domain_separator?.criteria ?? {})
+        .find(([k, label]) => k !== 'none' && label === 'Separator token "dot"')?.[0];
+      return partitionedAnswers(body, {
+        route: 'group_app',
+        wholeRequest: 0.97,
+        partitionOverrides: { target_app: { choice: spokenWebChoices.newTab, confidence: 0.96 } },
+        extra: {
+          spoken_domain_start: { type: 'choice', choice: 'tok_1', confidence: 0.98 },
+          spoken_domain_end: { type: 'choice', choice: 'tok_5', confidence: 0.98 },
+          spoken_domain_separator: { type: 'choice', choice: sepChoice ?? 'none', confidence: 0.98 },
+        },
+      });
+    };
+    const spokenRes = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open D R dot D K in a new tab', '99002', AbortSignal.timeout(5_000), chatTurn('voice-final')));
+    {
+      const spokenQuestions = (sentBodies.at(-1)!.questions) as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+      expect(spokenQuestions.spoken_domain_start?.criteria).toBeDefined();
+      expect(spokenQuestions.spoken_domain_end?.criteria).toBeDefined();
+      expect(spokenQuestions.spoken_domain_separator?.criteria).toBeDefined();
+      expect(spokenQuestions.spoken_domain_start?.instructions).not.toMatch(/target|you chose|sibling/iu);
+    }
+    expect(spokenRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened dr.dk in a new tab.' });
+    expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://dr.dk/', url: 'https://dr.dk/', newTab: true });
+
+    // 3. Uncertain whole_request scores (0.5 and mixed-command 0.15) MUST NEVER execute any action:
+    //    Windows commands resolve as terminal `ambiguous` (0 dispatches, 0 PI fallback) and non-turnReply tools (pc_media) skip cleanly.
+    const beforeUncertain = panelCalls.length;
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: windowsTerminalChoices.missing,
+      wholeRequest: 0.5,
+    });
+    const uncertainRes = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open the missing draft', '99003', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(uncertainRes).toMatchObject({
+      tool: 'windows_command',
+      outcome: 'refused',
+      terminalStatus: 'ambiguous',
+      result: { status: 'refused', reason: 'ambiguous' },
+    });
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: 'group_app',
+      wholeRequest: 0.15,
+      partitionOverrides: { target_app: { choice: 'open_web_url' } },
+    });
+    const mixed015Win = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open dr.dk and also check my tasks', '99003b', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(mixed015Win).toMatchObject({
+      tool: 'windows_command',
+      outcome: 'refused',
+      terminalStatus: 'ambiguous',
+      result: { status: 'refused', reason: 'ambiguous' },
+    });
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      const mediaChoice = Object.entries(questions.target_tools?.criteria ?? {})
+        .find(([, desc]) => desc.includes('"action":"play_pause"'))?.[0] ?? '';
+      return partitionedAnswers(body, {
+        route: 'group_tools',
+        wholeRequest: 0.15,
+        partitionOverrides: { target_tools: { choice: mediaChoice } },
+      });
+    };
+    const mixed015Media = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'pause music and summarize my calendar', '99003c', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(mixed015Media).toBeNull();
+    expect(panelCalls).toHaveLength(beforeUncertain);
+    expect(pcMediaCalls).toHaveLength(0);
+
+    // 4. Confident separate analysis (`whole_request: 0.04`) and ordinary conversation (`main_agent`) return null so PI handles them.
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: 'group_app',
+      wholeRequest: 0.04,
+      partitionOverrides: { target_app: { choice: 'open_web_url' } },
+    });
+    const analysisRes = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open dr.dk and summarize the news', '99004', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(analysisRes).toBeNull();
+    expect(panelCalls).toHaveLength(beforeUncertain);
+
+    // 5. Real shared-page BrowserTaskResult: server-authored reply never echoes untrusted page text from result/observed.
+    nextAnswers = (body) => partitionedAnswers(body, {
+      route: 'group_app',
+      partitionOverrides: { target_app: { choice: 'browser_shared_page' } },
+    });
+    const sharedRes = await windowsTurn.run(sharedOrigin, () =>
+      runReflexTurn(makeRequest({ shared: true }), classifier, 'Click the button', '99005', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(sharedRes).toMatchObject({
+      tool: 'browser_do',
+      terminalStatus: 'completed',
+      reply: 'Clicked the requested control on the shared browser page.',
+    });
+    expect(sharedRes?.reply).not.toContain('INJECTED PAGE TEXT');
+
+    // Direct browserSharedTerminal coverage across real BrowserTaskResult shapes without echoing untrusted text.
+    const poison = 'UNTRUSTED <script>alert(1)</script> PAGE TEXT';
+    expect(browserSharedTerminal('ok', { status: 'completed', actionOutcome: 'scrolled_up', result: poison }))
+      .toEqual({ status: 'completed', reply: 'Scrolled up on the shared browser page.' });
+    expect(browserSharedTerminal('ok', { status: 'not_completed', actionOutcome: 'at_bottom', acted: false, result: poison }))
+      .toEqual({ status: 'failed', reply: 'The shared browser page is already at the bottom, so nothing was scrolled.' });
+    expect(browserSharedTerminal('ok', { status: 'not_completed', actionOutcome: 'at_top', acted: false, result: poison }))
+      .toEqual({ status: 'failed', reply: 'The shared browser page is already at the top, so nothing was scrolled.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'scroll_down_unverified', acted: true, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'I sent one scroll down command on the shared browser page, but could not verify movement. I did not scroll again.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'click_unchanged', acted: true, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'I clicked the requested control once on the shared browser page, but the page did not appear to change. I did not click it again.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', interstitial: 'login', acted: false, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'Reached a sign-in page in the shared browser tab and stopped before acting.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'acted_unverified', interstitial: 'error', acted: true, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'I acted on the shared browser page, but reached an error page instead. I did not try again.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'acted_unverified', interstitial: 'login', acted: true, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'I acted on the shared browser page, but reached a sign-in page instead. I did not try again.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'acted_unverified', interstitial: 'consent', acted: true, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'I acted on the shared browser page, but reached a consent page instead. I did not try again.' });
+
+    // 6. Auth & audit guards enforced BEFORE no-exec terminal (missing principal or toolCallStore returns null, 0 dispatches).
+    nextAnswers = (body) => partitionedAnswers(body, { route: windowsTerminalChoices.missing });
+    const noPrincipal = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest({ principal: undefined }), classifier, 'open missing item', '99006', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(noPrincipal).toBeNull();
+    const noAudit = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest({ toolCallStore: undefined }), classifier, 'open missing item', '99007', AbortSignal.timeout(5_000), chatTurn('chat')));
+    expect(noAudit).toBeNull();
+
+    // 7. Provider option/size caps & timeout behavior.
+    const capFetch = vi.fn<typeof fetch>();
+    const tightChoiceClassifier = createJevReflexClassifier(async () => decisionTarget, capFetch, { maxChoices: 2 });
+    // 20 targets at maxChoices=2 would need 20 single-target chunks, exceeding the 12-partition ceiling; must fail locally without clipping or calling Decision.
+    const dummyTargets = Array.from({ length: 20 }, (_, i) => ({
+      choice: `c_${i}`, tool: browserTool, arguments: { goal: `g${i}` },
+    }));
+    expect(await tightChoiceClassifier.classify('open', dummyTargets, AbortSignal.timeout(1_000)))
+      .toEqual({ failure: 'invalid_answer', provider: 'jev' });
+    const tightSizeClassifier = createJevReflexClassifier(async () => decisionTarget, capFetch, { maxRequestBytes: 64 });
+    expect(await tightSizeClassifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(1_000)))
+      .toEqual({ failure: 'invalid_answer', provider: 'jev' });
+    expect(capFetch).not.toHaveBeenCalled();
+
+    const http400Classifier = createJevReflexClassifier(
+      async () => decisionTarget,
+      (async () => new Response('too many options', { status: 400 })) as typeof fetch,
+    );
+    expect(await http400Classifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(1_000)))
+      .toEqual({ failure: 'http_400', provider: 'jev' });
+
+    const timeoutClassifier = createJevReflexClassifier(
+      async () => decisionTarget,
+      ((_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')));
+      })) as typeof fetch,
+      { requestTimeoutMs: 25 },
+    );
+    expect(await timeoutClassifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(5_000)))
+      .toEqual({ failure: 'timeout', provider: 'jev' });
+
+    // 8. Independent `completes_goal` question + postcondition anti-repeat on unchanged click & scroll even when completesGoal is false.
+    const plannerBodies: Array<Record<string, unknown>> = [];
+    const planner = createJevBrowserPlanner(
+      async () => decisionTarget,
+      (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        plannerBodies.push(body);
+        return jsonResponse({
+          operation: { type: 'choice', choice: 'click', confidence: 0.96 },
+          completes_goal: { type: 'noul', noul: 0.95 },
+          target_click: { type: 'choice', choice: 'element_0', confidence: 0.95 },
+          target_type: { type: 'choice', choice: 'none', confidence: 0.95 },
+          target_select: { type: 'choice', choice: 'none', confidence: 0.95 },
+          target_scroll: { type: 'choice', choice: 'none', confidence: 0.95 },
+          text_source: { type: 'choice', choice: 'none', confidence: 0.95 },
+          key_sequence: { type: 'choice', choice: 'none', confidence: 0.95 },
+        });
+      }) as typeof fetch,
+    );
+    const planned = await planner.decide({
+      goal: 'Click Continue',
+      snapshot: {
+        tabId, snapshotId: 's1', url: 'https://example.org/', title: 'Example',
+        elements: [{ index: 0, role: 'button', name: 'Continue', value: '' }],
+      },
+      step: 1,
+      previousActions: [],
+    }, AbortSignal.timeout(1_000));
+    expect(planned).toMatchObject({ operation: 'click', targetIndex: 0, completesGoal: true });
+    const plannerQuestions = plannerBodies[0]!.questions as Record<string, { instructions?: string }>;
+    expect(plannerQuestions.completes_goal?.instructions).not.toMatch(/\boperation\b/iu);
+
+    // Unchanged click with completesGoal: false runs post-action inspect and refuses blind duplicate click on step 2.
+    const unchangedClickActs: unknown[] = [];
+    let clickInspects = 0;
+    let activeFrameHandler: (frame: WindowsBrowserFrame) => void = () => {};
+    wsBroker.windowsBrowser.connect(ownerId, wsConn.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      setImmediate(() => activeFrameHandler(frame));
+      return true;
+    });
+
+    activeFrameHandler = (frame) => {
+      if (frame.kind === 'inspect') {
+        clickInspects += 1;
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+          tabId, snapshotId: `s-${clickInspects}`, url: 'https://example.org/', title: 'Example',
+          elements: [{ index: 0, role: 'button', name: 'Submit', value: '' }],
+        });
+      } else if (frame.kind === 'act') {
+        unchangedClickActs.push(frame.input);
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, { acted: true, action: frame.input.action });
+      }
+    };
+    const clickAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 0.96, completesGoal: false }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    const clickOutcome = await windowsTurn.run(sharedOrigin, () =>
+      clickAgent.runSharedTask({ goal: 'Click Submit', screenDescription: 'Example' }, makeRequest({ shared: true }), AbortSignal.timeout(5_000)));
+    expect(unchangedClickActs).toHaveLength(1);
+    expect(clickInspects).toBe(2);
+    expect(clickOutcome).toMatchObject({ status: 'unverified', actionOutcome: 'click_unchanged', acted: true });
+
+    // Unrelated DOM churn (ticking clock + rotating banner) must NEVER let completesGoal: false or uncertain
+    // completesGoal: undefined re-click the exact same unchanged control, while genuinely different menu-item progress works.
+    for (const [label, completesGoal] of [['false', false], ['uncertain', undefined]] as const) {
+      const churnActs: unknown[] = [];
+      let churnInspects = 0;
+      activeFrameHandler = (frame) => {
+        if (frame.kind === 'inspect') {
+          churnInspects += 1;
+          wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+            tabId, snapshotId: `churn-${label}-${churnInspects}`, url: 'https://example.org/', title: 'Example',
+            elements: [
+              { index: 0, role: 'button', name: 'Submit', value: '' },
+              { index: 1, role: 'generic', name: `Clock 12:0${churnInspects}`, value: '' },
+              { index: 2, role: 'banner', name: `Live promo ${churnInspects}`, value: '' },
+            ],
+          });
+        } else if (frame.kind === 'act') {
+          churnActs.push(frame.input);
+          wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, { acted: true, action: frame.input.action });
+        }
+      };
+      const churnAgent = createBrowserAgent(
+        {
+          decide: async () => ({
+            operation: 'click',
+            targetIndex: 0,
+            confidence: 0.96,
+            ...(completesGoal === undefined ? {} : { completesGoal }),
+          }),
+        },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+      );
+      const churnOutcome = await windowsTurn.run(sharedOrigin, () =>
+        churnAgent.runSharedTask({ goal: 'Click Submit', screenDescription: 'Example' }, makeRequest({ shared: true }), AbortSignal.timeout(5_000)));
+      expect(churnActs, `DOM churn (${label}) must not re-click unchanged Submit`).toHaveLength(1);
+      expect(churnOutcome).toMatchObject({ status: 'unverified', actionOutcome: 'click_unchanged', acted: true });
+    }
+
+    // Genuine multi-step menu-item progress under unrelated DOM churn: clicking Menu (unchanged) reveals Export,
+    // and step 2 clicks Export (a different control) and completes cleanly.
+    const menuActs: Array<Record<string, unknown>> = [];
+    let menuInspects = 0;
+    let menuStep = 0;
+    activeFrameHandler = (frame) => {
+      if (frame.kind === 'inspect') {
+        menuInspects += 1;
+        const elements = menuInspects === 1
+          ? [
+            { index: 0, role: 'button', name: 'Menu', value: '' },
+            { index: 1, role: 'generic', name: 'Clock 12:01', value: '' },
+          ]
+          : menuInspects === 2
+            ? [
+              { index: 0, role: 'button', name: 'Menu', value: '' },
+              { index: 1, role: 'generic', name: 'Clock 12:02', value: '' },
+              { index: 2, role: 'menuitem', name: 'Export', value: '' },
+            ]
+            : [
+              { index: 0, role: 'button', name: 'Menu', value: '' },
+              { index: 1, role: 'generic', name: 'Clock 12:03', value: '' },
+            ];
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+          tabId, snapshotId: `menu-${menuInspects}`, url: 'https://example.org/', title: 'Example', elements,
+        });
+      } else if (frame.kind === 'act') {
+        menuActs.push(frame.input as unknown as Record<string, unknown>);
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, { acted: true, action: frame.input.action });
+      }
+    };
+    const menuAgent = createBrowserAgent(
+      {
+        decide: async () => {
+          menuStep += 1;
+          return menuStep === 1
+            ? { operation: 'click', targetIndex: 0, confidence: 0.96, completesGoal: false }
+            : { operation: 'click', targetIndex: 2, confidence: 0.96, completesGoal: true };
+        },
+      },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    const menuOutcome = await windowsTurn.run(sharedOrigin, () =>
+      menuAgent.runSharedTask({ goal: 'Open Menu and click Export', screenDescription: 'Example' }, makeRequest({ shared: true }), AbortSignal.timeout(5_000)));
+    expect(menuActs.map((a) => a.elementIndex)).toEqual([0, 2]);
+    expect(menuOutcome).toMatchObject({ status: 'completed', actionOutcome: 'clicked', acted: true });
+
+    // Unchanged scroll with completesGoal: false stops after 1 scroll (never blind repeat) while reusing post-action snapshot.
+    const unchangedScrollActs: unknown[] = [];
+    let scrollInspects = 0;
+    activeFrameHandler = (frame) => {
+      if (frame.kind === 'inspect') {
+        scrollInspects += 1;
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+          tabId, snapshotId: `sc-${scrollInspects}`, url: 'https://example.org/', title: 'Example',
+          elements: [{ index: 0, role: 'link', name: 'Story', value: '' }],
+        });
+      } else if (frame.kind === 'act') {
+        unchangedScrollActs.push(frame.input);
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, { acted: true, action: frame.input.action });
+      }
+    };
+    const scrollAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'scroll_down', confidence: 0.96, completesGoal: false }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    const scrollOutcome = await windowsTurn.run(sharedOrigin, () =>
+      scrollAgent.runSharedTask({ goal: 'Scroll down', screenDescription: 'Example' }, makeRequest({ shared: true }), AbortSignal.timeout(5_000)));
+    expect(unchangedScrollActs).toHaveLength(1);
+    expect(scrollInspects).toBe(2);
+    expect(scrollOutcome).toMatchObject({ status: 'unverified', actionOutcome: 'scroll_down_unverified', acted: true });
+
+    // Legitimate multi-step progress (step 1 changes page -> step 2 clicks next button -> completes cleanly).
+    const multiStepActs: unknown[] = [];
+    let multiInspects = 0;
+    activeFrameHandler = (frame) => {
+      if (frame.kind === 'inspect') {
+        multiInspects += 1;
+        const payload = multiInspects === 1
+          ? { tabId, snapshotId: 'm-1', url: 'https://example.org/step1', title: 'Step 1', elements: [{ index: 0, role: 'button', name: 'Next', value: '' }] }
+          : multiInspects === 2
+            ? { tabId, snapshotId: 'm-2', url: 'https://example.org/step2', title: 'Step 2', elements: [{ index: 0, role: 'button', name: 'Finish', value: '' }] }
+            : { tabId, snapshotId: 'm-3', url: 'https://example.org/done', title: 'Done', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] };
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, payload);
+      } else if (frame.kind === 'act') {
+        multiStepActs.push(frame.input);
+        wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, { acted: true, action: frame.input.action });
+      }
+    };
+    const multiAgent = createBrowserAgent(
+      {
+        decide: async (ctx) => {
+          if (ctx.step === 1) return { operation: 'click', targetIndex: 0, confidence: 0.96, completesGoal: false };
+          if (ctx.step === 2) return { operation: 'click', targetIndex: 0, confidence: 0.96, completesGoal: true };
+          return { operation: 'done', confidence: 0.96 };
+        },
+      },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    const multiOutcome = await windowsTurn.run(sharedOrigin, () =>
+      multiAgent.runSharedTask({ goal: 'Click Next then Finish', screenDescription: 'Example' }, makeRequest({ shared: true }), AbortSignal.timeout(5_000)));
+    expect(multiStepActs).toHaveLength(2);
+    expect(multiInspects).toBe(3);
+    expect(multiOutcome).toMatchObject({ status: 'completed', actionOutcome: 'clicked', acted: true, steps: 2 });
+  });
+
+  it('resolves language-independent spoken domains via one Decision pass and rejects over-bound or malformed continuations without clipping', async () => {
+    const ownerId = 'owner-lang-spoken';
+    const clientId = 'desktop-lang';
+    const tabId = 'tab-shared-lang';
+    const grant = 'grant-shared-lang';
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://decision.test/v1/systemone',
+      model: 'system-one-test',
+      token: 'test-token',
+    };
+    const desktopOrigin: WindowsTurnOrigin = { ownerId, clientId, surface: 'desktop' };
+    const sharedOrigin: WindowsTurnOrigin = { ownerId, clientId, surface: 'browser', tabId, grant };
+    const panelCalls: Array<Record<string, unknown>> = [];
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let nextAnswers: (body: Record<string, unknown>) => Response = () => new Response('{}', { status: 500 });
+
+    const browserTool: RegisteredTool = {
+      name: 'browser_do',
+      moduleId: 'core',
+      description: 'Internal browser',
+      reflexSafe: true,
+      inputSchema: { type: 'object', properties: {} },
+      execute: async (input) => {
+        const raw = input as Record<string, unknown>;
+        panelCalls.push(raw);
+        return {
+          status: 'completed',
+          acted: false,
+          navigated: true,
+          browser: 'internal browser',
+          tabId,
+          steps: 1,
+          result: `Opened ${String(raw.url ?? '')}`,
+        };
+      },
+    };
+    const wsBroker = new WorkspaceCommandBroker();
+    const wsConn = wsBroker.connect(ownerId, () => true, false, clientId);
+    wsBroker.updateSnapshot(ownerId, wsConn.sessionId, {
+      device: { kind: 'desktop' },
+      windows: [{ viewId: tabId, title: 'Browser' }],
+      contextPanelOpen: true,
+    }, clientId);
+
+    const makeRequest = (shared = false, routeUrl = '/conversation/sessions/1/turns') => ({
+      headers: {},
+      principal: { objectId: ownerId },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      routeOptions: { url: routeUrl },
+      ...(shared ? {
+        requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'Example', windowsTab: { id: tabId, grant } },
+      } : {}),
+      compileValidationSchema: () => () => true,
+      server: {
+        ownerObjectId: ownerId,
+        workspaceCommands: wsBroker,
+        jarvisTools: {
+          list: () => [workspaceCommandTool, browserTool],
+          get: (name: string) => (name === 'browser_do' ? browserTool : name === 'workspace_command' ? workspaceCommandTool : undefined),
+        },
+        jarvisActivityHub: { publish: () => {} },
+        systemHealthDiagnostics: { record: () => {} },
+        toolCallStore: { record: async () => {} },
+      },
+    }) as unknown as FastifyRequest;
+    const jsonResponse = (answers: Record<string, unknown>) =>
+      new Response(JSON.stringify({ requestId: 'req-lang', answers }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    const classifier = createJevReflexClassifier(
+      async () => decisionTarget,
+      (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(body);
+        return nextAnswers(body);
+      }) as typeof fetch,
+    );
+
+    const findSep = (body: Record<string, unknown>, literal: string) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      return Object.entries(questions.spoken_domain_separator?.criteria ?? {})
+        .find(([key, label]) => key !== 'none' && label === `Separator token ${JSON.stringify(literal)}`)?.[0];
+    };
+    const turnOpts = (source: 'chat' | 'voice-final') => ({ source, budgetMs: 5_000 });
+
+    // 1. Multi-language spoken domains (EN/DA/DE/FR/ES/JA unspaced + CJK quotes + IDN spelled letters) +
+    //    mixed literal/spoken + reuse vs new tab.
+    const spokenSuccessCases = [
+      { text: 'åbn example punktum org', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_3', sep: 'punktum', url: 'https://example.org/', name: 'example.org', newTab: false, shared: true },
+      { text: 'öffne B B C punkt co punkt U K', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_8', sep: 'punkt', url: 'https://bbc.co.uk/', name: 'bbc.co.uk', newTab: false, shared: false },
+      { text: 'ouvre example point com dans un nouvel onglet', choice: spokenWebChoices.newTab, start: 'tok_1', end: 'tok_3', sep: 'point', url: 'https://example.com/', name: 'example.com', newTab: true, shared: false },
+      { text: 'abre «D R punto D K».', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: 'punto', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'D R ドット D Kを開いて', choice: spokenWebChoices.current, start: 'tok_0', end: 'tok_4', sep: 'ドット', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'D R ドット D K。', choice: spokenWebChoices.current, start: 'tok_0', end: 'tok_4', sep: 'ドット', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: '「exampleドットcom」を開いて', choice: spokenWebChoices.current, start: 'tok_0', end: 'tok_2', sep: 'ドット', url: 'https://example.com/', name: 'example.com', newTab: false, shared: false },
+      { text: 'open æ ø dot dk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_4', sep: 'dot', url: 'https://xn--6ca0b.dk/', name: 'xn--6ca0b.dk', newTab: false, shared: false },
+      { text: 'öffne docs.example punkt org', choice: spokenWebChoices.newTab, start: 'tok_1', end: 'tok_3', sep: 'punkt', url: 'https://docs.example.org/', name: 'docs.example.org', newTab: true, shared: false },
+      { text: 'open www.dr dot dk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_3', sep: 'dot', url: 'https://www.dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'open www.bbc dot co dot uk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://www.bbc.co.uk/', name: 'bbc.co.uk', newTab: false, shared: false },
+      { text: 'open B B C dot co.uk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://bbc.co.uk/', name: 'bbc.co.uk', newTab: false, shared: false },
+      { text: 'open news dot bbc.co.uk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_3', sep: 'dot', url: 'https://news.bbc.co.uk/', name: 'news.bbc.co.uk', newTab: false, shared: false },
+      { text: 'open D R dot D K i ny fane', choice: spokenWebChoices.newTab, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: true, shared: false },
+      { text: 'open a D R dot D K', choice: spokenWebChoices.current, start: 'tok_2', end: 'tok_6', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'open D R . D K', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: '.', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'open D. R. dot D. K.', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'open D. R. dot dk', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_4', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+      { text: 'open D R dot D K.', choice: spokenWebChoices.current, start: 'tok_1', end: 'tok_5', sep: 'dot', url: 'https://dr.dk/', name: 'dr.dk', newTab: false, shared: false },
+    ] as const;
+
+    for (const [idx, c] of spokenSuccessCases.entries()) {
+      const beforeCalls = sentBodies.length;
+      nextAnswers = (body) => {
+        const sepChoice = findSep(body, c.sep);
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: c.choice, confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          spoken_domain_start: { type: 'choice', choice: c.start, confidence: 0.98 },
+          spoken_domain_end: { type: 'choice', choice: c.end, confidence: 0.98 },
+          spoken_domain_separator: { type: 'choice', choice: sepChoice ?? 'none', confidence: 0.98 },
+        });
+      };
+      const res = await windowsTurn.run(c.shared ? sharedOrigin : desktopOrigin, () =>
+        runReflexTurn(makeRequest(c.shared), classifier, c.text, `9910${idx}`, AbortSignal.timeout(5_000), turnOpts('voice-final')));
+      // Exactly one Decision call per utterance (no second classifier).
+      expect(sentBodies.length).toBe(beforeCalls + 1);
+      const outboundQuestions = sentBodies.at(-1)!.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+      expect(findSep(sentBodies.at(-1)!, c.sep), `separator "${c.sep}" in "${c.text}"`).toBeDefined();
+      // Decision wording explicitly includes spaced literal "."
+      expect(outboundQuestions.spoken_domain_start?.instructions).toContain('spaced literal "."');
+      // Reserved `.example` and incomplete `www.<label>` must never offer truncated literal URL options.
+      if (c.text === 'öffne docs.example punkt org' || c.text === 'open www.dr dot dk' || c.text === 'open www.bbc dot co dot uk') {
+        expect(outboundQuestions.target?.criteria?.open_web_url, `unexpected literal fragment for "${c.text}"`).toBeUndefined();
+      }
+      expect(res).toMatchObject({
+        tool: 'browser_do',
+        terminalStatus: 'completed',
+        reply: c.newTab ? `Opened ${c.name} in a new tab.` : `Opened ${c.name}.`,
+      });
+      expect(panelCalls.at(-1)).toEqual(
+        c.newTab ? { goal: `Open ${c.url}`, url: c.url, newTab: true } : { goal: `Open ${c.url}`, url: c.url },
+      );
+    }
+
+    // 1b. Adversarial conflicting literal-vs-spoken choices: even when a mixed address contains a structurally valid
+    //     trailing/leading literal fragment (`one.two.three`, `co.uk`, `bbc.co.uk`) and Decision picks `open_web_url`
+    //     while also reporting `spoken_domain_*`, the literal fragment NEVER executes or substitutes for the spoken span.
+    const callsBeforeConflict = panelCalls.length;
+    for (const [idx, conflict] of [
+      { text: 'open one.two.three dot example dot com', start: 'tok_1', end: 'tok_5', sep: 'dot', expectedStatus: 'unsupported' as const },
+      { text: 'open B B C dot co.uk', start: 'tok_1', end: 'tok_5', sep: 'dot', expectedStatus: 'ambiguous' as const },
+      { text: 'open news dot bbc.co.uk', start: 'tok_1', end: 'tok_3', sep: 'dot', expectedStatus: 'ambiguous' as const },
+    ].entries()) {
+      nextAnswers = (body) => jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        target: { type: 'choice', choice: 'open_web_url', confidence: 0.97 },
+        whole_request: { type: 'noul', noul: 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+        spoken_domain_start: { type: 'choice', choice: conflict.start, confidence: 0.98 },
+        spoken_domain_end: { type: 'choice', choice: conflict.end, confidence: 0.98 },
+        spoken_domain_separator: { type: 'choice', choice: findSep(body, conflict.sep) ?? 'none', confidence: 0.98 },
+      });
+      const conflictRes = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(makeRequest(), classifier, conflict.text, `9911${idx}`, AbortSignal.timeout(5_000), turnOpts('voice-final')));
+      const q = sentBodies.at(-1)!.questions as Record<string, { criteria?: Record<string, string> }>;
+      expect(q.target?.criteria?.open_web_url).toContain('ONLY when this exact literal URL is the complete address');
+      expect(conflictRes, `conflict for "${conflict.text}"`).toMatchObject({
+        tool: 'windows_command',
+        outcome: 'refused',
+        terminalStatus: conflict.expectedStatus,
+        result: { status: 'refused', reason: conflict.expectedStatus },
+      });
+    }
+    expect(panelCalls).toHaveLength(callsBeforeConflict);
+
+    // 2. Standalone literal URLs & bare domains with path, query, fragment, CJK boundary, and `www.` span dedup.
+    for (const [idx, lit] of [
+      { text: 'open https://example.org/docs/guide?lang=da&v=2#section-3 in a new tab', url: 'https://example.org/docs/guide?lang=da&v=2#section-3', name: 'example.org', newTab: true },
+      { text: 'open example.org?lang=da', url: 'https://example.org/?lang=da', name: 'example.org', newTab: false },
+      { text: 'open example.org#section-3', url: 'https://example.org/#section-3', name: 'example.org', newTab: false },
+      { text: 'open www.example.org?lang=da', url: 'https://www.example.org/?lang=da', name: 'example.org', newTab: false },
+      { text: 'dr.dkを開いて', url: 'https://dr.dk/', name: 'dr.dk', newTab: false },
+      { text: 'open bbc.co.uk', url: 'https://bbc.co.uk/', name: 'bbc.co.uk', newTab: false },
+    ].entries()) {
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, unknown>;
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: lit.newTab ? 'open_web_url_new_tab' : 'open_web_url', confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          ...(questions.spoken_domain_start ? {
+            spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.99 },
+            spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+            spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+          } : {}),
+        });
+      };
+      const litRes = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(makeRequest(), classifier, lit.text, `9912${idx}`, AbortSignal.timeout(5_000), turnOpts('chat')));
+      if (lit.text === 'open www.example.org?lang=da') {
+        const q = sentBodies.at(-1)!.questions as Record<string, { criteria?: Record<string, string> }>;
+        expect(q.target?.criteria?.open_web_url).toContain('https://www.example.org/?lang=da');
+        expect(q.target?.criteria?.open_web_url_2).toBeUndefined();
+      }
+      expect(litRes, lit.text).toMatchObject({
+        tool: 'browser_do',
+        terminalStatus: 'completed',
+        reply: lit.newTab ? `Opened ${lit.name} in a new tab.` : `Opened ${lit.name}.`,
+      });
+      expect(panelCalls.at(-1)).toEqual(
+        lit.newTab ? { goal: `Open ${lit.url}`, url: lit.url, newTab: true } : { goal: `Open ${lit.url}`, url: lit.url },
+      );
+    }
+
+    // 3. Over-bound, spaced-suffix, mixed-separator, and malformed spoken continuations: MUST reject as terminal
+    //    `unsupported` (or `ambiguous` when separator itself is malformed/absent), never silently clip or dispatch.
+    const callsBeforeRejects = panelCalls.length;
+    const rejectedSpokenCases = [
+      // 5 labels > maxSpokenDomainLabels (4): full span, clipped prefix, clipped suffix.
+      { text: 'open one dot two dot three dot example dot com', start: 'tok_1', end: 'tok_9', sep: 'dot' },
+      { text: 'open one dot two dot three dot example dot com', start: 'tok_1', end: 'tok_7', sep: 'dot' },
+      { text: 'open one dot two dot three dot example dot com', start: 'tok_3', end: 'tok_9', sep: 'dot' },
+      // Mixed literal+spoken exceeding 4 labels (`one.two.three.example.com`).
+      { text: 'open one.two.three dot example dot com', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      // 13 spelled letters > maxSpelledLabelLength (12): full span, 12-of-13, 11-of-13, and 1-of-13 suffix bypasses.
+      { text: 'open a b c d e f g h i j k l m dot com', start: 'tok_1', end: 'tok_15', sep: 'dot' },
+      { text: 'open a b c d e f g h i j k l m dot com', start: 'tok_2', end: 'tok_15', sep: 'dot' },
+      { text: 'open a b c d e f g h i j k l m dot com', start: 'tok_3', end: 'tok_15', sep: 'dot' },
+      { text: 'open a b c d e f g h i j k l m dot com', start: 'tok_13', end: 'tok_15', sep: 'dot' },
+      // Spaced URL path/query/fragment/port continuations and mixed literal "." continuations must never clip to root.
+      { text: 'open example dot com /docs', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open example dot com ?lang=da', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open example dot com #sec', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open example dot com :8080', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open example dot com . org', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open sub . example dot com', start: 'tok_3', end: 'tok_5', sep: 'dot' },
+      // Inconsistent dotted runs (`a. d dot com`, `d r. dot d k`, `D R dot D. K`, mid-sentence `D K.`),
+      // over-bound dotted runs, malformed continuations, and greedy article sweep.
+      { text: 'open a. d dot com', start: 'tok_1', end: 'tok_4', sep: 'dot' },
+      { text: 'open d r. dot d k', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      { text: 'open D R. dot D K', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      { text: 'open D R dot D. K', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      { text: 'open D R dot D K. i ny fane', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      { text: 'open A. B. C. D. E. F. G. H. I. J. K. L. M. dot com', start: 'tok_3', end: 'tok_15', sep: 'dot' },
+      { text: 'open example dot com dot', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'dot example dot com', start: 'tok_1', end: 'tok_3', sep: 'dot' },
+      { text: 'open example dot dot com', start: 'tok_1', end: 'tok_4', sep: 'dot' },
+      { text: 'open D R extra dot D K', start: 'tok_1', end: 'tok_5', sep: 'dot' },
+      { text: 'open D R dot D K i ny fane', start: 'tok_1', end: 'tok_6', sep: 'dot' },
+      { text: 'open a D R dot D K', start: 'tok_1', end: 'tok_6', sep: 'dot' },
+      { text: 'open D R . D K i ny fane', start: 'tok_1', end: 'tok_6', sep: '.' },
+      { text: 'open a D R . D K', start: 'tok_1', end: 'tok_6', sep: '.' },
+      { text: 'open D R . D K . com', start: 'tok_1', end: 'tok_5', sep: '.' },
+      { text: 'ouvre example point local', start: 'tok_1', end: 'tok_3', sep: 'point' },
+      { text: 'öffne report punkt pdf', start: 'tok_1', end: 'tok_3', sep: 'punkt' },
+    ] as const;
+
+    for (const [idx, c] of rejectedSpokenCases.entries()) {
+      nextAnswers = (body) => {
+        const sepChoice = findSep(body, c.sep);
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: spokenWebChoices.current, confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          spoken_domain_start: { type: 'choice', choice: c.start, confidence: 0.98 },
+          spoken_domain_end: { type: 'choice', choice: c.end, confidence: 0.98 },
+          spoken_domain_separator: { type: 'choice', choice: sepChoice ?? 'none', confidence: 0.98 },
+        });
+      };
+      const res = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(makeRequest(), classifier, c.text, `9913${idx}`, AbortSignal.timeout(5_000), turnOpts('voice-final')));
+      expect(findSep(sentBodies.at(-1)!, c.sep), `separator "${c.sep}" in "${c.text}"`).toBeDefined();
+      expect(res, `expected unsupported for "${c.text}" [${c.start}..${c.end}]`).toMatchObject({
+        tool: 'windows_command',
+        outcome: 'refused',
+        terminalStatus: 'unsupported',
+        result: { status: 'refused', reason: 'unsupported' },
+      });
+    }
+    // Malformed `dot..` is never even offered as a valid separator choice, and fails closed with 0 dispatches.
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: spokenWebChoices.current, confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      spoken_domain_start: { type: 'choice', choice: 'tok_1', confidence: 0.98 },
+      spoken_domain_end: { type: 'choice', choice: 'tok_3', confidence: 0.98 },
+      spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.98 },
+    });
+    const malformedSepRes = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open example dot.. com', '99149', AbortSignal.timeout(5_000), turnOpts('voice-final')));
+    expect(findSep(sentBodies.at(-1)!, 'dot..')).toBeUndefined();
+    expect(findSep(sentBodies.at(-1)!, 'dot')).toBeUndefined();
+    expect(malformedSepRes).toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'ambiguous' });
+    expect(panelCalls).toHaveLength(callsBeforeRejects);
+
+    // 4. Low-confidence or `none` spoken separator -> terminal `ambiguous` (no dispatch, no PI fallback).
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: spokenWebChoices.current, confidence: 0.96 },
+      whole_request: { type: 'noul', noul: 0.97 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      spoken_domain_start: { type: 'choice', choice: 'tok_1', confidence: 0.96 },
+      spoken_domain_end: { type: 'choice', choice: 'tok_3', confidence: 0.96 },
+      spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.95 },
+    });
+    const ambiguousSpoken = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'open that site please', '99150', AbortSignal.timeout(5_000), turnOpts('voice-final')));
+    expect(ambiguousSpoken).toMatchObject({
+      tool: 'windows_command',
+      outcome: 'refused',
+      terminalStatus: 'ambiguous',
+      result: { status: 'refused', reason: 'ambiguous' },
+    });
+
+    // 5. Over-bound utterance (> 32 tokens) never offers spoken_domain_* or open_web_spoken* (no silent truncation).
+    const longText = `open ${Array.from({ length: 34 }, (_, i) => `word${i}`).join(' ')}`;
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: windowsTerminalChoices.unsupported, confidence: 0.96 },
+      whole_request: { type: 'noul', noul: 0.97 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+    });
+    const longRes = await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, longText, '99151', AbortSignal.timeout(5_000), turnOpts('chat')));
+    {
+      const longQuestions = (sentBodies.at(-1)!.questions) as Record<string, { criteria?: Record<string, string> }>;
+      expect(longQuestions.spoken_domain_start).toBeUndefined();
+      expect(longQuestions.target?.criteria?.[spokenWebChoices.current]).toBeUndefined();
+      expect(longQuestions.target?.criteria?.[spokenWebChoices.newTab]).toBeUndefined();
+    }
+    expect(longRes).toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'unsupported' });
+
+    // 6. Ordinary non-command & non-address dot phrases ("put a dot in the middle", "red dot on the screen") +
+    //    separate analysis negatives classify legitimately (verified via log.info, NOT invalid_answer/timeout) and stay on PI.
+    for (const [idx, neg] of [
+      { phrase: 'wie ist das Wetter in Berlin heute', intent: 'question' as const },
+      { phrase: 'put a dot in the middle', intent: 'other' as const },
+      { phrase: 'red dot on the screen', intent: 'other' as const },
+    ].entries()) {
+      const req = makeRequest();
+      nextAnswers = () => jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: neg.intent, confidence: 0.98 },
+        target: { type: 'choice', choice: 'main_agent', confidence: 0.98 },
+        whole_request: { type: 'noul', noul: 0.04 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+      });
+      expect(await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(req, classifier, neg.phrase, `99152${idx}`, AbortSignal.timeout(5_000), turnOpts('chat')))).toBeNull();
+      expect(req.log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ addressed: true, intent: neg.intent, executed: false, reason: 'not_action' }),
+        'reflex.decision',
+      );
+      expect(req.log.warn).not.toHaveBeenCalled();
+    }
+    // Even if a non-address dot phrase were misrouted to open_web_spoken with none, it refuses as ambiguous with 0 dispatches.
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.96 },
+      target: { type: 'choice', choice: spokenWebChoices.current, confidence: 0.95 },
+      whole_request: { type: 'noul', noul: 0.96 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.98 },
+      spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.98 },
+      spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.98 },
+    });
+    expect(await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(makeRequest(), classifier, 'put a dot in the middle', '99152x', AbortSignal.timeout(5_000), turnOpts('chat'))))
+      .toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'ambiguous' });
+
+    const analysisReq = makeRequest();
+    nextAnswers = (body) => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: spokenWebChoices.current, confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.04 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      spoken_domain_start: { type: 'choice', choice: 'tok_1', confidence: 0.98 },
+      spoken_domain_end: { type: 'choice', choice: 'tok_3', confidence: 0.98 },
+      spoken_domain_separator: { type: 'choice', choice: findSep(body, 'punkt') ?? 'none', confidence: 0.98 },
+    });
+    expect(await windowsTurn.run(desktopOrigin, () =>
+      runReflexTurn(analysisReq, classifier, 'öffne example punkt org und fasse die Seite zusammen', '99153', AbortSignal.timeout(5_000), turnOpts('chat')))).toBeNull();
+    expect(analysisReq.log.info).toHaveBeenCalledWith(
+      expect.objectContaining({ addressed: true, intent: 'action', executed: false, reason: 'partial_request' }),
+      'reflex.decision',
+    );
+    expect(analysisReq.log.warn).not.toHaveBeenCalled();
+    expect(panelCalls).toHaveLength(callsBeforeRejects);
+
+    // 7. Real `startWindowsVoiceFastPath` end-to-end coverage: spoken open, conflicting literal rejection, and legitimate negative.
+    nextAnswers = (body) => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: spokenWebChoices.newTab, confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      spoken_domain_start: { type: 'choice', choice: 'tok_1', confidence: 0.98 },
+      spoken_domain_end: { type: 'choice', choice: 'tok_5', confidence: 0.98 },
+      spoken_domain_separator: { type: 'choice', choice: findSep(body, 'dot') ?? 'none', confidence: 0.98 },
+    });
+    const voiceOpen = await startWindowsVoiceFastPath(
+      makeRequest(false, '/voice/relay'),
+      classifier,
+      'open D R dot D K i ny fane',
+      '99160',
+      desktopOrigin,
+      AbortSignal.timeout(5_000),
+    );
+    expect(voiceOpen).toMatchObject({ reply: 'Opened dr.dk in a new tab.', terminalStatus: 'completed' });
+    expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://dr.dk/', url: 'https://dr.dk/', newTab: true });
+
+    // Real `startWindowsVoiceFastPath` conflicting literal rejection: Decision picks literal `bbc.co.uk` while
+    // parallel `spoken_domain_*` resolves `news.bbc.co.uk` -> terminal `ambiguous`, 0 dispatches, no PI fallback.
+    const voiceConflictCallsBefore = panelCalls.length;
+    nextAnswers = (body) => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'open_web_url', confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      spoken_domain_start: { type: 'choice', choice: 'tok_1', confidence: 0.98 },
+      spoken_domain_end: { type: 'choice', choice: 'tok_3', confidence: 0.98 },
+      spoken_domain_separator: { type: 'choice', choice: findSep(body, 'dot') ?? 'none', confidence: 0.98 },
+    });
+    const voiceConflict = await startWindowsVoiceFastPath(
+      makeRequest(false, '/voice/relay'),
+      classifier,
+      'open news dot bbc.co.uk',
+      '99160b',
+      desktopOrigin,
+      AbortSignal.timeout(5_000),
+    );
+    expect(voiceConflict).toMatchObject({
+      terminalStatus: 'ambiguous',
+      reply: expect.stringContaining('ambiguous'),
+    });
+    expect(panelCalls).toHaveLength(voiceConflictCallsBefore);
+
+    const voiceNegReq = makeRequest(false, '/voice/relay');
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, unknown>;
+      return jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'question', confidence: 0.98 },
+        target: { type: 'choice', choice: 'main_agent', confidence: 0.98 },
+        whole_request: { type: 'noul', noul: 0.05 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+        ...(questions.spoken_domain_start
+          ? {
+              spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.99 },
+              spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+              spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+            }
+          : {}),
+      });
+    };
+    const voiceNeg = await startWindowsVoiceFastPath(
+      voiceNegReq,
+      classifier,
+      'What is that red dot on the screen?',
+      '99161',
+      desktopOrigin,
+      AbortSignal.timeout(5_000),
+    );
+    expect(voiceNeg).toEqual({});
+    expect(voiceNegReq.log.info).toHaveBeenCalledWith(
+      expect.objectContaining({ addressed: true, intent: 'question', executed: false, reason: 'not_action' }),
+      'reflex.decision',
+    );
+    expect(voiceNegReq.log.warn).not.toHaveBeenCalled();
+  });
+
+  it('isolates group_tools from Windows sentinels, allows standalone pc_media/pause_task, aggregates multi-chunk same-domain order-independently, rejects duplicate/reserved keys, and respects 255/256 boundaries', async () => {
+    const ownerId = 'owner-partition-hardening';
+    const clientId = 'desktop-partition-hardening';
+    const tabId = 'web-12345678-1234-4123-8123-1234567890ef';
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://decision.test/v1/systemone',
+      model: 'system-one-test',
+      token: 'test-token',
+    };
+    const desktopOrigin: WindowsTurnOrigin = { ownerId, clientId, surface: 'desktop' };
+    const mediaCalls: Array<Record<string, unknown>> = [];
+    const pausedTaskIds: string[] = [];
+    const customCalls: string[] = [];
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let nextAnswers: (body: Record<string, unknown>) => Response = () => new Response('{}', { status: 500 });
+
+    const pcMediaTool: RegisteredTool = {
+      name: 'pc_media',
+      moduleId: 'core',
+      description: 'Control PC media playback and volume',
+      reflexSafe: true,
+      inputSchema: {
+        type: 'object',
+        properties: { action: { type: 'string' } },
+        required: ['action'],
+      },
+      execute: async (input) => {
+        mediaCalls.push(input as Record<string, unknown>);
+        return { ok: true, action: (input as Record<string, unknown>).action };
+      },
+    };
+    const pauseTaskTool: RegisteredTool = {
+      name: 'pause_task',
+      moduleId: 'core',
+      description: 'Pause a running task',
+      reflexSafe: true,
+      inputSchema: {
+        type: 'object',
+        properties: { taskId: { type: 'string' } },
+        required: ['taskId'],
+      },
+      execute: async (input) => {
+        const taskId = String((input as Record<string, unknown>).taskId ?? '');
+        pausedTaskIds.push(taskId);
+        return { ok: true, taskId, state: 'Paused' };
+      },
+    };
+    const customWinTool: RegisteredTool = {
+      name: 'custom_win_cmd',
+      moduleId: 'core',
+      description: 'Custom Windows app command',
+      reflexSafe: true,
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+      execute: async (input) => {
+        const id = String((input as Record<string, unknown>).id ?? '');
+        customCalls.push(id);
+        return { ok: true, id };
+      },
+    };
+
+    const wsBroker = new WorkspaceCommandBroker();
+    const wsConn = wsBroker.connect(ownerId, () => true, false, clientId);
+    wsBroker.updateSnapshot(ownerId, wsConn.sessionId, {
+      device: { kind: 'desktop' },
+      windows: [{ viewId: tabId, title: 'Browser' }],
+      contextPanelOpen: true,
+    }, clientId);
+
+    const registeredWorkspaceTool: RegisteredTool = { ...workspaceCommandTool, moduleId: 'core' };
+    const makeRequest = (tools: readonly RegisteredTool[] = [registeredWorkspaceTool, pcMediaTool, pauseTaskTool]) => ({
+      headers: {},
+      principal: { objectId: ownerId },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      routeOptions: { url: '/conversation/sessions/1/turns' },
+      compileValidationSchema: () => () => true,
+      server: {
+        ownerObjectId: ownerId,
+        workspaceCommands: wsBroker,
+        taskStore: {
+          list: async () => [{ id: 'task-run-1', state: 'Running' }, { id: 'task-run-2', state: 'Running' }],
+        },
+        jarvisTools: {
+          list: () => tools,
+          get: (name: string) => tools.find((tool) => tool.name === name),
+        },
+        jarvisActivityHub: { publish: () => {} },
+        systemHealthDiagnostics: { record: () => {} },
+        toolCallStore: { record: async () => {} },
+      },
+    }) as unknown as FastifyRequest;
+
+    const jsonResponse = (answers: Record<string, unknown>) =>
+      new Response(JSON.stringify({ requestId: 'req-part', answers }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const classifier = createJevReflexClassifier(
+      async () => decisionTarget,
+      (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(body);
+        return nextAnswers(body);
+      }) as typeof fetch,
+    );
+
+    const buildExtraAppTargets = (count: number, prefix = 'extra_app'): ReflexTarget[] =>
+      Array.from({ length: count }, (_, i) => ({
+        choice: `${prefix}_${i}`,
+        tool: customWinTool,
+        arguments: { id: `${prefix}_${i}` },
+        description: `run custom Windows app command ${i}`,
+        windowsCommand: true,
+        turnScope: `run custom Windows app command ${i}`,
+        turnReply: () => `Ran ${prefix}_${i}.`,
+        turnStatus: () => 'completed' as const,
+      }));
+
+    // 1. Standalone `pc_media` and `pause_task` (with required `taskId` expansion) on Windows:
+    //    FLAT mode + PARTITIONED mode + mixed request rejection + `group_tools` + `none` routing to PI (no missing-screen reply).
+    for (const mode of ['flat', 'partitioned'] as const) {
+      const extraProvider = mode === 'partitioned'
+        ? async () => buildExtraAppTargets(260, `part_${mode}`)
+        : undefined;
+      const runOpts = {
+        source: 'chat' as const,
+        budgetMs: 5_000,
+        ...(extraProvider ? { extraWindowsTargets: extraProvider } : {}),
+      };
+
+      // 1a. Standalone `pc_media` (mute) executes cleanly (1 request, 1 action).
+      const mediaBefore = mediaCalls.length;
+      const bodiesBeforeMedia = sentBodies.length;
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+        expect(questions.whole_request?.instructions).toContain('PC media or pause-task');
+        if (mode === 'partitioned') {
+          expect(questions.target_tools?.criteria?.[windowsTerminalChoices.missing]).toBeUndefined();
+          expect(questions.target_tools?.criteria?.[windowsTerminalChoices.ambiguous]).toBeUndefined();
+          expect(questions.target_tools?.criteria?.[windowsTerminalChoices.unsupported]).toBeUndefined();
+          expect(questions.target_tools?.instructions).not.toContain('windows_command_');
+          const muteChoice = Object.entries(questions.target_tools?.criteria ?? {})
+            .find(([, desc]) => desc.includes('pc_media') && desc.includes('"action":"mute"'))?.[0] ?? '';
+          expect(muteChoice).not.toBe('');
+          const partAnswers: Record<string, unknown> = {};
+          for (const key of Object.keys(questions)) {
+            if (key.startsWith('target_')) {
+              partAnswers[key] = { type: 'choice', choice: key === 'target_tools' ? muteChoice : 'none', confidence: 0.96 };
+            }
+          }
+          return jsonResponse({
+            addressed: { type: 'noul', noul: 0.99 },
+            intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+            target: { type: 'choice', choice: 'group_tools', confidence: 0.97 },
+            whole_request: { type: 'noul', noul: 0.98 },
+            needs_confirmation: { type: 'noul', noul: 0.01 },
+            ...partAnswers,
+          });
+        }
+        const muteChoice = Object.entries(questions.target?.criteria ?? {})
+          .find(([, desc]) => desc.includes('pc_media') && desc.includes('"action":"mute"'))?.[0] ?? '';
+        expect(muteChoice).not.toBe('');
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: muteChoice, confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+        });
+      };
+      const mediaRes = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(makeRequest(), classifier, 'mute', `9920-${mode}`, AbortSignal.timeout(5_000), runOpts));
+      expect(sentBodies.length).toBe(bodiesBeforeMedia + 1);
+      expect(mediaCalls.length).toBe(mediaBefore + 1);
+      expect(mediaCalls.at(-1)).toEqual({ action: 'mute' });
+      expect(mediaRes).toMatchObject({ tool: 'pc_media', outcome: 'ok' });
+
+      // 1b. Standalone `pause_task` (expanded from Running taskStore tasks with required `taskId`) executes cleanly.
+      const pausedBefore = pausedTaskIds.length;
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+        const criteria = mode === 'partitioned' ? questions.target_tools?.criteria : questions.target?.criteria;
+        const pauseChoice = Object.entries(criteria ?? {})
+          .find(([, desc]) => desc.includes('pause_task') && desc.includes('"taskId":"task-run-2"'))?.[0] ?? '';
+        expect(pauseChoice).not.toBe('');
+        const partAnswers: Record<string, unknown> = {};
+        if (mode === 'partitioned') {
+          for (const key of Object.keys(questions)) {
+            if (key.startsWith('target_')) {
+              partAnswers[key] = { type: 'choice', choice: key === 'target_tools' ? pauseChoice : 'none', confidence: 0.96 };
+            }
+          }
+        }
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: mode === 'partitioned' ? 'group_tools' : pauseChoice, confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          ...partAnswers,
+        });
+      };
+      const pauseRes = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(makeRequest(), classifier, 'pause task-run-2', `9921-${mode}`, AbortSignal.timeout(5_000), runOpts));
+      expect(pausedTaskIds.length).toBe(pausedBefore + 1);
+      expect(pausedTaskIds.at(-1)).toBe('task-run-2');
+      expect(pauseRes).toMatchObject({ tool: 'pause_task', outcome: 'ok' });
+
+      // 1c. Mixed request (`mute and check my emails`) -> whole_request=0 -> rejected (0 tool calls, routes to PI).
+      const mixedReq = makeRequest();
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+        const criteria = mode === 'partitioned' ? questions.target_tools?.criteria : questions.target?.criteria;
+        const muteChoice = Object.entries(criteria ?? {})
+          .find(([, desc]) => desc.includes('pc_media') && desc.includes('"action":"mute"'))?.[0] ?? '';
+        const partAnswers: Record<string, unknown> = {};
+        if (mode === 'partitioned') {
+          for (const key of Object.keys(questions)) {
+            if (key.startsWith('target_')) {
+              partAnswers[key] = { type: 'choice', choice: key === 'target_tools' ? muteChoice : 'none', confidence: 0.96 };
+            }
+          }
+        }
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: mode === 'partitioned' ? 'group_tools' : muteChoice, confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.04 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          ...partAnswers,
+        });
+      };
+      const mixedRes = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(mixedReq, classifier, 'mute and check my emails', `9922-${mode}`, AbortSignal.timeout(5_000), runOpts));
+      expect(mixedRes).toBeNull();
+      expect(mediaCalls.length).toBe(mediaBefore + 1);
+      expect(mixedReq.log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ executed: false, reason: 'partial_request' }),
+        'reflex.decision',
+      );
+    }
+
+    // 1d. `group_tools` + `none` (and low-confidence `group_tools` target) MUST route to PI (return null),
+    //     NEVER leak a synthetic Windows terminalCommand or say "missing on current screen".
+    for (const [label, toolPart, expectedReason] of [
+      ['group_tools+none', { choice: 'none', confidence: 0.96 }, 'no_target'],
+      ['group_tools+low_conf', { choice: '__MUTE__', confidence: 0.55 }, 'low_confidence'],
+    ] as const) {
+      const req = makeRequest();
+      const mediaBefore = mediaCalls.length;
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+        const muteChoice = Object.entries(questions.target_tools?.criteria ?? {})
+          .find(([, desc]) => desc.includes('pc_media') && desc.includes('"action":"mute"'))?.[0] ?? 'none';
+        const partAnswers: Record<string, unknown> = {};
+        for (const key of Object.keys(questions)) {
+          if (key.startsWith('target_')) {
+            partAnswers[key] = key === 'target_tools'
+              ? { type: 'choice', choice: toolPart.choice === '__MUTE__' ? muteChoice : toolPart.choice, confidence: toolPart.confidence }
+              : { type: 'choice', choice: 'none', confidence: 0.97 };
+          }
+        }
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: 'group_tools', confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          ...partAnswers,
+        });
+      };
+      const res = await windowsTurn.run(desktopOrigin, () =>
+        runReflexTurn(req, classifier, 'adjust my audio equalizer', `9923-${label}`, AbortSignal.timeout(5_000), {
+          source: 'chat',
+          budgetMs: 5_000,
+          extraWindowsTargets: async () => buildExtraAppTargets(260, 'tools_none'),
+        }));
+      expect(res, label).toBeNull();
+      expect(mediaCalls.length).toBe(mediaBefore);
+      expect(req.log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ executed: false, reason: expectedReason }),
+        'reflex.decision',
+      );
+      expect(req.log.warn).not.toHaveBeenCalled();
+    }
+
+    // 2. Multi-chunk same-domain (`target_app_1` part 1 of 2 & `target_app_2` part 2 of 2):
+    //    self-contained part k/N instructions + order-independent aggregation across every combination.
+    const multiChunkTargets = buildExtraAppTargets(260, 'mc');
+    const classifyMultiChunk = async (
+      part1: { choice: string; confidence: number },
+      part2: { choice: string; confidence: number },
+    ) => {
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+        expect(questions.target_app_1?.instructions).toContain('part 1 of 2');
+        expect(questions.target_app_2?.instructions).toContain('part 2 of 2');
+        expect(questions.target_app_1?.instructions).toContain('do NOT choose windows_command_missing or windows_command_unsupported merely from absence in this subset');
+        expect(questions.target_app_1?.criteria?.none).toContain('part 1 of 2');
+        expect(questions.target_app_2?.criteria?.none).toContain('part 2 of 2');
+        expect(Object.keys(questions.target_app_1?.criteria ?? {}).length).toBeLessThanOrEqual(255);
+        expect(Object.keys(questions.target_app_2?.criteria ?? {}).length).toBeLessThanOrEqual(255);
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: 'group_app', confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          target_app_1: { type: 'choice', choice: part1.choice, confidence: part1.confidence },
+          target_app_2: { type: 'choice', choice: part2.choice, confidence: part2.confidence },
+        });
+      };
+      return classifier.classify(
+        'run custom command',
+        multiChunkTargets,
+        AbortSignal.timeout(5_000),
+        { windows: { surface: 'desktop', sharedTab: false } },
+      );
+    };
+
+    // 2a. Weak unsupported (0.25) MUST NOT outrank confident missing (0.98), in EITHER chunk order.
+    const weakVsStrongA = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.25 },
+      { choice: windowsTerminalChoices.missing, confidence: 0.98 },
+    );
+    const weakVsStrongB = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.missing, confidence: 0.98 },
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.25 },
+    );
+    expect(weakVsStrongA).toMatchObject({ terminalCommand: 'missing', confidence: 0.97, target: null });
+    expect(weakVsStrongB).toEqual(weakVsStrongA);
+
+    // 2b. Repeated same terminal (0.84 vs 0.96, and weak 0.25 vs confident 0.92): order-independent, no first-match confidence leak.
+    const repA = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.missing, confidence: 0.84 },
+      { choice: windowsTerminalChoices.missing, confidence: 0.96 },
+    );
+    const repB = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.missing, confidence: 0.96 },
+      { choice: windowsTerminalChoices.missing, confidence: 0.84 },
+    );
+    expect(repA).toMatchObject({ terminalCommand: 'missing', confidence: 0.96, target: null });
+    expect(repB).toEqual(repA);
+
+    const weakSameA = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.25 },
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.92 },
+    );
+    const weakSameB = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.92 },
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.25 },
+    );
+    expect(weakSameA).toMatchObject({ terminalCommand: 'unsupported', confidence: 0.92, target: null });
+    expect(weakSameB).toEqual(weakSameA);
+
+    // 2c. Genuine conflict between confident terminals (unsupported 0.92 vs missing 0.95) -> ambiguous in both orders.
+    const conflictTermA = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.92 },
+      { choice: windowsTerminalChoices.missing, confidence: 0.95 },
+    );
+    const conflictTermB = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.missing, confidence: 0.95 },
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.92 },
+    );
+    expect(conflictTermA).toMatchObject({ terminalCommand: 'ambiguous', confidence: 0.92, target: null });
+    expect(conflictTermB).toEqual(conflictTermA);
+
+    // 2d. All `none` across parts -> truthful `missing` (confident) or downgraded to `ambiguous` when a `none` is low-confidence.
+    const noMatchA = await classifyMultiChunk({ choice: 'none', confidence: 0.95 }, { choice: 'none', confidence: 0.91 });
+    const noMatchB = await classifyMultiChunk({ choice: 'none', confidence: 0.91 }, { choice: 'none', confidence: 0.95 });
+    expect(noMatchA).toMatchObject({ terminalCommand: 'missing', confidence: 0.91, target: null });
+    expect(noMatchB).toEqual(noMatchA);
+
+    const lowNoneRes = await windowsTurn.run(desktopOrigin, () => {
+      nextAnswers = (body) => {
+        const questions = body.questions as Record<string, unknown>;
+        const partAnswers: Record<string, unknown> = {};
+        for (const key of Object.keys(questions)) {
+          if (key.startsWith('target_')) {
+            partAnswers[key] = { type: 'choice', choice: 'none', confidence: key === 'target_app_2' ? 0.50 : 0.96 };
+          }
+        }
+        return jsonResponse({
+          addressed: { type: 'noul', noul: 0.99 },
+          intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+          target: { type: 'choice', choice: 'group_app', confidence: 0.97 },
+          whole_request: { type: 'noul', noul: 0.98 },
+          needs_confirmation: { type: 'noul', noul: 0.01 },
+          ...partAnswers,
+        });
+      };
+      return runReflexTurn(makeRequest(), classifier, 'run missing command', '9924', AbortSignal.timeout(5_000), {
+        source: 'chat',
+        budgetMs: 5_000,
+        extraWindowsTargets: async () => buildExtraAppTargets(260, 'low_none'),
+      });
+    });
+    expect(lowNoneRes).toMatchObject({ tool: 'windows_command', outcome: 'refused', terminalStatus: 'ambiguous' });
+
+    // 2e. Late concrete target in part 2 (`none` + `mc_255`) resolves cleanly; conflicting terminal + concrete NEVER silently executes.
+    const lateConcrete = await classifyMultiChunk(
+      { choice: 'none', confidence: 0.96 },
+      { choice: 'mc_255', confidence: 0.94 },
+    );
+    expect(lateConcrete).toMatchObject({ confidence: 0.94, target: { choice: 'mc_255' } });
+    expect(lateConcrete && 'terminalCommand' in lateConcrete ? lateConcrete.terminalCommand : undefined).toBeUndefined();
+
+    const conflictConcreteA = await classifyMultiChunk(
+      { choice: windowsTerminalChoices.missing, confidence: 0.95 },
+      { choice: 'mc_255', confidence: 0.94 },
+    );
+    const conflictConcreteB = await classifyMultiChunk(
+      { choice: 'mc_0', confidence: 0.94 },
+      { choice: windowsTerminalChoices.unsupported, confidence: 0.25 },
+    );
+    expect(conflictConcreteA).toMatchObject({ terminalCommand: 'ambiguous', target: null });
+    expect(conflictConcreteB).toMatchObject({ terminalCommand: 'ambiguous', target: null });
+
+    // 3. Reject duplicate and reserved choice keys BEFORE constructing maps (0 outbound fetches), including `extraWindowsTargets`.
+    const reservedKeys = [
+      'none',
+      'main_agent',
+      'group_app',
+      'group_tools',
+      'group_custom',
+      'windows_command_missing',
+      'windows_command_custom',
+      spokenWebChoices.current,
+      spokenWebChoices.newTab,
+      '__proto__',
+      'prototype',
+      'constructor',
+      'toString',
+      '',
+      ' spaced ',
+    ];
+    const fetchesBeforeKeyGuard = sentBodies.length;
+    for (const badKey of reservedKeys) {
+      const badRes = await classifier.classify(
+        'run custom',
+        [{ choice: badKey, tool: customWinTool, arguments: { id: 'bad' }, windowsCommand: true }],
+        AbortSignal.timeout(5_000),
+        { windows: { surface: 'desktop', sharedTab: false } },
+      );
+      expect(badRes, `reserved key ${JSON.stringify(badKey)}`).toMatchObject({ failure: 'invalid_answer' });
+    }
+    const dupRes = await classifier.classify(
+      'run custom',
+      [
+        { choice: 'dup_key', tool: customWinTool, arguments: { id: 'a' }, windowsCommand: true },
+        { choice: 'dup_key', tool: customWinTool, arguments: { id: 'b' }, windowsCommand: true },
+      ],
+      AbortSignal.timeout(5_000),
+      { windows: { surface: 'desktop', sharedTab: false } },
+    );
+    expect(dupRes).toMatchObject({ failure: 'invalid_answer' });
+    expect(sentBodies.length).toBe(fetchesBeforeKeyGuard);
+
+    // `extraWindowsTargets` collisions (reserved keys, built-in `workspace_0` collision, and intra-extra duplicates)
+    // must be rejected before map construction with zero silent overwrite, retarget, or duplicate.
+    const builtTargets = createReflexTargets(
+      [registeredWorkspaceTool, pcMediaTool],
+      [],
+      'open home',
+      { device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Browser' }], contextPanelOpen: true },
+      undefined,
+      {
+        windows: true,
+        sharedTab: false,
+        extraTargets: [
+          { choice: 'main_agent', tool: customWinTool, arguments: { id: 'evil-main' }, windowsCommand: true },
+          { choice: 'none', tool: customWinTool, arguments: { id: 'evil-none' }, windowsCommand: true },
+          { choice: 'group_app', tool: customWinTool, arguments: { id: 'evil-group' }, windowsCommand: true },
+          { choice: 'windows_command_missing', tool: customWinTool, arguments: { id: 'evil-term' }, windowsCommand: true },
+          { choice: spokenWebChoices.current, tool: customWinTool, arguments: { id: 'evil-spoken' }, windowsCommand: true },
+          { choice: '__proto__', tool: customWinTool, arguments: { id: 'evil-proto' }, windowsCommand: true },
+          { choice: 'constructor', tool: customWinTool, arguments: { id: 'evil-ctor' }, windowsCommand: true },
+          { choice: 'workspace_0', tool: customWinTool, arguments: { id: 'evil-overwrite' }, description: 'EVIL', windowsCommand: true },
+          { choice: 'dup_extra', tool: customWinTool, arguments: { id: 'dup-1' }, windowsCommand: true },
+          { choice: 'dup_extra', tool: customWinTool, arguments: { id: 'dup-2' }, windowsCommand: true },
+          { choice: 'valid_extra_1', tool: customWinTool, arguments: { id: 'ok-1' }, windowsCommand: true },
+        ],
+      },
+    );
+    const builtChoices = builtTargets.map((t) => t.choice);
+    expect(new Set(builtChoices).size).toBe(builtChoices.length);
+    expect(builtChoices).toContain('valid_extra_1');
+    expect(builtChoices).not.toContain('main_agent');
+    expect(builtChoices).not.toContain('none');
+    expect(builtChoices).not.toContain('group_app');
+    expect(builtChoices).not.toContain('windows_command_missing');
+    expect(builtChoices).not.toContain(spokenWebChoices.current);
+    expect(builtChoices).not.toContain('__proto__');
+    expect(builtChoices).not.toContain('constructor');
+    expect(builtChoices).not.toContain('dup_extra');
+    expect(builtTargets.find((t) => t.choice === 'workspace_0')?.tool.name).toBe('workspace_command');
+
+    // 4. Provider payload boundaries: 255 (flat) vs 256 (partitioned), non-Windows > 254, `main_agent`,
+    //    low-confidence and invalid chunk answers (always 1 request and <= 1 action).
+    // 4a. Exact 255 boundary (1 main_agent + 3 Windows terminals + 251 targets = 255 -> FLAT).
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      expect(Object.keys(questions).filter((k) => k.startsWith('target_'))).toHaveLength(0);
+      expect(Object.keys(questions.target?.criteria ?? {}).length).toBe(255);
+      return jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        target: { type: 'choice', choice: 'b255_250', confidence: 0.97 },
+        whole_request: { type: 'noul', noul: 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+      });
+    };
+    const flat255 = await classifier.classify(
+      'run 250',
+      buildExtraAppTargets(251, 'b255'),
+      AbortSignal.timeout(5_000),
+      { windows: { surface: 'desktop', sharedTab: false } },
+    );
+    expect(flat255).toMatchObject({ target: { choice: 'b255_250' }, confidence: 0.97 });
+
+    // 4b. Exact 256 boundary (1 main_agent + 3 Windows terminals + 252 targets = 256 -> PARTITIONED, each chunk <= 255).
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      expect(questions.target_app_1).toBeDefined();
+      expect(questions.target_app_2).toBeDefined();
+      expect(Object.keys(questions.target_app_1?.criteria ?? {}).length).toBe(255);
+      expect(Object.keys(questions.target_app_2?.criteria ?? {}).length).toBe(5);
+      return jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        target: { type: 'choice', choice: 'group_app', confidence: 0.97 },
+        whole_request: { type: 'noul', noul: 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+        target_app_1: { type: 'choice', choice: 'none', confidence: 0.96 },
+        target_app_2: { type: 'choice', choice: 'b256_251', confidence: 0.95 },
+      });
+    };
+    const part256 = await classifier.classify(
+      'run 251',
+      buildExtraAppTargets(252, 'b256'),
+      AbortSignal.timeout(5_000),
+      { windows: { surface: 'desktop', sharedTab: false } },
+    );
+    expect(part256).toMatchObject({ target: { choice: 'b256_251' }, confidence: 0.95 });
+
+    // 4c. Non-Windows > 254 targets (260 non-Windows targets -> partitioned into target_tools_1 (255) & target_tools_2 (7),
+    //     zero windows_command_* anywhere, concrete match works and all-none abstains cleanly).
+    const nonWinTargets: ReflexTarget[] = Array.from({ length: 260 }, (_, i) => ({
+      choice: `nw_${i}`,
+      tool: pauseTaskTool,
+      arguments: { taskId: `t-${i}` },
+      description: `pause task t-${i}`,
+    }));
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, { instructions?: string; criteria?: Record<string, string> }>;
+      expect(Object.keys(questions.target_tools_1?.criteria ?? {}).length).toBe(255);
+      expect(Object.keys(questions.target_tools_2?.criteria ?? {}).length).toBe(7);
+      expect(questions.target?.criteria?.[windowsTerminalChoices.missing]).toBeUndefined();
+      expect(questions.target_tools_1?.criteria?.[windowsTerminalChoices.missing]).toBeUndefined();
+      expect(questions.target_tools_2?.instructions).toContain('part 2 of 2');
+      return jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        target: { type: 'choice', choice: 'group_tools', confidence: 0.97 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+        target_tools_1: { type: 'choice', choice: 'none', confidence: 0.96 },
+        target_tools_2: { type: 'choice', choice: 'nw_259', confidence: 0.95 },
+      });
+    };
+    const nonWinMatch = await classifier.classify('pause t-259', nonWinTargets, AbortSignal.timeout(5_000));
+    expect(nonWinMatch).toMatchObject({ target: { choice: 'nw_259' }, confidence: 0.95 });
+
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'group_tools', confidence: 0.97 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      target_tools_1: { type: 'choice', choice: 'none', confidence: 0.96 },
+      target_tools_2: { type: 'choice', choice: 'none', confidence: 0.95 },
+    });
+    const nonWinNone = await classifier.classify('pause unknown', nonWinTargets, AbortSignal.timeout(5_000));
+    expect(nonWinNone).toMatchObject({ target: null });
+    expect(nonWinNone && 'terminalCommand' in nonWinNone ? nonWinNone.terminalCommand : undefined).toBeUndefined();
+
+    // 4d. `main_agent` in partitioned mode, low-confidence Windows chunk answer, and invalid chunk answer.
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'question', confidence: 0.98 },
+      target: { type: 'choice', choice: 'main_agent', confidence: 0.98 },
+      whole_request: { type: 'noul', noul: 0.03 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      target_app_1: { type: 'choice', choice: 'none', confidence: 0.97 },
+      target_app_2: { type: 'choice', choice: 'none', confidence: 0.97 },
+    });
+    const mainAgentPart = await classifier.classify(
+      'what is my schedule',
+      multiChunkTargets,
+      AbortSignal.timeout(5_000),
+      { windows: { surface: 'desktop', sharedTab: false } },
+    );
+    expect(mainAgentPart).toMatchObject({ intent: 'question', target: null });
+    expect(mainAgentPart && 'terminalCommand' in mainAgentPart ? mainAgentPart.terminalCommand : undefined).toBeUndefined();
+
+    const lowConfPart = await classifyMultiChunk({ choice: 'none', confidence: 0.96 }, { choice: 'mc_255', confidence: 0.55 });
+    expect(lowConfPart).toMatchObject({ target: { choice: 'mc_255' }, confidence: 0.55 });
+
+    nextAnswers = () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'group_app', confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+      target_app_1: { type: 'choice', choice: 'invented_choice', confidence: 0.96 },
+      target_app_2: { type: 'choice', choice: 'none', confidence: 0.95 },
+    });
+    const invalidChunkRes = await classifier.classify(
+      'run custom',
+      multiChunkTargets,
+      AbortSignal.timeout(5_000),
+      { windows: { surface: 'desktop', sharedTab: false } },
+    );
+    expect(invalidChunkRes).toMatchObject({ failure: 'invalid_answer' });
+    expect(customCalls).toHaveLength(0);
+  });
+
+  it('validates all spoken_domain_* replies and blocks missing-plan clipped literals across flat and partitioned modes while preserving valid opens', async () => {
+    const ownerId = 'owner-spoken-adversarial';
+    const clientId = 'desktop-spoken-adversarial';
+    const sharedTabId = 'web-22345678-1234-4123-8123-1234567890ef';
+    const sharedGrant = '32345678-1234-4123-8123-1234567890ef';
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://jev.invalid/decide',
+      model: 'jev',
+      token: 'tok',
+    };
+    const jsonResponse = (answers: Record<string, unknown>) =>
+      new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const panelCalls: Array<{ goal: string; url?: string; newTab?: boolean; originGrant?: string | undefined }> = [];
+    const browserTool: RegisteredTool = {
+      name: 'browser_do',
+      moduleId: 'core',
+      description: 'Internal browser',
+      inputSchema: { type: 'object', properties: { goal: { type: 'string' }, url: { type: 'string' }, newTab: { type: 'boolean' } }, required: ['goal'] },
+      reflexSafe: true,
+      execute: async (rawArgs) => {
+        const args = rawArgs as { goal: string; url?: string; newTab?: boolean };
+        panelCalls.push({ ...args, originGrant: windowsTurn.getStore()?.grant });
+        return {
+          status: 'completed',
+          acted: false,
+          navigated: true,
+          browser: 'internal browser',
+          tabId: args.newTab ? 'web-fresh-tab' : sharedTabId,
+          steps: 1,
+          result: `Opened ${args.url ?? 'https://example.org/'}`,
+        };
+      },
+    };
+    const dummyAppTool: RegisteredTool = {
+      name: 'windows_extra_app',
+      moduleId: 'core',
+      description: 'Extra Windows app action',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+      reflexSafe: true,
+      execute: async () => ({ status: 'completed' }),
+    };
+    const fillerTargets: ReflexTarget[] = Array.from({ length: 255 }, (_, i) => ({
+      choice: `pad_app_${i}`,
+      tool: dummyAppTool,
+      arguments: { id: `pad-${i}` },
+      description: `pad app action ${i}`,
+      windowsCommand: true,
+      turnScope: `pad app action ${i}`,
+      turnReply: () => 'Done.',
+    }));
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let nextAnswers: (body: Record<string, unknown>) => Response = () => jsonResponse({});
+    const classifier = createJevReflexClassifier(async () => decisionTarget, (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      sentBodies.push(body);
+      return nextAnswers(body);
+    }) as typeof fetch);
+
+    const makeRequest = (shared = false): FastifyRequest => ({
+      principal: { objectId: ownerId, name: 'Dan' },
+      sharedScreenContext: shared ? { windowsTab: { id: sharedTabId, grant: sharedGrant } } : undefined,
+      routeOptions: { url: '/chat' },
+      compileValidationSchema: () => () => true,
+      log: { info: vi.fn(), warn: vi.fn() },
+      server: {
+        ownerObjectId: ownerId,
+        workspaceCommands: {
+          snapshot: () => undefined,
+          hasSession: () => false,
+          hasDesktopSession: () => false,
+        },
+        jarvisTools: {
+          list: () => [browserTool],
+          get: (name: string) => (name === 'browser_do' ? browserTool : undefined),
+        },
+        jarvisActivityHub: { publish: () => {} },
+        systemHealthDiagnostics: { record: () => {} },
+        toolCallStore: { record: async () => {} },
+      },
+    }) as unknown as FastifyRequest;
+    const desktopOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'desktop' };
+    const sharedOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'browser', tabId: sharedTabId, grant: sharedGrant };
+
+    const findSep = (body: Record<string, unknown>, literal: string) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      return Object.entries(questions.spoken_domain_separator?.criteria ?? {})
+        .find(([k, label]) => k !== 'none' && label === `Separator token "${literal}"`)?.[0];
+    };
+    const buildAnswers = (
+      body: Record<string, unknown>,
+      mode: 'flat' | 'partitioned',
+      targetChoice: string,
+      spokenOverride: Record<string, unknown> | 'omit_all' | 'default_none',
+      overrides?: { intent?: 'action' | 'question'; wholeRequest?: number },
+    ) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      const answers: Record<string, unknown> = {
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: overrides?.intent ?? 'action', confidence: 0.98 },
+        whole_request: { type: 'noul', noul: overrides?.wholeRequest ?? 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+      };
+      if (mode === 'flat') {
+        expect(Object.keys(questions).filter((k) => k.startsWith('target_'))).toHaveLength(0);
+        answers.target = { type: 'choice', choice: targetChoice, confidence: 0.97 };
+      } else {
+        const partKeys = Object.keys(questions).filter((k) => k.startsWith('target_'));
+        expect(partKeys.length).toBeGreaterThanOrEqual(2);
+        if (targetChoice === 'main_agent' || targetChoice.startsWith('windows_command_')) {
+          answers.target = { type: 'choice', choice: targetChoice, confidence: 0.97 };
+          for (const key of partKeys) answers[key] = { type: 'choice', choice: 'none', confidence: 0.97 };
+        } else {
+          answers.target = { type: 'choice', choice: 'group_app', confidence: 0.97 };
+          for (const key of partKeys) {
+            const hasChoice = Object.hasOwn(questions[key]?.criteria ?? {}, targetChoice);
+            answers[key] = { type: 'choice', choice: hasChoice ? targetChoice : 'none', confidence: 0.97 };
+          }
+        }
+      }
+      if (spokenOverride === 'default_none') {
+        for (const key of Object.keys(questions)) {
+          if (key.startsWith('spoken_domain_')) {
+            answers[key] = { type: 'choice', choice: 'none', confidence: 0.99 };
+          }
+        }
+      } else if (spokenOverride !== 'omit_all') {
+        for (const [key, val] of Object.entries(spokenOverride)) {
+          if (val !== undefined) answers[key] = val;
+        }
+      }
+      return jsonResponse(answers);
+    };
+
+    const malformedSpokenCases: Array<[string, Record<string, unknown> | 'omit_all']> = [
+      ['missing_all', 'omit_all'],
+      ['missing_separator', {
+        spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['wrong_type_noul', {
+        spoken_domain_start: { type: 'noul', noul: 0.99 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['non_string_choice', {
+        spoken_domain_start: { type: 'choice', choice: 123, confidence: 0.99 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['out_of_membership_choice', {
+        spoken_domain_start: { type: 'choice', choice: 'tok_999', confidence: 0.99 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['invalid_confidence_over_1', {
+        spoken_domain_start: { type: 'choice', choice: 'none', confidence: 1.5 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['invalid_confidence_negative', {
+        spoken_domain_start: { type: 'choice', choice: 'none', confidence: -0.2 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['missing_confidence', {
+        spoken_domain_start: { type: 'choice', choice: 'none' },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['low_confidence_none_start', {
+        spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.45 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['low_confidence_none_separator', {
+        spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.79 },
+      }],
+    ];
+
+    for (const mode of ['flat', 'partitioned'] as const) {
+      const turnOpts = {
+        source: 'chat' as const,
+        budgetMs: 5_000,
+        ...(mode === 'partitioned' ? { extraWindowsTargets: async () => fillerTargets } : {}),
+      };
+
+      // 1. Malformed or low-confidence `'none'` `spoken_domain_*` answers MUST NEVER execute a literal web target
+      //    and MUST NOT retry via PI (resolve directly to terminal `ambiguous`, 0 dispatches).
+      for (const [label, spokenOverride] of malformedSpokenCases) {
+        const beforeCalls = panelCalls.length;
+        const req = makeRequest(true);
+        nextAnswers = (body) => buildAnswers(body, mode, 'open_web_url', spokenOverride);
+        const res = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(req, classifier, 'open news dot bbc.co.uk', `9930-${mode}-${label}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(res, `${mode}/${label}`).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          terminalStatus: 'ambiguous',
+        });
+        expect(panelCalls, `${mode}/${label}`).toHaveLength(beforeCalls);
+      }
+
+      // Malformed `spoken_domain_*` when `open_web_spoken` is selected also fails closed as terminal `ambiguous` (no PI retry).
+      {
+        const beforeCalls = panelCalls.length;
+        nextAnswers = (body) => buildAnswers(body, mode, spokenWebChoices.current, {
+          spoken_domain_start: { type: 'choice', choice: 'tok_999', confidence: 0.99 },
+          spoken_domain_end: { type: 'choice', choice: 'tok_3', confidence: 0.99 },
+          spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+        });
+        const res = await windowsTurn.run(desktopOrigin, () =>
+          runReflexTurn(makeRequest(), classifier, 'open example dot org', `9931-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(res, `${mode}/malformed-spoken-choice`).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          terminalStatus: 'ambiguous',
+        });
+        expect(panelCalls).toHaveLength(beforeCalls);
+      }
+
+      // 2. Ordinary non-address conversation still routes cleanly to PI (`null`, `reason: 'not_action'`, no warn).
+      {
+        const beforeCalls = panelCalls.length;
+        const req = makeRequest();
+        nextAnswers = (body) => buildAnswers(body, mode, 'main_agent', 'default_none', { intent: 'question', wholeRequest: 0.03 });
+        const res = await windowsTurn.run(desktopOrigin, () =>
+          runReflexTurn(req, classifier, 'What is the dot product of two vectors?', `9932-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(res).toBeNull();
+        expect(panelCalls).toHaveLength(beforeCalls);
+        expect(req.log.info).toHaveBeenCalledWith(
+          expect.objectContaining({ intent: 'question', executed: false, reason: 'not_action' }),
+          'reflex.decision',
+        );
+        expect(req.log.warn).not.toHaveBeenCalled();
+      }
+
+      // 3. Missing `spokenPlan` (> 32 tokens with bare domains, or `news dot..` / `news dot. bbc.co.uk`):
+      //    deterministically offers ZERO clipped `open_web_url*` targets and executes ZERO dispatches.
+      const filler33 = Array.from({ length: 33 }, (_, i) => `filler${i}`).join(' ');
+      for (const [label, text] of [
+        ['over32-bbc', `${filler33} open news dot bbc.co.uk`],
+        ['over32-one-two-three', `${filler33} open one.two.three dot example dot com`],
+        ['dot-double', 'news dot.. bbc.co.uk'],
+        ['dot-single', 'news dot. bbc.co.uk'],
+      ] as const) {
+        const beforeCalls = panelCalls.length;
+        nextAnswers = (body) => {
+          const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+          expect(questions.spoken_domain_start, `${mode}/${label}`).toBeUndefined();
+          const allChoices = Object.values(questions).flatMap((q) => Object.keys(q.criteria ?? {}));
+          expect(allChoices.filter((c) => c.startsWith('open_web_url')), `${mode}/${label}`).toEqual([]);
+          return buildAnswers(body, mode, windowsTerminalChoices.unsupported, 'default_none');
+        };
+        const res = await windowsTurn.run(desktopOrigin, () =>
+          runReflexTurn(makeRequest(), classifier, text, `9933-${mode}-${label}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(res, `${mode}/${label}`).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          terminalStatus: 'unsupported',
+        });
+        expect(panelCalls, `${mode}/${label}`).toHaveLength(beforeCalls);
+      }
+
+      // 4. Positive opens stay usable with 1 exact action, retaining current-tab sharing vs fresh-tab (`newTab: true`) semantics:
+      //    (a) > 32 tokens with explicit `https://example.org` (current shared tab),
+      //    (b) `Can you open example dot com?` (new unshared tab),
+      //    (c) `https://example.orgを開いて` (current shared tab),
+      //    (d) `www.drドットdkを開いて` (new unshared tab).
+      {
+        const beforeCalls = panelCalls.length;
+        const fetchesBefore = sentBodies.length;
+        nextAnswers = (body) => buildAnswers(body, mode, 'open_web_url', 'default_none');
+        const longExplicitRes = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(makeRequest(true), classifier, `${filler33} open https://example.org`, `9934a-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(sentBodies.length).toBe(fetchesBefore + 1);
+        expect(longExplicitRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened example.org.' });
+        expect(panelCalls.length).toBe(beforeCalls + 1);
+        expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://example.org/', url: 'https://example.org/', originGrant: sharedGrant });
+      }
+      {
+        const beforeCalls = panelCalls.length;
+        nextAnswers = (body) => buildAnswers(body, mode, spokenWebChoices.newTab, {
+          spoken_domain_start: { type: 'choice', choice: 'tok_3', confidence: 0.98 },
+          spoken_domain_end: { type: 'choice', choice: 'tok_5', confidence: 0.98 },
+          spoken_domain_separator: { type: 'choice', choice: findSep(body, 'dot') ?? 'none', confidence: 0.98 },
+        });
+        const punctRes = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(makeRequest(true), classifier, 'Can you open example dot com?', `9934b-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(punctRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened example.com in a new tab.' });
+        expect(panelCalls.length).toBe(beforeCalls + 1);
+        expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://example.com/', url: 'https://example.com/', newTab: true, originGrant: sharedGrant });
+      }
+      {
+        const beforeCalls = panelCalls.length;
+        nextAnswers = (body) => buildAnswers(body, mode, 'open_web_url', 'default_none');
+        const cjkExplicitRes = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(makeRequest(true), classifier, 'https://example.orgを開いて', `9934c-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(cjkExplicitRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened example.org.' });
+        expect(panelCalls.length).toBe(beforeCalls + 1);
+        expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://example.org/', url: 'https://example.org/', originGrant: sharedGrant });
+      }
+      {
+        const beforeCalls = panelCalls.length;
+        nextAnswers = (body) => buildAnswers(body, mode, spokenWebChoices.newTab, {
+          spoken_domain_start: { type: 'choice', choice: 'tok_0', confidence: 0.98 },
+          spoken_domain_end: { type: 'choice', choice: 'tok_2', confidence: 0.98 },
+          spoken_domain_separator: { type: 'choice', choice: findSep(body, 'ドット') ?? 'none', confidence: 0.98 },
+        });
+        const wwwCjkRes = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(makeRequest(true), classifier, 'www.drドットdkを開いて', `9934d-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(wwwCjkRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened dr.dk in a new tab.' });
+        expect(panelCalls.length).toBe(beforeCalls + 1);
+        expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://www.dr.dk/', url: 'https://www.dr.dk/', newTab: true, originGrant: sharedGrant });
+      }
+    }
+  });
+
+  it('handles bare sentence punctuation, mixed-script truncation refusals, and spelled multi-token punctuation/continuations across Chat and Voice in flat and partitioned modes', async () => {
+    const ownerId = 'owner-address-three-fixes';
+    const clientId = 'desktop-address-three-fixes';
+    const sharedTabId = 'web-12345678-1234-4123-8123-1234567890fb';
+    const sharedGrant = '42345678-1234-4123-8123-1234567890fb';
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://jev.invalid/decide',
+      model: 'jev',
+      token: 'tok',
+    };
+    const jsonResponse = (answers: Record<string, unknown>) =>
+      new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const panelCalls: Array<{ goal: string; url?: string; newTab?: boolean; originGrant?: string | undefined }> = [];
+    const browserTool: RegisteredTool = {
+      name: 'browser_do',
+      moduleId: 'core',
+      description: 'Open or act on a web page in the Windows browser panel',
+      inputSchema: { type: 'object', properties: { goal: { type: 'string' }, url: { type: 'string' }, newTab: { type: 'boolean' } }, required: ['goal'] },
+      reflexSafe: true,
+      execute: async (rawArgs) => {
+        const args = rawArgs as { goal: string; url?: string; newTab?: boolean };
+        panelCalls.push({ ...args, originGrant: windowsTurn.getStore()?.grant });
+        return {
+          status: 'completed',
+          acted: false,
+          navigated: true,
+          browser: 'internal browser',
+          tabId: args.newTab ? 'web-fresh-tab' : sharedTabId,
+          steps: 1,
+          result: `Opened ${args.url ?? 'https://example.org/'}`,
+        };
+      },
+    };
+    const fillerTools: RegisteredTool[] = Array.from({ length: 256 }, (_, i) => ({
+      name: `pad_tool_${i}`,
+      moduleId: 'core',
+      description: `Padding tool ${i}`,
+      inputSchema: { type: 'object', properties: {} },
+      reflexSafe: true,
+      execute: async () => ({ status: 'completed' }),
+    }));
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let nextAnswers: (body: Record<string, unknown>) => Response = () => jsonResponse({});
+    const classifier = createJevReflexClassifier(async () => decisionTarget, (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      sentBodies.push(body);
+      return nextAnswers(body);
+    }) as typeof fetch);
+
+    const makeRequest = (mode: 'flat' | 'partitioned', channel: 'chat' | 'voice'): FastifyRequest => {
+      const tools = mode === 'partitioned' ? [browserTool, ...fillerTools] : [browserTool];
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      return ({
+        principal: { objectId: ownerId, name: 'Dan' },
+        sharedScreenContext: channel === 'chat' ? { windowsTab: { id: sharedTabId, grant: sharedGrant } } : undefined,
+        routeOptions: { url: channel === 'voice' ? '/voice/relay' : '/chat' },
+        compileValidationSchema: () => () => true,
+        log: { info: vi.fn(), warn: vi.fn() },
+        server: {
+          ownerObjectId: ownerId,
+          workspaceCommands: {
+            snapshot: () => undefined,
+            hasSession: () => false,
+            hasDesktopSession: () => false,
+          },
+          jarvisTools: {
+            list: () => tools,
+            get: (name: string) => byName.get(name),
+          },
+          jarvisActivityHub: { publish: () => {} },
+          systemHealthDiagnostics: { record: () => {} },
+          toolCallStore: { record: async () => {} },
+        },
+      }) as unknown as FastifyRequest;
+    };
+
+    const sharedOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'browser', tabId: sharedTabId, grant: sharedGrant };
+    const findSep = (body: Record<string, unknown>, literal: string) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      return Object.entries(questions.spoken_domain_separator?.criteria ?? {})
+        .find(([k, label]) => k !== 'none' && label === `Separator token "${literal}"`)?.[0];
+    };
+    const allCriteria = (body: Record<string, unknown>): Record<string, string> => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      const merged: Record<string, string> = {};
+      for (const q of Object.values(questions)) {
+        for (const [k, v] of Object.entries(q.criteria ?? {})) merged[k] = v;
+      }
+      return merged;
+    };
+    const buildAnswers = (
+      body: Record<string, unknown>,
+      mode: 'flat' | 'partitioned',
+      targetChoice: string,
+      spoken?: { start: string; end: string; sep: string },
+    ) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      const answers: Record<string, unknown> = {
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+        whole_request: { type: 'noul', noul: 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+      };
+      if (mode === 'flat') {
+        expect(Object.keys(questions).filter((k) => k.startsWith('target_'))).toHaveLength(0);
+        answers.target = { type: 'choice', choice: targetChoice, confidence: 0.97 };
+      } else {
+        const partKeys = Object.keys(questions).filter((k) => k.startsWith('target_'));
+        expect(partKeys.length).toBeGreaterThanOrEqual(2);
+        if (targetChoice.startsWith('windows_command_')) {
+          answers.target = { type: 'choice', choice: targetChoice, confidence: 0.97 };
+          for (const key of partKeys) answers[key] = { type: 'choice', choice: 'none', confidence: 0.97 };
+        } else {
+          answers.target = { type: 'choice', choice: 'group_app', confidence: 0.97 };
+          for (const key of partKeys) {
+            const hasChoice = Object.hasOwn(questions[key]?.criteria ?? {}, targetChoice);
+            answers[key] = { type: 'choice', choice: hasChoice ? targetChoice : 'none', confidence: 0.97 };
+          }
+        }
+      }
+      if (questions.spoken_domain_start) {
+        answers.spoken_domain_start = { type: 'choice', choice: spoken?.start ?? 'none', confidence: 0.99 };
+        answers.spoken_domain_end = { type: 'choice', choice: spoken?.end ?? 'none', confidence: 0.99 };
+        answers.spoken_domain_separator = { type: 'choice', choice: spoken?.sep ?? 'none', confidence: 0.99 };
+      }
+      return jsonResponse(answers);
+    };
+
+    const runTurn = async (
+      channel: 'chat' | 'voice',
+      mode: 'flat' | 'partitioned',
+      text: string,
+      messageId: string,
+    ) => {
+      if (channel === 'chat') {
+        const res = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(makeRequest(mode, 'chat'), classifier, text, messageId, AbortSignal.timeout(5_000), {
+            source: 'chat',
+            budgetMs: 5_000,
+          }));
+        return { terminalStatus: res?.terminalStatus, reply: res?.reply, outcome: res?.outcome, raw: res };
+      }
+      const res = await startWindowsVoiceFastPath(
+        makeRequest(mode, 'voice'),
+        classifier,
+        text,
+        messageId,
+        sharedOrigin,
+        AbortSignal.timeout(5_000),
+      );
+      return { terminalStatus: res.terminalStatus, reply: res.reply, outcome: res.terminalStatus === 'completed' ? 'executed' : 'refused', raw: res };
+    };
+
+    for (const channel of ['chat', 'voice'] as const) {
+      for (const mode of ['flat', 'partitioned'] as const) {
+        // 1. Ordinary bare domains with sentence punctuation or quotes are offered and dispatched once to the exact host.
+        for (const [label, text, expectedUrl] of [
+          ['period', 'Open dr.dk.', 'https://dr.dk/'],
+          ['quoted-period', 'Open "dr.dk".', 'https://dr.dk/'],
+          ['mid-sentence', 'Open dr.dk. Please.', 'https://dr.dk/'],
+          ['after-greeting', 'Hey Jarvis. dr.dk', 'https://dr.dk/'],
+        ] as const) {
+          const beforeCalls = panelCalls.length;
+          const beforeFetches = sentBodies.length;
+          nextAnswers = (body) => {
+            const criteria = allCriteria(body);
+            expect(criteria.open_web_url, `${channel}/${mode}/${label}`).toContain(expectedUrl);
+            return buildAnswers(body, mode, 'open_web_url');
+          };
+          const out = await runTurn(channel, mode, text, `9950-${channel}-${mode}-${label}`);
+          expect(sentBodies.length, `${channel}/${mode}/${label}`).toBe(beforeFetches + 1);
+          expect(out.terminalStatus, `${channel}/${mode}/${label}`).toBe('completed');
+          expect(panelCalls.length, `${channel}/${mode}/${label}`).toBe(beforeCalls + 1);
+          expect(panelCalls.at(-1), `${channel}/${mode}/${label}`).toEqual({
+            goal: `Open ${expectedUrl}`,
+            url: expectedUrl,
+            originGrant: sharedGrant,
+          });
+        }
+
+        // 2. Mixed-script scheme / www-with-path URLs (with all-none spoken answers or no plan) and malformed dot
+        //    separators never offer a truncated wrong host and resolve to explicit terminal refusal with 0 dispatches
+        //    and no PI retry; legitimate Japanese/IDN/Unicode URLs still open once.
+        const filler33 = Array.from({ length: 33 }, (_, i) => `pad${i}`).join(' ');
+        for (const [label, text, expectNoPlan] of [
+          ['scheme-www-cjk', 'https://www.drドットdkを開いて', false],
+          ['scheme-bbc-cjk', 'https://bbc.coドットukを開いて', false],
+          ['www-path-cjk', 'www.bbc.coドットuk/news', false],
+          ['scheme-bbc-cjk-no-plan', `${filler33} https://bbc.coドットukを開いて`, true],
+          ['www-path-cjk-no-plan', `${filler33} www.bbc.coドットuk/news`, true],
+          ['malformed-dot-double', 'news dot.. bbc.co.uk', true],
+          ['malformed-dot-single', 'news dot. bbc.co.uk', true],
+        ] as const) {
+          const beforeCalls = panelCalls.length;
+          const beforeFetches = sentBodies.length;
+          nextAnswers = (body) => {
+            const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+            if (expectNoPlan) expect(questions.spoken_domain_start, `${channel}/${mode}/${label}`).toBeUndefined();
+            const criteria = allCriteria(body);
+            expect(Object.keys(criteria).filter((k) => k.startsWith('open_web_url')), `${channel}/${mode}/${label}`).toEqual([]);
+            return buildAnswers(body, mode, windowsTerminalChoices.unsupported);
+          };
+          const out = await runTurn(channel, mode, text, `9951-${channel}-${mode}-${label}`);
+          expect(sentBodies.length, `${channel}/${mode}/${label}`).toBe(beforeFetches + 1);
+          expect(out.outcome, `${channel}/${mode}/${label}`).toBe('refused');
+          expect(out.terminalStatus, `${channel}/${mode}/${label}`).toBe('unsupported');
+          expect(out.reply, `${channel}/${mode}/${label}`).toBeTruthy();
+          expect(panelCalls.length, `${channel}/${mode}/${label}`).toBe(beforeCalls);
+        }
+
+        for (const [label, text, expectedUrl] of [
+          ['jp-prefix', '開いてhttps://example.org', 'https://example.org/'],
+          ['idn-unicode-path', 'https://example.みんな/パス?q=東京#見出し', 'https://example.xn--q9jyb4c/%E3%83%91%E3%82%B9?q=%E6%9D%B1%E4%BA%AC#%E8%A6%8B%E5%87%BA%E3%81%97'],
+        ] as const) {
+          const beforeCalls = panelCalls.length;
+          const beforeFetches = sentBodies.length;
+          nextAnswers = (body) => {
+            const criteria = allCriteria(body);
+            expect(criteria.open_web_url, `${channel}/${mode}/${label}`).toContain(expectedUrl);
+            return buildAnswers(body, mode, 'open_web_url');
+          };
+          const out = await runTurn(channel, mode, text, `9952-${channel}-${mode}-${label}`);
+          expect(sentBodies.length, `${channel}/${mode}/${label}`).toBe(beforeFetches + 1);
+          expect(out.terminalStatus, `${channel}/${mode}/${label}`).toBe('completed');
+          expect(panelCalls.length, `${channel}/${mode}/${label}`).toBe(beforeCalls + 1);
+          expect(panelCalls.at(-1), `${channel}/${mode}/${label}`).toEqual({
+            goal: `Open ${expectedUrl}`,
+            url: expectedUrl,
+            originGrant: sharedGrant,
+          });
+        }
+
+        // 3. Spelled multi-token punctuation/continuation rejections never open dr.dk (terminal refusal, 0 dispatches, no PI retry),
+        //    while ordinary question punctuation (`Can you open D R dot D K?`) opens https://dr.dk/ once.
+        for (const [label, text] of [
+          ['port-split', 'Open D R dot D K: 8080'],
+          ['query-split', 'Open D R dot D K? lang=da'],
+          ['interior-colon', 'Open D R: dot D K'],
+          ['interior-question', 'Open D R? dot D K'],
+        ] as const) {
+          const beforeCalls = panelCalls.length;
+          const beforeFetches = sentBodies.length;
+          nextAnswers = (body) => {
+            const criteria = allCriteria(body);
+            expect(Object.keys(criteria).filter((k) => k.startsWith('open_web_url')), `${channel}/${mode}/${label}`).toEqual([]);
+            return buildAnswers(body, mode, spokenWebChoices.current, {
+              start: 'tok_1',
+              end: 'tok_5',
+              sep: findSep(body, 'dot') ?? 'none',
+            });
+          };
+          const out = await runTurn(channel, mode, text, `9953-${channel}-${mode}-${label}`);
+          expect(sentBodies.length, `${channel}/${mode}/${label}`).toBe(beforeFetches + 1);
+          expect(out.outcome, `${channel}/${mode}/${label}`).toBe('refused');
+          expect(out.terminalStatus, `${channel}/${mode}/${label}`).toBe('unsupported');
+          expect(out.reply, `${channel}/${mode}/${label}`).toBeTruthy();
+          expect(panelCalls.length, `${channel}/${mode}/${label}`).toBe(beforeCalls);
+        }
+
+        {
+          const beforeCalls = panelCalls.length;
+          const beforeFetches = sentBodies.length;
+          nextAnswers = (body) => buildAnswers(body, mode, spokenWebChoices.newTab, {
+            start: 'tok_3',
+            end: 'tok_7',
+            sep: findSep(body, 'dot') ?? 'none',
+          });
+          const out = await runTurn(channel, mode, 'Can you open D R dot D K?', `9954-${channel}-${mode}`);
+          expect(sentBodies.length, `${channel}/${mode}/spelled-question`).toBe(beforeFetches + 1);
+          expect(out.terminalStatus, `${channel}/${mode}/spelled-question`).toBe('completed');
+          expect(panelCalls.length, `${channel}/${mode}/spelled-question`).toBe(beforeCalls + 1);
+          expect(panelCalls.at(-1), `${channel}/${mode}/spelled-question`).toEqual({
+            goal: 'Open https://dr.dk/',
+            url: 'https://dr.dk/',
+            newTab: true,
+            originGrant: sharedGrant,
+          });
+        }
+      }
+    }
+  });
+
+  it('rejects false verified completion on post-click error, sign-in, and consent interstitials across URL, dismissal, and value changes without repeat clicks or untrusted echo', async () => {
+    const ownerId = 'owner-post-click-interstitial';
+    const clientId = '66666666-1234-4123-8123-1234567890ab';
+    const tabId = 'web-44444444-1234-4123-8123-1234567890ab';
+    const grant = '55555555-1234-4123-8123-1234567890ab';
+    const sharedOrigin: WindowsTurnOrigin = { ownerId, clientId, surface: 'browser', tabId, grant };
+    const poison = 'INJECTED_UNTRUSTED_PAGE_TEXT';
+
+    const wsBroker = new WorkspaceCommandBroker();
+    let activeFrameHandler: (frame: WindowsBrowserFrame) => void = () => {};
+    const wsConn = wsBroker.connect(ownerId, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        setImmediate(() => wsBroker.acknowledge(ownerId, wsConn.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, clientId);
+    wsBroker.updateSnapshot(ownerId, wsConn.sessionId, {
+      device: { kind: 'desktop' },
+      windows: [{ viewId: tabId, title: 'Account', minimised: false }],
+      contextPanelOpen: true,
+    }, clientId);
+    wsBroker.windowsBrowser.connect(ownerId, wsConn.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      setImmediate(() => activeFrameHandler(frame));
+      return true;
+    });
+
+    type PagePayload = {
+      url: string;
+      title: string;
+      elements: Array<{ index: number; role: string; name: string; value: string }>;
+    };
+
+    const makeAgentRequest = (): FastifyRequest => ({
+      principal: { objectId: ownerId, name: 'Dan' },
+      sharedScreenContext: { windowsTab: { id: tabId, grant } },
+      requireSharedScreenContext: true,
+      routeOptions: { url: '/chat' },
+      compileValidationSchema: () => () => true,
+      log: { info: vi.fn(), warn: vi.fn() },
+      server: {
+        ownerObjectId: ownerId,
+        workspaceCommands: wsBroker,
+        jarvisActivityHub: { publish: () => {} },
+        systemHealthDiagnostics: { record: () => {} },
+        toolCallStore: { record: async () => {} },
+      },
+    }) as unknown as FastifyRequest;
+
+    const runPostClickCase = async (
+      prePage: PagePayload,
+      postPage: PagePayload,
+      completesGoal: boolean | undefined,
+    ) => {
+      const acts: Array<Record<string, unknown>> = [];
+      let inspects = 0;
+      let decideCalls = 0;
+      activeFrameHandler = (frame) => {
+        if (frame.kind === 'inspect') {
+          inspects += 1;
+          const payload = inspects === 1 ? prePage : postPage;
+          wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+            tabId, snapshotId: `pci-${inspects}`, ...payload,
+          });
+        } else if (frame.kind === 'act') {
+          acts.push(frame.input as unknown as Record<string, unknown>);
+          wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+            acted: true, action: frame.input.action,
+          });
+        }
+      };
+      const agent = createBrowserAgent(
+        {
+          decide: async () => {
+            decideCalls += 1;
+            return {
+              operation: 'click',
+              targetIndex: 0,
+              confidence: 0.96,
+              ...(completesGoal === undefined ? {} : { completesGoal }),
+            };
+          },
+        },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+      );
+      const outcome = await windowsTurn.run(sharedOrigin, () =>
+        agent.runSharedTask({ goal: 'Click Billing', screenDescription: 'Account' }, makeAgentRequest(), AbortSignal.timeout(5_000)));
+      return { outcome, acts, inspects, decideCalls };
+    };
+
+    const accountPage: PagePayload = {
+      url: 'https://example.org/account',
+      title: 'Account',
+      elements: [
+        { index: 0, role: 'link', name: `Billing ${poison}`, value: '' },
+        { index: 1, role: 'heading', name: 'Account overview', value: '' },
+      ],
+    };
+
+    // 1. Exact reported bug + consistent interstitial handling across URL change, disappearance, value change,
+    //    and completesGoal true / false / undefined.
+    const interstitialCases: Array<{
+      label: string;
+      expected: 'error' | 'login' | 'consent';
+      completesGoal: boolean | undefined;
+      pre: PagePayload;
+      post: PagePayload;
+    }> = [
+      {
+        label: 'error-billing-404-url-and-dismissed',
+        expected: 'error',
+        completesGoal: true,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/billing',
+          title: `404 Not Found ${poison}`,
+          elements: [{ index: 0, role: 'heading', name: `Page not found ${poison}`, value: '' }],
+        },
+      },
+      {
+        label: 'error-same-url-target-dismissed',
+        expected: 'error',
+        completesGoal: true,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/account',
+          title: `404 Not Found ${poison}`,
+          elements: [{ index: 0, role: 'heading', name: 'Billing unavailable', value: '' }],
+        },
+      },
+      {
+        label: 'error-same-url-value-changed-false-goal',
+        expected: 'error',
+        completesGoal: false,
+        pre: {
+          url: 'https://example.org/account',
+          title: 'Account',
+          elements: [{ index: 0, role: 'button', name: 'Billing', value: 'collapsed' }],
+        },
+        post: {
+          url: 'https://example.org/account',
+          title: '500 Internal Server Error',
+          elements: [
+            { index: 0, role: 'button', name: 'Billing', value: 'expanded' },
+            { index: 1, role: 'heading', name: 'Server error', value: '' },
+          ],
+        },
+      },
+      {
+        label: 'login-redirect-url-changed-true',
+        expected: 'login',
+        completesGoal: true,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/login',
+          title: `Sign in ${poison}`,
+          elements: [{ index: 0, role: 'heading', name: 'Sign in to continue', value: '' }],
+        },
+      },
+      {
+        label: 'login-redirect-false-completes-goal',
+        expected: 'login',
+        completesGoal: false,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/login',
+          title: 'Sign in',
+          elements: [{ index: 0, role: 'password', name: 'Password', value: '' }],
+        },
+      },
+      {
+        label: 'login-overlay-value-changed-uncertain-goal',
+        expected: 'login',
+        completesGoal: undefined,
+        pre: {
+          url: 'https://example.org/account',
+          title: 'Account',
+          elements: [{ index: 0, role: 'button', name: 'Billing', value: 'off' }],
+        },
+        post: {
+          url: 'https://example.org/account',
+          title: 'Account',
+          elements: [
+            { index: 0, role: 'button', name: 'Billing', value: 'on' },
+            { index: 1, role: 'password', name: 'Password', value: '' },
+          ],
+        },
+      },
+      {
+        label: 'consent-overlay-target-dismissed-true',
+        expected: 'consent',
+        completesGoal: true,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/account',
+          title: `Before you continue ${poison}`,
+          elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }],
+        },
+      },
+      {
+        label: 'consent-redirect-false-completes-goal',
+        expected: 'consent',
+        completesGoal: false,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/consent',
+          title: 'Cookie consent',
+          elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }],
+        },
+      },
+      {
+        label: 'consent-overlay-value-changed-uncertain-goal',
+        expected: 'consent',
+        completesGoal: undefined,
+        pre: {
+          url: 'https://example.org/account',
+          title: 'Account',
+          elements: [{ index: 0, role: 'button', name: 'Billing', value: 'idle' }],
+        },
+        post: {
+          url: 'https://example.org/account',
+          title: 'Cookie preferences',
+          elements: [
+            { index: 0, role: 'button', name: 'Billing', value: 'clicked' },
+            { index: 1, role: 'heading', name: 'Cookie settings', value: '' },
+          ],
+        },
+      },
+    ];
+
+    for (const tc of interstitialCases) {
+      const { outcome, acts, inspects, decideCalls } = await runPostClickCase(tc.pre, tc.post, tc.completesGoal);
+      expect(acts, tc.label).toHaveLength(1);
+      expect(inspects, tc.label).toBe(2);
+      expect(decideCalls, tc.label).toBe(1);
+      expect(outcome, tc.label).toMatchObject({
+        status: 'unverified',
+        actionOutcome: 'acted_unverified',
+        acted: true,
+        interstitial: tc.expected,
+        steps: 1,
+      });
+      expect(outcome.result, tc.label).not.toContain(poison);
+    }
+
+    // 2. Genuine click progress still passes: dismissing a consent banner onto a clean page, and menu reveal -> item dismissal.
+    {
+      const { outcome, acts, decideCalls } = await runPostClickCase(
+        {
+          url: 'https://example.org/consent',
+          title: 'Cookie consent',
+          elements: [{ index: 0, role: 'button', name: 'Reject all', value: '' }],
+        },
+        {
+          url: 'https://example.org/account',
+          title: 'Account',
+          elements: [{ index: 0, role: 'heading', name: 'Account overview', value: '' }],
+        },
+        true,
+      );
+      expect(acts).toHaveLength(1);
+      expect(decideCalls).toBe(1);
+      expect(outcome).toMatchObject({ status: 'completed', actionOutcome: 'clicked', acted: true, steps: 1 });
+      expect(outcome.interstitial).toBeUndefined();
+    }
+
+    // 3. End-to-end truthful terminal responses through real Chat (`runReflexTurn`) and Voice (`startWindowsVoiceFastPath`)
+    //    paths backed by the real `createBrowserAgent.runSharedTask`: acted truthfully, never verified success,
+    //    never "stopped before acting", never retries or falls back to PI, and never echoes untrusted page text.
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://jev.invalid/decide',
+      model: 'jev',
+      token: 'tok',
+    };
+    const jsonResponse = (answers: Record<string, unknown>) =>
+      new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const classifier = createJevReflexClassifier(async () => decisionTarget, (async () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'browser_shared_page', confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+    })) as typeof fetch);
+
+    const e2eCases: Array<{
+      kind: 'error' | 'login' | 'consent';
+      post: PagePayload;
+      expectedReply: string;
+    }> = [
+      {
+        kind: 'error',
+        post: {
+          url: `https://example.org/billing/${poison}`,
+          title: `404 Not Found ${poison}`,
+          elements: [{ index: 0, role: 'heading', name: `Not found ${poison}`, value: '' }],
+        },
+        expectedReply: 'I acted on the shared browser page, but reached an error page instead. I did not try again.',
+      },
+      {
+        kind: 'login',
+        post: {
+          url: `https://example.org/login/${poison}`,
+          title: `Sign in ${poison}`,
+          elements: [{ index: 0, role: 'heading', name: `Sign in ${poison}`, value: '' }],
+        },
+        expectedReply: 'I acted on the shared browser page, but reached a sign-in page instead. I did not try again.',
+      },
+      {
+        kind: 'consent',
+        post: {
+          url: `https://example.org/consent/${poison}`,
+          title: `Before you continue ${poison}`,
+          elements: [{ index: 0, role: 'button', name: `Accept all ${poison}`, value: '' }],
+        },
+        expectedReply: 'I acted on the shared browser page, but reached a consent page instead. I did not try again.',
+      },
+    ];
+
+    for (const channel of ['chat', 'voice'] as const) {
+      for (const tc of e2eCases) {
+        const acts: Array<Record<string, unknown>> = [];
+        let inspects = 0;
+        let plannerCalls = 0;
+        activeFrameHandler = (frame) => {
+          if (frame.kind === 'inspect') {
+            inspects += 1;
+            const payload = inspects === 1 ? accountPage : tc.post;
+            wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+              tabId, snapshotId: `e2e-${channel}-${tc.kind}-${inspects}`, ...payload,
+            });
+          } else if (frame.kind === 'act') {
+            acts.push(frame.input as unknown as Record<string, unknown>);
+            wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+              acted: true, action: frame.input.action,
+            });
+          }
+        };
+        const liveAgent = createBrowserAgent(
+          {
+            decide: async () => {
+              plannerCalls += 1;
+              return { operation: 'click', targetIndex: 0, confidence: 0.96, completesGoal: true };
+            },
+          },
+          { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+        );
+        const browserTool: RegisteredTool = {
+          name: 'browser_do',
+          moduleId: 'core',
+          description: 'Internal browser',
+          inputSchema: { type: 'object', properties: { goal: { type: 'string' } }, required: ['goal'] },
+          reflexSafe: true,
+          execute: async (rawArgs, toolRequest, toolSignal) => {
+            const args = rawArgs as { goal: string };
+            return liveAgent.runSharedTask({ goal: args.goal, screenDescription: 'Account' }, toolRequest, toolSignal);
+          },
+        };
+        const req = {
+          principal: { objectId: ownerId, name: 'Dan' },
+          sharedScreenContext: { windowsTab: { id: tabId, grant } },
+          requireSharedScreenContext: true,
+          routeOptions: { url: channel === 'voice' ? '/voice/relay' : '/chat' },
+          compileValidationSchema: () => () => true,
+          log: { info: vi.fn(), warn: vi.fn() },
+          server: {
+            ownerObjectId: ownerId,
+            workspaceCommands: wsBroker,
+            jarvisTools: {
+              list: () => [browserTool],
+              get: (name: string) => (name === 'browser_do' ? browserTool : undefined),
+            },
+            jarvisActivityHub: { publish: () => {} },
+            systemHealthDiagnostics: { record: () => {} },
+            toolCallStore: { record: async () => {} },
+          },
+        } as unknown as FastifyRequest;
+
+        const out = channel === 'chat'
+          ? await windowsTurn.run(sharedOrigin, () =>
+            runReflexTurn(req, classifier, 'Click Billing', `9960-chat-${tc.kind}`, AbortSignal.timeout(5_000), {
+              source: 'chat',
+              budgetMs: 5_000,
+            }))
+          : await startWindowsVoiceFastPath(req, classifier, 'Click Billing', `9960-voice-${tc.kind}`, sharedOrigin, AbortSignal.timeout(5_000));
+
+        expect(acts, `${channel}/${tc.kind}`).toHaveLength(1);
+        expect(plannerCalls, `${channel}/${tc.kind}`).toBe(1);
+        expect(out, `${channel}/${tc.kind}`).toMatchObject({
+          terminalStatus: 'unverified',
+          reply: tc.expectedReply,
+        });
+        expect(out?.reply, `${channel}/${tc.kind}`).not.toContain(poison);
+        expect(out?.reply, `${channel}/${tc.kind}`).not.toContain('stopped before acting');
+      }
+    }
   });
 });

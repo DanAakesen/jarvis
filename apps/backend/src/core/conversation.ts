@@ -773,8 +773,12 @@ return {
                 !controller.signal.aborted;
               if (action?.reply && piRequested && !answered) {
                 // The reply was ready, but Dan stopped the turn or added to it: PI handles it, told what was done.
-                request.log.info({ channel: 'chat', outcome: controller.signal.aborted ? 'cancelled' : 'superseded',
-                  totalMs: Math.round(performance.now() - turnStartedAt) }, 'chat.fast_path_turn');
+                request.log.info({
+                  channel: 'chat',
+                  outcome: controller.signal.aborted ? 'cancelled' : 'superseded',
+                  ...(action.terminalStatus ? { terminalStatus: action.terminalStatus } : {}),
+                  totalMs: Math.round(performance.now() - turnStartedAt),
+                }, 'chat.fast_path_turn');
               }
               if (action?.reply && answered) {
                 const replyText = action.reply;
@@ -799,8 +803,12 @@ return {
                   request.log.warn('reply_notification.delivery_unavailable');
                 }
                 logChatLatency(request, 'turn_complete', turnStartedAt);
-                request.log.info({ channel: 'chat', outcome: 'ok', totalMs: Math.round(performance.now() - turnStartedAt) },
-                  'chat.fast_path_turn');
+                request.log.info({
+                  channel: 'chat',
+                  outcome: 'ok',
+                  ...(action.terminalStatus ? { terminalStatus: action.terminalStatus } : {}),
+                  totalMs: Math.round(performance.now() - turnStartedAt),
+                }, 'chat.fast_path_turn');
                 rememberFastPathAnswer(request.principal!.objectId, 'chat', sessionId, fastPathAnswerNote(action));
                 yield streamEvent('done', assistantMessage);
                 return;

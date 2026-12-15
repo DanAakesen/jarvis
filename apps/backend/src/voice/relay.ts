@@ -802,6 +802,33 @@ function registerVoiceRoute(
       });
     };
 
+    /**
+     * Revalidates a turn's pinned starting Windows origin at dispatch against the latest authorized same-owner/
+     * same-client session state. Pins the utterance's starting surface and tab for the entire turn (both fast path
+     * and PI) per the next-utterance rule in docs/ios/integration-contract.md: a mid-utterance context update never
+     * converts desktop/widget into a browser turn, never retargets another tab, and never escalates or substitutes a
+     * grant, while any dropped, replaced, or revoked grant is stripped immediately before dispatch.
+     */
+    const resolveDispatchWindowsOrigin = (bound: WindowsTurnOrigin | undefined): WindowsTurnOrigin | undefined => {
+      if (!bound) return undefined;
+      const stripGrant = (origin: WindowsTurnOrigin): WindowsTurnOrigin => ({
+        clientId: origin.clientId,
+        ownerId: origin.ownerId,
+        surface: origin.surface,
+        ...(origin.tabId ? { tabId: origin.tabId } : {}),
+      });
+      if (!bound.grant) return stripGrant(bound);
+      const live = windowsOrigin;
+      const stillAuthorized = live !== undefined &&
+        live.ownerId === bound.ownerId &&
+        live.clientId === bound.clientId &&
+        live.surface === bound.surface &&
+        live.tabId === bound.tabId &&
+        live.grant === bound.grant &&
+        !app.workspaceCommands.windowsBrowser.isRevoked(bound.grant);
+      return stillAuthorized ? bound : stripGrant(bound);
+    };
+
     const persistDelegatedTurn = async (group: InputGroup, delegationId: string, signal: AbortSignal) => {
       const waitStartedAt = clock.now();
       const deadline = waitStartedAt + VOICE_TRANSCRIPT_MAX_WAIT_MS;
@@ -847,32 +874,37 @@ function registerVoiceRoute(
         language,
       }, 'voice.pi_turn_started');
       const captureSignal = AbortSignal.any([signal, controller.signal]);
-      if (group.windowsOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
+      const dispatchOrigin = resolveDispatchWindowsOrigin(group.windowsOrigin);
+      if (dispatchOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
       // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up. A turn it answers is
       // timed from here, so its log covers Decision, the open and the read rather than only the handover to speech.
       const fastPathStartedAt = clock.now();
-      const fastPathRun = group.windowsOrigin && app.reflexClassifier
-        ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, group.windowsOrigin, captureSignal)
+      const fastPathRun = dispatchOrigin && app.reflexClassifier
+        ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, dispatchOrigin, captureSignal)
         : undefined;
-      const iphoneCapture = !group.windowsOrigin && iphoneVision
+      const iphoneCapture = !dispatchOrigin && iphoneVision
         ? await iphoneVision.capture(group.id, turnText, captureSignal)
         : undefined;
       // A turn the fast path answers needs no frame: its capture is abandoned rather than waited for.
       const windowsCaptureController = new AbortController();
-      const windowsCapture = group.windowsOrigin
+      const windowsCapture = dispatchOrigin
         ? windowsVision.capture(sendClient, AbortSignal.any([captureSignal, windowsCaptureController.signal]), turnText)
         : undefined;
       const fastPath = fastPathRun ? await fastPathRun : undefined;
       if (fastPath?.reply) windowsCaptureController.abort();
       const visualContext = fastPath?.reply ? undefined
-        : group.windowsOrigin ? await windowsCapture : iphoneCapture?.context;
+        : dispatchOrigin ? await windowsCapture : iphoneCapture?.context;
       if (signal.aborted || controller.signal.aborted || !termination.isActive ||
           pendingDelegationGroup !== group) {
         // The fast path's reply was ready but is never spoken: the call ended or Dan's newer turn took over.
         if (fastPath?.reply) {
-          log.info({ channel: 'voice', outcome: pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
-            termination.isActive ? 'superseded' : 'cancelled', transcriptToDoneMs: Math.round(clock.now() - fastPathStartedAt) },
-          'voice.fast_path_turn');
+          log.info({
+            channel: 'voice',
+            outcome: pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
+              termination.isActive ? 'superseded' : 'cancelled',
+            ...(fastPath.terminalStatus ? { terminalStatus: fastPath.terminalStatus } : {}),
+            transcriptToDoneMs: Math.round(clock.now() - fastPathStartedAt),
+          }, 'voice.fast_path_turn');
         }
         return;
       }
@@ -881,11 +913,11 @@ function registerVoiceRoute(
       // A turn the fast path answered just before this one in the session never reached PI; PI hears it once now.
       const earlierAnswer = fastPath?.reply ? undefined : takeFastPathAnswer(owner, 'voice', message.sessionId);
       const turnFastPath = earlierAnswer
-        ? { ...fastPath, note: fastPath?.note ? `${earlierAnswer}
-${fastPath.note}` : earlierAnswer }
+        ? { ...fastPath, note: fastPath?.note ? `${earlierAnswer}\n${fastPath.note}` : earlierAnswer }
         : fastPath;
       if (fastPath?.reply) rememberFastPathAnswer(owner, 'voice', message.sessionId, fastPath.answerNote);
-      const screenNote = fastPath?.reply ? undefined : app.workspaceCommands.windowsScreen(group.windowsOrigin);
+      const piOrigin = resolveDispatchWindowsOrigin(dispatchOrigin);
+      const screenNote = fastPath?.reply ? undefined : app.workspaceCommands.windowsScreen(piOrigin);
       piTurns.start({
         ...(visualContext ? {visualContext} : {}),
         text: turnText,
@@ -893,7 +925,7 @@ ${fastPath.note}` : earlierAnswer }
         sessionId: message.sessionId,
         delegationId,
         ...(group.carPlay ? { voiceSurface: 'carplay' as const } : {}),
-        ...(group.windowsOrigin ? { windowsOrigin: group.windowsOrigin } : {}),
+        ...(piOrigin ? { windowsOrigin: piOrigin } : {}),
         ...(screenNote ? { windowsScreen: screenNote } : {}),
         ...(turnFastPath ? { fastPath: turnFastPath } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
@@ -1431,10 +1463,12 @@ ${fastPath.note}` : earlierAnswer }
 
     /**
      * A later Windows context for this call (#2553): what Dan now shares or looks at, sent on share, unshare and surface or
-     * tab change once the first audio bound the call to a Windows app. It is a whole replacement that only the next
-     * utterance takes: a turn already heard keeps its own binding. A grant it drops, replaces or that comes with a refused
-     * update is revoked at once, also for reads and actions already waiting under it. A duplicate, reordered or early
-     * update changes nothing, and none of it ever reaches the audio provider, a model or a log.
+     * tab change once the first audio bound the call to a Windows app. An applied update binds the next utterance only;
+     * an utterance already heard keeps its pinned starting surface and tab for the entire turn (both fast path and PI),
+     * revalidating its starting grant at dispatch so any dropped, replaced, or revoked grant is stripped immediately
+     * without escalating, substituting, or retargeting. A grant it drops, replaces or that comes with a refused update is
+     * revoked at once, also for reads and actions already waiting under it. A duplicate, reordered or early update
+     * changes nothing, and none of it ever reaches the audio provider, a model or a log.
      */
     function receiveWindowsContext(event: Record<string, unknown>): void {
       const revision = event.revision;
