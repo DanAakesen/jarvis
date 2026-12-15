@@ -2470,6 +2470,18 @@ describe('windows-app-decision-adapter', () => {
       );
       expect(sleepMonthDataRes.outcome.kind).toBe('show_data_applied');
       expect(sleepMonthDataHarness.toolCalls).toHaveLength(1);
+      expect(sleepMonthDataHarness.toolCalls[0]?.name).toBe('health_query');
+      expect(sleepMonthDataHarness.toolCalls[0]?.args).toEqual({
+        source: 'daily.health.sleep',
+        startDate: '2026-03-21',
+        endDate: '2026-04-19',
+        limit: 100,
+      });
+      if (sleepMonthDataRes.outcome.kind === 'show_data_applied') {
+        expect(sleepMonthDataRes.outcome.answer).toContain('2 retained Apple Health nights');
+        expect(sleepMonthDataRes.outcome.answer).toContain('average 7 h 45 min');
+        expect(sleepMonthDataRes.outcome.answer).not.toContain('No retained Apple Health sleep records');
+      }
       expect(sleepMonthDataHarness.sentCommands).toEqual([
         { commandId: 'cmd-sleep-month-data', operation: 'show-data', topic: 'sleep', period: 'month' },
       ]);
@@ -2546,6 +2558,44 @@ describe('windows-app-decision-adapter', () => {
           { commandId: `cmd-${label}`, operation: 'show-data', topic },
         ]);
         expect('period' in (h.sentCommands[0] ?? {}), label).toBe(false);
+      }
+
+      //     - Explicit unsupported periods (both `view` and `data`) refuse BEFORE any data lookup with ZERO fallback or dispatch.
+      for (const [label, showData, topic, mode, period, promptText] of [
+        ['steps-explicit-today-on-month-only-view', [{ topic: 'steps', periods: ['month'] }], 'steps', 'view', 'today', 'Show my steps today'],
+        ['steps-explicit-today-on-month-only-data', [{ topic: 'steps', periods: ['month'] }], 'steps', 'data', 'today', 'How many steps today?'],
+        ['sleep-explicit-week-on-month-only-view', [{ topic: 'sleep', periods: ['month'] }], 'sleep', 'view', 'week', 'Show my sleep this week'],
+        ['sleep-explicit-week-on-month-only-data', [{ topic: 'sleep', periods: ['month'] }], 'sleep', 'data', 'week', 'How was my sleep this week?'],
+      ] as const) {
+        const h = createTestHarness({
+          snapshot: makeRichV2Snapshot({ showData: [...showData] }),
+        });
+        const res = await windowsTurn.run(h.origin, () =>
+          runWindowsAppDecisionTurn(
+            h.request,
+            makeBaseDecisionRequest(promptText),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                intent: choice(mode === 'view' ? 'action' : 'question', 0.98),
+                win_app_route: choice('show_data', 0.98),
+                win_app_data_topic: choice(topic, 0.98),
+                win_app_data_mode: choice(mode, 0.98),
+                win_app_data_period: choice(period, 0.97),
+              }),
+            new AbortController().signal,
+            { text: promptText, timeZone: OWNER_ZONE },
+          ),
+        );
+        expect(res.outcome.kind, label).toBe('error');
+        if (res.outcome.kind === 'error') {
+          expect(res.outcome.code, label).toBe('unsupported');
+          expect(res.outcome.reason, label).toBe('period_not_advertised');
+          expect(res.outcome.terminal, label).toBe(true);
+          expect(res.outcome.dispatched, label).toBe(false);
+          expect(res.outcome.fallbackToPi, label).toBe(false);
+        }
+        expect(h.toolCalls, label).toHaveLength(0);
+        expect(h.sentCommands, label).toHaveLength(0);
       }
 
       // 5. Missing or mismatched calendar_find_free_slots timeZone refuses cleanly with zero dispatch, zero retries, and zero substitute.

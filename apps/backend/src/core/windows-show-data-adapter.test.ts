@@ -17,7 +17,7 @@ import { createGoogleModule } from '../google/tools.js';
 import { calendarDiscovery, type CalendarProvider } from '../proactive/sources/calendar-reader.js';
 import { createGitHubVaultClient } from '../vault/github-client.js';
 import { createVaultModule, VaultHistoryAuthorizationError, type VaultNoteHistoryReader } from '../vault/index.js';
-import type { VaultIndexStore } from '../vault/index-store.js';
+import type { VaultIndexStore } from '../database/memory-store.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { validateWindowsShowDataCommand } from './windows-app-decision.js';
 import { WindowsV2DispatchError, WindowsV2Refusal, WorkspaceCommandBroker } from './workspace-commands.js';
@@ -231,7 +231,7 @@ function createCrossModuleHarness(options: {
 
 describe('Windows show-data server-only adapter (#2563)', () => {
   it('resolves free day slots, validates with shared isWorkspaceCommand, dispatches once, and requires applied receipt before returning answer', async () => {
-    const freeSlotsSpy = vi.fn(async () => ({
+    const freeSlotsSpy = vi.fn<(input: unknown) => Promise<unknown>>(async () => ({
       timeZone: 'Europe/Copenhagen',
       durationMinutes: 60,
       slots: [
@@ -750,7 +750,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
   it('propagates actual authenticated Chat and Voice principals to authorized data calls and rejects agent/service identities without creating an owner', async () => {
     // 1. Authenticated Chat request propagates exact request & principal to data tools.
     const seenRequests: FastifyRequest[] = [];
-    const healthSpy = vi.fn(async (_args: Record<string, unknown>, req: FastifyRequest) => {
+    const healthSpy = vi.fn(async (_args: unknown, req: FastifyRequest) => {
       seenRequests.push(req);
       return makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 7400 }]);
     });
@@ -783,7 +783,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
 
     // 2. Authenticated Voice request (including prototype-wrapped startWindowsVoiceFastPath shape) propagates exact principal and subprotocol bearer.
     const voiceSeenRequests: FastifyRequest[] = [];
-    const voiceSlotsSpy = vi.fn(async (_args: Record<string, unknown>, req: FastifyRequest) => {
+    const voiceSlotsSpy = vi.fn(async (_args: unknown, req: FastifyRequest) => {
       voiceSeenRequests.push(req);
       return {
         timeZone: 'Europe/Copenhagen',
@@ -953,7 +953,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     expect(viewHealthSpy).not.toHaveBeenCalled();
 
     // 2. Sleep data default ('month') SUCCEEDS on month-only capability (reads health once and dispatches period: 'month').
-    const sleepMonthSpy = vi.fn(async () =>
+    const sleepMonthSpy = vi.fn<(input: unknown) => Promise<unknown>>(async () =>
       makeHealthQueryPayload([
         { sleep_date: '2026-04-18', asleep_hours: 7.5 },
         { sleep_date: '2026-04-19', asleep_hours: 8.0 },
@@ -977,6 +977,15 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     );
     expect(sleepMonthResult.receipt.applied).toBe(true);
     expect(sleepMonthSpy).toHaveBeenCalledTimes(1);
+    expect(sleepMonthSpy.mock.calls[0]?.[0]).toEqual({
+      source: 'daily.health.sleep',
+      startDate: '2026-03-21',
+      endDate: '2026-04-19',
+      limit: 100,
+    });
+    expect(sleepMonthResult.answer).toContain('2 retained Apple Health nights');
+    expect(sleepMonthResult.answer).toContain('average 7 h 45 min');
+    expect(sleepMonthResult.answer).not.toContain('No retained Apple Health sleep records');
     expect((sleepMonthHarness.sent[0]!.data as { command: Record<string, unknown> }).command).toEqual({
       commandId: 'cmd-sleep-default-month',
       operation: 'show-data',
@@ -985,7 +994,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     });
 
     // 3. Unsupported data defaults (steps default 'today' when only 'month' or no periods advertised;
-    //    sleep default 'month' when only 'week' or no periods advertised)
+    //    sleep default 'month' when only 'week' or no periods advertised) and explicit unsupported periods
     //    must fail closed BEFORE any data lookup with ZERO silent substitution or dispatch.
     const healthSpy = vi.fn(async () =>
       makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 5000 }]),
@@ -995,6 +1004,9 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       [[{ topic: 'steps' }], { topic: 'steps', intent: 'data' }],
       [[{ topic: 'sleep', periods: ['week'] }], { topic: 'sleep', intent: 'data' }],
       [[{ topic: 'sleep' }], { topic: 'sleep', intent: 'data' }],
+      [[{ topic: 'steps', periods: ['month'] }], { topic: 'steps', period: 'today', intent: 'view' }],
+      [[{ topic: 'sleep', periods: ['month'] }], { topic: 'sleep', period: 'week', intent: 'view' }],
+      [[{ topic: 'sleep', periods: ['month'] }], { topic: 'sleep', period: 'week', intent: 'data' }],
     ] as const) {
       const h = createCrossModuleHarness({
         snapshot: makeV2Snapshot({ showData: [...showData] }),
@@ -1991,7 +2003,8 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       // 0. Real health_query multi-page pagination (status:'partial', hasMore:true, next cursor -> final page hasMore:false, next:null)
       //    sums across pages and dispatches one command only to the originating client.
       const seenCursors: Array<unknown> = [];
-      const paginatedHealthSpy = vi.fn(async (args: Record<string, unknown>) => {
+      const paginatedHealthSpy = vi.fn(async (rawArgs: unknown) => {
+        const args = rawArgs as Record<string, unknown>;
         seenCursors.push(args.cursor ?? null);
         if (!args.cursor) {
           return makeHealthQueryPayload(
@@ -2328,10 +2341,12 @@ describe('Windows show-data server-only adapter (#2563)', () => {
         applied: true,
         commandId: 'cmd-wrong-id',
         ownerId: OWNER_ID,
+        clientId: WINDOWS_CLIENT_ID,
         operation: 'show-data',
         topic: 'steps',
         period: 'today',
-        sessionId: forgedHarness.sessionId,
+        commandDigest: 'digest-forged',
+        sessionId: forgedHarness.conn.sessionId,
       });
       await expect(windowsTurn.run(forgedHarness.origin, () =>
         resolveAndDispatchWindowsShowData(
@@ -2347,7 +2362,8 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       // Wednesday 2026-04-15 in Europe/Copenhagen -> week Mon 2026-04-13..Sun 2026-04-19; month 2026-04-01..2026-04-30.
       const midApril = Date.parse('2026-04-15T10:00:00.000Z');
       const seenRanges: Array<{ start: string; end: string }> = [];
-      const listEventsSpy = vi.fn(async (input: Record<string, unknown>) => {
+      const listEventsSpy = vi.fn(async (rawInput: unknown) => {
+        const input = rawInput as Record<string, unknown>;
         seenRanges.push({ start: String(input.start), end: String(input.end) });
         return {
           timeZone: 'Europe/Copenhagen',
@@ -2470,7 +2486,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
           ? tool
           : {
             ...tool,
-            async execute(args: Record<string, unknown>, req: FastifyRequest, signal: AbortSignal) {
+            async execute(args: unknown, req: FastifyRequest, signal: AbortSignal) {
               const out = await tool.execute(args, req, signal);
               if (typeof out === 'object' && out !== null) {
                 observedResults.push(out as Record<string, unknown>);
