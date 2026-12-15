@@ -98,6 +98,17 @@ describe('the confirmation of a failed or refused tool call', () => {
       browser: 'internal browser',
       observed: { url: 'https://other.example/landing' },
     })).toBe('Opened the page in the internal browser (observed https://other.example/landing), but completion could not be verified; nothing was clicked or changed. Check the page before repeating.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'unverified',
+      acted: true,
+      browser: 'shared internal browser tab',
+      result: 'Sent one scroll down command in the shared internal browser tab and the browser confirmed it, but this client snapshot does not report scroll position so movement could not be independently verified. I did not scroll again.',
+    })).toBe('Ran the requested browser action once in the shared internal browser tab, but its effect could not be independently verified. Check the page before repeating.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'not_completed',
+      acted: true,
+      browser: 'shared internal browser tab',
+    })).toBe('Ran the requested browser action once in the shared internal browser tab, but the page did not change. Check the page before repeating.');
     expect(confirmToolCall('browser_do', 'error', {
       error: 'Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command.',
       outcomeUnknown: true,

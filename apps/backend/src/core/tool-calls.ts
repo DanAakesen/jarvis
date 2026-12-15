@@ -274,6 +274,9 @@ export function confirmToolCall(
       if (browser === 'shared internal browser tab' || browser === 'internal browser' || browser === 'external browser (Chrome)') {
         const target = `the ${browser}`;
         if (browserResult?.status === 'unverified') {
+          if (browserResult.acted === true && browserResult.navigated !== true) {
+            return `Ran the requested browser action once in ${target}, but its effect could not be independently verified. Check the page before repeating.`;
+          }
           const noActionNote = browserResult.acted === false ? '; nothing was clicked or changed' : '';
           if (browserResult.verification === 'unavailable') {
             const interstitialLead = browserResult.interstitial === 'login'
@@ -301,6 +304,9 @@ export function confirmToolCall(
           return `${lead} completion could not be verified${noActionNote}. Check the page before repeating.`;
         }
         if (browserResult?.status === 'not_completed') {
+          if (browserResult.acted === true) {
+            return `Ran the requested browser action once in ${target}, but the page did not change. Check the page before repeating.`;
+          }
           return `Not done. Could not complete the browser task in ${target}; nothing was clicked or changed.`;
         }
         if (browserResult?.acted === false && browserResult?.navigated === true) {

@@ -931,20 +931,32 @@ describe('Windows control v2 broker (#2563)', () => {
       assertNoLeak((piError as Error).message, `piDirect ${JSON.stringify(payload)}`);
     }
 
-    // Valid #2553 v1 actions still work: PI may select, PI open keeps its #2553 refusal, fast path may open.
-    const piOpenError = await windowsTurn.run(origin, () => workspaceCommandTool.execute({
-      commandId: randomUUID(), operation: 'control', revision: 'rev-1', ref: 'nav-cal', action: 'open',
+    // Valid #2553 v1 actions still work: PI blocks recent/resume (visibleControlsOnly) while allowing visible open and select.
+    const piResumeError = await windowsTurn.run(origin, () => workspaceCommandTool.execute({
+      commandId: randomUUID(), operation: 'control', revision: 'rev-1', ref: 'recent-1', action: 'resume',
     }, piRequest, new AbortController().signal)).then(() => undefined, (error: unknown) => error);
-    expect(piOpenError).toBeInstanceOf(ToolRefusal);
-    expect((piOpenError as Error).message).toContain('Only a select control');
+    expect(piResumeError).toBeInstanceOf(ToolRefusal);
+    expect((piResumeError as Error).message).toContain('Only a visible select or open control');
+
+    const piRecentOpenError = await windowsTurn.run(origin, () => workspaceCommandTool.execute({
+      commandId: randomUUID(), operation: 'control', revision: 'rev-1', ref: 'recent-1', action: 'open',
+    }, piRequest, new AbortController().signal)).then(() => undefined, (error: unknown) => error);
+    expect(piRecentOpenError).toBeInstanceOf(ToolRefusal);
     expect(sent).toHaveLength(0);
+
+    const piOpen = windowsTurn.run(origin, () => workspaceCommandTool.execute({
+      commandId: randomUUID(), operation: 'control', revision: 'rev-1', ref: 'nav-cal', action: 'open',
+    }, piRequest, new AbortController().signal));
+    expect(sent).toHaveLength(1);
+    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
+    await expect(piOpen).resolves.toMatchObject({ applied: true, operation: 'control', ref: 'nav-cal', action: 'open' });
 
     const piSelect = windowsTurn.run(origin, () => workspaceCommandTool.execute({
       commandId: randomUUID(), operation: 'control', revision: 'rev-1', ref: 'nav-cal', action: 'select',
     }, piRequest, new AbortController().signal));
-    expect(sent).toHaveLength(1);
-    broker.acknowledge(owner, conn.sessionId, sent[0]!.commandId!, true);
-    await expect(piSelect).resolves.toMatchObject({ applied: true, operation: 'control', action: 'select' });
+    expect(sent).toHaveLength(2);
+    broker.acknowledge(owner, conn.sessionId, sent[1]!.commandId!, true);
+    await expect(piSelect).resolves.toMatchObject({ applied: true, operation: 'control', ref: 'nav-cal', action: 'select' });
   });
 
   it('rejects forged v2 calls on POST /tools/workspace_command before execution with zero v2 leaks while preserving #2553 select', async () => {

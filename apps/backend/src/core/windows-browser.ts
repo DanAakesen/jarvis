@@ -26,6 +26,8 @@ const receiptReasons = new Set(['sharing_ended', 'widget_mode', 'tab_limit', 'pa
 /** Grants a Voice call revoked (unshared, switched, refused or ended), kept only to refuse their late use. */
 const maxRevokedGrants = 256;
 
+export const internalBrowserActionUnavailableMessage = 'That action is not available in this internal browser tab.';
+
 function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const reason = (value as Record<string, unknown>).reason;
@@ -44,7 +46,7 @@ function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | un
     case 'invalid_address':
       return new ToolRefusal('The internal browser rejected that web address.');
     case 'action_unavailable':
-      return new ToolRefusal('That action is not available in this internal browser tab.');
+      return new ToolRefusal(internalBrowserActionUnavailableMessage);
     case 'tab_exists':
       return new ToolRefusal('That internal browser tab already exists.');
     case 'page_changed':

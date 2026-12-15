@@ -792,9 +792,13 @@ function registerVoiceRoute(
           pendingDelegationGroup !== group) {
         // The fast path's reply was ready but is never spoken: the call ended or Dan's newer turn took over.
         if (fastPath?.reply) {
-          log.info({ channel: 'voice', outcome: pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
-            termination.isActive ? 'superseded' : 'cancelled', transcriptToDoneMs: Math.round(clock.now() - fastPathStartedAt) },
-          'voice.fast_path_turn');
+          log.info({
+            channel: 'voice',
+            outcome: pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
+              termination.isActive ? 'superseded' : 'cancelled',
+            ...(fastPath.terminalStatus ? { terminalStatus: fastPath.terminalStatus } : {}),
+            transcriptToDoneMs: Math.round(clock.now() - fastPathStartedAt),
+          }, 'voice.fast_path_turn');
         }
         return;
       }
