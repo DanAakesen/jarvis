@@ -245,6 +245,6 @@ enum JarvisSettingsCopy {
     static let configuredAccountNote = "Regional availability is informational. Requests target your configured account."
     static let provisioningNotSelectableNote = "Pending deployments become selectable in Role models after provisioning succeeds and Settings refreshes."
     static let ambiguousModelNote = "Multiple versions or SKUs match this model. Choose exact options below."
-    static let removeDeploymentMessage = "Requests removal in Activity for approval."
+    static let removeDeploymentMessage = "Sends a removal request to Activity for approval. Active deployments used by Jarvis or any role are protected until switched away."
     static let noEditableFields = "No editable fields"
 }

@@ -383,22 +383,39 @@ public enum JarvisDeploymentOptionsLogic {
     /// True only when the SKU explicitly advertises `supportsContentFilter == true` and filter names exist.
     public static func supportsContentFilters(
         sku: JarvisDeploymentCatalogSKU?,
-        availableFilters: [String]?
+        contentFilters: [String]?
     ) -> Bool {
-        sku?.supportsContentFilter == true && !(availableFilters ?? []).isEmpty
+        sku?.supportsContentFilter == true && !(contentFilters ?? []).isEmpty
     }
 
-    /// Filters compatible role/model names from `/settings` so deployments known to be non-`Succeeded`
-    /// cannot be selected until provisioning finishes and `/settings` confirms compatibility.
-    /// Does not invent or add unverified deployment names, and never auto-switches any selection.
+    /// Intersects compatible role/model names from `/settings` (`options.roles` / `options.jarvisModels`)
+    /// with usable deployments from `/models` and `Succeeded` state from `/models/deployment-options`.
+    /// Never offers pending or failed deployments, never invents unverified names, never auto-switches
+    /// selections, and preserves legitimate legacy/non-Foundry role options that do not overlap `/models`.
     public static func selectableCompatibleNames(
-        compatibleNames: [String],
-        deployments: [JarvisManagedDeployment]
+        roleOptions: [String],
+        deployments: [JarvisManagedDeployment],
+        usableCatalogue: JarvisModelCatalogue?
     ) -> [String] {
-        guard !deployments.isEmpty else { return compatibleNames }
-        let blocked = Set(deployments.filter { !$0.isSucceeded }.map(\.name))
-        guard !blocked.isEmpty else { return compatibleNames }
-        return compatibleNames.filter { !blocked.contains($0) }
+        let managedByName = Dictionary(
+            deployments.map { ($0.name, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let withoutBlocked = roleOptions.filter { name in
+            guard let managed = managedByName[name] else { return true }
+            return managed.isSucceeded
+        }
+        guard let usableCatalogue, !usableCatalogue.deployments.isEmpty else {
+            return withoutBlocked
+        }
+        let usableNames = Set(usableCatalogue.deployments.map(\.name))
+        let hasCatalogueOverlap = withoutBlocked.contains { usableNames.contains($0) }
+        return withoutBlocked.filter { name in
+            if managedByName[name] != nil {
+                return usableNames.contains(name)
+            }
+            return hasCatalogueOverlap ? usableNames.contains(name) : true
+        }
     }
 
     /// True when `GET /models/deployment-options` is not live or temporarily unavailable so the UI

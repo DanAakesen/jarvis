@@ -33,8 +33,8 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
                 ],
             ],
         ]
-        let transport = FakeHTTPTransport([.response(jsonResponse(status: 200, body: body))])
-        let api = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let transport = DeploymentOptionsFakeTransport([.response(jsonResponse(status: 200, body: body))])
+        let api = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: DeploymentOptionsTokenStore(token: "js.fixture")))
 
         let options = try await api.loadDeploymentOptions(model: "gpt-5.4", version: "2026-04-01")
         XCTAssertEqual(options.schemaVersion, 1)
@@ -52,6 +52,9 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
         XCTAssertNil(sku.versionUpgradeOptions)
         XCTAssertNil(sku.supportsContentFilter)
         XCTAssertFalse(JarvisDeploymentOptionsLogic.supportsContentFilters(sku: sku, contentFilters: ["Microsoft.DefaultV2"]))
+        let supportedSKU = JarvisDeploymentCatalogSKU(sku: "GlobalStandard", supportsContentFilter: true)
+        XCTAssertTrue(JarvisDeploymentOptionsLogic.supportsContentFilters(sku: supportedSKU, contentFilters: ["Microsoft.DefaultV2"]))
+        XCTAssertFalse(JarvisDeploymentOptionsLogic.supportsContentFilters(sku: supportedSKU, contentFilters: []))
 
         let deployment = try XCTUnwrap(options.deployments.first)
         XCTAssertFalse(deployment.isSucceeded)
@@ -68,13 +71,13 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
         let accepted = jsonResponse(status: 202, body: ["status": "running", "name": "gpt-5.4"])
         let conflict = jsonResponse(status: 409, body: ["error": "Multiple SKUs match", "code": "ambiguous"])
         let unavailable = jsonResponse(status: 503, body: ["error": "Foundry unavailable", "code": "unavailable"])
-        let transport = FakeHTTPTransport([
+        let transport = DeploymentOptionsFakeTransport([
             .response(accepted),
             .response(accepted),
             .response(conflict),
             .response(unavailable),
         ])
-        let api = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let api = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: DeploymentOptionsTokenStore(token: "js.fixture")))
 
         let quick = try await api.requestDeployment(model: "gpt-5.4")
         XCTAssertTrue(quick.isPendingApproval)
@@ -120,8 +123,8 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
     func testPatchDeploymentEnforcesAdvertisedEditableFieldsAndNeverAutoRetries() async throws {
         let accepted = jsonResponse(status: 202, body: ["status": "running", "name": "gpt-5.4"])
         let unsupported = jsonResponse(status: 422, body: ["error": "Version change unsupported", "code": "unsupported"])
-        let transport = FakeHTTPTransport([.response(accepted), .response(unsupported)])
-        let api = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let transport = DeploymentOptionsFakeTransport([.response(accepted), .response(unsupported)])
+        let api = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: DeploymentOptionsTokenStore(token: "js.fixture")))
 
         // Empty patch is rejected client-side before sending.
         do {
@@ -200,6 +203,24 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
                 provisioningState: "Creating",
                 editableFields: []
             ),
+            JarvisManagedDeployment(
+                name: "gpt-5.4-failed",
+                model: "gpt-5.4",
+                version: "2026-04-01",
+                sku: "GlobalStandard",
+                capacity: 10,
+                provisioningState: "Failed",
+                editableFields: []
+            ),
+            JarvisManagedDeployment(
+                name: "gpt-5.4-unlisted",
+                model: "gpt-5.4",
+                version: "2026-05-01",
+                sku: "GlobalStandard",
+                capacity: 10,
+                provisioningState: "Succeeded",
+                editableFields: []
+            ),
         ]
         let catalogue = JarvisModelCatalogue(
             source: "arm",
@@ -218,11 +239,27 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
         )
 
         let selectable = JarvisDeploymentOptionsLogic.selectableCompatibleNames(
-            roleOptions: ["gpt-5.4", "gpt-5.5-preview"],
+            roleOptions: ["gpt-5.4", "gpt-5.5-preview", "gpt-5.4-failed", "gpt-5.4-unlisted"],
             deployments: managed,
             usableCatalogue: catalogue
         )
         XCTAssertEqual(selectable, ["gpt-5.4"])
+
+        // Legitimate legacy/non-Foundry role options (e.g. coding agents) with no catalogue overlap stay visible.
+        let legacyNonFoundry = JarvisDeploymentOptionsLogic.selectableCompatibleNames(
+            roleOptions: ["codex-5.4", "copilot-5.4"],
+            deployments: managed,
+            usableCatalogue: catalogue
+        )
+        XCTAssertEqual(legacyNonFoundry, ["codex-5.4", "copilot-5.4"])
+
+        // When options are unavailable (empty deployments), overlapping Foundry role options still intersect /models.
+        let legacyOverlap = JarvisDeploymentOptionsLogic.selectableCompatibleNames(
+            roleOptions: ["gpt-5.4", "gpt-5.5-preview"],
+            deployments: [],
+            usableCatalogue: catalogue
+        )
+        XCTAssertEqual(legacyOverlap, ["gpt-5.4"])
 
         // Refreshing /settings after provisioning succeeds must never auto-switch roles or drop unsaved edits.
         let initial = JarvisSettingsResponse(
@@ -258,4 +295,76 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
             XCTAssertEqual(saveModel.string("roles.chat.model"), "gpt-5.4")
         }
     }
+
+    private func makeClient(
+        transport: DeploymentOptionsFakeTransport,
+        tokenStore: DeploymentOptionsTokenStore = DeploymentOptionsTokenStore(),
+        baseURL: URL = URL(string: "https://api.example.invalid/api")!
+    ) throws -> JarvisClient {
+        try JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: baseURL, retryPolicy: RetryPolicy()),
+            transport: transport,
+            tokenStore: tokenStore,
+            accessTokenProvider: DeploymentOptionsTokenProvider(token: "entra.fixture.token")
+        )
+    }
+
+    private func jsonResponse(status: Int, body: Any) -> HTTPResponse {
+        HTTPResponse(
+            statusCode: status,
+            body: try! JSONSerialization.data(withJSONObject: body, options: [.fragmentsAllowed])
+        )
+    }
+}
+
+private actor DeploymentOptionsFakeTransport: HTTPTransport {
+    enum Stub: Sendable {
+        case response(HTTPResponse)
+        case failure(HTTPTransportFailure)
+    }
+
+    private var stubs: [Stub]
+    private var requests: [HTTPRequest] = []
+
+    init(_ stubs: [Stub]) {
+        self.stubs = stubs
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        requests.append(request)
+        guard !stubs.isEmpty else { return HTTPResponse(statusCode: 200, body: Data("[]".utf8)) }
+        switch stubs.removeFirst() {
+        case .response(let response):
+            return response
+        case .failure(let failure):
+            throw failure
+        }
+    }
+
+    func recordedRequests() -> [HTTPRequest] {
+        requests
+    }
+}
+
+private actor DeploymentOptionsTokenStore: TokenStore {
+    private var token: String?
+
+    init(token: String? = nil) {
+        self.token = token
+    }
+
+    func read() async throws -> String? { token }
+    func write(_ token: String) async throws { self.token = token }
+    func delete() async throws { token = nil }
+}
+
+private actor DeploymentOptionsTokenProvider: AccessTokenProvider {
+    private let token: String
+
+    init(token: String) {
+        self.token = token
+    }
+
+    func currentToken(for request: HTTPRequest) async throws -> String { token }
+    func requestSignIn() async {}
 }

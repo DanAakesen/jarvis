@@ -788,7 +788,7 @@ private struct JarvisDeploymentRequestPanel: View {
 
     private var detailedFieldsBox: some View {
         JarvisSettingsInPlaceBox {
-            JarvisThemeVStack(alignment: .leading, spacing: .none) {
+            VStack(alignment: .leading, spacing: 0) {
                 versionInputRow
                 skuInputRow
                 capacityInputRow
@@ -1170,7 +1170,7 @@ private struct JarvisManagedDeploymentRow: View {
     private var inlineEditor: some View {
         let allowed = deployment.editableFieldSet
         return JarvisSettingsInPlaceBox {
-            JarvisThemeVStack(alignment: .leading, spacing: .none) {
+            VStack(alignment: .leading, spacing: 0) {
                 if allowed.contains(.capacity) {
                     JarvisSettingsRow(title: copy(.deploymentCapacity), trailingFills: true, showsDivider: false) {
                         JarvisSettingsTextEntry(
