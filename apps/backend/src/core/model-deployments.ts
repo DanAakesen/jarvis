@@ -204,8 +204,10 @@ export interface ArmWriteReceipt {
   readonly deployment?: ArmDeploymentRecord;
 }
 
+export type ArmAsyncOperationState = 'Running' | 'Succeeded' | 'Failed' | 'Canceled' | 'Unknown';
+
 export interface ArmAsyncOperationStatus {
-  readonly status: 'Running' | 'Succeeded' | 'Failed' | 'Canceled' | 'Unknown';
+  readonly operationState: ArmAsyncOperationState;
 }
 
 export interface ArmDeploymentUpdateRequest {
@@ -604,15 +606,15 @@ function parseArmModelSkuCapacity(raw: unknown): ArmModelSkuCapacity | null {
 }
 
 function parseAsyncOperationStatus(raw: unknown): ArmAsyncOperationStatus {
-  if (!isObject(raw) || typeof raw.status !== 'string') return { status: 'Unknown' };
+  if (!isObject(raw) || typeof raw.status !== 'string') return { operationState: 'Unknown' };
   const normalized = raw.status.toLowerCase();
-  if (normalized === 'succeeded') return { status: 'Succeeded' };
-  if (normalized === 'failed') return { status: 'Failed' };
-  if (normalized === 'canceled' || normalized === 'cancelled') return { status: 'Canceled' };
+  if (normalized === 'succeeded') return { operationState: 'Succeeded' };
+  if (normalized === 'failed') return { operationState: 'Failed' };
+  if (normalized === 'canceled' || normalized === 'cancelled') return { operationState: 'Canceled' };
   if (['inprogress', 'running', 'accepted', 'creating', 'updating', 'deleting', 'notstarted'].includes(normalized)) {
-    return { status: 'Running' };
+    return { operationState: 'Running' };
   }
-  return { status: 'Unknown' };
+  return { operationState: 'Unknown' };
 }
 
 export function createArmModelDeploymentClient({
@@ -881,7 +883,7 @@ export function createArmModelDeploymentClient({
 
     async getAsyncOperationStatus(asyncUrl, requestSignal) {
       if (!isSafeArmUrl(asyncUrl, subscriptionCogPrefix) && !isSafeArmUrl(asyncUrl, resourceId)) {
-        return { status: 'Unknown' };
+        return { operationState: 'Unknown' };
       }
       try {
         const signal = buildSignal(requestSignal);
@@ -893,11 +895,11 @@ export function createArmModelDeploymentClient({
         });
         if (response.redirected || !response.ok) {
           await response.body?.cancel().catch(() => undefined);
-          return { status: 'Unknown' };
+          return { operationState: 'Unknown' };
         }
         return parseAsyncOperationStatus(await readBoundedJson(response, maxResponseBytes));
       } catch {
-        return { status: 'Unknown' };
+        return { operationState: 'Unknown' };
       }
     },
 
@@ -2212,15 +2214,15 @@ export function createModelDeploymentWorkflow({
       }
       if (asyncUrl && client.getAsyncOperationStatus) {
         const op = await client.getAsyncOperationStatus(asyncUrl, signal);
-        if (op.status === 'Failed' || op.status === 'Canceled') {
+        if (op.operationState === 'Failed' || op.operationState === 'Canceled') {
           catalogue.invalidate?.();
           throw new ModelDeploymentError(
             503,
-            `Azure reported that deployment ${expected.name} ${op.status.toLowerCase()}.`,
+            `Azure reported that deployment ${expected.name} ${op.operationState.toLowerCase()}.`,
             'arm_operation_failed',
           );
         }
-        if (op.status === 'Succeeded' || op.status === 'Unknown') {
+        if (op.operationState === 'Succeeded' || op.operationState === 'Unknown') {
           asyncUrl = undefined;
         }
       }
@@ -2264,15 +2266,15 @@ export function createModelDeploymentWorkflow({
       }
       if (asyncUrl && client.getAsyncOperationStatus) {
         const op = await client.getAsyncOperationStatus(asyncUrl, signal);
-        if (op.status === 'Failed' || op.status === 'Canceled') {
+        if (op.operationState === 'Failed' || op.operationState === 'Canceled') {
           catalogue.invalidate?.();
           throw new ModelDeploymentError(
             503,
-            `Azure reported that deleting deployment ${name} ${op.status.toLowerCase()}.`,
+            `Azure reported that deleting deployment ${name} ${op.operationState.toLowerCase()}.`,
             'arm_operation_failed',
           );
         }
-        if (op.status === 'Succeeded' || op.status === 'Unknown') {
+        if (op.operationState === 'Succeeded' || op.operationState === 'Unknown') {
           asyncUrl = undefined;
         }
       }
