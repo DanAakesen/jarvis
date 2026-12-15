@@ -61,6 +61,30 @@ const OWNER_ID = '00000000-0000-4000-8000-000000000001';
 const CLIENT_ID = '11111111-1111-4111-8111-111111111111';
 const OWNER_ZONE = 'Europe/Copenhagen';
 
+function makeHealthQueryPayload(
+  items: readonly Record<string, unknown>[],
+  options: {
+    readonly status?: 'available' | 'empty' | 'partial';
+    readonly next?: Record<string, unknown> | null;
+    readonly detailMetricsTruncated?: boolean;
+  } = {},
+) {
+  const next = options.next ?? null;
+  const detailMetricsTruncated = options.detailMetricsTruncated === true;
+  const status = options.status ?? (next || detailMetricsTruncated ? 'partial' : items.length > 0 ? 'available' : 'empty');
+  return {
+    status,
+    items: [...items],
+    coverage: {
+      returned: items.length,
+      hasMore: next !== null,
+      next,
+      sourceCompleteness: 'unknown' as const,
+      ...(detailMetricsTruncated ? { detailMetricsTruncated: true } : {}),
+    },
+  };
+}
+
 const fullShowDataCapabilities: readonly WorkspaceControlShowDataCapability[] = [
   { topic: 'steps', periods: ['today', 'week', 'month'] },
   { topic: 'sleep', periods: ['week', 'month', 'last_month'] },
@@ -332,14 +356,7 @@ function createTestHarness(options?: {
         execute: async (args, req) => {
           toolCalls.push({ name: 'health_query', args, request: req });
           if (options?.healthError) throw options.healthError;
-          return options?.healthResult ?? {
-            status: 'available',
-            items: [{ metric_date: '2026-03-29', value: 9420 }],
-            total: 1,
-            limit: 200,
-            offset: 0,
-            coverage: { hasMore: false },
-          };
+          return options?.healthResult ?? makeHealthQueryPayload([{ metric_date: '2026-03-29', value: 9420 }]);
         },
       },
     ],
@@ -456,7 +473,7 @@ function createTestHarness(options?: {
         if (opts.url.startsWith('/vault/tasks')) {
           return {
             statusCode: 200,
-            json: () => options?.tasksResult ?? { tasks: [] },
+            json: () => options?.tasksResult ?? { items: [], truncated: false },
           };
         }
         return {
@@ -2355,17 +2372,10 @@ describe('windows-app-decision-adapter', () => {
       const sleepMonthDataHarness = createTestHarness({
         initialNowMs: Date.parse('2026-04-19T08:00:00.000Z'),
         snapshot: makeRichV2Snapshot({ showData: [{ topic: 'sleep', periods: ['month'] }] }),
-        healthResult: {
-          status: 'available',
-          items: [
-            { metric_date: '2026-04-18', value: 450 },
-            { metric_date: '2026-04-19', value: 480 },
-          ],
-          total: 2,
-          limit: 200,
-          offset: 0,
-          coverage: { hasMore: false },
-        },
+        healthResult: makeHealthQueryPayload([
+          { sleep_date: '2026-04-18', asleep_hours: 7.5 },
+          { sleep_date: '2026-04-19', asleep_hours: 8.0 },
+        ]),
       });
       const sleepDefaultQuery = 'How has my sleep been?';
       const sleepMonthDataRes = await windowsTurn.run(sleepMonthDataHarness.origin, () =>
@@ -3583,14 +3593,8 @@ describe('windows-app-decision-adapter', () => {
         moduleId: 'health',
         description: 'Health query stub',
         inputSchema: { type: 'object', properties: {} },
-        execute: async () => ({
-          status: 'available',
-          items: [{ metric_date: new Date().toISOString().slice(0, 10), value: options.stepsToday ?? 8420 }],
-          total: 1,
-          limit: 200,
-          offset: 0,
-          coverage: { hasMore: false },
-        }),
+        execute: async () =>
+          makeHealthQueryPayload([{ metric_date: new Date().toISOString().slice(0, 10), value: options.stepsToday ?? 8420 }]),
       };
 
       const browserAgent = createBrowserAgent(
@@ -4376,11 +4380,7 @@ describe('windows-app-decision-adapter', () => {
       const data30Harness = createTestHarness({
         snapshot: monthOnlySnap,
         initialNowMs: fixedNowMs,
-        healthResult: {
-          status: 'available',
-          items: [{ sleep_date: '2026-04-18', asleep_hours: 7.5 }],
-          coverage: { hasMore: false },
-        },
+        healthResult: makeHealthQueryPayload([{ sleep_date: '2026-04-18', asleep_hours: 7.5 }]),
       });
       const data30Res = await windowsTurn.run(data30Harness.origin, () =>
         runWindowsAppDecisionTurn(
@@ -4417,11 +4417,7 @@ describe('windows-app-decision-adapter', () => {
       const data7Harness = createTestHarness({
         snapshot: weekOnlySnap,
         initialNowMs: fixedNowMs,
-        healthResult: {
-          status: 'available',
-          items: [{ sleep_date: '2026-04-18', asleep_hours: 7.5 }],
-          coverage: { hasMore: false },
-        },
+        healthResult: makeHealthQueryPayload([{ sleep_date: '2026-04-18', asleep_hours: 7.5 }]),
       });
       const data7Res = await windowsTurn.run(data7Harness.origin, () =>
         runWindowsAppDecisionTurn(
@@ -5059,14 +5055,7 @@ describe('windows-app-decision-adapter', () => {
       const fixedNowMs = Date.parse('2026-04-19T10:00:00.000Z');
       const mixedHarness = createTestHarness({
         initialNowMs: fixedNowMs,
-        healthResult: {
-          status: 'available',
-          items: [{ metric_date: '2026-04-19', value: 7420 }],
-          total: 1,
-          limit: 200,
-          offset: 0,
-          coverage: { hasMore: false },
-        },
+        healthResult: makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 7420 }]),
       });
       const mixedText = 'Show my steps today and tell me how many I walked';
       const mixedRes = await windowsTurn.run(mixedHarness.origin, () =>
@@ -7178,6 +7167,207 @@ describe('windows-app-decision-adapter', () => {
         'browser_open_docs',
       ]);
       expect(prepared.metrics.deduplicatedV1ControlTargets).toBe(3);
+    });
+
+    it('exercises tasks data intent from Decision through real /vault/tasks saved dueDate across time zones without inferring day from dueAt, and refuses health_query detailMetricsTruncated', async () => {
+      // At 2026-03-29T00:30:00.000Z:
+      // - Europe/Copenhagen (CET/CEST boundary, UTC+1 -> 01:30 on 2026-03-29): todayKey is '2026-03-29'.
+      // - America/Los_Angeles (PDT, UTC-7 -> 17:30 on 2026-03-28): todayKey is '2026-03-28'.
+      const boundaryNowMs = Date.parse('2026-03-29T00:30:00.000Z');
+      const syntheticTasksPayload = {
+        items: [
+          {
+            id: 'a'.repeat(64),
+            text: 'Saved Mar 29 with UTC Mar 28 dueAt',
+            done: false,
+            dueDate: '2026-03-29',
+            dueTime: '00:30',
+            dueAt: '2026-03-28T23:30:00.000Z',
+            scope: 'personal',
+            priority: 'normal',
+            path: 'Personal/Tasks.md',
+            line: 1,
+            heading: null,
+            version: '1'.repeat(64),
+          },
+          {
+            id: 'b'.repeat(64),
+            text: 'Saved Mar 28 with UTC Mar 29 dueAt',
+            done: false,
+            dueDate: '2026-03-28',
+            dueTime: '23:30',
+            dueAt: '2026-03-29T00:30:00.000Z',
+            scope: 'work',
+            priority: 'high',
+            path: 'Work/Tasks.md',
+            line: 2,
+            heading: null,
+            version: '2'.repeat(64),
+          },
+          {
+            id: 'c'.repeat(64),
+            text: 'Null dueDate with Mar 29 dueAt only',
+            done: false,
+            dueDate: null,
+            dueTime: null,
+            dueAt: '2026-03-29T10:00:00.000Z',
+            scope: 'personal',
+            priority: 'normal',
+            path: 'Personal/Tasks.md',
+            line: 3,
+            heading: null,
+            version: '3'.repeat(64),
+          },
+          {
+            id: 'd'.repeat(64),
+            text: 'Null dueDate with Mar 28 dueAt only',
+            done: false,
+            dueDate: null,
+            dueTime: null,
+            dueAt: '2026-03-28T20:00:00.000Z',
+            scope: 'work',
+            priority: 'normal',
+            path: 'Work/Tasks.md',
+            line: 4,
+            heading: null,
+            version: '4'.repeat(64),
+          },
+        ],
+        truncated: false,
+      };
+
+      // 1. Europe/Copenhagen (today = 2026-03-29): today matches ONLY saved dueDate='2026-03-29'; overdue matches ONLY saved dueDate='2026-03-28'; null dueDate items are NEVER inferred from dueAt.
+      const cphTodayHarness = createTestHarness({
+        initialNowMs: boundaryNowMs,
+        tasksResult: syntheticTasksPayload,
+      });
+      const cphTodayRes = await windowsTurn.run(cphTodayHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          cphTodayHarness.request,
+          makeBaseDecisionRequest('What tasks are due today?'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.99),
+              win_app_data_topic: choice('tasks', 0.99),
+              win_app_data_mode: choice('data', 0.99),
+              win_app_data_period: choice('today', 0.99),
+            }),
+          new AbortController().signal,
+          { text: 'What tasks are due today?', timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-tasks-cph-today' },
+        ),
+      );
+      expect(cphTodayHarness.injectCalls).toEqual(['GET /vault/tasks?state=open']);
+      expect(cphTodayRes.outcome.kind).toBe('show_data_applied');
+      if (cphTodayRes.outcome.kind === 'show_data_applied') {
+        expect(cphTodayRes.outcome.answer).toContain('1 open Vault task due today (2026-03-29)');
+        expect(cphTodayRes.outcome.answer).toContain('Saved Mar 29 with UTC Mar 28 dueAt');
+        expect(cphTodayRes.outcome.answer).not.toContain('Saved Mar 28 with UTC Mar 29 dueAt');
+        expect(cphTodayRes.outcome.answer).not.toContain('Null dueDate with Mar 29 dueAt only');
+        expect(cphTodayRes.outcome.answer).not.toContain('Null dueDate with Mar 28 dueAt only');
+      }
+      expect(cphTodayHarness.sentCommands).toEqual([
+        { commandId: 'cmd-tasks-cph-today', operation: 'show-data', topic: 'tasks', period: 'today' },
+      ]);
+
+      const cphOverdueHarness = createTestHarness({
+        initialNowMs: boundaryNowMs,
+        tasksResult: syntheticTasksPayload,
+      });
+      const cphOverdueRes = await windowsTurn.run(cphOverdueHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          cphOverdueHarness.request,
+          makeBaseDecisionRequest('What tasks are overdue?'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.99),
+              win_app_data_topic: choice('tasks', 0.99),
+              win_app_data_mode: choice('data', 0.99),
+              win_app_data_filter: choice('overdue', 0.99),
+            }),
+          new AbortController().signal,
+          { text: 'What tasks are overdue?', timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-tasks-cph-overdue' },
+        ),
+      );
+      expect(cphOverdueHarness.injectCalls).toEqual(['GET /vault/tasks?state=open']);
+      expect(cphOverdueRes.outcome.kind).toBe('show_data_applied');
+      if (cphOverdueRes.outcome.kind === 'show_data_applied') {
+        expect(cphOverdueRes.outcome.answer).toContain('1 overdue Vault task:');
+        expect(cphOverdueRes.outcome.answer).toContain('Saved Mar 28 with UTC Mar 29 dueAt');
+        expect(cphOverdueRes.outcome.answer).not.toContain('Null dueDate');
+      }
+      expect(cphOverdueHarness.sentCommands).toEqual([
+        { commandId: 'cmd-tasks-cph-overdue', operation: 'show-data', topic: 'tasks', filter: 'overdue' },
+      ]);
+
+      // 2. America/Los_Angeles at the exact same instant (today = 2026-03-28): today matches ONLY saved dueDate='2026-03-28';
+      //    saved dueDate='2026-03-29' (despite dueAt='2026-03-28T23:30:00Z' being Mar 28 in LA!) and null dueDate items are excluded.
+      const laTodayHarness = createTestHarness({
+        initialNowMs: boundaryNowMs,
+        tasksResult: syntheticTasksPayload,
+      });
+      const laTodayRes = await windowsTurn.run(laTodayHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          laTodayHarness.request,
+          makeBaseDecisionRequest('What tasks are due today?'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.99),
+              win_app_data_topic: choice('tasks', 0.99),
+              win_app_data_mode: choice('data', 0.99),
+              win_app_data_period: choice('today', 0.99),
+            }),
+          new AbortController().signal,
+          { text: 'What tasks are due today?', timeZone: 'America/Los_Angeles', createCommandId: () => 'cmd-tasks-la-today' },
+        ),
+      );
+      expect(laTodayHarness.injectCalls).toEqual(['GET /vault/tasks?state=open']);
+      expect(laTodayRes.outcome.kind).toBe('show_data_applied');
+      if (laTodayRes.outcome.kind === 'show_data_applied') {
+        expect(laTodayRes.outcome.answer).toContain('1 open Vault task due today (2026-03-28)');
+        expect(laTodayRes.outcome.answer).toContain('Saved Mar 28 with UTC Mar 29 dueAt');
+        expect(laTodayRes.outcome.answer).not.toContain('Saved Mar 29 with UTC Mar 28 dueAt');
+        expect(laTodayRes.outcome.answer).not.toContain('Null dueDate with Mar 29 dueAt only');
+        expect(laTodayRes.outcome.answer).not.toContain('Null dueDate with Mar 28 dueAt only');
+      }
+      expect(laTodayHarness.sentCommands).toEqual([
+        { commandId: 'cmd-tasks-la-today', operation: 'show-data', topic: 'tasks', period: 'today' },
+      ]);
+
+      // 3. Real HealthQueryService incomplete detail refusal (status:'partial' + detailMetricsTruncated:true) fails closed through Decision with zero dispatch.
+      const truncatedHealthHarness = createTestHarness({
+        initialNowMs: boundaryNowMs,
+        healthResult: makeHealthQueryPayload([{ metric_date: '2026-03-29', value: 9420 }], {
+          detailMetricsTruncated: true,
+        }),
+      });
+      const truncatedHealthRes = await windowsTurn.run(truncatedHealthHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          truncatedHealthHarness.request,
+          makeBaseDecisionRequest('How many steps did I walk today?'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.99),
+              win_app_data_topic: choice('steps', 0.99),
+              win_app_data_mode: choice('data', 0.99),
+              win_app_data_period: choice('today', 0.99),
+            }),
+          new AbortController().signal,
+          { text: 'How many steps did I walk today?', timeZone: 'Europe/Copenhagen' },
+        ),
+      );
+      expect(truncatedHealthHarness.toolCalls).toHaveLength(1);
+      expect(truncatedHealthHarness.sentCommands).toHaveLength(0);
+      expect(truncatedHealthRes.outcome.kind).toBe('error');
+      if (truncatedHealthRes.outcome.kind === 'error') {
+        expect(truncatedHealthRes.outcome.code).toBe('unavailable');
+        expect(truncatedHealthRes.outcome.reason).toBe('upstream_unavailable');
+        expect(truncatedHealthRes.outcome.fallbackToPi).toBe(false);
+        expect(truncatedHealthRes.outcome.dispatchState).toBe('not_sent');
+      }
     });
   });
 });

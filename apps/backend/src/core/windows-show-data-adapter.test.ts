@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { FastifyRequest } from 'fastify';
+import Fastify, { type FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import {
   isWorkspaceCommand,
@@ -15,15 +15,41 @@ import { runModelToolCall } from './tool-origin.js';
 import { GoogleApiError, type GoogleApiClient } from '../google/api-client.js';
 import { createGoogleModule } from '../google/tools.js';
 import { calendarDiscovery, type CalendarProvider } from '../proactive/sources/calendar-reader.js';
-import { VaultHistoryAuthorizationError, type VaultNoteHistoryReader } from '../vault/index.js';
+import { createGitHubVaultClient } from '../vault/github-client.js';
+import { createVaultModule, VaultHistoryAuthorizationError, type VaultNoteHistoryReader } from '../vault/index.js';
+import type { VaultIndexStore } from '../vault/index-store.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { validateWindowsShowDataCommand } from './windows-app-decision.js';
-import { WindowsV2Refusal, WorkspaceCommandBroker } from './workspace-commands.js';
+import { WindowsV2DispatchError, WindowsV2Refusal, WorkspaceCommandBroker } from './workspace-commands.js';
 import { WindowsShowDataError } from './windows-show-data.js';
 import {
   buildResolverShowDataSnapshot,
   resolveAndDispatchWindowsShowData,
 } from './windows-show-data-adapter.js';
+
+function makeHealthQueryPayload(
+  items: readonly Record<string, unknown>[],
+  options: {
+    readonly status?: 'available' | 'empty' | 'partial';
+    readonly next?: Record<string, unknown> | null;
+    readonly detailMetricsTruncated?: boolean;
+  } = {},
+) {
+  const next = options.next ?? null;
+  const detailMetricsTruncated = options.detailMetricsTruncated === true;
+  const status = options.status ?? (next || detailMetricsTruncated ? 'partial' : items.length > 0 ? 'available' : 'empty');
+  return {
+    status,
+    items: [...items],
+    coverage: {
+      returned: items.length,
+      hasMore: next !== null,
+      next,
+      sourceCompleteness: 'unknown' as const,
+      ...(detailMetricsTruncated ? { detailMetricsTruncated: true } : {}),
+    },
+  };
+}
 
 const OWNER_ID = '12bcfab7-49ba-4cf7-8be7-780a13911f93';
 const WINDOWS_CLIENT_ID = '11111111-1111-4111-8111-111111111111';
@@ -714,14 +740,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     const seenRequests: FastifyRequest[] = [];
     const healthSpy = vi.fn(async (_args: Record<string, unknown>, req: FastifyRequest) => {
       seenRequests.push(req);
-      return {
-        status: 'available',
-        items: [{ metric_date: '2026-04-19', value: 7400 }],
-        total: 1,
-        limit: 200,
-        offset: 0,
-        coverage: { hasMore: false },
-      };
+      return makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 7400 }]);
     });
     const chatHarness = createCrossModuleHarness({
       initialNowMs: Date.parse('2026-04-19T08:00:00.000Z'),
@@ -885,11 +904,9 @@ describe('Windows show-data server-only adapter (#2563)', () => {
 
     // 1b. Generic omitted-period views for defaulted topics (steps default 'today', sleep default 'month')
     //     succeed against restricted snapshots (non-default period only or no periods advertised) with ZERO reads and no period on the wire.
-    const viewHealthSpy = vi.fn(async () => ({
-      status: 'available',
-      items: [{ metric_date: '2026-04-19', value: 7.4 }],
-      coverage: { hasMore: false },
-    }));
+    const viewHealthSpy = vi.fn(async () =>
+      makeHealthQueryPayload([{ sleep_date: '2026-04-19', asleep_hours: 7.4 }]),
+    );
     for (const [label, showData, topic] of [
       ['steps-month-only', [{ topic: 'steps', periods: ['month'] }], 'steps'],
       ['steps-omitted-periods', [{ topic: 'steps' }], 'steps'],
@@ -924,17 +941,12 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     expect(viewHealthSpy).not.toHaveBeenCalled();
 
     // 2. Sleep data default ('month') SUCCEEDS on month-only capability (reads health once and dispatches period: 'month').
-    const sleepMonthSpy = vi.fn(async () => ({
-      status: 'available',
-      items: [
-        { metric_date: '2026-04-18', value: 450 },
-        { metric_date: '2026-04-19', value: 480 },
-      ],
-      total: 2,
-      limit: 200,
-      offset: 0,
-      coverage: { hasMore: false },
-    }));
+    const sleepMonthSpy = vi.fn(async () =>
+      makeHealthQueryPayload([
+        { sleep_date: '2026-04-18', asleep_hours: 7.5 },
+        { sleep_date: '2026-04-19', asleep_hours: 8.0 },
+      ]),
+    );
     const sleepMonthHarness = createCrossModuleHarness({
       initialNowMs: Date.parse('2026-04-19T08:00:00.000Z'),
       snapshot: makeV2Snapshot({ showData: [{ topic: 'sleep', periods: ['month'] }] }),
@@ -963,11 +975,9 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     // 3. Unsupported data defaults (steps default 'today' when only 'month' or no periods advertised;
     //    sleep default 'month' when only 'week' or no periods advertised)
     //    must fail closed BEFORE any data lookup with ZERO silent substitution or dispatch.
-    const healthSpy = vi.fn(async () => ({
-      status: 'available',
-      items: [{ metric_date: '2026-04-19', value: 5000 }],
-      coverage: { hasMore: false },
-    }));
+    const healthSpy = vi.fn(async () =>
+      makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 5000 }]),
+    );
     for (const [showData, req] of [
       [[{ topic: 'steps', periods: ['month'] }], { topic: 'steps', intent: 'data' }],
       [[{ topic: 'steps' }], { topic: 'steps', intent: 'data' }],
@@ -1932,27 +1942,52 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       expect(forgedPathHarness.sent).toHaveLength(0);
     });
 
-    it('refuses incomplete health coverage, truncated calendar events, and mismatched calendar timezone before dispatch', async () => {
+    it('handles health_query multi-page pagination and refuses incomplete health coverage, defensive truncated-empty calendar events, and mismatched calendar timezone before dispatch', async () => {
       const fixedNow = Date.parse('2026-04-19T08:00:00.000Z');
 
-      // 1. Health partial coverage without continuation cursor & detailMetricsTruncated fail closed with zero dispatch.
+      // 0. Real health_query multi-page pagination (status:'partial', hasMore:true, next cursor -> final page hasMore:false, next:null)
+      //    sums across pages and dispatches one command only to the originating client.
+      const seenCursors: Array<unknown> = [];
+      const paginatedHealthSpy = vi.fn(async (args: Record<string, unknown>) => {
+        seenCursors.push(args.cursor ?? null);
+        if (!args.cursor) {
+          return makeHealthQueryPayload(
+            [
+              { metric_date: '2026-04-13', value: 4100 },
+              { metric_date: '2026-04-14', value: 5200 },
+            ],
+            { next: { metric_date: '2026-04-14', row_id: 2 } },
+          );
+        }
+        return makeHealthQueryPayload([{ metric_date: '2026-04-15', value: 3300 }]);
+      });
+      const paginatedHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: [makeTool('health_query', paginatedHealthSpy)],
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const paginatedRes = await windowsTurn.run(paginatedHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          paginatedHarness.request,
+          { topic: 'steps', period: 'week', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-health-paged-1' },
+        ),
+      );
+      expect(paginatedHealthSpy).toHaveBeenCalledTimes(2);
+      expect(seenCursors).toEqual([null, { metric_date: '2026-04-14', row_id: 2 }]);
+      expect(paginatedRes.receipt.applied).toBe(true);
+      expect(paginatedRes.answer).toContain('12,600');
+      expect(paginatedRes.answer).toContain('3 days');
+      expect(paginatedHarness.sent).toHaveLength(1);
+      expect(paginatedHarness.otherSent).toHaveLength(0);
+
+      // 1. Health partial coverage without continuation cursor & detailMetricsTruncated (real HealthQueryService shape) fail closed with zero dispatch.
       for (const payload of [
-        {
-          status: 'partial',
-          items: [{ metric_date: '2026-04-19', value: 4200 }],
-          total: 1,
-          limit: 100,
-          offset: 0,
-          coverage: { hasMore: false },
-        },
-        {
-          status: 'available',
-          items: [{ metric_date: '2026-04-19', value: 4200 }],
-          total: 1,
-          limit: 100,
-          offset: 0,
-          coverage: { hasMore: false, detailMetricsTruncated: true },
-        },
+        makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 4200 }], { status: 'partial', next: null }),
+        makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 4200 }], { detailMetricsTruncated: true }),
       ]) {
         const h = createCrossModuleHarness({
           initialNowMs: fixedNow,
@@ -1969,6 +2004,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
           error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
         );
         expect(h.sent).toHaveLength(0);
+        expect(h.otherSent).toHaveLength(0);
       }
 
       // 2. Calendar free-slot service returning mismatched timeZone fails closed before dispatch.
@@ -1992,16 +2028,21 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       );
       expect(wrongZoneHarness.sent).toHaveLength(0);
 
-      // 3. Calendar list events uses subject (not summary) and refuses mismatched timezone or truncated-empty responses before dispatch.
+      // 3. Calendar list events uses actual eventSummary fields (subject, startLocal/endLocal, allDay) and refuses
+      //    mismatched timezone or (defensive-only) truncated-empty responses before dispatch.
       const listOkHarness = createCrossModuleHarness({
         initialNowMs: fixedNow,
         tools: [makeTool('calendar_list_events', vi.fn(async () => ({
           timeZone: 'Europe/Copenhagen',
           truncated: false,
           events: [{
+            id: 'evt-dentist-1',
             subject: 'Dentist appointment',
-            start: '2026-04-19T10:00:00+02:00',
-            end: '2026-04-19T11:00:00+02:00',
+            start: '2026-04-19T08:00:00.000Z',
+            end: '2026-04-19T09:00:00.000Z',
+            allDay: false,
+            startLocal: '2026-04-19 10:00',
+            endLocal: '2026-04-19 11:00',
           }],
         })))],
         autoAck: (broker, sessionId, commandId) => {
@@ -2018,10 +2059,26 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       );
       expect(listOk.receipt.applied).toBe(true);
       expect(listOk.answer).toContain('Dentist appointment');
+      expect(listOk.answer).toContain('2026-04-19 10:00');
+      expect(listOkHarness.sent).toHaveLength(1);
+      expect(listOkHarness.otherSent).toHaveLength(0);
 
       for (const badEventsPayload of [
+        // Defensive-only guard: real calendar_list_events only sets truncated:true when events.length > maxResults.
         { timeZone: 'Europe/Copenhagen', truncated: true, events: [] },
-        { timeZone: 'UTC', truncated: false, events: [{ subject: 'Dentist appointment', start: '2026-04-19T08:00:00Z' }] },
+        {
+          timeZone: 'UTC',
+          truncated: false,
+          events: [{
+            id: 'evt-dentist-utc',
+            subject: 'Dentist appointment',
+            start: '2026-04-19T08:00:00.000Z',
+            end: '2026-04-19T09:00:00.000Z',
+            allDay: false,
+            startLocal: '2026-04-19 08:00',
+            endLocal: '2026-04-19 09:00',
+          }],
+        },
       ]) {
         const badEventsHarness = createCrossModuleHarness({
           initialNowMs: fixedNow,
@@ -2038,13 +2095,14 @@ describe('Windows show-data server-only adapter (#2563)', () => {
           error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
         );
         expect(badEventsHarness.sent).toHaveLength(0);
+        expect(badEventsHarness.otherSent).toHaveLength(0);
       }
     });
 
-    it('stops before dispatch on pre-aborted or mid-lookup aborted signals and rejects missing owner configuration', async () => {
+    it('stops before dispatch on pre-aborted or mid-lookup aborted signals (even when upstream ignores signal and resolves late) and rejects missing owner configuration', async () => {
       const fixedNow = Date.parse('2026-04-19T08:00:00.000Z');
 
-      // 1. Pre-aborted signal performs zero lookup and zero dispatch.
+      // 1. Pre-aborted signal performs zero lookup and zero dispatch with exact pre-send cancellation contract.
       const preAbortedController = new AbortController();
       preAbortedController.abort();
       const untouchedSpy = vi.fn(async () => ({ status: 'ok' as const, notes: [] }));
@@ -2059,23 +2117,35 @@ describe('Windows show-data server-only adapter (#2563)', () => {
           preAbortedController.signal,
           { timeZone: 'Europe/Copenhagen' },
         ),
-      )).rejects.toBeInstanceOf(ToolFailure);
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsV2DispatchError &&
+        error.dispatchState === 'not_sent' &&
+        error.dispatchReason === 'cancelled_before_send',
+      );
       expect(untouchedSpy).not.toHaveBeenCalled();
       expect(preAbortHarness.sent).toHaveLength(0);
+      expect(preAbortHarness.otherSent).toHaveLength(0);
 
-      // 2. Signal aborted while vaultNoteHistory lookup is in flight refuses with zero dispatch.
+      // 2. Mid-lookup abort where upstream IGNORES AbortSignal and resolves LATE:
+      //    must reject immediately with exact WindowsShowDataError('aborted') and dispatch ZERO commands even after late resolution.
       const midController = new AbortController();
       let markStarted!: () => void;
       const lookupStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+      let resolveLate!: (value: { status: 'ok'; notes: Array<{ path: string; title: string; editedAt: Date }> }) => void;
+      const latePromise = new Promise<{ status: 'ok'; notes: Array<{ path: string; title: string; editedAt: Date }> }>((resolve) => {
+        resolveLate = resolve;
+      });
       const midAbortHarness = createCrossModuleHarness({
         initialNowMs: fixedNow,
         vaultNoteHistory: {
-          editedNotesInRange: vi.fn(async (_req, _s, _e, sig) => {
+          editedNotesInRange: vi.fn(async () => {
             markStarted();
-            return await new Promise((_resolve, reject) => {
-              sig.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-            });
+            // Intentionally ignore AbortSignal and resolve after the caller aborts.
+            return await latePromise;
           }),
+        },
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
         },
       });
       const pendingAbort = windowsTurn.run(midAbortHarness.origin, () =>
@@ -2083,22 +2153,28 @@ describe('Windows show-data server-only adapter (#2563)', () => {
           midAbortHarness.request,
           { topic: 'note', period: 'yesterday', intent: 'view' },
           midController.signal,
-          { timeZone: 'Europe/Copenhagen' },
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-never-sent-after-abort' },
         ),
       );
       await lookupStarted;
       midController.abort();
       await expect(pendingAbort).rejects.toSatisfy((error: unknown) =>
-        (error instanceof WindowsShowDataError && error.code === 'aborted') || error instanceof ToolFailure,
+        error instanceof WindowsShowDataError && error.code === 'aborted',
       );
+      // Now resolve the ignored upstream promise late and flush microtasks: still zero dispatch.
+      resolveLate({
+        status: 'ok',
+        notes: [{ path: 'Personal/Late Note.md', title: 'Late Note', editedAt: new Date('2026-04-18T15:00:00.000Z') }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
       expect(midAbortHarness.sent).toHaveLength(0);
+      expect(midAbortHarness.otherSent).toHaveLength(0);
 
       // 3. Missing owner principal, mismatched principal, and missing server.ownerObjectId fail closed before any data lookup or dispatch.
-      const guardHealthSpy = vi.fn(async () => ({
-        status: 'available',
-        items: [{ metric_date: '2026-04-19', value: 1234 }],
-        coverage: { hasMore: false },
-      }));
+      const guardHealthSpy = vi.fn(async () =>
+        makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 1234 }]),
+      );
       for (const harnessOpts of [
         { principal: null },
         { principal: { objectId: '99999999-9999-4999-8999-999999999999', tenantId: 'other' } },
@@ -2124,11 +2200,9 @@ describe('Windows show-data server-only adapter (#2563)', () => {
 
     it('rejects smoke, agent/wake, tool-call, invalid options.target, post-async principal/origin drift, and unconfirmed receipts (withholding answer)', async () => {
       const fixedNow = Date.parse('2026-04-19T08:00:00.000Z');
-      const healthSpy = vi.fn(async () => ({
-        status: 'available',
-        items: [{ metric_date: '2026-04-19', value: 5100 }],
-        coverage: { hasMore: false },
-      }));
+      const healthSpy = vi.fn(async () =>
+        makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 5100 }]),
+      );
 
       // 1. Smoke headers, smoke route, jarvisPi, and runModelToolCall (isJarvisToolCall) all fail closed before data lookup.
       const baseHarness = createCrossModuleHarness({
@@ -2189,11 +2263,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
             objectId: '99999999-9999-4999-8999-999999999999',
             tenantId: 'other',
           };
-          return {
-            status: 'available',
-            items: [{ metric_date: '2026-04-19', value: 5100 }],
-            coverage: { hasMore: false },
-          };
+          return makeHealthQueryPayload([{ metric_date: '2026-04-19', value: 5100 }]);
         })],
       });
       await expect(windowsTurn.run(driftHarness.origin, () =>
@@ -2239,7 +2309,15 @@ describe('Windows show-data server-only adapter (#2563)', () => {
         return {
           timeZone: 'Europe/Copenhagen',
           truncated: false,
-          events: [{ subject: 'Sprint review', start: '2026-04-15T13:00:00+02:00', end: '2026-04-15T14:00:00+02:00' }],
+          events: [{
+            id: 'evt-sprint-1',
+            subject: 'Sprint review',
+            start: '2026-04-15T11:00:00.000Z',
+            end: '2026-04-15T12:00:00.000Z',
+            allDay: false,
+            startLocal: '2026-04-15 13:00',
+            endLocal: '2026-04-15 14:00',
+          }],
         };
       });
       const calHarness = createCrossModuleHarness({
@@ -2286,6 +2364,422 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       // Confirm validateWindowsShowDataCommand rejects caller-supplied commandId and invalid topic/period pairs.
       expect(validateWindowsShowDataCommand(monthWire).ok).toBe(false);
       expect(validateWindowsShowDataCommand({ operation: 'show-data', topic: 'steps', period: 'last_month' }).ok).toBe(false);
+    });
+  });
+
+  describe('real calendar_list_events -> resolver -> adapter -> broker integration (#2563)', () => {
+    const ownedCalendars = [
+      { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+      { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' },
+      { id: 'work@example.test', accessRole: 'owner' },
+    ];
+
+    function makeRealCalendarListTools(options: {
+      readonly now: () => Date;
+      readonly timeZone?: string;
+      readonly primaryEvents: readonly Record<string, unknown>[];
+      readonly secondaryEvents?: readonly Record<string, unknown>[];
+    }) {
+      const requestedPaths: string[] = [];
+      const googleClient: GoogleApiClient = {
+        calendarProviders: [],
+        async request(_api, path, { signal }) {
+          signal?.throwIfAborted();
+          const [basePath, queryString = ''] = path.split('?');
+          const params = new URLSearchParams(queryString);
+          requestedPaths.push(basePath!);
+          if (basePath === '/users/me/calendarList') {
+            return { items: ownedCalendars };
+          }
+          if (basePath === '/calendars/primary/events') {
+            const pageSize = Math.min(100, Number(params.get('maxResults') ?? '100'));
+            const startIndex = Number(params.get('pageToken') ?? '0');
+            const items = options.primaryEvents.slice(startIndex, startIndex + pageSize);
+            const nextIndex = startIndex + items.length;
+            return nextIndex < options.primaryEvents.length
+              ? { items, nextPageToken: String(nextIndex) }
+              : { items };
+          }
+          if (basePath === '/calendars/fixture%40group.calendar.google.com/events') {
+            const secondary = options.secondaryEvents ?? [];
+            const pageSize = Math.min(100, Number(params.get('maxResults') ?? '100'));
+            const startIndex = Number(params.get('pageToken') ?? '0');
+            const items = secondary.slice(startIndex, startIndex + pageSize);
+            const nextIndex = startIndex + items.length;
+            return nextIndex < secondary.length
+              ? { items, nextPageToken: String(nextIndex) }
+              : { items };
+          }
+          throw new GoogleApiError('not-found', 404);
+        },
+      };
+      const googleModule = createGoogleModule(googleClient, {
+        timeZone: options.timeZone ?? 'Europe/Copenhagen',
+        now: options.now,
+      });
+      return {
+        tools: googleModule.tools,
+        requestedPaths,
+      };
+    }
+
+    it('runs actual createGoogleModule calendar_list_events through resolver and broker for normal and >100 truncated lists, sending one command only to the originating client', async () => {
+      const fixedNow = Date.parse('2026-04-19T08:00:00.000Z');
+
+      // 1. Complete normal list through real createGoogleModule (real eventSummary fields & timeZone), separate from strict free slots.
+      const normalSetup = makeRealCalendarListTools({
+        now: () => new Date(fixedNow),
+        primaryEvents: [
+          {
+            id: 'evt-real-1',
+            summary: 'Morning briefing',
+            start: { dateTime: '2026-04-19T09:00:00+02:00' },
+            end: { dateTime: '2026-04-19T09:30:00+02:00' },
+          },
+        ],
+        secondaryEvents: [
+          {
+            id: 'evt-real-2',
+            summary: 'Family lunch',
+            start: { dateTime: '2026-04-19T12:30:00+02:00' },
+            end: { dateTime: '2026-04-19T14:00:00+02:00' },
+          },
+        ],
+      });
+      const normalHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: normalSetup.tools,
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const normalRes = await windowsTurn.run(normalHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          normalHarness.request,
+          { topic: 'calendar', period: 'today', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-cal-list-normal' },
+        ),
+      );
+      expect(normalRes.receipt.applied).toBe(true);
+      expect(normalRes.answer).toContain('2 personal calendar events for today (2026-04-19):');
+      expect(normalRes.answer).toContain('19 April 2026 at 09:00 Morning briefing');
+      expect(normalRes.answer).toContain('19 April 2026 at 12:30 Family lunch');
+      expect(normalRes.answer).toContain('Work calendar is not included.');
+      expect(normalRes.answer).not.toContain('list truncated');
+      expect(normalHarness.sent).toHaveLength(1);
+      expect(normalHarness.otherSent).toHaveLength(0);
+      expect((normalHarness.sent[0]!.data as { command: Record<string, unknown> }).command).toEqual({
+        commandId: 'cmd-cal-list-normal',
+        operation: 'show-data',
+        topic: 'calendar',
+        period: 'today',
+      });
+
+      // 2. Complete >100 events list through real createGoogleModule -> capped at 100 with truncated:true ->
+      //    resolver formats 'At least 100' + '(list truncated)' and dispatches one command only to originating client.
+      const manyEvents = Array.from({ length: 105 }, (_unused, index) => {
+        const startHour = 6 + Math.floor(index / 10);
+        const startMin = (index % 10) * 5;
+        const hh = String(startHour).padStart(2, '0');
+        const mm = String(startMin).padStart(2, '0');
+        const endMm = String(startMin + 4).padStart(2, '0');
+        return {
+          id: `evt-bulk-${index + 1}`,
+          summary: `Synthetic Slot ${index + 1}`,
+          start: { dateTime: `2026-04-19T${hh}:${mm}:00+02:00` },
+          end: { dateTime: `2026-04-19T${hh}:${endMm}:00+02:00` },
+        };
+      });
+      const cappedSetup = makeRealCalendarListTools({
+        now: () => new Date(fixedNow),
+        primaryEvents: manyEvents,
+      });
+      const cappedHarness = createCrossModuleHarness({
+        initialNowMs: fixedNow,
+        tools: cappedSetup.tools,
+        autoAck: (broker, sessionId, commandId) => {
+          broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+        },
+      });
+      const cappedRes = await windowsTurn.run(cappedHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          cappedHarness.request,
+          { topic: 'calendar', period: 'today', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-cal-list-capped' },
+        ),
+      );
+      expect(cappedRes.receipt.applied).toBe(true);
+      expect(cappedRes.answer).toContain('At least 100 personal calendar events for today (2026-04-19):');
+      expect(cappedRes.answer).toContain('(list truncated)');
+      expect(cappedRes.answer).toContain('19 April 2026 at 06:00 Synthetic Slot 1');
+      expect(cappedRes.answer).toContain('Work calendar is not included.');
+      expect(cappedHarness.sent).toHaveLength(1);
+      expect(cappedHarness.otherSent).toHaveLength(0);
+      expect((cappedHarness.sent[0]!.data as { command: Record<string, unknown> }).command).toEqual({
+        commandId: 'cmd-cal-list-capped',
+        operation: 'show-data',
+        topic: 'calendar',
+        period: 'today',
+      });
+    });
+  });
+
+  describe('real registered vaultNoteHistory -> resolver -> adapter -> broker integration (#2563)', () => {
+    const fixedNow = Date.parse('2026-04-19T08:00:00.000Z');
+    const shaEdited = 'a'.repeat(40);
+    const shaParent = 'b'.repeat(40);
+    const blobReal = '1'.repeat(40);
+    const blobStale = '2'.repeat(40);
+
+    async function withRegisteredVaultHistory(
+      options: {
+        readonly onCommitsPage: (page: number, signal?: AbortSignal) => Promise<Response>;
+        readonly onCommitDetail?: (sha: string) => Response;
+      },
+      run: (vaultNoteHistory: VaultNoteHistoryReader, commitCalls: number[]) => Promise<void>,
+    ): Promise<void> {
+      const commitCalls: number[] = [];
+      const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/git/trees/')) {
+          return new Response(JSON.stringify({
+            truncated: false,
+            tree: [
+              { path: 'Work/Real Edited Note.md', sha: blobReal, type: 'blob', mode: '100644', size: 64 },
+              { path: 'Work/Stale Sync Note.md', sha: blobStale, type: 'blob', mode: '100644', size: 64 },
+            ],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.includes('/commits?')) {
+          const parsedUrl = new URL(url);
+          const page = Number(parsedUrl.searchParams.get('page') ?? '1');
+          commitCalls.push(page);
+          return await options.onCommitsPage(page, init?.signal ?? undefined);
+        }
+        const detailMatch = /\/commits\/([0-9a-f]{40})$/u.exec(url);
+        if (detailMatch && options.onCommitDetail) {
+          return options.onCommitDetail(detailMatch[1]!);
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const client = createGitHubVaultClient({
+        tokenIssuer: { issueForContentsWrite: async () => 'synthetic-vault-token' },
+        fetcher,
+      });
+      // Conflicting sync timestamps: Stale Sync Note has yesterday's sync updatedAt while Real Edited Note has today's sync updatedAt.
+      const indexStore = {
+        files: async () => [
+          { path: 'Work/Real Edited Note.md', blobSha: blobReal, titleMissing: false, embeddingMissing: false },
+          { path: 'Work/Stale Sync Note.md', blobSha: blobStale, titleMissing: false, embeddingMissing: false },
+        ],
+        deleteFiles: async () => undefined,
+        graphFiles: async () => [
+          { path: 'Work/Real Edited Note.md', title: 'Real Edited Note', folder: 'Work', directory: 'Work', updatedAt: new Date('2026-04-19T07:30:00.000Z') },
+          { path: 'Work/Stale Sync Note.md', title: 'Stale Sync Note', folder: 'Work', directory: 'Work', updatedAt: new Date('2026-04-18T11:00:00.000Z') },
+        ],
+      } as unknown as VaultIndexStore;
+
+      const app = Fastify();
+      app.decorate('ownerObjectId', OWNER_ID);
+      const mod = createVaultModule({
+        client,
+        indexStore,
+        memoryStore: { getSourceMessage: async () => null },
+      });
+      await mod.synchronize(new AbortController().signal);
+      await mod.registerRoutes(app, {});
+      try {
+        expect(app.vaultNoteHistory).toBeDefined();
+        await run(app.vaultNoteHistory!, commitCalls);
+      } finally {
+        await app.close();
+      }
+    }
+
+    it('uses real registered vaultNoteHistory with conflicting sync timestamps, real owner/non-owner principals, incomplete history, and abort during pagination with zero /notes fallback', async () => {
+      const decoyNotesInject = () => ({
+        statusCode: 200,
+        body: { notes: [{ path: 'Work/Stale Sync Note.md', title: 'Stale Sync Note' }] },
+      });
+
+      // 1. Conflicting sync timestamps + real owner principal -> selects Git-edited note, dispatches once to originating client, zero /notes fallback.
+      await withRegisteredVaultHistory(
+        {
+          onCommitsPage: async () => new Response(JSON.stringify([
+            {
+              sha: shaEdited,
+              commit: { committer: { date: '2026-04-18T14:20:00Z' }, message: 'Update synthetic note' },
+              parents: [{ sha: shaParent }],
+            },
+          ]), { status: 200, headers: { 'content-type': 'application/json' } }),
+          onCommitDetail: (sha) => new Response(JSON.stringify({
+            sha,
+            commit: { committer: { date: '2026-04-18T14:20:00Z' }, message: 'Update synthetic note' },
+            parents: [{ sha: shaParent }],
+            files: [{ filename: 'Work/Real Edited Note.md', status: 'modified', changes: 3 }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } }),
+        },
+        async (vaultNoteHistory, commitCalls) => {
+          const okHarness = createCrossModuleHarness({
+            initialNowMs: fixedNow,
+            vaultNoteHistory,
+            inject: decoyNotesInject,
+            autoAck: (broker, sessionId, commandId) => {
+              broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+            },
+          });
+          const res = await windowsTurn.run(okHarness.origin, () =>
+            resolveAndDispatchWindowsShowData(
+              okHarness.request,
+              { topic: 'note', period: 'yesterday', intent: 'view' },
+              new AbortController().signal,
+              { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-real-history-1' },
+            ),
+          );
+          expect(commitCalls).toEqual([1]);
+          expect(res.receipt.applied).toBe(true);
+          expect(res.answer).toContain('Real Edited Note');
+          expect(res.answer).toContain('Git commit timestamps');
+          expect(okHarness.sent).toHaveLength(1);
+          expect(okHarness.otherSent).toHaveLength(0);
+          expect((okHarness.sent[0]!.data as { command: Record<string, unknown> }).command).toEqual({
+            commandId: 'cmd-real-history-1',
+            operation: 'show-data',
+            topic: 'note',
+            notePath: 'Work/Real Edited Note.md',
+          });
+          expect(okHarness.injectSpy).not.toHaveBeenCalled();
+
+          // 2. Real principal authorization: non-owner/agent identity is rejected by both adapter and real registered vaultNoteHistory.
+          const agentHarness = createCrossModuleHarness({
+            initialNowMs: fixedNow,
+            vaultNoteHistory,
+            agentPrincipal: { kind: 'jarvis-agent' },
+            inject: decoyNotesInject,
+          });
+          await expect(windowsTurn.run(agentHarness.origin, () =>
+            resolveAndDispatchWindowsShowData(
+              agentHarness.request,
+              { topic: 'note', period: 'yesterday', intent: 'view' },
+              new AbortController().signal,
+              { timeZone: 'Europe/Copenhagen' },
+            ),
+          )).rejects.toBeInstanceOf(ToolRefusal);
+          await expect(
+            vaultNoteHistory.editedNotesInRange(
+              agentHarness.request,
+              new Date('2026-04-17T22:00:00.000Z'),
+              new Date('2026-04-18T22:00:00.000Z'),
+              new AbortController().signal,
+            ),
+          ).rejects.toBeInstanceOf(VaultHistoryAuthorizationError);
+          expect(agentHarness.sent).toHaveLength(0);
+          expect(agentHarness.otherSent).toHaveLength(0);
+          expect(agentHarness.injectSpy).not.toHaveBeenCalled();
+        },
+      );
+
+      // 3. Incomplete history from real Git pagination limit (5 pages with rel="next") -> upstream_unavailable, zero dispatch, zero /notes fallback.
+      await withRegisteredVaultHistory(
+        {
+          onCommitsPage: async (page) => {
+            const pageSha = page.toString(16).padStart(40, '0');
+            const nextParent = (page + 1).toString(16).padStart(40, '0');
+            return new Response(JSON.stringify([
+              {
+                sha: pageSha,
+                commit: { committer: { date: `2026-04-18T1${6 - page}:00:00Z` }, message: `Synthetic edit ${page}` },
+                parents: [{ sha: nextParent }],
+              },
+            ]), {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                link: `<https://api.github.com/repos/owner/vault/commits?page=${page + 1}>; rel="next"`,
+              },
+            });
+          },
+        },
+        async (vaultNoteHistory, commitCalls) => {
+          const incompleteHarness = createCrossModuleHarness({
+            initialNowMs: fixedNow,
+            vaultNoteHistory,
+            inject: decoyNotesInject,
+          });
+          await expect(windowsTurn.run(incompleteHarness.origin, () =>
+            resolveAndDispatchWindowsShowData(
+              incompleteHarness.request,
+              { topic: 'note', period: 'yesterday', intent: 'view' },
+              new AbortController().signal,
+              { timeZone: 'Europe/Copenhagen' },
+            ),
+          )).rejects.toSatisfy((error: unknown) =>
+            error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
+          );
+          expect(commitCalls).toEqual([1, 2, 3, 4, 5]);
+          expect(incompleteHarness.sent).toHaveLength(0);
+          expect(incompleteHarness.otherSent).toHaveLength(0);
+          expect(incompleteHarness.injectSpy).not.toHaveBeenCalled();
+        },
+      );
+
+      // 4. Abort during real Git commit pagination (page 1 returns rel="next"; abort fires while page 2 is in flight) ->
+      //    exact WindowsShowDataError('aborted'), zero dispatch, zero /notes fallback.
+      const abortController = new AbortController();
+      let markPage2Started!: () => void;
+      const page2Started = new Promise<void>((resolve) => { markPage2Started = resolve; });
+      await withRegisteredVaultHistory(
+        {
+          onCommitsPage: async (page, signal) => {
+            if (page === 1) {
+              return new Response(JSON.stringify([
+                {
+                  sha: shaEdited,
+                  commit: { committer: { date: '2026-04-18T14:20:00Z' }, message: 'Synthetic page 1' },
+                  parents: [{ sha: shaParent }],
+                },
+              ]), {
+                status: 200,
+                headers: {
+                  'content-type': 'application/json',
+                  link: '<https://api.github.com/repos/owner/vault/commits?page=2>; rel="next"',
+                },
+              });
+            }
+            markPage2Started();
+            return await new Promise<Response>((_resolve, reject) => {
+              signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+            });
+          },
+        },
+        async (vaultNoteHistory, commitCalls) => {
+          const abortHarness = createCrossModuleHarness({
+            initialNowMs: fixedNow,
+            vaultNoteHistory,
+            inject: decoyNotesInject,
+          });
+          const pending = windowsTurn.run(abortHarness.origin, () =>
+            resolveAndDispatchWindowsShowData(
+              abortHarness.request,
+              { topic: 'note', period: 'yesterday', intent: 'view' },
+              abortController.signal,
+              { timeZone: 'Europe/Copenhagen' },
+            ),
+          );
+          await page2Started;
+          abortController.abort();
+          await expect(pending).rejects.toSatisfy((error: unknown) =>
+            error instanceof WindowsShowDataError && error.code === 'aborted',
+          );
+          expect(commitCalls).toEqual([1, 2]);
+          expect(abortHarness.sent).toHaveLength(0);
+          expect(abortHarness.otherSent).toHaveLength(0);
+          expect(abortHarness.injectSpy).not.toHaveBeenCalled();
+        },
+      );
     });
   });
 });
