@@ -843,13 +843,27 @@ function windowsV2ControlReply(
   }
 }
 
-function windowsV2ErrorResult(error: WindowsAppDecisionExecutionError): ReflexActionResult {
+function windowsV2ErrorOutcomeAndStatus(error: WindowsAppDecisionExecutionError): {
+  readonly terminalStatus: WindowsCommandTerminalStatus;
+  readonly outcome: ToolCallOutcome;
+  readonly status: 'refused' | 'unverified' | 'failed';
+} {
   const terminalStatus = mapWindowsV2ErrorTerminalStatus(error);
+  if (terminalStatus === 'unverified') {
+    return { terminalStatus, outcome: 'error', status: 'unverified' };
+  }
   const outcome: ToolCallOutcome = error.code === 'failed' || error.code === 'unavailable' ? 'error' : 'refused';
+  return { terminalStatus, outcome, status: outcome === 'refused' ? 'refused' : 'failed' };
+}
+
+function windowsV2ErrorResult(error: WindowsAppDecisionExecutionError): ReflexActionResult {
+  const { terminalStatus, outcome, status } = windowsV2ErrorOutcomeAndStatus(error);
   return {
     tool: error.dispatched ? 'workspace_command' : 'windows_command',
-    arguments: { redacted: true, status: terminalStatus, reason: error.reason },
-    result: { redacted: true, status: terminalStatus, reason: error.reason, dispatched: error.dispatched },
+    arguments: { redacted: true, status, reason: error.reason },
+    result: outcome === 'refused'
+      ? { redacted: true, status: 'refused', reason: error.reason, refused: error.message, dispatched: error.dispatched }
+      : { redacted: true, status, reason: error.reason, dispatched: error.dispatched },
     outcome,
     terminalStatus,
     reply: error.message,
@@ -939,12 +953,11 @@ async function executeWindowsV2ReflexAction(
   }
   if (outcome.kind === 'error') {
     if (outcome.dispatched) {
-      const terminalStatus = mapWindowsV2ErrorTerminalStatus(outcome);
-      const toolOutcome: ToolCallOutcome = outcome.code === 'failed' || outcome.code === 'unavailable' ? 'error' : 'refused';
+      const { outcome: toolOutcome, status } = windowsV2ErrorOutcomeAndStatus(outcome);
       await recordWindowsV2Audit(
         request, messageId, source, activityId, activityMessage,
         { redacted: true, operation: 'windows_v2', reason: outcome.reason },
-        { redacted: true, status: terminalStatus, reason: outcome.reason, dispatchState: outcome.dispatchState },
+        { redacted: true, status, reason: outcome.reason, dispatchState: outcome.dispatchState },
         toolOutcome,
       );
       if (toolOutcome === 'error') request.server.systemHealthDiagnostics.record('failed');

@@ -17,7 +17,8 @@ import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
-import type { ToolCallStore } from './tool-calls.js';
+import { confirmToolCall, type ToolCallStore } from './tool-calls.js';
+import { classifyResultStatus } from '../pi/action-outcome.js';
 import {
   DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
   WindowsAppDecisionTurnLedger,
@@ -39,7 +40,9 @@ import {
 import {
   createJevReflexClassifier,
   createWorkspaceReflexTargets,
+  runReflexTurn,
   startWindowsVoiceFastPath,
+  windowsFastPathOutcome,
   type ReflexTarget,
 } from './reflex.js';
 import { runModelToolCall } from './tool-origin.js';
@@ -4149,6 +4152,173 @@ describe('windows-app-decision-adapter', () => {
       }
       expect(staleHarness.toolCalls).toHaveLength(0);
       expect(staleHarness.sentCommands).toHaveLength(0);
+    });
+
+    it('uses canonical refused/failed status with specific terminalStatus and reasons on v2 no-exec outcomes (2c283a520 alignment)', async () => {
+      const makeSnapshot = (revision: string, periods: readonly ('today' | 'week' | 'month')[]): WorkspaceSnapshot => ({
+        windows: [],
+        contextPanelOpen: false,
+        device: { kind: 'desktop' },
+        controlContext: {
+          version: 2,
+          revision,
+          surface: 'home',
+          targets: [
+            { ref: 'dark_mode', label: 'Dark mode', actions: ['enable', 'disable'], checked: false },
+          ],
+          recent: [],
+          showData: [{ topic: 'sleep', periods: [...periods] }],
+        },
+      });
+
+      const cases: Array<{
+        readonly label: string;
+        readonly text: string;
+        readonly initialPeriods: readonly ('today' | 'week' | 'month')[];
+        readonly shiftPeriods?: readonly ('today' | 'week' | 'month')[];
+        readonly declineAck?: boolean;
+        readonly decision: (req: ReflexDecisionRequestShape) => Record<string, unknown>;
+        readonly expectedTool: 'windows_command' | 'workspace_command';
+        readonly expectedOutcome: 'refused' | 'error';
+        readonly expectedStatus: 'refused' | 'failed';
+        readonly expectedTerminalStatus: 'ambiguous' | 'unsupported' | 'stale' | 'refused';
+        readonly expectedDispatched: boolean;
+      }> = [
+        {
+          label: 'ambiguous low-confidence control',
+          text: 'Turn on Dark mode',
+          initialPeriods: ['month'],
+          decision: (req) => makeNativeDecisionResponse(req, {
+            whole_request: noul(0.98),
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('enable', 0.55),
+            win_app_control_target: choice('t_0', 0.98),
+          }),
+          expectedTool: 'windows_command',
+          expectedOutcome: 'refused',
+          expectedStatus: 'refused',
+          expectedTerminalStatus: 'ambiguous',
+          expectedDispatched: false,
+        },
+        {
+          label: 'unsupported show-data period',
+          text: 'Show my sleep this week',
+          initialPeriods: ['month'],
+          decision: (req) => makeNativeDecisionResponse(req, {
+            whole_request: noul(0.98),
+            win_app_route: choice('show_data', 0.99),
+            win_app_data_topic: choice('sleep', 0.99),
+            win_app_data_mode: choice('view', 0.99),
+            win_app_data_period: choice('week', 0.99),
+          }),
+          expectedTool: 'windows_command',
+          expectedOutcome: 'refused',
+          expectedStatus: 'refused',
+          expectedTerminalStatus: 'unsupported',
+          expectedDispatched: false,
+        },
+        {
+          label: 'stale snapshot drift',
+          text: 'Show my sleep',
+          initialPeriods: ['month'],
+          shiftPeriods: ['week'],
+          decision: (req) => makeNativeDecisionResponse(req, {
+            whole_request: noul(0.98),
+            win_app_route: choice('show_data', 0.99),
+            win_app_data_topic: choice('sleep', 0.99),
+            win_app_data_mode: choice('view', 0.99),
+            win_app_data_period: choice('none', 0.99),
+          }),
+          expectedTool: 'windows_command',
+          expectedOutcome: 'refused',
+          expectedStatus: 'refused',
+          expectedTerminalStatus: 'stale',
+          expectedDispatched: false,
+        },
+        {
+          label: 'refused client decline after dispatch',
+          text: 'Turn on Dark mode',
+          initialPeriods: ['month'],
+          declineAck: true,
+          decision: (req) => makeNativeDecisionResponse(req, {
+            whole_request: noul(0.98),
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('enable', 0.98),
+            win_app_control_target: choice('t_0', 0.98),
+          }),
+          expectedTool: 'workspace_command',
+          expectedOutcome: 'refused',
+          expectedStatus: 'refused',
+          expectedTerminalStatus: 'refused',
+          expectedDispatched: true,
+        },
+      ];
+
+      for (const [index, entry] of cases.entries()) {
+        const harness = createTestHarness({ snapshot: makeSnapshot(`rev-can-${index}`, entry.initialPeriods) });
+        if (entry.declineAck) harness.setAutoAck('decline');
+        const request = Object.assign(Object.create(harness.request), {
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          routeOptions: { url: '/chat' },
+          server: Object.assign(Object.create(harness.request.server), {
+            jarvisActivityHub: { publish: vi.fn() },
+            systemHealthDiagnostics: { record: vi.fn() },
+          }),
+        }) as FastifyRequest;
+        const classifier = createJevReflexClassifier(
+          async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+          async (_url, init) => {
+            const req = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            if (entry.shiftPeriods) {
+              harness.broker.updateSnapshot(
+                OWNER_ID,
+                harness.sessionId,
+                makeSnapshot(`rev-can-${index}-shifted`, entry.shiftPeriods),
+                CLIENT_ID,
+              );
+            }
+            return new Response(JSON.stringify(entry.decision(req)), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          },
+        );
+        const action = await windowsTurn.run(harness.origin, () =>
+          runReflexTurn(
+            request,
+            classifier,
+            entry.text,
+            `9901${index}`,
+            new AbortController().signal,
+            { source: 'chat', budgetMs: 2_000 },
+          ),
+        );
+        expect(action, entry.label).not.toBeNull();
+        expect(action, entry.label).toMatchObject({
+          tool: entry.expectedTool,
+          outcome: entry.expectedOutcome,
+          terminalStatus: entry.expectedTerminalStatus,
+          arguments: expect.objectContaining({ redacted: true, status: entry.expectedStatus, reason: expect.any(String) }),
+          result: expect.objectContaining({
+            redacted: true,
+            status: entry.expectedStatus,
+            reason: expect.any(String),
+            refused: action?.reply,
+            dispatched: entry.expectedDispatched,
+          }),
+          reply: expect.any(String),
+        });
+        const result = action!.result as { status: string; reason: string; refused?: string };
+        expect(classifyResultStatus(result.status), entry.label).toBe('not_done');
+        expect(confirmToolCall(entry.expectedTool, action!.outcome, action!.result), entry.label).toBe(`Not done. ${action!.reply}`);
+        expect(confirmToolCall(entry.expectedTool, 'ok', action!.result), entry.label).toBe(`Not done. ${result.reason}`);
+        expect(windowsFastPathOutcome(action), entry.label).toEqual({
+          reply: action!.reply,
+          terminalStatus: entry.expectedTerminalStatus,
+          answerNote: expect.stringMatching(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u),
+        });
+        expect(harness.sentCommands, entry.label).toHaveLength(entry.expectedDispatched ? 1 : 0);
+      }
     });
   });
 });
