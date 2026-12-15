@@ -254,6 +254,7 @@ function createTestHarness(options?: {
   readonly initialNowMs?: number;
   readonly healthResult?: unknown;
   readonly healthError?: Error;
+  readonly gymSessionsResult?: unknown;
   readonly freeSlotsResult?: unknown;
   readonly freeSlotsError?: Error;
   readonly onFreeSlotsCall?: () => Promise<void> | void;
@@ -345,22 +346,36 @@ function createTestHarness(options?: {
       {
         execute: async (args, req) => {
           toolCalls.push({ name: 'gym_sessions', args, request: req });
-          return {
+          return options?.gymSessionsResult ?? {
             items: [
               {
-                gymDay: '2026-03-26',
+                id: '11111111-1111-4111-8111-111111111201',
+                sessionType: 'chest_triceps_core',
+                muscleGroups: ['Chest', 'Triceps', 'Core'],
+                title: null,
                 startedAt: '2026-03-26T10:00:00.000Z',
                 durationMinutes: 55,
-                muscleGroups: ['chest'],
+                note: null,
+                deletedAt: null,
+                updatedAt: '2026-03-26T11:00:00.000Z',
+                revision: 1,
+                vault: 'synced',
               },
               {
-                gymDay: '2026-03-22',
+                id: '11111111-1111-4111-8111-111111111202',
+                sessionType: 'chest_triceps_core',
+                muscleGroups: ['Chest', 'Triceps', 'Core'],
+                title: null,
                 startedAt: '2026-03-22T10:00:00.000Z',
                 durationMinutes: 50,
-                muscleGroups: ['chest'],
+                note: null,
+                deletedAt: null,
+                updatedAt: '2026-03-22T11:00:00.000Z',
+                revision: 1,
+                vault: 'synced',
               },
             ],
-            hasMore: false,
+            limited: false,
           };
         },
       },
@@ -1222,10 +1237,13 @@ describe('windows-app-decision-adapter', () => {
       expect(trainingDataRes.outcome.kind).toBe('show_data_applied');
       if (trainingDataRes.outcome.kind === 'show_data_applied') {
         expect(trainingDataRes.outcome.intent).toBe('data');
-        expect(trainingDataRes.outcome.answer.toLowerCase()).toContain('chest');
+        expect(trainingDataRes.outcome.answer).toContain('2 Chest manual training sessions');
+        expect(trainingDataRes.outcome.answer).toContain('2026-03-22, 2026-03-26');
+        expect(trainingDataRes.outcome.answer).toContain('total 105 min');
       }
       expect(trainingDataHarness.toolCalls).toHaveLength(1);
       expect(trainingDataHarness.toolCalls[0]?.name).toBe('gym_sessions');
+      expect(trainingDataHarness.sentCommands).toHaveLength(1);
       expect(trainingDataHarness.sentCommands).toEqual([
         {
           commandId: 'cmd-training-data-1',
@@ -1235,6 +1253,49 @@ describe('windows-app-decision-adapter', () => {
           muscle: 'Chest',
         },
       ]);
+
+      // 2b) Malformed upstream gym_sessions entry (legacy gymDay without ISO startedAt) fails closed with zero dispatch
+      const malformedTrainingHarness = createTestHarness({
+        gymSessionsResult: {
+          items: [{
+            id: '11111111-1111-4111-8111-111111111299',
+            gymDay: '2026-03-26',
+            muscleGroups: ['Chest'],
+            durationMinutes: 55,
+            deletedAt: null,
+          }],
+          limited: false,
+        },
+      });
+      const malformedTrainingRes = await windowsTurn.run(malformedTrainingHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          malformedTrainingHarness.request,
+          makeBaseDecisionRequest(trainingQueryText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.97),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('training', 0.98),
+              win_app_data_mode: choice('data', 0.97),
+              win_app_data_period: choice('month', 0.97),
+              win_app_training_muscle: choice('Chest', 0.97),
+            }),
+          new AbortController().signal,
+          { text: trainingQueryText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-training-malformed-1' },
+        ),
+      );
+      expect(malformedTrainingRes.outcome).toMatchObject({
+        kind: 'error',
+        code: 'unavailable',
+        reason: 'upstream_unavailable',
+        dispatchState: 'not_sent',
+        fallbackToPi: false,
+      });
+      if (malformedTrainingRes.outcome.kind === 'error') {
+        expect(malformedTrainingRes.outcome.message).toMatch(/startedAt/i);
+      }
+      expect(malformedTrainingHarness.toolCalls).toHaveLength(1);
+      expect(malformedTrainingHarness.sentCommands).toHaveLength(0);
 
       // 3) Training with muscle: true in pure view mode -> skips gym_sessions read and still dispatches valid show-data command
       const trainingViewHarness = createTestHarness();

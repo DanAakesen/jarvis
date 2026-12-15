@@ -1157,11 +1157,19 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     //    training muscle:true + { topic: 'note' } (with special-character noteTitle) pass final shared wire validation.
     const trainingSpy = vi.fn(async () => ({
       items: [{
-        gymDay: '2026-04-18',
+        id: '11111111-1111-4111-8111-111111111101',
+        sessionType: 'chest_triceps_core',
+        muscleGroups: ['Chest', 'Triceps', 'Core'],
+        title: null,
         startedAt: '2026-04-18T10:00:00.000Z',
-        title: 'Upper Body',
-        muscleGroups: ['Chest'],
+        durationMinutes: 55,
+        note: null,
+        deletedAt: null,
+        updatedAt: '2026-04-18T11:00:00.000Z',
+        revision: 1,
+        vault: 'synced',
       }],
+      limited: false,
     }));
     const trainingHarness = createCrossModuleHarness({
       snapshot: liveSnapshot,
@@ -1178,7 +1186,12 @@ describe('Windows show-data server-only adapter (#2563)', () => {
         { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-train-muscle' },
       ),
     );
+    expect(trainingSpy).toHaveBeenCalledTimes(1);
+    expect(trainingHarness.sent).toHaveLength(1);
     expect(trainingResult.receipt).toMatchObject({ applied: true, topic: 'training', period: 'week' });
+    expect(trainingResult.answer).toContain('1 Chest manual training session');
+    expect(trainingResult.answer).toContain('2026-04-18');
+    expect(trainingResult.answer).toContain('total 55 min');
     const trainingWire = (trainingHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
     expect(trainingWire).toEqual({
       commandId: 'cmd-train-muscle',
@@ -1188,6 +1201,36 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       muscle: 'Chest',
     });
     expect(isWorkspaceCommand(trainingWire)).toBe(true);
+
+    // Malformed upstream gym_sessions entry (legacy gymDay without ISO startedAt) fails closed with zero dispatch.
+    const malformedTrainingSpy = vi.fn(async () => ({
+      items: [{
+        id: '11111111-1111-4111-8111-111111111199',
+        gymDay: '2026-04-18',
+        muscleGroups: ['Chest'],
+        durationMinutes: 55,
+        deletedAt: null,
+      }],
+      limited: false,
+    }));
+    const malformedTrainingHarness = createCrossModuleHarness({
+      snapshot: liveSnapshot,
+      tools: [makeTool('gym_sessions', malformedTrainingSpy)],
+    });
+    await expect(windowsTurn.run(malformedTrainingHarness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        malformedTrainingHarness.request,
+        { topic: 'training', period: 'week', muscle: 'chest', intent: 'data' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen' },
+      ),
+    )).rejects.toSatisfy((error: unknown) =>
+      error instanceof WindowsShowDataError &&
+      error.code === 'upstream_unavailable' &&
+      /startedAt/i.test(error.message),
+    );
+    expect(malformedTrainingSpy).toHaveBeenCalledTimes(1);
+    expect(malformedTrainingHarness.sent).toHaveLength(0);
 
     // Omitting `muscle: true` on training fails closed before tool call or dispatch.
     const noMuscleSpy = vi.fn(async () => ({ items: [] }));
