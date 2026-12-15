@@ -25,7 +25,7 @@ import {
   type WindowsAppShowDataPlanOutcome,
 } from './windows-app-decision.js';
 import { createWorkspaceReflexTargets, type ReflexTarget } from './reflex.js';
-import type { RegisteredTool } from './tool-registry.js';
+import { ToolFailure, type RegisteredTool } from './tool-registry.js';
 import { WindowsShowDataError } from './windows-show-data.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
@@ -217,7 +217,7 @@ interface TestHarness {
   readonly origin: WindowsTurnOrigin;
   readonly sessionId: string;
   readonly sentCommands: WorkspaceCommand[];
-  readonly toolCalls: Array<{ readonly name: string; readonly args: Record<string, unknown> }>;
+  readonly toolCalls: Array<{ readonly name: string; readonly args: Record<string, unknown>; readonly request: FastifyRequest }>;
   readonly injectCalls: string[];
   readonly request: FastifyRequest;
   setNow(epochMs: number): void;
@@ -228,14 +228,16 @@ function createTestHarness(options?: {
   readonly snapshot?: WorkspaceSnapshot;
   readonly initialNowMs?: number;
   readonly healthResult?: unknown;
+  readonly healthError?: Error;
   readonly freeSlotsResult?: unknown;
+  readonly freeSlotsError?: Error;
   readonly onFreeSlotsCall?: () => Promise<void> | void;
   readonly notesSearchResult?: unknown;
 }): TestHarness {
   let nowMs = options?.initialNowMs ?? Date.parse('2026-03-29T10:00:00.000Z');
   const broker = new WorkspaceCommandBroker(() => nowMs);
   const sentCommands: WorkspaceCommand[] = [];
-  const toolCalls: Array<{ readonly name: string; readonly args: Record<string, unknown> }> = [];
+  const toolCalls: Array<{ readonly name: string; readonly args: Record<string, unknown>; readonly request: FastifyRequest }> = [];
   const injectCalls: string[] = [];
   let ackMode: 'apply' | 'decline' | 'none' = 'apply';
   let sessionId = '';
@@ -296,8 +298,9 @@ function createTestHarness(options?: {
     [
       'health_query',
       {
-        execute: async (args) => {
-          toolCalls.push({ name: 'health_query', args });
+        execute: async (args, req) => {
+          toolCalls.push({ name: 'health_query', args, request: req });
+          if (options?.healthError) throw options.healthError;
           return options?.healthResult ?? {
             items: [{ metric_date: '2026-03-29', value: 9420 }],
             total: 1,
@@ -311,8 +314,8 @@ function createTestHarness(options?: {
     [
       'gym_sessions',
       {
-        execute: async (args) => {
-          toolCalls.push({ name: 'gym_sessions', args });
+        execute: async (args, req) => {
+          toolCalls.push({ name: 'gym_sessions', args, request: req });
           return {
             items: [
               {
@@ -332,11 +335,21 @@ function createTestHarness(options?: {
       },
     ],
     [
+      'vault_search',
+      {
+        execute: async (args, req) => {
+          toolCalls.push({ name: 'vault_search', args, request: req });
+          return { items: [], truncated: false };
+        },
+      },
+    ],
+    [
       'calendar_find_free_slots',
       {
-        execute: async (args) => {
-          toolCalls.push({ name: 'calendar_find_free_slots', args });
+        execute: async (args, req) => {
+          toolCalls.push({ name: 'calendar_find_free_slots', args, request: req });
           if (options?.onFreeSlotsCall) await options.onFreeSlotsCall();
+          if (options?.freeSlotsError) throw options.freeSlotsError;
           return options?.freeSlotsResult ?? {
             timeZone: OWNER_ZONE,
             slots: [
@@ -1639,6 +1652,294 @@ describe('windows-app-decision-adapter', () => {
         expect(second.fallbackToPi).toBe(false);
       }
       expect(harness.sentCommands).toHaveLength(1);
+    });
+
+    it('propagates authenticated Chat and Voice owner principals to data calls and refuses agent identity at execute time', async () => {
+      // 1. Chat owner request propagates exact principal into health_query.
+      const chatHarness = createTestHarness();
+      const chatPrincipal = { objectId: OWNER_ID, tenantId: 't-chat', upn: 'owner@example.com' };
+      const chatRequest = Object.assign(Object.create(chatHarness.request) as FastifyRequest, {
+        method: 'POST',
+        routeOptions: { url: '/conversation/sessions/:sessionId/turns' },
+        headers: { authorization: 'Bearer chat.owner.jwt' },
+        principal: chatPrincipal,
+      });
+      const stepsText = 'How many steps today?';
+      const chatRes = await windowsTurn.run(chatHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          chatRequest,
+          makeBaseDecisionRequest(stepsText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('steps', 0.98),
+              win_app_data_mode: choice('query', 0.98),
+              win_app_data_period: choice('today', 0.97),
+            }),
+          new AbortController().signal,
+          { text: stepsText, channel: 'chat', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-chat-1' },
+        ),
+      );
+      expect(chatRes.outcome.kind).toBe('show_data_applied');
+      expect(chatHarness.toolCalls).toHaveLength(1);
+      expect(chatHarness.toolCalls[0]?.request).toBe(chatRequest);
+      expect(chatHarness.toolCalls[0]?.request.principal).toBe(chatPrincipal);
+
+      // 2. Voice owner request (prototype-wrapped like startWindowsVoiceFastPath) propagates exact principal into calendar_find_free_slots.
+      const voiceHarness = createTestHarness();
+      const voicePrincipal = { objectId: OWNER_ID, tenantId: 't-voice', upn: 'owner@example.com' };
+      const voiceBase = Object.assign(Object.create(voiceHarness.request) as FastifyRequest, {
+        method: 'GET',
+        routeOptions: { url: '/voice' },
+        headers: {
+          upgrade: 'websocket',
+          'sec-websocket-protocol': 'jarvis.voice.v2, jarvis.auth.aaa.bbb.ccc',
+        },
+        principal: voicePrincipal,
+      });
+      const voiceWrapped = Object.assign(Object.create(voiceBase) as FastifyRequest, {
+        requireSharedScreenContext: true,
+      });
+      const freeText = 'When am I free today?';
+      const voiceRes = await windowsTurn.run(voiceHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          voiceWrapped,
+          makeBaseDecisionRequest(freeText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('calendar', 0.98),
+              win_app_data_mode: choice('query', 0.98),
+              win_app_data_period: choice('today', 0.97),
+              win_app_data_filter: choice('free', 0.97),
+            }),
+          new AbortController().signal,
+          { text: freeText, channel: 'voice', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-voice-1' },
+        ),
+      );
+      expect(voiceRes.outcome.kind).toBe('show_data_applied');
+      expect(voiceHarness.toolCalls).toHaveLength(1);
+      expect(voiceHarness.toolCalls[0]?.request).toBe(voiceWrapped);
+      expect(voiceHarness.toolCalls[0]?.request.principal).toBe(voicePrincipal);
+      // Unspecified personal free-slot length enforces 15-minute minimum with explicit label.
+      expect(voiceHarness.toolCalls[0]?.args).toMatchObject({ durationMinutes: 15 });
+      if (voiceRes.outcome.kind === 'show_data_applied') {
+        expect(voiceRes.outcome.answer).toContain('at least 15 minutes');
+        expect(voiceRes.outcome.answer.toLowerCase()).toContain('personal calendar');
+        expect(voiceRes.outcome.answer).toContain('Work calendar is not included.');
+      }
+      expect(voiceHarness.sentCommands[0]).toMatchObject({
+        topic: 'calendar',
+        period: 'today',
+        filter: 'free',
+        availability: { minimumMinutes: 15 },
+      });
+
+      // 3. Agent identity at execute time is refused with zero dispatch and zero data calls.
+      const agentExecHarness = createTestHarness();
+      const toggleText = 'Turn on Dark mode';
+      const prepared = windowsTurn.run(agentExecHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(agentExecHarness.request, makeBaseDecisionRequest(toggleText), { text: toggleText }),
+      );
+      expect(prepared.status).toBe('eligible');
+      if (prepared.status !== 'eligible') return;
+      const agentReq = Object.assign(Object.create(agentExecHarness.request) as FastifyRequest, {
+        principal: undefined,
+        agentPrincipal: { kind: 'jarvis-agent', objectId: OWNER_ID },
+      });
+      const agentOutcome = await windowsTurn.run(agentExecHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(
+          agentReq,
+          prepared,
+          makeNativeDecisionResponse(prepared.request, {
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('enable', 0.97),
+            win_app_control_target: choice('t_0', 0.97),
+          }),
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(agentOutcome.kind).toBe('error');
+      if (agentOutcome.kind === 'error') {
+        expect(agentOutcome.code).toBe('refused');
+        expect(agentOutcome.reason).toBe('unauthorized');
+        expect(agentOutcome.dispatched).toBe(false);
+        expect(agentOutcome.fallbackToPi).toBe(false);
+      }
+      expect(agentExecHarness.sentCommands).toHaveLength(0);
+    });
+
+    it('returns terminal error with zero action or substitute on partial data, unavailable upstream, no matching supported view, and unsupported data defaults while preserving generic view on period omission', async () => {
+      // 1. Partial personal free-slot data -> terminal unavailable error, zero dispatch, zero substitute.
+      const partialHarness = createTestHarness({
+        freeSlotsResult: {
+          timeZone: OWNER_ZONE,
+          partial: true,
+          slots: [{ start: '2026-03-29T08:00:00.000Z', end: '2026-03-29T09:00:00.000Z' }],
+        },
+      });
+      const freeText = 'When am I free today?';
+      const partialRes = await windowsTurn.run(partialHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          partialHarness.request,
+          makeBaseDecisionRequest(freeText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('calendar', 0.98),
+              win_app_data_mode: choice('query', 0.98),
+              win_app_data_period: choice('today', 0.97),
+              win_app_data_filter: choice('free', 0.97),
+            }),
+          new AbortController().signal,
+          { text: freeText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(partialRes.outcome.kind).toBe('error');
+      if (partialRes.outcome.kind === 'error') {
+        expect(partialRes.outcome.code).toBe('unavailable');
+        expect(partialRes.outcome.terminal).toBe(true);
+        expect(partialRes.outcome.dispatched).toBe(false);
+        expect(partialRes.outcome.fallbackToPi).toBe(false);
+      }
+      expect(partialHarness.sentCommands).toHaveLength(0);
+
+      // 2. Upstream data service unavailable -> terminal unavailable error, zero dispatch, zero substitute.
+      const unavailableHarness = createTestHarness({
+        healthError: new ToolFailure('Health database unreachable.'),
+      });
+      const stepsText = 'How many steps today?';
+      const unavailableRes = await windowsTurn.run(unavailableHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          unavailableHarness.request,
+          makeBaseDecisionRequest(stepsText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('steps', 0.98),
+              win_app_data_mode: choice('query', 0.98),
+              win_app_data_period: choice('today', 0.97),
+            }),
+          new AbortController().signal,
+          { text: stepsText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(unavailableRes.outcome.kind).toBe('error');
+      if (unavailableRes.outcome.kind === 'error') {
+        expect(unavailableRes.outcome.code).toBe('unavailable');
+        expect(unavailableRes.outcome.terminal).toBe(true);
+        expect(unavailableRes.outcome.dispatched).toBe(false);
+        expect(unavailableRes.outcome.fallbackToPi).toBe(false);
+      }
+      expect(unavailableHarness.sentCommands).toHaveLength(0);
+
+      // 3. No matching supported view (snapshot hides calendar free filter) -> terminal error, zero tool calls, zero dispatch or substitute.
+      const noViewHarness = createTestHarness({
+        snapshot: makeRichV2Snapshot({
+          showData: [{ topic: 'calendar', periods: ['today', 'tomorrow'] }],
+        }),
+      });
+      const noViewRes = await windowsTurn.run(noViewHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          noViewHarness.request,
+          makeBaseDecisionRequest(freeText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('calendar', 0.98),
+              win_app_data_mode: choice('query', 0.98),
+              win_app_data_period: choice('today', 0.97),
+              win_app_data_filter: choice('free', 0.97),
+            }),
+          new AbortController().signal,
+          { text: freeText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(noViewRes.outcome.kind).toBe('error');
+      if (noViewRes.outcome.kind === 'error') {
+        expect(noViewRes.outcome.terminal).toBe(true);
+        expect(noViewRes.outcome.dispatched).toBe(false);
+        expect(noViewRes.outcome.fallbackToPi).toBe(false);
+      }
+      expect(noViewHarness.toolCalls).toHaveLength(0);
+      expect(noViewHarness.sentCommands).toHaveLength(0);
+
+      // 4. Period omission: bridge preserves omitted period on generic view, while unsupported data default fails closed with zero silent substitution.
+      const genericStepsBridge = bridgeShowDataPlanToResolverRequest({
+        kind: 'show-data',
+        request: { topic: 'steps', intent: 'view' },
+        revision: 'rev-1',
+        surface: 'home',
+        commandFingerprint: 'fp-generic-steps',
+        separatePiAnalysisRequested: false,
+      });
+      expect(genericStepsBridge.resolverInput).toEqual({ topic: 'steps', intent: 'view' });
+      expect('period' in genericStepsBridge.resolverInput).toBe(false);
+
+      const genericTasksHarness = createTestHarness({
+        snapshot: makeRichV2Snapshot({
+          showData: [{ topic: 'tasks', periods: ['tomorrow'] }],
+        }),
+      });
+      const genericTasksText = 'Show my tasks';
+      const genericTasksRes = await windowsTurn.run(genericTasksHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          genericTasksHarness.request,
+          makeBaseDecisionRequest(genericTasksText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('action', 0.97),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('tasks', 0.98),
+              win_app_data_mode: choice('show', 0.97),
+            }),
+          new AbortController().signal,
+          { text: genericTasksText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-generic-tasks' },
+        ),
+      );
+      expect(genericTasksRes.outcome.kind).toBe('show_data_applied');
+      expect(genericTasksHarness.sentCommands).toEqual([
+        { commandId: 'cmd-generic-tasks', operation: 'show-data', topic: 'tasks' },
+      ]);
+      expect('period' in genericTasksHarness.sentCommands[0]!).toBe(false);
+
+      // Data query with omitted period whose default ('today') is NOT advertised (only 'month' advertised) -> ZERO silent substitution, ZERO tool call, ZERO dispatch.
+      const unsupportedDefaultHarness = createTestHarness({
+        snapshot: makeRichV2Snapshot({
+          showData: [{ topic: 'steps', periods: ['month'] }],
+        }),
+      });
+      const omittedStepsQueryText = 'How are my steps looking?';
+      const unsupportedDefaultRes = await windowsTurn.run(unsupportedDefaultHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          unsupportedDefaultHarness.request,
+          makeBaseDecisionRequest(omittedStepsQueryText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              intent: choice('question', 0.98),
+              win_app_route: choice('show_data', 0.98),
+              win_app_data_topic: choice('steps', 0.98),
+              win_app_data_mode: choice('query', 0.98),
+            }),
+          new AbortController().signal,
+          { text: omittedStepsQueryText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(unsupportedDefaultRes.outcome.kind).toBe('error');
+      if (unsupportedDefaultRes.outcome.kind === 'error') {
+        expect(unsupportedDefaultRes.outcome.code).toBe('unsupported');
+        expect(unsupportedDefaultRes.outcome.terminal).toBe(true);
+        expect(unsupportedDefaultRes.outcome.dispatched).toBe(false);
+        expect(unsupportedDefaultRes.outcome.fallbackToPi).toBe(false);
+      }
+      expect(unsupportedDefaultHarness.toolCalls).toHaveLength(0);
+      expect(unsupportedDefaultHarness.sentCommands).toHaveLength(0);
     });
   });
 });

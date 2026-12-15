@@ -25,7 +25,11 @@ import {
   validateWindowsDataRequest,
   type WindowsDataRequest,
 } from './windows-show-data.js';
-import { resolveAndDispatchWindowsShowData } from './windows-show-data-adapter.js';
+import {
+  hasAuthenticatedOwnerPrincipal,
+  preserveGenericViewPeriodOmission,
+  resolveAndDispatchWindowsShowData,
+} from './windows-show-data-adapter.js';
 import { WindowsV2Refusal } from './workspace-commands.js';
 import type {
   WindowsControlV2Binding,
@@ -401,14 +405,7 @@ function resolveAuthenticatedOwnerOrigin(
   ) {
     return { ok: false, reason: 'unauthorized' };
   }
-  const ownerObjectId = request.server?.ownerObjectId;
-  if (
-    !ownerObjectId ||
-    request.agentPrincipal ||
-    !request.principal ||
-    request.principal.objectId.toLowerCase() !== ownerObjectId.toLowerCase() ||
-    origin.ownerId.toLowerCase() !== ownerObjectId.toLowerCase()
-  ) {
+  if (!hasAuthenticatedOwnerPrincipal(request, origin)) {
     return { ok: false, reason: 'unauthorized' };
   }
   return { ok: true, origin };
@@ -489,7 +486,10 @@ export function bridgeShowDataPlanToResolverRequest(
       plan.separatePiAnalysisRequested === true;
     const effectiveIntent: 'view' | 'data' = mixedAnswerAndShow ? 'data' : 'view';
     const forwarded: Record<string, unknown> = { ...raw, intent: effectiveIntent };
-    const resolverInput = validateWindowsDataRequest(forwarded);
+    const resolverInput = preserveGenericViewPeriodOmission(
+      raw as { readonly period?: unknown },
+      validateWindowsDataRequest(forwarded),
+    );
     return Object.freeze({
       resolverInput,
       intent: effectiveIntent,
@@ -527,7 +527,10 @@ export function bridgeShowDataPlanToResolverRequest(
     forwarded[key] = value;
   }
 
-  const resolverInput = validateWindowsDataRequest(forwarded);
+  const resolverInput = preserveGenericViewPeriodOmission(
+    raw as { readonly period?: unknown },
+    validateWindowsDataRequest(forwarded),
+  );
   return Object.freeze({
     resolverInput,
     intent,
@@ -835,7 +838,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
     return fromPlannerError(decoded);
   }
 
-  // Re-verify active Windows turn origin immediately before any side effect or async lookup.
+  // Re-verify active Windows turn origin and authenticated owner principal immediately before any side effect or async lookup.
   const activeOrigin = windowsTurn.getStore();
   if (!activeOrigin) {
     return makeTerminalError(
@@ -853,6 +856,13 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       'stale',
       'origin_disconnected',
       'The originating Windows turn is no longer active, so nothing was changed.',
+    );
+  }
+  if (!hasAuthenticatedOwnerPrincipal(request, activeOrigin)) {
+    return makeTerminalError(
+      'refused',
+      'unauthorized',
+      'Only an authenticated owner Chat or Voice turn can execute version 2 workspace commands, so nothing was changed.',
     );
   }
 

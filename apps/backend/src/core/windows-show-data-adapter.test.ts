@@ -9,7 +9,7 @@ import {
 } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal, type JarvisTool, type RegisteredTool, type ToolRegistry } from './tool-registry.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
-import { WorkspaceCommandBroker } from './workspace-commands.js';
+import { WindowsV2Refusal, WorkspaceCommandBroker } from './workspace-commands.js';
 import { WindowsShowDataError } from './windows-show-data.js';
 import { resolveAndDispatchWindowsShowData } from './windows-show-data-adapter.js';
 
@@ -672,5 +672,267 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     ).rejects.toBeInstanceOf(ToolRefusal);
     expect(toolSpy).not.toHaveBeenCalled();
     expect(noOriginHarness.sent).toHaveLength(0);
+  });
+
+  it('propagates actual authenticated Chat and Voice principals to authorized data calls and rejects agent/service identities without creating an owner', async () => {
+    // 1. Authenticated Chat request propagates exact request & principal to data tools.
+    const seenRequests: FastifyRequest[] = [];
+    const healthSpy = vi.fn(async (_args: Record<string, unknown>, req: FastifyRequest) => {
+      seenRequests.push(req);
+      return { items: [{ metric_date: '2026-04-19', value: 7400 }], total: 1, limit: 200, offset: 0, hasMore: false };
+    });
+    const chatHarness = createCrossModuleHarness({
+      initialNowMs: Date.parse('2026-04-19T08:00:00.000Z'),
+      tools: [makeTool('health_query', healthSpy)],
+      autoAck: (broker, sessionId, commandId) => {
+        broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+      },
+    });
+    const chatPrincipal = { objectId: OWNER_ID, tenantId: 'tenant-chat', upn: 'owner@example.com', name: 'Owner' };
+    const chatRequest = Object.assign(Object.create(chatHarness.request) as FastifyRequest, {
+      method: 'POST',
+      routeOptions: { url: '/conversation/sessions/:sessionId/turns' },
+      headers: { authorization: 'Bearer chat.owner.jwt' },
+      principal: chatPrincipal,
+    });
+    const chatResult = await windowsTurn.run(chatHarness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        chatRequest,
+        { topic: 'steps', period: 'today', intent: 'data' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-chat-principal-1' },
+      ),
+    );
+    expect(chatResult.receipt.applied).toBe(true);
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]).toBe(chatRequest);
+    expect(seenRequests[0]?.principal).toBe(chatPrincipal);
+
+    // 2. Authenticated Voice request (including prototype-wrapped startWindowsVoiceFastPath shape) propagates exact principal and subprotocol bearer.
+    const voiceSeenRequests: FastifyRequest[] = [];
+    const voiceSlotsSpy = vi.fn(async (_args: Record<string, unknown>, req: FastifyRequest) => {
+      voiceSeenRequests.push(req);
+      return {
+        durationMinutes: 15,
+        slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }],
+      };
+    });
+    const voiceHarness = createCrossModuleHarness({
+      initialNowMs: Date.parse('2026-04-19T08:00:00.000Z'),
+      tools: [makeTool('calendar_find_free_slots', voiceSlotsSpy)],
+      inject: async () => ({
+        statusCode: 200,
+        body: { items: [{ text: 'Call dentist', scope: 'personal', done: false, dueDate: '2026-04-19', dueAt: null }] },
+      }),
+      autoAck: (broker, sessionId, commandId) => {
+        broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+      },
+    });
+    const voicePrincipal = { objectId: OWNER_ID, tenantId: 'tenant-voice', upn: 'owner@example.com', name: 'Owner' };
+    const voiceServerWithTasksRoute = {
+      ...voiceHarness.request.server,
+      hasRoute: ({ url }: { method: string; url: string }) => url === '/vault/tasks',
+    };
+    const voiceBaseRequest = {
+      method: 'GET',
+      routeOptions: { url: '/voice' },
+      headers: {
+        upgrade: 'websocket',
+        'sec-websocket-protocol': 'jarvis.voice.v2, jarvis.auth.hdr.pay.sig',
+      },
+      raw: { rawHeaders: ['Sec-WebSocket-Protocol', 'jarvis.voice.v2, jarvis.auth.hdr.pay.sig'] },
+      principal: voicePrincipal,
+      server: voiceServerWithTasksRoute,
+    } as unknown as FastifyRequest;
+    const voiceTurnRequest = Object.assign(Object.create(voiceBaseRequest) as FastifyRequest, {
+      requireSharedScreenContext: true,
+    });
+
+    const voiceTasksRes = await windowsTurn.run(voiceHarness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        voiceTurnRequest,
+        { topic: 'tasks', period: 'today', intent: 'data' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-voice-tasks-1' },
+      ),
+    );
+    expect(voiceTasksRes.receipt.applied).toBe(true);
+    expect(voiceHarness.injectSpy).toHaveBeenCalledWith(expect.objectContaining({
+      method: 'GET',
+      url: '/vault/tasks?state=open',
+      headers: { authorization: 'Bearer hdr.pay.sig' },
+    }));
+
+    const voiceCalRes = await windowsTurn.run(voiceHarness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        voiceTurnRequest,
+        { topic: 'calendar', period: 'today', filter: 'free' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-voice-cal-1' },
+      ),
+    );
+    expect(voiceCalRes.receipt.applied).toBe(true);
+    expect(voiceSeenRequests).toHaveLength(1);
+    expect(voiceSeenRequests[0]).toBe(voiceTurnRequest);
+    expect(voiceSeenRequests[0]?.principal).toBe(voicePrincipal);
+
+    // 3. Reject agent identity (alone or alongside principal) and service/wake principals without ever synthesizing an owner.
+    const blockedSpy = vi.fn(async () => ({ items: [], total: 0 }));
+    const rejectedCases: Array<Record<string, unknown>> = [
+      { principal: undefined, agentPrincipal: { kind: 'jarvis-agent', objectId: OWNER_ID } },
+      { principal: { objectId: OWNER_ID }, agentPrincipal: { kind: 'jarvis-agent', objectId: OWNER_ID } },
+      { principal: { objectId: OWNER_ID }, piMcpAccess: true },
+      { principal: { objectId: OWNER_ID }, jarvisPi: 'wake' },
+      { principal: { objectId: OWNER_ID }, runnerPrincipal: { kind: 'runner', objectId: 'runner-1' } },
+    ];
+    for (const overrides of rejectedCases) {
+      const h = createCrossModuleHarness({ tools: [makeTool('health_query', blockedSpy)] });
+      const badReq = Object.assign(Object.create(h.request) as FastifyRequest, overrides);
+      await expect(windowsTurn.run(h.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          badReq,
+          { topic: 'steps', period: 'today', intent: 'data' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toBeInstanceOf(ToolRefusal);
+      expect(h.sent).toHaveLength(0);
+      expect(h.injectSpy).not.toHaveBeenCalled();
+    }
+    expect(blockedSpy).not.toHaveBeenCalled();
+  });
+
+  it('preserves generic view when period is omitted if supported and refuses unsupported data defaults with zero silent substitution', async () => {
+    // 1. Generic view with omitted period against topic advertised without periods (and with non-default periods) dispatches without period.
+    const tasksOnlyHarness = createCrossModuleHarness({
+      snapshot: makeV2Snapshot({
+        showData: [{ topic: 'tasks' }],
+      }),
+      tools: [makeTool('vault_search', vi.fn(async () => ({ items: [] })))],
+      autoAck: (broker, sessionId, commandId) => {
+        broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+      },
+    });
+    const genericTasksResult = await windowsTurn.run(tasksOnlyHarness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        tasksOnlyHarness.request,
+        { topic: 'tasks', intent: 'view' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-generic-tasks-1' },
+      ),
+    );
+    expect(genericTasksResult.receipt.applied).toBe(true);
+    const genericCommand = (tasksOnlyHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
+    expect(genericCommand).toEqual({
+      commandId: 'cmd-generic-tasks-1',
+      operation: 'show-data',
+      topic: 'tasks',
+    });
+    expect('period' in genericCommand).toBe(false);
+
+    // 2. Unsupported data defaults (steps default 'today' when only 'month' or no periods advertised; sleep default 'week' when only 'month' advertised)
+    //    must fail closed BEFORE any data lookup with ZERO silent substitution or dispatch.
+    const healthSpy = vi.fn(async () => ({ items: [{ metric_date: '2026-04-19', value: 5000 }] }));
+    for (const [showData, req] of [
+      [[{ topic: 'steps', periods: ['month'] }], { topic: 'steps', intent: 'data' }],
+      [[{ topic: 'steps' }], { topic: 'steps', intent: 'data' }],
+      [[{ topic: 'sleep', periods: ['month'] }], { topic: 'sleep', intent: 'data' }],
+    ] as const) {
+      const h = createCrossModuleHarness({
+        snapshot: makeV2Snapshot({ showData: [...showData] }),
+        tools: [makeTool('health_query', healthSpy)],
+      });
+      await expect(windowsTurn.run(h.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          h.request,
+          req,
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsV2Refusal && error.v2Code === 'capability_unavailable',
+      );
+      expect(h.sent).toHaveLength(0);
+    }
+    expect(healthSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps 15-minute minimum with explicit label for unspecified personal free slots and rejects sub-15, partial, and unavailable data with zero dispatch', async () => {
+    // 1. Unspecified durationMinutes enforces 15-minute minimum and returns explicit personal-calendar + minimum-length label.
+    const freeSlotsSpy = vi.fn(async () => ({
+      durationMinutes: 15,
+      slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T09:30:00.000Z' }],
+    }));
+    const minHarness = createCrossModuleHarness({
+      initialNowMs: Date.parse('2026-04-19T07:00:00.000Z'),
+      tools: [makeTool('calendar_find_free_slots', freeSlotsSpy)],
+      autoAck: (broker, sessionId, commandId) => {
+        broker.acknowledge(OWNER_ID, sessionId, commandId, true, undefined, undefined, undefined, undefined, WINDOWS_CLIENT_ID);
+      },
+    });
+    const minResult = await windowsTurn.run(minHarness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        minHarness.request,
+        { topic: 'calendar', period: 'today', filter: 'free' },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen', createCommandId: () => 'cmd-free-min-15' },
+      ),
+    );
+    expect(freeSlotsSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ durationMinutes: 15 }),
+      minHarness.request,
+      expect.any(AbortSignal),
+    );
+    const wireCommand = (minHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
+    expect(wireCommand).toMatchObject({
+      topic: 'calendar',
+      period: 'today',
+      filter: 'free',
+      availability: { minimumMinutes: 15 },
+    });
+    expect(minResult.answer).toContain('at least 15 minutes');
+    expect(minResult.answer.toLowerCase()).toContain('personal calendar');
+    expect(minResult.answer).toContain('Work calendar is not included.');
+
+    // 2. Sub-15 durationMinutes fails closed with zero tool call and zero dispatch.
+    const sub15Spy = vi.fn(async () => ({ durationMinutes: 10, slots: [] }));
+    const sub15Harness = createCrossModuleHarness({
+      tools: [makeTool('calendar_find_free_slots', sub15Spy)],
+    });
+    await expect(windowsTurn.run(sub15Harness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        sub15Harness.request,
+        { topic: 'calendar', period: 'today', filter: 'free', durationMinutes: 10 },
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen' },
+      ),
+    )).rejects.toSatisfy((error: unknown) =>
+      error instanceof WindowsShowDataError && error.code === 'invalid_request',
+    );
+    expect(sub15Spy).not.toHaveBeenCalled();
+    expect(sub15Harness.sent).toHaveLength(0);
+
+    // 3. Partial, truncated, and unavailable upstream data fail closed with zero dispatch or substitute.
+    for (const toolImpl of [
+      vi.fn(async () => ({ durationMinutes: 15, partial: true, slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }] })),
+      vi.fn(async () => ({ durationMinutes: 15, truncated: true, slots: [{ start: '2026-04-19T09:00:00.000Z', end: '2026-04-19T10:00:00.000Z' }] })),
+      vi.fn(async () => { throw new ToolFailure('Calendar backend unreachable.'); }),
+    ]) {
+      const failHarness = createCrossModuleHarness({
+        initialNowMs: Date.parse('2026-04-19T07:00:00.000Z'),
+        tools: [makeTool('calendar_find_free_slots', toolImpl)],
+      });
+      await expect(windowsTurn.run(failHarness.origin, () =>
+        resolveAndDispatchWindowsShowData(
+          failHarness.request,
+          { topic: 'calendar', period: 'today', filter: 'free' },
+          new AbortController().signal,
+          { timeZone: 'Europe/Copenhagen' },
+        ),
+      )).rejects.toSatisfy((error: unknown) =>
+        error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
+      );
+      expect(failHarness.sent).toHaveLength(0);
+    }
   });
 });

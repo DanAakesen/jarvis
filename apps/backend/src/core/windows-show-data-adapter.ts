@@ -52,6 +52,80 @@ export interface WindowsShowDataAdapterResult {
 }
 
 /**
+ * Verifies that `request` carries a real authenticated owner principal (Chat HTTP or Voice WebSocket)
+ * matching `request.server.ownerObjectId` and `origin.ownerId`, with no agent or service principal flags.
+ * Never synthesizes or infers an owner principal from `agentPrincipal` or `origin.ownerId`.
+ */
+export function hasAuthenticatedOwnerPrincipal(
+  request: FastifyRequest,
+  origin: Pick<WindowsTurnOrigin, 'ownerId'>,
+): boolean {
+  const ownerObjectId = request.server?.ownerObjectId;
+  if (!ownerObjectId) return false;
+  if (
+    request.agentPrincipal ||
+    request.nutritionExportPrincipal ||
+    request.runnerPrincipal ||
+    request.pcBridgePrincipal ||
+    request.phoneEventGridPrincipal ||
+    request.deployPrincipal ||
+    request.healthConnectorPrincipal ||
+    request.piMcpAccess ||
+    request.jarvisPi === 'wake'
+  ) {
+    return false;
+  }
+  const principal = request.principal;
+  if (!principal || typeof principal.objectId !== 'string' || !principal.objectId) {
+    return false;
+  }
+  return (
+    principal.objectId.toLowerCase() === ownerObjectId.toLowerCase() &&
+    origin.ownerId.toLowerCase() === ownerObjectId.toLowerCase()
+  );
+}
+
+/**
+ * Preserves an omitted `period` on generic `intent: 'view'` requests after canonical field validation
+ * so supported generic views are not rewritten to a data default period, while keeping `intent: 'data'`
+ * requests strict so unsupported data defaults fail closed with zero silent substitution.
+ */
+export function preserveGenericViewPeriodOmission(
+  rawInput: { readonly period?: unknown },
+  validated: WindowsDataRequest,
+): WindowsDataRequest {
+  if (validated.intent !== 'view' || rawInput.period !== undefined) {
+    return validated;
+  }
+  switch (validated.topic) {
+    case 'steps':
+      return { topic: 'steps', intent: 'view' };
+    case 'sleep':
+      return { topic: 'sleep', intent: 'view' };
+    case 'usage':
+      return { topic: 'usage', intent: 'view' };
+    case 'training':
+      return {
+        topic: 'training',
+        ...(validated.muscle !== undefined ? { muscle: validated.muscle } : {}),
+        intent: 'view',
+      };
+    case 'tasks':
+      if (validated.filter === 'overdue') return validated;
+      return {
+        topic: 'tasks',
+        ...(validated.scope !== undefined ? { scope: validated.scope } : {}),
+        intent: 'view',
+      };
+    case 'calendar':
+      if (validated.filter === 'free') return validated;
+      return { topic: 'calendar', intent: 'view' };
+    case 'note':
+      return validated;
+  }
+}
+
+/**
  * Translates a contract-validated `@jarvis/contracts` v2 `WorkspaceControlContext` into the resolver's
  * `WindowsCapabilitySnapshotV2` shape without mutating standalone resolver files or fabricating unadvertised capabilities.
  * Both `version` and `showData` are optional on `WorkspaceControlContext`; this fails closed when either is missing.
@@ -164,20 +238,20 @@ function toTrustedBrokerShowDataRequest(
       return {
         commandId,
         topic: 'steps',
-        period: command.period,
+        ...(command.period !== undefined ? { period: command.period } : {}),
       };
     case 'sleep':
     case 'usage':
       return {
         commandId,
         topic: command.topic,
-        period: command.period,
+        ...(command.period !== undefined ? { period: command.period } : {}),
       };
     case 'training':
       return {
         commandId,
         topic: 'training',
-        period: command.period,
+        ...(command.period !== undefined ? { period: command.period } : {}),
         ...(command.muscle !== undefined ? { muscle: command.muscle } : {}),
       };
     case 'tasks':
@@ -222,7 +296,7 @@ function toTrustedBrokerShowDataRequest(
       return {
         commandId,
         topic: 'calendar',
-        period: command.period,
+        ...(command.period !== undefined ? { period: command.period } : {}),
       };
     case 'note': {
       let trustedPath;
@@ -287,14 +361,7 @@ export async function resolveAndDispatchWindowsShowData(
     );
   }
 
-  const ownerObjectId = request.server?.ownerObjectId;
-  if (
-    !ownerObjectId ||
-    request.agentPrincipal ||
-    !request.principal ||
-    request.principal.objectId.toLowerCase() !== ownerObjectId.toLowerCase() ||
-    origin.ownerId.toLowerCase() !== ownerObjectId.toLowerCase()
-  ) {
+  if (!hasAuthenticatedOwnerPrincipal(request, origin)) {
     throw new ToolRefusal('Version 2 Windows show-data requires an authenticated owner turn, so nothing was shown.');
   }
 
@@ -303,8 +370,11 @@ export async function resolveAndDispatchWindowsShowData(
     throw new ToolRefusal('The workspace command broker is unavailable, so nothing was shown.');
   }
 
-  // Validate and normalize input first so model-supplied notePath/availability are rejected immediately.
-  const validatedInput = validateWindowsDataRequest(input);
+  // Validate input first so model-supplied notePath/availability and invalid fields are rejected immediately.
+  const validatedInput = preserveGenericViewPeriodOmission(
+    input as { readonly period?: unknown },
+    validateWindowsDataRequest(input),
+  );
 
   // Bind originating authenticated Windows client and require live v2 + real showData BEFORE any data access.
   const bound = broker.bindWindowsControlV2(origin, {
@@ -375,10 +445,14 @@ export async function resolveAndDispatchWindowsShowData(
 
   // Mint commandId and verify the complete wire payload via shared @jarvis/contracts validator.
   const commandId = (options.createCommandId ?? randomUUID)();
+  const cleanedCommand: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(resolved.command)) {
+    if (value !== undefined) cleanedCommand[key] = value;
+  }
   const wireCandidate = {
     commandId,
     ...(options.target === 'desktop' ? { target: 'desktop' as const } : {}),
-    ...resolved.command,
+    ...cleanedCommand,
   };
   if (!isWorkspaceCommand(wireCandidate)) {
     throw new ToolRefusal('The resolved Windows show-data command failed shared wire contract validation, so nothing was shown.');

@@ -959,4 +959,54 @@ describe('Windows control v2 broker (#2563)', () => {
     expect(JSON.stringify(replaceReceipt)).not.toContain(secretText);
     expect(JSON.stringify(replaceReceipt)).not.toContain(secretMatch);
   });
+
+  it('preserves generic omitted-period show-data views when supported while refusing unadvertised explicit periods', async () => {
+    const { broker, clientId, origin, conn, sent } = createHarness();
+    expect(broker.updateSnapshot(owner, conn.sessionId, v2Snapshot({
+      showData: [
+        { topic: 'steps', periods: ['month'] },
+        { topic: 'sleep' },
+        { topic: 'training', periods: ['last_month'], muscle: true },
+        { topic: 'calendar', periods: ['week'] },
+        { topic: 'usage' },
+      ],
+    }), clientId)).toBe(true);
+    const bound = broker.bindWindowsControlV2(origin);
+    expect(bound.ok).toBe(true);
+    if (!bound.ok) return;
+
+    // Generic omitted-period views succeed and emit no period on the wire.
+    for (const req of [
+      { topic: 'steps' as const },
+      { topic: 'sleep' as const },
+      { topic: 'training' as const, muscle: 'Chest' },
+      { topic: 'calendar' as const },
+      { topic: 'usage' as const },
+    ]) {
+      const precheck = broker.precheckWindowsShowDataV2(bound.value, req);
+      expect(precheck.ok).toBe(true);
+      const pending = windowsTurn.run(origin, () =>
+        broker.dispatchWindowsShowDataV2(bound.value, req, new AbortController().signal),
+      );
+      const dispatched = sent[sent.length - 1]!;
+      expect(Object.hasOwn((dispatched.command ?? {}) as Record<string, unknown>, 'period')).toBe(false);
+      expect(broker.acknowledge(owner, conn.sessionId, dispatched.commandId!, true)).toEqual({ status: 'accepted' });
+      await expect(pending).resolves.toMatchObject({ applied: true, topic: req.topic });
+    }
+
+    // Explicit unadvertised default period ('today' for steps when only 'month' advertised; 'week' for sleep when no periods advertised) is refused.
+    const sentBefore = sent.length;
+    for (const req of [
+      { topic: 'steps' as const, period: 'today' as const },
+      { topic: 'sleep' as const, period: 'week' as const },
+    ]) {
+      const precheck = broker.precheckWindowsShowDataV2(bound.value, req);
+      expect(precheck.ok).toBe(false);
+      if (!precheck.ok) expect(precheck.code).toBe('capability_unavailable');
+      await expect(windowsTurn.run(origin, () =>
+        broker.dispatchWindowsShowDataV2(bound.value, req, new AbortController().signal),
+      )).rejects.toMatchObject({ v2Code: 'capability_unavailable' });
+    }
+    expect(sent).toHaveLength(sentBefore);
+  });
 });
