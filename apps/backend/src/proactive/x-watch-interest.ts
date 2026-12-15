@@ -27,11 +27,15 @@ const words = (s: string) => rawTokens(s).map(token => token.toLowerCase());
 type Term = string[];
 
 const quotedSpan = /"[^"]*"|“[^”]*”/gu;
-const relevanceWordPattern = '(?:rel[ae]v[ae]?n(?:c[ey]|t(?:ly|e)?|s+e?|z)|pertinent|applicab(?:le|ility)|betydning)';
+const relevanceNounPattern = '(?:rel[ae]v[ae]?n(?:c[ey]|s+e?|z)|applicability|betydning)';
+const relevanceAdjPattern = '(?:rel[ae]v[ae]?nt(?:ly|e)?|pertinent|applicable)';
+const relevanceWordPattern = '(?:' + relevanceNounPattern + '|' + relevanceAdjPattern + ')';
+const relevanceNounExact = new RegExp('^' + relevanceNounPattern + '$', 'iu');
 const relevanceWordExact = new RegExp('^' + relevanceWordPattern + '$', 'iu');
 const ownerPossessive = new Set(['my', 'our', 'min', 'mit', 'mine', 'vores', 'vor']);
 const ownerPronoun = new Set(['me', 'myself', 'ourselves', 'mig', 'jeg']);
 const ownerSubjectVerb = /\b(?:i['’](?:m|ve|d|ll)|we['’](?:re|ve|d|ll)|(?:i|we)\s+(?:am|are|use|using|work|working|build|building|run|running|have|need|want|care|do|doing|plan|planning)|vi\s+(?:bruger|bygger|arbejder|har|laver|kører))\b/iu;
+const anaphoricPronoun = /\b(?:it|it['’]s|its|they|this|that|their|det|den|de|dens|dets|deres)\b/iu;
 const personalContextNouns = new Set((
   'project projects work workflow workflows setup setups stack team teams app apps assistant ' +
   'codebase repo repository repos backend frontend system systems environment environments ' +
@@ -48,8 +52,8 @@ const personalTargetModifiers = new Set((
 ).split(/\s+/u));
 const rationaleLeadIn = new Set((
   'and og with med including especially particularly især særligt also også ' +
-  'if when whenever whether hvis når om that which som der ' +
-  'it it\'s its their this these they det den dens dets deres any anything something what hvad ' +
+  'if when whenever whether why how hvis når om hvorfor hvordan that which som der ' +
+  'the it it\'s its their this these they det den dens dets deres any anything something what hvad ' +
   'is are be could might may would can will er kan kunne vil ville bliver has have har ' +
   'let me know tell show give'
 ).split(/\s+/u));
@@ -58,19 +62,21 @@ const relevanceClause = new RegExp(
   `(?<![\\p{L}\\p{N}-])(${relevanceWordPattern})(?:\\s+(?:for|to|with|on|in|til|på|ved|overfor)\\b([^,.;:\\n)\\0]*))?`,
   'giu',
 );
-const rationalePrepClause = new RegExp(
-  '(?<![\\p{L}\\p{N}-])(?:what\\s+(?:it|this|that|they)\\s+means?|hvad\\s+(?:det|den|de)\\s+betyder|' +
-  '(?:impacts?|implications?|effects?|value|meaning|matters?|applies|helps?|useful|helpful|valuable|important|interesting|nyttigt?|vigtigt?))' +
-  '\\s+(?:for|to|on|in|til|på)\\b([^,.;:\\n)\\0]*)',
+const anaphoricRationaleClause = new RegExp(
+  '(?<![\\p{L}\\p{N}-])(?:' +
+  '(?:what\\s+(?:it|this|that|they)\\s+means?|hvad\\s+(?:det|den|de)\\s+betyder)\\s+(?:for|to|til)|' +
+  'how\\s+(?:it|this|that|they)\\s+(?:(?:could|might|may|will|would)\\s+)?(?:affects?|impacts?)|' +
+  'hvordan\\s+(?:det|den|de)\\s+(?:(?:kan|kunne|vil|ville)\\s+)?påvirker' +
+  ')\\b([^,.;:\\n)\\0]*)',
   'giu',
 );
-const rationaleDirectClause = new RegExp(
-  '(?<![\\p{L}\\p{N}-])(?:how\\s+(?:it|this|that|they)\\s+(?:(?:could|might|may|will|would)\\s+)?(?:affects?|impacts?)|' +
-  'hvordan\\s+(?:det|den|de)\\s+(?:(?:kan|kunne|vil|ville)\\s+)?påvirker|' +
-  'affects?|impacts?|helps?|påvirker)\\b([^,.;:\\n)\\0]*)',
+const ownerRationaleClause = new RegExp(
+  '(?<![\\p{L}\\p{N}-])(?:' +
+  '(?:impacts?|implications?|effects?|matters?|useful|helpful|important|nyttigt?|vigtigt?)\\s+(?:for|to|on|in|til|på)|' +
+  'affects?|impacts?|helps?|påvirker|because|since|fordi' +
+  ')\\b([^,.;:\\n)\\0]*)',
   'giu',
 );
-const rationaleReasonClause = /(?<![\p{L}\p{N}-])(?:because|since|fordi)\s+([^,.;:\n)\0]*)/giu;
 const barePersonalPurposeClause = /(?<![\p{L}\p{N}-])(?:for|to|til)\s+(my|our|me|us|min|mit|mine|vores|vor|mig)\b([^,.;:\n)\0]*)/giu;
 
 function hasOwnerReference(target: string): boolean {
@@ -133,7 +139,7 @@ function trimLeadIn(prefix: string): string {
 function stripMatches(
   text: string,
   pattern: RegExp,
-  evaluate: (match: RegExpExecArray) => { strip: boolean; remainder: string },
+  evaluate: (match: RegExpExecArray, before: string, leadIn: string) => { strip: boolean; remainder: string },
 ): string {
   let current = text;
   let searchFrom = 0;
@@ -141,12 +147,13 @@ function stripMatches(
     pattern.lastIndex = searchFrom;
     const match = pattern.exec(current);
     if (!match) break;
-    const { strip, remainder } = evaluate(match);
+    const before = trimLeadIn(current.slice(0, match.index));
+    const leadIn = current.slice(before.length, match.index);
+    const { strip, remainder } = evaluate(match, before, leadIn);
     if (!strip) {
       searchFrom = match.index + Math.max(1, match[0].length - remainder.length);
       continue;
     }
-    const before = trimLeadIn(current.slice(0, match.index));
     const after = current.slice(match.index + match[0].length);
     const tail = remainder + after;
     const sep = before && tail && !/[\s(]$/u.test(before) && !/^[\s,.;:)]/u.test(tail) ? ' ' : '';
@@ -157,22 +164,25 @@ function stripMatches(
 }
 
 function stripInlineRelevance(text: string): string {
-  let out = stripMatches(text, relevanceClause, match => {
+  let out = stripMatches(text, relevanceClause, (match, before, leadIn) => {
     if (match[2] === undefined) return { strip: true, remainder: '' };
     const { consumed, remainder } = splitAtExternalOr(match[2]);
-    return { strip: hasOwnerReference(consumed) || isGenericPersonalTarget(consumed), remainder };
+    // Explicit separate relevance-noun ("and its relevance for X") or anaphoric ("and if it is relevant to X") clauses
+    // explain why the owner cares even for an arbitrary named project, whereas bare "X relevant to Y" constrains Y.
+    const separateNounClause = relevanceNounExact.test(match[1]!) && (before.length === 0 || leadIn.trim().length > 0);
+    const separateAnaphoricClause = anaphoricPronoun.test(leadIn);
+    return {
+      strip: separateNounClause || separateAnaphoricClause || hasOwnerReference(consumed) || isGenericPersonalTarget(consumed),
+      remainder,
+    };
   });
-  out = stripMatches(out, rationalePrepClause, match => {
+  out = stripMatches(out, anaphoricRationaleClause, match => {
+    const { consumed, remainder } = splitAtExternalOr(match[1] ?? '');
+    return { strip: consumed.trim().length > 0, remainder };
+  });
+  out = stripMatches(out, ownerRationaleClause, match => {
     const { consumed, remainder } = splitAtExternalOr(match[1] ?? '');
     return { strip: hasOwnerReference(consumed) || isGenericPersonalTarget(consumed), remainder };
-  });
-  out = stripMatches(out, rationaleDirectClause, match => {
-    const { consumed, remainder } = splitAtExternalOr(match[1] ?? '');
-    return { strip: hasOwnerReference(consumed), remainder };
-  });
-  out = stripMatches(out, rationaleReasonClause, match => {
-    const { consumed, remainder } = splitAtExternalOr(match[1] ?? '');
-    return { strip: hasOwnerReference(consumed), remainder };
   });
   out = stripMatches(out, barePersonalPurposeClause, match => {
     if (match[1]!.toLowerCase() === 'us' && match[1] !== 'us') return { strip: false, remainder: '' };
