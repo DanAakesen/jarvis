@@ -2998,7 +2998,6 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       'Append "10" ("',
       'Append "10" (".',
       'Append "10" ".',
-      'メモに"10"を"(a) 12',
     ];
 
     for (const text of ambiguousAfterInch) {
@@ -3027,6 +3026,405 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         code: 'ambiguous',
         reason: 'ambiguous_quoted_text',
         fallbackToPi: false,
+      });
+    }
+  });
+
+  it('prevents block and tail spans from starting inside a paired quoted region under quote ambiguity across delimiters and LF/CRLF while keeping valid complete blocks', () => {
+    const snapshot = makeSnapshot();
+
+    const crossingBlockCases: readonly {
+      readonly label: string;
+      readonly text: string;
+    }[] = [
+      { label: 'single quotes with inner straight quote (LF)', text: 'Append \'old "a\nb\' and "new' },
+      { label: 'single quotes with inner straight quote (CRLF)', text: 'Append \'old "a\r\nb\' and "new' },
+      { label: 'single quotes without inner straight quote (LF)', text: "Append 'old\nb' and \"new" },
+      { label: 'single quotes without inner straight quote (CRLF)', text: "Append 'old\r\nb' and \"new" },
+      { label: 'curly double quotes (LF)', text: 'Append “old "a\nb” and "new' },
+      { label: 'curly double quotes (CRLF)', text: 'Append “old "a\r\nb” and "new' },
+      { label: 'low-9 curly quotes (LF)', text: 'Append „old "a\nb” and "new' },
+      { label: 'guillemets (LF)', text: 'Append «old "a\nb» and "new' },
+      { label: 'CJK corner brackets (LF)', text: 'Append 「old "a\nb」 and "new' },
+      { label: 'CJK corner brackets (CRLF)', text: 'Append 「old "a\r\nb」 and "new' },
+      { label: 'backticks (LF)', text: 'Append `old "a\nb` and "new' },
+      { label: 'balanced straight quote before crossing single quote (LF)', text: 'Append "ok" and \'old\nb\' and "new' },
+    ];
+
+    for (const tc of crossingBlockCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.label).toBe(true);
+      expect(spans.blocks.length, tc.label).toBeGreaterThanOrEqual(1);
+      for (const block of spans.blocks) {
+        expect(isSpanSafeUnderQuoteAmbiguity(spans, block), `${tc.label} (${block.id})`).toBe(false);
+      }
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.label).toBe(true);
+      if (!aug.eligible) continue;
+
+      const decodedAppend = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('block_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decodedAppend, `${tc.label} append block_0`).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+
+      const decodedSave = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('block_0'),
+          win_app_explicit_save: noul(0.95),
+        }),
+      );
+      expect(decodedSave, `${tc.label} append+save`).toMatchObject({
+        kind: 'error',
+        fallbackToPi: false,
+      });
+    }
+
+    const crossingTailCases: readonly {
+      readonly label: string;
+      readonly text: string;
+    }[] = [
+      { label: 'single-quoted colon tail before unclosed straight quote', text: 'Append \'old: "a\' and "new' },
+      { label: 'curly-quoted colon tail before unclosed straight quote', text: 'Append “old: b” and "new' },
+      { label: 'CJK-quoted colon tail before unclosed straight quote', text: 'Append 「old: b」 and "new' },
+    ];
+
+    for (const tc of crossingTailCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.label).toBe(true);
+      expect(spans.tails.length, tc.label).toBeGreaterThanOrEqual(1);
+      expect(isSpanSafeUnderQuoteAmbiguity(spans, spans.tails[0]!), tc.label).toBe(false);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.label).toBe(true);
+      if (!aug.eligible) continue;
+      const decoded = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('tail_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded, `${tc.label} tail_0`).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+    }
+
+    const safeBlockCases: readonly {
+      readonly label: string;
+      readonly text: string;
+      readonly expectedText: string;
+    }[] = [
+      { label: 'clean LF block after plain header', text: 'Append to draft\nUse " for inches', expectedText: 'Use " for inches' },
+      { label: 'clean CRLF block after plain header', text: 'Append to draft\r\nUse " for inches', expectedText: 'Use " for inches' },
+      { label: 'clean LF block after closed single quote', text: 'Append \'header\' to draft\nUse " for inches', expectedText: 'Use " for inches' },
+      { label: 'clean LF block after closed straight quote with inner apostrophe', text: 'Append "say \'hi"\nIt\'s fine\nUse " for inches', expectedText: 'It\'s fine\nUse " for inches' },
+    ];
+
+    for (const tc of safeBlockCases) {
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.label).toBe(true);
+      if (!aug.eligible) continue;
+      const decoded = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('block_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded, tc.label).toMatchObject({
+        kind: 'control',
+        command: {
+          action: 'append',
+          text: tc.expectedText,
+        },
+      });
+    }
+  });
+
+  it('restores ordinary measurement sentences (sentence punctuation, feet/primes, escaped quotes, CJK trailing parentheses) while rejecting paired unclosed forms', () => {
+    const snapshot = makeSnapshot();
+
+    const positiveMeasurementCases: readonly {
+      readonly text: string;
+      readonly expected: readonly string[];
+      readonly rawExpected?: readonly string[];
+      readonly action: 'append' | 'replace';
+    }[] = [
+      { text: 'Append "The screen is 27" wide."', expected: ['The screen is 27" wide.'], action: 'append' },
+      {
+        text: 'Replace "Old 10" screen." with "New 27" screen."',
+        expected: ['Old 10" screen.', 'New 27" screen.'],
+        action: 'replace',
+      },
+      { text: 'Append "Board is 10" x 5\'"', expected: ["Board is 10\" x 5'"], action: 'append' },
+      { text: 'Append "Need 27" screen?"', expected: ['Need 27" screen?'], action: 'append' },
+      {
+        text: 'Append "10" \\"pro\\""',
+        expected: ['10" "pro"'],
+        rawExpected: ['10" \\"pro\\"'],
+        action: 'append',
+      },
+      { text: 'メモに"27"画面。"', expected: ['27"画面。'], action: 'append' },
+      { text: 'メモに"10"幅"（任意）を追加', expected: ['10"幅'], action: 'append' },
+      {
+        text: 'Append "10" \\"pro\\"".',
+        expected: ['10" "pro"'],
+        rawExpected: ['10" \\"pro\\"'],
+        action: 'append',
+      },
+    ];
+
+    for (const tc of positiveMeasurementCases) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.text).toBe(false);
+      expect(
+        spans.quoted.map((q) => q.text),
+        tc.text,
+      ).toEqual([...tc.expected]);
+      spans.quoted.forEach((q, idx) => {
+        const expectedRaw = tc.rawExpected?.[idx] ?? q.text;
+        expect(tc.text.slice(q.start, q.end), tc.text).toBe(expectedRaw);
+      });
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.text).toBe(true);
+      if (!aug.eligible) continue;
+
+      if (tc.action === 'append') {
+        const decoded = decodeWindowsAppDecision(
+          aug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('append'),
+            win_app_text_span: choice('quote_0'),
+            win_app_explicit_save: noul(0.05),
+          }),
+        );
+        expect(decoded, tc.text).toMatchObject({
+          kind: 'control',
+          command: { action: 'append', text: tc.expected[0] },
+        });
+      } else {
+        const decoded = decodeWindowsAppDecision(
+          aug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('replace'),
+            win_app_match_source: choice('quote_0'),
+            win_app_text_span: choice('quote_1'),
+            win_app_explicit_save: noul(0.05),
+          }),
+        );
+        expect(decoded, tc.text).toMatchObject({
+          kind: 'control',
+          command: { action: 'replace', match: tc.expected[0], text: tc.expected[1] },
+        });
+      }
+    }
+
+    // Paired unclosed negative forms must stay terminal ambiguous with no fabricated spans
+    const negativeMeasurementCases: readonly string[] = [
+      'Replace "Old 10" screen." with "(a)',
+      'Replace "Old 10" screen." with "New 27',
+      'Append "The screen is 27" wide." and "extra',
+      'Append "The screen is 27" "wide.',
+      'Append "Board is 10" x 5\'" and "extra',
+      'Append "Need 27" screen?" and "extra',
+      'Append "10" \\\\"',
+      'Replace "10" with " foo',
+    ];
+
+    for (const text of negativeMeasurementCases) {
+      const spans = extractOwnerTextSpans(text);
+      expect(spans.quotedAmbiguous, text).toBe(true);
+      expect(spans.quoted, text).toEqual([]);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text, snapshot });
+      expect(aug.eligible, text).toBe(true);
+      if (!aug.eligible) continue;
+      const lastTokId = spans.tokens[spans.tokens.length - 1]?.id ?? 'tok_0';
+      const decoded = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('owner_span'),
+          win_app_match_start: choice('tok_0'),
+          win_app_match_end: choice('tok_0'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice(lastTokId),
+          win_app_text_end: choice(lastTokId),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded, text).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+    }
+  });
+
+  it('refuses unclosed non-spacing-script replacements at decoder level when an opener-ambiguous inch span mixes with unquoted operands, while preserving balanced replacements and safe measurement appends', () => {
+    const snapshot = makeSnapshot();
+
+    const unclosedCjkReplaceCases: readonly string[] = [
+      'メモの"10"を"明日の12',
+      'メモの"10"を"明日の 12',
+      '把"10"改成"明天的12',
+      '把"10"改成"明天的 12',
+      'メモに"10"を"(a) 12',
+      'メモの＂10＂を＂明日の12',
+      'メモの＂10＂を＂明日の 12',
+    ];
+
+    for (const text of unclosedCjkReplaceCases) {
+      const aug = buildWindowsAppDecisionAugmentation({ text, snapshot });
+      expect(aug.eligible, text).toBe(true);
+      if (!aug.eligible) continue;
+
+      // Never expose internal quote-resolution metadata in model statePatch or questions
+      const serialized = JSON.stringify({ statePatch: aug.statePatch, questions: aug.questions });
+      expect(serialized, text).not.toContain('hasOpenerAmbiguousInchSpan');
+      expect(serialized, text).not.toContain('nonStraightQuotePairs');
+
+      const lastTokId = aug.ownerSpans?.tokens[aug.ownerSpans.tokens.length - 1]?.id ?? 'tok_0';
+      const combinations: readonly {
+        readonly label: string;
+        readonly overrides: Record<string, unknown>;
+      }[] = [
+        {
+          label: 'quote_0 + token_range',
+          overrides: {
+            win_app_match_source: choice('quote_0'),
+            win_app_text_span: choice('token_range'),
+            win_app_text_start: choice(lastTokId),
+            win_app_text_end: choice(lastTokId),
+          },
+        },
+        {
+          label: 'owner_span + token_range',
+          overrides: {
+            win_app_match_source: choice('owner_span'),
+            win_app_match_start: choice('tok_0'),
+            win_app_match_end: choice('tok_0'),
+            win_app_text_span: choice('token_range'),
+            win_app_text_start: choice(lastTokId),
+            win_app_text_end: choice(lastTokId),
+          },
+        },
+        {
+          label: 'owner_span + quote_0',
+          overrides: {
+            win_app_match_source: choice('owner_span'),
+            win_app_match_start: choice(lastTokId),
+            win_app_match_end: choice(lastTokId),
+            win_app_text_span: choice('quote_0'),
+          },
+        },
+      ];
+
+      for (const combo of combinations) {
+        const decoded = decodeWindowsAppDecision(
+          aug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('replace'),
+            win_app_explicit_save: noul(0.05),
+            ...combo.overrides,
+          }),
+        );
+        expect(decoded, `${text} (${combo.label})`).toMatchObject({
+          kind: 'error',
+          code: 'ambiguous',
+          reason: 'ambiguous_quoted_text',
+          fallbackToPi: false,
+        });
+      }
+    }
+
+    // Balanced CJK measurement replace and selection replace still succeed verbatim
+    const balancedCjkReplace = 'メモの"10"幅"を"27"幅"に置換';
+    const balancedAug = buildWindowsAppDecisionAugmentation({ text: balancedCjkReplace, snapshot });
+    expect(balancedAug.eligible).toBe(true);
+    if (balancedAug.eligible) {
+      const decoded = decodeWindowsAppDecision(
+        balancedAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('quote_0'),
+          win_app_text_span: choice('quote_1'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded).toMatchObject({
+        kind: 'control',
+        command: { action: 'replace', match: '10"幅', text: '27"幅' },
+      });
+    }
+
+    const selectionSnapshot = makeSnapshot(makeRichV2Context(), [
+      {
+        viewId: 'notes_editor',
+        title: 'Draft',
+        front: true,
+        selection: '10"幅',
+      },
+    ]);
+    const selectionCjkReplace = '選択部分を"27"幅"に置換';
+    const selectionAug = buildWindowsAppDecisionAugmentation({
+      text: selectionCjkReplace,
+      snapshot: selectionSnapshot,
+    });
+    expect(selectionAug.eligible).toBe(true);
+    if (selectionAug.eligible) {
+      const decoded = decodeWindowsAppDecision(
+        selectionAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('snapshot_selection'),
+          win_app_text_span: choice('quote_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded).toMatchObject({
+        kind: 'control',
+        command: { action: 'replace', match: '10"幅', text: '27"幅' },
       });
     }
   });

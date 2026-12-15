@@ -2794,6 +2794,17 @@ function decodeControlPlan(
           'The text to replace exceeded the single-request span or token bound. Please highlight it or isolate it in quotes.',
         );
       }
+      if (
+        augmentation.ownerSpans.hasOpenerAmbiguousInchSpan &&
+        (!textSpanChoice.startsWith('quote_') ||
+          (!source.startsWith('quote_') && source !== 'snapshot_selection'))
+      ) {
+        return terminalError(
+          'ambiguous',
+          'ambiguous_quoted_text',
+          'The straight quotes and measurement marks in that replacement are ambiguous. Please wrap both sides in balanced quotes or escape inner quotes.',
+        );
+      }
 
       let resolvedMatch: ResolvedSpan;
       if (source === 'snapshot_selection') {
