@@ -5498,6 +5498,186 @@ describe('windows-app-decision-adapter', () => {
         }
         expect(raceHarness.sentCommands, `${tc.label} (pre-dispatch race)`).toHaveLength(0);
       }
+
+      // Combined planner + adapter + broker check on a single-window snapshot (the exact shape that
+      // previously triggered the background-window fallback in both planner and broker):
+      const singleWindowFrontSnapshot: WorkspaceSnapshot = {
+        ...draftSnapshot,
+        windows: [
+          { viewId: 'win-draft-primary', title: 'Reply draft', state: 'open', front: true, selection: secretSelection },
+        ],
+      };
+      const singleWindowBackgroundSnapshot: WorkspaceSnapshot = {
+        ...draftSnapshot,
+        windows: [
+          { viewId: 'win-draft-primary', title: 'Reply draft', state: 'open', front: false, selection: secretSelection },
+        ],
+      };
+
+      // C1. Single-window focus loss without revision, selection text, or viewId change -> zero send, zero leak
+      //     (both planner+adapter revalidation and immediate pre-dispatch broker race).
+      const singleLossText = 'Replace that with "16:00"';
+      for (const stage of ['pre-execute', 'pre-dispatch'] as const) {
+        const lossHarness = createTestHarness({ snapshot: singleWindowFrontSnapshot });
+        const lossPrep = windowsTurn.run(lossHarness.origin, () =>
+          prepareWindowsAppDecisionRequest(lossHarness.request, makeBaseDecisionRequest(singleLossText), {
+            text: singleLossText,
+          }),
+        );
+        expect(lossPrep.status, `single-window ${stage}`).toBe('eligible');
+        if (lossPrep.status !== 'eligible') return;
+        expect(JSON.stringify(lossPrep.request), `single-window ${stage} outbound`).not.toContain(secretSelection);
+        const lossResp = makeNativeDecisionResponse(lossPrep.request, {
+          whole_request: noul(0.99),
+          needs_confirmation: noul(0.01),
+          win_app_route: choice('control', 0.99),
+          win_app_control_action: choice('replace', 0.99),
+          win_app_control_target: choice('t_1', 0.99),
+          win_app_text_span: choice('quote_0', 0.99),
+          win_app_match_source: choice('snapshot_selection', 0.99),
+          win_app_explicit_save: noul(0.05),
+        });
+        if (stage === 'pre-execute') {
+          lossHarness.broker.updateSnapshot(OWNER_ID, lossHarness.sessionId, singleWindowBackgroundSnapshot, CLIENT_ID);
+        } else {
+          const origDispatch = lossHarness.broker.dispatchWindowsControlV2.bind(lossHarness.broker);
+          vi.spyOn(lossHarness.broker, 'dispatchWindowsControlV2').mockImplementation(async (binding, command, sig, opts) => {
+            lossHarness.broker.updateSnapshot(OWNER_ID, lossHarness.sessionId, singleWindowBackgroundSnapshot, CLIENT_ID);
+            return origDispatch(binding, command, sig, opts);
+          });
+        }
+        const lossOutcome = await windowsTurn.run(lossHarness.origin, () =>
+          executeWindowsAppDecisionOutcome(lossHarness.request, lossPrep, lossResp, new AbortController().signal, {
+            timeZone: OWNER_ZONE,
+          }),
+        );
+        expect(lossOutcome.kind, `single-window ${stage}`).toBe('error');
+        if (lossOutcome.kind === 'error') {
+          expect(lossOutcome.code, `single-window ${stage}`).toBe('stale');
+          expect(lossOutcome.dispatchState, `single-window ${stage}`).toBe('not_sent');
+          expect(JSON.stringify(lossOutcome), `single-window ${stage}`).not.toContain(secretSelection);
+        }
+        expect(lossHarness.sentCommands, `single-window ${stage}`).toHaveLength(0);
+      }
+
+      // C2. Background-only single window at bind/prepare time -> no snapshot_selection offered or bound, forged answer refused with zero send.
+      const bgHarness = createTestHarness({ snapshot: singleWindowBackgroundSnapshot });
+      const bgPrep = windowsTurn.run(bgHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(bgHarness.request, makeBaseDecisionRequest(singleLossText), {
+          text: singleLossText,
+        }),
+      );
+      expect(bgPrep.status).toBe('eligible');
+      if (bgPrep.status !== 'eligible') return;
+      expect(bgPrep.binding.snapshotSelection).toBeUndefined();
+      expect(bgPrep.augmentation.snapshotSelection).toBeUndefined();
+      expect(bgPrep.augmentation.selectionWindowViewId).toBeUndefined();
+      expect(JSON.stringify(bgPrep.request)).not.toContain(secretSelection);
+      const matchSourceQuestion = bgPrep.request.questions['win_app_match_source'] as
+        | { readonly criteria?: Record<string, string> }
+        | undefined;
+      expect(matchSourceQuestion?.criteria?.['snapshot_selection']).toBeUndefined();
+      const forgedBgResp = makeNativeDecisionResponse(bgPrep.request, {
+        whole_request: noul(0.99),
+        needs_confirmation: noul(0.01),
+        win_app_route: choice('control', 0.99),
+        win_app_control_action: choice('replace', 0.99),
+        win_app_control_target: choice('t_1', 0.99),
+        win_app_text_span: choice('quote_0', 0.99),
+        win_app_match_source: choice('snapshot_selection', 0.99),
+        win_app_explicit_save: noul(0.05),
+      });
+      const bgOutcome = await windowsTurn.run(bgHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(bgHarness.request, bgPrep, forgedBgResp, new AbortController().signal, {
+          timeZone: OWNER_ZONE,
+        }),
+      );
+      expect(bgOutcome.kind).toBe('error');
+      if (bgOutcome.kind === 'error') {
+        expect(bgOutcome.dispatchState).toBe('not_sent');
+        expect(JSON.stringify(bgOutcome)).not.toContain(secretSelection);
+      }
+      expect(bgHarness.sentCommands).toHaveLength(0);
+
+      // C3. Genuine single-front window success on the same combined path -> dispatches exact replace once with zero outbound raw leak.
+      const okHarness = createTestHarness({ snapshot: singleWindowFrontSnapshot });
+      const okPrep = windowsTurn.run(okHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(okHarness.request, makeBaseDecisionRequest(singleLossText), {
+          text: singleLossText,
+        }),
+      );
+      expect(okPrep.status).toBe('eligible');
+      if (okPrep.status !== 'eligible') return;
+      expect(JSON.stringify(okPrep.request)).not.toContain(secretSelection);
+      const okResp = makeNativeDecisionResponse(okPrep.request, {
+        whole_request: noul(0.99),
+        needs_confirmation: noul(0.01),
+        win_app_route: choice('control', 0.99),
+        win_app_control_action: choice('replace', 0.99),
+        win_app_control_target: choice('t_1', 0.99),
+        win_app_text_span: choice('quote_0', 0.99),
+        win_app_match_source: choice('snapshot_selection', 0.99),
+        win_app_explicit_save: noul(0.05),
+      });
+      const okOutcome = await windowsTurn.run(okHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(okHarness.request, okPrep, okResp, new AbortController().signal, {
+          timeZone: OWNER_ZONE,
+          createCommandId: () => 'cmd-single-front-ok',
+        }),
+      );
+      expect(okOutcome.kind).toBe('control_applied');
+      if (okOutcome.kind === 'control_applied') {
+        expect(okOutcome.plan.selectionMatchRequired).toBe(true);
+        expect(okOutcome.plan.selectionWindowViewId).toBe('win-draft-primary');
+      }
+      expect(okHarness.sentCommands).toEqual([
+        {
+          commandId: 'cmd-single-front-ok',
+          operation: 'control',
+          revision: 'rev-sel',
+          ref: 'draft_body',
+          action: 'replace',
+          match: secretSelection,
+          text: '16:00',
+        },
+      ]);
+
+      // C4. Unrelated control action remains unaffected when no window is front:true (even with a background selection present).
+      const unrelatedHarness = createTestHarness({ snapshot: singleWindowBackgroundSnapshot });
+      const unrelatedText = 'Turn on dark mode';
+      const unrelatedPrep = windowsTurn.run(unrelatedHarness.origin, () =>
+        prepareWindowsAppDecisionRequest(unrelatedHarness.request, makeBaseDecisionRequest(unrelatedText), {
+          text: unrelatedText,
+        }),
+      );
+      expect(unrelatedPrep.status).toBe('eligible');
+      if (unrelatedPrep.status !== 'eligible') return;
+      expect(JSON.stringify(unrelatedPrep.request)).not.toContain(secretSelection);
+      const unrelatedResp = makeNativeDecisionResponse(unrelatedPrep.request, {
+        whole_request: noul(0.99),
+        needs_confirmation: noul(0.01),
+        win_app_route: choice('control', 0.99),
+        win_app_control_action: choice('enable', 0.99),
+        win_app_control_target: choice('t_0', 0.99),
+        win_app_explicit_save: noul(0.05),
+      });
+      const unrelatedOutcome = await windowsTurn.run(unrelatedHarness.origin, () =>
+        executeWindowsAppDecisionOutcome(unrelatedHarness.request, unrelatedPrep, unrelatedResp, new AbortController().signal, {
+          timeZone: OWNER_ZONE,
+          createCommandId: () => 'cmd-unrelated-no-front-ok',
+        }),
+      );
+      expect(unrelatedOutcome.kind).toBe('control_applied');
+      expect(JSON.stringify(unrelatedOutcome)).not.toContain(secretSelection);
+      expect(unrelatedHarness.sentCommands).toEqual([
+        {
+          commandId: 'cmd-unrelated-no-front-ok',
+          operation: 'control',
+          revision: 'rev-sel',
+          ref: 'sw_dark',
+          action: 'enable',
+        },
+      ]);
     });
 
     it('Item 2: aligns omitted request.intent with resolver default data, rejects contradictions and legacy bridges, and supports mixed query + show', async () => {
