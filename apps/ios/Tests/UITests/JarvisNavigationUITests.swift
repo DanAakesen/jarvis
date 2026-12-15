@@ -1230,17 +1230,29 @@ final class JarvisNavigationUITests: XCTestCase {
         picture("\(route)-open-note-back")
 
         // Scroll to the end of the long dark note and verify bottom end clearance above the single-row toolbar.
-        let initialBodyMaxY = noteBody.frame.maxY
-        let toolbarLimit = toolbarFrame.minY + 2
+        let initialBodyFrame = noteBody.frame
+        let initialBodyMaxY = initialBodyFrame.maxY
+        XCTAssertFalse(initialBodyFrame.isEmpty, "[\(route)] Initial note body frame must be valid before scrolling")
+        XCTAssertFalse(toolbarFrame.isEmpty, "[\(route)] Initial open-note toolbar frame must be valid before scrolling")
         XCTAssertGreaterThan(initialBodyMaxY, toolbarFrame.minY,
                              "[\(route)] Synthetic long note must overflow the initial viewport before scrolling")
-        for _ in 0..<12 where noteBody.frame.maxY > toolbarLimit {
+        for _ in 0..<12 {
+            let currentBodyFrame = noteBody.frame
+            if !currentBodyFrame.isEmpty {
+                let currentToolbarFrame = noteToolbar.frame
+                if !currentToolbarFrame.isEmpty && currentBodyFrame.maxY <= currentToolbarFrame.minY + 2 {
+                    break
+                }
+            }
             noteScroll.swipeUp()
         }
         let scrolledBodyFrame = noteBody.frame
+        let scrolledToolbarFrame = noteToolbar.frame
+        XCTAssertFalse(scrolledBodyFrame.isEmpty, "[\(route)] Final note body frame must be valid")
+        XCTAssertFalse(scrolledToolbarFrame.isEmpty, "[\(route)] Final open-note toolbar frame must be valid")
         XCTAssertLessThan(scrolledBodyFrame.maxY, initialBodyMaxY - 120, "[\(route)] Long note must scroll cleanly")
-        XCTAssertLessThanOrEqual(scrolledBodyFrame.maxY, toolbarLimit,
-                                 "[\(route)] Final note line must scroll clear above the bottom toolbar: \(scrolledBodyFrame) vs \(toolbarFrame)")
+        XCTAssertLessThanOrEqual(scrolledBodyFrame.maxY, scrolledToolbarFrame.minY + 2,
+                                 "[\(route)] Final note line must scroll clear above the bottom toolbar: \(scrolledBodyFrame) vs \(scrolledToolbarFrame)")
         picture("\(route)-open-note-scrolled-end")
 
         // Keyboard up: focusing the body swaps smoothly to the keyboard bar; Hide keyboard restores the single-row bar.
@@ -1385,12 +1397,22 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertTrue(toolbarInset.contains(moreFrame),
                       "[\(route)] More must not clip out of note.toolbar at large text")
         XCTAssertTrue(element("note.tool.undo").exists, "[\(route)] Formatting tools must remain available at large text")
-        let toolbarLimit = toolbarFrame.minY + 2
-        for _ in 0..<12 where noteBody.frame.maxY > toolbarLimit {
+        for _ in 0..<12 {
+            let currentBodyFrame = noteBody.frame
+            if !currentBodyFrame.isEmpty {
+                let currentToolbarFrame = noteToolbar.frame
+                if !currentToolbarFrame.isEmpty && currentBodyFrame.maxY <= currentToolbarFrame.minY + 2 {
+                    break
+                }
+            }
             noteScroll.swipeUp()
         }
-        XCTAssertLessThanOrEqual(noteBody.frame.maxY, toolbarLimit,
-                                 "[\(route)] End of long note must clear toolbar at large text")
+        let finalBodyFrame = noteBody.frame
+        let finalToolbarFrame = noteToolbar.frame
+        XCTAssertFalse(finalBodyFrame.isEmpty, "[\(route)] Final note body frame must be valid at large text")
+        XCTAssertFalse(finalToolbarFrame.isEmpty, "[\(route)] Final open-note toolbar frame must be valid at large text")
+        XCTAssertLessThanOrEqual(finalBodyFrame.maxY, finalToolbarFrame.minY + 2,
+                                 "[\(route)] End of long note must clear toolbar at large text: \(finalBodyFrame) vs \(finalToolbarFrame)")
         picture("\(route)-open-note-large-text")
         return true
     }

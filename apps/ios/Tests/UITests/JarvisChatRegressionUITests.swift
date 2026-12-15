@@ -955,14 +955,15 @@ final class JarvisChatRegressionUITests: XCTestCase {
     ) {
         let start = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
         let end = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
-        let dockTop = dock.exists ? dock.frame.minY : 0
         let maxSwipes = fast ? 10 : 12
         for _ in 0..<maxSwipes {
             if finalTimestamp.exists {
                 let tsFrame = finalTimestamp.frame
-                let effectiveDockTop = dockTop > 0 ? dockTop : (dock.exists ? dock.frame.minY : 0)
-                if !tsFrame.isEmpty && effectiveDockTop > 0 && tsFrame.maxY <= effectiveDockTop + 1.5 {
-                    break
+                if !tsFrame.isEmpty, dock.exists {
+                    let dockFrame = dock.frame
+                    if !dockFrame.isEmpty && tsFrame.maxY <= dockFrame.minY + 1.5 {
+                        break
+                    }
                 }
             }
             if fast {
