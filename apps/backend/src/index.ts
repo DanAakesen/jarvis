@@ -1292,6 +1292,8 @@ try {
     ? createVoiceRelayModule({
       ...(voiceVision ? { vision: voiceVision } : {}),
       ...(visionWatch ? { visionWatch } : {}),
+      ...(config.voiceControlTimingEnabled ? { windowsControlTimingEnabled: true } : {}),
+      ...(config.voiceIncrementalPrepEnabled ? { windowsIncrementalPrepEnabled: true } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('Voice identity unavailable');

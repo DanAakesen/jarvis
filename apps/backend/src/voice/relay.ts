@@ -1,4 +1,6 @@
 import { WindowsVoiceVision } from './windows-vision.js';
+import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
+import { createWindowsVoiceIncrementalPrep } from './windows-incremental-prep.js';
 import { IphoneVoiceVision, type VoiceFrameCaptioner } from './iphone-vision.js';
 import { isWindowsClientId, withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { randomUUID } from 'node:crypto';
@@ -64,6 +66,7 @@ interface InputGroup {
   // A completed reply has been given to this turn, so a later delegation is a new request.
   answered?: boolean;
   scrollStopAttempted?: boolean;
+  scrollStopText?: string;
   scrollStopTask?: Promise<ActiveScrollStopOutcome | null>;
   nextEventSequence: number;
 }
@@ -92,6 +95,10 @@ export interface VoiceRelayOptions {
   readonly visionWatch?: Pick<VisionWatchService, 'registerVoice'>;
   readonly drainTimeoutMs?: number;
   readonly clock?: VoiceRelayClock;
+  /** Optional local opt-in for P0 Windows Voice control timing v1 (#2581). Default false. */
+  readonly windowsControlTimingEnabled?: boolean;
+  /** Optional local opt-in for side-effect-free Windows Voice delta prep & safe quiet wait (#2581). Default false. */
+  readonly windowsIncrementalPrepEnabled?: boolean;
 }
 
 /** Time source for the quiet windows and waits that decide when Dan's turn or a reply is closed. Tests supply one they advance by hand. */
@@ -188,6 +195,8 @@ function registerVoiceRoute(
   visionWatch?: VoiceRelayOptions['visionWatch'],
   drainTimeoutMs = CLEAN_END_TIMEOUT_MS,
   clock: VoiceRelayClock = realClock,
+  windowsControlTimingEnabled = false,
+  windowsIncrementalPrepEnabled = false,
 ): void {
   app.get('/voice', { websocket: true }, (browser, request) => {
     const controller = new AbortController();
@@ -247,6 +256,16 @@ function registerVoiceRoute(
       if (grant) app.workspaceCommands.windowsBrowser.revokeGrant(grant);
     };
     const windowsVision = new WindowsVoiceVision();
+    const windowsControlTiming = createWindowsVoiceControlTiming({
+      enabled: windowsControlTimingEnabled,
+      now: () => clock.now(),
+      sendClient: (event) => sendClient(event),
+      log,
+    });
+    const windowsPrep = createWindowsVoiceIncrementalPrep({
+      enabled: windowsIncrementalPrepEnabled,
+      request,
+    });
     let receivedAudio = false;
     let microphoneActive = false;
     let microphoneMuted = true;
@@ -706,6 +725,15 @@ function registerVoiceRoute(
         return;
       }
       group.lastDeltaAt = clock.now();
+      const deltaRevision = windowsControlTiming.recordDelta(group.id, group.lastDeltaAt);
+      windowsPrep.onDelta({
+        groupId: group.id,
+        text: group.text,
+        revision: deltaRevision,
+        origin: resolveDispatchWindowsOrigin(group.windowsOrigin),
+        contextRevision: windowsContextRevision,
+        visualSource: windowsVision.currentSource,
+      });
       // Direct replies can arrive as one audio burst. Reflect the wait after a quiet input
       // without closing the transcript or interrupting an ongoing delegated turn.
       const resumed = waitingForDirectReply;
@@ -765,6 +793,7 @@ function registerVoiceRoute(
     const persistDelegatedTurn = async (group: InputGroup, delegationId: string, signal: AbortSignal) => {
       const waitStartedAt = clock.now();
       const deadline = waitStartedAt + VOICE_TRANSCRIPT_MAX_WAIT_MS;
+      let quietShortened = false;
       for (;;) {
         signal.throwIfAborted();
         const now = clock.now();
@@ -776,9 +805,16 @@ function registerVoiceRoute(
         }
         // A turn that is already stored cannot grow, so there is nothing left to wait for.
         if (group.locked) break;
+        const quietDecision = windowsPrep.quietWaitMs({
+          text: group.text,
+          revision: windowsControlTiming.latestRevision(group.id),
+          hasWindowsOrigin: Boolean(group.windowsOrigin),
+          origin: resolveDispatchWindowsOrigin(group.windowsOrigin),
+        });
+        quietShortened = quietDecision.shortened;
         const quietFor = now - group.lastDeltaAt;
-        if (quietFor >= VOICE_TURN_QUIET_MS) break;
-        await delay(clock, Math.min(deadline - now, VOICE_TURN_QUIET_MS - quietFor), signal);
+        if (quietFor >= quietDecision.waitMs) break;
+        await delay(clock, Math.min(deadline - now, quietDecision.waitMs - quietFor), signal);
       }
       signal.throwIfAborted();
       if (!group.text.trim()) {
@@ -797,9 +833,8 @@ function registerVoiceRoute(
       const message = await persistOwnerGroup(group, 'delegated');
       if (signal.aborted || controller.signal.aborted || !termination.isActive ||
           pendingDelegationGroup !== group) return;
-      const turnProactiveContext = await refreshProactiveContext();
-      if (signal.aborted || controller.signal.aborted || !termination.isActive ||
-          pendingDelegationGroup !== group) return;
+      const proactivePromise = refreshProactiveContext();
+      void proactivePromise.catch(() => {});
       log.info({
         delegationId,
         groupId: group.id,
@@ -815,18 +850,36 @@ function registerVoiceRoute(
       // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up. A turn it answers is
       // timed from here, so its log covers Decision, the open and the read rather than only the handover to speech.
       const fastPathStartedAt = clock.now();
-      const preStopFastPath: WindowsFastPathOutcome | undefined = preStop?.wholeRequest
+      const preStopMatchesFinalText = Boolean(preStop?.wholeRequest && turnText.trim() === group.scrollStopText);
+      const preStopFastPath: WindowsFastPathOutcome | undefined = preStopMatchesFinalText && preStop
         ? {
           reply: preStop.reply,
           answerNote: preStop.note,
           terminalStatus: preStop.stopped ? 'completed' : 'unverified',
         }
         : undefined;
+      const timingAttempt = !preStopFastPath && dispatchOrigin && app.reflexClassifier
+        ? windowsControlTiming.beginAttempt(group.id, { quietShortened })
+        : undefined;
+      const preparedTargets = timingAttempt && dispatchOrigin
+        ? await windowsPrep.takeTargets({
+          groupId: group.id,
+          text: turnText,
+          revision: windowsControlTiming.latestRevision(group.id),
+          origin: dispatchOrigin,
+          contextRevision: windowsContextRevision,
+          visualSource: windowsVision.currentSource,
+          signal: captureSignal,
+        })
+        : undefined;
+      timingAttempt?.setPrepReused(preparedTargets !== undefined);
       const fastPathRun = !preStopFastPath && dispatchOrigin && app.reflexClassifier
         ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, dispatchOrigin, captureSignal, {
           mode: 'final',
           turnId: group.id,
           turnLedger: app.windowsAppTurnLedger,
+          ...(preparedTargets ? { precomputedTargets: preparedTargets } : {}),
+          ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
         })
         : undefined;
       const iphoneCapture = !dispatchOrigin && iphoneVision
@@ -841,27 +894,32 @@ function registerVoiceRoute(
       if (fastPath?.reply) windowsCaptureController.abort();
       const visualContext = fastPath?.reply ? undefined
         : dispatchOrigin ? await windowsCapture : iphoneCapture?.context;
+      const turnProactiveContext = fastPath?.reply ? undefined : await proactivePromise;
       if (signal.aborted || controller.signal.aborted || !termination.isActive ||
           pendingDelegationGroup !== group) {
+        const superseded = pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
+          termination.isActive;
+        if (superseded) timingAttempt?.finish({ kind: 'superseded' });
+        else timingAttempt?.finish({ kind: 'unknown' }, { emitToClient: false });
         // The fast path's reply was ready but is never spoken: the call ended or Dan's newer turn took over.
         if (fastPath?.reply) {
           log.info({
             channel: 'voice',
-            outcome: pendingDelegationGroup !== group && !signal.aborted && !controller.signal.aborted &&
-              termination.isActive ? 'superseded' : 'cancelled',
+            outcome: superseded ? 'superseded' : 'cancelled',
             ...(fastPath.terminalStatus ? { terminalStatus: fastPath.terminalStatus } : {}),
             transcriptToDoneMs: Math.round(clock.now() - fastPathStartedAt),
           }, 'voice.fast_path_turn');
         }
         return;
       }
+      timingAttempt?.finish({ kind: 'fast_path', fastPath });
       iphoneCapture?.commit();
       const owner = request.principal!.objectId;
       // A turn the fast path answered just before this one in the session never reached PI; PI hears it once now.
       const earlierAnswer = fastPath?.reply ? undefined : takeFastPathAnswer(owner, 'voice', message.sessionId);
-      const turnFastPath = earlierAnswer
-        ? { ...fastPath, note: fastPath?.note ? `${earlierAnswer}\n${fastPath.note}` : earlierAnswer }
-        : fastPath;
+      const preStopNote = !preStopMatchesFinalText && preStop?.note ? preStop.note : undefined;
+      const combinedNote = [earlierAnswer, preStopNote, fastPath?.note].filter(Boolean).join('\n') || undefined;
+      const turnFastPath = combinedNote ? { ...fastPath, note: combinedNote } : fastPath;
       if (fastPath?.reply) rememberFastPathAnswer(owner, 'voice', message.sessionId, fastPath.answerNote);
       const piOrigin = resolveDispatchWindowsOrigin(dispatchOrigin);
       const screenNote = fastPath?.reply ? undefined : app.workspaceCommands.windowsScreen(piOrigin);
@@ -925,6 +983,10 @@ function registerVoiceRoute(
         language,
       }, 'voice.delegation_received');
       clearInputWait();
+      windowsControlTiming.supersedeActive(group.id);
+      if (pendingDelegationGroup && pendingDelegationGroup !== group) {
+        windowsPrep.invalidate('delegation_superseded');
+      }
       group.delegationId = value.id;
       const pending = new AbortController();
       pendingDelegation?.abort();
@@ -965,18 +1027,36 @@ function registerVoiceRoute(
       const known = app.workspaceCommands.windowsBrowserScrollState?.(dispatchOrigin, dispatchOrigin.tabId);
       if (!known?.supportsContinuousScroll || !known.continuousScrollActive) return;
       group.scrollStopAttempted = true;
+      group.scrollStopText = text;
+      const stopAttempt = windowsControlTiming.beginAttempt(group.id);
       const stopTask = tryStopActiveWindowsContinuousScroll(
         request,
         app.reflexClassifier,
         text,
         dispatchOrigin,
         AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
+        { timingHooks: stopAttempt.hooks },
       ).then(outcome => {
-        if (outcome && sessionId && request.principal) {
-          rememberFastPathAnswer(request.principal.objectId, 'voice', sessionId, outcome.note);
+        if (outcome) {
+          stopAttempt.finish({
+            kind: 'fast_path',
+            fastPath: {
+              reply: outcome.reply,
+              answerNote: outcome.note,
+              terminalStatus: outcome.stopped ? 'completed' : 'unverified',
+            },
+          });
+          if (sessionId && request.principal) {
+            rememberFastPathAnswer(request.principal.objectId, 'voice', sessionId, outcome.note);
+          }
+        } else {
+          stopAttempt.abandon();
         }
         return outcome;
-      }, () => null);
+      }, () => {
+        stopAttempt.abandon();
+        return null;
+      });
       group.scrollStopTask = stopTask;
       const tracked = stopTask.then(() => undefined);
       delegationTasks.add(tracked);
@@ -1211,6 +1291,8 @@ function registerVoiceRoute(
       finishRunningTools();
       statusAnnouncer?.close();
       iphoneVision?.close();
+      windowsPrep.close();
+      windowsControlTiming.close();
       unregisterVisionVoice?.();
       unregisterVisionVoice = undefined;
       if (activeOutput) {
@@ -1378,6 +1460,7 @@ function registerVoiceRoute(
         if (event.windowsTabGrant !== undefined && (receivedAudio || event.windowsOrigin === undefined)) {
           closeSession(1008, 'Invalid Windows tab context'); return;
         }
+        const firstAudio = !receivedAudio;
         receivedAudio = true;
         if (event.windowsOrigin !== undefined && !windowsOrigin) {
           const bound = withVoiceTab(
@@ -1389,6 +1472,9 @@ function registerVoiceRoute(
           }
           windowsOrigin = bound;
           if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
+        }
+        if (firstAudio) {
+          windowsControlTiming.negotiate(event.timingVersion, Boolean(windowsOrigin));
         }
         carPlay = !windowsOrigin && event.surface === 'carplay';
         const providerEvent = { type: 'session.input_audio.append', audio: event.audio };
@@ -1408,7 +1494,10 @@ function registerVoiceRoute(
         receiveWindowsContext(event);
         return;
       }
-      if (windowsVision.receive(event)) return;
+      if (windowsVision.receive(event)) {
+        if (event.type === 'jarvis.voice.visual.source') windowsPrep.invalidate('visual_source');
+        return;
+      }
       if (!windowsOrigin && iphoneVision?.receive(event)) return;
       if (event.type === 'jarvis.camera.state' && event.on === true ||
           event.type === 'jarvis.screen.context') {
@@ -1463,12 +1552,14 @@ function registerVoiceRoute(
         if (isWindowsClientId(grant)) revokeWindowsGrant(grant);
         windowsOrigin = { clientId: current.clientId, ownerId: current.ownerId, surface: current.surface,
           ...(current.tabId ? { tabId: current.tabId } : {}) };
+        windowsPrep.invalidate('grant_changed');
         answer(false, 'refused');
         return;
       }
       if (current.grant && !(next.grant === current.grant && next.tabId === current.tabId)) revokeWindowsGrant(current.grant);
       if (next.grant) windowsGrants.add(next.grant);
       windowsOrigin = next;
+      windowsPrep.invalidate(next.grant !== current.grant ? 'grant_changed' : 'context_revision');
       answer(true, next.grant ? 'shared' : 'unshared');
     }
 
@@ -1553,6 +1644,8 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         options.visionWatch,
         options.drainTimeoutMs,
         options.clock,
+        options.windowsControlTimingEnabled,
+        options.windowsIncrementalPrepEnabled,
       );
     },
   };

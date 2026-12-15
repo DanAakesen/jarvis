@@ -50,6 +50,10 @@ export interface BackendConfig {
   inboxNudgesEnabled: boolean;
   /** Owner session tokens (JARVIS_OWNER_SESSION_ENABLED). False keeps the backend accepting Entra tokens only. */
   ownerSessionEnabled: boolean;
+  /** Optional local opt-in for P0 Windows Voice control timing v1 (JARVIS_VOICE_CONTROL_TIMING_ENABLED). Default false. */
+  voiceControlTimingEnabled: boolean;
+  /** Optional local opt-in for side-effect-free Windows Voice delta prep & safe quiet wait (JARVIS_VOICE_INCREMENTAL_PREP_ENABLED). Default false. */
+  voiceIncrementalPrepEnabled: boolean;
   phone?: {
     acsEndpoint: string;
     acsResourceId: string;
@@ -332,6 +336,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (ownerSessionSetting !== undefined && ownerSessionSetting !== 'true' && ownerSessionSetting !== 'false') {
     throw new ConfigurationError('JARVIS_OWNER_SESSION_ENABLED must be true or false');
   }
+  const voiceControlTimingSetting = env.JARVIS_VOICE_CONTROL_TIMING_ENABLED;
+  if (voiceControlTimingSetting !== undefined && voiceControlTimingSetting !== 'true' && voiceControlTimingSetting !== 'false') {
+    throw new ConfigurationError('JARVIS_VOICE_CONTROL_TIMING_ENABLED must be true or false');
+  }
+  const voiceIncrementalPrepSetting = env.JARVIS_VOICE_INCREMENTAL_PREP_ENABLED;
+  if (voiceIncrementalPrepSetting !== undefined && voiceIncrementalPrepSetting !== 'true' && voiceIncrementalPrepSetting !== 'false') {
+    throw new ConfigurationError('JARVIS_VOICE_INCREMENTAL_PREP_ENABLED must be true or false');
+  }
   const auth = loadAuthConfig(env);
   const backendLogs = loadBackendLogsConfig(env);
   const backendLogProbe = loadBackendLogProbeConfig(env);
@@ -372,6 +384,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     inboxEnabled: env.JARVIS_INBOX_ENABLED === 'true',
     inboxNudgesEnabled: env.JARVIS_INBOX_NUDGES_ENABLED === 'true',
     ownerSessionEnabled: ownerSessionSetting === 'true',
+    voiceControlTimingEnabled: voiceControlTimingSetting === 'true',
+    voiceIncrementalPrepEnabled: voiceIncrementalPrepSetting === 'true',
     ...(phone ? { phone } : {}),
     ...(healthSetting === 'true' ? { healthEnabled: true as const } : {}),
   };

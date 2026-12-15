@@ -123,6 +123,7 @@ const events = new Set([
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
   'pc_act.step', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
   'browser_do.fast_open', 'reflex.decision', 'windows_browser.operation', 'voice.windows_context',
+  'voice.control_timing',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
@@ -350,6 +351,30 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (safeRequestId(input.reqId)) fields.reqId = input.reqId;
     if (['shared', 'unshared', 'unbound', 'stale', 'refused'].includes(String(input.outcome))) fields.outcome = input.outcome;
     if (input.language === 'en' || input.language === 'da') fields.language = input.language;
+    return fields;
+  }
+  // P0 Windows Voice control timing (#2581): single server monotonic clock durations and closed outcome only; zero IDs or payloads.
+  if (input.msg === 'voice.control_timing') {
+    const fields: Record<string, unknown> = {};
+    if (Number.isSafeInteger(input.revision) && Number(input.revision) >= 1 && Number(input.revision) <= 10_000) {
+      fields.revision = input.revision;
+    }
+    if (typeof input.deltaToDecisionMs === 'number' && Number.isSafeInteger(input.deltaToDecisionMs) &&
+        input.deltaToDecisionMs >= -600_000 && input.deltaToDecisionMs <= 600_000) {
+      fields.deltaToDecisionMs = input.deltaToDecisionMs;
+    }
+    for (const key of ['decisionMs', 'decisionToDispatchMs', 'dispatchToReceiptMs'] as const) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 600_000) {
+        fields[key] = value;
+      }
+    }
+    if (['intercepted', 'intercepted_no_exec', 'pi_handoff', 'superseded', 'unavailable', 'unknown'].includes(String(input.outcome))) {
+      fields.outcome = input.outcome;
+    }
+    for (const key of ['clientTimingNegotiated', 'quietShortened', 'prepReused'] as const) {
+      if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
     return fields;
   }
   if (input.msg === 'reply_notification.delivery_outcome') {

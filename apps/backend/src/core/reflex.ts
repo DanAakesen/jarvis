@@ -38,6 +38,7 @@ import {
   type DecisionTargetResolver,
 } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
+import type { WindowsVoiceControlTimingHooks } from '../voice/windows-control-timing.js';
 import { sharedVoiceTab, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import type { WindowsControlV2Binding } from './workspace-control-v2.js';
 import {
@@ -2118,15 +2119,18 @@ async function executeWindowsV2ReflexAction(
   messageId: string,
   signal: AbortSignal,
   turnLedger?: WindowsAppDecisionTurnLedger,
+  timingHooks?: WindowsVoiceControlTimingHooks,
 ): Promise<{ readonly handled: false } | { readonly handled: true; readonly result: ReflexActionResult | null }> {
   if (signal.aborted) return { handled: true, result: null };
   if (v2.prepared.status === 'error') {
+    if (!v2.prepared.error.dispatched) timingHooks?.onDecisionUnavailable?.();
     return { handled: true, result: windowsV2ErrorResult(v2.prepared.error, v2.providerAttempts ?? 0) };
   }
   if (v2.prepared.status === 'ineligible') {
     return { handled: false };
   }
   if (v2.providerAttempts !== undefined && v2.providerAttempts > 1) {
+    timingHooks?.onDecisionUnavailable?.();
     return {
       handled: true,
       result: windowsV2ErrorResult({
@@ -2148,6 +2152,7 @@ async function executeWindowsV2ReflexAction(
   const activityMessage = /^[1-9][0-9]{0,18}$/.test(messageId) && BigInt(messageId) <= 9223372036854775807n
     ? { messageId } : {};
   let activityStarted = false;
+  let dispatchStarted = false;
 
   let outcome: WindowsAppDecisionTurnOutcome;
   try {
@@ -2172,6 +2177,10 @@ async function executeWindowsV2ReflexAction(
               toolName: 'workspace_command',
               ...activityMessage,
             });
+          }
+          if (!dispatchStarted) {
+            dispatchStarted = true;
+            timingHooks?.onDispatchStart?.(timingHooks.now());
           }
           return { ok: true };
         },
@@ -2204,6 +2213,11 @@ async function executeWindowsV2ReflexAction(
     return { handled: true, result: null };
   }
   if (outcome.kind === 'error') {
+    if (dispatchStarted && outcome.dispatched && outcome.dispatchState !== 'uncertain') {
+      timingHooks?.onReceipt?.(timingHooks.now());
+    } else if (!outcome.dispatched && (outcome.reason.startsWith('decision_') || outcome.reason === 'audit_unavailable')) {
+      timingHooks?.onDecisionUnavailable?.();
+    }
     const { outcome: toolOutcome, status } = windowsV2ErrorOutcomeAndStatus(outcome);
     if (outcome.dispatched) {
       const auditArgs = { redacted: true, operation: 'windows_v2', reason: outcome.reason };
@@ -2259,6 +2273,10 @@ async function executeWindowsV2ReflexAction(
       });
     }
     return { handled: true, result: windowsV2ErrorResult(outcome, v2.providerAttempts) };
+  }
+
+  if (dispatchStarted) {
+    timingHooks?.onReceipt?.(timingHooks.now());
   }
 
   if (!activityStarted) {
@@ -2395,7 +2413,10 @@ export async function executeReflexAction(
   messageId: string,
   signal: AbortSignal,
   mode: 'partial' | 'final' | 'undo' = 'final',
-  options?: { readonly turnLedger?: WindowsAppDecisionTurnLedger },
+  options?: {
+    readonly turnLedger?: WindowsAppDecisionTurnLedger;
+    readonly timingHooks?: WindowsVoiceControlTimingHooks;
+  },
 ): Promise<ReflexActionResult | null> {
   if (signal.aborted || !request.principal) return null;
   if (classification?.windowsV2) {
@@ -2405,6 +2426,7 @@ export async function executeReflexAction(
       messageId,
       signal,
       options?.turnLedger,
+      options?.timingHooks,
     );
     if (v2Outcome.handled) return v2Outcome.result;
   }
@@ -2428,6 +2450,7 @@ export async function executeReflexAction(
     request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
   );
   try {
+    options?.timingHooks?.onDispatchStart?.(options.timingHooks.now());
     const execute = () => runFastPathToolCall(request, () => target.tool.execute(target.arguments, request, signal));
     result = /^[1-9][0-9]{0,18}$/u.test(messageId) &&
         BigInt(messageId) <= 9223372036854775807n
@@ -2437,11 +2460,16 @@ export async function executeReflexAction(
     if (serialized === undefined || Buffer.byteLength(serialized) > 1024 * 1024) {
       throw new Error('Invalid tool result');
     }
+    if (!signal.aborted && !isOpenedUnverifiedBrowserResult(result)) {
+      options?.timingHooks?.onReceipt?.(options.timingHooks.now());
+    }
   } catch (error) {
     if (error instanceof ToolRefusal && !signal.aborted) {
+      options?.timingHooks?.onReceipt?.(options.timingHooks.now());
       outcome = 'refused';
       result = { refused: error.message };
     } else if (error instanceof ToolFailure && !signal.aborted) {
+      if (!error.outcomeUnknown) options?.timingHooks?.onReceipt?.(options.timingHooks.now());
       outcome = 'error';
       result = { failure: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}) };
     } else {
@@ -3309,6 +3337,10 @@ export interface ReflexTurnOptions {
   readonly turnId?: string;
   /** Explicit turn ledger override (defaults to request.server.windowsAppTurnLedger). */
   readonly turnLedger?: WindowsAppDecisionTurnLedger;
+  /** Optional fingerprint-validated targets prepared during transcript deltas (#2581). */
+  readonly precomputedTargets?: readonly ReflexTarget[];
+  /** Optional monotonic stage hooks for P0 Windows Voice control timing v1 (#2581). */
+  readonly timingHooks?: WindowsVoiceControlTimingHooks;
 }
 
 interface InFlightReflexV2Entry {
@@ -3501,22 +3533,29 @@ export async function runReflexTurn(
       const targetsStartedAt = performance.now();
       let targets: ReflexTarget[];
       try {
-        const resolvedTargets = await raceWithAbort(
-          reflexTargets(request, text, {
-            turnEnding: options.turnEnding !== false,
-            ...(options.extraWindowsTargets ? { extraWindowsTargets: options.extraWindowsTargets } : {}),
-          }),
-          classificationSignal,
-        );
-        if (resolvedTargets === undefined) {
-          if (budgetController.signal.aborted && !runSignal.aborted && activeV2Turn()) {
-            failureReason = 'timeout';
-            action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
-            return action;
+        if (options.precomputedTargets !== undefined) {
+          targets = [...options.precomputedTargets];
+        } else {
+          const resolvedTargets = await raceWithAbort(
+            reflexTargets(request, text, {
+              turnEnding: options.turnEnding !== false,
+              ...(options.extraWindowsTargets ? { extraWindowsTargets: options.extraWindowsTargets } : {}),
+            }),
+            classificationSignal,
+          );
+          if (resolvedTargets === undefined) {
+            if (budgetController.signal.aborted && !runSignal.aborted) {
+              options.timingHooks?.onDecisionUnavailable?.();
+              if (activeV2Turn()) {
+                failureReason = 'timeout';
+                action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+                return action;
+              }
+            }
+            return null;
           }
-          return null;
+          targets = resolvedTargets;
         }
-        targets = resolvedTargets;
       } finally {
         options.onLatency?.('reflex_targets', targetsStartedAt);
       }
@@ -3577,6 +3616,7 @@ export async function runReflexTurn(
       }
 
       const jevStartedAt = performance.now();
+      options.timingHooks?.onDecisionStart?.(options.timingHooks.now());
       attempted = true;
       let bareFailure: JevFailure | undefined;
       try {
@@ -3585,10 +3625,13 @@ export async function runReflexTurn(
           classificationSignal,
         );
         if (result === undefined) {
-          if (budgetController.signal.aborted && !runSignal.aborted && activeV2Turn()) {
-            failureReason = 'timeout';
-            action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
-            return action;
+          if (budgetController.signal.aborted && !runSignal.aborted) {
+            options.timingHooks?.onDecisionUnavailable?.();
+            if (activeV2Turn()) {
+              failureReason = 'timeout';
+              action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+              return action;
+            }
           }
           return null;
         }
@@ -3596,21 +3639,27 @@ export async function runReflexTurn(
           bareFailure = result;
           failureReason = result.failure;
           failedProvider = result.provider;
+          options.timingHooks?.onDecisionUnavailable?.();
         } else {
           classification = result;
           if (result?.windowsV2?.failure) {
             failureReason = result.windowsV2.failure.failure;
             failedProvider = result.windowsV2.failure.provider;
+            options.timingHooks?.onDecisionUnavailable?.();
           }
         }
       } finally {
+        options.timingHooks?.onDecisionEnd?.(options.timingHooks.now());
         options.onLatency?.('jev', jevStartedAt);
       }
       if (classificationSignal.aborted) {
-        if (budgetController.signal.aborted && !runSignal.aborted && activeV2Turn()) {
-          failureReason = 'timeout';
-          action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
-          return action;
+        if (budgetController.signal.aborted && !runSignal.aborted) {
+          options.timingHooks?.onDecisionUnavailable?.();
+          if (activeV2Turn()) {
+            failureReason = 'timeout';
+            action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+            return action;
+          }
         }
         return null;
       }
@@ -3618,16 +3667,20 @@ export async function runReflexTurn(
         action = recordAndFailV2(makeWindowsV2FailureFromJev(bareFailure.failure), 1);
         return action;
       }
-      if (classification === null && !runSignal.aborted && activeV2Turn()) {
-        failureReason = 'network_error';
-        action = recordAndFailV2(makeWindowsV2FailureFromJev('network_error'), 0);
-        return action;
+      if (classification === null && !runSignal.aborted) {
+        options.timingHooks?.onDecisionUnavailable?.();
+        if (activeV2Turn()) {
+          failureReason = 'network_error';
+          action = recordAndFailV2(makeWindowsV2FailureFromJev('network_error'), 0);
+          return action;
+        }
       }
       decisionMs = performance.now() - startedAt;
       const actionStartedAt = performance.now();
       const executionMode: 'partial' | 'final' = options.source === 'voice-partial' ? 'partial' : 'final';
       action = await executeReflexAction(classification, request, messageId, runSignal, executionMode, {
         ...(turnLedger ? { turnLedger } : {}),
+        ...(options.timingHooks ? { timingHooks: options.timingHooks } : {}),
       });
       // The action is timed apart from the decision: for a browser open it is the native open, its receipt and one read.
       if (action && action.tool !== 'windows_command') {
@@ -3711,6 +3764,8 @@ export interface WindowsVoiceFastPathOptions {
   readonly mode?: WindowsAppVoiceMode;
   readonly turnId?: string;
   readonly turnLedger?: WindowsAppDecisionTurnLedger;
+  readonly precomputedTargets?: readonly ReflexTarget[];
+  readonly timingHooks?: WindowsVoiceControlTimingHooks;
 }
 
 /**
@@ -3739,6 +3794,8 @@ export function startWindowsVoiceFastPath(
     rawText: text,
     ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
     ...(options.turnLedger !== undefined ? { turnLedger: options.turnLedger } : {}),
+    ...(options.precomputedTargets !== undefined ? { precomputedTargets: options.precomputedTargets } : {}),
+    ...(options.timingHooks !== undefined ? { timingHooks: options.timingHooks } : {}),
   }));
   void run.then(finish, () => finish(null));
   return run.then(windowsFastPathOutcome, () => ({}));
@@ -3833,6 +3890,7 @@ export async function tryStopActiveWindowsContinuousScroll(
   text: string,
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
+  options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks },
 ): Promise<ActiveScrollStopOutcome | null> {
   const trimmed = text.trim();
   const effectiveOrigin = effectiveSharedTabOrigin(request, origin);
@@ -3857,14 +3915,21 @@ export async function tryStopActiveWindowsContinuousScroll(
   };
   const classifySignal = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
   let classification: ReflexClassification | JevFailure | null;
+  options?.timingHooks?.onDecisionStart?.(options.timingHooks.now());
   try {
     classification = await classifier.classify(trimmed, [stopTarget], classifySignal, {
       windows: { surface: effectiveOrigin.surface, sharedTab: true, sharedTabScroll: known },
     });
   } catch {
+    options?.timingHooks?.onDecisionUnavailable?.();
+    return null;
+  } finally {
+    options?.timingHooks?.onDecisionEnd?.(options.timingHooks.now());
+  }
+  if (!classification || isJevFailure(classification)) {
+    options?.timingHooks?.onDecisionUnavailable?.();
     return null;
   }
-  if (!classification || isJevFailure(classification)) return null;
   if (!classification.addressed ||
       classification.intent !== 'action' ||
       classification.needsConfirmation ||
@@ -3874,8 +3939,10 @@ export async function tryStopActiveWindowsContinuousScroll(
   }
   const wholeRequest = classification.wholeRequest === true;
   try {
+    options?.timingHooks?.onDispatchStart?.(options.timingHooks.now());
     const stopped = await stopSharedBrowserContinuousScroll(request, effectiveOrigin, signal);
     if (!stopped) return null;
+    if (!signal.aborted) options?.timingHooks?.onReceipt?.(options.timingHooks.now());
     return {
       stopped: true,
       wholeRequest,
@@ -3884,6 +3951,9 @@ export async function tryStopActiveWindowsContinuousScroll(
     };
   } catch (error) {
     if (error instanceof ToolFailure) {
+      if (!error.outcomeUnknown && !signal.aborted) {
+        options?.timingHooks?.onReceipt?.(options.timingHooks.now());
+      }
       return {
         stopped: false,
         wholeRequest,
