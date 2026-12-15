@@ -251,6 +251,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisSettingsAppearancePage", { JarvisSettingsAppearancePage.Body.self }),
         ("JarvisSettingsArea", { JarvisSettingsArea.Body.self }),
         ("JarvisSettingsChoiceRow", { JarvisSettingsChoiceRow.Body.self }),
+        ("JarvisSettingsDeploymentsSection", { JarvisSettingsDeploymentsSection.Body.self }),
         ("JarvisSettingsDot", { JarvisSettingsDot.Body.self }),
         ("JarvisSettingsDropdownRow", { JarvisSettingsDropdownRow.Body.self }),
         ("JarvisSettingsFactoryPage", { JarvisSettingsFactoryPage.Body.self }),

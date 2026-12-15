@@ -1,0 +1,433 @@
+import Foundation
+
+/// Contract types and pure validation/selection rules for Owner Foundry deployment discovery, provisioning, and edits (#2586).
+/// Omitted metadata fields mean unknown or unsupported — never zero and never permission.
+
+public enum JarvisDeploymentEditableField: String, Codable, CaseIterable, Hashable, Sendable {
+    case capacity
+    case version
+    case versionUpgradeOption
+    case raiPolicyName
+}
+
+public struct JarvisDeploymentCatalogSKU: Codable, Equatable, Sendable, Identifiable {
+    public let sku: String
+    public let minCapacity: Int?
+    public let maxCapacity: Int?
+    public let capacityStep: Int?
+    public let defaultCapacity: Int?
+    public let availableCapacity: Int?
+    public let quotaRemaining: Int?
+    public let regions: [String]?
+    public let versionUpgradeOptions: [String]?
+    public let supportsContentFilter: Bool?
+
+    public var id: String { sku }
+
+    public init(
+        sku: String,
+        minCapacity: Int? = nil,
+        maxCapacity: Int? = nil,
+        capacityStep: Int? = nil,
+        defaultCapacity: Int? = nil,
+        availableCapacity: Int? = nil,
+        quotaRemaining: Int? = nil,
+        regions: [String]? = nil,
+        versionUpgradeOptions: [String]? = nil,
+        supportsContentFilter: Bool? = nil
+    ) {
+        self.sku = sku
+        self.minCapacity = minCapacity
+        self.maxCapacity = maxCapacity
+        self.capacityStep = capacityStep
+        self.defaultCapacity = defaultCapacity
+        self.availableCapacity = availableCapacity
+        self.quotaRemaining = quotaRemaining
+        self.regions = regions
+        self.versionUpgradeOptions = versionUpgradeOptions
+        self.supportsContentFilter = supportsContentFilter
+    }
+}
+
+public struct JarvisDeploymentCatalogModel: Codable, Equatable, Sendable, Identifiable {
+    public let model: String
+    public let version: String
+    public let format: String
+    public let isDefaultVersion: Bool
+    public let skus: [JarvisDeploymentCatalogSKU]
+
+    public var id: String { "\(model)::\(version)" }
+
+    public init(
+        model: String,
+        version: String,
+        format: String,
+        isDefaultVersion: Bool,
+        skus: [JarvisDeploymentCatalogSKU]
+    ) {
+        self.model = model
+        self.version = version
+        self.format = format
+        self.isDefaultVersion = isDefaultVersion
+        self.skus = skus
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case model, version, format, isDefaultVersion, skus
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        model = try container.decode(String.self, forKey: .model)
+        version = try container.decode(String.self, forKey: .version)
+        format = try container.decodeIfPresent(String.self, forKey: .format) ?? ""
+        isDefaultVersion = try container.decodeIfPresent(Bool.self, forKey: .isDefaultVersion) ?? false
+        skus = try container.decodeIfPresent([JarvisDeploymentCatalogSKU].self, forKey: .skus) ?? []
+    }
+}
+
+public struct JarvisManagedDeployment: Codable, Equatable, Sendable, Identifiable {
+    public let name: String
+    public let model: String
+    public let version: String
+    public let sku: String
+    public let capacity: Int
+    public let provisioningState: String
+    public let versionUpgradeOption: String?
+    public let raiPolicyName: String?
+    public let editableFields: [String]
+
+    public var id: String { name }
+
+    public var isSucceeded: Bool {
+        provisioningState.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare("Succeeded") == .orderedSame
+    }
+
+    public var editableFieldSet: Set<JarvisDeploymentEditableField> {
+        Set(editableFields.compactMap(JarvisDeploymentEditableField.init(rawValue:)))
+    }
+
+    public init(
+        name: String,
+        model: String,
+        version: String,
+        sku: String,
+        capacity: Int,
+        provisioningState: String,
+        versionUpgradeOption: String? = nil,
+        raiPolicyName: String? = nil,
+        editableFields: [String] = []
+    ) {
+        self.name = name
+        self.model = model
+        self.version = version
+        self.sku = sku
+        self.capacity = capacity
+        self.provisioningState = provisioningState
+        self.versionUpgradeOption = versionUpgradeOption
+        self.raiPolicyName = raiPolicyName
+        self.editableFields = editableFields
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, model, version, sku, capacity, provisioningState, versionUpgradeOption, raiPolicyName, editableFields
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        model = try container.decode(String.self, forKey: .model)
+        version = try container.decode(String.self, forKey: .version)
+        sku = try container.decode(String.self, forKey: .sku)
+        capacity = try container.decode(Int.self, forKey: .capacity)
+        provisioningState = try container.decode(String.self, forKey: .provisioningState)
+        versionUpgradeOption = try container.decodeIfPresent(String.self, forKey: .versionUpgradeOption)
+        raiPolicyName = try container.decodeIfPresent(String.self, forKey: .raiPolicyName)
+        editableFields = try container.decodeIfPresent([String].self, forKey: .editableFields) ?? []
+    }
+}
+
+public struct JarvisDeploymentOptionsResponse: Codable, Equatable, Sendable {
+    public static let supportedSchemaVersion = 1
+
+    public let schemaVersion: Int
+    public let region: String?
+    public let models: [JarvisDeploymentCatalogModel]
+    public let contentFilters: [String]?
+    public let deployments: [JarvisManagedDeployment]
+
+    public init(
+        schemaVersion: Int = 1,
+        region: String? = nil,
+        models: [JarvisDeploymentCatalogModel] = [],
+        contentFilters: [String]? = nil,
+        deployments: [JarvisManagedDeployment] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.region = region
+        self.models = models
+        self.contentFilters = contentFilters
+        self.deployments = deployments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, region, models, contentFilters, deployments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        region = try container.decodeIfPresent(String.self, forKey: .region)
+        models = try container.decodeIfPresent([JarvisDeploymentCatalogModel].self, forKey: .models) ?? []
+        contentFilters = try container.decodeIfPresent([String].self, forKey: .contentFilters)
+        deployments = try container.decodeIfPresent([JarvisManagedDeployment].self, forKey: .deployments) ?? []
+    }
+}
+
+public struct JarvisDeploymentDetailedRequest: Equatable, Sendable, Encodable {
+    public let model: String
+    public let version: String
+    public let sku: String
+    public let capacity: Int
+    public let versionUpgradeOption: String?
+    public let raiPolicyName: String?
+
+    public init(
+        model: String,
+        version: String,
+        sku: String,
+        capacity: Int,
+        versionUpgradeOption: String? = nil,
+        raiPolicyName: String? = nil
+    ) {
+        self.model = model
+        self.version = version
+        self.sku = sku
+        self.capacity = capacity
+        self.versionUpgradeOption = versionUpgradeOption
+        self.raiPolicyName = raiPolicyName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case model, version, sku, capacity, versionUpgradeOption, raiPolicyName
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(model, forKey: .model)
+        try container.encode(version, forKey: .version)
+        try container.encode(sku, forKey: .sku)
+        try container.encode(capacity, forKey: .capacity)
+        if let upgrade = versionUpgradeOption?.trimmingCharacters(in: .whitespacesAndNewlines), !upgrade.isEmpty {
+            try container.encode(upgrade, forKey: .versionUpgradeOption)
+        }
+        if let policy = raiPolicyName?.trimmingCharacters(in: .whitespacesAndNewlines), !policy.isEmpty {
+            try container.encode(policy, forKey: .raiPolicyName)
+        }
+    }
+}
+
+public struct JarvisDeploymentPatch: Equatable, Sendable {
+    public var capacity: Int?
+    public var version: String?
+    public var versionUpgradeOption: String?
+    public var raiPolicyName: String?
+
+    public init(
+        capacity: Int? = nil,
+        version: String? = nil,
+        versionUpgradeOption: String? = nil,
+        raiPolicyName: String? = nil
+    ) {
+        self.capacity = capacity
+        self.version = version
+        self.versionUpgradeOption = versionUpgradeOption
+        self.raiPolicyName = raiPolicyName
+    }
+
+    public var requestedFields: Set<JarvisDeploymentEditableField> {
+        var fields: Set<JarvisDeploymentEditableField> = []
+        if capacity != nil { fields.insert(.capacity) }
+        if version != nil { fields.insert(.version) }
+        if versionUpgradeOption != nil { fields.insert(.versionUpgradeOption) }
+        if raiPolicyName != nil { fields.insert(.raiPolicyName) }
+        return fields
+    }
+
+    /// Validates that the patch is nonempty, valid, and contains only fields advertised in `editableFields`.
+    public func validatedPayload(allowing editableFields: [String]) throws -> JarvisDeploymentPatchPayload {
+        let allowed = Set(editableFields.compactMap(JarvisDeploymentEditableField.init(rawValue:)))
+        return try validatedPayload(allowing: allowed)
+    }
+
+    /// Validates that the patch is nonempty, valid, and contains only fields advertised in `allowed`.
+    public func validatedPayload(allowing allowed: Set<JarvisDeploymentEditableField>) throws -> JarvisDeploymentPatchPayload {
+        let requested = requestedFields
+        guard !requested.isEmpty, requested.isSubset(of: allowed) else {
+            throw JarvisSettingsClientError.invalidRequest
+        }
+        if let capacity, !(1...100_000).contains(capacity) {
+            throw JarvisSettingsClientError.invalidRequest
+        }
+        let cleanedVersion: String?
+        if let version {
+            let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard JarvisDeploymentOptionsLogic.validVersion(trimmed) else {
+                throw JarvisSettingsClientError.invalidRequest
+            }
+            cleanedVersion = trimmed
+        } else {
+            cleanedVersion = nil
+        }
+        let cleanedUpgrade: String?
+        if let versionUpgradeOption {
+            let trimmed = versionUpgradeOption.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard JarvisDeploymentOptionsLogic.validOptionalToken(trimmed) else {
+                throw JarvisSettingsClientError.invalidRequest
+            }
+            cleanedUpgrade = trimmed
+        } else {
+            cleanedUpgrade = nil
+        }
+        let cleanedPolicy: String?
+        if let raiPolicyName {
+            let trimmed = raiPolicyName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard JarvisDeploymentOptionsLogic.validOptionalToken(trimmed) else {
+                throw JarvisSettingsClientError.invalidRequest
+            }
+            cleanedPolicy = trimmed
+        } else {
+            cleanedPolicy = nil
+        }
+        return JarvisDeploymentPatchPayload(
+            capacity: capacity,
+            version: cleanedVersion,
+            versionUpgradeOption: cleanedUpgrade,
+            raiPolicyName: cleanedPolicy
+        )
+    }
+}
+
+public struct JarvisDeploymentPatchPayload: Equatable, Sendable, Encodable {
+    public let capacity: Int?
+    public let version: String?
+    public let versionUpgradeOption: String?
+    public let raiPolicyName: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case capacity, version, versionUpgradeOption, raiPolicyName
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(capacity, forKey: .capacity)
+        try container.encodeIfPresent(version, forKey: .version)
+        try container.encodeIfPresent(versionUpgradeOption, forKey: .versionUpgradeOption)
+        try container.encodeIfPresent(raiPolicyName, forKey: .raiPolicyName)
+    }
+}
+
+public enum JarvisDeploymentOptionsLogic {
+    public static func validModelName(_ model: String) -> Bool {
+        model == model.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            !model.isEmpty &&
+            model.utf8.count <= 128 &&
+            !model.unicodeScalars.contains(where: { $0.value < 0x20 })
+    }
+
+    public static func validVersion(_ version: String) -> Bool {
+        matches(version, pattern: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"#)
+    }
+
+    public static func validOptionalToken(_ value: String) -> Bool {
+        !value.isEmpty &&
+            value == value.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            value.utf8.count <= 128 &&
+            !value.unicodeScalars.contains(where: { $0.value < 0x20 })
+    }
+
+    public static func validDetailedRequest(_ request: JarvisDeploymentDetailedRequest) -> Bool {
+        guard JarvisSettingsLogic.validDeploymentInput(
+            model: request.model,
+            version: request.version,
+            sku: request.sku,
+            capacity: request.capacity
+        ) else {
+            return false
+        }
+        if let upgrade = request.versionUpgradeOption {
+            let trimmed = upgrade.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !validOptionalToken(trimmed) { return false }
+        }
+        if let policy = request.raiPolicyName {
+            let trimmed = policy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !validOptionalToken(trimmed) { return false }
+        }
+        return true
+    }
+
+    /// Validates a typed capacity against optional SKU bounds. Omitted bounds mean unknown, never zero.
+    public static func validCapacity(_ capacity: Int, for sku: JarvisDeploymentCatalogSKU?) -> Bool {
+        guard (1...100_000).contains(capacity) else { return false }
+        guard let sku else { return true }
+        if let min = sku.minCapacity, capacity < min { return false }
+        if let max = sku.maxCapacity, capacity > max { return false }
+        if let step = sku.capacityStep, step > 1 {
+            let base = sku.minCapacity ?? 0
+            if (capacity - base) % step != 0 { return false }
+        }
+        return true
+    }
+
+    /// True only when the SKU explicitly advertises `supportsContentFilter == true` and filter names exist.
+    public static func supportsContentFilters(
+        sku: JarvisDeploymentCatalogSKU?,
+        availableFilters: [String]?
+    ) -> Bool {
+        sku?.supportsContentFilter == true && !(availableFilters ?? []).isEmpty
+    }
+
+    /// Filters compatible role/model names from `/settings` so deployments known to be non-`Succeeded`
+    /// cannot be selected until provisioning finishes and `/settings` confirms compatibility.
+    /// Does not invent or add unverified deployment names, and never auto-switches any selection.
+    public static func selectableCompatibleNames(
+        compatibleNames: [String],
+        deployments: [JarvisManagedDeployment]
+    ) -> [String] {
+        guard !deployments.isEmpty else { return compatibleNames }
+        let blocked = Set(deployments.filter { !$0.isSucceeded }.map(\.name))
+        guard !blocked.isEmpty else { return compatibleNames }
+        return compatibleNames.filter { !blocked.contains($0) }
+    }
+
+    /// True when `GET /models/deployment-options` is not live or temporarily unavailable so the UI
+    /// should retain the legacy detailed flow only.
+    public static func isOptionsRouteUnavailable(_ error: Error) -> Bool {
+        guard let settingsError = error as? JarvisSettingsClientError else { return false }
+        switch settingsError {
+        case .notFound, .unavailable:
+            return true
+        case .httpStatus(let status):
+            return status == 404 || status == 501 || status == 503
+        case .serverError(let status, _, _):
+            return status == 404 || status == 501 || status == 503
+        default:
+            return false
+        }
+    }
+
+    /// True when a 409 error indicates an ambiguous model name that needs detailed version/SKU selection.
+    public static func isAmbiguousError(_ error: Error) -> Bool {
+        guard let settingsError = error as? JarvisSettingsClientError else { return false }
+        guard case .serverError(let status, let message, let code) = settingsError, status == 409 else {
+            return false
+        }
+        if let code, code.lowercased().contains("ambiguous") { return true }
+        return message.lowercased().contains("ambiguous")
+    }
+
+    private static func matches(_ value: String, pattern: String) -> Bool {
+        value.range(of: pattern, options: .regularExpression) != nil
+    }
+}

@@ -104,6 +104,8 @@ struct JarvisSettingsArea: View {
     @Environment(\.jarvisDesign) private var design
 
     let client: JarvisSettingsClient?
+    var activityClient: JarvisClient? = nil
+    var fixtureMode = false
     @Binding var initialPage: JarvisSettingsPageID?
     var onOpenProactiveSettings: () -> Void = {}
     let onSignedOut: () -> Void
@@ -123,11 +125,15 @@ struct JarvisSettingsArea: View {
 
     init(
         client: JarvisSettingsClient?,
+        activityClient: JarvisClient? = nil,
+        fixtureMode: Bool = false,
         initialPage: Binding<JarvisSettingsPageID?> = .constant(nil),
         onOpenProactiveSettings: @escaping () -> Void = {},
         onSignedOut: @escaping () -> Void
     ) {
         self.client = client
+        self.activityClient = activityClient
+        self.fixtureMode = fixtureMode
         self._initialPage = initialPage
         self.onOpenProactiveSettings = onOpenProactiveSettings
         self.onSignedOut = onSignedOut
@@ -275,11 +281,7 @@ struct JarvisSettingsArea: View {
         case .models:
             [
                 .init(id: "models", title: JarvisSettingsCopy.groupModels, note: JarvisSettingsCopy.modelsNote,
-                      value: model.string("jarvis.model"), action: .page(.models), needsSettings: true),
-                .init(id: "roleModels", title: JarvisSettingsCopy.roleModels, note: JarvisSettingsCopy.roleModelsNote,
-                      action: .page(.roleModels), needsSettings: true),
-                .init(id: "deployments", title: JarvisSettingsCopy.modelDeployments, note: JarvisSettingsCopy.deploymentsNote,
-                      action: .page(.deployments)),
+                      value: model.string("jarvis.model"), action: .page(.models)),
                 .init(id: "limits", title: JarvisSettingsCopy.limits, note: JarvisSettingsCopy.limitsNote,
                       action: .page(.limits), needsSettings: true),
             ]
@@ -453,7 +455,7 @@ struct JarvisSettingsArea: View {
             + [JarvisSettingsEntry(id: "account", title: JarvisSettingsCopy.groupAccount, note: accountNote, action: .page(.account))]
         let ids = JarvisSettingsLogic.filter(
             all.map(\.id),
-            labels: Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0.title) }),
+            labels: Dictionary(uniqueKeysWithValues: all.map { ($0.id, [$0.title, $0.note ?? ""].joined(separator: " ")) }),
             query: search,
             language: language
         )
@@ -504,9 +506,9 @@ struct JarvisSettingsArea: View {
         case .instructions:
             JarvisSettingsInstructionsPage(model: model, language: language)
         case .models:
-            JarvisSettingsModelsPage(model: model, language: language) { path.append($0) }
+            modelsPage(initialSection: .models)
         case .roleModels:
-            JarvisSettingsRoleModelsPage(model: model, language: language)
+            modelsPage(initialSection: .roleModels)
         case .limits:
             JarvisSettingsLimitsPage(model: model, language: language)
         case .factory:
@@ -538,10 +540,31 @@ struct JarvisSettingsArea: View {
         case .healthCredential:
             JarvisHealthCredentialView(client: client, language: language, onFailure: noteResourceFailure)
         case .deployments:
-            JarvisDeploymentsSettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
+            modelsPage(initialSection: .deployments)
         case .newDeployment:
-            JarvisNewDeploymentView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
+            modelsPage(initialSection: .deployments, startsDetailedRequest: true)
         }
+    }
+
+    private func modelsPage(
+        initialSection: JarvisSettingsModelsPage.Section,
+        startsDetailedRequest: Bool = false
+    ) -> some View {
+        JarvisSettingsModelsPage(
+            model: model,
+            language: language,
+            initialSection: initialSection,
+            startsDetailedRequest: startsDetailedRequest,
+            client: client,
+            activityClient: activityClient,
+            fixtureMode: fixtureMode,
+            onFailure: noteResourceFailure,
+            onRefreshSettings: {
+                await JarvisAppCache.invalidate(.settings)
+                await reload(force: true)
+            },
+            onOpen: { path.append($0) }
+        )
     }
 
     // MARK: Loading

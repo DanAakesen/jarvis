@@ -174,22 +174,24 @@ final class JarvisNavigationUITests: XCTestCase {
         _ = moreSheet.waitForExistence(timeout: 5)
         openSettings("design")
         tapElement("settings.group.models")
-        tapElement("settings.row.deployments")
+        tapElement("settings.row.models")
         _ = element("settings.back").waitForExistence(timeout: 5)
+        tapElement("settings.models.tab.deployments")
         picture("design-settings-back")
         // From a pushed Settings page, More and a wheel title still reach another page.
         openFromWheel("navigation.calendar", picture: nil)
         _ = element("calendar.days").waitForExistence(timeout: 10)
         if !element("calendar.days").exists { attachTree("settings-subpage-to-calendar") }
         picture("design-settings-subpage-to-calendar")
-        // Settings opens on its own first page again (the pushed page is gone), and Role models opens from Models.
+        // Settings opens on its own first page again (the pushed page is gone), and Role models opens inside Models.
         tapIcon("more")
         _ = moreSheet.waitForExistence(timeout: 5)
         openSettings("design-again")
         picture("design-settings-again")
         tapElement("settings.group.models")
-        tapElement("settings.row.roleModels")
+        tapElement("settings.row.models")
         if !element("settings.back").waitForExistence(timeout: 5) { attachTree("role-models-not-open") }
+        tapElement("settings.models.tab.roleModels")
         picture("design-role-models")
     }
 

@@ -681,6 +681,8 @@ struct ContentView: View {
         } else if destination == .settings {
             JarvisSettingsArea(
                 client: settingsClient,
+                activityClient: chatClient,
+                fixtureMode: navigationFixtureMode,
                 initialPage: $pendingSettingsPage,
                 onOpenProactiveSettings: { openProactiveSettings() },
                 onSignedOut: {

@@ -40,7 +40,7 @@
 "settings.deleteFailed" = "Could not delete. Try again.";
 "settings.renewalFailed" = "The credential could not be renewed.";
 "settings.requestFailed" = "The request could not be completed.";
-"settings.approvalPending" = "Waiting for approval in Teams.";
+"settings.approvalPending" = "Waiting for approval in Activity.";
 "settings.noCredentials" = "No credentials";
 "settings.noMemories" = "No memories";
 "settings.loadMore" = "Load more";

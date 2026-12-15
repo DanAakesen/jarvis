@@ -111,20 +111,214 @@ struct JarvisSettingsInstructionsPage: View {
 // MARK: - Models
 
 struct JarvisSettingsModelsPage: View {
+    enum Section: String, CaseIterable, Hashable {
+        case models
+        case roleModels
+        case deployments
+
+        var title: String {
+            switch self {
+            case .models: JarvisSettingsCopy.modelsTabModels
+            case .roleModels: JarvisSettingsCopy.modelsTabRoles
+            case .deployments: JarvisSettingsCopy.modelsTabDeployments
+            }
+        }
+    }
+
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisDesign) private var design
+
     let model: JarvisSettingsSaveModel
     let language: JarvisAppLanguage
+    var initialSection: Section = .models
+    var startsDetailedRequest = false
+    var client: JarvisSettingsClient? = nil
+    var activityClient: JarvisClient? = nil
+    var fixtureMode = false
+    var onFailure: (Error) -> Void = { _ in }
+    var onRefreshSettings: () async -> Void = {}
     let onOpen: (JarvisSettingsPageID) -> Void
 
+    @State private var section: Section
+    @State private var deploymentsController = JarvisDeploymentsController()
+    @State private var activityOpen = false
+    @State private var activityModel: JarvisChatModel?
+
+    init(
+        model: JarvisSettingsSaveModel,
+        language: JarvisAppLanguage,
+        initialSection: Section = .models,
+        startsDetailedRequest: Bool = false,
+        client: JarvisSettingsClient? = nil,
+        activityClient: JarvisClient? = nil,
+        fixtureMode: Bool = false,
+        onFailure: @escaping (Error) -> Void = { _ in },
+        onRefreshSettings: @escaping () async -> Void = {},
+        onOpen: @escaping (JarvisSettingsPageID) -> Void
+    ) {
+        self.model = model
+        self.language = language
+        self.initialSection = initialSection
+        self.startsDetailedRequest = startsDetailedRequest
+        self.client = client
+        self.activityClient = activityClient
+        self.fixtureMode = fixtureMode
+        self.onFailure = onFailure
+        self.onRefreshSettings = onRefreshSettings
+        self.onOpen = onOpen
+        _section = State(initialValue: initialSection)
+    }
+
     private var fields: JarvisSettingsFields { JarvisSettingsFields(model: model, language: language) }
+    private var resolvedClient: JarvisSettingsClient? { client ?? model.client }
 
     private var chatReasoning: [String] {
         model.reasoningOptions(role: "chat", model: model.string("jarvis.model") ?? "")
     }
 
+    private var chatModels: [String] {
+        JarvisDeploymentOptionsLogic.selectableCompatibleNames(
+            roleOptions: model.options("jarvisModels"),
+            deployments: deploymentsController.managedDeployments,
+            usableCatalogue: deploymentsController.catalogue
+        )
+    }
+
+    private var roles: [String] {
+        (model.response?.settings["roles"]?.objectValues.keys.sorted() ?? []).filter { $0 != "research" }
+    }
+
+    private func roleTitle(_ role: String) -> String {
+        let key: JarvisSettingsLocalizationKey? = switch role {
+        case "chat": .roleChat
+        case "vision": .roleVision
+        case "image": .roleImage
+        case "voice": .roleVoice
+        case "embedding": .roleEmbedding
+        case "codex": .roleCodex
+        case "copilot": .roleCopilot
+        default: nil
+        }
+        return key.map { JarvisSettingsLocalization.string($0, language: language) } ?? role.capitalized
+    }
+
+    private func selectableModels(for role: String) -> [String] {
+        let raw = model.response?.options["roles"]?[role]?["models"]?.arrayValues ?? []
+        return JarvisDeploymentOptionsLogic.selectableCompatibleNames(
+            roleOptions: raw,
+            deployments: deploymentsController.managedDeployments,
+            usableCatalogue: deploymentsController.catalogue
+        )
+    }
+
     var body: some View {
-        JarvisSettingsPage(title: JarvisSettingsCopy.groupModels, model: model) {
+        ScrollView {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                JarvisSettingsStatusLine(model: model)
+                sectionBody.jarvisTypeBoundary()
+            }
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.bottom, .large)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await refreshAll(bypassCaches: true) }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: theme.spacing.small) {
+                if model.undoSteps != nil {
+                    JarvisToast(text: "Saved.", systemImage: "checkmark", actionTitle: JarvisSettingsCopy.undo) {
+                        model.undoLast()
+                    }
+                    .transition(.opacity)
+                }
+                JarvisSegmentedBar(
+                    title: JarvisSettingsCopy.groupModels,
+                    identifierPrefix: "settings.models.tab",
+                    items: Section.allCases.map {
+                        JarvisTabItem(tag: $0, title: $0.title, identifier: "settings.models.tab.\($0.rawValue)")
+                    },
+                    selection: $section
+                )
+            }
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.bottom, .xSmall)
+        }
+        .jarvisPushedPage(title: JarvisSettingsCopy.groupModels, backTitle: JarvisSettingsCopy.back) {
+            JarvisThemeHStack(spacing: .small) {
+                JarvisIconButton(
+                    title: JarvisSettingsCopy.refresh,
+                    systemImage: "arrow.clockwise",
+                    identifier: "settings.models.refresh",
+                    isBusy: deploymentsController.isLoading,
+                    isDisabled: resolvedClient == nil
+                ) { Task { await refreshAll(bypassCaches: true) } }
+                if model.undoSteps != nil {
+                    JarvisIconButton(
+                        title: JarvisSettingsCopy.undo,
+                        systemImage: "arrow.uturn.backward",
+                        identifier: "settings.undo"
+                    ) { model.undoLast() }
+                }
+            }
+        }
+        .jarvisPageBackground()
+        .task {
+            if startsDetailedRequest { deploymentsController.showDetailedOptions = true }
+            await deploymentsController.loadInitialIfNeeded(client: resolvedClient, onFailure: onFailure)
+        }
+        .onDisappear {
+            model.flush()
+            deploymentsController.cancelTasks()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                model.flush()
+            } else if phase == .active, deploymentsController.hasPendingApproval {
+                Task { await refreshAll(bypassCaches: true) }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisApprovalActionCompleted)) { _ in
+            Task { await refreshAll(bypassCaches: true) }
+        }
+        .sheet(isPresented: $activityOpen, onDismiss: {
+            Task { await refreshAll(bypassCaches: true) }
+        }) {
+            if let activityModel {
+                JarvisActivitySheet(model: activityModel, kind: .activity) { _ in
+                    activityOpen = false
+                }
+            }
+        }
+        .jarvisMotion(.base, value: model.undoSteps != nil)
+        .jarvisMotion(.fast, value: section)
+    }
+
+    @ViewBuilder private var sectionBody: some View {
+        switch section {
+        case .models:
+            modelsSection
+        case .roleModels:
+            roleModelsSection
+        case .deployments:
+            JarvisSettingsDeploymentsSection(
+                controller: deploymentsController,
+                client: resolvedClient,
+                language: language,
+                readOnly: model.readOnly,
+                canOpenActivity: activityClient != nil,
+                onOpenActivity: openActivity,
+                onFailure: onFailure,
+                onRefreshSettings: onRefreshSettings
+            )
+        }
+    }
+
+    @ViewBuilder private var modelsSection: some View {
+        if model.response == nil {
+            JarvisLoadingView(title: JarvisSettingsCopy.loading, size: .inline)
+        } else {
             JarvisSettingsGroupPanel(title: "Jarvis") {
-                fields.dropdown(JarvisSettingsCopy.chatModel, path: "jarvis.model", options: model.options("jarvisModels"),
+                fields.dropdown(JarvisSettingsCopy.chatModel, path: "jarvis.model", options: chatModels,
                                 divider: false)
                 fields.choice(JarvisSettingsCopy.reasoning, note: JarvisSettingsCopy.reasoningNote, path: "jarvis.reasoning",
                               options: chatReasoning)
@@ -139,16 +333,55 @@ struct JarvisSettingsModelsPage: View {
                 fields.dropdown(JarvisSettingsCopy.copilotModel, path: "copilot.model", options: model.options("copilotModels"))
             }
             JarvisSettingsGroupPanel(title: JarvisSettingsCopy.alsoInModels) {
-                JarvisSettingsNavRow(title: JarvisSettingsCopy.roleModels, showsDivider: false,
-                                     identifier: "settings.open.roleModels") { onOpen(.roleModels) }
-                JarvisSettingsNavRow(title: JarvisSettingsCopy.modelDeployments,
-                                     identifier: "settings.open.deployments") { onOpen(.deployments) }
-                JarvisSettingsNavRow(title: JarvisSettingsLocalization.string(.addDeployment, language: language),
-                                     isDisabled: !model.canEdit, identifier: "settings.open.newDeployment") { onOpen(.newDeployment) }
-                JarvisSettingsNavRow(title: JarvisSettingsCopy.limits,
+                JarvisSettingsNavRow(title: JarvisSettingsCopy.limits, showsDivider: false,
                                      identifier: "settings.open.limits") { onOpen(.limits) }
             }
         }
+    }
+
+    @ViewBuilder private var roleModelsSection: some View {
+        if model.response == nil {
+            JarvisLoadingView(title: JarvisSettingsCopy.loading, size: .inline)
+        } else {
+            if deploymentsController.hasNonSucceededDeployment || deploymentsController.hasPendingApproval {
+                Text(JarvisSettingsCopy.provisioningNotSelectableNote)
+                    .font(JarvisFont.font(size: 12))
+                    .foregroundStyle(design.palette.inkMuted)
+                    .jarvisPadding(.horizontal, .xSmall)
+            }
+            ForEach(roles, id: \.self) { role in
+                JarvisSettingsGroupPanel(title: roleTitle(role)) {
+                    fields.dropdown(
+                        JarvisSettingsLocalization.string(.model, language: language),
+                        path: "roles.\(role).model",
+                        options: selectableModels(for: role),
+                        divider: false
+                    )
+                    fields.choice(
+                        JarvisSettingsCopy.reasoning,
+                        path: "roles.\(role).reasoningEffort",
+                        options: model.reasoningOptions(role: role, model: model.string("roles.\(role).model") ?? "")
+                    )
+                }
+            }
+        }
+    }
+
+    private func openActivity() {
+        guard let activityClient else { return }
+        if activityModel == nil {
+            activityModel = JarvisChatModel(client: activityClient, fixtureMode: fixtureMode)
+        }
+        activityOpen = true
+    }
+
+    private func refreshAll(bypassCaches: Bool) async {
+        await deploymentsController.refreshAll(
+            client: resolvedClient,
+            bypassCaches: bypassCaches,
+            onFailure: onFailure,
+            onRefreshSettings: onRefreshSettings
+        )
     }
 }
 

@@ -192,6 +192,15 @@ public struct JarvisModelDeployment: Codable, Equatable, Sendable, Identifiable 
 public struct JarvisDeploymentRequest: Codable, Equatable, Sendable {
     public let status: String
     public let name: String
+
+    public var isPendingApproval: Bool {
+        status == "running" || status == "approval_pending"
+    }
+
+    public init(status: String, name: String) {
+        self.status = status
+        self.name = name
+    }
 }
 
 public struct JarvisTargetBound: Codable, Equatable, Sendable {
@@ -354,6 +363,7 @@ public enum JarvisSettingsClientError: Error, Equatable, Sendable {
     case invalidRequest
     case invalidResponse
     case httpStatus(Int)
+    case serverError(status: Int, message: String, code: String?)
 }
 
 public extension JarvisSettingsClientError {
@@ -363,8 +373,16 @@ public extension JarvisSettingsClientError {
         switch self {
         case .invalidRequest, .notFound, .conflict: true
         case .httpStatus(let status): (400..<500).contains(status)
+        case .serverError(let status, _, _): (400..<500).contains(status)
         default: false
         }
+    }
+
+    var serverMessage: String? {
+        if case .serverError(_, let message, _) = self, !message.isEmpty {
+            return message
+        }
+        return nil
     }
 }
 
@@ -435,6 +453,46 @@ public struct JarvisSettingsClient: Sendable {
         try await send(.get, path: ["models"], idempotent: true)
     }
 
+    /// Owner deployment discovery (`GET /models/deployment-options`) with optional exact filtered lookup.
+    public func loadDeploymentOptions(
+        model: String? = nil,
+        version: String? = nil
+    ) async throws -> JarvisDeploymentOptionsResponse {
+        var queryItems: [URLQueryItem] = []
+        if let model {
+            let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                guard JarvisDeploymentOptionsLogic.validModelName(trimmed) else {
+                    throw JarvisSettingsClientError.invalidRequest
+                }
+                queryItems.append(URLQueryItem(name: "model", value: trimmed))
+            }
+        }
+        if let version {
+            let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                guard JarvisDeploymentOptionsLogic.validVersion(trimmed) else {
+                    throw JarvisSettingsClientError.invalidRequest
+                }
+                queryItems.append(URLQueryItem(name: "version", value: trimmed))
+            }
+        }
+        let response: JarvisDeploymentOptionsResponse = try await sendWithStructuredErrors(
+            .get,
+            path: ["models", "deployment-options"],
+            queryItems: queryItems,
+            idempotent: true
+        )
+        guard response.schemaVersion == JarvisDeploymentOptionsResponse.supportedSchemaVersion else {
+            throw JarvisSettingsClientError.serverError(
+                status: 422,
+                message: "Unsupported deployment options schema version.",
+                code: "unsupported_schema"
+            )
+        }
+        return response
+    }
+
     public func loadXWatchUsage() async throws -> JarvisXWatchUsage {
         try await send(.get, path: ["settings", "x-usage"], idempotent: true)
     }
@@ -450,17 +508,65 @@ public struct JarvisSettingsClient: Sendable {
         return fresh
     }
 
-    public func requestDeployment(model: String, version: String, sku: String, capacity: Int) async throws -> JarvisDeploymentRequest {
-        guard JarvisSettingsLogic.validDeploymentInput(model: model, version: version, sku: sku, capacity: capacity) else {
+    /// Quick Foundry model provisioning request (`POST /models/deployments` with `{ "model": ... }`).
+    /// Never auto-retried; requires Activity approval (202 `{ status: "running", name }`).
+    public func requestDeployment(model: String) async throws -> JarvisDeploymentRequest {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard JarvisDeploymentOptionsLogic.validModelName(trimmed) else {
             throw JarvisSettingsClientError.invalidRequest
         }
-        let body = try JSONEncoder().encode(DeploymentBody(model: model, version: version, sku: sku, capacity: capacity))
-        return try await send(.post, path: ["models", "deployments"], body: body)
+        let body = try JSONEncoder().encode(QuickDeploymentBody(model: trimmed))
+        return try await sendWithStructuredErrors(.post, path: ["models", "deployments"], body: body, idempotent: false)
+    }
+
+    /// Detailed Foundry model provisioning request (`POST /models/deployments` with explicit version, SKU, capacity,
+    /// and optional upgrade/content filter settings). Never auto-retried; requires Activity approval.
+    public func requestDeployment(_ request: JarvisDeploymentDetailedRequest) async throws -> JarvisDeploymentRequest {
+        guard JarvisDeploymentOptionsLogic.validDetailedRequest(request) else {
+            throw JarvisSettingsClientError.invalidRequest
+        }
+        let body = try JSONEncoder().encode(request)
+        return try await sendWithStructuredErrors(.post, path: ["models", "deployments"], body: body, idempotent: false)
+    }
+
+    public func requestDeployment(model: String, version: String, sku: String, capacity: Int) async throws -> JarvisDeploymentRequest {
+        try await requestDeployment(
+            JarvisDeploymentDetailedRequest(model: model, version: version, sku: sku, capacity: capacity)
+        )
+    }
+
+    /// Requests a deployment update (`PATCH /models/deployments/:name`) with a validated nonempty subset
+    /// of that deployment's advertised `editableFields`. Never auto-retried; requires Activity approval.
+    public func updateDeployment(
+        named name: String,
+        patch: JarvisDeploymentPatch,
+        editableFields: [String]
+    ) async throws -> JarvisDeploymentRequest {
+        let allowed = Set(editableFields.compactMap(JarvisDeploymentEditableField.init(rawValue:)))
+        return try await updateDeployment(named: name, patch: patch, editableFields: allowed)
+    }
+
+    /// Requests a deployment update (`PATCH /models/deployments/:name`) with a validated nonempty subset
+    /// of that deployment's advertised `editableFields`. Never auto-retried; requires Activity approval.
+    public func updateDeployment(
+        named name: String,
+        patch: JarvisDeploymentPatch,
+        editableFields: Set<JarvisDeploymentEditableField>
+    ) async throws -> JarvisDeploymentRequest {
+        guard JarvisSettingsLogic.validDeploymentName(name) else { throw JarvisSettingsClientError.invalidRequest }
+        let payload = try patch.validatedPayload(allowing: editableFields)
+        let body = try JSONEncoder().encode(payload)
+        return try await sendWithStructuredErrors(
+            .patch,
+            path: ["models", "deployments", name],
+            body: body,
+            idempotent: false
+        )
     }
 
     public func removeDeployment(named name: String) async throws -> JarvisDeploymentRequest {
         guard JarvisSettingsLogic.validDeploymentName(name) else { throw JarvisSettingsClientError.invalidRequest }
-        return try await send(.delete, path: ["models", "deployments", name])
+        return try await sendWithStructuredErrors(.delete, path: ["models", "deployments", name], idempotent: false)
     }
 
     public func renewCredential(named name: String) async throws -> JarvisCredential {
@@ -611,6 +717,56 @@ public struct JarvisSettingsClient: Sendable {
         }
     }
 
+    private func sendWithStructuredErrors<Response: Decodable>(
+        _ method: HTTPMethod,
+        path: [String],
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil,
+        idempotent: Bool
+    ) async throws -> Response {
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: method,
+                path: path,
+                queryItems: queryItems,
+                body: body,
+                idempotent: idempotent,
+                additionalSuccessStatuses: [202, 204, 400, 404, 409, 422, 503]
+            )
+        } catch {
+            throw Self.map(error)
+        }
+        if !(200..<300).contains(response.statusCode) {
+            throw Self.mapStructuredError(response)
+        }
+        do {
+            return try JSONDecoder().decode(Response.self, from: response.body)
+        } catch {
+            if response.body.isEmpty { throw JarvisSettingsClientError.emptyResponse }
+            if response.header("Content-Type")?.lowercased().hasPrefix("text/html") == true {
+                throw JarvisSettingsClientError.webPageResponse
+            }
+            throw JarvisSettingsClientError.invalidResponse
+        }
+    }
+
+    private static func mapStructuredError(_ response: HTTPResponse) -> JarvisSettingsClientError {
+        if let payload = try? JSONDecoder().decode(ServerErrorBody.self, from: response.body) {
+            let trimmed = payload.error.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return .serverError(status: response.statusCode, message: trimmed, code: payload.code)
+            }
+        }
+        switch response.statusCode {
+        case 400: return .invalidRequest
+        case 404: return .notFound
+        case 409: return .conflict
+        case 503: return .unavailable
+        default: return .httpStatus(response.statusCode)
+        }
+    }
+
     private func sendNoContent(
         _ method: HTTPMethod,
         path: [String],
@@ -681,11 +837,13 @@ public struct JarvisSettingsClient: Sendable {
     }
 }
 
-private struct DeploymentBody: Encodable {
+private struct QuickDeploymentBody: Encodable {
     let model: String
-    let version: String
-    let sku: String
-    let capacity: Int
+}
+
+private struct ServerErrorBody: Decodable {
+    let error: String
+    let code: String?
 }
 
 private struct CredentialResponse: Decodable {
