@@ -7,6 +7,7 @@ import type { BackendModule } from '../modules.js';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
+import { registerSettingsLocationRoutes } from './settings-location.js';
 import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
@@ -86,6 +87,7 @@ export const coreModule: BackendModule = {
   tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
+    registerSettingsLocationRoutes(app);
     registerModelDeploymentRoutes(app);
     registerNowRoutes(app);
     await registerUsageRoutes(app);
