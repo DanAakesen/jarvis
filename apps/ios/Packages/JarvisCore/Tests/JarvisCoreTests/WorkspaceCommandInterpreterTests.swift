@@ -322,17 +322,25 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         XCTAssertEqual(drained, [expectedLoc, expectedMap])
         XCTAssertTrue(coordinator.isBackgrounded)
         XCTAssertTrue(coordinator.pendingCommands.isEmpty)
+        XCTAssertTrue(coordinator.hasInFlightAcknowledgements)
+        XCTAssertEqual(Set(coordinator.inFlightAcknowledgements.keys), ["loc-1", "map-1"])
         // Cancelled local lookups cannot double-acknowledge after background refusal claimed them.
         XCTAssertNil(coordinator.claimForAcknowledgement(commandId: "loc-1"))
         XCTAssertNil(coordinator.claimForAcknowledgement(commandId: "map-1"))
+        coordinator.finishAcknowledgement(commandId: "loc-1")
+        coordinator.finishAcknowledgement(commandId: "map-1")
+        XCTAssertFalse(coordinator.hasInFlightAcknowledgements)
 
-        // Commands arriving while backgrounded are immediately refused rather than starting foreground lookups.
+        // Commands arriving while backgrounded are immediately refused and tracked until ack finishes.
         let lateLoc = WorkspaceCommand(commandId: "loc-2", operation: "current-location", fields: ["target": .string("phone")])
         let expectedLate = PendingPhoneCommand(commandId: "loc-2", kind: .currentLocation, expiresAtMilliseconds: expires)
         XCTAssertEqual(
             coordinator.begin(command: lateLoc, expiresAtMilliseconds: expires, nowMilliseconds: now + 2_000, isAppActive: true),
             .refuseImmediately(expectedLate, reason: expectedLate.inactiveRefusalReason)
         )
+        XCTAssertEqual(Set(coordinator.inFlightAcknowledgements.keys), ["loc-2"])
+        coordinator.finishAcknowledgement(commandId: "loc-2")
+        XCTAssertFalse(coordinator.hasInFlightAcknowledgements)
 
         // Returning to foreground restores phone-command lookups and normal single-ack claiming.
         coordinator.resumeFromBackground()
@@ -344,7 +352,197 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
             .startLookup(expectedFresh)
         )
         XCTAssertEqual(coordinator.claimForAcknowledgement(commandId: "loc-3"), expectedFresh)
+        XCTAssertTrue(coordinator.hasInFlightAcknowledgements)
         XCTAssertNil(coordinator.claimForAcknowledgement(commandId: "loc-3"))
+        coordinator.finishAcknowledgement(commandId: "loc-3")
+        XCTAssertFalse(coordinator.hasInFlightAcknowledgements)
+    }
+
+    @MainActor
+    func testBackgroundSuspensionDrainsClaimedAndImmediateRefusalAcksBeforeClosingStream() async {
+        let gate = AsyncGate()
+        let coordinator = WorkspaceBackgroundSuspensionCoordinator(
+            drainTimeout: .seconds(5),
+            sleep: { _ in try await Task.sleep(for: .seconds(60)) }
+        )
+        let state = SuspensionTestRecorder()
+        let leaseDone = AsyncGate()
+
+        _ = coordinator.trackAcknowledgement {
+            await gate.wait()
+            state.events.append("claimed-ack-done")
+        }
+        _ = coordinator.trackAcknowledgement {
+            await gate.wait()
+            state.events.append("immediate-refusal-done")
+        }
+
+        _ = coordinator.beginSuspension(
+            endLease: {
+                Task { @MainActor in
+                    state.events.append("lease-ended")
+                    leaseDone.open()
+                }
+            },
+            shouldCloseStream: { true },
+            closeStream: { state.events.append("stream-closed") }
+        )
+
+        await Task.yield()
+        XCTAssertEqual(state.events, [], "Stream must not close while claimed or immediate-refusal acks are still in flight")
+
+        gate.open()
+        await leaseDone.wait()
+        XCTAssertEqual(Set(state.events.prefix(2)), ["claimed-ack-done", "immediate-refusal-done"])
+        XCTAssertEqual(Array(state.events.dropFirst(2)), ["stream-closed", "lease-ended"])
+    }
+
+    @MainActor
+    func testRapidBackgroundForegroundBackgroundPreservesOlderAcksAndIsolatesLeases() async {
+        let ack1Gate = AsyncGate()
+        let ack2Gate = AsyncGate()
+        let lease1Done = AsyncGate()
+        let lease2Done = AsyncGate()
+        let coordinator = WorkspaceBackgroundSuspensionCoordinator(
+            drainTimeout: .seconds(5),
+            sleep: { _ in try await Task.sleep(for: .seconds(60)) }
+        )
+        let state = SuspensionTestRecorder()
+        state.isBackgrounded = true
+
+        _ = coordinator.trackAcknowledgement {
+            await ack1Gate.wait()
+            state.ack1Cancelled = Task.isCancelled
+            state.ack1Completed = true
+        }
+        _ = coordinator.beginSuspension(
+            endLease: {
+                Task { @MainActor in
+                    state.lease1Ended += 1
+                    lease1Done.open()
+                }
+            },
+            shouldCloseStream: { state.isBackgrounded },
+            closeStream: { state.streamCloses += 1 }
+        )
+        await Task.yield()
+
+        // Rapid foreground resume followed by a second background transition (C2) while C1's ack is still in flight.
+        state.isBackgrounded = false
+        coordinator.markForegroundResumed()
+
+        state.isBackgrounded = true
+        _ = coordinator.trackAcknowledgement {
+            await ack2Gate.wait()
+        }
+        _ = coordinator.beginSuspension(
+            endLease: {
+                Task { @MainActor in
+                    state.lease2Ended += 1
+                    lease2Done.open()
+                }
+            },
+            shouldCloseStream: { state.isBackgrounded },
+            closeStream: { state.streamCloses += 1 }
+        )
+        await Task.yield()
+
+        // Finishing C1's ack ends only C1's lease and must NOT cancel C1's ack, close C2's stream, or end L2.
+        ack1Gate.open()
+        await lease1Done.wait()
+        XCTAssertTrue(state.ack1Completed)
+        XCTAssertFalse(state.ack1Cancelled)
+        XCTAssertEqual(state.lease1Ended, 1)
+        XCTAssertEqual(state.lease2Ended, 0)
+        XCTAssertEqual(state.streamCloses, 0)
+
+        // Finishing C2's ack closes the stream once and ends L2.
+        ack2Gate.open()
+        await lease2Done.wait()
+        XCTAssertEqual(state.lease1Ended, 1)
+        XCTAssertEqual(state.lease2Ended, 1)
+        XCTAssertEqual(state.streamCloses, 1)
+    }
+
+    @MainActor
+    func testBackgroundSuspensionBoundsDrainWhenAckHangs() async {
+        let timerGate = AsyncGate()
+        let hungAckGate = AsyncGate()
+        let leaseDone = AsyncGate()
+        let coordinator = WorkspaceBackgroundSuspensionCoordinator(
+            drainTimeout: .seconds(4),
+            sleep: { _ in await timerGate.wait() }
+        )
+        let state = SuspensionTestRecorder()
+
+        _ = coordinator.trackAcknowledgement {
+            await hungAckGate.wait()
+        }
+        _ = coordinator.beginSuspension(
+            endLease: {
+                Task { @MainActor in
+                    state.leaseEnded = true
+                    leaseDone.open()
+                }
+            },
+            shouldCloseStream: { true },
+            closeStream: { state.streamClosed = true }
+        )
+
+        await Task.yield()
+        XCTAssertFalse(state.streamClosed)
+        XCTAssertFalse(state.leaseEnded)
+
+        // Firing the injected drain deadline closes the stream and ends the lease without waiting on the hung ack.
+        timerGate.open()
+        await leaseDone.wait()
+        XCTAssertTrue(state.streamClosed)
+        XCTAssertTrue(state.leaseEnded)
+        hungAckGate.open()
+    }
+}
+
+@MainActor
+private final class SuspensionTestRecorder {
+    var events: [String] = []
+    var isBackgrounded = false
+    var ack1Cancelled = false
+    var ack1Completed = false
+    var lease1Ended = 0
+    var lease2Ended = 0
+    var streamCloses = 0
+    var streamClosed = false
+    var leaseEnded = false
+}
+
+private final class AsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let resumeNow: Bool = lock.withLock {
+                if opened { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if resumeNow {
+                continuation.resume()
+            }
+        }
+    }
+
+    func open() {
+        let pending: [CheckedContinuation<Void, Never>] = lock.withLock {
+            opened = true
+            let list = waiters
+            waiters.removeAll()
+            return list
+        }
+        for waiter in pending {
+            waiter.resume()
+        }
     }
 }
 

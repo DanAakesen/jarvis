@@ -126,7 +126,7 @@ struct PendingDispatchedSubmission {
 
 /// Owns a single `UIApplication` background task identifier and guarantees it is ended synchronously and at most
 /// once on expiration (even if its owning model was already released), preventing late handlers from ending a newer task.
-private final class JarvisBackgroundTaskLease: @unchecked Sendable {
+final class JarvisBackgroundTaskLease: @unchecked Sendable {
     private let lock = NSLock()
     private var taskID: UIBackgroundTaskIdentifier = .invalid
     private var ended = false

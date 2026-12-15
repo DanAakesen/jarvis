@@ -113,6 +113,7 @@ public struct WorkspaceCommandProcessor: Sendable {
         command: WorkspaceCommand,
         expiresAtMilliseconds: Int64,
         trustedBlobHost: String?,
+        sessionId: String? = nil,
         using client: JarvisWorkspaceClient,
         apply: @escaping @Sendable (WorkspaceCommand, String?) async -> WorkspaceCommandResult
     ) async throws {
@@ -122,7 +123,8 @@ public struct WorkspaceCommandProcessor: Sendable {
             try await client.acknowledge(
                 commandId: command.commandId,
                 expiresAtMilliseconds: expiresAtMilliseconds,
-                applied: true
+                applied: true,
+                sessionId: sessionId
             )
         case .refused(let reason):
             try await client.acknowledge(
@@ -130,7 +132,8 @@ public struct WorkspaceCommandProcessor: Sendable {
                 expiresAtMilliseconds: expiresAtMilliseconds,
                 applied: false,
                 outcome: .refused,
-                reason: reason
+                reason: reason,
+                sessionId: sessionId
             )
         case .error(let reason):
             try await client.acknowledge(
@@ -138,7 +141,8 @@ public struct WorkspaceCommandProcessor: Sendable {
                 expiresAtMilliseconds: expiresAtMilliseconds,
                 applied: false,
                 outcome: .error,
-                reason: reason
+                reason: reason,
+                sessionId: sessionId
             )
         }
     }

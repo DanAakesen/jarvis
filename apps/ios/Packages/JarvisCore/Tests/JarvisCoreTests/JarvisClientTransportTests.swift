@@ -1161,6 +1161,138 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.map(\.url.path), Array(repeating: "/api/factory/workspace-artifacts/images/\(id)", count: 3))
     }
 
+    func testWorkspaceClientStaleStreamTeardownAndStaleAckDoNotClearReconnectedSession() async throws {
+        let s1 = "11111111-1111-1111-1111-111111111111"
+        let s2 = "22222222-2222-2222-2222-222222222222"
+        let transport = WorkspaceReconnectTransport(streamSessions: [s1, s2])
+        let fixedNow = Date(timeIntervalSince1970: 1_000)
+        let expiresAt: Int64 = 1_060_000
+        let client = JarvisWorkspaceClient(
+            client: try JarvisClient(
+                configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+                transport: transport,
+                tokenStore: FakeTokenStore(token: "session.fixture.token"),
+                accessTokenProvider: FakeAccessTokenProvider(token: "entra.fixture.token")
+            ),
+            clock: FixedWorkspaceClock(now: fixedNow)
+        )
+
+        var stream1Iterator = client.events().makeAsyncIterator()
+        guard case .workspaceReady(let ready1, _) = try await stream1Iterator.next() else {
+            return XCTFail("Expected workspaceReady on stream 1")
+        }
+        XCTAssertEqual(ready1, s1)
+        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session) = try await stream1Iterator.next() else {
+            return XCTFail("Expected workspaceCommand on stream 1")
+        }
+        XCTAssertEqual(cmd1Session, s1)
+
+        // Start a second stream on the same JarvisWorkspaceClient before stream 1 terminates.
+        var stream2Iterator = client.events().makeAsyncIterator()
+        guard case .workspaceReady(let ready2, _) = try await stream2Iterator.next() else {
+            return XCTFail("Expected workspaceReady on stream 2")
+        }
+        XCTAssertEqual(ready2, s2)
+
+        // Trigger late stream 1 teardown after stream 2 is active and drain until S1 terminates completely.
+        await transport.finishStream(index: 0)
+        while (try? await stream1Iterator.next()) != nil {}
+
+        // Stream 1's late teardown must NOT clear stream 2's active session.
+        try await client.register(
+            WorkspaceSnapshot(windows: [], contextPanelOpen: false, device: WorkspaceDevice(kind: .phone, label: "iPhone")),
+            sessionId: s2
+        )
+
+        // Acknowledging stream 1's command must reject as stale WITHOUT hitting the server or clearing stream 2.
+        do {
+            try await client.acknowledge(
+                commandId: cmd1.commandId,
+                expiresAtMilliseconds: expiresAt,
+                applied: false,
+                outcome: .refused,
+                reason: "Open Jarvis on the iPhone to get your current location.",
+                sessionId: cmd1Session
+            )
+            XCTFail("Expected staleConnection for stream 1 ack after stream 2 reconnected")
+        } catch JarvisWorkspaceClientError.staleConnection {}
+
+        // Stream 2 remains usable and receives its own ack with sessionId = s2.
+        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session) = try await stream2Iterator.next() else {
+            return XCTFail("Expected workspaceCommand on stream 2")
+        }
+        XCTAssertEqual(cmd2Session, s2)
+        try await client.acknowledge(
+            commandId: cmd2.commandId,
+            expiresAtMilliseconds: expiresAt,
+            applied: true,
+            sessionId: cmd2Session
+        )
+
+        let recorded = await transport.recordedAckSessionIDs()
+        XCTAssertEqual(recorded, [s2], "Stale stream 1 ack must never be posted against stream 2")
+        await transport.finishStream(index: 1)
+    }
+
+    func testWorkspaceClientStale409FromOlderSessionDoesNotClearNewerSession() async throws {
+        let s1 = "11111111-1111-1111-1111-111111111111"
+        let s2 = "22222222-2222-2222-2222-222222222222"
+        let transport = WorkspaceReconnectTransport(streamSessions: [s1, s2], holdFirstAckFor409: true)
+        let fixedNow = Date(timeIntervalSince1970: 1_000)
+        let expiresAt: Int64 = 1_060_000
+        let client = JarvisWorkspaceClient(
+            client: try JarvisClient(
+                configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+                transport: transport,
+                tokenStore: FakeTokenStore(token: "session.fixture.token"),
+                accessTokenProvider: FakeAccessTokenProvider(token: "entra.fixture.token")
+            ),
+            clock: FixedWorkspaceClock(now: fixedNow)
+        )
+
+        var stream1 = client.events().makeAsyncIterator()
+        _ = try await stream1.next()
+        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session) = try await stream1.next() else {
+            return XCTFail("Expected command on stream 1")
+        }
+
+        // Dispatch ack for S1 while S1 is active; transport holds the HTTP response until S2 connects.
+        let s1AckTask = Task {
+            try await client.acknowledge(
+                commandId: cmd1.commandId,
+                expiresAtMilliseconds: expiresAt,
+                applied: false,
+                outcome: .refused,
+                reason: "Open Jarvis on the iPhone to get your current location.",
+                sessionId: cmd1Session
+            )
+        }
+        await transport.waitForHeldAck()
+
+        // Reconnect stream 2 and establish S2.
+        var stream2 = client.events().makeAsyncIterator()
+        guard case .workspaceReady(let ready2, _) = try await stream2.next() else {
+            return XCTFail("Expected workspaceReady on stream 2")
+        }
+        XCTAssertEqual(ready2, s2)
+        await transport.finishStream(index: 0)
+        while (try? await stream1.next()) != nil {}
+
+        // Release the held S1 ack with HTTP 409; it must throw staleConnection without clearing S2.
+        await transport.releaseHeldAckWith409()
+        do {
+            try await s1AckTask.value
+            XCTFail("Expected staleConnection on 409")
+        } catch JarvisWorkspaceClientError.staleConnection {}
+
+        // S2 must remain intact and accept a register call.
+        try await client.register(
+            WorkspaceSnapshot(windows: [], contextPanelOpen: false, device: WorkspaceDevice(kind: .phone, label: "iPhone")),
+            sessionId: s2
+        )
+        await transport.finishStream(index: 1)
+    }
+
     private func makeClient(
         transport: FakeHTTPTransport,
         tokenStore: FakeTokenStore = FakeTokenStore(),
@@ -1282,5 +1414,86 @@ private actor FakeAccessTokenProvider: AccessTokenProvider {
 
     func signInRequests() -> Int {
         signInsRequested
+    }
+}
+
+private struct FixedWorkspaceClock: WorkspaceClock {
+    let now: Date
+
+    func now() async -> Date { now }
+
+    func sleep(for duration: Duration) async throws {
+        throw CancellationError()
+    }
+}
+
+private actor WorkspaceReconnectTransport: HTTPTransport {
+    private let streamSessions: [String]
+    private let holdFirstAckFor409: Bool
+    private var nextStreamIndex = 0
+    private var continuations: [Int: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
+    private var ackSessionIDs: [String] = []
+    private var didHoldFirstAck = false
+    private var heldAckStarted = false
+    private var heldAckStartWaiters: [CheckedContinuation<Void, Never>] = []
+    private var heldAckReleaseContinuation: CheckedContinuation<HTTPResponse, Never>?
+
+    init(streamSessions: [String], holdFirstAckFor409: Bool = false) {
+        self.streamSessions = streamSessions
+        self.holdFirstAckFor409 = holdFirstAckFor409
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if request.url.path.hasSuffix("/ack") {
+            if let body = request.body,
+               let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let sessionId = object["sessionId"] as? String {
+                ackSessionIDs.append(sessionId)
+            }
+            if holdFirstAckFor409 && !didHoldFirstAck {
+                didHoldFirstAck = true
+                heldAckStarted = true
+                heldAckStartWaiters.forEach { $0.resume() }
+                heldAckStartWaiters.removeAll()
+                return await withCheckedContinuation { continuation in
+                    heldAckReleaseContinuation = continuation
+                }
+            }
+            return HTTPResponse(statusCode: 204, body: Data())
+        }
+        return HTTPResponse(statusCode: 204, body: Data())
+    }
+
+    func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+        let index = nextStreamIndex
+        nextStreamIndex += 1
+        let sessionId = index < streamSessions.count ? streamSessions[index] : streamSessions[streamSessions.count - 1]
+        let readyFrame = Data("event: workspace-ready\ndata: {\"sessionId\":\"\(sessionId)\"}\n\n".utf8)
+        let commandFrame = Data(
+            "event: workspace-command\ndata: {\"command\":{\"commandId\":\"cmd-\(index + 1)\",\"operation\":\"current-location\",\"target\":\"phone\"},\"expiresAt\":1060000}\n\n".utf8
+        )
+        let (body, continuation) = AsyncThrowingStream.makeStream(of: Data.self, throwing: (any Error).self)
+        continuation.yield(readyFrame)
+        continuation.yield(commandFrame)
+        continuations[index] = continuation
+        return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
+    }
+
+    func finishStream(index: Int) {
+        continuations.removeValue(forKey: index)?.finish()
+    }
+
+    func recordedAckSessionIDs() -> [String] {
+        ackSessionIDs
+    }
+
+    func waitForHeldAck() async {
+        if heldAckStarted { return }
+        await withCheckedContinuation { heldAckStartWaiters.append($0) }
+    }
+
+    func releaseHeldAckWith409() {
+        heldAckReleaseContinuation?.resume(returning: HTTPResponse(statusCode: 409, body: Data()))
+        heldAckReleaseContinuation = nil
     }
 }
