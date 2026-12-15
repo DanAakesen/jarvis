@@ -1078,13 +1078,30 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     }
   });
 
+  function wantsFreshModelCatalogue(
+    request: { readonly query?: unknown; readonly headers: Record<string, unknown> },
+  ): boolean {
+    const query = request.query;
+    if (query && typeof query === 'object') {
+      const fresh = (query as Record<string, unknown>).fresh;
+      if (fresh === '1' || fresh === 'true' || fresh === true) return true;
+    }
+    const cacheControl = request.headers['cache-control'];
+    if (typeof cacheControl === 'string' && /(?:^|[,\s])(no-cache|no-store)(?:$|[,\s=])/iu.test(cacheControl)) {
+      return true;
+    }
+    return false;
+  }
+
   app.get('/models', async (request, reply) => {
-    if (request.principal?.objectId !== app.ownerObjectId) {
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
-    const catalogue = await app.modelCatalogue.read();
+    const catalogue = wantsFreshModelCatalogue(request)
+      ? await app.modelCatalogue.read({ fresh: true })
+      : await app.modelCatalogue.read();
     if (!isModelCatalogue(catalogue)) throw new Error('Foundry model catalogue was invalid');
-    reply.header('Cache-Control', 'private, max-age=300');
+    reply.header('Cache-Control', 'private, no-cache');
     return catalogue;
   });
 
@@ -1143,7 +1160,9 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(403).send({ error: 'Forbidden' });
     }
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
-    const catalogue = await app.modelCatalogue.read();
+    const catalogue = wantsFreshModelCatalogue(request)
+      ? await app.modelCatalogue.read({ fresh: true })
+      : await app.modelCatalogue.read();
     return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue);
   });
 
