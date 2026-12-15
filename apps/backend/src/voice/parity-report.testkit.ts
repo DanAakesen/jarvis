@@ -28,6 +28,7 @@ export interface PiInputFacts {
   readonly situation: boolean;
   readonly capability: boolean;
   readonly voiceNote: boolean;
+  readonly proactiveFraming: 'none' | 'chat' | 'voice';
   /** The message without the three once-per-conversation blocks and the voice note; the turn reference is masked. */
   readonly body: string;
 }
@@ -66,6 +67,9 @@ export interface Observation {
 
 const personaMarker = 'Trusted Jarvis context from the app.';
 const capabilityMarker = '[Tools: ';
+export const chatProactiveContextHeader = '[Jarvis recently told Dan this, and he may be replying to it.]';
+export const voiceProactiveContextHeader =
+  '[Jarvis recently told Dan this, and he may be replying to it. On Voice, use this context to resolve and act on Dan’s reply without volunteering sensitive private mail, health, financial or note details aloud unless Dan explicitly asks.]';
 
 export function describeInput(text: string | undefined, kind: 'turn' | 'follow_up', conversation: string, blocks: { persona: string; situation: string }): PiInputFacts {
   const raw = text ?? '';
@@ -73,15 +77,25 @@ export function describeInput(text: string | undefined, kind: 'turn' | 'follow_u
   const situation = raw.includes(blocks.situation);
   const capability = raw.includes(capabilityMarker);
   const voiceNote = raw.includes(voiceChannelNote);
+  const hasChatProactiveHeader = raw.includes(`\n\n${chatProactiveContextHeader}\n`);
+  const hasVoiceProactiveHeader = raw.includes(`\n\n${voiceProactiveContextHeader}\n`);
+  const proactiveFraming: PiInputFacts['proactiveFraming'] = hasVoiceProactiveHeader && !hasChatProactiveHeader
+    ? 'voice'
+    : hasChatProactiveHeader && !hasVoiceProactiveHeader
+      ? 'chat'
+      : 'none';
   let body = raw.replace(/jt-[A-Za-z0-9_-]{22}/gu, 'jt-<turn>');
   body = body.replace(chatSteeringNote + '\n\n', '');
   if (voiceNote) body = body.replace(`${voiceChannelNote}\n\n`, '');
+  if (proactiveFraming === 'voice') {
+    body = body.replace(`\n\n${voiceProactiveContextHeader}\n`, `\n\n${chatProactiveContextHeader}\n`);
+  }
   body = body.replace(`${blocks.persona}\n\n${blocks.situation}\n\n`, '');
   if (capability) {
     const start = body.indexOf(capabilityMarker);
     body = `${body.slice(0, start)}${body.slice(body.indexOf('\n\n', start) + 2)}`;
   }
-  return { kind, conversation, persona, situation, capability, voiceNote, body };
+  return { kind, conversation, persona, situation, capability, voiceNote, proactiveFraming, body };
 }
 
 export interface ObserveOptions { readonly background?: (text: string, role: string) => boolean }
@@ -289,6 +303,7 @@ export function facetsOf(observation: Observation): Record<string, unknown> {
     'stored interrupted flags': observation.stored.map(message => message.interrupted),
     'PI input message (blocks removed)': turnInputs(observation).map(input => input.body),
     'PI input has the [Channel: voice] note': turnInputs(observation).map(input => input.voiceNote),
+    'PI input proactive context framing': turnInputs(observation).map(input => input.proactiveFraming),
     'PI input carries the persona block': turnInputs(observation).map(input => input.persona),
     'PI input carries the situation block': turnInputs(observation).map(input => input.situation),
     'PI input carries the capability note': turnInputs(observation).map(input => input.capability),
@@ -353,6 +368,14 @@ export const channelDifferences: Rules = {
   'PI input has the [Channel: voice] note': {
     why: 'only a spoken turn carries the [Channel: voice] line',
     holds: ((chat: boolean[], voice: boolean[]) => chat.length === voice.length && chat.every(value => !value) && voice.every(Boolean)) as never,
+  },
+  'PI input proactive context framing': {
+    why: 'when proactive context is attached, voice adds the spoken-privacy instruction to the bracketed heading while chat keeps the base heading',
+    allowed: true,
+    holds: ((chat: Array<PiInputFacts['proactiveFraming']>, voice: Array<PiInputFacts['proactiveFraming']>) =>
+      chat.length === voice.length &&
+      chat.every((value, index) => (value === 'none' && voice[index] === 'none') || (value === 'chat' && voice[index] === 'voice'))
+    ) as never,
   },
   'Foundry: warm-up requests': {
     why: 'the voice session primes PI when it opens; chat does it through POST /pi/warm',

@@ -9,7 +9,8 @@ import type { PiMessageRecord } from '../pi/store.js';
 import { VOICE_TURN_QUIET_MS } from './live-protocol.js';
 import type { McpRecord, ScriptedResponse } from './parity-foundry.testkit.js';
 import {
-  compare, facetsOf, observeChat, observeVoice, renderTable, type FacetRow, type IntentionalRule, type Observation, type Rules,
+  chatProactiveContextHeader, compare, facetsOf, observeChat, observeVoice, renderTable, voiceProactiveContextHeader,
+  type FacetRow, type IntentionalRule, type Observation, type Rules,
 } from './parity-report.testkit.js';
 import {
   closeParityWorlds, createParityWorld, parityOwner, sleep, until, type ChatTurn, type ParityWorld, type VoiceCall, type WorldOptions,
@@ -704,7 +705,12 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         expect(world.grantFacts()[0]).toMatchObject({ messageId: owner.id, sessionId: owner.sessionId });
         expect(world.store.messages.filter(message => message.text.startsWith('Heads up'))).toHaveLength(1);
         const second = world.foundry.requests.filter(request => request.kind === 'turn')[1]!;
-        expect(second.text).toContain('[Jarvis recently told Dan this, and he may be replying to it]');
+        if (world === voiceWorld) {
+          expect(second.text).toContain(`${voiceProactiveContextHeader}\n`);
+        } else {
+          expect(second.text).toContain(`${chatProactiveContextHeader}\n`);
+          expect(second.text).not.toContain(voiceProactiveContextHeader);
+        }
         expect(second.text).toContain('"text":"Heads up: rain is coming tomorrow."');
       }
       expectParity(rows);
@@ -752,6 +758,13 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         },
       });
       for (const world of [chatWorld, voiceWorld]) {
+        const turn = world.foundry.requests.find(request => request.kind === 'turn')!;
+        if (world === voiceWorld) {
+          expect(turn.text).toContain(`${voiceProactiveContextHeader}\n`);
+        } else {
+          expect(turn.text).toContain(`${chatProactiveContextHeader}\n`);
+          expect(turn.text).not.toContain(voiceProactiveContextHeader);
+        }
         expect(result(world.foundry.mcp)).toMatchObject({ text: task });
         const inbox = world.daily.vault.files.get('Personal/Personal tasks.md')!.content;
         expect(inbox).toContain(`- [ ] ${task}`);
