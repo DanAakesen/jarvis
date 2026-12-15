@@ -27,7 +27,20 @@ afterEach(async () => {
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 
-async function until(check: () => boolean, label: string, attempts = 400) {
+async function waitForSocket(check: () => boolean, label: string, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (check()) return;
+    await settle(liveSockets);
+    if (check()) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${label}`);
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+async function advanceUntil(check: () => boolean, label: string, attempts = 400) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (check()) return;
     await settle(liveSockets);
@@ -122,6 +135,8 @@ async function openVoiceHarness(options: {
   continuity?: OwnerGreetingContinuity;
   startupGreetingEnabled?: boolean;
   beforeSessionStarted?: (app: ReturnType<typeof buildApp>) => void;
+  deliverUpstreamEvent?: (event: Record<string, unknown>, deliver: () => void) => void;
+  deliverClientEvent?: (event: Record<string, unknown>, deliver: () => void) => void;
 }) {
   const store = makeMemoryStore();
   const upstream = new WebSocketServer({ port: 0 });
@@ -131,7 +146,13 @@ async function openVoiceHarness(options: {
     upstreamSockets.push(socket);
     liveSockets.push(socket);
     socket.on('message', (data) => {
-      upstreamEvents.push(JSON.parse(data.toString()) as Record<string, unknown>);
+      const event = JSON.parse(data.toString()) as Record<string, unknown>;
+      const deliver = () => upstreamEvents.push(event);
+      if (options.deliverUpstreamEvent) {
+        options.deliverUpstreamEvent(event, deliver);
+      } else {
+        deliver();
+      }
     });
     if (options.beforeSessionStarted) {
       options.beforeSessionStarted(app);
@@ -185,7 +206,13 @@ async function openVoiceHarness(options: {
   liveSockets.push(client);
   const clientEvents: Record<string, unknown>[] = [];
   client.on('message', (data) => {
-    clientEvents.push(JSON.parse(data.toString()) as Record<string, unknown>);
+    const event = JSON.parse(data.toString()) as Record<string, unknown>;
+    const deliver = () => clientEvents.push(event);
+    if (options.deliverClientEvent) {
+      options.deliverClientEvent(event, deliver);
+    } else {
+      deliver();
+    }
   });
 
   cleanups.push(async () => {
@@ -195,7 +222,7 @@ async function openVoiceHarness(options: {
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
   });
 
-  await until(
+  await waitForSocket(
     () => clientEvents.some((e) => e.type === 'jarvis.session.ready') && upstreamSockets.length === 1,
     'voice ready',
   );
@@ -216,7 +243,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
     expect(disabled.upstreamEvents.filter((e) => e.type === 'session.commentary.append')).toHaveLength(0);
 
     const enabled = await openVoiceHarness({ continuity, startupGreetingEnabled: true });
-    await until(
+    await waitForSocket(
       () => enabled.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
       'startup commentary',
     );
@@ -244,7 +271,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       event_id: 'evt-rendered-1',
       delta: 'Good morning Dan. Design review at 10:00. Want help prepping?',
     }));
-    await until(
+    await advanceUntil(
       () => enabled.clientEvents.some((e) => e.type === 'jarvis.voice.response.completed'),
       'rendered greeting completion',
     );
@@ -342,7 +369,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       delegation: { id: 'del-1', target: 'client' },
     }));
 
-    await until(() => harness.receivedPiTurns.length === 1, 'delegated PI turn');
+    await advanceUntil(() => harness.receivedPiTurns.length === 1, 'delegated PI turn');
     // Raw owner turn is preserved verbatim.
     expect(harness.receivedPiTurns[0]!.text).toBe('You tell me');
 
@@ -388,7 +415,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
 
     // 1. Barge-in after periodic persistence (OUTPUT_PERSIST_BOUND_MS = 3000ms) confirms once with actual spoken words.
     const barge = await openVoiceHarness({ continuity, startupGreetingEnabled: true });
-    await until(
+    await waitForSocket(
       () => barge.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
       'startup greeting sent',
     );
@@ -411,7 +438,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       event_id: 'evt-barge-in',
       delta: 'Hold on',
     }));
-    await until(
+    await waitForSocket(
       () => barge.clientEvents.some((e) => e.type === 'jarvis.voice.response.cancelled'),
       'instant barge-in cancellation',
     );
@@ -426,7 +453,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
     });
     const confirmed3 = spyConfirmRendered(continuity3);
     const closing = await openVoiceHarness({ continuity: continuity3, startupGreetingEnabled: true });
-    await until(
+    await waitForSocket(
       () => closing.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
       'startup greeting 3 sent',
     );
@@ -439,7 +466,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
     expect(confirmed3).toHaveLength(0);
 
     closing.client.send(JSON.stringify({ type: 'jarvis.session.end' }));
-    await until(
+    await waitForSocket(
       () => closing.upstreamEvents.some((e) => e.type === 'session.close'),
       'upstream session.close',
     );
@@ -448,7 +475,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       event_id: 'evt-closed',
       usage: { seconds: 4 },
     }));
-    await until(
+    await waitForSocket(
       () => closing.clientEvents.some((e) => e.type === 'jarvis.session.ended'),
       'session ended',
     );
@@ -477,7 +504,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       };
     });
     const harness = await openVoiceHarness({ continuity, startupGreetingEnabled: true });
-    await until(
+    await waitForSocket(
       () => harness.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
       'startup greeting sent',
     );
@@ -494,7 +521,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       event_id: 'evt-silent-barge',
       delta: 'What time is it?',
     }));
-    await until(
+    await waitForSocket(
       () => harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.cancelled'),
       'silent greeting cancelled',
     );
@@ -506,7 +533,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       event_id: 'evt-later-reply',
       delta: 'It is half past eight.',
     }));
-    await until(
+    await advanceUntil(
       () => harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.completed'),
       'later reply completed',
     );
@@ -552,7 +579,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
     });
     // Wait for the real 500ms status merge window to flush.
     await new Promise((resolve) => setTimeout(resolve, 550));
-    await until(
+    await waitForSocket(
       () => pendingHarness.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
       'queued status commentary',
     );
@@ -567,7 +594,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       event_id: 'evt-status-out',
       delta: 'A deployment has failed.',
     }));
-    await until(
+    await advanceUntil(
       () => pendingHarness.clientEvents.some((e) => e.type === 'jarvis.voice.response.completed'),
       'status output completed',
     );
@@ -585,7 +612,7 @@ describe('voice startup greeting and direct-speech continuity', () => {
       situation: { read: async () => situation },
     });
     const afterGreeting = await openVoiceHarness({ continuity: continuity2, startupGreetingEnabled: true });
-    await until(
+    await waitForSocket(
       () => afterGreeting.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
       'greeting commentary sent',
     );
@@ -602,11 +629,76 @@ describe('voice startup greeting and direct-speech continuity', () => {
       event_id: 'evt-greet-then-status',
       delta: 'Good morning Dan.',
     }));
-    await until(
+    await advanceUntil(
       () => afterGreeting.upstreamEvents.filter((e) => e.type === 'session.commentary.append').length === 2,
       'queued status flushed after greeting',
     );
     const second = afterGreeting.upstreamEvents.filter((e) => e.type === 'session.commentary.append')[1]!;
     expect(String(second.content)).toContain('pull request is ready');
+  });
+
+  it('does not expire pendingCommentaryTimer while waiting for delayed readiness or commentary delivery', async () => {
+    const situation = freshSituation();
+    const continuity = createOwnerGreetingContinuity({
+      timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-04-15T06:30:00Z'),
+      situation: { read: async () => situation },
+    });
+    const confirmed: Array<{ sessionId: string; text: string }> = [];
+    const original = continuity.prepareVoiceStartupGreeting.bind(continuity);
+    vi.spyOn(continuity, 'prepareVoiceStartupGreeting').mockImplementation(async (input) => {
+      const plan = await original(input);
+      if (!plan) return null;
+      return {
+        ...plan,
+        confirmRendered: (sessionId: string, renderedText: string) => {
+          confirmed.push({ sessionId, text: renderedText });
+          plan.confirmRendered(sessionId, renderedText);
+        },
+      };
+    });
+
+    const startNow = clock.now();
+    const harness = await openVoiceHarness({
+      continuity,
+      startupGreetingEnabled: true,
+      deliverClientEvent: (event, deliver) => {
+        if (event.type === 'jarvis.session.ready') {
+          setTimeout(deliver, 25);
+        } else {
+          deliver();
+        }
+      },
+      deliverUpstreamEvent: (event, deliver) => {
+        if (event.type === 'session.commentary.append') {
+          setTimeout(deliver, 25);
+        } else {
+          deliver();
+        }
+      },
+    });
+    await waitForSocket(
+      () => harness.upstreamEvents.some((e) => e.type === 'session.commentary.append'),
+      'delayed startup commentary',
+    );
+    expect(clock.now()).toBe(startNow);
+
+    harness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.output_transcript.delta',
+      event_id: 'evt-delayed-out',
+      delta: 'Morning Dan. Design review at 10:00.',
+    }));
+    await settle(liveSockets);
+    harness.upstreamSockets[0]!.send(JSON.stringify({
+      type: 'session.input_transcript.delta',
+      event_id: 'evt-delayed-barge',
+      delta: 'Hold on',
+    }));
+    await waitForSocket(
+      () => harness.clientEvents.some((e) => e.type === 'jarvis.voice.response.cancelled'),
+      'delayed barge-in cancellation',
+    );
+    expect(confirmed).toHaveLength(1);
+    expect(confirmed[0]?.text).toBe('Morning Dan. Design review at 10:00.');
   });
 });
