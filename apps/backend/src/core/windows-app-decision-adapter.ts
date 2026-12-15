@@ -11,6 +11,7 @@ import {
 } from './jev.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { WINDOWS_DECISION_MAX_REQUEST_BYTES } from './windows-app-decision-contract.js';
 import {
   DECISION_CHOICE_MAX_OPTIONS,
   WINDOWS_APP_DECISION_STATE_KEY,
@@ -58,9 +59,10 @@ import type {
 
 /**
  * Default UTF-8 byte ceiling for a combined single Decision HTTP request payload.
- * Bounds combined base reflex + Windows v2 augmentation prompts so 40-control screens stay fast and never grow unbounded.
+ * Matches the planner's `WINDOWS_DECISION_MAX_REQUEST_BYTES` (`256 KiB`) so maximized 40-control + 10-recent +
+ * 32-window screens with large multibyte UTF-8 owner text stay within one shared byte bound without premature degradation.
  */
-export const DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES = 160 * 1024;
+export const DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES = WINDOWS_DECISION_MAX_REQUEST_BYTES;
 
 /** Maximum character length of a caller-supplied stable turn identifier. */
 export const MAX_WINDOWS_APP_TURN_ID_LENGTH = 128;
@@ -613,69 +615,6 @@ export function stripDuplicateV1ControlTargets<TTarget extends WindowsAppBaseRef
     removedChoices,
     removedCount: removedChoices.size,
   });
-}
-
-const BASE_TARGET_V2_DEDUP_CLARIFICATION =
-  ' Screen controls (including Chat/Search rail controls and ordinal or relative screen-item references) and show-data commands are classified in `win_app_*` using `windows_app` — choose `main_agent` here rather than `windows_command_missing`, `windows_command_ambiguous`, or `windows_command_unsupported` for those.';
-
-const BASE_WHOLE_REQUEST_V2_ADDENDUM =
-  ' A single Windows v2 screen control, toggle, draft or layout edit, save, or show-data view/query (including a direct app-data factual question covered by `windows_app` / `win_app_*`) also counts as a single complete command when nothing else is requested; still answer 0 if Dan also asks for another command or unrelated work.';
-
-const BASE_WINDOWS_TERMINAL_V2_SUFFIX =
-  ' (Excluding Windows v2 screen controls and show-data requests, which are classified by `win_app_*` and should choose `main_agent` here.)';
-
-function alignCombinedBaseQuestionsForV2<TRequest extends ReflexDecisionRequestShape>(
-  mergedRequest: TRequest,
-): TRequest {
-  let changed = false;
-  const nextQuestions: Record<string, unknown> = { ...mergedRequest.questions };
-
-  const targetQuestion = mergedRequest.questions.target;
-  if (isPlainRecord(targetQuestion) && targetQuestion.type === 'choice' && isPlainRecord(targetQuestion.criteria)) {
-    let targetChanged = false;
-    const nextCriteria: Record<string, unknown> = { ...targetQuestion.criteria };
-    for (const key of ['windows_command_missing', 'windows_command_ambiguous', 'windows_command_unsupported']) {
-      const description = nextCriteria[key];
-      if (typeof description === 'string' && !description.includes('win_app_*')) {
-        nextCriteria[key] = `${description}${BASE_WINDOWS_TERMINAL_V2_SUFFIX}`;
-        targetChanged = true;
-      }
-    }
-    const instructions = typeof targetQuestion.instructions === 'string' ? targetQuestion.instructions : '';
-    const nextInstructions =
-      instructions.length > 0 && !instructions.includes('rather than `windows_command_missing`')
-        ? `${instructions}${BASE_TARGET_V2_DEDUP_CLARIFICATION}`
-        : instructions;
-    if (nextInstructions !== instructions) targetChanged = true;
-    if (targetChanged) {
-      nextQuestions.target = {
-        ...targetQuestion,
-        instructions: nextInstructions,
-        criteria: nextCriteria,
-      };
-      changed = true;
-    }
-  }
-
-  const wholeRequestQuestion = mergedRequest.questions.whole_request;
-  if (
-    isPlainRecord(wholeRequestQuestion) &&
-    wholeRequestQuestion.type === 'noul' &&
-    typeof wholeRequestQuestion.instructions === 'string' &&
-    !wholeRequestQuestion.instructions.includes('win_app_*')
-  ) {
-    nextQuestions.whole_request = {
-      ...wholeRequestQuestion,
-      instructions: `${wholeRequestQuestion.instructions}${BASE_WHOLE_REQUEST_V2_ADDENDUM}`,
-    };
-    changed = true;
-  }
-
-  if (!changed) return mergedRequest;
-  return {
-    ...mergedRequest,
-    questions: nextQuestions,
-  };
 }
 
 function removeChoicesFromBaseDecisionRequest<TRequest extends ReflexDecisionRequestShape>(
@@ -1525,9 +1464,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
 
   let mergedRequest: TRequest;
   try {
-    mergedRequest = alignCombinedBaseQuestionsForV2(
-      augmentDecisionRequest(effectiveBaseRequest, augmentation),
-    );
+    mergedRequest = augmentDecisionRequest(effectiveBaseRequest, augmentation);
   } catch (error) {
     if (error instanceof WindowsAppDecisionBudgetError) {
       return {

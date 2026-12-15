@@ -713,13 +713,17 @@ describe('windows-app-decision-adapter', () => {
         dedupedVoicePrep.status !== 'eligible'
       ) return;
 
-      // Raw base request before v2 deduplication exceeds 64 choices; after deduplication (both automatic and with baseTargets), every choice question stays <= 64.
-      expect(Object.keys(rawBaseChat.questions.target.criteria).length).toBeGreaterThan(64);
+      // Raw base request before v2 deduplication includes duplicate v1 control choices; after deduplication (both automatic and with baseTargets),
+      // duplicate v1 controls are removed while every choice question stays within Jev's OpenAPI Choice.criteria maxProperties (255) — no arbitrary 64-choice cap.
+      const rawChoiceCount = Object.keys(rawBaseChat.questions.target.criteria).length;
+      expect(rawChoiceCount).toBeGreaterThan(64);
       expect(autoDedupedPrep.metrics.deduplicatedV1ControlTargets).toBeGreaterThanOrEqual(stripped.removedChoices.size);
-      expect(autoDedupedPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
+      expect(Object.keys(autoDedupedPrep.request.questions.target.criteria).length).toBeLessThan(rawChoiceCount);
+      expect(autoDedupedPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
       expect(dedupedChatPrep.metrics.deduplicatedV1ControlTargets).toBe(stripped.removedChoices.size);
-      expect(dedupedChatPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
-      expect(dedupedVoicePrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
+      expect(Object.keys(dedupedChatPrep.request.questions.target.criteria).length).toBeLessThan(rawChoiceCount);
+      expect(dedupedChatPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
+      expect(dedupedVoicePrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
       expect(dedupedChatPrep.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
       expect(dedupedVoicePrep.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
 
@@ -943,8 +947,8 @@ describe('windows-app-decision-adapter', () => {
         ),
       );
 
-      // Full owner text is preserved intact once in state.text (zero silent truncation) and never duplicated in windows_app state.
-      expect(providerStateText).toBe(text.trim());
+      // Full raw owner text is preserved untrimmed once in state.text (zero silent truncation) so raw offsets align, and never duplicated in windows_app state.
+      expect(providerStateText).toBe(text);
       expect(providerStateText).toContain(exactLongBody);
       expect(providerWindowAppState).toBeDefined();
       expect('textPreview' in (providerWindowAppState ?? {})).toBe(false);
@@ -1582,7 +1586,7 @@ describe('windows-app-decision-adapter', () => {
         expect(unsupportedRes.outcome.fallbackToPi).toBe(false);
       }
 
-      // Uncertain route confidence (even on noncommand) stops with NO PI fallback.
+      // Uncertain route with competing command probability (even when noncommand leads) stops with NO PI fallback.
       const uncertainRouteText = 'Maybe tweak that dark setting or something';
       const uncertainRouteRes = await windowsTurn.run(harness.origin, () =>
         runWindowsAppDecisionTurn(
@@ -1599,12 +1603,28 @@ describe('windows-app-decision-adapter', () => {
       expect(uncertainRouteRes.outcome.kind).toBe('error');
       if (uncertainRouteRes.outcome.kind === 'error') {
         expect(uncertainRouteRes.outcome.code).toBe('ambiguous');
-        expect(uncertainRouteRes.outcome.reason).toBe('low_route_confidence');
+        expect(uncertainRouteRes.outcome.reason).toBe('ambiguous_choice_margin');
         expect(uncertainRouteRes.outcome.terminal).toBe(true);
         expect(uncertainRouteRes.outcome.retryable).toBe(false);
         expect(uncertainRouteRes.outcome.fallbackToPi).toBe(false);
         expect(uncertainRouteRes.outcome.dispatched).toBe(false);
       }
+
+      // Clear ordinary noncommand (above noncommandConfidence=0.75 with strong margin and low competing probability) passes through cleanly.
+      const clearNonCommandText = 'What is the weather in Copenhagen tomorrow?';
+      const clearNonCommandRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(clearNonCommandText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('noncommand', 0.78, { noncommand: 0.78, control: 0.11, show_data: 0.11 }),
+            }),
+          new AbortController().signal,
+          { text: clearNonCommandText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(clearNonCommandRes.outcome.kind).toBe('noncommand');
 
       // Ambiguous: narrow margin between two control targets
       const ambiguousText = 'Open it';
@@ -2268,12 +2288,13 @@ describe('windows-app-decision-adapter', () => {
         expect(h.sentCommands, label).toHaveLength(0);
       }
 
-      //     - Under the current planner contract (windows-app-decision.ts validates default periods unconditionally),
-      //       omitted-period views on unadvertised-default snapshots also refuse cleanly before reads/dispatch (no silent substitution).
+      //     - Pure generic `intent: 'view'` with omitted period succeeds end-to-end (Decision -> planner -> adapter -> resolver -> broker)
+      //       even when the topic's data default period is not advertised, performing ZERO reads and preserving omitted `period` on the wire.
       for (const [label, showData, topic, promptText] of [
-        ['steps-month-only-view-planner-contract', [{ topic: 'steps', periods: ['month'] }], 'steps', 'Show my steps'],
-        ['sleep-week-only-view-planner-contract', [{ topic: 'sleep', periods: ['week'] }], 'sleep', 'Show my sleep'],
-        ['sleep-omitted-periods-view-planner-contract', [{ topic: 'sleep' }], 'sleep', 'Show my sleep'],
+        ['steps-month-only-view', [{ topic: 'steps', periods: ['month'] }], 'steps', 'Show my steps'],
+        ['steps-omitted-periods-view', [{ topic: 'steps' }], 'steps', 'Show my steps'],
+        ['sleep-week-only-view', [{ topic: 'sleep', periods: ['week'] }], 'sleep', 'Show my sleep'],
+        ['sleep-omitted-periods-view', [{ topic: 'sleep' }], 'sleep', 'Show my sleep'],
       ] as const) {
         const h = createTestHarness({
           snapshot: makeRichV2Snapshot({ showData: [...showData] }),
@@ -2291,18 +2312,15 @@ describe('windows-app-decision-adapter', () => {
                 win_app_data_period: choice('none', 0.97),
               }),
             new AbortController().signal,
-            { text: promptText, timeZone: OWNER_ZONE },
+            { text: promptText, timeZone: OWNER_ZONE, createCommandId: () => `cmd-${label}` },
           ),
         );
-        expect(res.outcome.kind, label).toBe('error');
-        if (res.outcome.kind === 'error') {
-          expect(res.outcome.code, label).toBe('unsupported');
-          expect(res.outcome.reason, label).toBe('period_not_advertised');
-          expect(res.outcome.dispatched, label).toBe(false);
-          expect(res.outcome.fallbackToPi, label).toBe(false);
-        }
+        expect(res.outcome.kind, label).toBe('show_data_applied');
         expect(h.toolCalls, label).toHaveLength(0);
-        expect(h.sentCommands, label).toHaveLength(0);
+        expect(h.sentCommands, label).toEqual([
+          { commandId: `cmd-${label}`, operation: 'show-data', topic },
+        ]);
+        expect('period' in (h.sentCommands[0] ?? {}), label).toBe(false);
       }
 
       // 5. Missing or mismatched calendar_find_free_slots timeZone refuses cleanly with zero dispatch, zero retries, and zero substitute.
@@ -4294,10 +4312,34 @@ describe('windows-app-decision-adapter', () => {
         period: 'week',
       });
 
-      // 4. Unadvertised effective default (omitted Sleep on week-only) and explicit 'week' on month-only are refused with zero lookup/dispatch.
-      for (const [snap, text, periodChoice] of [
-        [weekOnlySnap, 'Show my sleep', 'none'],
-        [monthOnlySnap, 'Show my sleep this week', 'week'],
+      // 4a. Generic Sleep view with omitted period on week-only succeeds with omitted wire period and zero reads (client owns its default view).
+      const viewWeekOnlyHarness = createTestHarness({ snapshot: weekOnlySnap, initialNowMs: fixedNowMs });
+      const viewWeekOnlyRes = await windowsTurn.run(viewWeekOnlyHarness.origin, () =>
+        runWindowsAppDecisionTurn(
+          viewWeekOnlyHarness.request,
+          makeBaseDecisionRequest('Show my sleep'),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('show_data', 0.99),
+              win_app_data_topic: choice('sleep', 0.99),
+              win_app_data_mode: choice('view', 0.99),
+              win_app_data_period: choice('none', 0.99),
+            }),
+          new AbortController().signal,
+          { text: 'Show my sleep', timeZone: OWNER_ZONE, createCommandId: () => 'cmd-sleep-view-week-only' },
+        ),
+      );
+      expect(viewWeekOnlyRes.outcome.kind).toBe('show_data_applied');
+      expect(viewWeekOnlyHarness.toolCalls).toHaveLength(0);
+      expect(viewWeekOnlyHarness.sentCommands).toEqual([
+        { commandId: 'cmd-sleep-view-week-only', operation: 'show-data', topic: 'sleep' },
+      ]);
+      expect('period' in viewWeekOnlyHarness.sentCommands[0]!).toBe(false);
+
+      // 4b. Unadvertised effective data default (omitted Sleep data on week-only) and explicit 'week' on month-only are refused with zero lookup/dispatch.
+      for (const [snap, text, modeChoice, periodChoice] of [
+        [weekOnlySnap, 'How did I sleep?', 'data', 'none'],
+        [monthOnlySnap, 'Show my sleep this week', 'view', 'week'],
       ] as const) {
         const unadvHarness = createTestHarness({ snapshot: snap, initialNowMs: fixedNowMs });
         const unadvRes = await windowsTurn.run(unadvHarness.origin, () =>
@@ -4308,7 +4350,7 @@ describe('windows-app-decision-adapter', () => {
               makeNativeDecisionResponse(req, {
                 win_app_route: choice('show_data', 0.99),
                 win_app_data_topic: choice('sleep', 0.99),
-                win_app_data_mode: choice('view', 0.99),
+                win_app_data_mode: choice(modeChoice, 0.99),
                 win_app_data_period: choice(periodChoice, 0.99),
               }),
             new AbortController().signal,
@@ -4909,7 +4951,7 @@ describe('windows-app-decision-adapter', () => {
       expect(mixedHarness.sentCommands).toHaveLength(1);
     });
 
-    it('Item 4: measures real combined #2553 Chat and Voice Decision requests across 5 and 32 windows with full controls, recent, navigation, PC, web URLs, and shared page', async () => {
+    it('Item 4: measures real combined #2553 Chat and Voice Decision requests across 5 and 32 max windows with 40 controls, 10 recent, tools, URLs, and large multibyte raw text without arbitrary caps or choice drops', async () => {
       const buildRealCombinedScreen = (windowCount: number): WorkspaceSnapshot => {
         const targets: WorkspaceControlTargetEntry[] = Array.from({ length: 40 }, (_, i) => ({
           ref: `ctrl_${String(i + 1).padStart(2, '0')}`,
@@ -4954,7 +4996,17 @@ describe('windows-app-decision-adapter', () => {
       };
 
       const promptWithUrls =
-        'Replace "14:00" with "15:30" in the reply draft, or check https://docs.example.com/q2 and https://status.example.org/ops';
+        '  \nReplace "14:00" with "15:30" in the reply draft, or check https://docs.example.com/q2 and https://status.example.org/ops\n  ';
+      // Large multibyte raw text (~16k chars, ~37k+ UTF-8 bytes) with leading/trailing whitespace, Danish, CJK, 4-byte emoji,
+      // explicit URLs, and quoted spans so UTF-8 byte expansion is explicitly measured apart from character/token limits.
+      const multibyteChunk = 'Opfølgning 日本語メモ 🚀📊 — ÆØÅ résumé 한국어テスト ';
+      const largeMultibytePrompt =
+        `  \nReplace "14:00" with "15:30" in the reply draft and check https://docs.example.com/q2 and https://status.example.org/ops\n` +
+        `${multibyteChunk.repeat(380)}\n  `;
+      expect(largeMultibytePrompt.length).toBeGreaterThan(15_000);
+      expect(largeMultibytePrompt.length).toBeLessThanOrEqual(20_000);
+      expect(Buffer.byteLength(largeMultibytePrompt, 'utf8')).toBeGreaterThan(largeMultibytePrompt.length * 1.8);
+
       const webDestinations = listWindowsWebDestinations(promptWithUrls);
       expect(webDestinations.length).toBeGreaterThanOrEqual(4); // 2 trusted sites + 2 explicit URLs
 
@@ -4986,11 +5038,87 @@ describe('windows-app-decision-adapter', () => {
         },
       ];
 
+      // Separate UTF-8 bytes from token estimation:
+      // - `charsAt4PerToken` reflects standard English/JSON + Microsoft's documented ~4 chars/token pre-check.
+      // - `multibyteUpperBoundTokens` conservatively charges ASCII JSON at 1/3 token/char and non-ASCII code points
+      //   (Danish, CJK, 4-byte emoji) at 1.5 tokens/code point so multibyte expansion is never conflated with UTF-8 bytes.
+      const estimateTokens = (text: string): { readonly at4CharsPerToken: number; readonly multibyteUpperBound: number } => {
+        let asciiChars = 0;
+        let nonAsciiCodePoints = 0;
+        for (const ch of text) {
+          if (ch.codePointAt(0)! <= 0x7f) asciiChars += 1;
+          else nonAsciiCodePoints += 1;
+        }
+        return {
+          at4CharsPerToken: Math.ceil(text.length / 4),
+          multibyteUpperBound: Math.ceil(asciiChars / 3 + nonAsciiCodePoints * 1.5),
+        };
+      };
+
+      const estimateMaxQuestionTokens = (body: ReflexDecisionRequestShape): {
+        readonly stateChars: number;
+        readonly totalRequestChars: number;
+        readonly largestSingleQuestionPromptChars: number;
+        readonly totalRequestTokens: { readonly at4CharsPerToken: number; readonly multibyteUpperBound: number };
+        readonly largestSingleQuestionTokens: { readonly at4CharsPerToken: number; readonly multibyteUpperBound: number };
+      } => {
+        const stateJson = JSON.stringify(body.state);
+        const totalJson = JSON.stringify(body);
+        let largestQuestionJson = '';
+        for (const q of Object.values(body.questions)) {
+          const qJson = JSON.stringify(q);
+          if (qJson.length > largestQuestionJson.length) largestQuestionJson = qJson;
+        }
+        const combinedSingleQ = stateJson + largestQuestionJson;
+        return {
+          stateChars: stateJson.length,
+          totalRequestChars: totalJson.length,
+          largestSingleQuestionPromptChars: combinedSingleQ.length,
+          totalRequestTokens: estimateTokens(totalJson),
+          largestSingleQuestionTokens: estimateTokens(combinedSingleQ),
+        };
+      };
+
+      const verifyRawTextAndOffsets = (body: ReflexDecisionRequestShape, expectedRawText: string): void => {
+        // Zero earlier .trim() before augmentation: raw leading/trailing whitespace & newlines arrive intact.
+        expect((body.state as { text?: string }).text).toBe(expectedRawText);
+        const windowsAppState = (body.state as Record<string, unknown>)[WINDOWS_APP_DECISION_STATE_KEY] as {
+          readonly owner_spans?: {
+            readonly spans?: readonly { readonly id: string; readonly start: number; readonly end: number }[];
+            readonly tokens?: readonly { readonly id: string; readonly text?: string; readonly start: number; readonly end: number }[];
+          };
+        };
+        expect(windowsAppState?.owner_spans).toBeDefined();
+        const spans = windowsAppState.owner_spans?.spans ?? [];
+        const quotes = spans.filter((s) => s.id.startsWith('quote_'));
+        expect(quotes.length).toBeGreaterThanOrEqual(2);
+        // Every recorded span offset slices raw state.text directly without off-by-N shift from an earlier trim.
+        expect(expectedRawText.slice(quotes[0]!.start, quotes[0]!.end)).toBe('14:00');
+        expect(expectedRawText.slice(quotes[1]!.start, quotes[1]!.end)).toBe('15:30');
+        const tokens = windowsAppState.owner_spans?.tokens ?? [];
+        expect(tokens.length).toBeGreaterThan(0);
+        expect(expectedRawText.slice(tokens[0]!.start, tokens[0]!.end)).toBe('Replace');
+        for (const group of [spans, tokens]) {
+          for (const span of group) {
+            expect(span.start).toBeGreaterThanOrEqual(0);
+            expect(span.end).toBeGreaterThanOrEqual(span.start);
+            expect(span.end).toBeLessThanOrEqual(expectedRawText.length);
+          }
+        }
+      };
+
       const recordMetrics = async (
         windowCount: number,
-        mode: 'chat' | 'voice_partial' | 'voice_final',
+        mode: 'chat' | 'voice_partial' | 'voice_final' | 'voice_streaming_final',
+        rawPrompt: string,
       ): Promise<{
-        readonly bytes: number;
+        readonly utf8Bytes: number;
+        readonly ownerTextChars: number;
+        readonly ownerTextUtf8Bytes: number;
+        readonly totalRequestChars: number;
+        readonly largestSingleQuestionPromptChars: number;
+        readonly totalRequestTokens: { readonly at4CharsPerToken: number; readonly multibyteUpperBound: number };
+        readonly largestSingleQuestionTokens: { readonly at4CharsPerToken: number; readonly multibyteUpperBound: number };
         readonly questionCount: number;
         readonly largestCriteria: number;
         readonly targetCriteria: number;
@@ -4999,14 +5127,23 @@ describe('windows-app-decision-adapter', () => {
       }> => {
         const snapshot = buildRealCombinedScreen(windowCount);
         const harness = createTestHarness({ snapshot });
-        const targets = createReflexTargets(
-          realisticTools,
-          ['task-alpha', 'task-beta'],
-          promptWithUrls,
-          snapshot,
-          undefined,
-          { health: true, sharedTab: true, webDestinations, turnEnding: true },
-        );
+        const toolMap = new Map(realisticTools.map((tool) => [tool.name, tool]));
+        const fullRequest = Object.assign(Object.create(harness.request), {
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          routeOptions: { url: mode === 'chat' ? '/chat' : '/voice' },
+          sharedScreenContext: { windowsTab: { id: 'tab-shared-1', url: 'https://docs.example.com/q2' } },
+          server: Object.assign(Object.create(harness.request.server), {
+            jarvisTools: {
+              list: () => realisticTools,
+              get: (name: string) => toolMap.get(name),
+            },
+            taskStore: {
+              list: async () => [{ id: 'task-alpha' }, { id: 'task-beta' }],
+            },
+            jarvisActivityHub: { publish: vi.fn() },
+            systemHealthDiagnostics: { record: vi.fn() },
+          }),
+        }) as FastifyRequest;
 
         let capturedBody: ReflexDecisionRequestShape | undefined;
         let callCount = 0;
@@ -5027,28 +5164,91 @@ describe('windows-app-decision-adapter', () => {
           },
         );
 
-        await windowsTurn.run(harness.origin, () =>
-          classifier.classify(promptWithUrls, targets, new AbortController().signal, {
-            windows: { health: true, sharedTab: true, webDestinations, turnEnding: true },
-            ...(mode === 'voice_partial' ? { executed: [] } : {}),
-            ...(mode === 'voice_final' ? { executed: ['Opened Calendar'], final: true } : {}),
-            windowsV2: {
-              request: harness.request,
-              origin: harness.origin,
-              timeZone: OWNER_ZONE,
-            },
-          }),
-        );
+        const voiceOrigin: WindowsTurnOrigin = {
+          ...harness.origin,
+          tabId: 'tab-shared-1',
+        };
+
+        if (mode === 'chat') {
+          await windowsTurn.run(harness.origin, () =>
+            runReflexTurn(
+              fullRequest,
+              classifier,
+              rawPrompt.trim(),
+              `msg-sizing-${windowCount}`,
+              new AbortController().signal,
+              { source: 'chat', budgetMs: 5_000, rawText: rawPrompt, turnId: `turn-chat-${windowCount}` },
+            ),
+          );
+        } else if (mode === 'voice_partial' || mode === 'voice_final') {
+          await startWindowsVoiceFastPath(
+            fullRequest,
+            classifier,
+            rawPrompt,
+            `msg-voice-${mode}-${windowCount}`,
+            voiceOrigin,
+            new AbortController().signal,
+            { mode: mode === 'voice_partial' ? 'partial' : 'final', turnId: `turn-${mode}-${windowCount}` },
+          );
+        } else {
+          // Streaming voice final with prior executed actions -> adds `contradicted_action` too.
+          const targets = createReflexTargets(
+            realisticTools,
+            ['task-alpha', 'task-beta'],
+            rawPrompt,
+            snapshot,
+            undefined,
+            { windows: true, health: true, sharedTab: true, webDestinations: listWindowsWebDestinations(rawPrompt), turnEnding: true },
+          );
+          await windowsTurn.run(voiceOrigin, () =>
+            classifier.classify(rawPrompt, targets, new AbortController().signal, {
+              windows: { surface: voiceOrigin.surface, sharedTab: true },
+              executed: ['Opened Calendar'],
+              executedActions: [{ id: 'exec-1', summary: 'Opened Calendar' }],
+              final: true,
+              windowsV2: {
+                request: fullRequest,
+                channel: 'voice',
+                voiceMode: 'final',
+                turnId: `turn-stream-${windowCount}`,
+                origin: voiceOrigin,
+                rawText: rawPrompt,
+              },
+            }),
+          );
+        }
 
         expect(callCount).toBe(1);
         expect(capturedBody).toBeDefined();
         const body = capturedBody!;
-        // Zero silent truncation of Dan's prompt text.
-        expect((body.state as { text?: string }).text).toBe(promptWithUrls);
+        verifyRawTextAndOffsets(body, rawPrompt);
+
+        // Zero dropping of non-control choices: shared tab (within browser_do's 4,000-char goal schema bound) + explicit URLs
+        // stay intact whenever turnEnding allows web actions, and navigation, window controls, PC media, and pause_task stay
+        // intact in every mode (with zero v1 control duplication).
+        const targetCriteriaMap = body.questions.target.criteria as Record<string, string>;
+        if (mode !== 'voice_partial') {
+          if (rawPrompt.length <= 4_000) {
+            expect(targetCriteriaMap.browser_shared_page).toBeDefined();
+          }
+          expect(Object.keys(targetCriteriaMap).filter((k) => k.startsWith('open_web_')).length).toBeGreaterThanOrEqual(4);
+        }
+        expect(Object.values(targetCriteriaMap).some((desc) => desc.includes('"operation":"navigate"'))).toBe(true);
+        expect(Object.values(targetCriteriaMap).some((desc) => desc.includes('"action":"play_pause"'))).toBe(true);
+        expect(Object.values(targetCriteriaMap).some((desc) => desc.includes('"taskId":"task-alpha"'))).toBe(true);
+        expect(Object.values(targetCriteriaMap).some((desc) => desc.includes('"operation":"control"'))).toBe(false);
+
         const measured = measureDecisionRequest(body, 0);
-        const targetCriteria = Object.keys(body.questions.target.criteria).length;
+        const tokenStats = estimateMaxQuestionTokens(body);
+        const targetCriteria = Object.keys(targetCriteriaMap).length;
         return {
-          bytes: measured.augmentedBytes,
+          utf8Bytes: measured.augmentedBytes,
+          ownerTextChars: rawPrompt.length,
+          ownerTextUtf8Bytes: Buffer.byteLength(rawPrompt, 'utf8'),
+          totalRequestChars: tokenStats.totalRequestChars,
+          largestSingleQuestionPromptChars: tokenStats.largestSingleQuestionPromptChars,
+          totalRequestTokens: tokenStats.totalRequestTokens,
+          largestSingleQuestionTokens: tokenStats.largestSingleQuestionTokens,
           questionCount: measured.questionCount,
           largestCriteria: measured.largestChoiceQuestionOptions,
           targetCriteria,
@@ -5057,12 +5257,15 @@ describe('windows-app-decision-adapter', () => {
         };
       };
 
-      const chat5 = await recordMetrics(5, 'chat');
-      const voicePartial5 = await recordMetrics(5, 'voice_partial');
-      const voiceFinal5 = await recordMetrics(5, 'voice_final');
-      const chat32 = await recordMetrics(32, 'chat');
-      const voicePartial32 = await recordMetrics(32, 'voice_partial');
-      const voiceFinal32 = await recordMetrics(32, 'voice_final');
+      const chat5 = await recordMetrics(5, 'chat', promptWithUrls);
+      const voicePartial5 = await recordMetrics(5, 'voice_partial', promptWithUrls);
+      const voiceFinal5 = await recordMetrics(5, 'voice_final', promptWithUrls);
+      const chat32 = await recordMetrics(32, 'chat', promptWithUrls);
+      const voicePartial32 = await recordMetrics(32, 'voice_partial', promptWithUrls);
+      const voiceFinal32 = await recordMetrics(32, 'voice_final', promptWithUrls);
+      const voiceStreamFinal32 = await recordMetrics(32, 'voice_streaming_final', promptWithUrls);
+      const chat32Multibyte = await recordMetrics(32, 'chat', largeMultibytePrompt);
+      const voiceFinal32Multibyte = await recordMetrics(32, 'voice_final', largeMultibytePrompt);
 
       for (const [label, m] of [
         ['chat-5w', chat5],
@@ -5071,19 +5274,35 @@ describe('windows-app-decision-adapter', () => {
         ['chat-32w', chat32],
         ['voice-partial-32w', voicePartial32],
         ['voice-final-32w', voiceFinal32],
+        ['voice-stream-final-32w', voiceStreamFinal32],
+        ['chat-32w-multibyte', chat32Multibyte],
+        ['voice-final-32w-multibyte', voiceFinal32Multibyte],
       ] as const) {
         expect(m.callCount, label).toBe(1);
-        expect(m.bytes, label).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
-        // Jev OpenAPI Choice.criteria.maxProperties is 255 (64 is a test target only, not a proven provider limit).
+        expect(m.utf8Bytes, label).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
+        // Jev OpenAPI Choice.criteria.maxProperties is 255; no arbitrary 32-question or 64-choice cap is imposed.
         expect(m.largestCriteria, label).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
         expect(m.targetCriteria, label).toBeLessThanOrEqual(DECISION_CHOICE_MAX_OPTIONS);
-        expect(m.questionCount, label).toBeGreaterThanOrEqual(30);
+        expect(m.questionCount, label).toBeGreaterThan(32);
+        // Provider token context bounds (separate from UTF-8 byte count):
+        // - Jev: 64K (65,536) tokens per-request, 32K (32,768) tokens per-question (no question-count cap).
+        // - Microsoft-Decision-1.1: 32K (32,768) tokens per-question (~4 chars/token typical/pre-check).
+        expect(m.largestSingleQuestionTokens.at4CharsPerToken, label).toBeLessThan(32_768);
+        expect(m.largestSingleQuestionTokens.multibyteUpperBound, label).toBeLessThan(32_768);
+        expect(m.totalRequestTokens.at4CharsPerToken, label).toBeLessThan(65_536);
+        expect(m.totalRequestTokens.multibyteUpperBound, label).toBeLessThan(65_536);
       }
 
-      // 32 windows genuinely exceeds the synthetic 64-choice target even after v2 control dedup (32*6=192 window choices alone), proving why Jev's 255 Choice.criteria limit matters.
+      // Multibyte UTF-8 bytes grow well above character count while still fitting cleanly within both UTF-8 byte and token bounds.
+      expect(chat32Multibyte.ownerTextUtf8Bytes).toBeGreaterThan(chat32Multibyte.ownerTextChars * 1.8);
+      expect(chat32Multibyte.utf8Bytes).toBeGreaterThan(chat32.utf8Bytes + 30_000);
+      expect(voiceFinal32Multibyte.utf8Bytes).toBeGreaterThan(voiceFinal32.utf8Bytes + 30_000);
+
+      // 32 windows genuinely exceeds 64 choices even after v2 control dedup, proving no arbitrary 64-choice cap or choice dropping.
       expect(chat32.targetCriteria).toBeGreaterThan(64);
       expect(chat32.targetCriteria).toBeLessThanOrEqual(255);
       expect(voiceFinal32.questionCount).toBeGreaterThan(chat32.questionCount);
+      expect(voiceStreamFinal32.questionCount).toBeGreaterThan(voiceFinal32.questionCount);
 
       // Single-call failure never silently substitutes another control or retries via PI.
       const failSnapshot = buildRealCombinedScreen(5);
@@ -5164,6 +5383,7 @@ describe('windows-app-decision-adapter', () => {
         },
       ];
       const targets = createReflexTargets(tools, [], prompt, snapshot, undefined, {
+        windows: true,
         health: true,
         sharedTab: true,
         webDestinations,
@@ -5192,18 +5412,37 @@ describe('windows-app-decision-adapter', () => {
 
       const classified = await windowsTurn.run(harness.origin, () =>
         classifier.classify(prompt, targets, new AbortController().signal, {
-          windows: { health: true, sharedTab: true, webDestinations, turnEnding: true },
-          windowsV2: { request: harness.request, origin: harness.origin, timeZone: OWNER_ZONE },
+          windows: { surface: harness.origin.surface, sharedTab: true },
+          windowsV2: {
+            request: harness.request,
+            channel: 'chat',
+            turnId: 'turn-item-5-a',
+            origin: harness.origin,
+            rawText: prompt,
+          },
         }),
       );
 
       expect(outgoingBody).toBeDefined();
-      const targetQuestion = outgoingBody!.questions.target;
-      const wholeRequestQuestion = outgoingBody!.questions.whole_request;
-      // Outgoing instructions explicitly explain that Windows v2 controls/show-data moved to win_app_* and must not trigger windows_command_*.
-      expect(targetQuestion.instructions).toContain('win_app_*');
-      expect(targetQuestion.criteria.windows_command_missing).toContain('win_app_*');
-      expect(wholeRequestQuestion?.instructions).toContain('win_app_*');
+      const targetQuestion = outgoingBody!.questions.target as {
+        readonly instructions: string;
+        readonly criteria: Record<string, string>;
+      };
+      const wholeRequestQuestion = outgoingBody!.questions.whole_request as { readonly instructions: string } | undefined;
+      // Outgoing instructions cleanly scope base questions & terminal choices to remaining window/panel/navigation/browser commands
+      // using self-contained `windows_app` wording with ZERO `win_app_*` question-ID references and ZERO duplicate/contradictory suffixes.
+      expect(targetQuestion.instructions).toContain('windows_app');
+      expect(targetQuestion.instructions).toContain('choose `main_agent` here for them instead of `windows_command_missing`');
+      for (const terminalKey of ['windows_command_missing', 'windows_command_ambiguous', 'windows_command_unsupported'] as const) {
+        const desc = targetQuestion.criteria[terminalKey];
+        expect(desc, terminalKey).toContain('do not pick this for screen controls or guided data/note requests advertised in `windows_app` (choose `main_agent` instead)');
+        expect(desc.match(/advertised in `windows_app`/gu)?.length, terminalKey).toBe(1);
+      }
+      expect(wholeRequestQuestion?.instructions).toContain('covered by `windows_app`');
+      for (const [qKey, qDef] of Object.entries(outgoingBody!.questions)) {
+        const serializedQ = JSON.stringify(qDef);
+        expect(serializedQ, qKey).not.toContain('win_app_*');
+      }
       // Duplicate v1 control choices are removed, while browser, navigation, window, and PC media choices remain intact.
       expect(Object.values(targetQuestion.criteria).some((desc) => desc.includes('"operation":"control"'))).toBe(false);
       expect(targetQuestion.criteria.browser_shared_page).toBeDefined();
@@ -5253,8 +5492,14 @@ describe('windows-app-decision-adapter', () => {
       );
       const navClassified = await windowsTurn.run(nonCommandHarness.origin, () =>
         navClassifier.classify('Go to Calendar', targets, new AbortController().signal, {
-          windows: { health: true, sharedTab: true, webDestinations, turnEnding: true },
-          windowsV2: { request: nonCommandHarness.request, origin: nonCommandHarness.origin, timeZone: OWNER_ZONE },
+          windows: { surface: nonCommandHarness.origin.surface, sharedTab: true },
+          windowsV2: {
+            request: nonCommandHarness.request,
+            channel: 'chat',
+            turnId: 'turn-item-5-b',
+            origin: nonCommandHarness.origin,
+            rawText: 'Go to Calendar',
+          },
         }),
       );
       expect(navClassified && 'target' in navClassified && navClassified.target?.choice).toBe(navChoice);
@@ -5281,8 +5526,14 @@ describe('windows-app-decision-adapter', () => {
       );
       // Deliberately run OUTSIDE windowsTurn.run(...) while still supplying windowsV2.origin!
       await absentTurnClassifier.classify('Replace that with hello', targets, new AbortController().signal, {
-        windows: { health: true, sharedTab: true, webDestinations, turnEnding: true },
-        windowsV2: { request: absentTurnHarness.request, origin: absentTurnHarness.origin, timeZone: OWNER_ZONE },
+        windows: { surface: absentTurnHarness.origin.surface, sharedTab: true },
+        windowsV2: {
+          request: absentTurnHarness.request,
+          channel: 'chat',
+          turnId: 'turn-item-5-c',
+          origin: absentTurnHarness.origin,
+          rawText: 'Replace that with hello',
+        },
       });
       expect(absentTurnBody).toBeDefined();
       expect(Object.hasOwn(absentTurnBody!.state, WINDOWS_APP_DECISION_STATE_KEY)).toBe(false);
