@@ -307,6 +307,12 @@ public struct WorkspaceCapabilityPublishState: Equatable, Sendable {
         }
     }
 
+    public mutating func restorePendingPublishIfCleared(generation: UInt64, intendedAvailable: Bool) {
+        if pendingPublish == nil {
+            pendingPublish = PendingPublish(generation: generation, intendedAvailable: intendedAvailable)
+        }
+    }
+
     public mutating func reset() {
         lastPublishedLookupsAvailable = nil
         pendingPublish = nil
@@ -315,28 +321,90 @@ public struct WorkspaceCapabilityPublishState: Equatable, Sendable {
     }
 }
 
+/// Identifies one exact pending unavailable (`false`) capability downgrade by connection origin and monotonic publish
+/// generation so background leases only deduplicate protection for the exact same in-flight work.
+public struct WorkspaceProtectedDowngradeIdentity: Equatable, Hashable, Sendable {
+    public let origin: WorkspaceConnectionOrigin
+    public let generation: UInt64
+
+    public init(origin: WorkspaceConnectionOrigin, generation: UInt64) {
+        self.origin = origin
+        self.generation = generation
+    }
+}
+
+/// Bounded background work paired with the exact downgrade identity it protects and an idempotent cancellation
+/// cleanup hook that releases protection (and cancels the downgrade if no other active cycle still protects it)
+/// without invoking `work` when a suspension cycle expires or is cancelled before starting.
+public struct WorkspaceBackgroundDowngradePlan: Sendable {
+    public let identity: WorkspaceProtectedDowngradeIdentity
+    public let work: @MainActor @Sendable () async -> Void
+    public let onCancel: @MainActor @Sendable () -> Void
+
+    public init(
+        identity: WorkspaceProtectedDowngradeIdentity,
+        work: @escaping @MainActor @Sendable () async -> Void,
+        onCancel: @escaping @MainActor @Sendable () -> Void = {}
+    ) {
+        self.identity = identity
+        self.work = work
+        self.onCancel = onCancel
+    }
+}
+
 /// Serializes and coalesces workspace snapshot/capability registrations within one
 /// `(sessionGeneration, streamGeneration, sessionId)` origin.
 ///
-/// Tracks each queued publish by monotonic generation identity independently of value flips, clears pending state
+/// Tracks each queued publish by monotonic generation identity independently of value flips, keeps actual POST
+/// execution strictly serialized across cancelled queue links and background lease waiters, clears pending state
 /// cleanly on completion/failure/supersession/cancellation/reset without older tasks clearing newer work, and allows
-/// background suspension to attach to and protect an existing same-origin pending downgrade under a bounded
+/// background suspension to attach to and protect an exact `(origin, generation)` pending downgrade under a bounded
 /// background lease without issuing a duplicate POST.
 @MainActor
 public final class WorkspaceSnapshotPublishCoordinator {
     @MainActor
     private final class PublishEntry {
         let generation: UInt64
+        let epoch: UInt64
         let origin: WorkspaceConnectionOrigin
         var available: Bool
         var suppressStatusUpdates: Bool
+        var cancelled = false
         var task: Task<Void, Never>?
+        var activeProtectionIDs: Set<UUID> = []
 
-        init(generation: UInt64, origin: WorkspaceConnectionOrigin, available: Bool, suppressStatusUpdates: Bool) {
+        init(
+            generation: UInt64,
+            epoch: UInt64,
+            origin: WorkspaceConnectionOrigin,
+            available: Bool,
+            suppressStatusUpdates: Bool
+        ) {
             self.generation = generation
+            self.epoch = epoch
             self.origin = origin
             self.available = available
             self.suppressStatusUpdates = suppressStatusUpdates
+        }
+    }
+
+    @MainActor
+    private final class SlotWaiter {
+        let generation: UInt64
+        let epoch: UInt64
+        var continuation: CheckedContinuation<Bool, Never>?
+        var granted = false
+        var cancelled = false
+
+        init(generation: UInt64, epoch: UInt64) {
+            self.generation = generation
+            self.epoch = epoch
+        }
+
+        func resume(with value: Bool) {
+            guard let continuation else { return }
+            self.continuation = nil
+            continuation.resume(returning: value)
         }
     }
 
@@ -369,26 +437,57 @@ public final class WorkspaceSnapshotPublishCoordinator {
     }
 
     public private(set) var state = WorkspaceCapabilityPublishState()
+    private var resetEpoch: UInt64 = 0
     private var entries: [UInt64: PublishEntry] = [:]
-    private var latestEntry: PublishEntry?
+    private var executingGeneration: UInt64?
+    private var slotWaiters: [SlotWaiter] = []
 
     public init() {}
+
+    private var latestLiveEntry: PublishEntry? {
+        entries.values
+            .filter { !$0.cancelled && !($0.task?.isCancelled ?? false) }
+            .max(by: { $0.generation < $1.generation })
+    }
 
     public func shouldPublish(available: Bool, force: Bool = false) -> Bool {
         state.shouldPublish(available: available, force: force)
     }
 
     public func hasPendingPublish(origin: WorkspaceConnectionOrigin, available: Bool) -> Bool {
-        guard let latestEntry, latestEntry.origin == origin else { return false }
+        guard let latest = latestLiveEntry,
+              latest.origin == origin,
+              state.pendingPublish?.generation == latest.generation else {
+            return false
+        }
         return state.hasPendingPublish(available: available)
     }
 
+    public func pendingDowngradeIdentity(origin: WorkspaceConnectionOrigin) -> WorkspaceProtectedDowngradeIdentity? {
+        guard let latest = latestLiveEntry,
+              latest.origin == origin,
+              state.hasPendingPublish(available: false),
+              state.pendingPublish?.generation == latest.generation else {
+            return nil
+        }
+        return WorkspaceProtectedDowngradeIdentity(origin: origin, generation: latest.generation)
+    }
+
     public func reset() {
+        resetEpoch &+= 1
+        executingGeneration = nil
+        let waiting = slotWaiters
+        slotWaiters.removeAll()
+        for waiter in waiting {
+            waiter.cancelled = true
+            waiter.resume(with: false)
+        }
         let active = Array(entries.values)
         entries.removeAll()
-        latestEntry = nil
         state.reset()
         for entry in active {
+            entry.cancelled = true
+            entry.activeProtectionIDs.removeAll()
             entry.task?.cancel()
         }
     }
@@ -405,35 +504,48 @@ public final class WorkspaceSnapshotPublishCoordinator {
         onSuccess: (@MainActor @Sendable (_ origin: WorkspaceConnectionOrigin) -> Void)? = nil,
         onError: (@MainActor @Sendable (_ origin: WorkspaceConnectionOrigin, _ error: any Error) -> Void)? = nil
     ) -> Task<Void, Never> {
+        let epoch = resetEpoch
         let generation = state.beginPublish(intendedAvailable: intendedAvailable)
         let entry = PublishEntry(
             generation: generation,
+            epoch: epoch,
             origin: origin,
             available: intendedAvailable,
             suppressStatusUpdates: suppressStatusUpdates
         )
-        let previousTask = latestEntry?.task
         entries[generation] = entry
-        latestEntry = entry
 
         let task = Task<Void, Never> { @MainActor [weak self] in
+            var ownsSlot = false
             defer {
-                if let self {
+                if let self, self.resetEpoch == epoch {
                     self.entries.removeValue(forKey: generation)
-                    if self.latestEntry?.generation == generation {
-                        self.latestEntry = nil
+                    if let remaining = self.latestLiveEntry {
+                        self.state.restorePendingPublishIfCleared(
+                            generation: remaining.generation,
+                            intendedAvailable: remaining.available
+                        )
+                    }
+                    if ownsSlot {
+                        self.releasePublishSlot(generation: generation, epoch: epoch)
                     }
                 }
             }
-            if let previousTask {
-                await Self.awaitTaskCancellably(previousTask)
-            }
             guard let self else { return }
-            guard !Task.isCancelled, self.entries[generation] != nil, matchesOrigin(origin) else {
-                self.state.recordEndedWithoutPublish(generation: generation)
+            let acquired = await self.acquirePublishSlot(generation: generation, epoch: epoch)
+            ownsSlot = acquired
+            guard acquired,
+                  self.resetEpoch == epoch,
+                  !Task.isCancelled,
+                  !entry.cancelled,
+                  self.entries[generation] != nil,
+                  matchesOrigin(origin) else {
+                if self.resetEpoch == epoch {
+                    self.state.recordEndedWithoutPublish(generation: generation)
+                }
                 return
             }
-            if !force && self.latestEntry?.generation != generation {
+            if !force && self.latestLiveEntry?.generation != generation {
                 self.state.recordEndedWithoutPublish(generation: generation)
                 return
             }
@@ -446,31 +558,113 @@ public final class WorkspaceSnapshotPublishCoordinator {
             self.state.updateExecuting(generation: generation, actualAvailable: actualAvailable)
             do {
                 try await publish(origin, actualAvailable)
-                guard !Task.isCancelled, self.entries[generation] != nil, matchesOrigin(origin) else {
+                guard self.resetEpoch == epoch else { return }
+                let stillCurrentOrigin = matchesOrigin(origin)
+                guard !Task.isCancelled, !entry.cancelled, self.entries[generation] != nil, stillCurrentOrigin else {
                     self.state.recordEndedWithoutPublish(
                         generation: generation,
-                        uncertainRemoteState: self.entries[generation] != nil && matchesOrigin(origin)
+                        uncertainRemoteState: stillCurrentOrigin
                     )
                     return
                 }
                 self.state.recordPublished(generation: generation, actualAvailable: actualAvailable)
-                if !entry.suppressStatusUpdates && self.latestEntry?.generation == generation {
+                if !entry.suppressStatusUpdates &&
+                    self.latestLiveEntry?.generation == generation &&
+                    currentAvailable() == actualAvailable {
                     onSuccess?(origin)
                 }
             } catch {
-                let stillCurrentOrigin = self.entries[generation] != nil && matchesOrigin(origin)
+                guard self.resetEpoch == epoch else { return }
+                let stillCurrentOrigin = matchesOrigin(origin)
                 self.state.recordEndedWithoutPublish(
                     generation: generation,
                     uncertainRemoteState: stillCurrentOrigin
                 )
-                guard !Task.isCancelled, stillCurrentOrigin else { return }
-                if !entry.suppressStatusUpdates && self.latestEntry?.generation == generation {
+                guard !Task.isCancelled, !entry.cancelled, self.entries[generation] != nil, stillCurrentOrigin else {
+                    return
+                }
+                if !entry.suppressStatusUpdates &&
+                    self.latestLiveEntry?.generation == generation &&
+                    currentAvailable() == actualAvailable {
                     onError?(origin, error)
                 }
             }
         }
         entry.task = task
         return task
+    }
+
+    /// Decides whether `origin` needs background lease protection for an unavailable (`false`) capability publish
+    /// under `suspensionCoordinator`.
+    ///
+    /// Returns `nil` when `false` is already published with nothing newer pending, or when `suspensionCoordinator`
+    /// already has an active lease protecting the exact current pending `(origin, generation)` downgrade. When an
+    /// existing same-origin pending `false` publish is not yet protected, suppresses stale status updates on it and
+    /// attaches without issuing a duplicate POST; otherwise enqueues one fresh unavailable publish.
+    public func planBackgroundDowngradeProtection(
+        origin: WorkspaceConnectionOrigin,
+        suspensionCoordinator: WorkspaceBackgroundSuspensionCoordinator?,
+        matchesOrigin: @escaping @MainActor @Sendable (WorkspaceConnectionOrigin) -> Bool,
+        currentAvailable: @escaping @MainActor @Sendable () -> Bool,
+        publish: @escaping @MainActor @Sendable (_ origin: WorkspaceConnectionOrigin, _ available: Bool) async throws -> Void
+    ) -> WorkspaceBackgroundDowngradePlan? {
+        let entryToProtect: PublishEntry
+        if let existing = latestLiveEntry,
+           existing.origin == origin,
+           state.hasPendingPublish(available: false),
+           state.pendingPublish?.generation == existing.generation {
+            let identity = WorkspaceProtectedDowngradeIdentity(origin: origin, generation: existing.generation)
+            existing.suppressStatusUpdates = true
+            if suspensionCoordinator?.isProtectingDowngrade(identity) == true {
+                return nil
+            }
+            entryToProtect = existing
+        } else if state.shouldPublish(available: false) {
+            _ = enqueue(
+                origin: origin,
+                force: false,
+                intendedAvailable: false,
+                suppressStatusUpdates: true,
+                matchesOrigin: matchesOrigin,
+                currentAvailable: currentAvailable,
+                publish: publish
+            )
+            guard let created = latestLiveEntry,
+                  created.origin == origin,
+                  state.pendingPublish?.generation == created.generation else {
+                return nil
+            }
+            entryToProtect = created
+        } else {
+            return nil
+        }
+
+        let protectedGeneration = entryToProtect.generation
+        let protectedEpoch = entryToProtect.epoch
+        let protectedTask = entryToProtect.task
+        let protectionID = UUID()
+        entryToProtect.activeProtectionIDs.insert(protectionID)
+        let identity = WorkspaceProtectedDowngradeIdentity(origin: origin, generation: protectedGeneration)
+
+        return WorkspaceBackgroundDowngradePlan(
+            identity: identity,
+            work: { @MainActor [weak self] in
+                guard let protectedTask else { return }
+                await self?.awaitProtectedDowngrade(
+                    task: protectedTask,
+                    generation: protectedGeneration,
+                    epoch: protectedEpoch,
+                    protectionID: protectionID
+                )
+            },
+            onCancel: { @MainActor [weak self] in
+                self?.cancelProtectedDowngrade(
+                    generation: protectedGeneration,
+                    epoch: protectedEpoch,
+                    protectionID: protectionID
+                )
+            }
+        )
     }
 
     /// Returns bounded background `extraWork` that protects either an existing same-origin pending unavailable
@@ -483,53 +677,129 @@ public final class WorkspaceSnapshotPublishCoordinator {
         currentAvailable: @escaping @MainActor @Sendable () -> Bool,
         publish: @escaping @MainActor @Sendable (_ origin: WorkspaceConnectionOrigin, _ available: Bool) async throws -> Void
     ) -> (@MainActor @Sendable () async -> Void)? {
-        let entryToProtect: PublishEntry
-        if let existing = latestEntry,
-           existing.origin == origin,
-           state.hasPendingPublish(available: false) {
-            existing.suppressStatusUpdates = true
-            entryToProtect = existing
-        } else if state.shouldPublish(available: false) {
-            _ = enqueue(
-                origin: origin,
-                force: false,
-                intendedAvailable: false,
-                suppressStatusUpdates: true,
-                matchesOrigin: matchesOrigin,
-                currentAvailable: currentAvailable,
-                publish: publish
-            )
-            guard let created = latestEntry else { return nil }
-            entryToProtect = created
-        } else {
-            return nil
-        }
-
-        let protectedGeneration = entryToProtect.generation
-        let protectedTask = entryToProtect.task
-        return { @MainActor [weak self] in
-            guard let protectedTask else { return }
-            await self?.awaitProtectedDowngrade(task: protectedTask, generation: protectedGeneration)
-        }
+        planBackgroundDowngradeProtection(
+            origin: origin,
+            suspensionCoordinator: nil,
+            matchesOrigin: matchesOrigin,
+            currentAvailable: currentAvailable,
+            publish: publish
+        )?.work
     }
 
-    private func awaitProtectedDowngrade(task: Task<Void, Never>, generation: UInt64) async {
-        guard !Task.isCancelled else {
-            cancelIfStillProtectedDowngrade(generation: generation)
-            return
+    private func acquirePublishSlot(generation: UInt64, epoch: UInt64) async -> Bool {
+        guard epoch == resetEpoch, !Task.isCancelled, entries[generation] != nil else {
+            return false
         }
-        await Self.awaitTaskCancellably(task) { [weak self] in
+        if executingGeneration == nil {
+            executingGeneration = generation
+            return true
+        }
+        let waiter = SlotWaiter(generation: generation, epoch: epoch)
+        slotWaiters.append(waiter)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if waiter.granted {
+                    continuation.resume(returning: true)
+                    return
+                }
+                if waiter.cancelled || Task.isCancelled || self.resetEpoch != epoch || self.entries[generation] == nil {
+                    self.removeSlotWaiter(waiter)
+                    continuation.resume(returning: false)
+                    return
+                }
+                waiter.continuation = continuation
+            }
+        } onCancel: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.cancelIfStillProtectedDowngrade(generation: generation)
+                self?.cancelSlotWaiter(waiter)
             }
         }
     }
 
-    private func cancelIfStillProtectedDowngrade(generation: UInt64) {
-        guard let entry = entries[generation], !entry.available else {
+    private func releasePublishSlot(generation: UInt64, epoch: UInt64) {
+        guard epoch == resetEpoch, executingGeneration == generation else { return }
+        executingGeneration = nil
+        while !slotWaiters.isEmpty {
+            let next = slotWaiters.removeFirst()
+            if next.cancelled || next.epoch != resetEpoch || entries[next.generation] == nil {
+                next.resume(with: false)
+                continue
+            }
+            executingGeneration = next.generation
+            next.granted = true
+            next.resume(with: true)
             return
         }
+    }
+
+    private func removeSlotWaiter(_ waiter: SlotWaiter) {
+        slotWaiters.removeAll { $0 === waiter }
+    }
+
+    private func cancelSlotWaiter(_ waiter: SlotWaiter) {
+        guard !waiter.granted else { return }
+        waiter.cancelled = true
+        removeSlotWaiter(waiter)
+        waiter.resume(with: false)
+    }
+
+    private func awaitProtectedDowngrade(
+        task: Task<Void, Never>,
+        generation: UInt64,
+        epoch: UInt64,
+        protectionID: UUID
+    ) async {
+        guard !Task.isCancelled else {
+            cancelProtectedDowngrade(generation: generation, epoch: epoch, protectionID: protectionID)
+            return
+        }
+        await Self.awaitTaskCancellably(task) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.cancelProtectedDowngrade(generation: generation, epoch: epoch, protectionID: protectionID)
+            }
+        }
+        if Task.isCancelled {
+            cancelProtectedDowngrade(generation: generation, epoch: epoch, protectionID: protectionID)
+        } else {
+            releaseProtectionID(generation: generation, epoch: epoch, protectionID: protectionID)
+        }
+    }
+
+    private func releaseProtectionID(generation: UInt64, epoch: UInt64, protectionID: UUID) {
+        guard epoch == resetEpoch, let entry = entries[generation] else { return }
+        entry.activeProtectionIDs.remove(protectionID)
+    }
+
+    private func cancelProtectedDowngrade(generation: UInt64, epoch: UInt64, protectionID: UUID) {
+        guard epoch == resetEpoch, let entry = entries[generation] else {
+            return
+        }
+        entry.activeProtectionIDs.remove(protectionID)
+        guard entry.activeProtectionIDs.isEmpty, !entry.available else {
+            return
+        }
+        entry.cancelled = true
         entry.task?.cancel()
+        if executingGeneration == generation {
+            // Keep the execution slot held until the unwinding publish finishes so no newer POST can overtake it,
+            // while marking remote state uncertain so any fresh protection enqueues a clean replacement behind it.
+            state.recordEndedWithoutPublish(generation: generation, uncertainRemoteState: true)
+        } else {
+            // Detach queued-but-unstarted downgrades immediately so synchronous callers never see a cancelled
+            // entry as still pending while an earlier POST executes.
+            entries.removeValue(forKey: generation)
+            let matchingWaiters = slotWaiters.filter { $0.generation == generation && $0.epoch == epoch }
+            for waiter in matchingWaiters {
+                cancelSlotWaiter(waiter)
+            }
+            state.recordEndedWithoutPublish(generation: generation)
+            if let remaining = latestLiveEntry {
+                state.restorePendingPublishIfCleared(
+                    generation: remaining.generation,
+                    intendedAvailable: remaining.available
+                )
+            }
+        }
     }
 
     private static func awaitTaskCancellably(
@@ -578,30 +848,60 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
         let token: UUID
         private let endLease: @Sendable () -> Void
         private var leaseEnded = false
+        private var cancelCleanup: (@MainActor @Sendable () -> Void)?
+        private var cancelCleanupRan = false
+        var protectedDowngrade: WorkspaceProtectedDowngradeIdentity?
+        var supersededByForeground = false
+        var isCancelledOrEnded = false
         var frozenAckCutoff: UInt64?
         var suspensionTask: Task<Void, Never>?
         var timerTask: Task<Void, Never>?
         var drainTask: Task<Void, Never>?
         var finishWait: (() -> Void)?
 
-        init(token: UUID, endLease: @escaping @Sendable () -> Void) {
+        init(
+            token: UUID,
+            endLease: @escaping @Sendable () -> Void,
+            protectedDowngrade: WorkspaceProtectedDowngradeIdentity?,
+            cancelCleanup: (@MainActor @Sendable () -> Void)?
+        ) {
             self.token = token
             self.endLease = endLease
+            self.protectedDowngrade = protectedDowngrade
+            self.cancelCleanup = cancelCleanup
         }
 
         func finishLeaseOnce() {
             guard !leaseEnded else { return }
             leaseEnded = true
+            isCancelledOrEnded = true
+            protectedDowngrade = nil
             endLease()
         }
 
+        func finishWorkProtection() {
+            protectedDowngrade = nil
+            cancelCleanup = nil
+        }
+
+        func runCancelCleanupOnce() {
+            guard !cancelCleanupRan else { return }
+            cancelCleanupRan = true
+            protectedDowngrade = nil
+            let cleanup = cancelCleanup
+            cancelCleanup = nil
+            cleanup?()
+        }
+
         func cancelWorkAndResumeWait() {
+            isCancelledOrEnded = true
             timerTask?.cancel()
             timerTask = nil
             drainTask?.cancel()
             drainTask = nil
             suspensionTask?.cancel()
             suspensionTask = nil
+            runCancelCleanupOnce()
             let finish = finishWait
             finishWait = nil
             finish?()
@@ -625,6 +925,16 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
 
     public var hasInFlightAcknowledgements: Bool { !inFlightAcks.isEmpty }
     public var activeSuspendToken: UUID? { currentSuspendToken }
+
+    /// Returns `true` only when a non-expired, non-foreground-superseded suspension cycle is actively holding a
+    /// background lease for this exact `(origin, generation)` pending downgrade.
+    public func isProtectingDowngrade(_ identity: WorkspaceProtectedDowngradeIdentity) -> Bool {
+        cycles.values.contains { cycle in
+            !cycle.isCancelledOrEnded &&
+                !cycle.supersededByForeground &&
+                cycle.protectedDowngrade == identity
+        }
+    }
 
     @discardableResult
     public func trackAcknowledgement(
@@ -666,13 +976,20 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
     public func beginSuspension(
         token: UUID = UUID(),
         endLease: @escaping @Sendable () -> Void,
+        protectedDowngrade: WorkspaceProtectedDowngradeIdentity? = nil,
         extraWork: (@MainActor @Sendable () async -> Void)? = nil,
+        onCancelExtraWork: (@MainActor @Sendable () -> Void)? = nil,
         shouldCloseStream: @escaping @MainActor @Sendable () -> Bool,
         closeStream: @escaping @MainActor @Sendable () -> Void
     ) -> UUID {
-        freezeCurrentCycleIfNeeded()
+        freezeCurrentCycleIfNeeded(supersededByForeground: false)
         currentSuspendToken = token
-        let cycle = SuspensionCycle(token: token, endLease: endLease)
+        let cycle = SuspensionCycle(
+            token: token,
+            endLease: endLease,
+            protectedDowngrade: protectedDowngrade,
+            cancelCleanup: onCancelExtraWork
+        )
         cycles[token] = cycle
         cycle.suspensionTask = Task { @MainActor [weak self] in
             defer {
@@ -696,7 +1013,7 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
     /// Marks foreground return so any still-draining earlier background cycle finishes only its already-owned acks
     /// and ends its own lease without closing the foreground stream or capturing future cycles' acks.
     public func markForegroundResumed() {
-        freezeCurrentCycleIfNeeded()
+        freezeCurrentCycleIfNeeded(supersededByForeground: true)
         currentSuspendToken = nil
     }
 
@@ -736,7 +1053,12 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
         }
     }
 
-    private func freezeCurrentCycleIfNeeded() {
+    private func freezeCurrentCycleIfNeeded(supersededByForeground: Bool) {
+        if supersededByForeground {
+            for cycle in cycles.values {
+                cycle.supersededByForeground = true
+            }
+        }
         guard let existingToken = currentSuspendToken,
               let existingCycle = cycles[existingToken],
               existingCycle.frozenAckCutoff == nil else {
@@ -766,17 +1088,23 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
         cycle: SuspensionCycle,
         extraWork: (@MainActor @Sendable () async -> Void)?
     ) async {
-        if Task.isCancelled {
-            if let extraWork {
-                await extraWork()
-            }
+        if Task.isCancelled || cycle.isCancelledOrEnded {
+            cycle.runCancelCleanupOnce()
             return
         }
-        guard extraWork != nil || !pendingAcknowledgements(for: cycle, excluding: []).isEmpty else { return }
+        guard extraWork != nil || !pendingAcknowledgements(for: cycle, excluding: []).isEmpty else {
+            cycle.finishWorkProtection()
+            return
+        }
         let sleep = self.sleep
         let drainTimeout = self.drainTimeout
         let once = ResumeOnce()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if Task.isCancelled || cycle.isCancelledOrEnded {
+                cycle.runCancelCleanupOnce()
+                once.run { continuation.resume() }
+                return
+            }
             let finish: @Sendable () -> Void = {
                 once.run { continuation.resume() }
             }
@@ -790,24 +1118,35 @@ public final class WorkspaceBackgroundSuspensionCoordinator {
                     finish()
                 }
                 if let extraWork {
+                    guard !Task.isCancelled, !cycle.isCancelledOrEnded else {
+                        cycle.runCancelCleanupOnce()
+                        return
+                    }
                     await extraWork()
+                    if Task.isCancelled || cycle.isCancelledOrEnded {
+                        cycle.runCancelCleanupOnce()
+                        return
+                    }
+                    cycle.finishWorkProtection()
                 }
                 var awaited = Set<UUID>()
-                while let self, !Task.isCancelled {
+                while let self, !Task.isCancelled, !cycle.isCancelledOrEnded {
                     let pending = self.pendingAcknowledgements(for: cycle, excluding: awaited)
                     guard !pending.isEmpty else { break }
                     for (id, tracked) in pending {
-                        guard !Task.isCancelled else { return }
+                        guard !Task.isCancelled, !cycle.isCancelledOrEnded else { return }
                         awaited.insert(id)
                         await tracked.wait.value
                     }
                 }
             }
             cycle.drainTask = drainTask
-            cycle.timerTask = Task {
+            cycle.timerTask = Task { @MainActor in
                 try? await sleep(drainTimeout)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !cycle.isCancelledOrEnded else { return }
+                cycle.isCancelledOrEnded = true
                 drainTask.cancel()
+                cycle.runCancelCleanupOnce()
                 finish()
             }
         }

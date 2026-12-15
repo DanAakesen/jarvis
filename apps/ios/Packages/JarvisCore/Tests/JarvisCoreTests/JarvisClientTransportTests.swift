@@ -1275,6 +1275,10 @@ final class JarvisClientTransportTests: XCTestCase {
             return XCTFail("Expected workspaceReady on stream 2")
         }
         XCTAssertEqual(ready2, s2)
+        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session) = try await stream2.next() else {
+            return XCTFail("Expected command on stream 2")
+        }
+        XCTAssertEqual(cmd2Session, s2)
         await transport.finishStream(index: 0)
         while (try? await stream1.next()) != nil {}
 
@@ -1285,13 +1289,22 @@ final class JarvisClientTransportTests: XCTestCase {
             XCTFail("Expected staleConnection on 409")
         } catch JarvisWorkspaceClientError.staleConnection {}
 
-        // S2 must remain intact and accept a register call on POST /api/now/workspace/state.
+        // S2 must remain intact and accept both a register call on POST /api/now/workspace/state
+        // and an acknowledgement for stream 2's command on POST /api/now/workspace/commands/{id}/ack.
         try await client.register(
             WorkspaceSnapshot(windows: [], contextPanelOpen: false, device: WorkspaceDevice(kind: .phone, label: "iPhone")),
             sessionId: s2
         )
+        try await client.acknowledge(
+            commandId: cmd2.commandId,
+            expiresAtMilliseconds: expiresAt,
+            applied: true,
+            sessionId: cmd2Session
+        )
         let registerSessions = await transport.recordedRegisterSessionIDs()
         XCTAssertEqual(registerSessions, [s2])
+        let ackSessions = await transport.recordedAckSessionIDs()
+        XCTAssertEqual(ackSessions, [s1, s2])
         await transport.finishStream(index: 1)
     }
 

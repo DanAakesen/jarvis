@@ -150,16 +150,16 @@ final class WorkspaceRuntime: ObservableObject {
         if keepStreamOpen {
             startStreamIfNeeded()
         }
-        let republishCapabilities: (@MainActor @Sendable () async -> Void)?
+        let downgradePlan: WorkspaceBackgroundDowngradePlan?
         if keepStreamOpen,
            let sessionToRepublish = activeSessionID,
            workspaceClient != nil {
             let origin = currentConnectionOrigin(sessionId: sessionToRepublish)
-            republishCapabilities = prepareBackgroundDowngrade(origin: origin)
+            downgradePlan = planBackgroundDowngrade(origin: origin)
         } else {
-            republishCapabilities = nil
+            downgradePlan = nil
         }
-        guard republishCapabilities != nil ||
+        guard downgradePlan != nil ||
                 suspensionCoordinator.hasInFlightAcknowledgements ||
                 phoneCommands.hasInFlightAcknowledgements else {
             if !keepStreamOpen { stopStream() }
@@ -167,7 +167,7 @@ final class WorkspaceRuntime: ObservableObject {
         }
         startIndependentBackgroundSuspension(
             name: "jarvis.workspace.background.refuse",
-            extraWork: republishCapabilities
+            downgradePlan: downgradePlan
         )
     }
 
@@ -227,22 +227,16 @@ final class WorkspaceRuntime: ObservableObject {
         let targetAvailable = effectivePhoneLookupsAvailable
         let origin = currentConnectionOrigin(sessionId: sessionToRepublish)
         if locked || phoneCommands.isBackgrounded || !pending.isEmpty {
-            let extraWork: (@MainActor @Sendable () async -> Void)?
+            let downgradePlan: WorkspaceBackgroundDowngradePlan?
             if !targetAvailable {
-                if suspensionCoordinator.activeSuspendToken != nil &&
-                    snapshotPublisher.hasPendingPublish(origin: origin, available: false) {
-                    // An active background suspension cycle is already protecting this exact downgrade.
-                    extraWork = nil
-                } else {
-                    extraWork = prepareBackgroundDowngrade(origin: origin)
-                }
+                downgradePlan = planBackgroundDowngrade(origin: origin)
             } else {
-                extraWork = nil
+                downgradePlan = nil
             }
-            guard extraWork != nil || !pending.isEmpty else { return }
+            guard downgradePlan != nil || !pending.isEmpty else { return }
             startIndependentBackgroundSuspension(
                 name: "jarvis.workspace.lock.capabilities",
-                extraWork: extraWork
+                downgradePlan: downgradePlan
             )
         } else {
             guard snapshotPublisher.shouldPublish(available: targetAvailable) else { return }
@@ -283,11 +277,12 @@ final class WorkspaceRuntime: ObservableObject {
         snapshotPublisher.reset()
     }
 
-    private func prepareBackgroundDowngrade(
+    private func planBackgroundDowngrade(
         origin: WorkspaceConnectionOrigin
-    ) -> (@MainActor @Sendable () async -> Void)? {
-        snapshotPublisher.prepareBackgroundDowngrade(
+    ) -> WorkspaceBackgroundDowngradePlan? {
+        snapshotPublisher.planBackgroundDowngradeProtection(
             origin: origin,
+            suspensionCoordinator: suspensionCoordinator,
             matchesOrigin: { [weak self] candidate in
                 self?.matches(candidate) ?? false
             },
@@ -386,7 +381,7 @@ final class WorkspaceRuntime: ObservableObject {
 
     private func startIndependentBackgroundSuspension(
         name: String,
-        extraWork: (@MainActor @Sendable () async -> Void)? = nil
+        downgradePlan: WorkspaceBackgroundDowngradePlan? = nil
     ) {
         let generation = sessionGeneration
         let token = UUID()
@@ -411,7 +406,9 @@ final class WorkspaceRuntime: ObservableObject {
         _ = suspensionCoordinator.beginSuspension(
             token: token,
             endLease: { _ = lease.end(synchronous: true) },
-            extraWork: extraWork,
+            protectedDowngrade: downgradePlan?.identity,
+            extraWork: downgradePlan?.work,
+            onCancelExtraWork: downgradePlan?.onCancel,
             shouldCloseStream: { [weak self] in
                 guard let self else { return false }
                 return self.sessionGeneration == generation &&

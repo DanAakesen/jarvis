@@ -883,17 +883,19 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         XCTAssertFalse(publisher.shouldPublish(available: false))
         XCTAssertTrue(publisher.hasPendingPublish(origin: origin, available: false))
 
-        // scenePhase == .background -> suspendForBackground(keepStreamOpen: true) MUST get non-nil extraWork
+        // scenePhase == .background -> suspendForBackground(keepStreamOpen: true) MUST get a non-nil plan
         // attached to the existing stalled downgrade without starting a second POST.
-        let protectedWork = publisher.prepareBackgroundDowngrade(
+        guard let protectedPlan = publisher.planBackgroundDowngradeProtection(
             origin: origin,
+            suspensionCoordinator: suspension,
             matchesOrigin: { $0 == harness.currentOrigin },
             currentAvailable: { harness.available },
             publish: { _, available in
                 harness.published.append(available)
             }
-        )
-        XCTAssertNotNil(protectedWork)
+        ) else {
+            return XCTFail("Expected background downgrade protection plan for stalled downgrade")
+        }
 
         let cycle1Done = AsyncGate()
         let token1 = UUID()
@@ -905,19 +907,27 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
                     cycle1Done.open()
                 }
             },
-            extraWork: protectedWork,
+            protectedDowngrade: protectedPlan.identity,
+            extraWork: protectedPlan.work,
+            onCancelExtraWork: protectedPlan.onCancel,
             shouldCloseStream: { false },
             closeStream: { harness.streamCloses += 1 }
         )
         await Task.yield()
         XCTAssertEqual(harness.leasesEnded, 0, "Background lease must stay open while stalled downgrade is in flight")
 
-        // setLocked(true) while background suspension is already protecting this same downgrade must NOT start
-        // a duplicate suspension cycle.
-        let shouldSkipDuplicateLockSuspension =
-            suspension.activeSuspendToken != nil &&
-            publisher.hasPendingPublish(origin: origin, available: false)
-        XCTAssertTrue(shouldSkipDuplicateLockSuspension)
+        // setLocked(true) while background suspension is already protecting this exact (origin, generation) downgrade
+        // MUST return nil from the shared production seam without starting a duplicate suspension cycle or POST.
+        let duplicateLockPlan = publisher.planBackgroundDowngradeProtection(
+            origin: origin,
+            suspensionCoordinator: suspension,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.published.append(available)
+            }
+        )
+        XCTAssertNil(duplicateLockPlan)
 
         stalledDowngradeRelease.open()
         await cycle1Done.wait()
@@ -962,13 +972,15 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         )
         await failingDowngradeEntered.wait()
 
-        let failingProtectedWork = publisher.prepareBackgroundDowngrade(
+        guard let failingProtectedPlan = publisher.planBackgroundDowngradeProtection(
             origin: origin,
+            suspensionCoordinator: suspension,
             matchesOrigin: { $0 == harness.currentOrigin },
             currentAvailable: { harness.available },
             publish: { _, available in harness.published.append(available) }
-        )
-        XCTAssertNotNil(failingProtectedWork)
+        ) else {
+            return XCTFail("Expected background downgrade protection plan for failing downgrade")
+        }
 
         let cycle2Done = AsyncGate()
         _ = suspension.beginSuspension(
@@ -979,7 +991,9 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
                     cycle2Done.open()
                 }
             },
-            extraWork: failingProtectedWork,
+            protectedDowngrade: failingProtectedPlan.identity,
+            extraWork: failingProtectedPlan.work,
+            onCancelExtraWork: failingProtectedPlan.onCancel,
             shouldCloseStream: { false },
             closeStream: { harness.streamCloses += 1 }
         )
@@ -1024,13 +1038,15 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         )
         await expiringDowngradeEntered.wait()
 
-        let expiringProtectedWork = publisher.prepareBackgroundDowngrade(
+        guard let expiringProtectedPlan = publisher.planBackgroundDowngradeProtection(
             origin: origin,
+            suspensionCoordinator: suspension,
             matchesOrigin: { $0 == harness.currentOrigin },
             currentAvailable: { harness.available },
             publish: { _, available in harness.published.append(available) }
-        )
-        XCTAssertNotNil(expiringProtectedWork)
+        ) else {
+            return XCTFail("Expected background downgrade protection plan for expiring downgrade")
+        }
 
         let cycle3Expired = AsyncGate()
         let extraWork3Entered = AsyncGate()
@@ -1043,10 +1059,12 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
                     cycle3Expired.open()
                 }
             },
+            protectedDowngrade: expiringProtectedPlan.identity,
             extraWork: {
                 extraWork3Entered.open()
-                await expiringProtectedWork?()
+                await expiringProtectedPlan.work()
             },
+            onCancelExtraWork: expiringProtectedPlan.onCancel,
             shouldCloseStream: { false },
             closeStream: { harness.streamCloses += 1 }
         )
@@ -1309,6 +1327,815 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         XCTAssertNil(publisher.state.pendingPublish)
         XCTAssertTrue(publisher.shouldPublish(available: true))
     }
+
+    @MainActor
+    func testSnapshotPublishRemainsSerializedAcrossCancelledQueueLinksAndReconcilesLatestState() async {
+        let origin = WorkspaceConnectionOrigin(sessionGeneration: 3, streamGeneration: 1, sessionId: "serial-s1")
+        let publisher = WorkspaceSnapshotPublishCoordinator()
+        let suspension = WorkspaceBackgroundSuspensionCoordinator(
+            drainTimeout: .seconds(4),
+            sleep: { _ in try await CancellableAsyncGate().wait() }
+        )
+        let harness = SnapshotPublishTestHarness(origin: origin)
+
+        // Seed with an initial published false so we also prove cancelling e2 while e1=true is still blocked
+        // does not falsely claim false is already settled on the backend.
+        harness.available = false
+        await publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                defer { harness.endPost(available) }
+            }
+        ).value
+        XCTAssertEqual(harness.backendFinalAvailable, false)
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false)
+
+        // Case 1: e1=true blocked in network, e2=false queued + protected, e3=false queued BEFORE e2 is cancelled.
+        let e1EnteredA = AsyncGate()
+        let e1ReleaseA = AsyncGate()
+        harness.available = true
+        let e1TaskA = publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                e1EnteredA.open()
+                await e1ReleaseA.wait()
+                harness.endPost(available)
+            },
+            onSuccess: { _ in harness.statusSuccesses += 1 }
+        )
+        await e1EnteredA.wait()
+
+        harness.available = false
+        let e2TaskA = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                defer { harness.endPost(available) }
+            }
+        )
+        guard let e2PlanA = publisher.planBackgroundDowngradeProtection(
+            origin: origin,
+            suspensionCoordinator: suspension,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in XCTFail("Must attach to existing e2 without issuing a duplicate POST") }
+        ) else {
+            return XCTFail("Expected protection plan for e2")
+        }
+        let leaseADone = AsyncGate()
+        let e2WaitEnteredA = AsyncGate()
+        let tokenA = UUID()
+        _ = suspension.beginSuspension(
+            token: tokenA,
+            endLease: {
+                Task { @MainActor in
+                    harness.leasesEnded += 1
+                    leaseADone.open()
+                }
+            },
+            protectedDowngrade: e2PlanA.identity,
+            extraWork: {
+                e2WaitEnteredA.open()
+                await e2PlanA.work()
+            },
+            onCancelExtraWork: e2PlanA.onCancel,
+            shouldCloseStream: { false },
+            closeStream: { harness.streamCloses += 1 }
+        )
+        await e2WaitEnteredA.wait()
+
+        let e3StartedA = AsyncGate()
+        let e3TaskA = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                e3StartedA.open()
+                harness.endPost(available)
+            }
+        )
+
+        // Expire e2's lease while e1 is still blocked: lease ends immediately, e2 cancels, e3 MUST NOT overtake e1.
+        suspension.handleLeaseExpired(token: tokenA, shouldCloseStream: { false }, closeStream: {})
+        await leaseADone.wait()
+        await e2TaskA.value
+        await Task.yield()
+        XCTAssertEqual(harness.inFlightPosts, 1, "Only e1 may be executing while e1 is blocked")
+        XCTAssertEqual(harness.maxSimultaneousPosts, 1, "e3 queued before e2 cancellation must never overtake e1")
+
+        e1ReleaseA.open()
+        await e1TaskA.value
+        await e3StartedA.wait()
+        await e3TaskA.value
+        XCTAssertEqual(harness.maxSimultaneousPosts, 1)
+        XCTAssertEqual(harness.published, [false, true, false])
+        XCTAssertEqual(harness.backendFinalAvailable, false)
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false)
+        XCTAssertNil(publisher.state.pendingPublish)
+        XCTAssertEqual(harness.statusSuccesses, 0, "Superseded foreground e1 must not emit stale success status")
+
+        // Case 2: e1=true blocked, e2=false queued + cancelled, THEN e3=false queued AFTER e2 cancellation.
+        let e1EnteredB = AsyncGate()
+        let e1ReleaseB = AsyncGate()
+        harness.available = true
+        let e1TaskB = publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                e1EnteredB.open()
+                await e1ReleaseB.wait()
+                harness.endPost(available)
+            }
+        )
+        await e1EnteredB.wait()
+
+        harness.available = false
+        let e2TaskB = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                defer { harness.endPost(available) }
+            }
+        )
+        guard let e2PlanB = publisher.planBackgroundDowngradeProtection(
+            origin: origin,
+            suspensionCoordinator: suspension,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in XCTFail("Must attach to e2") }
+        ) else {
+            return XCTFail("Expected protection plan for e2B")
+        }
+        let leaseBDone = AsyncGate()
+        let e2WaitEnteredB = AsyncGate()
+        let tokenB = UUID()
+        _ = suspension.beginSuspension(
+            token: tokenB,
+            endLease: {
+                Task { @MainActor in
+                    harness.leasesEnded += 1
+                    leaseBDone.open()
+                }
+            },
+            protectedDowngrade: e2PlanB.identity,
+            extraWork: {
+                e2WaitEnteredB.open()
+                await e2PlanB.work()
+            },
+            onCancelExtraWork: e2PlanB.onCancel,
+            shouldCloseStream: { false },
+            closeStream: {}
+        )
+        await e2WaitEnteredB.wait()
+
+        suspension.handleLeaseExpired(token: tokenB, shouldCloseStream: { false }, closeStream: {})
+        await leaseBDone.wait()
+        await e2TaskB.value
+
+        // Even though lastPublishedLookupsAvailable was false before e1, e1=true is still executing so
+        // shouldPublish(available: false) MUST remain true and enqueueing e3 MUST wait behind e1.
+        XCTAssertFalse(publisher.hasPendingPublish(origin: origin, available: false))
+        XCTAssertTrue(publisher.shouldPublish(available: false))
+
+        let e3TaskB = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                defer { harness.endPost(available) }
+            }
+        )
+        await Task.yield()
+        XCTAssertEqual(harness.inFlightPosts, 1, "Newly enqueued e3 after e2 cancellation must not overtake e1")
+        XCTAssertEqual(harness.maxSimultaneousPosts, 1)
+
+        e1ReleaseB.open()
+        await e1TaskB.value
+        await e3TaskB.value
+        XCTAssertEqual(harness.maxSimultaneousPosts, 1)
+        XCTAssertEqual(harness.published, [false, true, false, true, false])
+        XCTAssertEqual(harness.backendFinalAvailable, false)
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false)
+        XCTAssertNil(publisher.state.pendingPublish)
+
+        // Case 3: No e3 after e2 is cancelled while e1=true is blocked.
+        // e2 MUST NOT run under the expired cycle, e1 finishes cleanly with backend == client == true,
+        // and next eligible downgrade opportunity is forced to repair.
+        let e1EnteredC = AsyncGate()
+        let e1ReleaseC = AsyncGate()
+        harness.available = true
+        let e1TaskC = publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                e1EnteredC.open()
+                await e1ReleaseC.wait()
+                harness.endPost(available)
+            }
+        )
+        await e1EnteredC.wait()
+
+        harness.available = false
+        let e2TaskC = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in
+                XCTFail("Cancelled e2 must not start a POST under an expired cycle")
+            }
+        )
+        guard let e2PlanC = publisher.planBackgroundDowngradeProtection(
+            origin: origin,
+            suspensionCoordinator: suspension,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in XCTFail("Must attach to e2C") }
+        ) else {
+            return XCTFail("Expected protection plan for e2C")
+        }
+        let leaseCDone = AsyncGate()
+        let tokenC = UUID()
+        _ = suspension.beginSuspension(
+            token: tokenC,
+            endLease: {
+                Task { @MainActor in
+                    harness.leasesEnded += 1
+                    leaseCDone.open()
+                }
+            },
+            protectedDowngrade: e2PlanC.identity,
+            extraWork: e2PlanC.work,
+            onCancelExtraWork: e2PlanC.onCancel,
+            shouldCloseStream: { false },
+            closeStream: {}
+        )
+        suspension.handleLeaseExpired(token: tokenC, shouldCloseStream: { false }, closeStream: {})
+        await leaseCDone.wait()
+        await e2TaskC.value
+
+        e1ReleaseC.open()
+        await e1TaskC.value
+        XCTAssertEqual(harness.maxSimultaneousPosts, 1)
+        XCTAssertEqual(harness.backendFinalAvailable, true)
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, true)
+        XCTAssertNil(publisher.state.pendingPublish)
+        XCTAssertTrue(publisher.shouldPublish(available: false), "Next eligible opportunity must repair lost downgrade")
+
+        // Next eligible downgrade repairs backend + client to false, then foreground restore returns to true.
+        await publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                defer { harness.endPost(available) }
+            }
+        ).value
+        XCTAssertEqual(harness.backendFinalAvailable, false)
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false)
+
+        // Foreground restore after repair.
+        harness.available = true
+        XCTAssertTrue(publisher.shouldPublish(available: true))
+        await publisher.enqueue(
+            origin: origin,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                defer { harness.endPost(available) }
+            }
+        ).value
+        XCTAssertEqual(harness.backendFinalAvailable, true)
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, true)
+
+        // Case 4: Uncertain failure of e1 after e2 cancelled forces repair on next eligible opportunity (both true/false).
+        let e1FailEntered = AsyncGate()
+        let e1FailRelease = AsyncGate()
+        let e1FailTask = publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in
+                harness.beginPost()
+                e1FailEntered.open()
+                await e1FailRelease.wait()
+                harness.inFlightPosts -= 1
+                throw URLError(.networkConnectionLost)
+            }
+        )
+        await e1FailEntered.wait()
+        harness.available = false
+        let e2FailTask = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in XCTFail("Cancelled e2 must not run") }
+        )
+        e2FailTask.cancel()
+        await e2FailTask.value
+        e1FailRelease.open()
+        await e1FailTask.value
+        XCTAssertNil(publisher.state.lastPublishedLookupsAvailable)
+        XCTAssertTrue(publisher.shouldPublish(available: false))
+        XCTAssertTrue(publisher.shouldPublish(available: true))
+
+        // Case 5: Reset unblocks a new stream origin immediately even while an old-origin POST is non-cooperatively stuck.
+        let stuckOldEntered = AsyncGate()
+        let stuckOldRelease = AsyncGate()
+        let stuckOldTask = publisher.enqueue(
+            origin: origin,
+            force: true,
+            intendedAvailable: true,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in
+                stuckOldEntered.open()
+                await stuckOldRelease.wait()
+            }
+        )
+        await stuckOldEntered.wait()
+
+        let originS2 = WorkspaceConnectionOrigin(sessionGeneration: 3, streamGeneration: 2, sessionId: "serial-s2")
+        harness.currentOrigin = originS2
+        harness.available = false
+        publisher.reset()
+        await publisher.enqueue(
+            origin: originS2,
+            force: true,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                defer { harness.endPost(available) }
+            }
+        ).value
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false)
+
+        stuckOldRelease.open()
+        await stuckOldTask.value
+        XCTAssertEqual(publisher.state.lastPublishedLookupsAvailable, false, "Late old-origin completion must not mutate post-reset state")
+        XCTAssertNil(publisher.state.pendingPublish)
+    }
+
+    @MainActor
+    func testBackgroundDowngradeProtectionAssociatesExactOriginGenerationAndLease() async {
+        let publisher = WorkspaceSnapshotPublishCoordinator()
+        let suspension = WorkspaceBackgroundSuspensionCoordinator(
+            drainTimeout: .seconds(4),
+            sleep: { _ in try await CancellableAsyncGate().wait() }
+        )
+
+        // Repro 1: Ack-only cycle starts with no active session, workspaceReady(s2) enqueues forced false,
+        // setLocked(true) calls the real shared production seam -> MUST protect s2 under a lease (suppressing stale
+        // status with zero duplicate POST) so finishing ack1 does NOT end protection while s2 POST is still pending.
+        let ack1Gate = AsyncGate()
+        _ = suspension.trackAcknowledgement {
+            await ack1Gate.wait()
+        }
+        let leaseRecorder = LeaseCountRecorder()
+        let lease1Done = AsyncGate()
+        let ackOnlyToken = UUID()
+        _ = suspension.beginSuspension(
+            token: ackOnlyToken,
+            endLease: {
+                Task { @MainActor in
+                    leaseRecorder.lease1Ended += 1
+                    lease1Done.open()
+                }
+            },
+            shouldCloseStream: { false },
+            closeStream: {}
+        )
+        await Task.yield()
+        XCTAssertEqual(suspension.activeSuspendToken, ackOnlyToken)
+
+        let originS2 = WorkspaceConnectionOrigin(sessionGeneration: 1, streamGeneration: 2, sessionId: "s2")
+        let harness = SnapshotPublishTestHarness(origin: originS2)
+        harness.available = false
+        let s2PostEntered = AsyncGate()
+        let s2PostRelease = AsyncGate()
+        publisher.reset()
+        let s2Task = publisher.enqueue(
+            origin: originS2,
+            force: true,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                s2PostEntered.open()
+                await s2PostRelease.wait()
+                harness.endPost(available)
+            },
+            onSuccess: { _ in harness.statusSuccesses += 1 },
+            onError: { _, _ in harness.statusErrors += 1 }
+        )
+        await s2PostEntered.wait()
+        XCTAssertTrue(publisher.hasPendingPublish(origin: originS2, available: false))
+
+        // Shared production seam MUST see that ackOnlyToken does NOT protect (originS2, s2Gen).
+        guard let lockPlanS2 = publisher.planBackgroundDowngradeProtection(
+            origin: originS2,
+            suspensionCoordinator: suspension,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in XCTFail("Must coalesce onto existing s2 publish without duplicate POST") }
+        ) else {
+            return XCTFail("setLocked(true) must protect s2 forced false even while an ack-only cycle is active")
+        }
+        let lease2Done = AsyncGate()
+        let lockTokenS2 = UUID()
+        _ = suspension.beginSuspension(
+            token: lockTokenS2,
+            endLease: {
+                Task { @MainActor in
+                    leaseRecorder.lease2Ended += 1
+                    lease2Done.open()
+                }
+            },
+            protectedDowngrade: lockPlanS2.identity,
+            extraWork: lockPlanS2.work,
+            onCancelExtraWork: lockPlanS2.onCancel,
+            shouldCloseStream: { false },
+            closeStream: {}
+        )
+        await Task.yield()
+
+        // Calling the shared seam again for the exact same protected (originS2, s2Gen) MUST return nil (no duplicate lease/POST).
+        let redundantPlanS2 = publisher.planBackgroundDowngradeProtection(
+            origin: originS2,
+            suspensionCoordinator: suspension,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in XCTFail("Duplicate POST must not occur") }
+        )
+        XCTAssertNil(redundantPlanS2)
+
+        // Finishing ack1 ends lease1 ONLY; lease2 MUST stay open while s2 POST is still in flight.
+        ack1Gate.open()
+        await lease1Done.wait()
+        await Task.yield()
+        XCTAssertEqual(leaseRecorder.lease1Ended, 1)
+        XCTAssertEqual(leaseRecorder.lease2Ended, 0, "s2 POST must stay protected after ack-only cycle finishes")
+
+        s2PostRelease.open()
+        await s2Task.value
+        await lease2Done.wait()
+        XCTAssertEqual(leaseRecorder.lease2Ended, 1)
+        XCTAssertEqual(harness.published, [false], "Exactly one POST for s2")
+        XCTAssertEqual(harness.statusSuccesses, 0, "Stale foreground status update must be suppressed once background-protected")
+        XCTAssertEqual(harness.statusErrors, 0)
+
+        // Repro 2: Older downgrade g1 fails while ack2 is still draining; a newly enqueued downgrade g2 (same origin,
+        // newer generation) MUST be protected by setLocked(true) rather than skipped because activeSuspendToken != nil.
+        let ack2Gate = AsyncGate()
+        _ = suspension.trackAcknowledgement {
+            await ack2Gate.wait()
+        }
+        let g1Entered = AsyncGate()
+        let g1Release = AsyncGate()
+        let g1Task = publisher.enqueue(
+            origin: originS2,
+            force: true,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in
+                g1Entered.open()
+                await g1Release.wait()
+                throw URLError(.timedOut)
+            },
+            onError: { _, _ in harness.statusErrors += 1 }
+        )
+        await g1Entered.wait()
+        guard let g1Plan = publisher.planBackgroundDowngradeProtection(
+            origin: originS2,
+            suspensionCoordinator: suspension,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in XCTFail("Must attach to g1") }
+        ) else {
+            return XCTFail("Expected plan for g1")
+        }
+        let lease3Done = AsyncGate()
+        _ = suspension.beginSuspension(
+            token: UUID(),
+            endLease: {
+                Task { @MainActor in
+                    leaseRecorder.lease3Ended += 1
+                    lease3Done.open()
+                }
+            },
+            protectedDowngrade: g1Plan.identity,
+            extraWork: g1Plan.work,
+            onCancelExtraWork: g1Plan.onCancel,
+            shouldCloseStream: { false },
+            closeStream: {}
+        )
+        await Task.yield()
+
+        // Fail g1 while ack2 keeps lease3 active.
+        g1Release.open()
+        await g1Task.value
+        await Task.yield()
+        XCTAssertEqual(leaseRecorder.lease3Ended, 0, "ack2 still draining keeps lease3 open")
+        XCTAssertNotNil(suspension.activeSuspendToken)
+
+        // A newer pending false publish g2 starts while ack2 is still draining.
+        let g2Entered = AsyncGate()
+        let g2Release = AsyncGate()
+        let g2Task = publisher.enqueue(
+            origin: originS2,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, available in
+                harness.beginPost()
+                g2Entered.open()
+                await g2Release.wait()
+                harness.endPost(available)
+            },
+            onSuccess: { _ in harness.statusSuccesses += 1 }
+        )
+        await g2Entered.wait()
+
+        // Shared seam MUST protect g2 (newer generation than failed g1) with zero duplicate POST.
+        guard let g2Plan = publisher.planBackgroundDowngradeProtection(
+            origin: originS2,
+            suspensionCoordinator: suspension,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in XCTFail("Must attach to g2 without duplicate POST") }
+        ) else {
+            return XCTFail("Newer generation g2 after failed g1 must be protected while ack2 still drains")
+        }
+        XCTAssertNotEqual(g2Plan.identity, g1Plan.identity)
+
+        let lease4Done = AsyncGate()
+        _ = suspension.beginSuspension(
+            token: UUID(),
+            endLease: {
+                Task { @MainActor in
+                    leaseRecorder.lease4Ended += 1
+                    lease4Done.open()
+                }
+            },
+            protectedDowngrade: g2Plan.identity,
+            extraWork: g2Plan.work,
+            onCancelExtraWork: g2Plan.onCancel,
+            shouldCloseStream: { false },
+            closeStream: {}
+        )
+        await Task.yield()
+
+        ack2Gate.open()
+        await lease3Done.wait()
+        await Task.yield()
+        XCTAssertEqual(leaseRecorder.lease3Ended, 1)
+        XCTAssertEqual(leaseRecorder.lease4Ended, 0, "g2 must remain protected after ack2 finishes and ends lease3")
+
+        g2Release.open()
+        await g2Task.value
+        await lease4Done.wait()
+        XCTAssertEqual(leaseRecorder.lease4Ended, 1)
+        XCTAssertEqual(harness.published, [false, false])
+        XCTAssertEqual(harness.statusSuccesses, 0)
+        XCTAssertEqual(harness.statusErrors, 0)
+    }
+
+    @MainActor
+    func testBackgroundSuspensionImmediateExpiryAndCancelAllNeverStartExtraWorkAndPreserveIsolation() async {
+        let origin = WorkspaceConnectionOrigin(sessionGeneration: 4, streamGeneration: 1, sessionId: "cancel-before-start")
+        let publisher = WorkspaceSnapshotPublishCoordinator()
+        let suspension = WorkspaceBackgroundSuspensionCoordinator(
+            drainTimeout: .seconds(5),
+            sleep: { _ in try await CancellableAsyncGate().wait() }
+        )
+        let harness = SnapshotPublishTestHarness(origin: origin)
+        harness.available = false
+        let recorder = ImmediateCancelRecorder()
+
+        // Part 1: Immediate handleLeaseExpired BEFORE suspensionTask starts MUST NOT invoke extraWork,
+        // MUST run cancellation cleanup + endLease exactly once, and MUST preserve old-ack / new-cycle isolation.
+        let ack1Started = AsyncGate()
+        let ack1Release = CancellableAsyncGate()
+        _ = suspension.trackAcknowledgement {
+            ack1Started.open()
+            do {
+                try await ack1Release.wait()
+            } catch is CancellationError {
+                recorder.ack1Cancelled = true
+            }
+        }
+        await ack1Started.wait()
+
+        // Stall a downgrade in network so we verify onCancelExtraWork releases protection and cancels it once.
+        let downgrade1Entered = AsyncGate()
+        let downgrade1Gate = CancellableAsyncGate()
+        let downgrade1Cancelled = AsyncGate()
+        let downgrade1Task = publisher.enqueue(
+            origin: origin,
+            intendedAvailable: false,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in
+                downgrade1Entered.open()
+                do {
+                    try await downgrade1Gate.wait()
+                } catch {
+                    downgrade1Cancelled.open()
+                    throw error
+                }
+            }
+        )
+        await downgrade1Entered.wait()
+
+        guard let plan1 = publisher.planBackgroundDowngradeProtection(
+            origin: origin,
+            suspensionCoordinator: suspension,
+            matchesOrigin: { $0 == harness.currentOrigin },
+            currentAvailable: { harness.available },
+            publish: { _, _ in XCTFail("Must attach to downgrade1") }
+        ) else {
+            return XCTFail("Expected plan1")
+        }
+
+        let token1 = UUID()
+        let lease1Done = AsyncGate()
+        _ = suspension.beginSuspension(
+            token: token1,
+            endLease: {
+                Task { @MainActor in
+                    recorder.lease1Ends += 1
+                    lease1Done.open()
+                }
+            },
+            protectedDowngrade: plan1.identity,
+            extraWork: {
+                recorder.extraWork1Starts += 1
+                await plan1.work()
+            },
+            onCancelExtraWork: {
+                recorder.cancelCleanup1Calls += 1
+                plan1.onCancel()
+            },
+            shouldCloseStream: { false },
+            closeStream: { recorder.streamCloses += 1 }
+        )
+        // Expire IMMEDIATELY before yielding so suspensionTask has not even started running yet.
+        suspension.handleLeaseExpired(
+            token: token1,
+            shouldCloseStream: { false },
+            closeStream: { recorder.streamCloses += 1 }
+        )
+        await lease1Done.wait()
+        await downgrade1Cancelled.wait()
+        await downgrade1Task.value
+        await Task.yield()
+        await Task.yield()
+
+        XCTAssertEqual(recorder.extraWork1Starts, 0, "Immediate lease expiry before task start must never invoke extraWork")
+        XCTAssertEqual(recorder.cancelCleanup1Calls, 1, "Cancellation cleanup must run exactly once")
+        XCTAssertEqual(recorder.lease1Ends, 1, "Lease must end exactly once")
+        XCTAssertFalse(recorder.ack1Cancelled, "Expiring token1 must not cancel in-flight runtime ack1")
+        XCTAssertFalse(suspension.isProtectingDowngrade(plan1.identity))
+        XCTAssertEqual(recorder.streamCloses, 0)
+
+        // Start a fresh cycle token2 while earlier ack1 is STILL in flight: token2 MUST run its extraWork2
+        // and protect both extraWork2 and earlier ack1 before closing stream and ending lease2 once.
+        let extraWork2Entered = AsyncGate()
+        let extraWork2Release = AsyncGate()
+        let lease2Done = AsyncGate()
+        _ = suspension.beginSuspension(
+            token: UUID(),
+            endLease: {
+                Task { @MainActor in
+                    recorder.lease2Ends += 1
+                    lease2Done.open()
+                }
+            },
+            extraWork: {
+                extraWork2Entered.open()
+                await extraWork2Release.wait()
+            },
+            shouldCloseStream: { true },
+            closeStream: { recorder.streamCloses += 1 }
+        )
+        await extraWork2Entered.wait()
+        extraWork2Release.open()
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(recorder.lease2Ends, 0, "token2 must still protect earlier ack1 after extraWork2 finishes")
+        XCTAssertEqual(recorder.streamCloses, 0)
+
+        ack1Release.open()
+        await lease2Done.wait()
+        XCTAssertEqual(recorder.lease2Ends, 1)
+        XCTAssertEqual(recorder.streamCloses, 1)
+        XCTAssertFalse(suspension.hasInFlightAcknowledgements)
+
+        // Part 2: Immediate cancelAll() BEFORE suspensionTask starts MUST NOT invoke extraWork,
+        // MUST run cancellation cleanup + endLease once, and MUST cancel tracked acks.
+        let ack2Started = AsyncGate()
+        let ack2CancelledGate = AsyncGate()
+        _ = suspension.trackAcknowledgement {
+            ack2Started.open()
+            do {
+                try await CancellableAsyncGate().wait()
+            } catch is CancellationError {
+                ack2CancelledGate.open()
+            }
+        }
+        await ack2Started.wait()
+
+        let lease3Done = AsyncGate()
+        _ = suspension.beginSuspension(
+            token: UUID(),
+            endLease: {
+                Task { @MainActor in
+                    recorder.lease3Ends += 1
+                    lease3Done.open()
+                }
+            },
+            extraWork: {
+                recorder.extraWork3Starts += 1
+            },
+            onCancelExtraWork: {
+                recorder.cancelCleanup3Calls += 1
+            },
+            shouldCloseStream: { true },
+            closeStream: { recorder.streamCloses += 1 }
+        )
+        // Cancel IMMEDIATELY before yielding so suspensionTask has not started.
+        suspension.cancelAll()
+        await lease3Done.wait()
+        await ack2CancelledGate.wait()
+        await Task.yield()
+        await Task.yield()
+
+        XCTAssertEqual(recorder.extraWork3Starts, 0, "Immediate cancelAll before task start must never invoke extraWork")
+        XCTAssertEqual(recorder.cancelCleanup3Calls, 1)
+        XCTAssertEqual(recorder.lease3Ends, 1)
+        XCTAssertEqual(recorder.streamCloses, 1, "cancelAll must not invoke closeStream")
+        XCTAssertFalse(suspension.hasInFlightAcknowledgements)
+    }
+}
+
+@MainActor
+private final class LeaseCountRecorder {
+    var lease1Ended = 0
+    var lease2Ended = 0
+    var lease3Ended = 0
+    var lease4Ended = 0
+}
+
+@MainActor
+private final class ImmediateCancelRecorder {
+    var ack1Cancelled = false
+    var extraWork1Starts = 0
+    var cancelCleanup1Calls = 0
+    var lease1Ends = 0
+    var lease2Ends = 0
+    var extraWork3Starts = 0
+    var cancelCleanup3Calls = 0
+    var lease3Ends = 0
+    var streamCloses = 0
 }
 
 @MainActor
@@ -1316,13 +2143,27 @@ private final class SnapshotPublishTestHarness {
     var currentOrigin: WorkspaceConnectionOrigin
     var available = true
     var published: [Bool] = []
+    var inFlightPosts = 0
+    var maxSimultaneousPosts = 0
     var statusSuccesses = 0
     var statusErrors = 0
     var leasesEnded = 0
     var streamCloses = 0
 
+    var backendFinalAvailable: Bool? { published.last }
+
     init(origin: WorkspaceConnectionOrigin) {
         self.currentOrigin = origin
+    }
+
+    func beginPost() {
+        inFlightPosts += 1
+        maxSimultaneousPosts = max(maxSimultaneousPosts, inFlightPosts)
+    }
+
+    func endPost(_ available: Bool) {
+        inFlightPosts -= 1
+        published.append(available)
     }
 }
 
