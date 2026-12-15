@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   chatBlockLimits,
@@ -626,9 +626,14 @@ export class NativeResultBuffer {
     }
 
     if (derived?.fallback && validPayload(derived.payload)) {
+      const voiceArchiveHash = createHash('sha256')
+        .update(input.turnId)
+        .update('\0')
+        .update(derived.dedupeKey)
+        .digest('hex');
       return {
         voiceArchive: {
-          viewId: `native-${derived.dedupeKey}`,
+          viewId: `native-${voiceArchiveHash}`,
           view: derived.fallback.view,
           payload: derived.payload,
         },

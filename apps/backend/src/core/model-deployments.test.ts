@@ -121,7 +121,12 @@ function createFakeArmFetcher(state: FakeArmState): typeof fetch {
       if (state.capacitiesStatus && state.capacitiesStatus !== 200) {
         return jsonResponse({ error: 'forbidden' }, state.capacitiesStatus);
       }
-      return jsonResponse({ value: state.capacities ?? [] });
+      const modelVersion = url.searchParams.get('modelVersion');
+      const items = (state.capacities ?? []).filter((entry) => {
+        const entryVersion = (entry as { properties?: { model?: { version?: string } } }).properties?.model?.version;
+        return !modelVersion || !entryVersion || entryVersion === modelVersion;
+      });
+      return jsonResponse({ value: items });
     }
 
     if (method === 'GET' && /\/providers\/Microsoft\.CognitiveServices\/locations\/[^/]+\/usages$/u.test(path)) {
@@ -565,6 +570,14 @@ describe('Model deployment create, update, approval, stale guard and async readb
             model: { format: 'OpenAI', name: 'gpt-6.1-terra', version: '2026-04-01' },
             skuName: 'GlobalStandard',
             availableCapacity: 40,
+          },
+        },
+        {
+          location: 'swedencentral',
+          properties: {
+            model: { format: 'OpenAI', name: 'gpt-6.1-terra', version: '2026-05-01' },
+            skuName: 'GlobalStandard',
+            availableCapacity: 60,
           },
         },
       ],
@@ -1546,5 +1559,341 @@ describe('Model deployment create, update, approval, stale guard and async readb
       controller.abort();
       await app.close();
     }
+  });
+
+  it('PATCH version switches enforce full target regional availability and full target quota when quota pool changes (pre and post approval) while preserving shared usageName delta and same-version increments', async () => {
+    const makeModels = (
+      v1UsageName: string,
+      v2UsageName: string,
+      v1Lifecycle: string = 'GenerallyAvailable',
+    ) => [
+      {
+        format: 'OpenAI',
+        name: 'gpt-6-luna',
+        version: '2026-01-01',
+        lifecycleStatus: v1Lifecycle,
+        capabilities: { chatCompletion: 'true' },
+        skus: [{
+          name: 'GlobalStandard',
+          usageName: v1UsageName,
+          capacity: { minimum: 1, maximum: 500, step: 1, default: 20 },
+        }],
+      },
+      {
+        format: 'OpenAI',
+        name: 'gpt-6-luna',
+        version: '2026-06-01',
+        lifecycleStatus: 'GenerallyAvailable',
+        capabilities: { chatCompletion: 'true' },
+        skus: [{
+          name: 'GlobalStandard',
+          usageName: v2UsageName,
+          capacity: { minimum: 1, maximum: 500, step: 1, default: 20 },
+        }],
+      },
+    ];
+
+    const makeDeployment = (version = '2026-01-01', capacity = 50): FakeArmDeployment => ({
+      name: 'gpt-6-luna-prod',
+      etag: '"etag-1"',
+      sku: { name: 'GlobalStandard', capacity },
+      properties: {
+        provisioningState: 'Succeeded',
+        model: { format: 'OpenAI', name: 'gpt-6-luna', version },
+      },
+    });
+
+    const runScenario = (options: {
+      v1UsageName: string;
+      v2UsageName: string;
+      v1Lifecycle?: string;
+      capacitiesByVersion: Record<string, number>;
+      usages: Array<{ name: string; limit: number; currentValue: number }>;
+      onConfirm?: (state: {
+        capacitiesByVersion: Record<string, number>;
+        usages: Array<{ name: string; limit: number; currentValue: number }>;
+      }) => void;
+    }) => {
+      const dynamic = {
+        capacitiesByVersion: { ...options.capacitiesByVersion },
+        usages: options.usages.map((u) => ({ ...u })),
+      };
+      const state: FakeArmState = {
+        region: 'swedencentral',
+        modelsPages: [makeModels(options.v1UsageName, options.v2UsageName, options.v1Lifecycle)],
+        deployments: [makeDeployment()],
+        writes: [],
+        reads: [],
+      };
+      const baseFetcher = createFakeArmFetcher(state);
+      const fetcher: typeof fetch = async (input, init) => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(rawUrl);
+        if (url.pathname.endsWith('/providers/Microsoft.CognitiveServices/modelCapacities')) {
+          const version = url.searchParams.get('modelVersion') ?? '';
+          const avail = dynamic.capacitiesByVersion[version];
+          state.reads.push(`GET ${url.pathname}${url.search}`);
+          return jsonResponse({
+            value: avail === undefined
+              ? []
+              : [{ location: 'swedencentral', properties: { skuName: 'GlobalStandard', availableCapacity: avail } }],
+          });
+        }
+        if (/\/providers\/Microsoft\.CognitiveServices\/locations\/[^/]+\/usages$/u.test(url.pathname)) {
+          state.reads.push(`GET ${url.pathname}${url.search}`);
+          return jsonResponse({
+            value: dynamic.usages.map((u) => ({
+              name: { value: u.name },
+              limit: u.limit,
+              currentValue: u.currentValue,
+            })),
+          });
+        }
+        return baseFetcher(input, init);
+      };
+      const client = createArmModelDeploymentClient({ resourceId, getToken: async () => 'token', fetcher });
+      const workflow = createModelDeploymentWorkflow({
+        catalogue: createArmModelCatalogueReader({ resourceId, getToken: async () => 'token', fetcher }),
+        settings: buildSettingsStore(),
+        client,
+        confirm: async (_kind, _summary, action) => {
+          options.onConfirm?.(dynamic);
+          return action();
+        },
+        sleep: async () => {},
+        maxReadbackAttempts: 2,
+      });
+      return { workflow, state };
+    };
+
+    // 1. Different quota pool + unchanged capacity (50): insufficient target regional availability (20 < 50) blocks pre-approval with 0 writes.
+    const lowAvailUnchanged = runScenario({
+      v1UsageName: 'OpenAI.GlobalStandard.gpt-6-luna-v1',
+      v2UsageName: 'OpenAI.GlobalStandard.gpt-6-luna-v2',
+      capacitiesByVersion: { '2026-06-01': 20 },
+      usages: [{ name: 'OpenAI.GlobalStandard.gpt-6-luna-v2', limit: 200, currentValue: 0 }],
+    });
+    await expect(lowAvailUnchanged.workflow.update('gpt-6-luna-prod', { version: '2026-06-01' }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    expect(lowAvailUnchanged.state.writes).toHaveLength(0);
+
+    // 2. Different quota pool + reduced capacity (50 -> 30): insufficient target regional availability (20 < 30) blocks pre-approval.
+    await expect(lowAvailUnchanged.workflow.update('gpt-6-luna-prod', { version: '2026-06-01', capacity: 30 }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    expect(lowAvailUnchanged.state.writes).toHaveLength(0);
+
+    // 3. Different quota pool + unchanged/reduced capacity: insufficient target quota (20 < 30 and < 50) blocks pre-approval with 0 writes.
+    const lowQuotaDifferentPool = runScenario({
+      v1UsageName: 'OpenAI.GlobalStandard.gpt-6-luna-v1',
+      v2UsageName: 'OpenAI.GlobalStandard.gpt-6-luna-v2',
+      capacitiesByVersion: { '2026-06-01': 100 },
+      usages: [{ name: 'OpenAI.GlobalStandard.gpt-6-luna-v2', limit: 100, currentValue: 80 }],
+    });
+    await expect(lowQuotaDifferentPool.workflow.update('gpt-6-luna-prod', { version: '2026-06-01' }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    await expect(lowQuotaDifferentPool.workflow.update('gpt-6-luna-prod', { version: '2026-06-01', capacity: 30 }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    expect(lowQuotaDifferentPool.state.writes).toHaveLength(0);
+
+    // 4. Legitimate shared usageName pool (even when upgrading from a Deprecated version):
+    //    unchanged capacity (50) with target regional availability 50 and shared pool quotaRemaining 0 SUCCEEDS!
+    const sharedPoolOk = runScenario({
+      v1UsageName: 'OpenAI.GlobalStandard.gpt-6-luna',
+      v2UsageName: 'OpenAI.GlobalStandard.gpt-6-luna',
+      v1Lifecycle: 'Deprecated',
+      capacitiesByVersion: { '2026-06-01': 50 },
+      usages: [{ name: 'OpenAI.GlobalStandard.gpt-6-luna', limit: 50, currentValue: 50 }],
+    });
+    const sharedUpdated = await sharedPoolOk.workflow.update('gpt-6-luna-prod', { version: '2026-06-01' });
+    expect(sharedUpdated.version).toBe('2026-06-01');
+    expect(sharedUpdated.capacity).toBe(50);
+    expect(sharedPoolOk.state.writes).toHaveLength(1);
+
+    // 5. Shared usageName pool still checks FULL target regional availability on version switch (40 < 50 fails).
+    const sharedPoolLowRegional = runScenario({
+      v1UsageName: 'OpenAI.GlobalStandard.gpt-6-luna',
+      v2UsageName: 'OpenAI.GlobalStandard.gpt-6-luna',
+      capacitiesByVersion: { '2026-06-01': 40 },
+      usages: [{ name: 'OpenAI.GlobalStandard.gpt-6-luna', limit: 200, currentValue: 0 }],
+    });
+    await expect(sharedPoolLowRegional.workflow.update('gpt-6-luna-prod', { version: '2026-06-01' }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    expect(sharedPoolLowRegional.state.writes).toHaveLength(0);
+
+    // 6. Same-version increment (50 -> 70, delta 20) still checks delta only (25 >= 20 succeeds).
+    const sameVersionInc = runScenario({
+      v1UsageName: 'OpenAI.GlobalStandard.gpt-6-luna-v1',
+      v2UsageName: 'OpenAI.GlobalStandard.gpt-6-luna-v2',
+      capacitiesByVersion: { '2026-01-01': 25 },
+      usages: [{ name: 'OpenAI.GlobalStandard.gpt-6-luna-v1', limit: 75, currentValue: 50 }],
+    });
+    const incResult = await sameVersionInc.workflow.update('gpt-6-luna-prod', { capacity: 70 });
+    expect(incResult.capacity).toBe(70);
+    expect(sameVersionInc.state.writes).toHaveLength(1);
+
+    // 7. Post-approval recheck: capacity/quota drops after approval -> rejected with 422 and ZERO ARM writes.
+    const postApprovalAvailDrop = runScenario({
+      v1UsageName: 'OpenAI.GlobalStandard.gpt-6-luna-v1',
+      v2UsageName: 'OpenAI.GlobalStandard.gpt-6-luna-v2',
+      capacitiesByVersion: { '2026-06-01': 100 },
+      usages: [{ name: 'OpenAI.GlobalStandard.gpt-6-luna-v2', limit: 200, currentValue: 0 }],
+      onConfirm: (dynamic) => { dynamic.capacitiesByVersion['2026-06-01'] = 10; },
+    });
+    await expect(postApprovalAvailDrop.workflow.update('gpt-6-luna-prod', { version: '2026-06-01', capacity: 30 }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    expect(postApprovalAvailDrop.state.writes).toHaveLength(0);
+
+    const postApprovalQuotaDrop = runScenario({
+      v1UsageName: 'OpenAI.GlobalStandard.gpt-6-luna-v1',
+      v2UsageName: 'OpenAI.GlobalStandard.gpt-6-luna-v2',
+      capacitiesByVersion: { '2026-06-01': 100 },
+      usages: [{ name: 'OpenAI.GlobalStandard.gpt-6-luna-v2', limit: 200, currentValue: 0 }],
+      onConfirm: (dynamic) => { dynamic.usages = [{ name: 'OpenAI.GlobalStandard.gpt-6-luna-v2', limit: 100, currentValue: 90 }]; },
+    });
+    await expect(postApprovalQuotaDrop.workflow.update('gpt-6-luna-prod', { version: '2026-06-01' }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    expect(postApprovalQuotaDrop.state.writes).toHaveLength(0);
+  });
+
+  it('readDiscoveryContext prioritizes actual create/PATCH targets beyond the first 5 versions without increasing fanout, pre/post approval, preserving known 0 vs 403', async () => {
+    const eightVersions = (defaultIndices: number[]) =>
+      Array.from({ length: 8 }, (_, idx) => {
+        const version = `2026-0${idx + 1}-01`;
+        return {
+          format: 'OpenAI',
+          name: 'gpt-6-luna',
+          version,
+          isDefaultVersion: defaultIndices.includes(idx),
+          lifecycleStatus: 'GenerallyAvailable',
+          capabilities: { chatCompletion: 'true' },
+          skus: [{
+            name: 'GlobalStandard',
+            usageName: `OpenAI.GlobalStandard.gpt-6-luna-v${idx + 1}`,
+            capacity: { minimum: 1, maximum: 500, step: 1, default: 20 },
+          }],
+        };
+      });
+
+    const buildEnv = (options: {
+      defaultIndices: number[];
+      deployments: FakeArmDeployment[];
+      capacityByVersion: Record<string, number | '403'>;
+      omitGetDeployment?: boolean;
+      onConfirm?: (capacityByVersion: Record<string, number | '403'>) => void;
+    }) => {
+      const capMap: Record<string, number | '403'> = { ...options.capacityByVersion };
+      const capacityQueries: string[] = [];
+      const state: FakeArmState = {
+        region: 'swedencentral',
+        modelsPages: [eightVersions(options.defaultIndices)],
+        deployments: options.deployments,
+        writes: [],
+        reads: [],
+      };
+      const baseFetcher = createFakeArmFetcher(state);
+      const fetcher: typeof fetch = async (input, init) => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(rawUrl);
+        if (url.pathname.endsWith('/providers/Microsoft.CognitiveServices/modelCapacities')) {
+          const version = url.searchParams.get('modelVersion') ?? '';
+          capacityQueries.push(version);
+          const outcome = capMap[version];
+          if (outcome === '403') return jsonResponse({ error: 'forbidden' }, 403);
+          return jsonResponse({
+            value: outcome === undefined
+              ? []
+              : [{ location: 'swedencentral', properties: { skuName: 'GlobalStandard', availableCapacity: outcome } }],
+          });
+        }
+        return baseFetcher(input, init);
+      };
+      const rawClient = createArmModelDeploymentClient({ resourceId, getToken: async () => 'token', fetcher });
+      const client = options.omitGetDeployment
+        ? { ...rawClient, getDeployment: undefined }
+        : rawClient;
+      const workflow = createModelDeploymentWorkflow({
+        catalogue: createArmModelCatalogueReader({ resourceId, getToken: async () => 'token', fetcher }),
+        settings: buildSettingsStore(),
+        client,
+        confirm: async (_kind, _summary, action) => {
+          options.onConfirm?.(capMap);
+          return action();
+        },
+        sleep: async () => {},
+        maxReadbackAttempts: 2,
+      });
+      return { workflow, state, capacityQueries };
+    };
+
+    // 1. Quick create (by_name) where default version is #8 (index 7, beyond first 5) with KNOWN 0 capacity:
+    //    blocked pre-approval with 422 and queries ONLY version #8 (fanout = 1 <= 5).
+    const quickZero = buildEnv({
+      defaultIndices: [7],
+      deployments: [],
+      capacityByVersion: { '2026-08-01': 0 },
+    });
+    await expect(quickZero.workflow.create({ model: 'gpt-6-luna' }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    expect(quickZero.capacityQueries).toEqual(['2026-08-01']);
+    expect(quickZero.state.writes).toHaveLength(0);
+
+    // 2. Preserves known 0 vs unknown/403 + post-approval recheck:
+    //    403 pre-approval stays unknown (does not block), then known 0 post-approval blocks with 422 and 0 writes.
+    const quick403ThenZero = buildEnv({
+      defaultIndices: [7],
+      deployments: [],
+      capacityByVersion: { '2026-08-01': '403' },
+      onConfirm: (capMap) => { capMap['2026-08-01'] = 0; },
+    });
+    await expect(quick403ThenZero.workflow.create({ model: 'gpt-6-luna' }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    expect(quick403ThenZero.capacityQueries).toEqual(['2026-08-01', '2026-08-01']);
+    expect(quick403ThenZero.state.writes).toHaveLength(0);
+
+    // 3. Ambiguity data is retained across all 8 versions (two defaults at index 0 and 7 still fail 409 ambiguous_version, 0 wasted capacity calls).
+    const ambiguous = buildEnv({
+      defaultIndices: [0, 7],
+      deployments: [],
+      capacityByVersion: { '2026-01-01': 100, '2026-08-01': 100 },
+    });
+    await expect(ambiguous.workflow.create({ model: 'gpt-6-luna' }))
+      .rejects.toMatchObject({ statusCode: 409, code: 'ambiguous_version' });
+    expect(ambiguous.capacityQueries).toEqual([]);
+
+    // 4. PATCH requested version #8 (index 7, beyond first 5) with client.getDeployment omitted:
+    //    resolves live deployment from discovery list, checks version #8 pre-approval, blocks on known 0 with fanout = 1.
+    const patchRequestedBeyond5 = buildEnv({
+      defaultIndices: [7],
+      deployments: [{
+        name: 'gpt-6-luna-live',
+        etag: '"etag-1"',
+        sku: { name: 'GlobalStandard', capacity: 20 },
+        properties: { provisioningState: 'Succeeded', model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-01-01' } },
+      }],
+      capacityByVersion: { '2026-08-01': 0 },
+      omitGetDeployment: true,
+    });
+    await expect(patchRequestedBeyond5.workflow.update('gpt-6-luna-live', { version: '2026-08-01' }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    expect(patchRequestedBeyond5.capacityQueries).toEqual(['2026-08-01']);
+    expect(patchRequestedBeyond5.state.writes).toHaveLength(0);
+
+    // 5. Capacity-only PATCH when current deployment is already on version #8 (index 7, beyond first 5):
+    //    checks current version #8 pre-approval and post-approval with fanout = 1 per pass.
+    const patchCurrentBeyond5PostDrop = buildEnv({
+      defaultIndices: [7],
+      deployments: [{
+        name: 'gpt-6-luna-v8',
+        etag: '"etag-8"',
+        sku: { name: 'GlobalStandard', capacity: 20 },
+        properties: { provisioningState: 'Succeeded', model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-08-01' } },
+      }],
+      capacityByVersion: { '2026-08-01': 50 },
+      onConfirm: (capMap) => { capMap['2026-08-01'] = 10; },
+    });
+    await expect(patchCurrentBeyond5PostDrop.workflow.update('gpt-6-luna-v8', { capacity: 40 }))
+      .rejects.toMatchObject({ statusCode: 422, code: 'insufficient_capacity' });
+    expect(patchCurrentBeyond5PostDrop.capacityQueries).toEqual(['2026-08-01', '2026-08-01']);
+    expect(patchCurrentBeyond5PostDrop.state.writes).toHaveLength(0);
   });
 });

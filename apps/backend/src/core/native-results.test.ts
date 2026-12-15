@@ -23,6 +23,7 @@ import type { HealthQueryService } from '../health/query.js';
 import type { BackendModule } from '../modules.js';
 import { archiveVoiceWindow, deliverChatWindow } from './chat-blocks.js';
 import { coreModule } from './index.js';
+import { piDispatchObjectId } from '../auth/pi-credential.js';
 import type { ConversationAgent } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
@@ -1379,5 +1380,271 @@ describe('server-derived nativeResults (#2588)', () => {
       { version: 1, blockId: cleanId, kind: 'cost', source: 'usage', period: '90d' },
     ]);
     expect(history.messages.find((m) => m.id === '11')?.nativeResults).toBeUndefined();
+  });
+
+  it('PI Voice dispatch: archives non-CarPlay calendar window + link via real /tools/:name, preserves CarPlay/Chat/auth/smoke/brain, and binds voiceArchive viewId to turnId', async () => {
+    const saved: Array<{ turnId: string; sourceItemId: string; block: ChatBlock; nativeResult?: NativeResult }> = [];
+    const workspaceDelivered: WorkspaceCommand[] = [];
+    let workspaceConnected = false;
+
+    const googleClient: GoogleApiClient = {
+      isConnected: () => true,
+      request: async (_service, path) => {
+        if (path.startsWith('/users/me/calendarList')) {
+          return { items: [{ id: 'dan@gmail.com', summary: 'Personal', primary: true, accessRole: 'owner' }] };
+        }
+        if (path.includes('/calendars/primary/events?')) {
+          return {
+            accessRole: 'owner',
+            timeZone: 'Europe/Copenhagen',
+            items: [{
+              id: 'ev-pi-voice',
+              etag: '"et-pi-voice"',
+              summary: 'PI Voice dentist',
+              start: { dateTime: '2026-12-15T09:00:00+01:00' },
+              end: { dateTime: '2026-12-15T10:00:00+01:00' },
+            }],
+          };
+        }
+        return { items: [] };
+      },
+    };
+
+    const taskModule: BackendModule = {
+      id: 'pi-voice-native-regression',
+      registerRoutes: async () => {},
+      tools: [
+        {
+          name: 'vault_task_edit',
+          description: 'edit task',
+          inputSchema: {
+            type: 'object',
+            properties: { done: { type: 'boolean' }, version: { type: 'string' } },
+          },
+          execute: async (input) => {
+            const body = input as { done?: boolean; version?: string };
+            return {
+              id: taskIdA,
+              version: body.version ?? taskVersion1,
+              done: body.done ?? false,
+              text: 'Book tyres',
+            };
+          },
+        },
+      ],
+    };
+
+    const conversationStore: ConversationStore = {
+      getOrCreateSession: async () => ({ id: '9', channel: 'voice', language: 'en' }),
+      getSession: async () => ({ id: '9', channel: 'voice', language: 'en' }),
+      getMessageSessionId: async () => '9',
+      addMessage: async () => ({
+        id: '1', sessionId: '9', role: 'jarvis', text: '', model: null, at: new Date().toISOString(),
+      }),
+      updateMessageText: async () => {},
+      getHistory: async () => ({ messages: [], hasMore: false }),
+      getRecentMessages: async () => [],
+      getLastAssistantModel: async () => null,
+      updateSessionLanguage: async () => {},
+      createSession: async () => ({ id: '9', channel: 'voice', language: 'en' }),
+      saveVoiceWindow: async (_owner, turnId, sourceItemId, block, nativeResult) => {
+        saved.push({ turnId, sourceItemId, block, ...(nativeResult ? { nativeResult } : {}) });
+        return true;
+      },
+    };
+
+    const app = buildApp(config, undefined, {
+      modules: [coreModule, createGoogleModule(googleClient, { timeZone: 'Europe/Copenhagen' }), taskModule],
+      conversationStore,
+      toolCallStore: { record: async () => {} },
+      usageStore: {
+        list: async () => ({
+          entries: [{
+            id: 'u-voice-1',
+            source: 'chat',
+            role: 'chat',
+            model: 'gpt-5',
+            metric: 'tokens',
+            quantity: 1_000,
+            costDkk: 12.34,
+            costUsd: 1.82,
+            verification: 'verified',
+            at: '2026-12-15T08:00:00Z',
+          }],
+          totalEntries: '1',
+        }),
+      },
+      auth: async (token) => {
+        if (token === 'spoof.agent.token') {
+          return { kind: 'jarvis-agent', objectId: '00000000-0000-0000-0000-000000000099', tenantId: config.auth.tenantId };
+        }
+        return { kind: 'jarvis-agent', objectId: piDispatchObjectId, tenantId: config.auth.tenantId };
+      },
+    });
+    app.workspaceCommands = {
+      ...app.workspaceCommands,
+      isConnected: () => workspaceConnected,
+      snapshot: () => undefined,
+      execute: async (_owner, command) => {
+        workspaceDelivered.push(command);
+        return { commandId: command.commandId, status: 'applied' as const };
+      },
+    };
+    apps.push(app);
+    await app.ready();
+
+    const piVoiceHeaders = (turnId: string, extra: Record<string, string> = {}) => ({
+      authorization: 'Bearer pi.dispatch.token',
+      'x-jarvis-pi': 'turn',
+      'x-jarvis-pi-channel': 'voice',
+      'x-jarvis-message-id': turnId,
+      ...extra,
+    });
+
+    const listPayload = { start: '2026-12-15', end: '2026-12-15' };
+
+    // 1a. Real PI Voice (non-CarPlay, disconnected workspace, NO legacy voice-item or phone-session headers):
+    // archives matching Voice calendar window + verified calendar native link once via presentation.finish.
+    const voiceDisconnected = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('401'),
+    });
+    expect(voiceDisconnected.statusCode).toBe(200);
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+    expect(workspaceDelivered).toHaveLength(0);
+    expect(saved[0]!.turnId).toBe('401');
+    expect(saved[0]!.nativeResult).toEqual({
+      version: 1,
+      blockId: saved[0]!.block.id,
+      kind: 'calendar',
+      events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false }],
+    });
+
+    // 1b. Real PI Voice (non-CarPlay, connected workspace): delivers live workspace view AND archives once (no duplicates).
+    workspaceConnected = true;
+    const voiceConnected = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('402'),
+    });
+    expect(voiceConnected.statusCode).toBe(200);
+    await vi.waitFor(() => expect(saved).toHaveLength(2));
+    await vi.waitFor(() => expect(workspaceDelivered.some((c) => c.operation === 'create')).toBe(true));
+    expect(saved.filter((entry) => entry.turnId === '402')).toHaveLength(1);
+    expect(saved[1]!.nativeResult).toMatchObject({
+      kind: 'calendar',
+      events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false }],
+    });
+
+    // 1c. CarPlay PI Voice: preserves CarPlay privacy (zero live workspace delivery) while archiving once.
+    const deliveredBeforeCarPlay = workspaceDelivered.length;
+    const voiceCarPlay = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('403', { 'x-jarvis-voice-surface': 'carplay' }),
+    });
+    expect(voiceCarPlay.statusCode).toBe(200);
+    await vi.waitFor(() => expect(saved).toHaveLength(3));
+    expect(workspaceDelivered).toHaveLength(deliveredBeforeCarPlay);
+    expect(saved[2]!.turnId).toBe('403');
+    expect(saved[2]!.nativeResult).toMatchObject({ kind: 'calendar' });
+
+    // 1d. Chat turn (x-jarvis-pi: turn without voice channel): no Voice archive or live work presentation; Chat buffer gets link.
+    const chatRes = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: { authorization: 'Bearer pi.dispatch.token', 'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '404' },
+    });
+    expect(chatRes.statusCode).toBe(200);
+    expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: '404', blocks: [] }).nativeResults).toEqual([
+      expect.objectContaining({ kind: 'calendar', events: [{ eventId: 'ev-pi-voice', calendarId: 'primary', readOnly: false }] }),
+    ]);
+
+    // 1e. Smoke and brain headers stay gated (no Voice archive, no live workspace delivery, no nativeResults).
+    const smokeRes = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('405', { 'x-jarvis-smoke': 'true' }),
+    });
+    const brainRes = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('406', { 'x-jarvis-brain': 'wake-run-1' }),
+    });
+    expect(smokeRes.statusCode).toBe(403);
+    expect(brainRes.statusCode).toBe(200);
+    expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: '405', blocks: [] }).nativeResults).toBeUndefined();
+    expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: '406', blocks: [] }).nativeResults).toBeUndefined();
+
+    // 1f. Authenticated PI binding: non-PI caller spoofing PI Voice headers is rejected with 403.
+    const spoofRes = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: {
+        authorization: 'Bearer spoof.agent.token',
+        'x-jarvis-pi': 'turn',
+        'x-jarvis-pi-channel': 'voice',
+        'x-jarvis-message-id': '407',
+      },
+    });
+    expect(spoofRes.statusCode).toBe(403);
+    expect(saved).toHaveLength(3);
+    expect(workspaceDelivered).toHaveLength(deliveredBeforeCarPlay);
+
+    // 2. Voice archive viewId binding: bounded opaque viewId includes turnId so two turns requesting
+    //    the same usage period or changing the same task keep distinct SQL MERGE sourceItemIds, while
+    //    same-turn updates to the same task still deduplicate to one sourceItemId.
+    const directBuffer = new NativeResultBuffer();
+    const uTurn1 = directBuffer.recordToolResult({
+      ownerId,
+      turnId: '501',
+      toolName: 'get_usage',
+      toolInput: { period: '30d' },
+      result: { period: '30d', total: { dkk: 42.5, usd: 6.2, entries: 9 } },
+    });
+    const uTurn2 = directBuffer.recordToolResult({
+      ownerId,
+      turnId: '502',
+      toolName: 'get_usage',
+      toolInput: { period: '30d' },
+      result: { period: '30d', total: { dkk: 42.5, usd: 6.2, entries: 9 } },
+    });
+    expect(uTurn1.voiceArchive?.viewId).toMatch(/^native-[0-9a-f]{64}$/u);
+    expect(uTurn2.voiceArchive?.viewId).toMatch(/^native-[0-9a-f]{64}$/u);
+    expect(uTurn1.voiceArchive?.viewId).not.toBe(uTurn2.voiceArchive?.viewId);
+    expect(uTurn1.voiceArchive?.viewId).not.toContain('30d');
+
+    await app.inject({ method: 'POST', url: '/tools/get_usage', payload: { period: '30d' }, headers: piVoiceHeaders('501') });
+    await app.inject({ method: 'POST', url: '/tools/get_usage', payload: { period: '30d' }, headers: piVoiceHeaders('502') });
+    await app.inject({ method: 'POST', url: '/tools/vault_task_edit', payload: { version: taskVersion1, done: false }, headers: piVoiceHeaders('501') });
+    await app.inject({ method: 'POST', url: '/tools/vault_task_edit', payload: { version: taskVersion2, done: true }, headers: piVoiceHeaders('501') });
+    await app.inject({ method: 'POST', url: '/tools/vault_task_edit', payload: { version: taskVersion2, done: false }, headers: piVoiceHeaders('502') });
+
+    await vi.waitFor(() => expect(saved).toHaveLength(8));
+    const usageArchives = saved.slice(3, 5);
+    expect(usageArchives[0]!.turnId).toBe('501');
+    expect(usageArchives[1]!.turnId).toBe('502');
+    expect(usageArchives[0]!.sourceItemId).not.toBe(usageArchives[1]!.sourceItemId);
+    expect(usageArchives[0]!.nativeResult).toMatchObject({ kind: 'cost', source: 'usage', period: '30d' });
+    expect(usageArchives[1]!.nativeResult).toMatchObject({ kind: 'cost', source: 'usage', period: '30d' });
+
+    const taskArchives = saved.slice(5, 8);
+    // Same turn (501) updating same task twice reuses identical sourceItemId (same-turn dedup preserved).
+    expect(taskArchives[0]!.turnId).toBe('501');
+    expect(taskArchives[1]!.turnId).toBe('501');
+    expect(taskArchives[0]!.sourceItemId).toBe(taskArchives[1]!.sourceItemId);
+    expect(taskArchives[1]!.nativeResult).toMatchObject({ kind: 'task', taskId: taskIdA, taskVersion: taskVersion2, done: true });
+    // Second turn (502) changing the same task gets a distinct sourceItemId so both turns retain history rows & links.
+    expect(taskArchives[2]!.turnId).toBe('502');
+    expect(taskArchives[2]!.sourceItemId).not.toBe(taskArchives[0]!.sourceItemId);
+    expect(taskArchives[2]!.nativeResult).toMatchObject({ kind: 'task', taskId: taskIdA, taskVersion: taskVersion2, done: false });
   });
 });

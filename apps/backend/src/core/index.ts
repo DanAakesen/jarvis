@@ -298,13 +298,17 @@ export const coreModule: BackendModule = {
         };
         request.raw.once('aborted', abortOnRequest);
         reply.raw.once('close', abortOnClose);
+        const isVoiceTurn = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId;
         const carPlay = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' &&
           request.headers['x-jarvis-voice-surface'] === 'carplay';
-        const presentationSurface = carPlay ? 'carplay' : voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat';
+        const presentationSurface = carPlay
+          ? 'carplay'
+          : isVoiceTurn || voiceItemHeader !== undefined || phoneSessionId !== undefined
+            ? 'voice'
+            : 'chat';
         const presentation = smoke || brain ? undefined : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
           messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
           presentationSurface));
-        const isVoiceTurn = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId;
         const archiveVoiceResult = (isVoiceTurn || (voiceItemHeader !== undefined && validMessageId)) && phoneSessionId === undefined;
         const nativeTurnContext: NativeResultTurnContext | undefined = validMessageId && !smoke && !brain
           ? { ownerId: app.ownerObjectId, turnId: messageId!, staged: [], deletedCalendarEvents: [] }
@@ -384,7 +388,7 @@ export const coreModule: BackendModule = {
               ).catch(() => {});
             }
           }
-          presentation?.finish(result, outcome === 'ok', committedCalendarResult);
+          presentation?.finish(result, outcome === 'ok', archiveVoiceResult ? committedCalendarResult : undefined);
           request.raw.removeListener('aborted', abortOnRequest);
           reply.raw.removeListener('close', abortOnClose);
         }

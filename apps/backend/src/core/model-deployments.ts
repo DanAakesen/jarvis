@@ -1036,7 +1036,8 @@ function isCompatibleAccountModel(entry: ArmAccountModel): boolean {
 function validateCapacityAgainstSku(
   capacity: number,
   sku: ArmAccountModelSku,
-  extraDelta: number,
+  requiredAvailableCapacity: number,
+  requiredQuota: number,
   availableCapacity?: number,
   quotaRemaining?: number,
 ): void {
@@ -1070,17 +1071,19 @@ function validateCapacityAgainstSku(
       );
     }
   }
-  if (extraDelta > 0 && availableCapacity !== undefined && extraDelta > availableCapacity) {
+  if (requiredAvailableCapacity > 0 && availableCapacity !== undefined && requiredAvailableCapacity > availableCapacity) {
+    const unitLabel = requiredAvailableCapacity < capacity ? 'additional units' : 'units';
     throw new ModelDeploymentError(
       422,
-      `Requested capacity requires ${extraDelta} additional units, exceeding available capacity (${availableCapacity}) for SKU ${sku.name}.`,
+      `Requested capacity requires ${requiredAvailableCapacity} ${unitLabel}, exceeding available capacity (${availableCapacity}) for SKU ${sku.name}.`,
       'insufficient_capacity',
     );
   }
-  if (extraDelta > 0 && quotaRemaining !== undefined && extraDelta > quotaRemaining) {
+  if (requiredQuota > 0 && quotaRemaining !== undefined && requiredQuota > quotaRemaining) {
+    const unitLabel = requiredQuota < capacity ? 'additional units' : 'units';
     throw new ModelDeploymentError(
       422,
-      `Requested capacity requires ${extraDelta} additional units, exceeding remaining quota (${quotaRemaining}) for SKU ${sku.name}.`,
+      `Requested capacity requires ${requiredQuota} ${unitLabel}, exceeding remaining quota (${quotaRemaining}) for SKU ${sku.name}.`,
       'insufficient_capacity',
     );
   }
@@ -1508,10 +1511,26 @@ export function createModelDeploymentWorkflow({
     return { name, completion };
   }
 
+  type DiscoveryCapacityTargetHint =
+    | {
+      readonly kind: 'create';
+      readonly mode: 'by_name' | 'detailed';
+      readonly model: string;
+      readonly version?: string;
+      readonly format?: string;
+      readonly sku?: string;
+    }
+    | {
+      readonly kind: 'update';
+      readonly deploymentName: string;
+      readonly requestedVersion?: string;
+    };
+
   async function readDiscoveryContext(
     filter?: DeploymentOptionsFilter,
     signal?: AbortSignal,
     includeOptionalCapacityAndUsage = false,
+    targetHint?: DiscoveryCapacityTargetHint,
   ): Promise<{
     readonly region?: string;
     readonly accountModels: readonly ArmAccountModel[];
@@ -1556,9 +1575,51 @@ export function createModelDeploymentWorkflow({
     const capacitiesByModelKey = new Map<string, readonly ArmModelSkuCapacity[]>();
     let usagesByName: ReadonlyMap<string, number> | undefined;
 
-    if (includeOptionalCapacityAndUsage && filteredModels.length > 0) {
-      if (client.listModelCapacities) {
-        const capacityTargets = filteredModels.slice(0, maxCapacityQueries);
+    if (includeOptionalCapacityAndUsage) {
+      let capacityTargets: readonly ArmAccountModel[] = [];
+      let prioritizedSkuName: string | undefined;
+      if (targetHint?.kind === 'create') {
+        const modelCandidates = compatibleModels.filter(
+          (entry) =>
+            entry.model.toLowerCase() === targetHint.model.toLowerCase() &&
+            (!targetHint.format || entry.format.toLowerCase() === targetHint.format.toLowerCase()),
+        );
+        if (targetHint.mode === 'detailed' && targetHint.version) {
+          capacityTargets = modelCandidates
+            .filter((entry) => entry.version === targetHint.version)
+            .slice(0, maxCapacityQueries);
+          prioritizedSkuName = targetHint.sku;
+        } else if (targetHint.mode === 'by_name') {
+          const defaults = modelCandidates.filter((entry) => entry.isDefaultVersion);
+          if (defaults.length === 1) {
+            capacityTargets = [defaults[0]!];
+          } else if (defaults.length === 0 && modelCandidates.length === 1) {
+            capacityTargets = [modelCandidates[0]!];
+          }
+        }
+      } else if (targetHint?.kind === 'update') {
+        const liveDeployment = deployments.find(
+          (entry) => entry.name.toLowerCase() === targetHint.deploymentName.toLowerCase(),
+        );
+        if (liveDeployment) {
+          const targetVersion = targetHint.requestedVersion ?? liveDeployment.version;
+          capacityTargets = compatibleModels
+            .filter((entry) =>
+              entry.model.toLowerCase() === liveDeployment.model.toLowerCase() &&
+              (!liveDeployment.format || entry.format.toLowerCase() === liveDeployment.format.toLowerCase()) &&
+              entry.version === targetVersion)
+            .slice(0, maxCapacityQueries);
+          prioritizedSkuName = liveDeployment.sku;
+        }
+      } else {
+        const prioritized = [
+          ...filteredModels.filter((entry) => entry.isDefaultVersion),
+          ...filteredModels.filter((entry) => !entry.isDefaultVersion),
+        ];
+        capacityTargets = prioritized.slice(0, maxCapacityQueries);
+      }
+
+      if (client.listModelCapacities && capacityTargets.length > 0) {
         const results = await Promise.all(
           capacityTargets.map(async (entry) => {
             const key = `${entry.format.toLowerCase()}|${entry.model.toLowerCase()}|${entry.version}`;
@@ -1571,8 +1632,29 @@ export function createModelDeploymentWorkflow({
         }
       }
       if (client.listUsages && region) {
-        const usageNames = filteredModels.flatMap((entry) =>
-          entry.skus.map((sku) => sku.usageName).filter((name): name is string => typeof name === 'string'));
+        const usageSources = targetHint ? capacityTargets : [...capacityTargets, ...filteredModels];
+        const usageNames: string[] = [];
+        const seenUsageNames = new Set<string>();
+        const pushUsageName = (name: string | undefined) => {
+          if (typeof name !== 'string' || name.length === 0) return;
+          const lowered = name.toLowerCase();
+          if (seenUsageNames.has(lowered)) return;
+          seenUsageNames.add(lowered);
+          usageNames.push(name);
+        };
+        if (prioritizedSkuName) {
+          const targetSkuLower = prioritizedSkuName.toLowerCase();
+          for (const entry of capacityTargets) {
+            for (const sku of entry.skus) {
+              if (sku.name.toLowerCase() === targetSkuLower) pushUsageName(sku.usageName);
+            }
+          }
+        }
+        for (const entry of usageSources) {
+          for (const sku of entry.skus) {
+            pushUsageName(sku.usageName);
+          }
+        }
         if (usageNames.length > 0) {
           usagesByName = await client.listUsages(region, usageNames, signal).catch(() => undefined);
         }
@@ -1828,7 +1910,14 @@ export function createModelDeploymentWorkflow({
         context.capacitiesByModelKey,
         context.usagesByName,
       );
-      validateCapacityAgainstSku(chosenCapacity, chosenSku, chosenCapacity, meta.availableCapacity, meta.quotaRemaining);
+      validateCapacityAgainstSku(
+        chosenCapacity,
+        chosenSku,
+        chosenCapacity,
+        chosenCapacity,
+        meta.availableCapacity,
+        meta.quotaRemaining,
+      );
     } else {
       const matchedVersion = candidates.find((entry) => entry.version === input.version);
       if (!matchedVersion) {
@@ -1858,7 +1947,14 @@ export function createModelDeploymentWorkflow({
         context.capacitiesByModelKey,
         context.usagesByName,
       );
-      validateCapacityAgainstSku(chosenCapacity, chosenSku, chosenCapacity, meta.availableCapacity, meta.quotaRemaining);
+      validateCapacityAgainstSku(
+        chosenCapacity,
+        chosenSku,
+        chosenCapacity,
+        chosenCapacity,
+        meta.availableCapacity,
+        meta.quotaRemaining,
+      );
 
       if (input.versionUpgradeOption !== undefined) {
         const supportedUpgrade = skuSupportsVersionUpgrade(chosenModel.format, context.deployments, chosenModel.model);
@@ -2019,8 +2115,34 @@ export function createModelDeploymentWorkflow({
         context.capacitiesByModelKey,
         context.usagesByName,
       );
+      const versionChanged = targetVersion !== current.version;
       const extraDelta = Math.max(0, targetCapacity - current.capacity);
-      validateCapacityAgainstSku(targetCapacity, matchingSku, extraDelta, meta.availableCapacity, meta.quotaRemaining);
+      let sharesQuotaPool = !versionChanged;
+      if (versionChanged && matchingSku.usageName) {
+        const currentModel = context.compatibleModels.find((entry) =>
+          entry.model.toLowerCase() === current.model.toLowerCase() &&
+          entry.format.toLowerCase() === targetFormat.toLowerCase() &&
+          entry.version === current.version)
+          ?? context.accountModels.find((entry) =>
+            entry.model.toLowerCase() === current.model.toLowerCase() &&
+            entry.format.toLowerCase() === targetFormat.toLowerCase() &&
+            entry.version === current.version);
+        const currentSku = currentModel?.skus.find((sku) => sku.name.toLowerCase() === current.sku.toLowerCase());
+        sharesQuotaPool = Boolean(
+          currentSku?.usageName &&
+          currentSku.usageName.toLowerCase() === matchingSku.usageName.toLowerCase(),
+        );
+      }
+      const requiredAvailableCapacity = versionChanged ? targetCapacity : extraDelta;
+      const requiredQuota = sharesQuotaPool ? extraDelta : targetCapacity;
+      validateCapacityAgainstSku(
+        targetCapacity,
+        matchingSku,
+        requiredAvailableCapacity,
+        requiredQuota,
+        meta.availableCapacity,
+        meta.quotaRemaining,
+      );
     }
 
     if (patch.versionUpgradeOption !== undefined) {
@@ -2221,6 +2343,13 @@ export function createModelDeploymentWorkflow({
       { model: input.model, ...(input.version ? { version: input.version } : {}) },
       signal,
       true,
+      {
+        kind: 'create',
+        mode,
+        model: input.model,
+        ...(input.version ? { version: input.version } : {}),
+        ...(input.sku ? { sku: input.sku } : {}),
+      },
     );
     const resolved = resolveCreateAgainstDiscovery(input, mode, preContext);
 
@@ -2230,6 +2359,14 @@ export function createModelDeploymentWorkflow({
         { model: resolved.model, version: resolved.version },
         signal,
         true,
+        {
+          kind: 'create',
+          mode: 'detailed',
+          model: resolved.model,
+          version: resolved.version,
+          ...(resolved.format ? { format: resolved.format } : {}),
+          sku: resolved.sku,
+        },
       );
       const rechecked = resolveCreateAgainstDiscovery(
         {
@@ -2284,13 +2421,27 @@ export function createModelDeploymentWorkflow({
     const preContext = await readDiscoveryContext(
       liveInitial ? { model: liveInitial.model } : undefined,
       signal,
-      Boolean(liveInitial),
+      true,
+      {
+        kind: 'update',
+        deploymentName: name,
+        ...(input.version !== undefined ? { requestedVersion: input.version } : {}),
+      },
     );
     const { current: snapshot, target } = resolveUpdateAgainstDiscovery(name, input, requestedFields, preContext);
     const summary = formatUpdateSummary(snapshot, target, input);
 
     return start(snapshot.name, summary, signal, async () => {
-      const postContext = await readDiscoveryContext({ model: snapshot.model }, signal, true);
+      const postContext = await readDiscoveryContext(
+        { model: snapshot.model },
+        signal,
+        true,
+        {
+          kind: 'update',
+          deploymentName: snapshot.name,
+          ...(input.version !== undefined ? { requestedVersion: input.version } : {}),
+        },
+      );
       const { current: liveCurrent, target: recheckedTarget } = resolveUpdateAgainstDiscovery(
         snapshot.name,
         input,
