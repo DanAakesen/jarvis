@@ -8,7 +8,12 @@ import { quotedTitle } from './workspace-context.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
 import { isOpenedUnverifiedBrowserResult, type BrowserActionOutcome } from './browser-agent.js';
-import { listWindowsWebDestinations, type WebDestination } from './web-destinations.js';
+import {
+  buildSpokenDomainTokenPlan,
+  listWindowsWebDestinations,
+  resolveSpokenWebDestination,
+  type WebDestination,
+} from './web-destinations.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -80,6 +85,11 @@ export const windowsTerminalChoices = {
   missing: 'windows_command_missing',
   ambiguous: 'windows_command_ambiguous',
   unsupported: 'windows_command_unsupported',
+} as const;
+
+export const spokenWebChoices = {
+  current: 'open_web_spoken',
+  newTab: 'open_web_spoken_new_tab',
 } as const;
 
 export interface ReflexTarget {
@@ -347,6 +357,29 @@ export function createJevReflexClassifier(
       const hasWindowsCommands = context?.windows !== undefined ||
         targets.some((target) => target.windowsCommand === true);
       const isStreaming = context?.executed !== undefined;
+      const spokenBrowserTool = hasWindowsCommands
+        ? targets.find((target) => target.tool.name === 'browser_do' && target.choice.startsWith('open_web_'))?.tool
+        : undefined;
+      const spokenPlan = spokenBrowserTool ? buildSpokenDomainTokenPlan(text) : null;
+      const spokenStartChoices: Record<string, string> = {};
+      const spokenEndChoices: Record<string, string> = {};
+      const spokenSeparatorChoices: Record<string, string> = {};
+      const spokenSeparatorById = new Map<string, string>();
+      if (spokenPlan) {
+        spokenStartChoices.none = 'No spoken domain with a spoken dot separator is present in state.text.';
+        spokenEndChoices.none = 'No spoken domain with a spoken dot separator is present in state.text.';
+        spokenSeparatorChoices.none = 'No spoken domain with a spoken dot separator is present in state.text.';
+        for (let index = 0; index <= spokenPlan.tokens.length - 3; index += 1) {
+          spokenStartChoices[`tok_${index}`] = `Token ${index}: ${JSON.stringify(spokenPlan.tokens[index])}`;
+        }
+        for (let index = 2; index < spokenPlan.tokens.length; index += 1) {
+          spokenEndChoices[`tok_${index}`] = `Token ${index}: ${JSON.stringify(spokenPlan.tokens[index])}`;
+        }
+        for (const sep of spokenPlan.separators) {
+          spokenSeparatorChoices[sep.id] = `Separator token ${JSON.stringify(sep.display)}`;
+          spokenSeparatorById.set(sep.id, sep.value);
+        }
+      }
       const choices: Record<string, string> = { main_agent: 'Use the main Jarvis agent.' };
       if (hasWindowsCommands) {
         choices[windowsTerminalChoices.missing] =
@@ -359,6 +392,12 @@ export function createJevReflexClassifier(
       for (const target of targets) {
         // The command ID is minted per choice and means nothing to Decision; leave it out of every choice.
         choices[target.choice] = `${target.description ?? target.tool.name} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`;
+      }
+      if (spokenPlan) {
+        choices[spokenWebChoices.current] =
+          'open a spoken web domain from state.text (whose domain labels are separated by a spoken dot word in any language, not already listed as an explicit URL or trusted site above) in the current or reused tab of the Jarvis internal browser, and nothing more';
+        choices[spokenWebChoices.newTab] =
+          'open a spoken web domain from state.text (whose domain labels are separated by a spoken dot word in any language, not already listed as an explicit URL or trusted site above) in a new tab of the Jarvis internal browser, and nothing more';
       }
       if (Object.keys(choices).length > maxChoices) return { failure: 'invalid_answer' };
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
@@ -402,6 +441,23 @@ export function createJevReflexClassifier(
             instructions: wholeRequestInstructions,
           },
         } : {}),
+        ...(spokenPlan ? {
+          spoken_domain_start: {
+            type: 'choice',
+            instructions: 'Looking only at state.text and state.text_tokens, if Dan names a website domain using a spoken dot-separator word between domain labels (in any language, not already written as a single literal URL), choose the exact token where that domain begins. Choose none otherwise.',
+            criteria: spokenStartChoices,
+          },
+          spoken_domain_end: {
+            type: 'choice',
+            instructions: 'Looking only at state.text and state.text_tokens, if Dan names a website domain using a spoken dot-separator word between domain labels (in any language, not already written as a single literal URL), choose the exact token where that domain ends (the final token of its top-level domain). Choose none otherwise.',
+            criteria: spokenEndChoices,
+          },
+          spoken_domain_separator: {
+            type: 'choice',
+            instructions: 'Looking only at state.text and state.text_tokens, if Dan names a website domain using a spoken dot-separator word between domain labels (in any language, not already written as a single literal URL), choose the exact token from state.text_tokens serving as the spoken dot separator between labels. Choose none otherwise.',
+            criteria: spokenSeparatorChoices,
+          },
+        } : {}),
         needs_confirmation: {
           type: 'noul',
           instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, opening, selecting or resuming an item its screen lists, opening a web address Dan wrote or spoke or a listed website in the internal browser, and non-destructive navigation/scroll/read/click/type actions on a shared internal browser tab are reversible and need no confirmation.',
@@ -432,6 +488,7 @@ export function createJevReflexClassifier(
           text: text.trim(),
           // Without this, Jev judged every voice turn as "not addressed" (L105).
           situation: 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, so his requests—including brief acknowledgements or continuations—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.',
+          ...(spokenPlan ? { text_tokens: spokenPlan.tokens.map((token, index) => `${index}: ${token}`) } : {}),
           ...(isStreaming ? { already_executed: context!.executed!.slice(-8) } : {}),
           ...(context?.windows ? { windows_surface: context.windows.surface, windows_tab_shared: context.windows.sharedTab } : {}),
         },
@@ -538,18 +595,62 @@ export function createJevReflexClassifier(
         selectedContradiction = 'none';
       }
       const completeCommandScore = validProbability(completeCommand) ? completeCommand : undefined;
-      const terminalCommand: WindowsCommandNoExecReason | undefined =
+      let terminalCommand: WindowsCommandNoExecReason | undefined =
         choice === windowsTerminalChoices.missing ? 'missing'
           : choice === windowsTerminalChoices.ambiguous ? 'ambiguous'
             : choice === windowsTerminalChoices.unsupported ? 'unsupported'
               : undefined;
-      const target = choice === 'main_agent' || terminalCommand !== undefined
-        ? null
-        : targets.find((item) => item.choice === choice) ?? null;
+      let confidence = Math.min(intentAnswer.confidence, routeConfidence);
+      let target: ReflexTarget | null = null;
+      const isSpokenWebChoice = choice === spokenWebChoices.current || choice === spokenWebChoices.newTab;
+      if (isSpokenWebChoice) {
+        if (!spokenPlan || !spokenBrowserTool) return { failure: 'invalid_answer' };
+        const startAnswer = answer(answers, 'spoken_domain_start', 'choice');
+        const endAnswer = answer(answers, 'spoken_domain_end', 'choice');
+        const sepAnswer = answer(answers, 'spoken_domain_separator', 'choice');
+        const startChoice = startAnswer?.choice;
+        const endChoice = endAnswer?.choice;
+        const sepChoice = sepAnswer?.choice;
+        const startConf = startAnswer?.confidence;
+        const endConf = endAnswer?.confidence;
+        const sepConf = sepAnswer?.confidence;
+        if (typeof startChoice !== 'string' || !Object.hasOwn(spokenStartChoices, startChoice) ||
+            typeof endChoice !== 'string' || !Object.hasOwn(spokenEndChoices, endChoice) ||
+            typeof sepChoice !== 'string' || !Object.hasOwn(spokenSeparatorChoices, sepChoice) ||
+            !validProbability(startConf) || !validProbability(endConf) || !validProbability(sepConf)) {
+          return { failure: 'invalid_answer' };
+        }
+        confidence = Math.min(confidence, startConf, endConf, sepConf);
+        if (startChoice === 'none' || endChoice === 'none' || sepChoice === 'none' ||
+            startConf < jevChoiceConfidenceThreshold || endConf < jevChoiceConfidenceThreshold ||
+            sepConf < jevChoiceConfidenceThreshold) {
+          terminalCommand = 'ambiguous';
+        } else {
+          const startIndex = Number(startChoice.slice(4));
+          const endIndex = Number(endChoice.slice(4));
+          const separatorValue = spokenSeparatorById.get(sepChoice);
+          const resolved = separatorValue
+            ? resolveSpokenWebDestination(spokenPlan, { startIndex, endIndex, separator: separatorValue })
+            : null;
+          if (!resolved) {
+            terminalCommand = 'unsupported';
+          } else {
+            target = createWebDestinationTarget(
+              spokenBrowserTool,
+              resolved,
+              choice === spokenWebChoices.newTab,
+              choice,
+              context?.windows?.sharedTab === true,
+            );
+          }
+        }
+      } else if (choice !== 'main_agent' && terminalCommand === undefined) {
+        target = targets.find((item) => item.choice === choice) ?? null;
+      }
       return {
         addressed: addressed >= reflexAddressedThreshold,
         intent,
-        confidence: Math.min(intentAnswer.confidence, routeConfidence),
+        confidence,
         needsConfirmation: confirmation >= reflexConfirmationThreshold,
         ...(completeCommandScore === undefined ? {} : { completeCommand: completeCommandScore >= reflexCompleteCommandThreshold }),
         ...(validProbability(wholeRequest) ? {
@@ -1226,33 +1327,38 @@ export function workspaceCommandTerminal(
  * current/shared-tab and new-tab variants are exposed as distinct typed choices so Decision decides semantically
  * without any phrase regexes.
  */
+function createWebDestinationTarget(
+  tool: RegisteredTool,
+  destination: WebDestination,
+  newTab: boolean,
+  choice = newTab ? `open_web_${destination.id}_new_tab` : `open_web_${destination.id}`,
+  sharedTab = false,
+): ReflexTarget {
+  const scope = newTab
+    ? `open ${destination.name} (${destination.url}) in a new tab of the Jarvis internal browser`
+    : `open ${destination.name} (${destination.url}) in the Jarvis internal browser${sharedTab ? ', in the tab Dan shared with this turn' : ''}`;
+  const replyName = newTab ? `${destination.name} in a new tab` : destination.name;
+  return {
+    choice,
+    tool,
+    windowsCommand: true,
+    arguments: newTab
+      ? { goal: `Open ${destination.url}`, url: destination.url, newTab: true }
+      : { goal: `Open ${destination.url}`, url: destination.url },
+    description: `${scope}, and nothing more`,
+    turnScope: scope,
+    turnReply: (outcome, result) => webOpenTerminal(replyName, outcome, result).reply,
+    turnStatus: (outcome, result) => webOpenTerminal(replyName, outcome, result).status,
+  };
+}
+
 function createWebDestinationTargets(tool: RegisteredTool, windows: WindowsReflexOptions): ReflexTarget[] {
   const destinations = windows.webDestinations;
   if (!destinations || destinations.length === 0) return [];
   const targets: ReflexTarget[] = [];
   for (const destination of destinations) {
-    const currentScope = `open ${destination.name} (${destination.url}) in the Jarvis internal browser${windows.sharedTab ? ', in the tab Dan shared with this turn' : ''}`;
-    targets.push({
-      choice: `open_web_${destination.id}`,
-      tool,
-      windowsCommand: true,
-      arguments: { goal: `Open ${destination.url}`, url: destination.url },
-      description: `${currentScope}, and nothing more`,
-      turnScope: currentScope,
-      turnReply: (outcome, result) => webOpenTerminal(destination.name, outcome, result).reply,
-      turnStatus: (outcome, result) => webOpenTerminal(destination.name, outcome, result).status,
-    });
-    const newTabScope = `open ${destination.name} (${destination.url}) in a new tab of the Jarvis internal browser`;
-    targets.push({
-      choice: `open_web_${destination.id}_new_tab`,
-      tool,
-      windowsCommand: true,
-      arguments: { goal: `Open ${destination.url}`, url: destination.url, newTab: true },
-      description: `${newTabScope}, and nothing more`,
-      turnScope: newTabScope,
-      turnReply: (outcome, result) => webOpenTerminal(`${destination.name} in a new tab`, outcome, result).reply,
-      turnStatus: (outcome, result) => webOpenTerminal(`${destination.name} in a new tab`, outcome, result).status,
-    });
+    targets.push(createWebDestinationTarget(tool, destination, false, undefined, windows.sharedTab === true));
+    targets.push(createWebDestinationTarget(tool, destination, true));
   }
   return targets;
 }

@@ -1,9 +1,10 @@
 /**
  * Websites Dan can name without writing their address (#2553). Each row is a canonical destination verified by hand:
  * the fast path opens only a listed canonical `url`, an explicit `http(s)://` / `www.` address, a bare domain, or a
- * dot-separated spoken domain literally composed from the owner's turn text and validated structurally — never a
- * model-, page- or guess-supplied URL. To support another site, add one row after checking its public landing
- * page; Decision handles all languages and phrasings without hardcoded utterance patterns.
+ * spoken domain reconstructed from exact owner-text token span and separator choices selected inside the single
+ * Decision pass and validated structurally — never a model-invented, page-supplied, or dictionary-guessed URL.
+ * To support another site, add one row after checking its public landing page; Decision handles all languages and
+ * phrasings without hardcoded utterance or separator words.
  */
 export interface TrustedWebDestination {
   readonly id: string;
@@ -19,7 +20,7 @@ export const trustedWebDestinations: readonly TrustedWebDestination[] = [
 ];
 
 export interface WebDestination {
-  /** Stable identifier for the Decision choice (e.g. 'youtube', 'orca', 'url', 'url_2'). */
+  /** Stable identifier for the Decision choice (e.g. 'youtube', 'orca', 'url', 'url_2', 'spoken'). */
   readonly id: string;
   /** What Dan calls it, for the reply: the site name, or the host of an address he wrote or spoke. */
   readonly name: string;
@@ -28,17 +29,48 @@ export interface WebDestination {
   readonly newTab?: true;
 }
 
+export interface SpokenDomainSeparatorChoice {
+  readonly id: string;
+  readonly value: string;
+  readonly display: string;
+}
+
+export interface SpokenDomainTokenPlan {
+  /** Exact structural tokens sliced from the owner's turn text (`3 <= length <= maxSpokenDomainTokens`). */
+  readonly tokens: readonly string[];
+  /** Deduplicated candidate separator tokens appearing at interior positions `1 .. tokens.length - 2`. */
+  readonly separators: readonly SpokenDomainSeparatorChoice[];
+}
+
+export interface SpokenDomainSelection {
+  readonly startIndex: number;
+  readonly endIndex: number;
+  readonly separator: string;
+}
+
 const maxExplicitUrlLength = 2_000;
 const maxExplicitUrls = 4;
-const maxSpelledLabelLength = 12;
-const maxSpokenDomainLabels = 4;
+export const maxSpokenDomainTokens = 32;
+export const maxSpelledLabelLength = 12;
+export const maxSpokenDomainLabels = 4;
+
 /** Pure structural URL token scanner (explicit scheme or leading `www.`): zero language or verb matching. */
-const explicitUrlTokenPattern = /(?:^|[\s([{"'“‘<])((?:https?:\/\/|www\.)[^\s<>"'”’`]+)/giu;
-/** Pure structural bare domain token scanner (`label.tld` + optional `/path`): rejects emails, paths, and numbers. */
+const explicitUrlTokenPattern = /(?:^|[\s([{"'“‘«<])((?:https?:\/\/|www\.)[^\s<>"'”’»`]+)/giu;
+/**
+ * Pure structural bare domain token scanner (`label.tld` + optional `:port` + optional `/path?query#fragment`).
+ * Requires a real token boundary after the domain so malformed continuations like `example.com.123`,
+ * `example.com.a`, `example.com..`, or `example.com:abc` are rejected rather than silently clipped.
+ */
 const bareDomainTokenPattern =
-  /(?:^|[\s([{"'“‘<])((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:[\p{L}]{2,24}|xn--[a-z0-9]{2,59})(?::\d{1,5})?(?:\/[^\s<>"'”’`]*)?)(?=$|[\s.,;:!?)\]}"'”’>])/giu;
+  /(?:^|[\s([{"'“‘«<])((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:[\p{L}]{2,24}|xn--[a-z0-9]{2,59})(?::\d{1,5})?(?:\/[^\s<>"'”’»`]*)?)(?=$|[\s,;!?)\]}"'”’»>]|(?:[.:](?=$|[\s)\]}"'”’»>])))/giu;
+/** Splits non-space-delimited scripts (CJK/Kana/Hangul/Thai) from adjacent DNS runs without splitting accented words. */
+const nonSpaceDelimitedScriptPattern =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
+const scriptBoundarySplitPattern =
+  /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]+)/gu;
 const ipv4HostPattern = /^\d{1,3}(?:\.\d{1,3}){3}$/u;
 const validDnsLabelPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const validUnicodeDnsLabelPattern = /^[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?$/u;
 const validTldPattern = /^(?:[a-z]{2,24}|xn--[a-z0-9]{2,59})$/u;
 const reservedNonPublicTlds = new Set([
   'arpa', 'home', 'internal', 'invalid', 'lan', 'local', 'localdomain', 'localhost', 'test',
@@ -71,8 +103,17 @@ function isValidPublicWebHostname(hostname: string, allowFileExtensions: boolean
   return true;
 }
 
+function stripTrailingSentencePunctuation(rawToken: string): string {
+  // Strip outer closing/clause punctuation, and at most one trailing sentence period (never collapsing `..`).
+  let cleaned = rawToken.replace(/[,;:!?)\]}"'”’»>]+$/u, '');
+  if (cleaned.endsWith('.') && !cleaned.endsWith('..')) {
+    cleaned = cleaned.slice(0, -1).replace(/[,;:!?)\]}"'”’»>]+$/u, '');
+  }
+  return cleaned;
+}
+
 function parseValidatedWebUrl(rawToken: string, explicit: boolean): string | undefined {
-  const cleaned = rawToken.replace(/[.,;:!?)\]}"'”’>]+$/u, '');
+  const cleaned = stripTrailingSentencePunctuation(rawToken);
   if (!cleaned || cleaned.length > maxExplicitUrlLength || hasControlCharacter(cleaned)) return undefined;
   if (!explicit && (cleaned.includes('@') || cleaned.includes('://'))) return undefined;
   const candidate = /^https?:\/\//iu.test(cleaned) ? cleaned : `https://${cleaned}`;
@@ -87,103 +128,162 @@ function parseValidatedWebUrl(rawToken: string, explicit: boolean): string | und
   }
 }
 
-function stripTokenWrapper(token: string): string {
-  return token.replace(/^[([{"'“‘<]+/u, '').replace(/[,;:!?)\]}"'”’>]+$/u, '');
+function stripTokenWrapper(token: string, allowSingleTrailingPeriod: boolean): string {
+  let cleaned = token.replace(/^[([{"'“‘«<]+/u, '').replace(/[,;:!?)\]}"'”’»>]+$/u, '');
+  if (allowSingleTrailingPeriod && cleaned.endsWith('.') && !cleaned.endsWith('..')) {
+    cleaned = cleaned.slice(0, -1).replace(/[,;:!?)\]}"'”’»>]+$/u, '');
+  }
+  return cleaned;
 }
 
-function isDotSeparatorToken(token: string): boolean {
-  const cleaned = stripTokenWrapper(token).replace(/\.+$/u, '').toLowerCase();
-  return cleaned === 'dot' || cleaned === 'punktum';
+function normalizeSeparatorToken(token: string): string {
+  const cleaned = stripTokenWrapper(token, false);
+  if (cleaned === '.') return '.';
+  return cleaned.replace(/\.+$/u, '').toLowerCase();
 }
 
-function singleSpelledChar(token: string, alphaOnly: boolean): string | undefined {
-  const cleaned = stripTokenWrapper(token);
-  const match = alphaOnly ? /^([a-z])\.?$/iu.exec(cleaned) : /^([a-z0-9])\.?$/iu.exec(cleaned);
+function singleSpelledChar(token: string): string | undefined {
+  const cleaned = stripTokenWrapper(token, true);
+  const match = /^([a-z0-9])$/iu.exec(cleaned);
   return match?.[1]?.toLowerCase();
 }
 
-function dnsWordLabel(token: string): string | undefined {
-  const cleaned = stripTokenWrapper(token).replace(/\.+$/u, '').toLowerCase();
-  if (!cleaned || cleaned.includes('.') || cleaned.includes('@') || cleaned.includes('/')) return undefined;
-  return validDnsLabelPattern.test(cleaned) ? cleaned : undefined;
-}
-
-/**
- * Pure structural extraction of dot-separated spoken domains (for example "D R dot D K" -> `dr.dk`,
- * "example dot org" -> `example.org`, "B B C dot co dot U K" -> `bbc.co.uk`) composed strictly from adjacent
- * tokens in the owner's actual text. Performs zero verb/phrase matching and validates the resulting hostname.
- */
-function extractSpokenWebDomains(text: string): readonly string[] {
-  const tokens = text.split(/\s+/u).filter(Boolean);
-  if (tokens.length < 3) return [];
-  const results: string[] = [];
-  let index = 1;
-  while (index < tokens.length - 1 && results.length < maxExplicitUrls) {
-    if (!isDotSeparatorToken(tokens[index]!)) {
-      index += 1;
+function tokenizeSpokenDomainText(text: string): readonly string[] {
+  const tokens: string[] = [];
+  for (const chunk of text.trim().split(/\s+/u)) {
+    if (!chunk) continue;
+    // Keep explicit URLs and space-delimited scripts (including accented Latin/Cyrillic/etc.) intact while
+    // separating non-space-delimited scripts (CJK/Kana/Hangul/Thai) from adjacent DNS runs.
+    if (/^(?:https?:\/\/|www\.)/iu.test(chunk) || !nonSpaceDelimitedScriptPattern.test(chunk)) {
+      tokens.push(chunk);
       continue;
     }
-    // Read left label immediately before the first dot separator: either a contiguous run of single spelled
-    // ASCII characters (e.g. "D R") or a single DNS-label token (e.g. "example").
-    let leftLabel: string | undefined;
-    const prevSingle = singleSpelledChar(tokens[index - 1]!, false);
-    if (prevSingle !== undefined) {
-      const chars: string[] = [];
-      let cursor = index - 1;
-      while (cursor >= 0 && chars.length < maxSpelledLabelLength) {
-        const ch = singleSpelledChar(tokens[cursor]!, false);
-        if (ch === undefined) break;
-        chars.unshift(ch);
-        cursor -= 1;
-      }
-      leftLabel = chars.join('');
+    const parts = chunk.split(scriptBoundarySplitPattern).filter(Boolean);
+    if (parts.length <= 1) {
+      tokens.push(chunk);
     } else {
-      leftLabel = dnsWordLabel(tokens[index - 1]!);
+      for (const part of parts) tokens.push(part);
     }
-    if (!leftLabel || !validDnsLabelPattern.test(leftLabel)) {
-      index += 1;
-      continue;
-    }
-    const labels: string[] = [leftLabel];
-    let cursor = index;
-    while (cursor < tokens.length - 1 && isDotSeparatorToken(tokens[cursor]!) && labels.length < maxSpokenDomainLabels) {
-      const nextIndex = cursor + 1;
-      const nextToken = tokens[nextIndex]!;
-      const nextSingle = singleSpelledChar(nextToken, false);
-      let label: string | undefined;
-      if (nextSingle !== undefined) {
-        const chars: string[] = [];
-        let end = nextIndex;
-        while (end < tokens.length && chars.length < maxSpelledLabelLength && !isDotSeparatorToken(tokens[end]!)) {
-          const ch = singleSpelledChar(tokens[end]!, false);
-          if (ch === undefined) break;
-          chars.push(ch);
-          end += 1;
-        }
-        label = chars.join('');
-        cursor = end;
-      } else {
-        label = dnsWordLabel(nextToken);
-        cursor = nextIndex + 1;
-      }
-      if (!label || !validDnsLabelPattern.test(label)) break;
-      labels.push(label);
-    }
-    if (labels.length >= 2) {
-      const candidate = labels.join('.');
-      const href = parseValidatedWebUrl(candidate, false);
-      if (href) results.push(href);
-    }
-    index = Math.max(index + 1, cursor);
   }
-  return results;
+  return tokens;
 }
 
 /**
- * Extracts verified web URLs and domains literally present in `text` using pure structural URL/domain rules
- * (explicit `http(s)://` or `www.` URLs, bare domains such as `dr.dk`, and dot-separated spoken domains such as
- * `D R dot D K`). Performs zero language or verb matching and rejects credentials, control characters, private/IP
- * hosts, emails, non-web file extensions, and malformed hosts.
+ * Builds bounded, language-independent token and separator choices directly from the owner's text for the single
+ * Decision pass. Performs zero spoken-word or language matching and never silently clips messages exceeding
+ * `maxSpokenDomainTokens`.
+ */
+export function buildSpokenDomainTokenPlan(text: string | undefined): SpokenDomainTokenPlan | null {
+  if (!text || text.length > 20_000) return null;
+  const tokens = tokenizeSpokenDomainText(text);
+  if (tokens.length < 3 || tokens.length > maxSpokenDomainTokens) return null;
+  const seen = new Set<string>();
+  const separators: SpokenDomainSeparatorChoice[] = [];
+  for (let index = 1; index < tokens.length - 1; index += 1) {
+    const raw = tokens[index]!;
+    const value = normalizeSeparatorToken(raw);
+    if (!value || hasControlCharacter(value) || seen.has(value)) continue;
+    seen.add(value);
+    const display = stripTokenWrapper(raw, false) || value;
+    separators.push({ id: `sep_${separators.length}`, value, display });
+  }
+  if (separators.length === 0) return null;
+  return { tokens, separators };
+}
+
+/**
+ * Reconstructs and structurally validates a spoken domain strictly from the owner's exact token span and separator
+ * chosen inside the single Decision pass. Rejects (never silently clips) when exceeding `maxSpokenDomainLabels`,
+ * `maxSpelledLabelLength`, or on malformed continuations, adjacent clipped separator chains, or invalid/non-public DNS.
+ */
+export function resolveSpokenWebDestination(
+  plan: SpokenDomainTokenPlan,
+  selection: SpokenDomainSelection,
+): WebDestination | null {
+  const { startIndex, endIndex, separator } = selection;
+  const normalizedSep = normalizeSeparatorToken(separator);
+  if (!normalizedSep) return null;
+  if (!Number.isInteger(startIndex) || !Number.isInteger(endIndex)) return null;
+  if (startIndex < 0 || endIndex >= plan.tokens.length || endIndex - startIndex < 2) return null;
+
+  // Reject clipped prefixes/suffixes or dangling separators continuing immediately outside the selected span.
+  if (startIndex > 0 && normalizeSeparatorToken(plan.tokens[startIndex - 1]!) === normalizedSep) return null;
+  if (endIndex + 1 < plan.tokens.length && normalizeSeparatorToken(plan.tokens[endIndex + 1]!) === normalizedSep) {
+    return null;
+  }
+
+  const slice = plan.tokens.slice(startIndex, endIndex + 1);
+  const segments: string[][] = [[]];
+  let separatorMatches = 0;
+  for (const token of slice) {
+    if (normalizeSeparatorToken(token) === normalizedSep) {
+      separatorMatches += 1;
+      segments.push([]);
+    } else {
+      segments.at(-1)!.push(token);
+    }
+  }
+  if (separatorMatches === 0 || segments.length < 2) return null;
+
+  const labels: string[] = [];
+  for (let segIndex = 0; segIndex < segments.length; segIndex += 1) {
+    const segment = segments[segIndex]!;
+    if (segment.length === 0) return null;
+
+    if (segment.length === 1) {
+      const isLastSegment = segIndex === segments.length - 1;
+      const raw = segment[0]!;
+      if (raw.includes('@') || raw.includes('/') || raw.includes(':') || raw.includes('..')) return null;
+      const cleaned = stripTokenWrapper(raw, isLastSegment);
+      if (!cleaned || cleaned.startsWith('.') || cleaned.endsWith('.')) return null;
+      const literalParts = cleaned.split('.');
+      for (const part of literalParts) {
+        if (!part || !validUnicodeDnsLabelPattern.test(part)) return null;
+        labels.push(part.toLowerCase());
+      }
+      continue;
+    }
+
+    // Multi-token segment is valid ONLY as a contiguous spelled-character run within `maxSpelledLabelLength`.
+    if (segment.length > maxSpelledLabelLength) return null;
+    const chars: string[] = [];
+    for (const token of segment) {
+      const ch = singleSpelledChar(token);
+      if (ch === undefined) return null;
+      chars.push(ch);
+    }
+    // Reject if a max-length spelled run continues immediately outside the span (clipped letter run).
+    if (chars.length === maxSpelledLabelLength) {
+      if (segIndex === 0 && startIndex > 0 && singleSpelledChar(plan.tokens[startIndex - 1]!) !== undefined) {
+        return null;
+      }
+      if (segIndex === segments.length - 1 && endIndex + 1 < plan.tokens.length &&
+          singleSpelledChar(plan.tokens[endIndex + 1]!) !== undefined) {
+        return null;
+      }
+    }
+    labels.push(chars.join(''));
+  }
+
+  if (labels.length < 2 || labels.length > maxSpokenDomainLabels) return null;
+  const href = parseValidatedWebUrl(labels.join('.'), false);
+  if (!href) return null;
+
+  const parsed = new URL(href);
+  const host = parsed.hostname.toLowerCase();
+  const known = trustedWebDestinations.find(({ hosts }) => hosts.includes(host));
+  return {
+    id: 'spoken',
+    name: known?.name ?? host.replace(/^www\./u, ''),
+    url: known?.url ?? href,
+  };
+}
+
+/**
+ * Extracts verified literal web URLs and bare domains literally present in `text` using pure structural URL/DNS
+ * rules (explicit `http(s)://` or `www.` URLs with full path/query/fragment, and bare domains such as `dr.dk`).
+ * Performs zero language, verb, or spoken-separator dictionary matching and rejects credentials, control characters,
+ * private/IP hosts, emails, non-web file extensions, and malformed continuations.
  */
 export function extractExplicitWebUrls(text: string | undefined): readonly WebDestination[] {
   if (!text || text.length > 20_000) return [];
@@ -217,18 +317,14 @@ export function extractExplicitWebUrls(text: string | undefined): readonly WebDe
     if (results.length >= maxExplicitUrls) break;
     pushHref(parseValidatedWebUrl(match[1]!, false));
   }
-  for (const href of extractSpokenWebDomains(text)) {
-    if (results.length >= maxExplicitUrls) break;
-    pushHref(href);
-  }
   return results;
 }
 
 /**
- * All verified web destinations offered to Decision on an eligible Windows turn: every canonical trusted site plus
- * any structurally valid URL, bare domain, or spoken dot-separated domain composed from `text`. No language matching
- * is performed here; Decision chooses whether the turn asks to open one (current tab or new tab), refuse an
- * ambiguous/unsupported request, or leave non-commands to PI.
+ * All verified static/literal web destinations offered to Decision on an eligible Windows turn: every canonical
+ * trusted site plus any structurally valid explicit URL or bare domain in `text`. Spoken domains are resolved
+ * inside the single Decision pass via `buildSpokenDomainTokenPlan` and `resolveSpokenWebDestination` with zero
+ * hardcoded separator words.
  */
 export function listWindowsWebDestinations(text: string | undefined): readonly WebDestination[] {
   const canonical: WebDestination[] = trustedWebDestinations.map(({ id, name, url }) => ({ id, name, url }));
