@@ -39,12 +39,12 @@ struct VoiceContentSlot: View {
                     language: language,
                     isExpanded: isExpanded,
                     allowsPreviousResult: allowsPreviousResult,
-                    onPagerHeightChange: { measuredPagerHeight = max(VoiceDesign.pagerHeight, $0) },
                     toggleExpanded: { setExpanded(!isExpanded) }
                 )
                 // A compact visual (such as an hourly chart or short text) fits tightly without a dead gap below it.
                 .frame(height: isExpanded ? maximumHeight : min(maximumHeight, neededHeight ?? maximumHeight))
                 .onPreferenceChange(VoiceSummarySizing.self) { summarySizings = $0 }
+                .onPreferenceChange(VoicePagerHeight.self) { measuredPagerHeight = max(VoiceDesign.pagerHeight, $0) }
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -54,6 +54,7 @@ struct VoiceContentSlot: View {
             isPresent = visible
             if !visible {
                 summarySizings = [:]
+                measuredPagerHeight = VoiceDesign.pagerHeight
                 setExpanded(false)
             }
 #if DEBUG && targetEnvironment(simulator)
@@ -78,6 +79,13 @@ private struct VoiceSummarySizing: PreferenceKey {
     }
 }
 
+private struct VoicePagerHeight: PreferenceKey {
+    static var defaultValue: CGFloat { VoiceDesign.pagerHeight }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct VoiceWindowBand: PreferenceKey {
     static let coordinateSpace = "sidebarReveal"
     static var defaultValue: ClosedRange<CGFloat>? { nil }
@@ -91,7 +99,6 @@ private struct VoiceVisualCarousel: View {
     let language: JarvisAppLanguage
     let isExpanded: Bool
     let allowsPreviousResult: Bool
-    let onPagerHeightChange: (CGFloat) -> Void
     let toggleExpanded: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -127,7 +134,13 @@ private struct VoiceVisualCarousel: View {
                 closeTitle: text(.voicePanelClose),
                 onClose: { runtime.closeSelectedVoiceVisual() }
             )
-            .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { onPagerHeightChange($0) }
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: VoicePagerHeight.self, value: ceil(proxy.size.height))
+                }
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityAdjustableAction { direction in
@@ -264,7 +277,8 @@ private struct VoiceWindowPan: UIGestureRecognizerRepresentable {
         case .ended where !coordinator.horizontal:
             let direction = VoiceVerticalSwipe(translation: CGSize(width: delta.x, height: delta.y),
                                                minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance)
-            if (!isExpanded && direction == .up) || (isExpanded && coordinator.startedAtTop && direction == .down) {
+            if (!isExpanded && coordinator.startedAtBottom && direction == .up)
+                || (isExpanded && coordinator.startedAtTop && direction == .down) {
                 coordinator.whenWindowOwnsDrag { resize() }
             }
         case .cancelled, .failed:
@@ -278,6 +292,7 @@ private struct VoiceWindowPan: UIGestureRecognizerRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var horizontal = false
         var startedAtTop = true
+        var startedAtBottom = true
         private var touchSequence = 0
         private var windowOwnsDrag: Bool? = true
         private var pendingAction: (() -> Void)?
@@ -297,11 +312,21 @@ private struct VoiceWindowPan: UIGestureRecognizerRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             reset()
             startedAtTop = true
+            startedAtBottom = true
             var view = touch.view
             while let child = view, child !== gestureRecognizer.view {
                 if child is UIControl { return false }
                 if let scroll = child as? UIScrollView {
                     if scroll.contentOffset.y > -scroll.adjustedContentInset.top + 1 { startedAtTop = false }
+                    if scroll.isScrollEnabled {
+                        let visibleHeight = scroll.bounds.height
+                            - scroll.adjustedContentInset.top - scroll.adjustedContentInset.bottom
+                        let maxOffsetY = scroll.contentSize.height
+                            + scroll.adjustedContentInset.bottom - scroll.bounds.height
+                        if scroll.contentSize.height > visibleHeight + 1, scroll.contentOffset.y < maxOffsetY - 1 {
+                            startedAtBottom = false
+                        }
+                    }
                     if scroll.isScrollEnabled && scroll.contentSize.width >
                         scroll.bounds.width - scroll.adjustedContentInset.left - scroll.adjustedContentInset.right + 1 {
                         return false

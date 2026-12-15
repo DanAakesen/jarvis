@@ -391,6 +391,7 @@ struct JarvisConnectionsSheet: View {
         .jarvisPadding(.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("connections.sheet")
     }
 }

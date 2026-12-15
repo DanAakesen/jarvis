@@ -654,10 +654,10 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "--screenshot-screen=chat",
         ])
 
-        let dock = app.descendants(matching: .any)["chat.dock"]
+        let dock = app.otherElements["chat.dock"].firstMatch
         let transcript = app.scrollViews["chat.transcript"]
         let finalReply = reply(id: "40")
-        let finalTimestamp = app.descendants(matching: .any)["chat.timestamp.40"]
+        let finalTimestamp = app.staticTexts["chat.timestamp.40"].firstMatch
 
         XCTAssertTrue(dock.waitForExistence(timeout: 10), "Chat dock did not appear")
         XCTAssertTrue(transcript.waitForExistence(timeout: 10), "Chat transcript did not appear")
@@ -729,7 +729,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
         // 4. Next arriving assistant reply is followed automatically without tapping jump.
         postDarwinNotification("com.jarvis.uitests.append-chat-reply")
         let followUpReply = reply(id: "41")
-        let followUpTimestamp = app.descendants(matching: .any)["chat.timestamp.41"]
+        let followUpTimestamp = app.staticTexts["chat.timestamp.41"].firstMatch
         XCTAssertTrue(
             waitForReply(followUpReply, containing: "Synthetic follow-up after manual return.", timeout: 10),
             "Chat did not resume following new content after manual scroll back to bottom"
@@ -894,13 +894,20 @@ final class JarvisChatRegressionUITests: XCTestCase {
     }
 
     private func assertClearsDock(_ element: XCUIElement, dock: XCUIElement, context: String) {
+        var lastElementFrame: CGRect = .zero
+        var lastDockFrame: CGRect = .zero
         let settled = waitUntil(timeout: 4) {
-            element.exists && dock.exists && !element.frame.isEmpty && !dock.frame.isEmpty
-                && element.frame.maxY <= dock.frame.minY + 1.5
+            guard element.exists, dock.exists else { return false }
+            let elementFrame = element.frame
+            let dockFrame = dock.frame
+            lastElementFrame = elementFrame
+            lastDockFrame = dockFrame
+            return !elementFrame.isEmpty && !dockFrame.isEmpty
+                && elementFrame.maxY <= dockFrame.minY + 1.5
         }
         XCTAssertTrue(
             settled,
-            "[\(context)] element bottom (\(element.frame.maxY)) clipped under chat.dock top (\(dock.frame.minY))"
+            "[\(context)] element bottom (\(lastElementFrame.maxY)) clipped under chat.dock top (\(lastDockFrame.minY))"
         )
     }
 

@@ -934,7 +934,7 @@ struct ContentView: View {
         } else if fixtureMode,
                   let screen = arguments.first(where: { $0.hasPrefix("--screenshot-screen=") })?
                     .split(separator: "=", maxSplits: 1).last,
-                  let destination = ["voice": JarvisDestination.voice, "notes": .notes,
+                  let destination = ["chat": JarvisDestination.chat, "voice": .voice, "notes": .notes,
                                      "health": .health, "settings": .settings, "calendar": .calendar,
                                      "factory": .softwareFactory, "usage": .usage, "status": .status,
                                      "proactive": .proactive][String(screen)] {

@@ -1810,16 +1810,17 @@ final class JarvisNavigationUITests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) -> Bool {
-        let row = element(identifier)
+        let row = app.buttons[identifier].firstMatch
         _ = row.waitForExistence(timeout: 5)
 
-        let scrollFrame = scroll.frame.height > 0 ? scroll.frame : bounds
+        let rawScrollFrame = scroll.frame
+        let scrollFrame = rawScrollFrame.height > 0 ? rawScrollFrame : bounds
         let topLimit = max(scrollFrame.minY + 12, bounds.minY + 104)
-        let tabBar = element("notes.tab.notes")
+        let tabBar = app.buttons["notes.tab.notes"].firstMatch
         let barTop = tabBar.exists ? tabBar.frame.minY - 10 : bounds.maxY - 140
-        let plus = element("notes.plus")
+        let plus = app.buttons["notes.plus"].firstMatch
         let plusFrame = plus.exists ? plus.frame : .zero
-        let back = element("notes.folder.up")
+        let back = app.buttons["notes.folder.up"].firstMatch
         let backFrame = back.exists ? back.frame : .zero
 
         func unobstructedTapPoint(for frame: CGRect) -> CGPoint? {
@@ -1845,12 +1846,13 @@ final class JarvisNavigationUITests: XCTestCase {
 
         let safeBottom = max(topLimit + 80, barTop - 48)
         for _ in 0..<8 {
-            if row.exists, row.isHittable, let tapPoint = unobstructedTapPoint(for: row.frame) {
+            let exists = row.exists
+            let currentFrame = exists ? row.frame : .zero
+            if exists, let tapPoint = unobstructedTapPoint(for: currentFrame), row.isHittable {
                 point(tapPoint.x, tapPoint.y).tap()
                 return true
             }
-            let currentFrame = row.exists ? row.frame : .zero
-            let scrollDownToRevealLowerRow = !row.exists || currentFrame.isEmpty || currentFrame.minY >= topLimit
+            let scrollDownToRevealLowerRow = !exists || currentFrame.isEmpty || currentFrame.minY >= topLimit
             if scrollDownToRevealLowerRow {
                 let startY = max(topLimit + 60, safeBottom - 40)
                 dragVertically(
@@ -1869,11 +1871,15 @@ final class JarvisNavigationUITests: XCTestCase {
                 )
             }
             _ = waitUntil(timeout: 0.4) {
-                row.exists && row.isHittable && unobstructedTapPoint(for: row.frame) != nil
+                guard row.exists else { return false }
+                let frame = row.frame
+                return unobstructedTapPoint(for: frame) != nil && row.isHittable
             }
         }
 
-        if row.exists, row.isHittable, let tapPoint = unobstructedTapPoint(for: row.frame) {
+        let finalExists = row.exists
+        let finalFrame = finalExists ? row.frame : .zero
+        if finalExists, let tapPoint = unobstructedTapPoint(for: finalFrame), row.isHittable {
             point(tapPoint.x, tapPoint.y).tap()
             return true
         }
@@ -1881,7 +1887,7 @@ final class JarvisNavigationUITests: XCTestCase {
         attachTree("notes-row-unreachable-\(identifier)")
         XCTFail(
             "Notes row '\(identifier)' was not visibly unobstructed and hittable "
-                + "(exists=\(row.exists), hittable=\(row.isHittable), frame=\(row.frame), "
+                + "(exists=\(finalExists), hittable=\(finalExists && row.isHittable), frame=\(finalFrame), "
                 + "topLimit=\(topLimit), barTop=\(barTop), plus=\(plusFrame), back=\(backFrame)). "
                 + notesListDiagnostics(scroll: scroll),
             file: file,
