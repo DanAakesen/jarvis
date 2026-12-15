@@ -44,13 +44,42 @@ public enum ChatWarmOpenKind: Equatable, Sendable {
     case proactive(revision: Int)
 }
 
+/// Distinguishes why a warm notification open attempt ended so only genuine suspension/cancellation
+/// restores pending work for the next active resume, while missing-client/failure or supersession
+/// (such as manual user Retry or session invalidation) never spins or overrides newer work.
+public enum ChatWarmOpenOutcome: Equatable, Sendable {
+    case completed
+    case interrupted
+    case unavailableOrFailed
+    case supersededOrInvalidated
+}
+
+/// Identifies one exact claimed warm-open attempt across both reply and proactive kinds.
+public struct ChatWarmOpenRequest: Equatable, Sendable {
+    public let kind: ChatWarmOpenKind
+    public let sequence: UInt64
+    public let claimID: UInt64
+
+    public init(kind: ChatWarmOpenKind, sequence: UInt64, claimID: UInt64) {
+        self.kind = kind
+        self.sequence = sequence
+        self.claimID = claimID
+    }
+}
+
 /// Coordinates warm reply and proactive notification opens across suspended/locked transitions and active resume.
 /// Revisions arriving while suspended are retained without being consumed; once active and unlocked, the latest
-/// revision wins, runs serialized after resume without competing loads, and acknowledges a completed reply target once.
+/// revision across both kinds wins (including when reply and proactive share equal numeric revisions), stale
+/// cross-kind restoration and acknowledgement are rejected in both directions, and a completed reply target is
+/// acknowledged strictly once.
 public struct ChatWarmOpenCoordinator: Equatable, Sendable {
     public private(set) var replyTracker: ChatReplyOpenTracker
     public private(set) var handledProactiveRevision: Int
     public private(set) var pendingOpen: ChatWarmOpenKind?
+    public private(set) var latestSequence: UInt64 = 0
+    private var nextSequence: UInt64 = 0
+    private var pendingSequence: UInt64?
+    private var activeClaimID: UInt64 = 0
     private var lastObservedReplyRevision: Int
     private var lastObservedProactiveRevision: Int
 
@@ -66,7 +95,10 @@ public struct ChatWarmOpenCoordinator: Equatable, Sendable {
         guard revision != lastObservedReplyRevision else { return false }
         lastObservedReplyRevision = revision
         guard hasTarget else { return false }
+        nextSequence &+= 1
+        latestSequence = nextSequence
         pendingOpen = .reply(revision: revision)
+        pendingSequence = latestSequence
         return true
     }
 
@@ -74,61 +106,112 @@ public struct ChatWarmOpenCoordinator: Equatable, Sendable {
     public mutating func noteProactiveRevision(_ revision: Int) -> Bool {
         guard revision != lastObservedProactiveRevision else { return false }
         lastObservedProactiveRevision = revision
+        nextSequence &+= 1
+        latestSequence = nextSequence
         pendingOpen = .proactive(revision: revision)
+        pendingSequence = latestSequence
         return true
     }
 
-    public mutating func claimPendingOpen(
+    public mutating func claimPendingRequest(
         isActiveSession: Bool,
         hasReplyTarget: Bool
-    ) -> ChatWarmOpenKind? {
-        guard isActiveSession, let pending = pendingOpen else { return nil }
+    ) -> ChatWarmOpenRequest? {
+        guard isActiveSession, let pending = pendingOpen, let sequence = pendingSequence else { return nil }
         switch pending {
         case .reply(let revision):
             guard hasReplyTarget else {
                 pendingOpen = nil
+                pendingSequence = nil
                 return nil
             }
             guard replyTracker.beginWarmOpen(revision: revision, hasTarget: true) else {
                 pendingOpen = nil
+                pendingSequence = nil
                 return nil
             }
             pendingOpen = nil
-            return .reply(revision: revision)
+            pendingSequence = nil
+            activeClaimID &+= 1
+            return ChatWarmOpenRequest(kind: .reply(revision: revision), sequence: sequence, claimID: activeClaimID)
         case .proactive(let revision):
             guard revision != handledProactiveRevision else {
                 pendingOpen = nil
+                pendingSequence = nil
                 return nil
             }
             handledProactiveRevision = revision
             pendingOpen = nil
-            return .proactive(revision: revision)
+            pendingSequence = nil
+            activeClaimID &+= 1
+            return ChatWarmOpenRequest(kind: .proactive(revision: revision), sequence: sequence, claimID: activeClaimID)
         }
     }
 
-    /// Re-queues an interrupted warm open when no newer revision has arrived so the next active resume completes it.
-    public mutating func restoreIfInterrupted(_ open: ChatWarmOpenKind, completed: Bool) {
-        guard !completed, pendingOpen == nil else { return }
-        switch open {
+    /// Re-queues an interrupted warm open only when `outcome == .interrupted` and no newer cross-kind revision,
+    /// teardown, or subsequent claim has superseded this exact request. Returns `true` if restored.
+    @discardableResult
+    public mutating func restoreIfInterrupted(
+        _ request: ChatWarmOpenRequest,
+        outcome: ChatWarmOpenOutcome
+    ) -> Bool {
+        guard outcome == .interrupted,
+              pendingOpen == nil,
+              request.sequence == latestSequence,
+              request.claimID == activeClaimID else {
+            return false
+        }
+        switch request.kind {
         case .reply(let revision):
             guard revision == lastObservedReplyRevision,
-                  replyTracker.reportedRevision != revision else { return }
+                  replyTracker.reportedRevision != revision else {
+                return false
+            }
             replyTracker.resetHandledRevisionForRetry(before: revision)
-            pendingOpen = open
+            pendingOpen = request.kind
+            pendingSequence = request.sequence
+            return true
         case .proactive(let revision):
-            guard revision == lastObservedProactiveRevision, revision > Int.min else { return }
+            guard revision == lastObservedProactiveRevision, revision > Int.min else {
+                return false
+            }
             handledProactiveRevision = revision - 1
-            pendingOpen = open
+            pendingOpen = request.kind
+            pendingSequence = request.sequence
+            return true
         }
     }
 
     public mutating func acknowledgeReplyIfCurrent(
-        revision: Int,
+        request: ChatWarmOpenRequest,
         currentRevision: Int,
         hasTarget: Bool,
         completed: Bool
     ) -> Int? {
-        replyTracker.acknowledgeIfCurrent(
+        guard case .reply(let revision) = request.kind,
+              request.sequence == latestSequence,
+              request.claimID == activeClaimID else {
+            return nil
+        }
+        return replyTracker.acknowledgeIfCurrent(
+            revision: revision,
+            currentRevision: currentRevision,
+            hasTarget: hasTarget,
+            completed: completed
+        )
+    }
+
+    /// Acknowledges an initial cold reply open only if no newer warm reply or proactive revision arrived
+    /// (nor teardown occurred) since `initialSequence` was captured.
+    public mutating func acknowledgeInitialReplyIfCurrent(
+        revision: Int,
+        initialSequence: UInt64,
+        currentRevision: Int,
+        hasTarget: Bool,
+        completed: Bool
+    ) -> Int? {
+        guard initialSequence == latestSequence else { return nil }
+        return replyTracker.acknowledgeIfCurrent(
             revision: revision,
             currentRevision: currentRevision,
             hasTarget: hasTarget,
@@ -137,7 +220,279 @@ public struct ChatWarmOpenCoordinator: Equatable, Sendable {
     }
 
     public mutating func clearPending() {
+        nextSequence &+= 1
+        latestSequence = nextSequence
         pendingOpen = nil
+        pendingSequence = nil
+    }
+}
+
+/// Production `@MainActor` async orchestrator that serializes active-resume drains and warm notification opens
+/// across rapid inactive/active transitions, delayed cancellation unwinds, manual Retry supersession, and
+/// cross-kind replacements.
+@MainActor
+public final class ChatWarmOpenOrchestrator {
+    @MainActor
+    private final class ResumeResultBox {
+        var shouldContinue = false
+    }
+
+    public private(set) var coordinator: ChatWarmOpenCoordinator
+    private var activeRunTask: Task<Void, Never>?
+    private var activeRunID: UInt64 = 0
+    private var nextRunID: UInt64 = 0
+    private var activeResumeRunID: UInt64?
+    private var activeRequestTask: Task<ChatWarmOpenOutcome, Never>?
+    private var activeRequestID: UInt64 = 0
+    private var nextRequestID: UInt64 = 0
+    private var activeRequestSequence: UInt64?
+
+    public init(initialReplyRevision: Int, initialProactiveRevision: Int) {
+        coordinator = ChatWarmOpenCoordinator(
+            initialReplyRevision: initialReplyRevision,
+            initialProactiveRevision: initialProactiveRevision
+        )
+    }
+
+    public var isRunningActiveResume: Bool { activeResumeRunID != nil }
+    public var hasInFlightRun: Bool { activeRunTask != nil }
+
+    @discardableResult
+    public func noteReplyRevision(_ revision: Int, hasTarget: Bool) -> Bool {
+        guard coordinator.noteReplyRevision(revision, hasTarget: hasTarget) else {
+            return false
+        }
+        cancelSupersededInFlightRequestIfNeeded()
+        return true
+    }
+
+    @discardableResult
+    public func noteProactiveRevision(_ revision: Int) -> Bool {
+        guard coordinator.noteProactiveRevision(revision) else {
+            return false
+        }
+        cancelSupersededInFlightRequestIfNeeded()
+        return true
+    }
+
+    public func acknowledgeInitialReplyIfCurrent(
+        revision: Int,
+        initialSequence: UInt64,
+        currentRevision: Int,
+        hasTarget: Bool,
+        completed: Bool
+    ) -> Int? {
+        coordinator.acknowledgeInitialReplyIfCurrent(
+            revision: revision,
+            initialSequence: initialSequence,
+            currentRevision: currentRevision,
+            hasTarget: hasTarget,
+            completed: completed
+        )
+    }
+
+    /// Cancels in-flight warm-open work when the scene becomes inactive or backgrounded while retaining
+    /// `activeRunTask` until the cancelled task finishes unwinding so a rapid inactive -> active transition
+    /// always awaits its full unwind before resuming or draining again.
+    public func cancelForInactivity() {
+        activeRequestTask?.cancel()
+        activeRunTask?.cancel()
+    }
+
+    /// Clears pending warm opens, advances the cross-kind sequence so unwinding tasks cannot restore or
+    /// acknowledge stale work, and cancels in-flight work while still preserving serialization until unwind finishes.
+    public func teardown() {
+        coordinator.clearPending()
+        activeRequestTask?.cancel()
+        activeRunTask?.cancel()
+    }
+
+    /// Serializes an active-session resume (initial load or resume-from-suspension) followed by draining any
+    /// retained warm opens. Always awaits any prior unwinding warm-open or active-resume run first.
+    @discardableResult
+    public func runActiveResume(
+        isActiveSession: @escaping @MainActor @Sendable () -> Bool,
+        isObservationSuspended: @escaping @MainActor @Sendable () -> Bool,
+        isSessionInvalidated: @escaping @MainActor @Sendable () -> Bool,
+        hasReplyTarget: @escaping @MainActor @Sendable () -> Bool,
+        currentReplyRevision: @escaping @MainActor @Sendable () -> Int,
+        beforeDrain: @escaping @MainActor @Sendable () async -> Bool,
+        perform: @escaping @MainActor @Sendable (ChatWarmOpenKind) async -> ChatWarmOpenOutcome,
+        onReplyAcknowledged: @escaping @MainActor @Sendable (Int) -> Void
+    ) async -> Bool {
+        guard isActiveSession() else { return false }
+        let previous = activeRunTask
+        activeRequestTask?.cancel()
+        previous?.cancel()
+        nextRunID &+= 1
+        let runID = nextRunID
+        let resultBox = ResumeResultBox()
+
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            await previous?.value
+            defer {
+                if let self {
+                    if self.activeResumeRunID == runID {
+                        self.activeResumeRunID = nil
+                    }
+                    if self.activeRunID == runID {
+                        self.activeRunTask = nil
+                    }
+                }
+            }
+            guard let self, !Task.isCancelled, isActiveSession() else { return }
+            let shouldDrain = await beforeDrain()
+            guard shouldDrain,
+                  !Task.isCancelled,
+                  isActiveSession(),
+                  !isObservationSuspended() else {
+                return
+            }
+            await self.drainLoop(
+                isActiveSession: isActiveSession,
+                isObservationSuspended: isObservationSuspended,
+                isSessionInvalidated: isSessionInvalidated,
+                hasReplyTarget: hasReplyTarget,
+                currentReplyRevision: currentReplyRevision,
+                perform: perform,
+                onReplyAcknowledged: onReplyAcknowledged
+            )
+            resultBox.shouldContinue = !Task.isCancelled && isActiveSession() && !isObservationSuspended()
+        }
+        activeRunID = runID
+        activeResumeRunID = runID
+        activeRunTask = task
+
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        return resultBox.shouldContinue
+    }
+
+    /// Schedules a serialized warm-open drain while Chat is already loaded, active, and not in active resume.
+    @discardableResult
+    public func scheduleWarmOpenIfReady(
+        hasLoaded: Bool,
+        isActiveSession: @escaping @MainActor @Sendable () -> Bool,
+        isObservationSuspended: @escaping @MainActor @Sendable () -> Bool,
+        isSessionInvalidated: @escaping @MainActor @Sendable () -> Bool,
+        hasReplyTarget: @escaping @MainActor @Sendable () -> Bool,
+        currentReplyRevision: @escaping @MainActor @Sendable () -> Int,
+        perform: @escaping @MainActor @Sendable (ChatWarmOpenKind) async -> ChatWarmOpenOutcome,
+        onReplyAcknowledged: @escaping @MainActor @Sendable (Int) -> Void
+    ) -> Task<Void, Never>? {
+        guard hasLoaded,
+              isActiveSession(),
+              !isObservationSuspended(),
+              !isRunningActiveResume,
+              coordinator.pendingOpen != nil else {
+            return nil
+        }
+        let previous = activeRunTask
+        cancelSupersededInFlightRequestIfNeeded()
+        previous?.cancel()
+        nextRunID &+= 1
+        let runID = nextRunID
+
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            await previous?.value
+            defer {
+                if let self, self.activeRunID == runID {
+                    self.activeRunTask = nil
+                }
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  isActiveSession(),
+                  !isObservationSuspended(),
+                  !self.isRunningActiveResume else {
+                return
+            }
+            await self.drainLoop(
+                isActiveSession: isActiveSession,
+                isObservationSuspended: isObservationSuspended,
+                isSessionInvalidated: isSessionInvalidated,
+                hasReplyTarget: hasReplyTarget,
+                currentReplyRevision: currentReplyRevision,
+                perform: perform,
+                onReplyAcknowledged: onReplyAcknowledged
+            )
+        }
+        activeRunID = runID
+        activeRunTask = task
+        return task
+    }
+
+    private func cancelSupersededInFlightRequestIfNeeded() {
+        if let sequence = activeRequestSequence, sequence != coordinator.latestSequence {
+            activeRequestTask?.cancel()
+        }
+    }
+
+    private func drainLoop(
+        isActiveSession: @escaping @MainActor @Sendable () -> Bool,
+        isObservationSuspended: @escaping @MainActor @Sendable () -> Bool,
+        isSessionInvalidated: @escaping @MainActor @Sendable () -> Bool,
+        hasReplyTarget: @escaping @MainActor @Sendable () -> Bool,
+        currentReplyRevision: @escaping @MainActor @Sendable () -> Int,
+        perform: @escaping @MainActor @Sendable (ChatWarmOpenKind) async -> ChatWarmOpenOutcome,
+        onReplyAcknowledged: @escaping @MainActor @Sendable (Int) -> Void
+    ) async {
+        while !Task.isCancelled,
+              isActiveSession(),
+              !isObservationSuspended(),
+              let request = coordinator.claimPendingRequest(
+                  isActiveSession: isActiveSession(),
+                  hasReplyTarget: hasReplyTarget()
+              ) {
+            nextRequestID &+= 1
+            let requestID = nextRequestID
+            let requestTask = Task<ChatWarmOpenOutcome, Never> { @MainActor in
+                await perform(request.kind)
+            }
+            activeRequestID = requestID
+            activeRequestSequence = request.sequence
+            activeRequestTask = requestTask
+
+            let outcome = await withTaskCancellationHandler {
+                await requestTask.value
+            } onCancel: {
+                requestTask.cancel()
+            }
+
+            if activeRequestID == requestID {
+                activeRequestTask = nil
+                activeRequestSequence = nil
+            }
+
+            switch outcome {
+            case .completed:
+                if case .reply = request.kind,
+                   !isSessionInvalidated(),
+                   let acknowledged = coordinator.acknowledgeReplyIfCurrent(
+                       request: request,
+                       currentRevision: currentReplyRevision(),
+                       hasTarget: hasReplyTarget(),
+                       completed: true
+                   ) {
+                    onReplyAcknowledged(acknowledged)
+                }
+            case .interrupted:
+                if !isSessionInvalidated() {
+                    let restored = coordinator.restoreIfInterrupted(request, outcome: .interrupted)
+                    if restored {
+                        // Never reclaim an interrupted request immediately in the same drain pass;
+                        // wait for the next active resume or superseding revision.
+                        return
+                    }
+                }
+            case .unavailableOrFailed, .supersededOrInvalidated:
+                // Never restore or immediately reclaim unavailable, failed, or superseded opens.
+                break
+            }
+        }
     }
 }
 

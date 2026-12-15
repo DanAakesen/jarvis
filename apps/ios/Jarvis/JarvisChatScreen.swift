@@ -44,6 +44,32 @@ private struct JarvisChatComposerEditor<Content: View>: View {
     var body: some View { content($draft.value) }
 }
 
+/// Live `@MainActor` reference box so long-lived serialized warm-open closures always read the latest
+/// SwiftUI props (`replyTarget`, `replyOpenRevision`, `isActiveSession`, `notificationContextError`)
+/// without capturing a stale value-type `JarvisChatScreen` snapshot.
+@MainActor
+private final class ChatWarmOpenLiveContext {
+    var isActiveSession: Bool
+    var replyTarget: JarvisReplyNotificationTarget?
+    var replyOpenRevision: Int
+    var notificationContextError: String?
+    var onReplyTargetOpened: ((Int) -> Void)?
+
+    init(
+        isActiveSession: Bool,
+        replyTarget: JarvisReplyNotificationTarget?,
+        replyOpenRevision: Int,
+        notificationContextError: String?,
+        onReplyTargetOpened: ((Int) -> Void)?
+    ) {
+        self.isActiveSession = isActiveSession
+        self.replyTarget = replyTarget
+        self.replyOpenRevision = replyOpenRevision
+        self.notificationContextError = notificationContextError
+        self.onReplyTargetOpened = onReplyTargetOpened
+    }
+}
+
 struct JarvisChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.jarvisTheme) private var theme
@@ -80,9 +106,8 @@ struct JarvisChatScreen: View {
     @State private var sendRevision = 0
     @State private var keyboardRevision = 0
     @State private var liveToolsExpanded = true
-    @State private var warmOpenCoordinator: ChatWarmOpenCoordinator
-    @State private var warmOpenTask: Task<Void, Never>?
-    @State private var isRunningActiveResume = false
+    @State private var warmOpenOrchestrator: ChatWarmOpenOrchestrator
+    @State private var warmOpenContext: ChatWarmOpenLiveContext
     @State private var didOpenInitialActivitySheet = false
 
     private var reduceMotion: Bool {
@@ -125,9 +150,16 @@ struct JarvisChatScreen: View {
         self.voiceModel = voiceModel
         self.onNavigate = onNavigate
         _handoff = handoff
-        _warmOpenCoordinator = State(initialValue: ChatWarmOpenCoordinator(
+        _warmOpenOrchestrator = State(initialValue: ChatWarmOpenOrchestrator(
             initialReplyRevision: replyOpenRevision,
             initialProactiveRevision: proactiveOpenRevision
+        ))
+        _warmOpenContext = State(initialValue: ChatWarmOpenLiveContext(
+            isActiveSession: false,
+            replyTarget: replyTarget,
+            replyOpenRevision: replyOpenRevision,
+            notificationContextError: notificationContextError,
+            onReplyTargetOpened: onReplyTargetOpened
         ))
     }
 
@@ -174,6 +206,7 @@ struct JarvisChatScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
         .onChange(of: notificationContextError, initial: true) { _, error in
+            syncWarmOpenContext()
             if let error { model.actionError = error }
         }
         .task(id: isActiveSession && (handoff?.action != nil || (model.isReadyForHandoff && !model.isAwaitingSharedSubmission)) ? handoff?.id : nil) {
@@ -198,36 +231,69 @@ struct JarvisChatScreen: View {
             if handoff?.id == pending.id { handoff = nil }
         }
         .task(id: isActiveSession) {
+            syncWarmOpenContext()
             guard isActiveSession else { return }
-            let previousWarmOpen = warmOpenTask
-            warmOpenTask = nil
-            previousWarmOpen?.cancel()
-            isRunningActiveResume = true
-            defer { isRunningActiveResume = false }
-            await previousWarmOpen?.value
-            guard !Task.isCancelled, isActiveSession else { return }
-            model.warmPiIfNeeded()
-            if !model.hasLoaded {
-                model.prepareForActiveLoad()
-                let initialReplyRevision = replyOpenRevision
-                let hasInitialReplyTarget = replyTarget != nil
-                let completedInitialLoad = await model.load()
-                if hasInitialReplyTarget && completedInitialLoad {
-                    reportReplyTargetOpenedIfNeeded(revision: initialReplyRevision, completed: true)
+            let wasColdLoad = !model.hasLoaded
+            let context = warmOpenContext
+            let chatModel = model
+            let orchestrator = warmOpenOrchestrator
+            let shouldContinue = await orchestrator.runActiveResume(
+                isActiveSession: { context.isActiveSession },
+                isObservationSuspended: { chatModel.isObservationSuspended },
+                isSessionInvalidated: { !chatModel.hasValidSession },
+                hasReplyTarget: { context.replyTarget != nil },
+                currentReplyRevision: { context.replyOpenRevision },
+                beforeDrain: {
+                    chatModel.warmPiIfNeeded()
+                    if !chatModel.hasLoaded {
+                        chatModel.prepareForActiveLoad()
+                        let initialReplyRevision = context.replyOpenRevision
+                        let initialSequence = orchestrator.coordinator.latestSequence
+                        let hasInitialReplyTarget = context.replyTarget != nil
+                        let outcome = await chatModel.loadPrimaryOutcome()
+                        if hasInitialReplyTarget,
+                           outcome == .completed,
+                           chatModel.hasValidSession,
+                           let acknowledged = orchestrator.acknowledgeInitialReplyIfCurrent(
+                               revision: initialReplyRevision,
+                               initialSequence: initialSequence,
+                               currentRevision: context.replyOpenRevision,
+                               hasTarget: context.replyTarget != nil,
+                               completed: true
+                           ) {
+                            context.onReplyTargetOpened?(acknowledged)
+                        }
+                        guard outcome == .completed || outcome == .unavailableOrFailed,
+                              !Task.isCancelled,
+                              context.isActiveSession,
+                              !chatModel.isObservationSuspended else {
+                            return false
+                        }
+                        await chatModel.resumeIfSuspended()
+                        return !Task.isCancelled
+                            && context.isActiveSession
+                            && !chatModel.isObservationSuspended
+                    } else {
+                        await chatModel.resumeIfSuspended()
+                        return !Task.isCancelled
+                            && context.isActiveSession
+                            && !chatModel.isObservationSuspended
+                    }
+                },
+                perform: { kind in
+                    await Self.performWarmOpen(kind, model: chatModel, context: context)
+                },
+                onReplyAcknowledged: { acknowledged in
+                    context.onReplyTargetOpened?(acknowledged)
                 }
-                guard !Task.isCancelled, isActiveSession, !model.isObservationSuspended else {
-                    return
-                }
-                if completedInitialLoad {
-                    await model.resumeIfSuspended()
-                }
-                guard !Task.isCancelled, isActiveSession, !model.isObservationSuspended else {
-                    return
-                }
-                await drainPendingWarmOpens()
-                guard !Task.isCancelled, isActiveSession, !model.isObservationSuspended else {
-                    return
-                }
+            )
+            guard shouldContinue,
+                  !Task.isCancelled,
+                  isActiveSession,
+                  !model.isObservationSuspended else {
+                return
+            }
+            if wasColdLoad {
                 if !didOpenInitialActivitySheet, let initialActivitySheet {
                     didOpenInitialActivitySheet = true
                     presentedSheet = .activity(initialActivitySheet)
@@ -239,33 +305,25 @@ struct JarvisChatScreen: View {
                     composerFocused = true
                 }
 #endif
-            } else {
-                await model.resumeIfSuspended()
-                guard !Task.isCancelled, isActiveSession, !model.isObservationSuspended else {
-                    return
-                }
-                await drainPendingWarmOpens()
             }
-            guard !Task.isCancelled, isActiveSession, !model.isObservationSuspended else {
-                return
-            }
-            isRunningActiveResume = false
             await model.watchActivity()
         }
-        .onChange(of: isActiveSession) { _, active in
+        .onChange(of: isActiveSession, initial: true) { _, active in
+            syncWarmOpenContext(isActive: active)
             if !active {
-                warmOpenTask?.cancel()
-                warmOpenTask = nil
+                warmOpenOrchestrator.cancelForInactivity()
             }
         }
         .onChange(of: replyOpenRevision) { _, revision in
-            guard warmOpenCoordinator.noteReplyRevision(revision, hasTarget: replyTarget != nil) else {
+            syncWarmOpenContext()
+            guard warmOpenOrchestrator.noteReplyRevision(revision, hasTarget: replyTarget != nil) else {
                 return
             }
             scheduleWarmOpenIfReady()
         }
         .onChange(of: proactiveOpenRevision) { _, revision in
-            guard warmOpenCoordinator.noteProactiveRevision(revision) else {
+            syncWarmOpenContext()
+            guard warmOpenOrchestrator.noteProactiveRevision(revision) else {
                 return
             }
             scheduleWarmOpenIfReady()
@@ -310,6 +368,9 @@ struct JarvisChatScreen: View {
         }
         .onChange(of: backgroundPaused) { _, isPaused in
             if isPaused { model.suspendObservation() }
+        }
+        .onChange(of: replyTarget, initial: true) { _, _ in
+            syncWarmOpenContext()
         }
     }
 
@@ -387,59 +448,68 @@ struct JarvisChatScreen: View {
         expandedChatBlock = nil
         showsCameraScreen = false
         presentedSheet = nil
-        warmOpenTask?.cancel()
-        warmOpenTask = nil
-        warmOpenCoordinator.clearPending()
+        warmOpenContext.isActiveSession = false
+        warmOpenOrchestrator.teardown()
         dictation.stop()
         model.suspendObservation()
         model.stopLiveStream()
         if isScreenSharing { stopScreenSharing() }
     }
 
+    private func syncWarmOpenContext(isActive: Bool? = nil) {
+        warmOpenContext.isActiveSession = isActive ?? isActiveSession
+        warmOpenContext.replyTarget = replyTarget
+        warmOpenContext.replyOpenRevision = replyOpenRevision
+        warmOpenContext.notificationContextError = notificationContextError
+        warmOpenContext.onReplyTargetOpened = onReplyTargetOpened
+    }
+
     private func scheduleWarmOpenIfReady() {
-        guard isActiveSession, !isRunningActiveResume, model.hasLoaded else { return }
-        let previous = warmOpenTask
-        previous?.cancel()
-        warmOpenTask = Task {
-            await previous?.value
-            guard !Task.isCancelled, isActiveSession, !isRunningActiveResume else { return }
-            await drainPendingWarmOpens()
-        }
+        syncWarmOpenContext()
+        let context = warmOpenContext
+        let chatModel = model
+        _ = warmOpenOrchestrator.scheduleWarmOpenIfReady(
+            hasLoaded: chatModel.hasLoaded,
+            isActiveSession: { context.isActiveSession },
+            isObservationSuspended: { chatModel.isObservationSuspended },
+            isSessionInvalidated: { !chatModel.hasValidSession },
+            hasReplyTarget: { context.replyTarget != nil },
+            currentReplyRevision: { context.replyOpenRevision },
+            perform: { kind in
+                await Self.performWarmOpen(kind, model: chatModel, context: context)
+            },
+            onReplyAcknowledged: { acknowledged in
+                context.onReplyTargetOpened?(acknowledged)
+            }
+        )
     }
 
-    private func drainPendingWarmOpens() async {
-        while !Task.isCancelled,
-              isActiveSession,
-              !model.isObservationSuspended,
-              let kind = warmOpenCoordinator.claimPendingOpen(
-                  isActiveSession: isActiveSession,
-                  hasReplyTarget: replyTarget != nil
-              ) {
-            await performWarmOpen(kind)
-        }
-    }
-
-    private func performWarmOpen(_ kind: ChatWarmOpenKind) async {
+    @MainActor
+    private static func performWarmOpen(
+        _ kind: ChatWarmOpenKind,
+        model: JarvisChatModel,
+        context: ChatWarmOpenLiveContext
+    ) async -> ChatWarmOpenOutcome {
         switch kind {
-        case .reply(let revision):
-            guard let target = replyTarget else { return }
-            let completed = await model.openReplyTarget(target)
-            let succeeded = completed && !Task.isCancelled && isActiveSession
-            if succeeded {
-                reportReplyTargetOpenedIfNeeded(revision: revision, completed: true)
-            } else if !model.isSessionInvalidated {
-                warmOpenCoordinator.restoreIfInterrupted(kind, completed: false)
+        case .reply:
+            guard let target = context.replyTarget else {
+                return .unavailableOrFailed
             }
+            let outcome = await model.openReplyTarget(target)
+            if outcome == .completed, (Task.isCancelled || !context.isActiveSession) {
+                return .interrupted
+            }
+            return outcome
         case .proactive:
-            if let error = notificationContextError {
+            if let error = context.notificationContextError {
                 model.actionError = error
-                return
+                return .completed
             }
-            let completed = await model.openProactiveContext()
-            let succeeded = completed && !Task.isCancelled && isActiveSession
-            if !succeeded, !model.isSessionInvalidated {
-                warmOpenCoordinator.restoreIfInterrupted(kind, completed: false)
+            let outcome = await model.openProactiveContext()
+            if outcome == .completed, (Task.isCancelled || !context.isActiveSession) {
+                return .interrupted
             }
+            return outcome
         }
     }
 
@@ -447,18 +517,6 @@ struct JarvisChatScreen: View {
         guard let taskID = pendingActivityTaskID else { return }
         pendingActivityTaskID = nil
         navigation.openFactoryTask(taskID)
-    }
-
-    private func reportReplyTargetOpenedIfNeeded(revision: Int, completed: Bool) {
-        guard let acknowledgedRevision = warmOpenCoordinator.acknowledgeReplyIfCurrent(
-            revision: revision,
-            currentRevision: replyOpenRevision,
-            hasTarget: replyTarget != nil,
-            completed: completed
-        ) else {
-            return
-        }
-        onReplyTargetOpened?(acknowledgedRevision)
     }
 
     private var chatHeader: some View {

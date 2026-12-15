@@ -1999,12 +1999,133 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertNil(harness.queue.enqueue { _ in XCTFail("Must not run after invalidation") })
     }
 
-    func testWarmOpenCoordinatorSerializesWithResumeLatestWinsAndAcknowledgesReplyOnce() {
+    @MainActor
+    private final class WarmOpenGate {
+        private var enteredContinuation: CheckedContinuation<Void, Never>?
+        private var releaseContinuation: CheckedContinuation<Void, Never>?
+        private(set) var didEnter = false
+        private var isReleased = false
+
+        func waitUntilEntered() async {
+            if didEnter { return }
+            await withCheckedContinuation { continuation in
+                enteredContinuation = continuation
+            }
+        }
+
+        func enterAndWaitForRelease() async {
+            didEnter = true
+            enteredContinuation?.resume()
+            enteredContinuation = nil
+            if isReleased { return }
+            await withCheckedContinuation { continuation in
+                releaseContinuation = continuation
+            }
+        }
+
+        func release() {
+            isReleased = true
+            releaseContinuation?.resume()
+            releaseContinuation = nil
+        }
+    }
+
+    @MainActor
+    private final class WarmOpenAsyncHarness {
+        let orchestrator: ChatWarmOpenOrchestrator
+        var historyCoordinator = ChatHistoryLoadCoordinator()
+        var hasLoaded = true
+        var isActiveSession = true
+        var isObservationSuspended = false
+        var isSessionInvalidated = false
+        var hasReplyTarget = true
+        var currentReplyRevision = 0
+        var activeOpens = 0
+        var maxConcurrentOpens = 0
+        var startedKinds: [ChatWarmOpenKind] = []
+        var finishedKinds: [ChatWarmOpenKind] = []
+        var acknowledgedRevisions: [Int] = []
+        var beforeDrainCount = 0
+        var beforeDrainSawOldUnwindFinished = false
+
+        init(initialReplyRevision: Int = 0, initialProactiveRevision: Int = 0) {
+            orchestrator = ChatWarmOpenOrchestrator(
+                initialReplyRevision: initialReplyRevision,
+                initialProactiveRevision: initialProactiveRevision
+            )
+            currentReplyRevision = initialReplyRevision
+        }
+
+        func beginOpen(_ kind: ChatWarmOpenKind) {
+            activeOpens += 1
+            maxConcurrentOpens = max(maxConcurrentOpens, activeOpens)
+            startedKinds.append(kind)
+        }
+
+        func endOpen(_ kind: ChatWarmOpenKind) {
+            activeOpens -= 1
+            finishedKinds.append(kind)
+        }
+
+        func scheduleWarmOpen(
+            perform: @escaping @MainActor @Sendable (ChatWarmOpenKind) async -> ChatWarmOpenOutcome
+        ) -> Task<Void, Never>? {
+            orchestrator.scheduleWarmOpenIfReady(
+                hasLoaded: hasLoaded,
+                isActiveSession: { self.isActiveSession },
+                isObservationSuspended: { self.isObservationSuspended },
+                isSessionInvalidated: { self.isSessionInvalidated },
+                hasReplyTarget: { self.hasReplyTarget },
+                currentReplyRevision: { self.currentReplyRevision },
+                perform: perform,
+                onReplyAcknowledged: { self.acknowledgedRevisions.append($0) }
+            )
+        }
+
+        func runActiveResume(
+            beforeDrain: (@MainActor @Sendable () async -> Bool)? = nil,
+            perform: @escaping @MainActor @Sendable (ChatWarmOpenKind) async -> ChatWarmOpenOutcome
+        ) async -> Bool {
+            await orchestrator.runActiveResume(
+                isActiveSession: { self.isActiveSession },
+                isObservationSuspended: { self.isObservationSuspended },
+                isSessionInvalidated: { self.isSessionInvalidated },
+                hasReplyTarget: { self.hasReplyTarget },
+                currentReplyRevision: { self.currentReplyRevision },
+                beforeDrain: {
+                    self.beforeDrainCount += 1
+                    if let beforeDrain {
+                        return await beforeDrain()
+                    }
+                    return true
+                },
+                perform: perform,
+                onReplyAcknowledged: { self.acknowledgedRevisions.append($0) }
+            )
+        }
+    }
+
+    func testWarmOpenCoordinatorTracksCrossKindSequenceAndRejectsStaleRestoreAndAckBothDirections() {
         var coordinator = ChatWarmOpenCoordinator(initialReplyRevision: 0, initialProactiveRevision: 0)
 
-        // 1) Suspended -> warm reply open -> superseded by proactive -> superseded by newer reply -> active resume.
+        // 1) Cold reply load superseded by warm proactive revision with equal numeric revision cannot falsely acknowledge.
+        let coldSequence = coordinator.latestSequence
+        XCTAssertTrue(coordinator.noteProactiveRevision(1))
+        XCTAssertNil(
+            coordinator.acknowledgeInitialReplyIfCurrent(
+                revision: 0,
+                initialSequence: coldSequence,
+                currentRevision: 0,
+                hasTarget: true,
+                completed: true
+            ),
+            "Stale cold reply must not acknowledge once a warm proactive revision arrived"
+        )
+        coordinator.clearPending()
+
+        // 2) Suspended -> reply(1) -> proactive(1) -> reply(2) -> active resume claims only latest reply(2) once.
         XCTAssertTrue(coordinator.noteReplyRevision(1, hasTarget: true))
-        XCTAssertNil(coordinator.claimPendingOpen(isActiveSession: false, hasReplyTarget: true))
+        XCTAssertNil(coordinator.claimPendingRequest(isActiveSession: false, hasReplyTarget: true))
         XCTAssertEqual(coordinator.pendingOpen, .reply(revision: 1))
 
         XCTAssertTrue(coordinator.noteProactiveRevision(1))
@@ -2013,43 +2134,370 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.noteReplyRevision(2, hasTarget: true))
         XCTAssertEqual(coordinator.pendingOpen, .reply(revision: 2))
 
-        // Active resume claims only the latest pending open once.
-        XCTAssertEqual(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true), .reply(revision: 2))
-        XCTAssertNil(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true))
-        XCTAssertEqual(
-            coordinator.acknowledgeReplyIfCurrent(revision: 2, currentRevision: 2, hasTarget: true, completed: true),
-            2
-        )
-        XCTAssertNil(
-            coordinator.acknowledgeReplyIfCurrent(revision: 2, currentRevision: 2, hasTarget: true, completed: true),
-            "Successful reply target must be acknowledged strictly once"
-        )
+        let claimedReply2 = coordinator.claimPendingRequest(isActiveSession: true, hasReplyTarget: true)
+        XCTAssertEqual(claimedReply2?.kind, .reply(revision: 2))
+        XCTAssertNil(coordinator.claimPendingRequest(isActiveSession: true, hasReplyTarget: true))
+        if let claimedReply2 {
+            XCTAssertEqual(
+                coordinator.acknowledgeReplyIfCurrent(
+                    request: claimedReply2,
+                    currentRevision: 2,
+                    hasTarget: true,
+                    completed: true
+                ),
+                2
+            )
+            XCTAssertNil(
+                coordinator.acknowledgeReplyIfCurrent(
+                    request: claimedReply2,
+                    currentRevision: 2,
+                    hasTarget: true,
+                    completed: true
+                ),
+                "Successful reply target must be acknowledged strictly once"
+            )
+        }
 
-        // 2) Interrupted warm open is restored for next active resume when no newer revision superseded it.
+        // 3) Cross-kind replacement with equal numeric revisions after claim: reply(3) claimed -> proactive(3) claimed.
         XCTAssertTrue(coordinator.noteReplyRevision(3, hasTarget: true))
-        XCTAssertEqual(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true), .reply(revision: 3))
-        coordinator.restoreIfInterrupted(.reply(revision: 3), completed: false)
-        XCTAssertEqual(coordinator.pendingOpen, .reply(revision: 3))
-        XCTAssertEqual(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true), .reply(revision: 3))
-
-        // 3) Interrupted older open does NOT overwrite a newer revision, and older revision is never acknowledged.
-        XCTAssertTrue(coordinator.noteProactiveRevision(2))
-        coordinator.restoreIfInterrupted(.reply(revision: 3), completed: false)
-        XCTAssertEqual(coordinator.pendingOpen, .proactive(revision: 2))
-        XCTAssertNil(
-            coordinator.acknowledgeReplyIfCurrent(revision: 3, currentRevision: 4, hasTarget: true, completed: true)
+        guard let claimedReply3 = coordinator.claimPendingRequest(isActiveSession: true, hasReplyTarget: true) else {
+            return XCTFail("Expected reply(3) claim")
+        }
+        XCTAssertTrue(coordinator.noteProactiveRevision(3))
+        guard let claimedProactive3 = coordinator.claimPendingRequest(isActiveSession: true, hasReplyTarget: true) else {
+            return XCTFail("Expected proactive(3) claim")
+        }
+        XCTAssertEqual(claimedProactive3.kind, .proactive(revision: 3))
+        XCTAssertFalse(
+            coordinator.restoreIfInterrupted(claimedReply3, outcome: .interrupted),
+            "Stale reply(3) must not resurrect after proactive(3) was already claimed"
         )
-        XCTAssertEqual(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true), .proactive(revision: 2))
+        XCTAssertNil(coordinator.pendingOpen)
+        XCTAssertNil(
+            coordinator.acknowledgeReplyIfCurrent(
+                request: claimedReply3,
+                currentRevision: 3,
+                hasTarget: true,
+                completed: true
+            ),
+            "Stale reply(3) must not acknowledge after proactive(3) superseded it"
+        )
 
-        // 4) Normal active reply open completes and acknowledges once; invalidation/departure clears pending.
+        // 4) Reverse cross-kind direction with equal numeric revisions after claim: proactive(4) claimed -> reply(4) claimed.
+        XCTAssertTrue(coordinator.noteProactiveRevision(4))
+        guard let claimedProactive4 = coordinator.claimPendingRequest(isActiveSession: true, hasReplyTarget: true) else {
+            return XCTFail("Expected proactive(4) claim")
+        }
         XCTAssertTrue(coordinator.noteReplyRevision(4, hasTarget: true))
-        XCTAssertEqual(coordinator.claimPendingOpen(isActiveSession: true, hasReplyTarget: true), .reply(revision: 4))
+        guard let claimedReply4 = coordinator.claimPendingRequest(isActiveSession: true, hasReplyTarget: true) else {
+            return XCTFail("Expected reply(4) claim")
+        }
+        XCTAssertFalse(
+            coordinator.restoreIfInterrupted(claimedProactive4, outcome: .interrupted),
+            "Stale proactive(4) must not resurrect after reply(4) was already claimed"
+        )
+        XCTAssertNil(coordinator.pendingOpen)
         XCTAssertEqual(
-            coordinator.acknowledgeReplyIfCurrent(revision: 4, currentRevision: 4, hasTarget: true, completed: true),
+            coordinator.acknowledgeReplyIfCurrent(
+                request: claimedReply4,
+                currentRevision: 4,
+                hasTarget: true,
+                completed: true
+            ),
             4
         )
-        XCTAssertTrue(coordinator.noteProactiveRevision(3))
+
+        // 5) Unavailable/failed and superseded outcomes never restore even for the latest claim; clearPending blocks stale restore.
+        XCTAssertTrue(coordinator.noteReplyRevision(5, hasTarget: true))
+        guard let claimedReply5 = coordinator.claimPendingRequest(isActiveSession: true, hasReplyTarget: true) else {
+            return XCTFail("Expected reply(5) claim")
+        }
+        XCTAssertFalse(coordinator.restoreIfInterrupted(claimedReply5, outcome: .unavailableOrFailed))
+        XCTAssertFalse(coordinator.restoreIfInterrupted(claimedReply5, outcome: .supersededOrInvalidated))
+        XCTAssertTrue(coordinator.restoreIfInterrupted(claimedReply5, outcome: .interrupted))
+        XCTAssertEqual(coordinator.pendingOpen, .reply(revision: 5))
+        guard let reClaimedReply5 = coordinator.claimPendingRequest(isActiveSession: true, hasReplyTarget: true) else {
+            return XCTFail("Expected re-claimed reply(5)")
+        }
         coordinator.clearPending()
+        XCTAssertFalse(coordinator.restoreIfInterrupted(reClaimedReply5, outcome: .interrupted))
         XCTAssertNil(coordinator.pendingOpen)
+    }
+
+    @MainActor
+    func testWarmOpenOrchestratorDoesNotSpinOnMissingClientOrActiveFailure() async {
+        let harness = WarmOpenAsyncHarness()
+
+        // Missing client on warm reply returns .unavailableOrFailed while active and uncancelled -> must run once, never spin.
+        harness.currentReplyRevision = 1
+        XCTAssertTrue(harness.orchestrator.noteReplyRevision(1, hasTarget: true))
+        let nilClientTask = harness.scheduleWarmOpen { kind in
+            harness.beginOpen(kind)
+            defer { harness.endOpen(kind) }
+            return .unavailableOrFailed
+        }
+        await nilClientTask?.value
+
+        XCTAssertEqual(harness.startedKinds, [.reply(revision: 1)])
+        XCTAssertNil(harness.orchestrator.coordinator.pendingOpen)
+        XCTAssertTrue(harness.acknowledgedRevisions.isEmpty)
+        XCTAssertFalse(harness.orchestrator.hasInFlightRun)
+
+        // Active uncancelled failure on proactive open also runs once without requeue/spin.
+        XCTAssertTrue(harness.orchestrator.noteProactiveRevision(1))
+        let failedProactiveTask = harness.scheduleWarmOpen { kind in
+            harness.beginOpen(kind)
+            defer { harness.endOpen(kind) }
+            return .unavailableOrFailed
+        }
+        await failedProactiveTask?.value
+
+        XCTAssertEqual(harness.startedKinds, [.reply(revision: 1), .proactive(revision: 1)])
+        XCTAssertNil(harness.orchestrator.coordinator.pendingOpen)
+        XCTAssertTrue(harness.acknowledgedRevisions.isEmpty)
+
+        // Subsequent healthy warm reply still completes and acknowledges strictly once.
+        harness.currentReplyRevision = 2
+        XCTAssertTrue(harness.orchestrator.noteReplyRevision(2, hasTarget: true))
+        let healthyTask = harness.scheduleWarmOpen { kind in
+            harness.beginOpen(kind)
+            defer { harness.endOpen(kind) }
+            return .completed
+        }
+        await healthyTask?.value
+
+        XCTAssertEqual(harness.startedKinds, [.reply(revision: 1), .proactive(revision: 1), .reply(revision: 2)])
+        XCTAssertEqual(harness.acknowledgedRevisions, [2])
+    }
+
+    @MainActor
+    func testWarmOpenOrchestratorDoesNotOverrideManualRetryGenerationReplacement() async {
+        let harness = WarmOpenAsyncHarness()
+        let gate = WarmOpenGate()
+
+        harness.currentReplyRevision = 1
+        XCTAssertTrue(harness.orchestrator.noteReplyRevision(1, hasTarget: true))
+
+        let warmTask = harness.scheduleWarmOpen { kind in
+            harness.beginOpen(kind)
+            defer { harness.endOpen(kind) }
+            let generation = harness.historyCoordinator.beginPrimaryLoad()
+            await gate.enterAndWaitForRelease()
+            guard harness.historyCoordinator.isCurrentGeneration(generation) else {
+                return .supersededOrInvalidated
+            }
+            return .completed
+        }
+
+        await gate.waitUntilEntered()
+        // User taps manual Retry, replacing the history load generation while warm open is in flight.
+        let manualRetryGen = harness.historyCoordinator.beginPrimaryLoad()
+        gate.release()
+        await warmTask?.value
+
+        XCTAssertEqual(harness.startedKinds, [.reply(revision: 1)], "Superseded warm open must not be reclaimed")
+        XCTAssertTrue(
+            harness.historyCoordinator.isCurrentGeneration(manualRetryGen),
+            "Manual Retry generation must remain current and never be overridden by warm open"
+        )
+        XCTAssertNil(harness.orchestrator.coordinator.pendingOpen)
+        XCTAssertTrue(harness.acknowledgedRevisions.isEmpty)
+        XCTAssertFalse(harness.orchestrator.hasInFlightRun)
+    }
+
+    @MainActor
+    func testWarmOpenOrchestratorSerializesRapidInactiveActiveAcrossDelayedUnwindAndActiveResumeDrain() async {
+        let harness = WarmOpenAsyncHarness()
+
+        // Scenario A: standalone warm open interrupted by rapid inactive -> active before old task unwinds.
+        let unwindGateA = WarmOpenGate()
+        let retryGateA = WarmOpenGate()
+        harness.currentReplyRevision = 1
+        XCTAssertTrue(harness.orchestrator.noteReplyRevision(1, hasTarget: true))
+        _ = harness.scheduleWarmOpen { kind in
+            harness.beginOpen(kind)
+            defer { harness.endOpen(kind) }
+            await unwindGateA.enterAndWaitForRelease()
+            return Task.isCancelled ? .interrupted : .completed
+        }
+        await unwindGateA.waitUntilEntered()
+
+        // Scene flips inactive (cancelForInactivity retains activeRunTask) then immediately active before unwind completes.
+        harness.isActiveSession = false
+        harness.orchestrator.cancelForInactivity()
+        harness.isActiveSession = true
+
+        let resumeTaskA = Task<Bool, Never> { @MainActor in
+            await harness.runActiveResume(
+                beforeDrain: {
+                    harness.beforeDrainSawOldUnwindFinished = harness.finishedKinds == [.reply(revision: 1)]
+                    return true
+                },
+                perform: { kind in
+                    harness.beginOpen(kind)
+                    defer { harness.endOpen(kind) }
+                    await retryGateA.enterAndWaitForRelease()
+                    return .completed
+                }
+            )
+        }
+        // Yield once to verify resumeTaskA is parked waiting on the unwinding warm-open task.
+        await Task.yield()
+        XCTAssertEqual(harness.beforeDrainCount, 0, "Active resume must await delayed unwind before beforeDrain")
+
+        unwindGateA.release()
+        await retryGateA.waitUntilEntered()
+        XCTAssertTrue(harness.beforeDrainSawOldUnwindFinished, "beforeDrain must run strictly after old task unwound")
+        XCTAssertEqual(harness.maxConcurrentOpens, 1, "Cancelled warm open and active resume must never overlap")
+        retryGateA.release()
+        let continuedA = await resumeTaskA.value
+
+        XCTAssertTrue(continuedA)
+        XCTAssertEqual(harness.acknowledgedRevisions, [1], "Interrupted then resumed reply(1) must acknowledge strictly once")
+        XCTAssertNil(harness.orchestrator.coordinator.pendingOpen)
+        XCTAssertFalse(harness.orchestrator.isRunningActiveResume)
+        XCTAssertFalse(harness.orchestrator.hasInFlightRun)
+
+        // Scenario B: active resume's OWN drain is interrupted by rapid inactive -> active before unwind finishes.
+        let resume1UnwindGate = WarmOpenGate()
+        let resume2DrainGate = WarmOpenGate()
+        harness.currentReplyRevision = 2
+        XCTAssertTrue(harness.orchestrator.noteReplyRevision(2, hasTarget: true))
+
+        let resume1 = Task<Bool, Never> { @MainActor in
+            await harness.runActiveResume(perform: { kind in
+                harness.beginOpen(kind)
+                defer { harness.endOpen(kind) }
+                await resume1UnwindGate.enterAndWaitForRelease()
+                return Task.isCancelled ? .interrupted : .completed
+            })
+        }
+        await resume1UnwindGate.waitUntilEntered()
+
+        // Rapid inactive -> active while resume1 is still draining reply(2).
+        harness.isActiveSession = false
+        harness.orchestrator.cancelForInactivity()
+        harness.isActiveSession = true
+
+        let resume2 = Task<Bool, Never> { @MainActor in
+            await harness.runActiveResume(perform: { kind in
+                harness.beginOpen(kind)
+                defer { harness.endOpen(kind) }
+                await resume2DrainGate.enterAndWaitForRelease()
+                return .completed
+            })
+        }
+        await Task.yield()
+        XCTAssertEqual(harness.beforeDrainCount, 2, "Second active resume must await first active resume's drain unwind")
+
+        // Release resume1; its stale defer must NOT clear resume2's handle.
+        resume1UnwindGate.release()
+        let continued1 = await resume1.value
+        XCTAssertFalse(continued1)
+
+        await resume2DrainGate.waitUntilEntered()
+        XCTAssertTrue(harness.orchestrator.isRunningActiveResume, "Stale resume1 defer must not clear resume2 activeResumeRunID")
+        XCTAssertTrue(harness.orchestrator.hasInFlightRun, "Stale resume1 defer must not clear resume2 activeRunTask")
+        XCTAssertEqual(harness.maxConcurrentOpens, 1, "Active resume drains must stay strictly serialized")
+
+        resume2DrainGate.release()
+        let continued2 = await resume2.value
+        XCTAssertTrue(continued2)
+        XCTAssertEqual(harness.acknowledgedRevisions, [1, 2])
+        XCTAssertNil(harness.orchestrator.coordinator.pendingOpen)
+        XCTAssertFalse(harness.orchestrator.isRunningActiveResume)
+        XCTAssertFalse(harness.orchestrator.hasInFlightRun)
+    }
+
+    @MainActor
+    func testWarmOpenOrchestratorCrossKindReplacementBothOrdersWithEqualRevisionsAndTeardown() async {
+        let harness = WarmOpenAsyncHarness()
+
+        // Order 1: reply(1) claimed -> proactive(1) (equal numeric revision) supersedes it in flight.
+        let reply1Gate = WarmOpenGate()
+        let proactive1Gate = WarmOpenGate()
+        harness.currentReplyRevision = 1
+        XCTAssertTrue(harness.orchestrator.noteReplyRevision(1, hasTarget: true))
+        _ = harness.scheduleWarmOpen { kind in
+            harness.beginOpen(kind)
+            defer { harness.endOpen(kind) }
+            await reply1Gate.enterAndWaitForRelease()
+            // Even if the superseded request returns .completed or .interrupted, it must never ack or restore.
+            return Task.isCancelled ? .interrupted : .completed
+        }
+        await reply1Gate.waitUntilEntered()
+
+        XCTAssertTrue(harness.orchestrator.noteProactiveRevision(1))
+        let proactive1Task = harness.scheduleWarmOpen { kind in
+            harness.beginOpen(kind)
+            defer { harness.endOpen(kind) }
+            await proactive1Gate.enterAndWaitForRelease()
+            return .completed
+        }
+
+        reply1Gate.release()
+        await proactive1Gate.waitUntilEntered()
+        XCTAssertEqual(harness.maxConcurrentOpens, 1)
+        XCTAssertTrue(harness.acknowledgedRevisions.isEmpty, "Superseded reply(1) must not acknowledge")
+        proactive1Gate.release()
+        await proactive1Task?.value
+        XCTAssertNil(harness.orchestrator.coordinator.pendingOpen)
+        XCTAssertEqual(harness.finishedKinds, [.reply(revision: 1), .proactive(revision: 1)])
+
+        // Order 2: proactive(2) claimed -> reply(2) (equal numeric revision) supersedes it in flight.
+        let proactive2Gate = WarmOpenGate()
+        let reply2Gate = WarmOpenGate()
+        XCTAssertTrue(harness.orchestrator.noteProactiveRevision(2))
+        _ = harness.scheduleWarmOpen { kind in
+            harness.beginOpen(kind)
+            defer { harness.endOpen(kind) }
+            await proactive2Gate.enterAndWaitForRelease()
+            return .interrupted
+        }
+        await proactive2Gate.waitUntilEntered()
+
+        harness.currentReplyRevision = 2
+        XCTAssertTrue(harness.orchestrator.noteReplyRevision(2, hasTarget: true))
+        let reply2Task = harness.scheduleWarmOpen { kind in
+            harness.beginOpen(kind)
+            defer { harness.endOpen(kind) }
+            await reply2Gate.enterAndWaitForRelease()
+            return .completed
+        }
+
+        proactive2Gate.release()
+        await reply2Gate.waitUntilEntered()
+        XCTAssertEqual(harness.maxConcurrentOpens, 1)
+        reply2Gate.release()
+        await reply2Task?.value
+
+        XCTAssertEqual(harness.acknowledgedRevisions, [2], "Newer reply(2) must acknowledge strictly once")
+        XCTAssertNil(harness.orchestrator.coordinator.pendingOpen, "Superseded proactive(2) must not resurrect")
+        XCTAssertEqual(
+            harness.finishedKinds,
+            [.reply(revision: 1), .proactive(revision: 1), .proactive(revision: 2), .reply(revision: 2)]
+        )
+
+        // Teardown / invalidation during delayed unwind prevents stale restoration and acknowledgement.
+        let teardownGate = WarmOpenGate()
+        harness.currentReplyRevision = 3
+        XCTAssertTrue(harness.orchestrator.noteReplyRevision(3, hasTarget: true))
+        let teardownTask = harness.scheduleWarmOpen { kind in
+            harness.beginOpen(kind)
+            defer { harness.endOpen(kind) }
+            await teardownGate.enterAndWaitForRelease()
+            return .interrupted
+        }
+        await teardownGate.waitUntilEntered()
+
+        harness.isActiveSession = false
+        harness.isSessionInvalidated = true
+        harness.orchestrator.teardown()
+        teardownGate.release()
+        await teardownTask?.value
+
+        XCTAssertNil(harness.orchestrator.coordinator.pendingOpen, "Teardown must block late restoration")
+        XCTAssertEqual(harness.acknowledgedRevisions, [2], "Teardown must prevent acknowledgement of unwinding reply(3)")
+        XCTAssertFalse(harness.orchestrator.hasInFlightRun)
     }
 }
