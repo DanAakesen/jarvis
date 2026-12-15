@@ -211,7 +211,7 @@ struct JarvisChatCalendarResultSheet: View {
                     text: message.text,
                     systemImage: message.systemImage,
                     actionTitle: message.actionTitle,
-                    action: message.action.map { run in { run(); calendarModel.dismissToast() } }
+                    action: message.action != nil ? { calendarModel.triggerToastAction() } : nil
                 )
             }
         }
@@ -234,13 +234,8 @@ struct JarvisChatCalendarResultSheet: View {
                      : "You have unsaved changes to this event.")
             }
         }
-        .onChange(of: calendarModel.editor == nil) { _, isClosed in
-            if isClosed && openedDirectEditor && calendarModel.toast == nil {
-                onClose()
-            }
-        }
-        .onChange(of: calendarModel.toast == nil) { _, cleared in
-            if cleared && openedDirectEditor && calendarModel.editor == nil {
+        .onChange(of: shouldAutoDismissDirectEditor) { _, shouldDismiss in
+            if shouldDismiss {
                 onClose()
             }
         }
@@ -248,6 +243,14 @@ struct JarvisChatCalendarResultSheet: View {
             await loadFreshEvents()
         }
         .accessibilityIdentifier("chat.native.calendar")
+    }
+
+    private var shouldAutoDismissDirectEditor: Bool {
+        openedDirectEditor
+            && calendarModel.editor == nil
+            && calendarModel.toast == nil
+            && !calendarModel.isUndoingDelete
+            && !calendarModel.isCompletingDelete
     }
 
     private var headerBar: some View {
@@ -314,7 +317,7 @@ struct JarvisChatCalendarResultSheet: View {
                                                 await calendarModel.openVerifiedEditor(
                                                     item.entry,
                                                     calendarId: item.link.calendarId,
-                                                    forceReadOnly: item.link.readOnly
+                                                    forceReadOnly: item.isReadOnly
                                                 )
                                             }
                                         }
@@ -382,12 +385,17 @@ struct JarvisChatCalendarResultSheet: View {
                     missingCount += 1
                     continue
                 }
-                let matchedCalendar = calendarModel.calendars.first { $0.id == item.calendarId }
+                let matchedCalendar = calendarModel.verifiedCalendar(for: item.calendarId)
                 verified.append(ChatVerifiedCalendarEvent(
                     link: item,
                     entry: entry,
                     calendarName: matchedCalendar?.name,
-                    isReadOnly: item.effectiveReadOnly(entry: entry, calendar: matchedCalendar)
+                    isReadOnly: item.effectiveReadOnly(
+                        entry: entry,
+                        calendar: matchedCalendar,
+                        calendarsLoaded: calendarModel.calendarsLoaded,
+                        calendarsFailed: calendarModel.calendarsFailed
+                    )
                 ))
             } catch is CancellationError {
                 return
@@ -410,7 +418,7 @@ struct JarvisChatCalendarResultSheet: View {
             await calendarModel.openVerifiedEditor(
                 only.entry,
                 calendarId: only.link.calendarId,
-                forceReadOnly: only.link.readOnly
+                forceReadOnly: only.isReadOnly
             )
             if calendarModel.editor != nil {
                 openedDirectEditor = true
@@ -820,12 +828,13 @@ struct JarvisChatTrainingResultSheet: View {
     }
 
     private func applyFilter(to sessions: [JarvisHealthSession]) -> [JarvisHealthSession] {
+        let counted = sessions.filter { $0.kind.isCountedWorkout }
         switch filter {
-        case .all: return sessions.filter { $0.kind.isCountedWorkout }
-        case .gym: return sessions.filter { $0.kind == .gym }
-        case .run: return sessions.filter { $0.kind == .run }
+        case .all: return counted
+        case .gym: return counted.filter { $0.kind == .gym }
+        case .run: return counted.filter { $0.kind == .run }
         case .activities: return sessions.filter { !$0.kind.isCountedWorkout }
-        case .group(let group): return sessions.filter { $0.muscleGroups.contains(group) }
+        case .group(let group): return counted.filter { $0.muscleGroups.contains(group) }
         }
     }
 

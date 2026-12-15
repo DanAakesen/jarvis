@@ -28,7 +28,6 @@ final class JarvisDeploymentsController {
     var versionUpgradeOption = ""
     var raiPolicyName = ""
     var showDetailedOptions = false
-    var showLegacyOptionalFields = false
 
     // Inline PATCH draft state for one deployment at a time
     var editingDeploymentName: String?
@@ -119,48 +118,20 @@ final class JarvisDeploymentsController {
     }
 
     var detailedRequestDraft: JarvisDeploymentDetailedRequest? {
-        let trimmedModel = trimmedModelName
-        let trimmedVersion = version.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedSKU = sku.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let capacityValue = Int(capacityText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             return nil
         }
-        if !optionsUnavailable, let catalogSKU = selectedCatalogSKU {
-            guard JarvisDeploymentOptionsLogic.validCapacity(capacityValue, for: catalogSKU) else {
-                return nil
-            }
-        }
-        let allowedUpgrade: String?
-        if optionsUnavailable {
-            let trimmed = versionUpgradeOption.trimmingCharacters(in: .whitespacesAndNewlines)
-            allowedUpgrade = trimmed.isEmpty ? nil : trimmed
-        } else if let advertised = selectedCatalogSKU?.versionUpgradeOptions, !advertised.isEmpty {
-            let trimmed = versionUpgradeOption.trimmingCharacters(in: .whitespacesAndNewlines)
-            allowedUpgrade = (!trimmed.isEmpty && advertised.contains(trimmed)) ? trimmed : nil
-        } else {
-            allowedUpgrade = nil
-        }
-
-        let allowedFilter: String?
-        if optionsUnavailable {
-            let trimmed = raiPolicyName.trimmingCharacters(in: .whitespacesAndNewlines)
-            allowedFilter = trimmed.isEmpty ? nil : trimmed
-        } else if supportsContentFiltersForSelectedSKU, let filters = availableContentFilters {
-            let trimmed = raiPolicyName.trimmingCharacters(in: .whitespacesAndNewlines)
-            allowedFilter = (!trimmed.isEmpty && filters.contains(trimmed)) ? trimmed : nil
-        } else {
-            allowedFilter = nil
-        }
-
-        let draft = JarvisDeploymentDetailedRequest(
-            model: trimmedModel,
-            version: trimmedVersion,
-            sku: trimmedSKU,
+        return JarvisDeploymentOptionsLogic.makeDetailedRequest(
+            model: trimmedModelName,
+            version: version,
+            sku: sku,
             capacity: capacityValue,
-            versionUpgradeOption: allowedUpgrade,
-            raiPolicyName: allowedFilter
+            versionUpgradeOption: versionUpgradeOption,
+            raiPolicyName: raiPolicyName,
+            optionsUnavailable: optionsUnavailable,
+            catalogSKU: selectedCatalogSKU,
+            availableContentFilters: availableContentFilters
         )
-        return JarvisDeploymentOptionsLogic.validDetailedRequest(draft) ? draft : nil
     }
 
     func setVisible(_ visible: Bool) {
@@ -803,8 +774,6 @@ private struct JarvisDeploymentRequestPanel: View {
     @FocusState private var versionFocused: Bool
     @FocusState private var skuFocused: Bool
     @FocusState private var capacityFocused: Bool
-    @FocusState private var upgradeFocused: Bool
-    @FocusState private var filterFocused: Bool
 
     private func copy(_ key: JarvisSettingsLocalizationKey) -> String {
         JarvisSettingsLocalization.string(key, language: language)
@@ -970,8 +939,6 @@ private struct JarvisDeploymentRequestPanel: View {
                         versionFocused = false
                         skuFocused = false
                         capacityFocused = false
-                        upgradeFocused = false
-                        filterFocused = false
                         Task {
                             await controller.submitDetailedRequest(
                                 client: client,
@@ -1066,6 +1033,8 @@ private struct JarvisDeploymentRequestPanel: View {
     }
 
     @ViewBuilder private var optionalAdvancedRows: some View {
+        // Legacy fallback (`GET /models/deployment-options` unavailable) accepts only
+        // model, version, sku, and capacity; omit optional upgrade/content-filter controls.
         if !controller.optionsUnavailable {
             if let upgrades = controller.selectedCatalogSKU?.versionUpgradeOptions, !upgrades.isEmpty {
                 let options = [JarvisSettingsDropdownRow.Option(id: "", title: JarvisSettingsLocalization.string(.providerDefault, language: language))]
@@ -1088,36 +1057,6 @@ private struct JarvisDeploymentRequestPanel: View {
                     isDisabled: readOnly || controller.isSubmitting,
                     identifier: "settings.deployment.raiPolicyName"
                 ) { controller.raiPolicyName = $0 }
-            }
-        } else {
-            JarvisSettingsNavRow(
-                title: JarvisSettingsCopy.optionalSettings,
-                showsChevron: false,
-                identifier: "settings.deployment.legacyOptional"
-            ) { controller.showLegacyOptionalFields.toggle() }
-            if controller.showLegacyOptionalFields {
-                JarvisSettingsRow(title: JarvisSettingsCopy.versionUpgradeOption, trailingFills: true) {
-                    JarvisSettingsTextEntry(
-                        text: $controller.versionUpgradeOption,
-                        placeholder: "Optional",
-                        identifier: "settings.deployment.versionUpgradeOption",
-                        focus: $upgradeFocused
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .disabled(readOnly || controller.isSubmitting)
-                }
-                JarvisSettingsRow(title: JarvisSettingsCopy.contentFilter, trailingFills: true) {
-                    JarvisSettingsTextEntry(
-                        text: $controller.raiPolicyName,
-                        placeholder: "Optional",
-                        identifier: "settings.deployment.raiPolicyName",
-                        focus: $filterFocused
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .disabled(readOnly || controller.isSubmitting)
-                }
             }
         }
     }

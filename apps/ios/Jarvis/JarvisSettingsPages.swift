@@ -182,6 +182,7 @@ struct JarvisSettingsModelsPage: View {
 
     private var chatModels: [String] {
         JarvisDeploymentOptionsLogic.selectableCompatibleNames(
+            forRole: "chat",
             roleOptions: model.options("jarvisModels"),
             deployments: deploymentsController.managedDeployments,
             usableCatalogue: deploymentsController.catalogue
@@ -209,6 +210,7 @@ struct JarvisSettingsModelsPage: View {
     private func selectableModels(for role: String) -> [String] {
         let raw = model.response?.options["roles"]?[role]?["models"]?.arrayValues ?? []
         return JarvisDeploymentOptionsLogic.selectableCompatibleNames(
+            forRole: role,
             roleOptions: raw,
             deployments: deploymentsController.managedDeployments,
             usableCatalogue: deploymentsController.catalogue

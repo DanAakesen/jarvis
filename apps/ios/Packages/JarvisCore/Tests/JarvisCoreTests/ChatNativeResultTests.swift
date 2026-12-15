@@ -190,7 +190,7 @@ final class ChatNativeResultTests: XCTestCase {
           ],
           "nativeResults": [
             { "version": 1, "blockId": "\(blockA)", "kind": "cost", "source": "usage", "period": "30d" },
-            { "version": 1, "blockId": "\(blockA.uppercased())", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(blockA)", "kind": "cost", "source": "usage", "period": "7d" },
             { "version": 2, "blockId": "\(blockD)", "kind": "cost", "source": "usage", "period": "7d" },
             { "version": 1, "blockId": "\(blockD)", "kind": "cost", "source": "usage", "period": "30d" },
             { "version": 1, "blockId": "\(blockB)", "kind": "cost", "source": "usage", "period": "today" }
@@ -215,7 +215,7 @@ final class ChatNativeResultTests: XCTestCase {
           "at": "2026-04-14T10:00:00Z",
           "blocks": [
             \(listViewBlockJSON(id: blockA, type: "view", title: "First A")),
-            \(listViewBlockJSON(id: blockA.uppercased(), type: "view", title: "Second A")),
+            \(listViewBlockJSON(id: blockA, type: "view", title: "Second A")),
             \(listViewBlockJSON(id: blockB, type: "view", title: "Unique B"))
           ],
           "nativeResults": [
@@ -230,6 +230,110 @@ final class ChatNativeResultTests: XCTestCase {
         let expectedResultB = try XCTUnwrap(ChatNativeResult(blockId: blockB, payload: .cost(expectedB)))
         XCTAssertEqual(message.blocks.count, 3)
         XCTAssertEqual(message.nativeResults, [expectedResultB])
+    }
+
+    func testContractParityRejectsArtifactVersionC1ControlsOversizedIdsUppercaseIdsDuplicatesAndLongTraining() throws {
+        // 1. artifactVersion targets on view and voice-window are rejected.
+        let json = """
+        {
+          "id": "m-parity",
+          "sessionId": "s1",
+          "role": "jarvis",
+          "text": "Contract parity",
+          "at": "2026-04-14T10:00:00Z",
+          "blocks": [
+            {
+              "version": 1,
+              "id": "\(blockA)",
+              "type": "view",
+              "artifactVersion": 1,
+              "title": "Versioned view",
+              "source": { "label": "Jarvis", "issuedAt": "2026-04-14T10:00:00Z" },
+              "summary": "Has artifactVersion",
+              "data": {
+                "view": {
+                  "version": 1,
+                  "title": "Versioned view",
+                  "renderer": "list",
+                  "source": { "id": "tasks", "status": "complete" },
+                  "data": { "items": [{ "title": "A" }] }
+                }
+              }
+            },
+            {
+              "version": 1,
+              "id": "\(blockB)",
+              "type": "voice-window",
+              "artifactVersion": 2,
+              "title": "Versioned voice window",
+              "source": { "label": "Jarvis", "issuedAt": "2026-04-14T10:00:00Z" },
+              "summary": "Has artifactVersion",
+              "data": {
+                "view": {
+                  "version": 1,
+                  "title": "Versioned voice window",
+                  "renderer": "list",
+                  "source": { "id": "tasks", "status": "complete" },
+                  "data": { "items": [{ "title": "B" }] }
+                }
+              }
+            },
+            \(listViewBlockJSON(id: blockC, type: "view", title: "Plain C"))
+          ],
+          "nativeResults": [
+            { "version": 1, "blockId": "\(blockA)", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(blockB)", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(blockC.uppercased())", "kind": "cost", "source": "usage", "period": "7d" },
+            { "version": 1, "blockId": "\(blockC)", "kind": "cost", "source": "usage", "period": "7d", "extra": true }
+          ]
+        }
+        """
+        let message = try JSONDecoder().decode(ChatMessage.self, from: Data(json.utf8))
+        XCTAssertFalse(ChatNativeResult.isEligibleTargetBlock(message.blocks[0]))
+        XCTAssertFalse(ChatNativeResult.isEligibleTargetBlock(message.blocks[1]))
+        XCTAssertTrue(ChatNativeResult.isEligibleTargetBlock(message.blocks[2]))
+        XCTAssertTrue(message.nativeResults.isEmpty)
+
+        // 2. Exact lowercase UUID v4 only.
+        let cost = try XCTUnwrap(ChatNativeResult.CostLink(source: .usage, period: .today))
+        XCTAssertNil(ChatNativeResult(blockId: blockA.uppercased(), payload: .cost(cost)))
+        XCTAssertNil(ChatNativeResult(blockId: "11111111-1111-1111-8111-111111111111", payload: .cost(cost)))
+
+        // 3. eventId up to 1024, calendarId up to 512, reject C0 and C1 control characters.
+        XCTAssertNotNil(ChatNativeResult.CalendarEventLink(
+            eventId: String(repeating: "e", count: 1024),
+            calendarId: String(repeating: "c", count: 512),
+            readOnly: false
+        ))
+        XCTAssertNil(ChatNativeResult.CalendarEventLink(
+            eventId: String(repeating: "e", count: 1025),
+            calendarId: "primary",
+            readOnly: false
+        ))
+        XCTAssertNil(ChatNativeResult.CalendarEventLink(
+            eventId: "evt-1",
+            calendarId: String(repeating: "c", count: 513),
+            readOnly: false
+        ))
+        XCTAssertNil(ChatNativeResult.CalendarEventLink(
+            eventId: "evt\u{0085}1",
+            calendarId: "primary",
+            readOnly: false
+        ))
+        XCTAssertNil(ChatNativeResult.CalendarEventLink(
+            eventId: "evt-1",
+            calendarId: "cal\u{009F}1",
+            readOnly: false
+        ))
+
+        // 4. Duplicate (calendarId, eventId) pairs are rejected rather than merged.
+        let evA = try XCTUnwrap(ChatNativeResult.CalendarEventLink(eventId: "evt-1", calendarId: "primary", readOnly: false))
+        let evADup = try XCTUnwrap(ChatNativeResult.CalendarEventLink(eventId: "evt-1", calendarId: "primary", readOnly: true))
+        XCTAssertNil(ChatNativeResult.CalendarLink(events: [evA, evADup]))
+
+        // 5. Training date range respects maxTrainingDays == 366.
+        XCTAssertNotNil(ChatNativeResult.TrainingLink(startDate: "2025-01-01", endDate: "2026-01-02"))
+        XCTAssertNil(ChatNativeResult.TrainingLink(startDate: "2025-01-01", endDate: "2026-01-03"))
     }
 
     func testOversizedNativeResultsArrayOverEightIsDroppedCompletely() throws {
@@ -509,6 +613,27 @@ final class ChatNativeResultTests: XCTestCase {
         )
         XCTAssertTrue(writableLink.effectiveReadOnly(entry: exact, calendar: readOnlyCalendar))
         XCTAssertFalse(writableLink.effectiveReadOnly(entry: exact, calendar: writableCalendar))
+
+        // Google events omit readOnly; editing requires fresh verified writable calendar permission.
+        let googleEvent = JarvisTodayCalendarEntry(
+            id: "evt-123", title: "Google meeting", start: start, end: end,
+            calendarId: "cal-work", readOnly: nil
+        )
+        XCTAssertFalse(writableLink.effectiveReadOnly(
+            entry: googleEvent, calendar: writableCalendar, calendarsLoaded: true, calendarsFailed: false
+        ))
+        XCTAssertTrue(writableLink.effectiveReadOnly(
+            entry: googleEvent, calendar: readOnlyCalendar, calendarsLoaded: true, calendarsFailed: false
+        ))
+        XCTAssertTrue(writableLink.effectiveReadOnly(
+            entry: googleEvent, calendar: nil, calendarsLoaded: true, calendarsFailed: false
+        ))
+        XCTAssertTrue(writableLink.effectiveReadOnly(
+            entry: googleEvent, calendar: writableCalendar, calendarsLoaded: true, calendarsFailed: true
+        ))
+        XCTAssertTrue(writableLink.effectiveReadOnly(
+            entry: googleEvent, calendar: writableCalendar, calendarsLoaded: false, calendarsFailed: false
+        ))
     }
 
     func testNonRichBlocksCannotReceiveNativeResults() throws {

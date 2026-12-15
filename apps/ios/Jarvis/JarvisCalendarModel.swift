@@ -97,12 +97,15 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     var editor: JarvisCalendarEditSession?
     /// True while the day view moves an event or holds an empty slot, so the sideways paging stands aside.
     var isHandlingEvent = false
+    var isCompletingDelete = false
+    var isUndoingDelete = false
     var toast: JarvisCalendarToast?
     var pendingMove: JarvisCalendarPendingMove?
     /// A new event or a "this and later" change is waiting for the owner to choose before another editor opens.
     var unsavedPrompt: JarvisCalendarUnsavedPrompt?
     var isCalendarsPresented = false
     @ObservationIgnored private var movingIds: Set<String> = []
+    @ObservationIgnored private var consumedUndoTokens: Set<UUID> = []
     @ObservationIgnored private var unsavedAnswer: CheckedContinuation<JarvisCalendarUnsavedChoice, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var isReplacingEditor = false
@@ -449,8 +452,16 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         guard await prepareForNewEditor() else { return }
         var draft = CalendarEventDraft(entry)
         draft.calendarId = calendarId
-        let matchedCalendar = calendars.first(where: { $0.id == calendarId })
-        let effectiveReadOnly = forceReadOnly || entry.readOnly == true || matchedCalendar?.isReadOnly == true
+        let matchedCalendar = verifiedCalendar(for: calendarId)
+        let effectiveReadOnly: Bool = {
+            if forceReadOnly || entry.readOnly == true { return true }
+            if let matchedCalendar, matchedCalendar.isReadOnly { return true }
+            if entry.readOnly == nil {
+                guard let matchedCalendar else { return true }
+                return matchedCalendar.isReadOnly
+            }
+            return false
+        }()
         editor = makeSession(
             draft,
             readOnly: effectiveReadOnly,
@@ -534,18 +545,39 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
             onSaved: { [weak self] in await self?.didChange() },
             onDeleted: { [weak self] undo in
                 guard let self else { return }
+                self.isCompletingDelete = true
+                defer { self.isCompletingDelete = false }
                 self.editor = nil
                 if let undo {
+                    let undoToken = UUID()
                     self.show(JarvisCalendarToast(
                         text: "Event deleted. Undo brings it back without guests.", systemImage: "trash",
                         actionTitle: "Undo", action: { [weak self] in
-                            Task {
+                            guard let self,
+                                  !self.isUndoingDelete,
+                                  self.consumedUndoTokens.insert(undoToken).inserted else { return }
+                            self.isUndoingDelete = true
+                            self.toastTask?.cancel()
+                            self.toastTask = nil
+                            let restoringToast = JarvisCalendarToast(
+                                text: "Restoring event…",
+                                systemImage: "arrow.uturn.backward"
+                            )
+                            let restoringId = restoringToast.id
+                            self.toast = restoringToast
+                            Task { @MainActor in
+                                defer { self.isUndoingDelete = false }
                                 do {
                                     try await undo()
-                                    await self?.didChange()
+                                    await self.didChange()
+                                    if self.toast?.id == restoringId {
+                                        self.dismissToast()
+                                    }
                                 } catch {
-                                    self?.show(JarvisCalendarToast(
-                                        text: "Could not bring the event back.", systemImage: "exclamationmark.circle"))
+                                    self.show(JarvisCalendarToast(
+                                        text: "Could not bring the event back.",
+                                        systemImage: "exclamationmark.circle"
+                                    ))
                                 }
                             }
                         }))
@@ -657,5 +689,29 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         }
     }
 
-    func dismissToast() { toast = nil }
+    func verifiedCalendar(for calendarId: String) -> JarvisCalendarInfo? {
+        guard calendarsLoaded, !calendarsFailed else { return nil }
+        if let exact = calendars.first(where: { $0.id == calendarId }) {
+            return exact
+        }
+        if calendarId == "primary" {
+            return calendars.first(where: \.primary)
+        }
+        return nil
+    }
+
+    func dismissToast() {
+        toastTask?.cancel()
+        toastTask = nil
+        toast = nil
+    }
+
+    func triggerToastAction() {
+        guard let current = toast, let action = current.action else { return }
+        let originalId = current.id
+        action()
+        if toast?.id == originalId {
+            dismissToast()
+        }
+    }
 }

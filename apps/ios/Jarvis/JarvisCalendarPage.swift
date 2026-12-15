@@ -215,7 +215,7 @@ struct JarvisCalendarPage: View {
             if let message = model.toast {
                 JarvisToast(
                     text: message.text, systemImage: message.systemImage, actionTitle: message.actionTitle,
-                    action: message.action.map { run in { run(); model.dismissToast() } }
+                    action: message.action != nil ? { model.triggerToastAction() } : nil
                 )
                 .transition(.opacity)
             }

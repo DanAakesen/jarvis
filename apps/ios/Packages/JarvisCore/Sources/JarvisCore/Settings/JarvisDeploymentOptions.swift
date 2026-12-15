@@ -388,10 +388,103 @@ public enum JarvisDeploymentOptionsLogic {
         sku?.supportsContentFilter == true && !(contentFilters ?? []).isEmpty
     }
 
-    /// Intersects compatible role/model names from `/settings` (`options.roles` / `options.jarvisModels`)
-    /// with usable deployments from `/models` and `Succeeded` state from `/models/deployment-options`.
-    /// Never offers pending or failed deployments, never invents unverified names, never auto-switches
-    /// selections, and preserves legitimate legacy/non-Foundry role options that do not overlap `/models`.
+    /// Roles backed by Foundry ARM deployments (`apps/backend/src/core/model-catalog.ts`).
+    /// Non-Foundry roles (`codex`, `image`, `copilot`, and other external providers) keep
+    /// server-provided options untouched even when some model names overlap Foundry deployments.
+    public static let foundryBackedRoles: Set<String> = ["chat", "vision", "voice", "embedding"]
+
+    public static func isFoundryBackedRole(_ role: String) -> Bool {
+        foundryBackedRoles.contains(role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// Builds and validates a detailed deployment request payload.
+    /// When `GET /models/deployment-options` is unavailable, legacy `POST /models/deployments`
+    /// only accepts `model`, `version`, `sku`, and `capacity`, so optional upgrade and
+    /// content-filter fields are omitted from the outgoing payload without clearing draft text.
+    public static func makeDetailedRequest(
+        model: String,
+        version: String,
+        sku: String,
+        capacity: Int,
+        versionUpgradeOption: String? = nil,
+        raiPolicyName: String? = nil,
+        optionsUnavailable: Bool,
+        catalogSKU: JarvisDeploymentCatalogSKU? = nil,
+        availableContentFilters: [String]? = nil
+    ) -> JarvisDeploymentDetailedRequest? {
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedVersion = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSKU = sku.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !optionsUnavailable, let catalogSKU {
+            guard validCapacity(capacity, for: catalogSKU) else {
+                return nil
+            }
+        }
+
+        let allowedUpgrade: String?
+        let allowedFilter: String?
+        if optionsUnavailable {
+            allowedUpgrade = nil
+            allowedFilter = nil
+        } else {
+            if let advertised = catalogSKU?.versionUpgradeOptions, !advertised.isEmpty {
+                let trimmed = (versionUpgradeOption ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                allowedUpgrade = (!trimmed.isEmpty && advertised.contains(trimmed)) ? trimmed : nil
+            } else {
+                allowedUpgrade = nil
+            }
+            if supportsContentFilters(sku: catalogSKU, contentFilters: availableContentFilters),
+               let filters = availableContentFilters {
+                let trimmed = (raiPolicyName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                allowedFilter = (!trimmed.isEmpty && filters.contains(trimmed)) ? trimmed : nil
+            } else {
+                allowedFilter = nil
+            }
+        }
+
+        let draft = JarvisDeploymentDetailedRequest(
+            model: trimmedModel,
+            version: trimmedVersion,
+            sku: trimmedSKU,
+            capacity: capacity,
+            versionUpgradeOption: allowedUpgrade,
+            raiPolicyName: allowedFilter
+        )
+        return validDetailedRequest(draft) ? draft : nil
+    }
+
+    /// Role-aware model filtering for `/settings` role pickers (`options.roles` / `options.jarvisModels`).
+    /// Applies deployed-catalogue and `Succeeded`-state filtering ONLY to Foundry-backed roles
+    /// (`chat`, `vision`, `voice`, `embedding`). Preserves server-provided options verbatim for
+    /// `codex`, `image`, `copilot`, and other non-Foundry provider roles even when names overlap
+    /// deployed or pending Foundry entries.
+    public static func selectableCompatibleNames(
+        forRole role: String,
+        roleOptions: [String],
+        deployments: [JarvisManagedDeployment],
+        usableCatalogue: JarvisModelCatalogue?
+    ) -> [String] {
+        guard isFoundryBackedRole(role) else {
+            return roleOptions
+        }
+        let managedByName = Dictionary(
+            deployments.map { ($0.name, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let withoutBlocked = roleOptions.filter { name in
+            guard let managed = managedByName[name] else { return true }
+            return managed.isSucceeded
+        }
+        guard let usableCatalogue, !usableCatalogue.deployments.isEmpty else {
+            return withoutBlocked
+        }
+        let usableNames = Set(usableCatalogue.deployments.map(\.name))
+        return withoutBlocked.filter { usableNames.contains($0) }
+    }
+
+    /// Intersects compatible Foundry model names with usable deployments from `/models` and
+    /// `Succeeded` state from `/models/deployment-options`. Prefer `selectableCompatibleNames(forRole:...)`
+    /// for role pickers so non-Foundry roles preserve all server-provided options.
     public static func selectableCompatibleNames(
         roleOptions: [String],
         deployments: [JarvisManagedDeployment],

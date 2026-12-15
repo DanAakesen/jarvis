@@ -7,6 +7,9 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
     public static let supportedVersion = 1
     public static let maximumCount = 8
     public static let maximumCalendarEvents = 50
+    public static let maximumTrainingDays = 366
+    public static let maximumEventIdLength = 1024
+    public static let maximumCalendarIdLength = 512
 
     public enum Kind: String, Codable, Equatable, Hashable, Sendable {
         case task
@@ -42,11 +45,13 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
         public let calendarId: String
         public let readOnly: Bool
 
-        public var id: String { "\(calendarId)::\(eventId)" }
+        public var id: String { "\(calendarId)\0\(eventId)" }
 
         public init?(eventId: String, calendarId: String, readOnly: Bool) {
-            guard ChatNativeResult.isExactIdentifier(eventId),
-                  ChatNativeResult.isExactIdentifier(calendarId) else { return nil }
+            guard ChatNativeResult.isExactIdentifier(eventId, maxLength: ChatNativeResult.maximumEventIdLength),
+                  ChatNativeResult.isExactIdentifier(calendarId, maxLength: ChatNativeResult.maximumCalendarIdLength) else {
+                return nil
+            }
             self.eventId = eventId
             self.calendarId = calendarId
             self.readOnly = readOnly
@@ -58,8 +63,21 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
         }
 
         /// Any read-only signal (server link, fresh event, or calendar metadata) locks editing.
-        public func effectiveReadOnly(entry: JarvisTodayCalendarEntry, calendar: JarvisCalendarInfo?) -> Bool {
-            readOnly || entry.readOnly == true || calendar?.isReadOnly == true
+        /// When a fresh event omits `readOnly` (as Google Calendar events do), editing requires a
+        /// freshly verified writable calendar from a successful calendar list load.
+        public func effectiveReadOnly(
+            entry: JarvisTodayCalendarEntry,
+            calendar: JarvisCalendarInfo?,
+            calendarsLoaded: Bool = true,
+            calendarsFailed: Bool = false
+        ) -> Bool {
+            if readOnly || entry.readOnly == true { return true }
+            if let calendar, calendar.isReadOnly { return true }
+            if entry.readOnly == nil {
+                guard calendarsLoaded, !calendarsFailed, let calendar else { return true }
+                return calendar.isReadOnly
+            }
+            return false
         }
     }
 
@@ -68,22 +86,13 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
 
         public init?(events: [CalendarEventLink]) {
             guard !events.isEmpty, events.count <= ChatNativeResult.maximumCalendarEvents else { return nil }
-            var order: [String] = []
-            var byKey: [String: CalendarEventLink] = [:]
+            var seen: Set<String> = []
+            seen.reserveCapacity(events.count)
             for event in events {
-                if let existing = byKey[event.id] {
-                    if !existing.readOnly, event.readOnly,
-                       let merged = CalendarEventLink(eventId: event.eventId, calendarId: event.calendarId, readOnly: true) {
-                        byKey[event.id] = merged
-                    }
-                } else {
-                    order.append(event.id)
-                    byKey[event.id] = event
-                }
+                let key = "\(event.calendarId)\0\(event.eventId)"
+                guard seen.insert(key).inserted else { return nil }
             }
-            let deduped = order.compactMap { byKey[$0] }
-            guard !deduped.isEmpty else { return nil }
-            self.events = deduped
+            self.events = events
         }
     }
 
@@ -92,7 +101,9 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
         public let endDate: String
 
         public init?(startDate: String, endDate: String) {
-            guard JarvisHealthPeriod(startDate: startDate, endDate: endDate) != nil else { return nil }
+            guard let period = JarvisHealthPeriod(startDate: startDate, endDate: endDate),
+                  period.dayCount >= 1,
+                  (period.dayCount - 1) <= ChatNativeResult.maximumTrainingDays else { return nil }
             self.startDate = startDate
             self.endDate = endDate
         }
@@ -160,27 +171,33 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
     }
 
     public init?(version: Int = ChatNativeResult.supportedVersion, blockId: String, payload: Payload) {
-        guard version == Self.supportedVersion, Self.parsedUUID(blockId) != nil else { return nil }
+        guard version == Self.supportedVersion, Self.isExactUUIDv4(blockId) else { return nil }
         self.version = version
-        self.blockId = blockId
-        self.payload = payload
-    }
-
-    private func rebound(toBlockId blockId: String) -> ChatNativeResult {
-        ChatNativeResult(validatedVersion: version, blockId: blockId, payload: payload)
-    }
-
-    private init(validatedVersion: Int, blockId: String, payload: Payload) {
-        self.version = validatedVersion
         self.blockId = blockId
         self.payload = payload
     }
 
     // MARK: Validation helpers
 
-    static func parsedUUID(_ value: String) -> UUID? {
-        guard value.trimmingCharacters(in: .whitespacesAndNewlines) == value else { return nil }
-        return UUID(uuidString: value)
+    /// Matches server `uuidV4Pattern` in `packages/contracts/src/native-results.js` (exact lowercase UUID v4).
+    static func isExactUUIDv4(_ value: String) -> Bool {
+        let scalars = Array(value.unicodeScalars)
+        guard scalars.count == 36 else { return false }
+        for (index, scalar) in scalars.enumerated() {
+            let v = scalar.value
+            if index == 8 || index == 13 || index == 18 || index == 23 {
+                guard v == 45 else { return false } // '-'
+            } else if index == 14 {
+                guard v == 52 else { return false } // '4'
+            } else if index == 19 {
+                guard v == 56 || v == 57 || v == 97 || v == 98 else { return false } // [89ab]
+            } else {
+                let isDigit = v >= 48 && v <= 57 // 0-9
+                let isLowerHex = v >= 97 && v <= 102 // a-f
+                guard isDigit || isLowerHex else { return false }
+            }
+        }
+        return true
     }
 
     static func isLowercaseHex64(_ value: String) -> Bool {
@@ -195,17 +212,23 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
         return true
     }
 
-    static func isExactIdentifier(_ value: String) -> Bool {
-        guard !value.isEmpty, value.count <= 512,
+    /// Matches server `isExactIdentifier` in `packages/contracts/src/native-results.js`:
+    /// non-empty, exact trimmed string, UTF-16 length `<= maxLength`, and no C0 (`< 0x20`) or C1 (`0x7F...0x9F`) controls.
+    static func isExactIdentifier(_ value: String, maxLength: Int) -> Bool {
+        guard !value.isEmpty, value.utf16.count <= maxLength,
               value.trimmingCharacters(in: .whitespacesAndNewlines) == value else { return false }
-        return !value.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+        return !value.unicodeScalars.contains { $0.value < 0x20 || ($0.value >= 0x7F && $0.value <= 0x9F) }
     }
 
-    /// Only confirmed same-message `view`, `chart`, or archived `voice-window` blocks with valid UUIDs are eligible.
-    /// Sandboxed HTML apps, image views/artifacts, and unsupported blocks are excluded from native actions.
+    /// Only confirmed same-message `view`, `chart`, or archived `voice-window` blocks with exact lowercase UUID v4 IDs
+    /// are eligible. `view`/`voice-window` blocks carrying `artifactVersion`, sandboxed HTML apps, image views/artifacts,
+    /// and unsupported blocks are excluded from native actions.
     public static func isEligibleTargetBlock(_ block: ChatBlock) -> Bool {
         guard block.type == "view" || block.type == "chart" || block.type == "voice-window" else { return false }
-        guard parsedUUID(block.id) != nil else { return false }
+        guard isExactUUIDv4(block.id) else { return false }
+        if block.type == "view" || block.type == "voice-window" {
+            guard block.artifactVersion == nil else { return false }
+        }
         switch block.content {
         case .chart:
             return true
@@ -223,6 +246,13 @@ public struct ChatNativeResult: Equatable, Hashable, Sendable, Identifiable {
 }
 
 extension ChatNativeResult: Codable {
+    private struct DynamicKey: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
     fileprivate enum Keys: String, CodingKey {
         case version, blockId, kind
         case taskId, taskVersion, done
@@ -235,25 +265,61 @@ extension ChatNativeResult: Codable {
         let eventId: String
         let calendarId: String
         let readOnly: Bool
+
+        private enum EventKeys: String, CodingKey {
+            case eventId, calendarId, readOnly
+        }
+
+        private static let allowedKeys: Set<String> = ["eventId", "calendarId", "readOnly"]
+
+        init(eventId: String, calendarId: String, readOnly: Bool) {
+            self.eventId = eventId
+            self.calendarId = calendarId
+            self.readOnly = readOnly
+        }
+
+        init(from decoder: Decoder) throws {
+            let allKeys = Set(try decoder.container(keyedBy: DynamicKey.self).allKeys.map(\.stringValue))
+            guard allKeys == Self.allowedKeys else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Unexpected calendar event keys")
+                )
+            }
+            let container = try decoder.container(keyedBy: EventKeys.self)
+            eventId = try container.decode(String.self, forKey: .eventId)
+            calendarId = try container.decode(String.self, forKey: .calendarId)
+            readOnly = try container.decode(Bool.self, forKey: .readOnly)
+        }
     }
+
+    private static let taskKeys: Set<String> = ["version", "blockId", "kind", "taskId", "taskVersion", "done"]
+    private static let calendarKeys: Set<String> = ["version", "blockId", "kind", "events"]
+    private static let trainingKeys: Set<String> = ["version", "blockId", "kind", "startDate", "endDate"]
+    private static let costKeys: Set<String> = ["version", "blockId", "kind", "source", "period"]
 
     public init(from decoder: Decoder) throws {
+        let allKeys = Set(try decoder.container(keyedBy: DynamicKey.self).allKeys.map(\.stringValue))
         let container = try decoder.container(keyedBy: Keys.self)
-        try self.init(from: container)
-    }
-
-    fileprivate init(from container: KeyedDecodingContainer<Keys>) throws {
         let version = try container.decode(Int.self, forKey: .version)
         guard version == Self.supportedVersion else {
             throw DecodingError.dataCorruptedError(forKey: .version, in: container, debugDescription: "Unsupported nativeResult version")
         }
         let blockId = try container.decode(String.self, forKey: .blockId)
-        guard Self.parsedUUID(blockId) != nil else {
+        guard Self.isExactUUIDv4(blockId) else {
             throw DecodingError.dataCorruptedError(forKey: .blockId, in: container, debugDescription: "Invalid nativeResult blockId UUID")
         }
         let rawKind = try container.decode(String.self, forKey: .kind)
         guard let kind = Kind(rawValue: rawKind) else {
             throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "Unsupported nativeResult kind")
+        }
+        let expectedKeys: Set<String> = switch kind {
+        case .task: Self.taskKeys
+        case .calendar: Self.calendarKeys
+        case .training: Self.trainingKeys
+        case .cost: Self.costKeys
+        }
+        guard allKeys == expectedKeys else {
+            throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "Unexpected nativeResult keys")
         }
         let payload: Payload
         switch kind {
@@ -279,7 +345,7 @@ extension ChatNativeResult: Codable {
                 validated.append(link)
             }
             guard let link = CalendarLink(events: validated) else {
-                throw DecodingError.dataCorruptedError(forKey: .events, in: container, debugDescription: "Empty calendar links")
+                throw DecodingError.dataCorruptedError(forKey: .events, in: container, debugDescription: "Duplicate or empty calendar links")
             }
             payload = .calendar(link)
         case .training:
@@ -329,26 +395,22 @@ extension ChatNativeResult: Codable {
 extension ChatNativeResult {
     private struct RawEntry: Decodable {
         let result: ChatNativeResult?
-        let rawBlockUUID: UUID?
+        let rawBlockId: String?
 
         init(from decoder: Decoder) throws {
             guard let container = try? decoder.container(keyedBy: Keys.self) else {
-                self.rawBlockUUID = nil
+                self.rawBlockId = nil
                 self.result = nil
                 return
             }
-            if let rawId = try? container.decode(String.self, forKey: .blockId) {
-                self.rawBlockUUID = ChatNativeResult.parsedUUID(rawId)
-            } else {
-                self.rawBlockUUID = nil
-            }
-            self.result = try? ChatNativeResult(from: container)
+            self.rawBlockId = try? container.decode(String.self, forKey: .blockId)
+            self.result = try? ChatNativeResult(from: decoder)
         }
     }
 
     /// Lossily reads optional `nativeResults` for an authenticated Jarvis message: drops oversized arrays (>8),
-    /// unsupported/malformed/unmatched entries, links to duplicated or ineligible blocks (including HTML/image
-    /// artifacts), and all competing entries for the same block UUID while keeping unrelated valid links.
+    /// unsupported/malformed/unmatched entries, links to duplicated or ineligible blocks (including `artifactVersion`,
+    /// HTML, and image artifacts), and all competing entries for the same exact block ID while keeping unrelated valid links.
     static func decodeLossy<Key: CodingKey>(
         from container: KeyedDecodingContainer<Key>,
         forKey key: Key,
@@ -356,25 +418,23 @@ extension ChatNativeResult {
         blocks: [ChatBlock]
     ) -> [ChatNativeResult] {
         guard role == .jarvis else { return [] }
-        var blockUUIDCounts: [UUID: Int] = [:]
+        var blockIdCounts: [String: Int] = [:]
         for block in blocks {
-            if let uuid = parsedUUID(block.id) {
-                blockUUIDCounts[uuid, default: 0] += 1
-            }
+            blockIdCounts[block.id, default: 0] += 1
         }
-        var eligibleByUUID: [UUID: String] = [:]
+        var eligibleBlockIds: Set<String> = []
         for block in blocks where isEligibleTargetBlock(block) {
-            if let uuid = parsedUUID(block.id), blockUUIDCounts[uuid] == 1 {
-                eligibleByUUID[uuid] = block.id
+            if blockIdCounts[block.id] == 1 {
+                eligibleBlockIds.insert(block.id)
             }
         }
-        guard !eligibleByUUID.isEmpty,
+        guard !eligibleBlockIds.isEmpty,
               var list = try? container.nestedUnkeyedContainer(forKey: key) else { return [] }
         if let count = list.count, count > maximumCount { return [] }
 
         var rawEntries: [RawEntry] = []
         rawEntries.reserveCapacity(min(list.count ?? maximumCount, maximumCount))
-        var entryUUIDCounts: [UUID: Int] = [:]
+        var entryBlockIdCounts: [String: Int] = [:]
         var rawCount = 0
 
         while !list.isAtEnd {
@@ -387,8 +447,8 @@ extension ChatNativeResult {
                 return []
             }
             if let entry {
-                if let uuid = entry.rawBlockUUID {
-                    entryUUIDCounts[uuid, default: 0] += 1
+                if let rawBlockId = entry.rawBlockId {
+                    entryBlockIdCounts[rawBlockId, default: 0] += 1
                 }
                 rawEntries.append(entry)
             }
@@ -398,10 +458,9 @@ extension ChatNativeResult {
         results.reserveCapacity(rawEntries.count)
         for entry in rawEntries {
             guard let item = entry.result,
-                  let uuid = entry.rawBlockUUID,
-                  entryUUIDCounts[uuid] == 1,
-                  let targetBlockId = eligibleByUUID[uuid] else { continue }
-            results.append(item.rebound(toBlockId: targetBlockId))
+                  eligibleBlockIds.contains(item.blockId),
+                  entryBlockIdCounts[item.blockId] == 1 else { continue }
+            results.append(item)
         }
         return results
     }

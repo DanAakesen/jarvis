@@ -435,8 +435,8 @@ struct JarvisHealthTrainingTab: View {
         case .activities: return windowSessions.filter { !$0.kind.isCountedWorkout }
         case .group(let group):
             // Older workouts are not all loaded, so a result there would look complete and not be.
-            guard let from = snapshot.savedWorkoutsFrom else { return windowSessions.filter { $0.muscleGroups.contains(group) } }
-            return windowSessions.filter { $0.muscleGroups.contains(group) && $0.day >= from }
+            guard let from = snapshot.savedWorkoutsFrom else { return windowCountedSessions.filter { $0.muscleGroups.contains(group) } }
+            return windowCountedSessions.filter { $0.muscleGroups.contains(group) && $0.day >= from }
         }
     }
 

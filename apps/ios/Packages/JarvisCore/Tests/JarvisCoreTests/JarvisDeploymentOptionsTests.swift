@@ -174,13 +174,55 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
         XCTAssertEqual(sent?.keys.sorted(), ["capacity", "raiPolicyName"])
     }
 
-    func testOptionsUnavailableFallbackDetection() {
+    func testOptionsUnavailableFallbackDetection() throws {
         XCTAssertTrue(JarvisDeploymentOptionsLogic.isOptionsRouteUnavailable(JarvisSettingsClientError.notFound))
         XCTAssertTrue(JarvisDeploymentOptionsLogic.isOptionsRouteUnavailable(JarvisSettingsClientError.httpStatus(501)))
         XCTAssertTrue(JarvisDeploymentOptionsLogic.isOptionsRouteUnavailable(
             JarvisSettingsClientError.serverError(status: 503, message: "Down", code: "unavailable")
         ))
         XCTAssertFalse(JarvisDeploymentOptionsLogic.isOptionsRouteUnavailable(JarvisSettingsClientError.httpStatus(403)))
+
+        // Legacy fallback omits optional upgrade/content-filter fields even if draft text is present.
+        let legacyDraft = try XCTUnwrap(JarvisDeploymentOptionsLogic.makeDetailedRequest(
+            model: "gpt-6.1-terra",
+            version: "2026-04-01",
+            sku: "GlobalStandard",
+            capacity: 10,
+            versionUpgradeOption: "OnceNewDefaultVersionAvailable",
+            raiPolicyName: "Microsoft.DefaultV2",
+            optionsUnavailable: true
+        ))
+        XCTAssertNil(legacyDraft.versionUpgradeOption)
+        XCTAssertNil(legacyDraft.raiPolicyName)
+        let encodedLegacy = try JSONEncoder().encode(legacyDraft)
+        let legacyJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedLegacy) as? [String: Any])
+        XCTAssertEqual(Set(legacyJSON.keys), Set(["model", "version", "sku", "capacity"]))
+
+        // When options are available, advertised upgrade and content filter values are sent.
+        let skuWithOptions = JarvisDeploymentCatalogSKU(
+            sku: "GlobalStandard",
+            minCapacity: 1,
+            maxCapacity: 100,
+            capacityStep: 1,
+            defaultCapacity: 10,
+            availableCapacity: 50,
+            quotaRemaining: 50,
+            versionUpgradeOptions: ["OnceNewDefaultVersionAvailable"],
+            supportsContentFilter: true
+        )
+        let fullDraft = try XCTUnwrap(JarvisDeploymentOptionsLogic.makeDetailedRequest(
+            model: "gpt-6.1-terra",
+            version: "2026-04-01",
+            sku: "GlobalStandard",
+            capacity: 10,
+            versionUpgradeOption: "OnceNewDefaultVersionAvailable",
+            raiPolicyName: "Microsoft.DefaultV2",
+            optionsUnavailable: false,
+            catalogSKU: skuWithOptions,
+            availableContentFilters: ["Microsoft.DefaultV2"]
+        ))
+        XCTAssertEqual(fullDraft.versionUpgradeOption, "OnceNewDefaultVersionAvailable")
+        XCTAssertEqual(fullDraft.raiPolicyName, "Microsoft.DefaultV2")
     }
 
     func testSelectableRoleModelsRequireSucceededStateAndPreserveUnsavedEdits() async throws {
@@ -260,6 +302,75 @@ final class JarvisDeploymentOptionsTests: XCTestCase {
             usableCatalogue: catalogue
         )
         XCTAssertEqual(legacyOverlap, ["gpt-5.4"])
+
+        // Role-aware filtering applies deployed catalogue filtering ONLY to Foundry-backed roles.
+        // Non-Foundry roles (`codex`, `image`, `copilot`, and other external providers) preserve all
+        // server role options including `gpt-6.2-sol` even when other names overlap deployed or pending ones.
+        let mixedManaged: [JarvisManagedDeployment] = [
+            JarvisManagedDeployment(
+                name: "gpt-6.1-terra", model: "gpt-6.1-terra", version: "2026-04-01",
+                sku: "GlobalStandard", capacity: 10, provisioningState: "Succeeded",
+                editableFields: ["capacity"]
+            ),
+            JarvisManagedDeployment(
+                name: "gpt-6-luna", model: "gpt-6-luna", version: "2026-04-01",
+                sku: "GlobalStandard", capacity: 10, provisioningState: "Creating",
+                editableFields: []
+            ),
+        ]
+        let mixedCatalogue = JarvisModelCatalogue(
+            source: "arm",
+            deployments: [
+                JarvisModelDeployment(
+                    name: "gpt-6.1-terra", model: "gpt-6.1-terra", version: "2026-04-01",
+                    sku: "GlobalStandard", capacity: 10, capabilities: ["chat"],
+                    reasoningEfforts: ["high"]
+                ),
+            ],
+            reason: nil
+        )
+        for foundryRole in ["chat", "vision", "voice", "embedding"] {
+            XCTAssertEqual(
+                JarvisDeploymentOptionsLogic.selectableCompatibleNames(
+                    forRole: foundryRole,
+                    roleOptions: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
+                    deployments: mixedManaged,
+                    usableCatalogue: mixedCatalogue
+                ),
+                ["gpt-6.1-terra"]
+            )
+        }
+        let codexOptions = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
+        for nonFoundryRole in ["codex", "image"] {
+            XCTAssertEqual(
+                JarvisDeploymentOptionsLogic.selectableCompatibleNames(
+                    forRole: nonFoundryRole,
+                    roleOptions: codexOptions,
+                    deployments: mixedManaged,
+                    usableCatalogue: mixedCatalogue
+                ),
+                codexOptions
+            )
+        }
+        let copilotOptions = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "claude-opus-5.5", "gemini-4-neon"]
+        XCTAssertEqual(
+            JarvisDeploymentOptionsLogic.selectableCompatibleNames(
+                forRole: "copilot",
+                roleOptions: copilotOptions,
+                deployments: mixedManaged,
+                usableCatalogue: mixedCatalogue
+            ),
+            copilotOptions
+        )
+        XCTAssertEqual(
+            JarvisDeploymentOptionsLogic.selectableCompatibleNames(
+                forRole: "custom_provider",
+                roleOptions: ["gpt-6.1-terra", "gpt-6-luna", "provider-model-x"],
+                deployments: mixedManaged,
+                usableCatalogue: mixedCatalogue
+            ),
+            ["gpt-6.1-terra", "gpt-6-luna", "provider-model-x"]
+        )
 
         // Refreshing /settings after provisioning succeeds must never auto-switch roles or drop unsaved edits.
         let initial = JarvisSettingsResponse(
