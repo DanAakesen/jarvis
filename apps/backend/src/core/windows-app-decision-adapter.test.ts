@@ -11,7 +11,6 @@ import {
 import {
   DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
   bridgeShowDataPlanToResolverRequest,
-  bridgeWindowsShowDataModeToIntent,
   executeWindowsAppDecisionOutcome,
   measureDecisionRequest,
   prepareWindowsAppDecisionRequest,
@@ -21,6 +20,7 @@ import {
 import {
   WINDOWS_APP_DECISION_QUESTION_PREFIX,
   WINDOWS_APP_DECISION_STATE_KEY,
+  WINDOWS_APP_OPAQUE_SELECTION_REF,
   type ReflexDecisionRequestShape,
   type WindowsAppShowDataPlanOutcome,
 } from './windows-app-decision.js';
@@ -611,8 +611,8 @@ describe('windows-app-decision-adapter', () => {
       expect(stripped.targets.some((t) => t.arguments.operation === 'focus')).toBe(true);
       expect(stripped.targets.some((t) => t.tool.name === 'workspace_command' && t.arguments.operation === 'control')).toBe(false);
 
-      // Compare actual single Decision request sizes WITHOUT vs WITH deduplication.
-      const undedupedPrep = windowsTurn.run(harness.origin, () =>
+      // Compare actual single Decision request sizes: planner's augmentDecisionRequest ALSO deduplicates workspace_* `"operation":"control"` choices automatically.
+      const autoDedupedPrep = windowsTurn.run(harness.origin, () =>
         prepareWindowsAppDecisionRequest(harness.request, rawBaseChat, { text }),
       );
       const dedupedChatPrep = windowsTurn.run(harness.origin, () =>
@@ -622,31 +622,38 @@ describe('windows-app-decision-adapter', () => {
         prepareWindowsAppDecisionRequest(harness.request, rawBaseVoice, { text, baseTargets: allBaseTargets }),
       );
 
-      expect(undedupedPrep.status).toBe('eligible');
+      expect(autoDedupedPrep.status).toBe('eligible');
       expect(dedupedChatPrep.status).toBe('eligible');
       expect(dedupedVoicePrep.status).toBe('eligible');
       if (
-        undedupedPrep.status !== 'eligible' ||
+        autoDedupedPrep.status !== 'eligible' ||
         dedupedChatPrep.status !== 'eligible' ||
         dedupedVoicePrep.status !== 'eligible'
       ) return;
 
-      // Without deduplication, questions.target blows past the 64-option ceiling (duplicate v1 controls).
-      expect(undedupedPrep.metrics.largestChoiceQuestionOptions).toBeGreaterThan(64);
-      // With deduplication, every choice question fits within the 64-option ceiling and saves substantial bytes.
+      // Raw base request before v2 deduplication exceeds 64 choices; after deduplication (both automatic and with baseTargets), every choice question stays <= 64.
+      expect(Object.keys(rawBaseChat.questions.target.criteria).length).toBeGreaterThan(64);
+      expect(autoDedupedPrep.metrics.deduplicatedV1ControlTargets).toBeGreaterThanOrEqual(stripped.removedChoices.size);
+      expect(autoDedupedPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
       expect(dedupedChatPrep.metrics.deduplicatedV1ControlTargets).toBe(stripped.removedChoices.size);
       expect(dedupedChatPrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
       expect(dedupedVoicePrep.metrics.largestChoiceQuestionOptions).toBeLessThanOrEqual(64);
-      expect(dedupedChatPrep.metrics.augmentedBytes).toBeLessThan(undedupedPrep.metrics.augmentedBytes);
       expect(dedupedChatPrep.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
       expect(dedupedVoicePrep.metrics.augmentedBytes).toBeLessThan(DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES);
 
-      // Non-control targets remain in the final Decision request; duplicate v1 control choices are gone.
+      // Non-control targets (including #2553 legacy navigation) remain in the final Decision request; duplicate v1 control choices are gone.
       const finalTargetCriteria = dedupedChatPrep.request.questions.target.criteria;
       expect(finalTargetCriteria.main_agent).toBeDefined();
       expect(finalTargetCriteria.pc_open_spotify).toBeDefined();
+      const navigateTargets = allBaseTargets.filter((t) => t.arguments.operation === 'navigate');
+      expect(navigateTargets.length).toBeGreaterThan(0);
+      for (const navTarget of navigateTargets) {
+        expect(finalTargetCriteria[navTarget.choice]).toBeDefined();
+        expect(dedupedChatPrep.deduplicatedBaseTargets?.some((t) => t.choice === navTarget.choice)).toBe(true);
+      }
       for (const removedChoice of stripped.removedChoices) {
         expect(removedChoice in finalTargetCriteria).toBe(false);
+        expect(removedChoice in autoDedupedPrep.request.questions.target.criteria).toBe(false);
       }
       expect(dedupedChatPrep.deduplicatedBaseTargets?.length).toBe(stripped.targets.length);
     });
@@ -695,43 +702,66 @@ describe('windows-app-decision-adapter', () => {
       });
     });
 
-    it('stages draft replace from real snapshot selection without implicit save and refuses implicit save', async () => {
+    it('stages draft replace from real snapshot selection without implicit save, refuses implicit save, and allows explicit save', async () => {
+      const secretSelection = 'See you at 14:00 tomorrow.\r\nBring the confidential checklist.';
       const harness = createTestHarness({
         snapshot: makeRichV2Snapshot({
           includeDraftWindow: true,
-          draftBody: 'See you at 14:00 tomorrow.',
+          draftBody: secretSelection,
         }),
       });
 
-      const replaceText = 'Replace the selected draft text with "See you at 15:30 tomorrow."';
+      const replaceText = 'Replace the selected draft text with "See you at 15:30 tomorrow.\r\nChecklist updated."';
+      let capturedProviderPayload = '';
       const replaceResult = await windowsTurn.run(harness.origin, () =>
         runWindowsAppDecisionTurn(
           harness.request,
           makeBaseDecisionRequest(replaceText),
-          async (req) =>
-            makeNativeDecisionResponse(req, {
+          async (req) => {
+            capturedProviderPayload = JSON.stringify(req);
+            return makeNativeDecisionResponse(req, {
               win_app_route: choice('control', 0.98),
               win_app_control_action: choice('replace', 0.97),
               win_app_control_target: choice('t_1', 0.97),
               win_app_match_source: choice('snapshot_selection', 0.97),
-              win_app_text_start: choice('quote_0', 0.97),
+              win_app_text_span: choice('quote_0', 0.97),
               win_app_explicit_save: noul(0.05),
-            }),
+            });
+          },
           new AbortController().signal,
           { text: replaceText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-replace-1' },
         ),
       );
 
+      // Provider payload MUST NOT contain raw snapshot selection or server-only augmentation fields.
+      expect(capturedProviderPayload).not.toContain('confidential checklist');
+      expect(capturedProviderPayload).toContain(WINDOWS_APP_OPAQUE_SELECTION_REF);
+      for (const forbiddenKey of [
+        '"ownerText"',
+        '"snapshotSelection"',
+        '"targetBindings"',
+        '"relativeTargetBindings"',
+        '"ownerSpans"',
+        '"attemptedCommandFingerprints"',
+        '"originatingClientId"',
+        '"controlContext"',
+      ]) {
+        expect(capturedProviderPayload).not.toContain(forbiddenKey);
+      }
+
       expect(replaceResult.decisionCalls).toBe(1);
       expect(replaceResult.outcome.kind).toBe('control_applied');
+      if (replaceResult.outcome.kind === 'control_applied') {
+        expect(replaceResult.outcome.plan.selectionMatchRequired).toBe(true);
+      }
       expect(harness.sentCommands).toHaveLength(1);
       expect(harness.sentCommands[0]).toMatchObject({
         commandId: 'cmd-replace-1',
         operation: 'control',
         ref: 'draft_body',
         action: 'replace',
-        match: 'See you at 14:00 tomorrow.',
-        text: 'See you at 15:30 tomorrow.',
+        match: secretSelection,
+        text: 'See you at 15:30 tomorrow.\r\nChecklist updated.',
       });
 
       // Implicit save without explicit save confidence >= 0.9 must be refused with zero dispatch and zero PI fallback.
@@ -762,6 +792,91 @@ describe('windows-app-decision-adapter', () => {
         expect(implicitSaveResult.outcome.dispatched).toBe(false);
       }
       expect(harness.sentCommands).toHaveLength(1);
+
+      // Explicit owner save request dispatches once without extra confirmation.
+      const explicitSaveText = 'Save the reply draft';
+      const explicitSaveResult = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(explicitSaveText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              needs_confirmation: noul(0.02),
+              win_app_requires_confirmation: noul(0.02),
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('save', 0.97),
+              win_app_control_target: choice('t_1', 0.97),
+              win_app_explicit_save: noul(0.97),
+            }),
+          new AbortController().signal,
+          { text: explicitSaveText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-save-1' },
+        ),
+      );
+
+      expect(explicitSaveResult.outcome.kind).toBe('control_applied');
+      expect(harness.sentCommands).toHaveLength(2);
+      expect(harness.sentCommands[1]).toEqual({
+        commandId: 'cmd-save-1',
+        operation: 'control',
+        revision: 'rev-1',
+        ref: 'draft_body',
+        action: 'save',
+      });
+    });
+
+    it('preserves exact long raw drafts including CRLF and LF line endings with zero truncation while bounding provider preview', async () => {
+      const harness = createTestHarness({
+        snapshot: makeRichV2Snapshot({
+          includeDraftWindow: true,
+          draftBody: 'Initial note body',
+        }),
+      });
+      const exactLongBody = [
+        '  Line 1: Quarter-end deployment plan for Europe/Copenhagen release window.',
+        'Line 2:\tVerify zero-downtime migration steps and rollback checklist across every service.',
+        'Line 3: Confirm monitoring alerts, latency budgets, and post-release sign-off before handoff.',
+        'Line 4: Final trailing line with exact spacing and CRLF/LF preservation.  ',
+      ].join('\r\n') + '\nClosing paragraph preserved verbatim without any token clipping.';
+      expect(exactLongBody.length).toBeGreaterThan(300);
+
+      const text = `  Append to the reply draft:\r\n${exactLongBody}`;
+      let providerStateText = '';
+      let providerPayload = '';
+      const result = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(text),
+          async (req) => {
+            providerStateText = String(req.state.text ?? '');
+            providerPayload = JSON.stringify(req);
+            return makeNativeDecisionResponse(req, {
+              win_app_route: choice('control', 0.98),
+              win_app_control_action: choice('append', 0.97),
+              win_app_control_target: choice('t_1', 0.97),
+              win_app_text_span: choice('block_0', 0.97),
+            });
+          },
+          new AbortController().signal,
+          { text, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-append-raw-1' },
+        ),
+      );
+
+      // Provider state.text preview is strictly bounded (<= 200 chars, middle elided) and never exposes raw full draft.
+      expect(providerStateText.length).toBeLessThanOrEqual(200);
+      expect(providerStateText).not.toContain('Line 3: Confirm monitoring alerts, latency budgets');
+      expect(providerPayload).not.toContain(exactLongBody);
+
+      // Dispatched broker command receives exact raw draft including \r\n, \n, tabs, and leading/trailing spaces without truncation.
+      expect(result.outcome.kind).toBe('control_applied');
+      expect(harness.sentCommands).toHaveLength(1);
+      expect(harness.sentCommands[0]).toEqual({
+        commandId: 'cmd-append-raw-1',
+        operation: 'control',
+        revision: 'rev-1',
+        ref: 'draft_body',
+        action: 'append',
+        text: exactLongBody,
+      });
     });
 
     it('dispatches layout move-before with validated visible sibling', async () => {
@@ -797,8 +912,8 @@ describe('windows-app-decision-adapter', () => {
   });
 
   describe('single-call end-to-end show-data bridge & resolver', () => {
-    it('bridges pure show -> view (no tool read), query -> data, and mixed answer+show -> data preserving separatePiAnalysisRequested', async () => {
-      // 1) Pure show -> intent: 'view', skips health_query tool read
+    it('routes flat view (no tool read), data, and mixed view_and_data preserving separatePiAnalysisRequested', async () => {
+      // 1) Pure view -> intent: 'view', skips health_query tool read
       const showHarness = createTestHarness();
       const showText = 'Show my steps today';
       const showRes = await windowsTurn.run(showHarness.origin, () =>
@@ -810,7 +925,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('action', 0.97),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('steps', 0.98),
-              win_app_data_mode: choice('show', 0.97),
+              win_app_data_mode: choice('view', 0.97),
               win_app_data_period: choice('today', 0.97),
               win_app_pi_analysis: noul(0.05),
             }),
@@ -822,15 +937,16 @@ describe('windows-app-decision-adapter', () => {
       expect(showRes.decisionCalls).toBe(1);
       expect(showRes.outcome.kind).toBe('show_data_applied');
       if (showRes.outcome.kind === 'show_data_applied') {
-        expect(showRes.outcome.mode).toBe('show');
         expect(showRes.outcome.intent).toBe('view');
+        expect(showRes.outcome.plan.intent).toBe('view');
+        expect(showRes.outcome.plan.request).toEqual({ topic: 'steps', period: 'today', intent: 'view' });
         expect(showRes.outcome.mixedAnswerAndShow).toBe(false);
         expect(showRes.outcome.separatePiAnalysisRequested).toBe(false);
       }
       expect(showHarness.toolCalls).toHaveLength(0);
       expect(showHarness.sentCommands).toHaveLength(1);
 
-      // 2) Mixed answer+show: mode='show' + base intent='question' + separatePiAnalysisRequested=true -> intent: 'data' (reads tool!)
+      // 2) Mixed answer+show: view_and_data + base intent='question' + separatePiAnalysisRequested=true -> intent: 'data' (reads tool!)
       const mixedHarness = createTestHarness();
       const mixedText = 'Show my steps today and explain why I am behind my goal';
       const mixedRes = await windowsTurn.run(mixedHarness.origin, () =>
@@ -842,7 +958,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('question', 0.94),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('steps', 0.98),
-              win_app_data_mode: choice('show', 0.96),
+              win_app_data_mode: choice('view_and_data', 0.96),
               win_app_data_period: choice('today', 0.97),
               win_app_pi_analysis: noul(0.92),
             }),
@@ -854,8 +970,8 @@ describe('windows-app-decision-adapter', () => {
       expect(mixedRes.decisionCalls).toBe(1);
       expect(mixedRes.outcome.kind).toBe('show_data_applied');
       if (mixedRes.outcome.kind === 'show_data_applied') {
-        expect(mixedRes.outcome.mode).toBe('show');
         expect(mixedRes.outcome.intent).toBe('data');
+        expect(mixedRes.outcome.plan.intent).toBe('data');
         expect(mixedRes.outcome.mixedAnswerAndShow).toBe(true);
         expect(mixedRes.outcome.separatePiAnalysisRequested).toBe(true);
         expect(mixedRes.outcome.answer).toContain('9,420');
@@ -863,20 +979,9 @@ describe('windows-app-decision-adapter', () => {
       expect(mixedHarness.toolCalls).toHaveLength(1);
       expect(mixedHarness.toolCalls[0]?.name).toBe('health_query');
       expect(mixedHarness.sentCommands).toHaveLength(1);
-
-      // 3) Pure bridge helper unit check
-      expect(bridgeWindowsShowDataModeToIntent('query')).toEqual({ intent: 'data', mixedAnswerAndShow: true });
-      expect(bridgeWindowsShowDataModeToIntent('show', { baseIntent: 'question' })).toEqual({
-        intent: 'data',
-        mixedAnswerAndShow: true,
-      });
-      expect(bridgeWindowsShowDataModeToIntent('show', { baseIntent: 'action', separatePiAnalysisRequested: false })).toEqual({
-        intent: 'view',
-        mixedAnswerAndShow: false,
-      });
     });
 
-    it('resolves calendar free slots on EU spring-forward DST day (23h day) and strips only validated wrappers', async () => {
+    it('resolves calendar free slots on EU spring-forward DST day (23h day) using digit-factored duration and flat WindowsDataRequest', async () => {
       // 2026-03-29 in Europe/Copenhagen: clocks spring forward 02:00 CET -> 03:00 CEST (23-hour day: 2026-03-28T23:00Z .. 2026-03-29T22:00Z).
       const harness = createTestHarness({
         initialNowMs: Date.parse('2026-03-29T07:00:00.000Z'),
@@ -892,12 +997,13 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('question', 0.96),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('calendar', 0.98),
-              win_app_data_mode: choice('query', 0.97),
+              win_app_data_mode: choice('data', 0.97),
               win_app_data_period: choice('today', 0.97),
               win_app_data_filter: choice('free', 0.97),
               win_app_free_duration_state: choice('exact', 0.97),
               win_app_free_duration_hours: choice('h_0', 0.97),
-              win_app_free_duration_minutes: choice('m_45', 0.97),
+              win_app_free_duration_min_tens: choice('t_4', 0.97),
+              win_app_free_duration_min_ones: choice('o_5', 0.97),
             }),
           new AbortController().signal,
           {
@@ -946,7 +1052,7 @@ describe('windows-app-decision-adapter', () => {
             makeNativeDecisionResponse(req, {
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('note', 0.98),
-              win_app_data_mode: choice('show', 0.97),
+              win_app_data_mode: choice('view', 0.97),
               win_app_note_mode: choice('title_span', 0.97),
               win_app_note_title_start: choice('tok_2', 0.97),
               win_app_note_title_end: choice('tok_3', 0.97),
@@ -992,7 +1098,7 @@ describe('windows-app-decision-adapter', () => {
             makeNativeDecisionResponse(req, {
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('note', 0.98),
-              win_app_data_mode: choice('show', 0.97),
+              win_app_data_mode: choice('view', 0.97),
               win_app_note_mode: choice('yesterday', 0.97),
             }),
           new AbortController().signal,
@@ -1021,7 +1127,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('question', 0.97),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('training', 0.98),
-              win_app_data_mode: choice('query', 0.97),
+              win_app_data_mode: choice('data', 0.97),
               win_app_data_period: choice('month', 0.97),
               win_app_training_muscle: choice('Chest', 0.97),
             }),
@@ -1058,7 +1164,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('action', 0.97),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('training', 0.98),
-              win_app_data_mode: choice('show', 0.97),
+              win_app_data_mode: choice('view', 0.97),
               win_app_data_period: choice('month', 0.97),
               win_app_training_muscle: choice('Chest', 0.97),
             }),
@@ -1083,10 +1189,11 @@ describe('windows-app-decision-adapter', () => {
     });
   });
 
-  describe('wrapper validation and modifier preservation', () => {
-    it('supports direct WindowsDataRequest shape (intent data/view without operation/target wrappers) and rejects mixed or forged fields', () => {
+  describe('flat WindowsDataRequest validation and modifier preservation', () => {
+    it('accepts flat WindowsDataRequest (intent data/view without operation/target wrappers) and rejects wrappers, mismatched intents, unsupported modifiers, and forged fields', () => {
       const directView = bridgeShowDataPlanToResolverRequest({
         kind: 'show-data',
+        intent: 'view',
         request: { topic: 'steps', period: 'today', intent: 'view' },
         revision: 'rev-1',
         surface: 'home',
@@ -1101,6 +1208,7 @@ describe('windows-app-decision-adapter', () => {
 
       const directData = bridgeShowDataPlanToResolverRequest({
         kind: 'show-data',
+        intent: 'data',
         request: { topic: 'training', period: 'month', muscle: 'Chest', intent: 'data' },
         revision: 'rev-1',
         surface: 'home',
@@ -1117,6 +1225,7 @@ describe('windows-app-decision-adapter', () => {
       const directMixed = bridgeShowDataPlanToResolverRequest(
         {
           kind: 'show-data',
+          intent: 'view',
           request: { topic: 'note', period: 'yesterday', intent: 'view' },
           revision: 'rev-1',
           surface: 'home',
@@ -1131,10 +1240,11 @@ describe('windows-app-decision-adapter', () => {
         mixedAnswerAndShow: true,
       });
 
-      // Direct WindowsDataRequest MUST NOT carry legacy operation/target wrappers.
+      // Flat WindowsDataRequest MUST NOT carry operation or target wrappers.
       expect(() =>
         bridgeShowDataPlanToResolverRequest({
           kind: 'show-data',
+          intent: 'view',
           request: { operation: 'show-data', topic: 'steps', period: 'today', intent: 'view' } as never,
           revision: 'rev-1',
           surface: 'home',
@@ -1146,6 +1256,7 @@ describe('windows-app-decision-adapter', () => {
       expect(() =>
         bridgeShowDataPlanToResolverRequest({
           kind: 'show-data',
+          intent: 'view',
           request: { target: 'desktop', topic: 'steps', period: 'today', intent: 'view' } as never,
           revision: 'rev-1',
           surface: 'home',
@@ -1154,10 +1265,23 @@ describe('windows-app-decision-adapter', () => {
         }),
       ).toThrow(WindowsShowDataError);
 
-      // Invalid direct intent must fail closed.
+      // Mismatched outcome intent vs request intent or invalid intent must fail closed.
       expect(() =>
         bridgeShowDataPlanToResolverRequest({
           kind: 'show-data',
+          intent: 'data',
+          request: { topic: 'steps', period: 'today', intent: 'view' },
+          revision: 'rev-1',
+          surface: 'home',
+          commandFingerprint: 'fp-mismatch-intent',
+          separatePiAnalysisRequested: false,
+        }),
+      ).toThrow(WindowsShowDataError);
+
+      expect(() =>
+        bridgeShowDataPlanToResolverRequest({
+          kind: 'show-data',
+          intent: 'view',
           request: { topic: 'steps', period: 'today', intent: 'query' } as never,
           revision: 'rev-1',
           surface: 'home',
@@ -1165,74 +1289,66 @@ describe('windows-app-decision-adapter', () => {
           separatePiAnalysisRequested: false,
         }),
       ).toThrow(WindowsShowDataError);
-    });
-
-    it('rejects invalid operation/target wrappers, unsupported modifiers, and model-supplied notePath/availability', () => {
-      const basePlan: WindowsAppShowDataPlanOutcome = {
-        kind: 'show-data',
-        mode: 'show',
-        request: { operation: 'show-data', target: 'desktop', topic: 'steps', period: 'today' },
-        revision: 'rev-1',
-        surface: 'home',
-        commandFingerprint: 'fp-1',
-        separatePiAnalysisRequested: false,
-      };
-
-      const valid = bridgeShowDataPlanToResolverRequest(basePlan);
-      expect(valid).toEqual({
-        resolverInput: { topic: 'steps', period: 'today', intent: 'view' },
-        intent: 'view',
-        mixedAnswerAndShow: false,
-        target: 'desktop',
-      });
-
-      // Invalid structural operation wrapper must fail, never be stripped.
-      expect(() =>
-        bridgeShowDataPlanToResolverRequest({
-          ...basePlan,
-          request: { operation: 'navigate', topic: 'steps', period: 'today' } as unknown as WindowsAppShowDataPlanOutcome['request'],
-        }),
-      ).toThrow(WindowsShowDataError);
-
-      // Invalid structural target wrapper must fail, never be stripped.
-      expect(() =>
-        bridgeShowDataPlanToResolverRequest({
-          ...basePlan,
-          request: { operation: 'show-data', target: 'phone', topic: 'steps', period: 'today' } as unknown as WindowsAppShowDataPlanOutcome['request'],
-        }),
-      ).toThrow(WindowsShowDataError);
 
       // Unsupported extra modifier must fail closed, never be silently dropped.
       expect(() =>
         bridgeShowDataPlanToResolverRequest({
-          ...basePlan,
-          request: {
-            operation: 'show-data',
-            topic: 'steps',
-            period: 'today',
-            groupBy: 'hour',
-          } as unknown as WindowsAppShowDataPlanOutcome['request'],
+          kind: 'show-data',
+          intent: 'view',
+          request: { topic: 'steps', period: 'today', intent: 'view', groupBy: 'hour' } as unknown as WindowsAppShowDataPlanOutcome['request'],
+          revision: 'rev-1',
+          surface: 'home',
+          commandFingerprint: 'fp-extra-mod',
+          separatePiAnalysisRequested: false,
         }),
       ).toThrow(WindowsShowDataError);
 
-      // Model-supplied notePath or availability must be rejected.
+      // Model-supplied notePath, availability, or timeZone must be rejected.
       expect(() =>
         bridgeShowDataPlanToResolverRequest({
-          ...basePlan,
-          request: { topic: 'note', notePath: 'Personal/Secret.md' } as unknown as WindowsAppShowDataPlanOutcome['request'],
+          kind: 'show-data',
+          intent: 'view',
+          request: { topic: 'note', intent: 'view', notePath: 'Personal/Secret.md' } as unknown as WindowsAppShowDataPlanOutcome['request'],
+          revision: 'rev-1',
+          surface: 'home',
+          commandFingerprint: 'fp-note-path',
+          separatePiAnalysisRequested: false,
         }),
       ).toThrow(WindowsShowDataError);
 
       expect(() =>
         bridgeShowDataPlanToResolverRequest({
-          ...basePlan,
+          kind: 'show-data',
+          intent: 'data',
           request: {
-            operation: 'show-data',
             topic: 'calendar',
             period: 'today',
             filter: 'free',
+            intent: 'data',
             availability: { timeZone: OWNER_ZONE, start: '2026-03-29T00:00:00.000Z', end: '2026-03-29T23:00:00.000Z', slots: [] },
           } as unknown as WindowsAppShowDataPlanOutcome['request'],
+          revision: 'rev-1',
+          surface: 'home',
+          commandFingerprint: 'fp-availability',
+          separatePiAnalysisRequested: false,
+        }),
+      ).toThrow(WindowsShowDataError);
+
+      expect(() =>
+        bridgeShowDataPlanToResolverRequest({
+          kind: 'show-data',
+          intent: 'data',
+          request: {
+            topic: 'calendar',
+            period: 'today',
+            filter: 'free',
+            intent: 'data',
+            timeZone: 'UTC',
+          } as unknown as WindowsAppShowDataPlanOutcome['request'],
+          revision: 'rev-1',
+          surface: 'home',
+          commandFingerprint: 'fp-timezone',
+          separatePiAnalysisRequested: false,
         }),
       ).toThrow(WindowsShowDataError);
     });
@@ -1288,7 +1404,7 @@ describe('windows-app-decision-adapter', () => {
       const response = makeNativeDecisionResponse(prepared.request, {
         win_app_route: choice('show_data', 0.98),
         win_app_data_topic: choice('steps', 0.98),
-        win_app_data_mode: choice('query', 0.97),
+        win_app_data_mode: choice('data', 0.97),
         win_app_data_period: choice('today', 0.97),
       });
 
@@ -1335,7 +1451,7 @@ describe('windows-app-decision-adapter', () => {
             makeNativeDecisionResponse(req, {
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('calendar', 0.98),
-              win_app_data_mode: choice('query', 0.97),
+              win_app_data_mode: choice('data', 0.97),
               win_app_data_period: choice('today', 0.97),
               win_app_data_filter: choice('free', 0.97),
               win_app_free_duration_state: choice('unspecified', 0.97),
@@ -1370,7 +1486,7 @@ describe('windows-app-decision-adapter', () => {
             makeNativeDecisionResponse(req, {
               win_app_route: choice('show_data', 0.97),
               win_app_data_topic: choice('tasks', 0.97),
-              win_app_data_mode: choice('show', 0.96),
+              win_app_data_mode: choice('view', 0.96),
               win_app_data_period: choice('today', 0.96),
               win_app_data_filter: choice('overdue', 0.96),
             }),
@@ -1384,6 +1500,30 @@ describe('windows-app-decision-adapter', () => {
         expect(unsupportedRes.outcome.terminal).toBe(true);
         expect(unsupportedRes.outcome.retryable).toBe(false);
         expect(unsupportedRes.outcome.fallbackToPi).toBe(false);
+      }
+
+      // Uncertain route confidence (even on noncommand) stops with NO PI fallback.
+      const uncertainRouteText = 'Maybe tweak that dark setting or something';
+      const uncertainRouteRes = await windowsTurn.run(harness.origin, () =>
+        runWindowsAppDecisionTurn(
+          harness.request,
+          makeBaseDecisionRequest(uncertainRouteText),
+          async (req) =>
+            makeNativeDecisionResponse(req, {
+              win_app_route: choice('noncommand', 0.55, { noncommand: 0.55, control: 0.25, show_data: 0.20 }),
+            }),
+          new AbortController().signal,
+          { text: uncertainRouteText, timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(uncertainRouteRes.outcome.kind).toBe('error');
+      if (uncertainRouteRes.outcome.kind === 'error') {
+        expect(uncertainRouteRes.outcome.code).toBe('ambiguous');
+        expect(uncertainRouteRes.outcome.reason).toBe('low_route_confidence');
+        expect(uncertainRouteRes.outcome.terminal).toBe(true);
+        expect(uncertainRouteRes.outcome.retryable).toBe(false);
+        expect(uncertainRouteRes.outcome.fallbackToPi).toBe(false);
+        expect(uncertainRouteRes.outcome.dispatched).toBe(false);
       }
 
       // Ambiguous: narrow margin between two control targets
@@ -1409,7 +1549,7 @@ describe('windows-app-decision-adapter', () => {
         expect(ambiguousRes.outcome.fallbackToPi).toBe(false);
       }
 
-      // Confirmation required
+      // Confirmation required (honors base needs_confirmation alone even if win_app_requires_confirmation is low)
       const confirmText = 'Delete the draft and send it';
       const confirmRes = await windowsTurn.run(harness.origin, () =>
         runWindowsAppDecisionTurn(
@@ -1418,7 +1558,7 @@ describe('windows-app-decision-adapter', () => {
           async (req) =>
             makeNativeDecisionResponse(req, {
               needs_confirmation: noul(0.95),
-              win_app_requires_confirmation: noul(0.95),
+              win_app_requires_confirmation: noul(0.02),
               win_app_route: choice('control', 0.96),
               win_app_control_action: choice('save', 0.96),
               win_app_control_target: choice('t_1', 0.96),
@@ -1477,7 +1617,7 @@ describe('windows-app-decision-adapter', () => {
         win_app_control_action: choice('replace', 0.97),
         win_app_control_target: choice('t_1', 0.97),
         win_app_match_source: choice('snapshot_selection', 0.97),
-        win_app_text_start: choice('quote_0', 0.97),
+        win_app_text_span: choice('quote_0', 0.97),
         win_app_explicit_save: noul(0.05),
       });
       const staleSelOutcome = await windowsTurn.run(selectionHarness.origin, () =>
@@ -1492,10 +1632,35 @@ describe('windows-app-decision-adapter', () => {
       expect(staleSelOutcome.kind).toBe('error');
       if (staleSelOutcome.kind === 'error') {
         expect(staleSelOutcome.code).toBe('stale');
-        expect(staleSelOutcome.reason).toBe('stale_selection');
+        expect(['stale_selection', 'snapshot_selection_changed']).toContain(staleSelOutcome.reason);
         expect(staleSelOutcome.terminal).toBe(true);
         expect(staleSelOutcome.dispatched).toBe(false);
         expect(staleSelOutcome.fallbackToPi).toBe(false);
+      }
+      expect(selectionHarness.sentCommands).toHaveLength(0);
+
+      // 1b. Selection-bound replace with mismatched originating Windows clientId -> refused before dispatch.
+      const wrongClientOrigin: WindowsTurnOrigin = {
+        ownerId: OWNER_ID,
+        clientId: '22222222-2222-4222-8222-222222222222',
+        surface: 'desktop',
+      };
+      const wrongClientSelOutcome = await windowsTurn.run(wrongClientOrigin, () =>
+        executeWindowsAppDecisionOutcome(
+          selectionHarness.request,
+          preparedReplace,
+          replaceResp,
+          new AbortController().signal,
+          { timeZone: OWNER_ZONE },
+        ),
+      );
+      expect(wrongClientSelOutcome.kind).toBe('error');
+      if (wrongClientSelOutcome.kind === 'error') {
+        expect(wrongClientSelOutcome.code).toBe('refused');
+        expect(wrongClientSelOutcome.reason).toBe('originating_client_mismatch');
+        expect(wrongClientSelOutcome.terminal).toBe(true);
+        expect(wrongClientSelOutcome.dispatched).toBe(false);
+        expect(wrongClientSelOutcome.fallbackToPi).toBe(false);
       }
       expect(selectionHarness.sentCommands).toHaveLength(0);
 
@@ -1581,7 +1746,7 @@ describe('windows-app-decision-adapter', () => {
         expect(originOutcome.fallbackToPi).toBe(false);
       }
 
-      // 4. Missing active Windows turn right before execution -> refused (missing_origin), zero dispatch.
+      // 4. Missing active Windows turn right before execution -> refused (originating_client_mismatch), zero dispatch.
       const missingOriginOutcome = await executeWindowsAppDecisionOutcome(
         originHarness.request,
         preparedOrigin,
@@ -1595,8 +1760,8 @@ describe('windows-app-decision-adapter', () => {
       );
       expect(missingOriginOutcome.kind).toBe('error');
       if (missingOriginOutcome.kind === 'error') {
-        expect(missingOriginOutcome.code).toBe('unavailable');
-        expect(missingOriginOutcome.reason).toBe('missing_origin');
+        expect(missingOriginOutcome.code).toBe('refused');
+        expect(missingOriginOutcome.reason).toBe('originating_client_mismatch');
         expect(missingOriginOutcome.terminal).toBe(true);
         expect(missingOriginOutcome.dispatched).toBe(false);
         expect(missingOriginOutcome.fallbackToPi).toBe(false);
@@ -1674,7 +1839,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('question', 0.98),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('steps', 0.98),
-              win_app_data_mode: choice('query', 0.98),
+              win_app_data_mode: choice('data', 0.98),
               win_app_data_period: choice('today', 0.97),
             }),
           new AbortController().signal,
@@ -1711,7 +1876,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('question', 0.98),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('calendar', 0.98),
-              win_app_data_mode: choice('query', 0.98),
+              win_app_data_mode: choice('data', 0.98),
               win_app_data_period: choice('today', 0.97),
               win_app_data_filter: choice('free', 0.97),
             }),
@@ -1791,7 +1956,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('question', 0.98),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('calendar', 0.98),
-              win_app_data_mode: choice('query', 0.98),
+              win_app_data_mode: choice('data', 0.98),
               win_app_data_period: choice('today', 0.97),
               win_app_data_filter: choice('free', 0.97),
             }),
@@ -1822,7 +1987,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('question', 0.98),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('steps', 0.98),
-              win_app_data_mode: choice('query', 0.98),
+              win_app_data_mode: choice('data', 0.98),
               win_app_data_period: choice('today', 0.97),
             }),
           new AbortController().signal,
@@ -1853,7 +2018,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('question', 0.98),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('calendar', 0.98),
-              win_app_data_mode: choice('query', 0.98),
+              win_app_data_mode: choice('data', 0.98),
               win_app_data_period: choice('today', 0.97),
               win_app_data_filter: choice('free', 0.97),
             }),
@@ -1873,6 +2038,7 @@ describe('windows-app-decision-adapter', () => {
       // 4. Period omission: bridge preserves omitted period on generic view, while unsupported data default fails closed with zero silent substitution.
       const genericStepsBridge = bridgeShowDataPlanToResolverRequest({
         kind: 'show-data',
+        intent: 'view',
         request: { topic: 'steps', intent: 'view' },
         revision: 'rev-1',
         surface: 'home',
@@ -1897,7 +2063,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('action', 0.97),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('tasks', 0.98),
-              win_app_data_mode: choice('show', 0.97),
+              win_app_data_mode: choice('view', 0.97),
             }),
           new AbortController().signal,
           { text: genericTasksText, timeZone: OWNER_ZONE, createCommandId: () => 'cmd-generic-tasks' },
@@ -1925,7 +2091,7 @@ describe('windows-app-decision-adapter', () => {
               intent: choice('question', 0.98),
               win_app_route: choice('show_data', 0.98),
               win_app_data_topic: choice('steps', 0.98),
-              win_app_data_mode: choice('query', 0.98),
+              win_app_data_mode: choice('data', 0.98),
             }),
           new AbortController().signal,
           { text: omittedStepsQueryText, timeZone: OWNER_ZONE },

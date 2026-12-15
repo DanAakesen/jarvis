@@ -135,7 +135,6 @@ export interface BridgedShowDataResolverRequest {
   readonly resolverInput: WindowsDataRequest;
   readonly intent: 'view' | 'data';
   readonly mixedAnswerAndShow: boolean;
-  readonly target?: 'desktop';
 }
 
 export type NativeDecisionResponseOrAnswers =
@@ -173,7 +172,6 @@ export type WindowsAppDecisionTurnOutcome =
     readonly kind: 'show_data_applied';
     readonly receipt: WindowsShowDataV2Receipt;
     readonly answer: string;
-    readonly mode: 'show' | 'query';
     readonly intent: 'view' | 'data';
     readonly mixedAnswerAndShow: boolean;
     readonly plan: WindowsAppShowDataPlanOutcome;
@@ -296,9 +294,7 @@ export function stripDuplicateV1ControlTargets<TTarget extends WindowsAppBaseRef
   const covered = new Set<string>();
   for (const entry of [...controlContext.targets, ...controlContext.recent]) {
     for (const action of entry.actions) {
-      if (action === 'open' || action === 'select' || action === 'resume') {
-        covered.add(`${entry.ref}\0${action}`);
-      }
+      covered.add(`${entry.ref}\0${action}`);
     }
   }
 
@@ -412,33 +408,9 @@ function resolveAuthenticatedOwnerOrigin(
 }
 
 /**
- * Explicitly bridges planner `mode` (`'show' | 'query'`) to resolver `intent` (`'view' | 'data'`),
- * preserving mixed answer+show turns (factual query, base Decision `intent: 'question'`, or
- * `separatePiAnalysisRequested: true`) so authoritative data is fetched rather than downgraded to a view-only string.
- */
-export function bridgeWindowsShowDataModeToIntent(
-  mode: 'show' | 'query',
-  options?: {
-    readonly baseIntent?: 'action' | 'question' | 'other';
-    readonly separatePiAnalysisRequested?: boolean;
-  },
-): { readonly intent: 'view' | 'data'; readonly mixedAnswerAndShow: boolean } {
-  if (mode === 'query') {
-    return Object.freeze({ intent: 'data', mixedAnswerAndShow: true });
-  }
-  if (options?.baseIntent === 'question' || options?.separatePiAnalysisRequested === true) {
-    return Object.freeze({ intent: 'data', mixedAnswerAndShow: true });
-  }
-  return Object.freeze({ intent: 'view', mixedAnswerAndShow: false });
-}
-
-/**
- * Validates and bridges a planner `WindowsAppShowDataPlanOutcome` into a resolver `WindowsDataRequest`.
- *
- * Accepts BOTH:
- * 1. Direct `WindowsDataRequest` emitted by the corrected planner (`intent: 'data' | 'view'`, no `operation`/`target` wrappers).
- * 2. Pre-fix wrapped planner shape (`plan.mode` + `operation: 'show-data'` and optional `target: 'desktop'`), stripping ONLY
- *    those validated structural wrappers while forwarding all other keys verbatim into `validateWindowsDataRequest`.
+ * Validates and bridges a flat planner `WindowsAppShowDataPlanOutcome` (`plan.request` as a
+ * direct `WindowsDataRequest` with `intent: 'data' | 'view'` and no `operation`/`target` wrappers)
+ * into a validated resolver input.
  *
  * Model-supplied `notePath`, `availability`, and `timeZone` are always refused before handing off to the resolver validator.
  */
@@ -465,77 +437,47 @@ export function bridgeShowDataPlanToResolverRequest(
     );
   }
 
-  const hasDirectIntent = Object.hasOwn(raw, 'intent');
-  if (hasDirectIntent) {
-    // Corrected planner emits WindowsDataRequest directly without operation/target wrappers.
-    if (Object.hasOwn(raw, 'operation') || Object.hasOwn(raw, 'target')) {
-      throw new WindowsShowDataError(
-        'invalid_request',
-        'Direct show-data requests must not carry operation or target wrappers, so nothing was shown.',
-      );
-    }
-    if (raw.intent !== 'data' && raw.intent !== 'view') {
-      throw new WindowsShowDataError(
-        'invalid_request',
-        'Planned show-data intent must be data or view, so nothing was shown.',
-      );
-    }
-    const mixedAnswerAndShow =
-      raw.intent === 'data' ||
-      options?.baseIntent === 'question' ||
-      plan.separatePiAnalysisRequested === true;
-    const effectiveIntent: 'view' | 'data' = mixedAnswerAndShow ? 'data' : 'view';
-    const forwarded: Record<string, unknown> = { ...raw, intent: effectiveIntent };
-    const resolverInput = preserveGenericViewPeriodOmission(
-      raw as { readonly period?: unknown },
-      validateWindowsDataRequest(forwarded),
-    );
-    return Object.freeze({
-      resolverInput,
-      intent: effectiveIntent,
-      mixedAnswerAndShow,
-    });
-  }
-
-  let validatedTarget: 'desktop' | undefined;
-  if (Object.hasOwn(raw, 'operation') && raw.operation !== 'show-data') {
+  // Flat WindowsDataRequest must never carry operation/target wrappers.
+  if (Object.hasOwn(raw, 'operation') || Object.hasOwn(raw, 'target')) {
     throw new WindowsShowDataError(
       'invalid_request',
-      'Planned show-data wrapper operation is invalid, so nothing was shown.',
+      'Planned show-data requests must be flat WindowsDataRequest objects without operation or target wrappers, so nothing was shown.',
     );
   }
-  if (Object.hasOwn(raw, 'target') && raw.target !== undefined) {
-    if (raw.target !== 'desktop') {
-      throw new WindowsShowDataError(
-        'invalid_request',
-        'Planned show-data wrapper target is unsupported, so nothing was shown.',
-      );
-    }
-    validatedTarget = 'desktop';
+
+  if (plan.intent !== 'data' && plan.intent !== 'view') {
+    throw new WindowsShowDataError(
+      'invalid_request',
+      'Planned show-data intent must be data or view, so nothing was shown.',
+    );
+  }
+  if (raw.intent !== 'data' && raw.intent !== 'view') {
+    throw new WindowsShowDataError(
+      'invalid_request',
+      'Planned show-data request intent must be data or view, so nothing was shown.',
+    );
+  }
+  if (raw.intent !== plan.intent) {
+    throw new WindowsShowDataError(
+      'invalid_request',
+      'Planned show-data request intent did not match the outcome intent, so nothing was shown.',
+    );
   }
 
-  const { intent, mixedAnswerAndShow } = bridgeWindowsShowDataModeToIntent(plan.mode, {
-    ...(options?.baseIntent !== undefined ? { baseIntent: options.baseIntent } : {}),
-    separatePiAnalysisRequested: plan.separatePiAnalysisRequested,
-  });
-
-  // Strip ONLY validated structural wrappers (`operation`, `target`); copy every other property verbatim so
-  // `validateWindowsDataRequest` rejects any unexpected/unsupported modifier instead of silently dropping it.
-  const forwarded: Record<string, unknown> = { intent };
-  for (const [key, value] of Object.entries(raw)) {
-    if (key === 'operation' || key === 'target') continue;
-    forwarded[key] = value;
-  }
-
+  const mixedAnswerAndShow =
+    plan.intent === 'data' ||
+    options?.baseIntent === 'question' ||
+    plan.separatePiAnalysisRequested === true;
+  const effectiveIntent: 'view' | 'data' = mixedAnswerAndShow ? 'data' : 'view';
+  const forwarded: Record<string, unknown> = { ...raw, intent: effectiveIntent };
   const resolverInput = preserveGenericViewPeriodOmission(
     raw as { readonly period?: unknown },
     validateWindowsDataRequest(forwarded),
   );
   return Object.freeze({
     resolverInput,
-    intent,
+    intent: effectiveIntent,
     mixedAnswerAndShow,
-    ...(validatedTarget ? { target: validatedTarget } : {}),
   });
 }
 
@@ -646,8 +588,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     };
   }
 
-  const trimmedText = options.text.trim();
-  if (!trimmedText) {
+  if (!options.text.trim()) {
     return { status: 'ineligible', reason: 'empty_text', request: baseRequest, metrics: baseMetrics };
   }
 
@@ -689,8 +630,9 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
   }
 
   const channel: WindowsAppDecisionChannel = options.channel ?? 'chat';
+  // Pass exact raw owner text (untrimmed, preserving \r\n / \n and leading/trailing spaces) strictly server-side.
   const augmentation = buildWindowsAppDecisionAugmentation({
-    text: trimmedText,
+    text: options.text,
     snapshot: liveSnapshot.value,
     channel,
     clientId: bound.value.clientId,
@@ -719,6 +661,13 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     return { status: 'ineligible', reason, request: baseRequest, metrics: baseMetrics };
   }
 
+  const baseTargetChoicesBefore =
+    isPlainRecord(baseRequest.questions.target) &&
+    baseRequest.questions.target.type === 'choice' &&
+    isPlainRecord(baseRequest.questions.target.criteria)
+      ? Object.keys(baseRequest.questions.target.criteria).length
+      : 0;
+
   let deduplicatedBaseTargets: readonly WindowsAppBaseReflexTarget[] | undefined;
   let deduplicatedCount = 0;
   let effectiveBaseRequest = baseRequest;
@@ -744,7 +693,15 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
     };
   }
 
-  const metrics = measureDecisionRequest(mergedRequest, baseMetrics.baseBytes, deduplicatedCount);
+  const mergedTargetChoicesAfter =
+    isPlainRecord(mergedRequest.questions.target) &&
+    mergedRequest.questions.target.type === 'choice' &&
+    isPlainRecord(mergedRequest.questions.target.criteria)
+      ? Object.keys(mergedRequest.questions.target.criteria).length
+      : 0;
+  const totalDeduplicated = Math.max(deduplicatedCount, Math.max(0, baseTargetChoicesBefore - mergedTargetChoicesAfter));
+
+  const metrics = measureDecisionRequest(mergedRequest, baseMetrics.baseBytes, totalDeduplicated);
   if (metrics.augmentedBytes > maxRequestBytes) {
     return {
       status: 'error',
@@ -768,20 +725,8 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
   });
 }
 
-function didReplaceUseSnapshotSelection(
-  decoded: WindowsAppControlPlanOutcome,
-  answers: Readonly<Record<string, unknown>> | JevFailure | null | undefined,
-): boolean {
-  if (decoded.command.action !== 'replace') return false;
-  const decodedRecord = decoded as unknown as Record<string, unknown>;
-  if (decodedRecord.matchSource === 'snapshot_selection') return true;
-  if (answers && !isJevFailure(answers) && isPlainRecord(answers)) {
-    const matchSourceAnswer = answers.win_app_match_source;
-    if (isPlainRecord(matchSourceAnswer) && matchSourceAnswer.choice === 'snapshot_selection') {
-      return true;
-    }
-  }
-  return false;
+function didReplaceUseSnapshotSelection(decoded: WindowsAppControlPlanOutcome): boolean {
+  return decoded.command.action === 'replace' && decoded.selectionMatchRequired === true;
 }
 
 /**
@@ -807,8 +752,10 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
 
   const answers = unwrapNativeDecisionAnswers(decisionResponseOrFailure);
   const baseIntent = extractBaseDecisionIntent(answers);
+  const activeOrigin = windowsTurn.getStore();
 
   const decoded = decodeWindowsAppDecision(prepared.augmentation, answers, {
+    ...(activeOrigin ? { currentClientId: activeOrigin.clientId } : {}),
     ...(options.thresholds ? { thresholds: options.thresholds } : {}),
     ...(options.attemptedCommandFingerprints
       ? { attemptedCommandFingerprints: [...options.attemptedCommandFingerprints] }
@@ -839,7 +786,6 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   }
 
   // Re-verify active Windows turn origin and authenticated owner principal immediately before any side effect or async lookup.
-  const activeOrigin = windowsTurn.getStore();
   if (!activeOrigin) {
     return makeTerminalError(
       'unavailable',
@@ -878,7 +824,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   // Re-validate plan via the shared planner validator against the fresh bound snapshot and originating clientId.
   const staleError = validateWindowsAppPlanAgainstSnapshot(decoded, liveSnapshot.value, {
     expectedClientId: prepared.binding.clientId,
-    currentClientId: prepared.binding.clientId,
+    currentClientId: activeOrigin.clientId,
   });
   if (staleError) {
     return fromPlannerError(staleError);
@@ -902,7 +848,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
     }
 
     const brokerRequest: WindowsControlV2Request =
-      validatedBrokerRequest.request.action === 'replace' && didReplaceUseSnapshotSelection(decoded, answers)
+      validatedBrokerRequest.request.action === 'replace' && didReplaceUseSnapshotSelection(decoded)
         ? {
           ...validatedBrokerRequest.request,
           expectedSelection: validatedBrokerRequest.request.match,
@@ -972,12 +918,13 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
   }
 
   try {
+    const effectiveTarget = prepared.augmentation.commandTarget;
     const result = await resolveAndDispatchWindowsShowData(request, bridged.resolverInput, signal, {
       timeZone: options.timeZone,
       origin: prepared.origin,
       expectedSessionId: prepared.binding.sessionId,
       expectedRevision: prepared.binding.revision,
-      ...(bridged.target ? { target: bridged.target } : {}),
+      ...(effectiveTarget ? { target: effectiveTarget } : {}),
       ...(options.maxSnapshotAgeMs !== undefined ? { maxSnapshotAgeMs: options.maxSnapshotAgeMs } : {}),
       ...(options.now ? { now: options.now } : {}),
       ...(options.createCommandId ? { createCommandId: options.createCommandId } : {}),
@@ -994,7 +941,6 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       kind: 'show_data_applied',
       receipt: result.receipt,
       answer: result.answer,
-      mode: decoded.mode,
       intent: bridged.intent,
       mixedAnswerAndShow: bridged.mixedAnswerAndShow,
       plan: decoded,
