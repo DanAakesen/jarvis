@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { sharedVoiceTab, windowsOriginForMessage, withVoiceTab } from '../core/windows-origin.js';
+import { isWindowsActionsBlockedForMessage, sharedVoiceTab, windowsOriginForMessage, withVoiceTab } from '../core/windows-origin.js';
 import { failureCopy } from '@jarvis/contracts';
 import { describe, expect, it } from 'vitest';
 import type { ConversationAgentChunk, ConversationAgentInput } from '../core/chat-agent.js';
@@ -49,6 +49,24 @@ describe('PI voice turns', () => {
     expect(inputs[0]).toMatchObject({ windowsSurface: 'browser', windowsVoiceTabShared: true });
     expect(JSON.stringify(inputs)).not.toContain(grant);
     expect(windowsOriginForMessage('owner', turn.messageId)).toBeUndefined();
+
+    // Safe-conversation blocked voice turn binds the block for the turn duration, hides origin, and releases on finish.
+    let blockedReason: string | undefined;
+    let originWhileBlocked: unknown;
+    const blockedSetup = setup({ async *stream(input) {
+      blockedReason = isWindowsActionsBlockedForMessage('owner', input.messageId);
+      originWhileBlocked = windowsOriginForMessage('owner', input.messageId);
+      yield 'Safe voice answer';
+    } });
+    blockedSetup.turns.start({
+      ...turn,
+      messageId: '43',
+      windowsActionsBlocked: { ownerId: 'owner', reason: 'decision_timeout' },
+    });
+    await blockedSetup.settled();
+    expect(blockedReason).toBe('decision_timeout');
+    expect(originWhileBlocked).toBeUndefined();
+    expect(isWindowsActionsBlockedForMessage('owner', '43')).toBeUndefined();
   });
   it('speaks the Windows fast path answer without starting PI, and otherwise tells PI what was already done', async () => {
     const inputs: ConversationAgentInput[] = [];

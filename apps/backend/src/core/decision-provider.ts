@@ -260,6 +260,7 @@ export function createDecisionResolver(options: DecisionResolverOptions): Decisi
   const microsoft = options.microsoft;
   const urls = (microsoft?.hosts ?? []).map((host) => new URL(microsoftDecisionPath, host).toString());
   let active = 0;
+  let generation = 0;
 
   const resolve: DecisionTargetResolver = async (signal) => {
     let provider: DecisionProviderId;
@@ -280,9 +281,21 @@ export function createDecisionResolver(options: DecisionResolverOptions): Decisi
     }
   };
 
-  const singleAttemptFetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
-    base(input, init)
-  ) as typeof fetch;
+  const singleAttemptFetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const index = urls.indexOf(url);
+    const startGeneration = generation;
+    const response = await base(input, init);
+    if (index !== -1 && urls.length >= 2 && active === index && startGeneration === generation) {
+      if (response.status === 404) {
+        active = (index + 1) % urls.length;
+        generation += 1;
+      } else if (response.ok) {
+        generation += 1;
+      }
+    }
+    return response;
+  }) as typeof fetch;
 
   const decisionFetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -293,7 +306,7 @@ export function createDecisionResolver(options: DecisionResolverOptions): Decisi
       const next = (index + step) % urls.length;
       await response.body?.cancel().catch(() => {});
       response = await base(urls[next]!, init);
-      if (response.status !== 404) { active = next; return response; }
+      if (response.status !== 404) { active = next; generation += 1; return response; }
     }
     return response;
   }) as typeof fetch;

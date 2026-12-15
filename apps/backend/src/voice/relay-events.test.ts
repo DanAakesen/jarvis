@@ -3072,21 +3072,23 @@ describe('GPT-Live authoritative client events', () => {
       expect(piInputs).toHaveLength(3);
       expect(c6.content).toBe('PI voice answer.');
 
-      // 7. HTTP 429 on eligible v2 turn -> EXACTLY 1 attempt (zero retry), typed failure commentary, 0 dispatches, 0 PI fallback.
+      // 7. HTTP 429 on eligible v2 turn -> EXACTLY 1 attempt (zero retry), 0 dispatches, safe-conversation PI handoff (Windows actions blocked).
       nextDecisionHandler = () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } });
       const c7 = await runUtterance(['Turn on Dark mode'], 'del-429');
       expect(decisionFetchCalls).toBe(7);
       expect(workspaceCommandsSent).toHaveLength(4);
-      expect(piInputs).toHaveLength(3);
-      expect(c7.content.toLowerCase()).toContain('rate limited');
+      expect(piInputs).toHaveLength(4);
+      expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+      expect(c7.content).toBe('PI voice answer.');
 
-      // 8. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 attempt (no host fallback loop), typed 404 commentary, 0 PI fallback.
+      // 8. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 attempt (no host fallback loop), 0 dispatches, safe-conversation PI handoff.
       nextDecisionHandler = () => new Response('not found', { status: 404 });
       const c8 = await runUtterance(['Turn on Dark mode'], 'del-ms-404');
       expect(decisionFetchCalls).toBe(8);
       expect(workspaceCommandsSent).toHaveLength(4);
-      expect(piInputs).toHaveLength(3);
-      expect(c8.content).toContain('nothing was changed');
+      expect(piInputs).toHaveLength(5);
+      expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+      expect(c8.content).toBe('PI voice answer.');
 
       // 9. Incomplete Voice final (complete_command = 0.10) -> 1 attempt, 0 dispatches, hands off to PI as noncommand (incomplete_voice_command).
       nextDecisionHandler = (body) =>
@@ -3106,7 +3108,7 @@ describe('GPT-Live authoritative client events', () => {
       const c9 = await runUtterance(['Turn on Dark...'], 'del-incomplete');
       expect(decisionFetchCalls).toBe(9);
       expect(workspaceCommandsSent).toHaveLength(4);
-      expect(piInputs).toHaveLength(4);
+      expect(piInputs).toHaveLength(6);
       expect(c9.content).toBe('PI voice answer.');
 
       // 10. Contradicted Voice final (contradicted_action != none) -> 1 attempt, terminal refusal commentary, 0 dispatches, 0 PI fallback.
@@ -3128,7 +3130,7 @@ describe('GPT-Live authoritative client events', () => {
       const c10 = await runUtterance(['Turn on Dark mode, actually never mind'], 'del-contradicted');
       expect(decisionFetchCalls).toBe(10);
       expect(workspaceCommandsSent).toHaveLength(4);
-      expect(piInputs).toHaveLength(4);
+      expect(piInputs).toHaveLength(6);
       expect(c10.content).toContain('nothing was changed');
     }, 30_000);
 
@@ -3328,7 +3330,7 @@ describe('GPT-Live authoritative client events', () => {
         return commentary().at(-1) as { delegation_id: string; content: string };
       };
 
-      // 2. v2 degraded oversized prompt (exceeds real 32 KiB cap for full v2 augmentation) + bad JSON -> strictly 1 POST, 0 PI fallback, explicit truthful error.
+      // 2. v2 degraded oversized prompt (exceeds real 32 KiB cap for full v2 augmentation) + bad JSON -> strictly 1 POST, 0 dispatches, safe-conversation PI handoff (Windows actions blocked).
       const longDegradedSpeech = `Turn on Dark mode ${'note '.repeat(3600)}`;
       nextDecisionHandler = (body) => {
         expect(Object.hasOwn(body.questions, 'win_app_route')).toBe(true);
@@ -3337,22 +3339,25 @@ describe('GPT-Live authoritative client events', () => {
       };
       const degradedBadJson = await runUtterance(longDegradedSpeech, 'del-v2-degraded-json');
       expect(decisionFetchCalls).toBe(2);
-      expect(piInputs).toHaveLength(1);
+      expect(piInputs).toHaveLength(2);
+      expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
       expect(workspaceCommandsSent).toHaveLength(0);
-      expect(degradedBadJson.content).toContain('nothing was changed');
+      expect(degradedBadJson.content).toBe('PI fallback voice answer.');
 
-      // 3. v2 degraded Foundry multi-host 404 + 429 -> strictly 1 POST each, 0 PI fallback, explicit truthful error.
+      // 3. v2 degraded Foundry multi-host 404 + 429 -> strictly 1 POST each, 0 dispatches, safe-conversation PI handoff.
       nextDecisionHandler = () => new Response('not found', { status: 404 });
       const degraded404 = await runUtterance(longDegradedSpeech, 'del-v2-degraded-404');
       expect(decisionFetchCalls).toBe(3);
-      expect(piInputs).toHaveLength(1);
-      expect(degraded404.content).toContain('nothing was changed');
+      expect(piInputs).toHaveLength(3);
+      expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+      expect(degraded404.content).toBe('PI fallback voice answer.');
 
       nextDecisionHandler = () => new Response('rate limited', { status: 429 });
       const degraded429 = await runUtterance(longDegradedSpeech, 'del-v2-degraded-429');
       expect(decisionFetchCalls).toBe(4);
-      expect(piInputs).toHaveLength(1);
-      expect(degraded429.content).toContain('nothing was changed');
+      expect(piInputs).toHaveLength(4);
+      expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+      expect(degraded429.content).toBe('PI fallback voice answer.');
 
       // 4. v2 cancellation + replacement on same relay:
       //    First delegation starts slow Decision call; a replacement delegation with transcript aborts the first
@@ -3412,7 +3417,7 @@ describe('GPT-Live authoritative client events', () => {
       expect(decisionFetchCalls).toBe(6);
       expect(workspaceCommandsSent).toHaveLength(1);
       expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'control', ref: 'dark_mode', action: 'enable' });
-      expect(piInputs).toHaveLength(1);
+      expect(piInputs).toHaveLength(4);
     }, 30_000);
 
     it('pins starting dispatchOrigin while revoking mid-utterance windowsTabGrant and records group.id in app.windowsAppTurnLedger for once-only replay protection', async () => {

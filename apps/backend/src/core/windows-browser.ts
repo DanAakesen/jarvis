@@ -15,6 +15,7 @@ type Pending = {
   tabId: string;
   kind: WindowsBrowserRequest['kind'];
   grant?: string;
+  continuousScrollStart?: boolean;
   settle: (success: boolean, value?: unknown, ended?: Ended) => void;
   cancel: () => void;
 };
@@ -25,6 +26,15 @@ export interface SharedTabScrollState {
   readonly lastScrollDirection?: 'up' | 'down';
   readonly continuousScrollActive: boolean;
 }
+type StoredScrollState = SharedTabScrollState & {
+  owner: string;
+  session: string;
+  tabId: string;
+  grant: string;
+  activeScrollOpId?: string | undefined;
+  lastContinuousStartOpId?: string | undefined;
+  continuousScrollStartedAtMs?: number | undefined;
+};
 
 /** How an operation ended without its receipt, for the bounded diagnostic line. */
 type Ended = 'receipt' | 'timeout' | 'cancelled' | 'revoked' | 'disconnected';
@@ -35,6 +45,10 @@ const receiptReasons = new Set(['sharing_ended', 'widget_mode', 'tab_limit', 'pa
 const maxRevokedGrants = 256;
 /** Bounded per-(owner, session, tabId, grant) shared-tab scroll capability and snapshot cache. */
 const maxScrollStates = 64;
+/** Bounded set of continuous-scroll operation IDs already ended by client notification (handles start-receipt race). */
+const maxEndedScrollOps = 64;
+/** Upper bound on assumed active continuous scroll when an older client does not send `scroll-ended`. */
+export const DEFAULT_CONTINUOUS_SCROLL_MAX_MS = 90_000;
 
 export const internalBrowserActionUnavailableMessage = 'That action is not available in this internal browser tab.';
 
@@ -77,7 +91,10 @@ export class WindowsBrowserChannel {
   private readonly connections = new Map<string, { owner: string; send: Sender }>();
   private readonly pending = new Map<string, Pending>();
   private readonly revoked = new Set<string>();
-  private readonly scrollStates = new Map<string, SharedTabScrollState & { owner: string; session: string; tabId: string; grant: string }>();
+  private readonly scrollStates = new Map<string, StoredScrollState>();
+  private readonly endedScrollOps = new Set<string>();
+  private readonly now: () => number;
+  private readonly continuousScrollMaxMs: number;
   /**
    * Set to the app's logger when the app builds the broker. One line per operation: its fixed kind, how it ended (`ok`, a fixed receipt code,
    * `failed`, `timeout`, `cancelled`, `revoked`, `disconnected` or `unsent`) and how long it took; never an address, tab,
@@ -85,8 +102,31 @@ export class WindowsBrowserChannel {
    */
   log?: Pick<FastifyBaseLogger, 'info'>;
 
+  constructor(options?: { readonly now?: () => number; readonly continuousScrollMaxMs?: number }) {
+    this.now = options?.now ?? (() => Date.now());
+    const maxMs = options?.continuousScrollMaxMs ?? DEFAULT_CONTINUOUS_SCROLL_MAX_MS;
+    this.continuousScrollMaxMs = Number.isFinite(maxMs) && maxMs > 0 ? maxMs : DEFAULT_CONTINUOUS_SCROLL_MAX_MS;
+  }
+
   private scrollStateKey(owner: string, session: string, tabId: string, grant: string): string {
     return `${owner}\u0000${session}\u0000${tabId}\u0000${grant}`;
+  }
+
+  private endedScrollOpKey(owner: string, session: string, tabId: string, grant: string, opId: string): string {
+    return `${owner.toLowerCase()}\u0000${session}\u0000${tabId}\u0000${grant}\u0000${opId}`;
+  }
+
+  private rememberEndedScrollOp(owner: string, session: string, tabId: string, grant: string, opId: string): void {
+    const key = this.endedScrollOpKey(owner, session, tabId, grant, opId);
+    this.endedScrollOps.delete(key);
+    this.endedScrollOps.add(key);
+    while (this.endedScrollOps.size > maxEndedScrollOps) {
+      this.endedScrollOps.delete(this.endedScrollOps.values().next().value!);
+    }
+  }
+
+  private hasEndedScrollOp(owner: string, session: string, tabId: string, grant: string, opId: string): boolean {
+    return this.endedScrollOps.has(this.endedScrollOpKey(owner, session, tabId, grant, opId));
   }
 
   private clearScrollState(owner: string, session: string, tabId: string, grant?: string): void {
@@ -105,14 +145,29 @@ export class WindowsBrowserChannel {
     if (!grant || this.revoked.has(grant)) return undefined;
     const connection = this.connections.get(session);
     if (connection?.owner !== owner) return undefined;
-    const entry = this.scrollStates.get(this.scrollStateKey(owner, session, tabId, grant));
+    const key = this.scrollStateKey(owner, session, tabId, grant);
+    const entry = this.scrollStates.get(key);
     if (!entry) return undefined;
+    let continuousScrollActive = entry.continuousScrollActive;
+    if (
+      continuousScrollActive &&
+      entry.continuousScrollStartedAtMs !== undefined &&
+      this.now() - entry.continuousScrollStartedAtMs >= this.continuousScrollMaxMs
+    ) {
+      continuousScrollActive = false;
+      this.scrollStates.set(key, {
+        ...entry,
+        continuousScrollActive: false,
+        activeScrollOpId: undefined,
+        continuousScrollStartedAtMs: undefined,
+      });
+    }
     return {
       supportsContinuousScroll: entry.supportsContinuousScroll,
       snapshotId: entry.snapshotId,
       url: entry.url,
       ...(entry.lastScrollDirection ? { lastScrollDirection: entry.lastScrollDirection } : {}),
-      continuousScrollActive: entry.continuousScrollActive,
+      continuousScrollActive,
     };
   }
 
@@ -130,6 +185,7 @@ export class WindowsBrowserChannel {
     const existing = this.scrollStates.get(key);
     const sameUrl = existing !== undefined && existing.url === snapshot.url;
     const supportsContinuousScroll = snapshot.supportsContinuousScroll === true;
+    const keepContinuous = supportsContinuousScroll && sameUrl && existing.continuousScrollActive;
     this.scrollStates.delete(key);
     this.scrollStates.set(key, {
       owner,
@@ -140,11 +196,41 @@ export class WindowsBrowserChannel {
       snapshotId: snapshot.snapshotId,
       url: snapshot.url,
       ...(sameUrl && existing.lastScrollDirection ? { lastScrollDirection: existing.lastScrollDirection } : {}),
-      continuousScrollActive: supportsContinuousScroll && sameUrl ? existing.continuousScrollActive : false,
+      continuousScrollActive: keepContinuous,
+      ...(keepContinuous && existing.activeScrollOpId ? { activeScrollOpId: existing.activeScrollOpId } : {}),
+      ...(keepContinuous && existing.lastContinuousStartOpId ? { lastContinuousStartOpId: existing.lastContinuousStartOpId } : {}),
+      ...(keepContinuous && existing.continuousScrollStartedAtMs !== undefined
+        ? { continuousScrollStartedAtMs: existing.continuousScrollStartedAtMs }
+        : {}),
     });
     while (this.scrollStates.size > maxScrollStates) {
       this.scrollStates.delete(this.scrollStates.keys().next().value!);
     }
+  }
+
+  private recordContinuousStartReceipt(
+    owner: string,
+    session: string,
+    tabId: string,
+    grant: string,
+    opId: string,
+    direction: 'up' | 'down',
+  ): void {
+    if (this.revoked.has(grant)) return;
+    const connection = this.connections.get(session);
+    if (connection?.owner !== owner) return;
+    const key = this.scrollStateKey(owner, session, tabId, grant);
+    const existing = this.scrollStates.get(key);
+    if (!existing) return;
+    const alreadyEnded = this.hasEndedScrollOp(owner, session, tabId, grant, opId);
+    this.scrollStates.set(key, {
+      ...existing,
+      lastScrollDirection: direction,
+      lastContinuousStartOpId: opId,
+      continuousScrollActive: !alreadyEnded,
+      activeScrollOpId: alreadyEnded ? undefined : opId,
+      continuousScrollStartedAtMs: alreadyEnded ? undefined : this.now(),
+    });
   }
 
   recordScrollAct(
@@ -160,22 +246,47 @@ export class WindowsBrowserChannel {
     const key = this.scrollStateKey(owner, session, tabId, grant);
     const existing = this.scrollStates.get(key);
     if (!existing) return;
-    let lastScrollDirection = existing.lastScrollDirection;
-    let continuousScrollActive = existing.continuousScrollActive;
     if (update.mode === 'continuous' && update.scrollState === 'running' && update.direction) {
-      lastScrollDirection = update.direction;
-      continuousScrollActive = true;
-    } else if (update.mode === 'stop' && update.scrollState === 'stopped') {
-      continuousScrollActive = false;
-    } else if (!update.mode && update.direction) {
-      lastScrollDirection = update.direction;
-      continuousScrollActive = false;
+      // Receipt settlement already recorded the start op ID (and honored any early scroll-ended race).
+      if (
+        existing.lastContinuousStartOpId !== undefined &&
+        (existing.activeScrollOpId === existing.lastContinuousStartOpId ||
+          this.hasEndedScrollOp(owner, session, tabId, grant, existing.lastContinuousStartOpId))
+      ) {
+        this.scrollStates.set(key, {
+          ...existing,
+          lastScrollDirection: update.direction,
+        });
+        return;
+      }
+      this.scrollStates.set(key, {
+        ...existing,
+        lastScrollDirection: update.direction,
+        continuousScrollActive: true,
+        continuousScrollStartedAtMs: this.now(),
+      });
+      return;
     }
-    this.scrollStates.set(key, {
-      ...existing,
-      ...(lastScrollDirection ? { lastScrollDirection } : {}),
-      continuousScrollActive,
-    });
+    if (update.mode === 'stop' && update.scrollState === 'stopped') {
+      this.scrollStates.set(key, {
+        ...existing,
+        continuousScrollActive: false,
+        activeScrollOpId: undefined,
+        lastContinuousStartOpId: undefined,
+        continuousScrollStartedAtMs: undefined,
+      });
+      return;
+    }
+    if (!update.mode && update.direction) {
+      this.scrollStates.set(key, {
+        ...existing,
+        lastScrollDirection: update.direction,
+        continuousScrollActive: false,
+        activeScrollOpId: undefined,
+        lastContinuousStartOpId: undefined,
+        continuousScrollStartedAtMs: undefined,
+      });
+    }
   }
 
   recordNonScrollAct(owner: string, session: string, tabId: string, grant: string | undefined): void {
@@ -196,6 +307,49 @@ export class WindowsBrowserChannel {
   }
 
   /**
+   * Client-initiated continuous-scroll end notification (`POST /now/windows/browser/:id/scroll-ended`).
+   * Clears active continuous scroll ONLY for the exact initiating owner, session, tab, active grant, and start operation UUID,
+   * preserving `lastScrollDirection`. Stale, duplicate, or superseded-scroll notifications are strict no-ops.
+   */
+  scrollEnded(owner: string, session: string, id: string, tabId: string): boolean {
+    const connection = this.connections.get(session);
+    if (!connection || connection.owner.toLowerCase() !== owner.toLowerCase()) return false;
+    const pendingCall = this.pending.get(id);
+    if (
+      pendingCall &&
+      pendingCall.continuousScrollStart &&
+      pendingCall.grant &&
+      !this.revoked.has(pendingCall.grant) &&
+      pendingCall.owner.toLowerCase() === owner.toLowerCase() &&
+      pendingCall.session === session &&
+      pendingCall.tabId === tabId
+    ) {
+      this.rememberEndedScrollOp(pendingCall.owner, session, tabId, pendingCall.grant, id);
+      return true;
+    }
+    for (const [key, entry] of this.scrollStates) {
+      if (
+        entry.owner.toLowerCase() === owner.toLowerCase() &&
+        entry.session === session &&
+        entry.tabId === tabId &&
+        !this.revoked.has(entry.grant) &&
+        entry.activeScrollOpId === id &&
+        entry.continuousScrollActive
+      ) {
+        this.rememberEndedScrollOp(entry.owner, entry.session, entry.tabId, entry.grant, id);
+        this.scrollStates.set(key, {
+          ...entry,
+          continuousScrollActive: false,
+          activeScrollOpId: undefined,
+          continuousScrollStartedAtMs: undefined,
+        });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Ends a share grant at once (#2553): every pending read or action under it stops as "sharing ended" and is cancelled
    * on the client, and any later request that still carries it is refused before it is sent.
    */
@@ -205,6 +359,9 @@ export class WindowsBrowserChannel {
     while (this.revoked.size > maxRevokedGrants) this.revoked.delete(this.revoked.values().next().value!);
     for (const [key, entry] of this.scrollStates) {
       if (entry.grant === grant) this.scrollStates.delete(key);
+    }
+    for (const key of this.endedScrollOps) {
+      if (key.includes(`\u0000${grant}\u0000`)) this.endedScrollOps.delete(key);
     }
     for (const call of [...this.pending.values()]) if (call.grant === grant) call.cancel();
   }
@@ -226,6 +383,9 @@ export class WindowsBrowserChannel {
       this.connections.delete(session);
       for (const [key, entry] of this.scrollStates) {
         if (entry.session === session) this.scrollStates.delete(key);
+      }
+      for (const key of this.endedScrollOps) {
+        if (key.includes(`\u0000${session}\u0000`)) this.endedScrollOps.delete(key);
       }
       for (const call of [...this.pending.values()]) if (call.session === session) call.settle(false, undefined, 'disconnected');
     };
@@ -249,6 +409,18 @@ export class WindowsBrowserChannel {
     if (request.kind === 'open') {
       this.clearScrollState(owner, session, request.tabId, grant);
     }
+    const continuousScrollStart = request.kind === 'act' &&
+      request.input.action === 'scroll' &&
+      'mode' in request.input &&
+      request.input.mode === 'continuous';
+    const continuousScrollDirection = continuousScrollStart && request.kind === 'act' &&
+      request.input.action === 'scroll' && 'direction' in request.input
+      ? request.input.direction
+      : undefined;
+    const continuousScrollStop = request.kind === 'act' &&
+      request.input.action === 'scroll' &&
+      'mode' in request.input &&
+      request.input.mode === 'stop';
     const id = randomUUID();
     const expiresAt = Date.now() + 10_000;
     const startedAt = performance.now();
@@ -265,10 +437,31 @@ export class WindowsBrowserChannel {
         if (!this.pending.delete(id)) return;
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
-        const reason = !success && ended === 'receipt' && value && typeof value === 'object' && !Array.isArray(value)
-          ? (value as Record<string, unknown>).reason : undefined;
+        const valueRecord = value && typeof value === 'object' && !Array.isArray(value)
+          ? (value as Record<string, unknown>) : undefined;
+        const reason = !success && ended === 'receipt' ? valueRecord?.reason : undefined;
         if (reason === 'page_changed' || reason === 'sharing_ended' || reason === 'tab_unavailable') {
           this.clearScrollState(owner, session, request.tabId, grant);
+        }
+        if (
+          success &&
+          grant &&
+          continuousScrollStart &&
+          continuousScrollDirection &&
+          valueRecord?.acted === true &&
+          valueRecord.action === 'scroll' &&
+          valueRecord.scrollState === 'running'
+        ) {
+          this.recordContinuousStartReceipt(owner, session, request.tabId, grant, id, continuousScrollDirection);
+        } else if (
+          success &&
+          grant &&
+          continuousScrollStop &&
+          valueRecord?.acted === true &&
+          valueRecord.action === 'scroll' &&
+          valueRecord.scrollState === 'stopped'
+        ) {
+          this.recordScrollAct(owner, session, request.tabId, grant, { mode: 'stop', scrollState: 'stopped' });
         }
         this.log?.info({
           kind: request.kind,
@@ -303,7 +496,16 @@ export class WindowsBrowserChannel {
         settle(false, request.kind === 'inspect' ? { reason: 'sharing_ended' } : undefined, 'revoked');
         try { connection.send({ id, kind: 'cancel' }); } catch { /* The disconnected client also drops its pending work. */ }
       };
-      this.pending.set(id, { owner, session, tabId: request.tabId, kind: request.kind, ...(grant ? { grant } : {}), settle, cancel: revoke });
+      this.pending.set(id, {
+        owner,
+        session,
+        tabId: request.tabId,
+        kind: request.kind,
+        ...(grant ? { grant } : {}),
+        ...(continuousScrollStart ? { continuousScrollStart: true } : {}),
+        settle,
+        cancel: revoke,
+      });
       signal.addEventListener('abort', stop, { once: true });
       try {
         sent = connection.send({ ...request, id, expiresAt, ...(grant ? { grant } : {}) });
@@ -336,5 +538,38 @@ export function registerWindowsBrowserReceipt(app: FastifyInstance) {
     const { sessionId, tabId, success, result } = request.body;
     const accepted = app.workspaceCommands.windowsBrowser.receipt(owner, sessionId, request.params.id, tabId, success, result);
     return reply.code(accepted ? 204 : 409).send();
+  });
+
+  type ScrollEnded = { sessionId: string; tabId: string };
+  app.post<{ Params: { id: string }; Body: ScrollEnded }>('/now/windows/browser/:id/scroll-ended', {
+    bodyLimit: 4 * 1024,
+    preValidation: async (request, reply) => {
+      const body = request.body;
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        return reply.code(400).send({ error: 'Invalid scroll-ended payload' });
+      }
+      const keys = Object.keys(body);
+      if (keys.length !== 2 || !keys.includes('sessionId') || !keys.includes('tabId')) {
+        return reply.code(400).send({ error: 'scroll-ended body must contain exact {sessionId, tabId}' });
+      }
+    },
+    schema: {
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } },
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['sessionId', 'tabId'],
+        properties: {
+          sessionId: { type: 'string', format: 'uuid' },
+          tabId: { type: 'string', pattern: '^web-[a-fA-F0-9-]{36}$' },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const owner = request.principal?.objectId;
+    if (!owner || owner.toLowerCase() !== app.ownerObjectId.toLowerCase()) return reply.code(403).send();
+    const { sessionId, tabId } = request.body;
+    app.workspaceCommands.windowsBrowser.scrollEnded(owner, sessionId, request.params.id, tabId);
+    return reply.code(204).send();
   });
 }

@@ -2522,15 +2522,55 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       fallbackToPi: false,
     });
 
-    // Ambiguous negative with material competing app-command probability (0.76 vs 0.24) stays terminal.
-    const ambiguousNegative = decodeWindowsAppDecision(
+    // Close noncommand winner (0.76 vs 0.24, or 0.70 vs 0.25) hands off to PI for safe conversation only (Windows/browser/PC actions blocked).
+    const closeNoncommand = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('noncommand', 0.76, { noncommand: 0.76, control: 0.24 }),
+        win_app_pi_analysis: noul(0.1),
+      }),
+    );
+    expect(closeNoncommand).toMatchObject({
+      kind: 'noncommand',
+      reason: 'close_noncommand_safe_conversation',
+      safeConversationOnly: true,
+    });
+
+    const closeNoncommandPiAnalysis = decodeWindowsAppDecision(
       aug,
       baseAnswers({
         win_app_route: choice('noncommand', 0.76, { noncommand: 0.76, control: 0.24 }),
         win_app_pi_analysis: noul(0.9),
       }),
     );
-    expect(ambiguousNegative).toMatchObject({
+    expect(closeNoncommandPiAnalysis).toMatchObject({
+      kind: 'pi_analysis',
+      reason: 'analysis_beyond_app_data',
+      safeConversationOnly: true,
+    });
+
+    const closeNoncommand70v25 = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('noncommand', 0.7, { noncommand: 0.7, show_data: 0.25, control: 0.05 }),
+        win_app_pi_analysis: noul(0.1),
+      }),
+    );
+    expect(closeNoncommand70v25).toMatchObject({
+      kind: 'noncommand',
+      reason: 'close_noncommand_safe_conversation',
+      safeConversationOnly: true,
+    });
+
+    // Genuine near-tie with strong competing command mass (0.60 vs 0.38) stays terminal.
+    const genuineTieNegative = decodeWindowsAppDecision(
+      aug,
+      baseAnswers({
+        win_app_route: choice('noncommand', 0.6, { noncommand: 0.6, control: 0.38, show_data: 0.02 }),
+        win_app_pi_analysis: noul(0.9),
+      }),
+    );
+    expect(genuineTieNegative).toMatchObject({
       kind: 'error',
       code: 'ambiguous',
       reason: 'ambiguous_choice_margin',
@@ -5968,4 +6008,3 @@ describe('windows-app-decision restored 37ee4e2e9 coverage & post-lookup show-da
     }
   });
 });
-

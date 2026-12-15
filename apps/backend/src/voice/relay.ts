@@ -1007,8 +1007,9 @@ function registerVoiceRoute(
       const combinedNote = [earlierAnswer, preStopNote, fastPath?.note].filter(Boolean).join('\n') || undefined;
       const turnFastPath = combinedNote ? { ...fastPath, note: combinedNote } : fastPath;
       if (fastPath?.reply) rememberFastPathAnswer(owner, 'voice', message.sessionId, fastPath.answerNote);
-      const piOrigin = resolveDispatchWindowsOrigin(dispatchOrigin);
-      const screenNote = fastPath?.reply ? undefined : app.workspaceCommands.windowsScreen(piOrigin);
+      const safeConversationOnly = fastPath?.safeConversationOnly === true;
+      const piOrigin = safeConversationOnly ? undefined : resolveDispatchWindowsOrigin(dispatchOrigin);
+      const screenNote = fastPath?.reply || safeConversationOnly ? undefined : app.workspaceCommands.windowsScreen(piOrigin);
       piTurns.start({
         ...(visualContext ? {visualContext} : {}),
         text: turnText,
@@ -1017,6 +1018,12 @@ function registerVoiceRoute(
         delegationId,
         ...(group.carPlay ? { voiceSurface: 'carplay' as const } : {}),
         ...(piOrigin ? { windowsOrigin: piOrigin } : {}),
+        ...(safeConversationOnly && dispatchOrigin ? {
+          windowsActionsBlocked: {
+            ownerId: dispatchOrigin.ownerId,
+            reason: fastPath.safeConversationReason ?? 'safe_conversation',
+          },
+        } : {}),
         ...(screenNote ? { windowsScreen: screenNote } : {}),
         ...(turnFastPath ? { fastPath: turnFastPath } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),

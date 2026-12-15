@@ -17,6 +17,7 @@ import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
+import { coreModule } from './index.js';
 import {
   createDecisionResolver,
   createSingleAttemptDecisionSender,
@@ -4327,7 +4328,7 @@ describe('windows-app-decision-adapter', () => {
       expect(refusedPipe.piInputs).toHaveLength(0);
       expect(refusedRes.replyText.length).toBeGreaterThan(0);
 
-      // 3. Decision HTTP 429 on eligible v2 turn -> single attempt ONLY (zero silent 429 retry, typed failure receipt, zero PI fallback).
+      // 3. Decision HTTP 429 on eligible v2 turn -> single attempt ONLY (zero silent 429 retry), 0 dispatches, safe-conversation PI handoff (Windows actions blocked).
       const rateLimitedPipe = createIntegratedWindowsPipeline({
         onDecision: () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } }),
       });
@@ -4335,8 +4336,8 @@ describe('windows-app-decision-adapter', () => {
       expect(rateLimitedRes.statusCode).toBe(200);
       expect(rateLimitedPipe.getDecisionCalls()).toBe(1);
       expect(rateLimitedPipe.workspaceCommandsSent).toHaveLength(0);
-      expect(rateLimitedPipe.piInputs).toHaveLength(0);
-      expect(rateLimitedRes.replyText.toLowerCase()).toContain('rate limited');
+      expect(rateLimitedPipe.piInputs).toHaveLength(1);
+      expect(rateLimitedPipe.piInputs[0]?.windowsSurface).toBeUndefined();
     });
 
     it('Voice entrypoint (startWindowsVoiceFastPath): enforces single dispatch across partial -> final, replay dedup, concurrent coalescing, and new turnId', async () => {
@@ -4917,11 +4918,19 @@ describe('windows-app-decision-adapter', () => {
           expectedAuditCount: 1,
         },
         {
-          label: 'failed before dispatch (Decision invalid answer)',
+          label: 'failed before dispatch (recognised control command with invalid action answer)',
           text: 'Turn on Dark mode',
           initialPeriods: ['month'],
-          invalidDecisionResponse: true,
-          decision: () => ({}),
+          decision: (req) => ({
+            answers: {
+              ...makeNativeDecisionResponse(req, {
+                whole_request: noul(0.98),
+                win_app_route: choice('control', 0.98),
+                win_app_control_target: choice('t_0', 0.98),
+              }).answers,
+              win_app_control_action: 'not-a-choice-object',
+            },
+          }),
           expectedTool: 'windows_command',
           expectedOutcome: 'error',
           expectedStatus: 'failed',
@@ -6413,10 +6422,11 @@ describe('windows-app-decision-adapter', () => {
               { source: 'chat', budgetMs: 5_000, rawText: tc.prompt, turnEnding: true, turnId: `turn-err-${tc.label}` },
             ),
           );
-          if (!errAction) piCalls += 1;
+          if (!errAction || errAction.safeConversationOnly) piCalls += 1;
           expect(errAction, tc.label).not.toBeNull();
-          expect(errAction?.outcome, tc.label).toBe('error');
-          expect(errAction?.terminalStatus, tc.label).toBe('failed');
+          expect(errAction?.outcome, tc.label).toBe('refused');
+          expect(errAction?.safeConversationOnly, tc.label).toBe(true);
+          expect(errAction?.reply, tc.label).toBeUndefined();
         } else {
           const voiceOutcome = await startWindowsVoiceFastPath(
             makeReflexReq(errHarness),
@@ -6428,12 +6438,12 @@ describe('windows-app-decision-adapter', () => {
             { mode: 'final', turnId: `turn-err-${tc.label}` },
           );
           if (!voiceOutcome.reply) piCalls += 1;
-          expect(voiceOutcome.reply, tc.label).toBeDefined();
-          expect(voiceOutcome.terminalStatus, tc.label).toBe('failed');
+          expect(voiceOutcome.reply, tc.label).toBeUndefined();
+          expect(voiceOutcome.safeConversationOnly, tc.label).toBe(true);
         }
         expect(attempts, tc.label).toBe(1);
         expect(sentText, tc.label).toBe(tc.prompt);
-        expect(piCalls, tc.label).toBe(0);
+        expect(piCalls, tc.label).toBe(1);
         expect(errHarness.sentCommands, tc.label).toHaveLength(0);
       }
     });
@@ -8170,7 +8180,9 @@ describe('windows-app-decision-adapter', () => {
       );
       expect(reflexOutcome).not.toBeNull();
       expect(reflexOutcome?.outcome).toBe('refused');
-      expect(reflexOutcome?.terminalStatus).toBe('unsupported');
+      expect(reflexOutcome?.safeConversationOnly).toBe(true);
+      expect(reflexOutcome?.safeConversationReason).toBe('input_exceeds_decision_bound');
+      expect(reflexOutcome?.reply).toBeUndefined();
       expect(fetchCalls).toHaveLength(0);
       expect(harness.toolCalls).toHaveLength(0);
       expect(harness.sentCommands).toHaveLength(0);
@@ -10765,15 +10777,16 @@ describe('windows-app-decision-adapter', () => {
         expect(piInputs).toHaveLength(3);
         expect(chatBody).toContain('PI follow-up analysis.');
 
-        // E. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 HTTP attempt (no host fallback loop), typed failure receipt, 0 PI fallback.
+        // E. Microsoft multi-host HTTP 404 on eligible v2 turn -> EXACTLY 1 HTTP attempt (no host fallback loop), 0 dispatches, safe-conversation PI handoff (Windows actions blocked).
         nextDecisionHandler = () => new Response('not found', { status: 404 });
         const err404Body = await sendChat('Turn on Dark mode');
         expect(decisionFetchCalls).toBe(5);
         expect(workspaceCommandsSent).toHaveLength(2);
-        expect(piInputs).toHaveLength(3);
-        expect(err404Body).toContain('nothing was changed');
+        expect(piInputs).toHaveLength(4);
+        expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+        expect(err404Body).toContain('PI follow-up analysis.');
 
-        // F. Malformed base question answer (invalid target choice) on eligible v2 turn -> 1 attempt, typed invalid-answer receipt, 0 PI fallback.
+        // F. Malformed base question answer (invalid target choice) on eligible v2 turn -> 1 attempt, 0 dispatches, safe-conversation PI handoff (Windows actions blocked).
         nextDecisionHandler = (body) =>
           new Response(
             JSON.stringify({
@@ -10787,8 +10800,9 @@ describe('windows-app-decision-adapter', () => {
         const malformedBody = await sendChat('Turn on Dark mode');
         expect(decisionFetchCalls).toBe(6);
         expect(workspaceCommandsSent).toHaveLength(2);
-        expect(piInputs).toHaveLength(3);
-        expect(malformedBody.toLowerCase()).toContain('malformed answer');
+        expect(piInputs).toHaveLength(5);
+        expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+        expect(malformedBody).toContain('PI follow-up analysis.');
       } finally {
         await app.close();
       }
@@ -12172,7 +12186,7 @@ describe('windows-app-decision-adapter', () => {
       };
 
       try {
-        // 2b. Foundry multi-host 404 on eligible v2 turn -> EXACTLY 1 transport POST, 0 PI, explicit truthful reply.
+        // 2b. Foundry multi-host 404 on eligible v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation PI handoff (Windows actions blocked).
         transportPosts = 0;
         let captured404Body: ReflexDecisionRequestShape | undefined;
         nextResponse = (_url, body) => {
@@ -12182,28 +12196,31 @@ describe('windows-app-decision-adapter', () => {
         const body404 = await sendTurn('Enable Dark mode', v2Conn);
         expect(transportPosts).toBe(1);
         expect(Object.hasOwn(captured404Body?.questions ?? {}, 'win_app_control_action')).toBe(true);
-        expect(piInputs).toHaveLength(0);
+        expect(piInputs).toHaveLength(1);
+        expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
         expect(sentCommands).toHaveLength(0);
-        expect(body404).toContain('nothing was changed');
+        expect(body404).toContain('PI ordinary reply.');
 
-        // 2c. HTTP 429 on v2 turn -> EXACTLY 1 transport POST, 0 PI, explicit truthful reply.
+        // 2c. HTTP 429 on v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation PI handoff.
         transportPosts = 0;
         nextResponse = () => new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } });
         const body429 = await sendTurn('Enable Dark mode', v2Conn);
         expect(transportPosts).toBe(1);
-        expect(piInputs).toHaveLength(0);
-        expect(body429.toLowerCase()).toContain('rate limited');
+        expect(piInputs).toHaveLength(2);
+        expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+        expect(body429).toContain('PI ordinary reply.');
 
-        // 2d. Bad JSON on v2 turn -> EXACTLY 1 transport POST, 0 PI, explicit truthful reply.
+        // 2d. Bad JSON on v2 turn -> EXACTLY 1 transport POST, 0 dispatches, safe-conversation PI handoff.
         transportPosts = 0;
         nextResponse = () => new Response('{not valid json', { status: 200, headers: { 'content-type': 'application/json' } });
         const bodyBadJson = await sendTurn('Enable Dark mode', v2Conn);
         expect(transportPosts).toBe(1);
-        expect(piInputs).toHaveLength(0);
-        expect(bodyBadJson).toContain('nothing was changed');
+        expect(piInputs).toHaveLength(3);
+        expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+        expect(bodyBadJson).toContain('PI ordinary reply.');
 
         // 2e. Degraded v2 (connected v2 client with invalid v2 controlContext -> degraded win_app_route) with malformed base answer ->
-        //     1 POST, 0 PI, explicit truthful error; assertions run outside fetcher so reflex catch{} cannot swallow them.
+        //     1 POST, 0 dispatches, safe-conversation PI handoff; assertions run outside fetcher so reflex catch{} cannot swallow them.
         const degradedClientId = '33333333-3333-4333-8333-333333333333';
         const degradedConn = app.workspaceCommands.connect(owner, () => true, false, degradedClientId);
         const invalidV2Snap: WorkspaceSnapshot = {
@@ -12236,13 +12253,14 @@ describe('windows-app-decision-adapter', () => {
           expect(transportPosts).toBe(1);
           expect(Object.hasOwn(capturedDegradedBody?.questions ?? {}, 'win_app_route')).toBe(true);
           expect(Object.hasOwn(capturedDegradedBody?.questions ?? {}, 'win_app_control_action')).toBe(false);
-          expect(piInputs).toHaveLength(0);
-          expect(bodyDegradedBad).toContain('nothing was changed');
+          expect(piInputs).toHaveLength(4);
+          expect(piInputs.at(-1)?.windowsSurface).toBeUndefined();
+          expect(bodyDegradedBad).toContain('PI ordinary reply.');
         } finally {
           degradedConn.close();
         }
 
-        // 2f. Budget abort on active v2 origin (`runReflexTurn` with 25ms budget and slow provider) -> 1 POST, explicit truthful error (NEVER falls through to PI).
+        // 2f. Budget abort on active v2 origin (`runReflexTurn` with 25ms budget and slow provider) -> 1 POST, safe-conversation PI handoff (Windows actions blocked).
         transportPosts = 0;
         nextResponse = () =>
           new Promise<Response>(() => {
@@ -12269,8 +12287,9 @@ describe('windows-app-decision-adapter', () => {
         );
         expect(transportPosts).toBe(1);
         expect(budgetRes).not.toBeNull();
-        expect(budgetRes?.terminalStatus).toBe('failed');
-        expect(budgetRes?.reply).toBe('The Windows command timed out before running.');
+        expect(budgetRes?.safeConversationOnly).toBe(true);
+        expect(budgetRes?.safeConversationReason).toBe('decision_timeout');
+        expect(budgetRes?.reply).toBeUndefined();
 
         // 2g. Positively classified ordinary conversation on v2 -> reaches PI cleanly (1 POST, 1 PI input, 0 dispatches).
         transportPosts = 0;
@@ -12289,7 +12308,7 @@ describe('windows-app-decision-adapter', () => {
           );
         const bodyChat = await sendTurn('What is the capital of Denmark?', v2Conn);
         expect(transportPosts).toBe(1);
-        expect(piInputs).toHaveLength(1);
+        expect(piInputs).toHaveLength(5);
         expect(bodyChat).toContain('PI ordinary reply.');
 
         // 2h. Legacy v1 client preserves normal fallback to PI on Decision 404 failure (1 POST, PI runs).
@@ -12297,7 +12316,7 @@ describe('windows-app-decision-adapter', () => {
         nextResponse = () => new Response('not found', { status: 404 });
         const bodyV1 = await sendTurn('Tell me a joke', v1Conn);
         expect(transportPosts).toBe(1);
-        expect(piInputs).toHaveLength(2);
+        expect(piInputs).toHaveLength(6);
         expect(bodyV1).toContain('PI ordinary reply.');
       } finally {
         await app.close();
@@ -13034,9 +13053,17 @@ describe('windows-app-decision-adapter', () => {
         expect(executed).toMatchObject({
           tool: 'windows_command',
           outcome: 'refused',
-          terminalStatus: 'unsupported',
-          arguments: expect.objectContaining({ reason: 'input_exceeds_decision_bound' }),
+          safeConversationOnly: true,
+          safeConversationReason: 'input_exceeds_decision_bound',
+          arguments: expect.objectContaining({ status: 'safe_conversation', reason: 'input_exceeds_decision_bound' }),
+          result: expect.objectContaining({
+            status: 'safe_conversation',
+            reason: 'input_exceeds_decision_bound',
+            dispatched: false,
+            safeConversationOnly: true,
+          }),
         });
+        expect(executed?.reply).toBeUndefined();
         expect(harness.sentCommands).toHaveLength(0);
       }
 
@@ -14027,7 +14054,7 @@ describe('windows-app-decision-adapter', () => {
         );
         expect(degConv).toBeNull();
 
-        // Error state (overlong owner text > 20,000 UTF-16) -> explicit terminal error, 0 Decision calls, 0 dispatches, 0 PI.
+        // Overlong owner text (> 20,000 UTF-16) -> safe conversation PI handoff (Windows/browser/PC action tools blocked), 0 Decision calls, 0 dispatches.
         const callsBeforeErr = auditCalls;
         const errRes = await windowsTurn.run(noAuditEligible.origin, () =>
           runReflexTurn(noAuditEligible.request, auditClassifier, 'a'.repeat(WINDOWS_OWNER_TEXT_MAX_CHARS + 1), `msg-5354-noaudit-err-${source}`, new AbortController().signal, {
@@ -14037,8 +14064,15 @@ describe('windows-app-decision-adapter', () => {
           }),
         );
         expect(errRes).not.toBeNull();
-        expect(errRes?.terminalStatus).toBe('unsupported');
-        expect(errRes?.result).toMatchObject({ reason: 'input_exceeds_decision_bound', fallbackToPi: false, dispatched: false });
+        expect(errRes?.reply).toBeUndefined();
+        expect(errRes?.safeConversationOnly).toBe(true);
+        expect(errRes?.safeConversationReason).toBe('input_exceeds_decision_bound');
+        expect(errRes?.result).toMatchObject({
+          status: 'safe_conversation',
+          reason: 'input_exceeds_decision_bound',
+          dispatched: false,
+          safeConversationOnly: true,
+        });
         expect(auditCalls).toBe(callsBeforeErr);
       }
       expect(noAuditEligible.sentCommands).toHaveLength(0);
@@ -14811,6 +14845,378 @@ describe('windows-app-decision-adapter', () => {
       expect(Object.hasOwn((v1Captured!.questions.target as { criteria: Record<string, string> }).criteria, 'group_controls')).toBe(true);
       expect(workspaceCalls).toHaveLength(2);
       expect(workspaceCalls[1]).toMatchObject({ operation: 'control', ref: 'item-1', action: 'open' });
+    });
+
+    it('Item 1: hands off v2 pre-dispatch failures and close noncommand (0.70 vs 0.25) to safe-conversation PI on Chat and Voice while hard-blocking Windows/browser/PC tools server-side and keeping recognised command failures terminal', async () => {
+      const owner = OWNER_ID;
+      const clientId = '11111111-1111-4111-8111-111111111111';
+      const tabId = 'web-22222222-2222-4222-8222-222222222222';
+      const grant = '33333333-3333-4333-8333-333333333333';
+      const chatConfig = {
+        ...loadConfig({
+          AZURE_TENANT_ID: 'tenant-1',
+          AZURE_CLIENT_ID: 'client-1',
+          AZURE_OWNER_OBJECT_ID: owner,
+          AZURE_SQL_CONNECTION_STRING: '',
+          JARVIS_PI_IN_PROCESS: 'false',
+        }),
+        auth: {
+          tenantId: 'tenant-1',
+          clientId: 'client-1',
+          ownerObjectId: owner,
+          scopes: [],
+          requiredScopes: [],
+        },
+      };
+      const auditRows: ToolCallRecord[] = [];
+      const toolCallStore: ToolCallStore = {
+        record: vi.fn(async (row: ToolCallRecord) => {
+          auditRows.push(row);
+        }),
+      };
+      const messages: Array<{ id: string; role: string; text: string }> = [];
+      const conversationStore = {
+        getSession: async () => ({ id: '701', channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        listRecentMessages: async () => [],
+        getDanMessagesAfter: async () => [],
+        readRecentUserMessages: async () => [],
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          const id = String(7000 + messages.length + 1);
+          messages.push({ id, role: input.role, text: input.text });
+          return { id, sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
+        },
+      } as unknown as ConversationStore;
+
+      const blockedExecutions: string[] = [];
+      const ordinaryExecutions: string[] = [];
+      const extraTools: RegisteredTool[] = [
+        {
+          name: 'workspaces_open',
+          moduleId: 'core',
+          description: 'Open workspace page',
+          inputSchema: { type: 'object', properties: { page: { type: 'string' } } },
+          execute: async () => { blockedExecutions.push('workspaces_open'); return { ok: true }; },
+        },
+        {
+          name: 'browser_do',
+          moduleId: 'browser',
+          description: 'Internal browser',
+          inputSchema: { type: 'object', properties: { goal: { type: 'string' } } },
+          execute: async () => { blockedExecutions.push('browser_do'); return { ok: true }; },
+        },
+        {
+          name: 'browser_do_shared',
+          moduleId: 'browser',
+          description: 'Shared browser',
+          inputSchema: { type: 'object', properties: { goal: { type: 'string' } } },
+          execute: async () => { blockedExecutions.push('browser_do_shared'); return { ok: true }; },
+        },
+        {
+          name: 'pc_media',
+          moduleId: 'pc',
+          description: 'Control PC media',
+          inputSchema: { type: 'object', properties: { action: { type: 'string' } } },
+          execute: async () => { blockedExecutions.push('pc_media'); return { ok: true }; },
+        },
+        {
+          name: 'weather',
+          moduleId: 'core',
+          description: 'Check weather',
+          inputSchema: { type: 'object', properties: { city: { type: 'string' } } },
+          execute: async () => { ordinaryExecutions.push('weather'); return { summary: 'Sunny' }; },
+        },
+      ];
+
+      let nextDecision: (body: ReflexDecisionRequestShape, signal?: AbortSignal | null) => Promise<Response> | Response = () =>
+        new Response('not found', { status: 404 });
+      let decisionCalls = 0;
+      const decisionClassifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async (_url, init) => {
+          decisionCalls += 1;
+          const body = JSON.parse(String(init?.body ?? '{}')) as ReflexDecisionRequestShape;
+          return nextDecision(body, init?.signal);
+        },
+      );
+
+      let probeToolsDuringPi = false;
+      const piInputs: ConversationAgentInput[] = [];
+      const appHolder: { app?: ReturnType<typeof buildApp> } = {};
+      const piAgent: ConversationAgent = {
+        async *stream(input) {
+          piInputs.push(input);
+          if (probeToolsDuringPi && appHolder.app) {
+            const blockedCalls: Array<[string, Record<string, unknown>]> = [
+              ['workspace_command', { commandId: randomUUID(), operation: 'navigate', page: 'settings' }],
+              ['workspaces_open', { page: 'settings' }],
+              ['browser_do', { goal: 'Open example.org' }],
+              ['browser_do_shared', { goal: 'Click continue' }],
+              ['pc_media', { action: 'mute' }],
+            ];
+            for (const [toolName, payload] of blockedCalls) {
+              const toolRes = await appHolder.app.inject({
+                method: 'POST',
+                url: `/tools/${toolName}`,
+                headers: { authorization: 'Bearer a.b.c', 'x-jarvis-message-id': input.messageId },
+                payload,
+              });
+              expect(toolRes.statusCode, toolName).toBe(200);
+              expect(toolRes.json(), toolName).toMatchObject({
+                tool: toolName,
+                outcome: 'refused',
+                result: { refused: expect.stringMatching(/Windows app, browser, and PC actions are disabled on this turn/u) },
+              });
+            }
+            const safeToolRes = await appHolder.app.inject({
+              method: 'POST',
+              url: '/tools/weather',
+              headers: { authorization: 'Bearer a.b.c', 'x-jarvis-message-id': input.messageId },
+              payload: { city: 'Copenhagen' },
+            });
+            expect(safeToolRes.statusCode).toBe(200);
+            expect(safeToolRes.json()).toMatchObject({ tool: 'weather', outcome: 'ok', result: { summary: 'Sunny' } });
+          }
+          yield 'Safe conversation answer.';
+        },
+      };
+
+      const app = buildApp(chatConfig, createLogger({ ...chatConfig, logLevel: 'silent' } as unknown as typeof chatConfig), {
+        auth: async () => ({ objectId: owner, tenantId: chatConfig.auth.tenantId, displayName: 'Dan' }),
+        conversationStore,
+        toolCallStore,
+        piAgent,
+        reflexClassifier: decisionClassifier,
+        ownerTimeZone: OWNER_ZONE,
+        modules: [
+          coreModule,
+          {
+            id: 'test-safe-conv-tools',
+            tools: extraTools,
+            registerRoutes: async () => {},
+          },
+          createConversationModule(),
+        ],
+      });
+      appHolder.app = app;
+      await app.ready();
+
+      const sentCommands: unknown[] = [];
+      const conn = app.workspaceCommands.connect(
+        owner,
+        (frame) => {
+          sentCommands.push(frame);
+          return true;
+        },
+        false,
+        clientId,
+      );
+      const baseSnap = makeRichV2Snapshot({ revision: 'rev-safe-conv-1', targetCount: 5 });
+      const snap: WorkspaceSnapshot = {
+        ...baseSnap,
+        windows: [...baseSnap.windows, { viewId: tabId, title: 'Example' }],
+      };
+      app.workspaceCommands.updateSnapshot(owner, conn.sessionId, snap, clientId);
+
+      const sendChat = async (text: string) => {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/conversation/sessions/701/turns',
+          headers: { authorization: 'Bearer a.b.c' },
+          payload: {
+            text,
+            windowsOrigin: { sessionId: conn.sessionId, surface: 'browser', tabId },
+            sharedScreenContext: { screenDescription: 'Example page', windowsTab: { id: tabId, grant } },
+          },
+        });
+        expect(res.statusCode).toBe(200);
+        return res.body;
+      };
+
+      try {
+        // 1. Pre-dispatch failures (404, 429, bad JSON, network error, >20k paste) + close noncommand (0.70 vs show_data 0.25)
+        //    all reach safe-conversation PI with 0 dispatches and server-side refusal of Windows/browser/PC tools.
+        probeToolsDuringPi = true;
+        const cases: Array<[string, string, (body: ReflexDecisionRequestShape) => Promise<Response> | Response, number]> = [
+          ['404', 'What is the capital of Denmark?', () => new Response('not found', { status: 404 }), 1],
+          ['429', 'Explain quantum tunneling briefly', () => new Response('rate limited', { status: 429 }), 1],
+          ['invalid_json', 'Tell me a fun fact', () => new Response('{bad json', { status: 200 }), 1],
+          ['network_error', 'How does HTTP/3 work?', () => Promise.reject(new TypeError('fetch failed')), 1],
+          [
+            'close_noncommand_070_vs_025',
+            'Tell me about my recent pace',
+            (body) =>
+              new Response(
+                JSON.stringify(
+                  makeNativeDecisionResponse(body, {
+                    addressed: noul(0.99),
+                    intent: choice('question', 0.9),
+                    target: choice('main_agent', 0.95),
+                    whole_request: noul(0.9),
+                    win_app_route: choice('noncommand', 0.7, { noncommand: 0.7, show_data: 0.25, control: 0.05 }),
+                    win_app_pi_analysis: noul(0.1),
+                  }),
+                ),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              ),
+            1,
+          ],
+        ];
+        for (const [label, prompt, responder, expectedDecisionDelta] of cases) {
+          const callsBefore = decisionCalls;
+          const piBefore = piInputs.length;
+          nextDecision = responder;
+          const body = await sendChat(prompt);
+          expect(decisionCalls - callsBefore, label).toBe(expectedDecisionDelta);
+          expect(piInputs.length - piBefore, label).toBe(1);
+          expect(piInputs.at(-1)?.windowsSurface, label).toBeUndefined();
+          expect(piInputs.at(-1)?.windowsTabShared, label).toBeUndefined();
+          expect(body, label).toContain('Safe conversation answer.');
+        }
+        expect(sentCommands).toHaveLength(0);
+        expect(blockedExecutions).toHaveLength(0);
+        expect(ordinaryExecutions).toHaveLength(cases.length);
+        expect(auditRows.filter((r) => r.outcome === 'refused' && r.tool === 'workspace_command')).toHaveLength(cases.length);
+        expect(auditRows.filter((r) => r.outcome === 'refused' && r.tool === 'browser_do')).toHaveLength(cases.length);
+        expect(auditRows.filter((r) => r.outcome === 'refused' && r.tool === 'pc_media')).toHaveLength(cases.length);
+
+        // 2. Target-discovery timeout & >20k char paste on active v2 turn -> safe-conversation PI handoff (0 Decision calls, 0 dispatches).
+        probeToolsDuringPi = false;
+        const slowReq = {
+          id: 'req-target-timeout',
+          principal: { objectId: owner, tenantId: 'tenant-1', displayName: 'Dan' },
+          routeOptions: { url: '/conversation/sessions/:sessionId/turns' },
+          log: { info: () => {}, warn: () => {}, error: () => {} },
+          server: app,
+        } as unknown as FastifyRequest;
+        const callsBeforeOver20k = decisionCalls;
+        const over20kRes = await windowsTurn.run(
+          { ownerId: owner, clientId, surface: 'browser', tabId, grant },
+          () =>
+            runReflexTurn(slowReq, decisionClassifier, 'x'.repeat(20_005), '7998', new AbortController().signal, {
+              source: 'chat',
+              budgetMs: 2_000,
+            }),
+        );
+        expect(decisionCalls - callsBeforeOver20k).toBe(0);
+        expect(over20kRes).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          safeConversationOnly: true,
+        });
+        expect(over20kRes?.reply).toBeUndefined();
+
+        const callsBeforeTargetTimeout = decisionCalls;
+        const targetTimeoutRes = await windowsTurn.run(
+          { ownerId: owner, surface: 'desktop', clientId },
+          () =>
+            runReflexTurn(slowReq, decisionClassifier, 'What time is sunset?', '8801', new AbortController().signal, {
+              source: 'chat',
+              budgetMs: 25,
+              extraWindowsTargets: () => new Promise<ReflexTarget[]>(() => {}),
+            }),
+        );
+        expect(decisionCalls).toBe(callsBeforeTargetTimeout);
+        expect(targetTimeoutRes).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          safeConversationOnly: true,
+          safeConversationReason: 'decision_timeout',
+        });
+        expect(targetTimeoutRes?.reply).toBeUndefined();
+
+        // 3. Recognised command failures (ambiguous, unsupported, refused/mixed) NEVER hand off to PI.
+        const piBeforeRecognised = piInputs.length;
+        nextDecision = (body) =>
+          new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(body, {
+                addressed: noul(0.99),
+                intent: choice('action', 0.99),
+                target: choice('main_agent', 0.99),
+                whole_request: noul(0.99),
+                win_app_route: choice('unsupported_app_command', 0.98),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        const unsupportedBody = await sendChat('Export database to CSV');
+        expect(piInputs).toHaveLength(piBeforeRecognised);
+        expect(unsupportedBody).not.toContain('Safe conversation answer.');
+        expect(sentCommands).toHaveLength(0);
+      } finally {
+        conn.close();
+        await app.close();
+      }
+    });
+
+    it('Item 2: singleAttemptFetch advances active Microsoft Decision URL on HTTP 404 for subsequent turns with stale-concurrent protection and strictly 1 POST per attempt', async () => {
+      const host0 = 'https://host-0.services.ai.azure.com';
+      const host1 = 'https://host-1.services.ai.azure.com';
+      const requestedUrls: string[] = [];
+      const scripted: Array<() => Promise<Response> | Response> = [];
+      const resolver = createDecisionResolver({
+        getProvider: async () => 'microsoft',
+        getJevApiKey: async () => undefined,
+        microsoft: {
+          hosts: [host0, host1],
+          deployment: 'decision-test',
+          getToken: async () => 'tok-ms',
+        },
+        fetcher: async (input) => {
+          requestedUrls.push(String(input));
+          const next = scripted.shift();
+          if (!next) throw new Error('Unexpected fetch');
+          return next();
+        },
+      });
+
+      // 1. First independent turn gets 404 on host0 -> strictly 1 POST (no in-attempt fallback), advances active to host1.
+      const target1 = await resolver.resolve();
+      expect(target1?.endpoint.startsWith(host0)).toBe(true);
+      const url0 = target1!.endpoint;
+      scripted.push(() => new Response('not found', { status: 404 }));
+      const r1 = await resolver.singleAttemptFetch(url0, { method: 'POST', body: '{}' });
+      expect(r1.status).toBe(404);
+      expect(requestedUrls).toEqual([url0]);
+
+      // 2. Subsequent independent turn resolves host1 and succeeds.
+      const target2 = await resolver.resolve();
+      expect(target2?.endpoint.startsWith(host1)).toBe(true);
+      const url1 = target2!.endpoint;
+      scripted.push(() => new Response('{"ok":true}', { status: 200 }));
+      const r2 = await resolver.singleAttemptFetch(url1, { method: 'POST', body: '{}' });
+      expect(r2.status).toBe(200);
+      expect(requestedUrls).toEqual([url0, url1]);
+
+      // 3. Stale concurrent 404 guard: two concurrent requests start on url1; A gets 404 -> advances to url0;
+      //    B (same older generation) later gets 404 -> MUST NOT double-advance back to url1!
+      let releaseB!: () => void;
+      const bDeferred = new Promise<Response>((resolve) => {
+        releaseB = () => resolve(new Response('not found', { status: 404 }));
+      });
+      scripted.push(() => new Response('not found', { status: 404 }));
+      scripted.push(() => bDeferred);
+      const tA = await resolver.resolve();
+      const tB = await resolver.resolve();
+      expect(tA?.endpoint).toBe(url1);
+      expect(tB?.endpoint).toBe(url1);
+      const pA = resolver.singleAttemptFetch(tA!.endpoint, { method: 'POST', body: '{}' });
+      const pB = resolver.singleAttemptFetch(tB!.endpoint, { method: 'POST', body: '{}' });
+      expect((await pA).status).toBe(404);
+      expect((await resolver.resolve())?.endpoint).toBe(url0);
+      releaseB();
+      expect((await pB).status).toBe(404);
+      // Still url0 (not bounced back to url1 by stale concurrent 404).
+      expect((await resolver.resolve())?.endpoint).toBe(url0);
+
+      // 4. Ordinary non-Windows `resolver.fetch` still falls back within the same call on 404.
+      requestedUrls.length = 0;
+      scripted.push(() => new Response('not found', { status: 404 }));
+      scripted.push(() => new Response('{"ok":true}', { status: 200 }));
+      const nonWinTarget = await resolver.resolve();
+      const nonWinRes = await resolver.fetch(nonWinTarget!.endpoint, { method: 'POST', body: '{}' });
+      expect(nonWinRes.status).toBe(200);
+      expect(requestedUrls).toEqual([url0, url1]);
     });
   });
 });

@@ -35,14 +35,30 @@ export const windowsOriginSchema = {
 
 // Separate PI tool requests inherit only the origin bound by the authenticated turn handler.
 const turns = new Map<string, WindowsTurnOrigin>();
+// Turns that fell back to PI for safe conversation only (unclassified pre-dispatch failure or close noncommand):
+// PI may answer conversationally, but Windows app, browser, and PC action tools are refused server-side for that turn.
+const blockedActionTurns = new Map<string, { readonly ownerId: string; readonly reason: string }>();
 export const windowsTurn = new AsyncLocalStorage<WindowsTurnOrigin | undefined>();
 export function bindWindowsTurn(messageId: string, origin: WindowsTurnOrigin) {
+  blockedActionTurns.delete(messageId);
   turns.set(messageId, origin);
 }
-export function releaseWindowsTurn(messageId: string) { turns.delete(messageId); }
+export function blockWindowsActionsForTurn(messageId: string, ownerId: string, reason: string) {
+  turns.delete(messageId);
+  blockedActionTurns.set(messageId, { ownerId, reason });
+}
+export function releaseWindowsTurn(messageId: string) {
+  turns.delete(messageId);
+  blockedActionTurns.delete(messageId);
+}
 export function windowsOriginForMessage(ownerId: string, messageId: string) {
+  if (blockedActionTurns.has(messageId)) return undefined;
   const origin = turns.get(messageId);
   return origin?.ownerId === ownerId ? origin : undefined;
+}
+export function isWindowsActionsBlockedForMessage(ownerId: string, messageId: string): string | undefined {
+  const entry = blockedActionTurns.get(messageId);
+  return entry && entry.ownerId.toLowerCase() === ownerId.toLowerCase() ? entry.reason : undefined;
 }
 // Only an authenticated Windows browser origin can name a shared Voice tab.
 export function withVoiceTab(origin: WindowsTurnOrigin | undefined, grant: unknown): WindowsTurnOrigin | undefined {

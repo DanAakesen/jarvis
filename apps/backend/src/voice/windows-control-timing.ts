@@ -107,6 +107,7 @@ export function classifyFastPathTimingOutcome(
     return fastPath.terminalStatus;
   }
   if (state.decisionUnavailable) return 'decision_unavailable';
+  if (fastPath?.safeConversationOnly) return 'no_match';
   if (!state.decisionStarted) return 'unverified';
   if (fastPath?.reply || fastPath?.note) return 'unverified';
   return 'no_match';

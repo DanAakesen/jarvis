@@ -1,4 +1,4 @@
-import { bindWindowsTurn, releaseWindowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { bindWindowsTurn, blockWindowsActionsForTurn, releaseWindowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from '../pi/errors.js';
@@ -24,6 +24,8 @@ export interface PiVoiceTurn {
   readonly proactiveContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
+  /** When set, Windows/browser/PC action tools are hard-blocked server-side for this PI turn. */
+  readonly windowsActionsBlocked?: { readonly ownerId: string; readonly reason: string };
   /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
   /**
@@ -206,9 +208,13 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       current = controller;
       running += 1;
       options.busy(true);
-      if (turn.windowsOrigin) bindWindowsTurn(turn.messageId, turn.windowsOrigin);
+      if (turn.windowsActionsBlocked) {
+        blockWindowsActionsForTurn(turn.messageId, turn.windowsActionsBlocked.ownerId, turn.windowsActionsBlocked.reason);
+      } else if (turn.windowsOrigin) {
+        bindWindowsTurn(turn.messageId, turn.windowsOrigin);
+      }
       void run(turn, controller).catch(() => undefined).finally(() => {
-        if (turn.windowsOrigin) releaseWindowsTurn(turn.messageId);
+        if (turn.windowsActionsBlocked || turn.windowsOrigin) releaseWindowsTurn(turn.messageId);
         running -= 1;
         if (current === controller) current = undefined;
         if (running === 0) options.busy(false);

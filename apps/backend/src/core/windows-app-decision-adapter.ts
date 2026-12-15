@@ -215,6 +215,12 @@ export interface WindowsAppDecisionExecutionError {
   readonly dispatched: boolean;
   readonly outcomeUnknown?: true;
   readonly contradictedAction?: string;
+  /**
+   * True ONLY for unclassified pre-dispatch failures (provider timeout, 404/429/network/malformed pre-route answer,
+   * or >20k input bound) before Decision ever recognised a command route or dispatched anything.
+   * Never set on auth/origin/audit failures, recognised command errors, or post-dispatch outcomes.
+   */
+  readonly unclassifiedPreDispatch?: true;
 }
 
 export interface PreparedWindowsAppDecisionEligible<TRequest extends ReflexDecisionRequestShape> {
@@ -351,6 +357,7 @@ export type WindowsAppDecisionTurnOutcome =
     readonly reason: string;
     readonly dispatched: false;
     readonly fallbackToPi: true;
+    readonly safeConversationOnly?: true;
   }
   | {
     readonly kind: 'pi_analysis';
@@ -358,6 +365,7 @@ export type WindowsAppDecisionTurnOutcome =
     readonly relatedTopic?: string;
     readonly dispatched: false;
     readonly fallbackToPi: true;
+    readonly safeConversationOnly?: true;
   }
   | WindowsAppDecisionExecutionError;
 
@@ -962,6 +970,7 @@ function makeTerminalError(
   options?: {
     readonly dispatchState?: WindowsV2DispatchState;
     readonly contradictedAction?: string;
+    readonly unclassifiedPreDispatch?: true;
   },
 ): WindowsAppDecisionExecutionError {
   const dispatchState: WindowsV2DispatchState = options?.dispatchState ?? 'not_sent';
@@ -977,11 +986,15 @@ function makeTerminalError(
     dispatched: dispatchState !== 'not_sent',
     ...(dispatchState === 'uncertain' ? { outcomeUnknown: true as const } : {}),
     ...(options?.contradictedAction !== undefined ? { contradictedAction: options.contradictedAction } : {}),
+    ...(options?.unclassifiedPreDispatch && dispatchState === 'not_sent' ? { unclassifiedPreDispatch: true as const } : {}),
   });
 }
 
 function fromPlannerError(error: WindowsAppDecisionError): WindowsAppDecisionExecutionError {
-  return makeTerminalError(error.code, error.reason, error.message, { dispatchState: 'not_sent' });
+  return makeTerminalError(error.code, error.reason, error.message, {
+    dispatchState: 'not_sent',
+    ...(error.unclassifiedPreDispatch ? { unclassifiedPreDispatch: true as const } : {}),
+  });
 }
 
 function mapBrokerErrorCode(code: WindowsV2ErrorCode): WindowsAppDecisionErrorCode {
@@ -1594,18 +1607,21 @@ function mapJevFailureToTerminalError(failure: JevFailure): WindowsAppDecisionEx
         'unavailable',
         'decision_rate_limited',
         'The fast Decision classifier is rate limited right now, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       );
     case 'timeout':
       return makeTerminalError(
         'unavailable',
         'decision_timeout',
         'The fast Decision classifier timed out, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       );
     case 'invalid_answer':
       return makeTerminalError(
         'failed',
         'decision_invalid_answer',
         'The fast Decision classifier returned a malformed answer, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       );
     case 'billing':
     case 'auth':
@@ -1614,12 +1630,14 @@ function mapJevFailureToTerminalError(failure: JevFailure): WindowsAppDecisionEx
         'unavailable',
         `decision_${failure.failure}`,
         'The fast Decision classifier is unavailable, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       );
     default:
       return makeTerminalError(
         'unavailable',
         `decision_${failure.failure}`,
         'The fast Decision classifier failed, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       );
   }
 }
@@ -1634,6 +1652,7 @@ function unwrapNativeDecisionAnswersStrict(
         'unavailable',
         'decision_unavailable',
         'The fast Decision classifier did not return an answer, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       ),
     };
   }
@@ -1647,6 +1666,7 @@ function unwrapNativeDecisionAnswersStrict(
         'failed',
         'decision_invalid_answer',
         'The fast Decision classifier returned a malformed response, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       ),
     };
   }
@@ -1659,6 +1679,7 @@ function unwrapNativeDecisionAnswersStrict(
           'failed',
           'decision_invalid_answer',
           'The fast Decision classifier returned a malformed answers object, so nothing was changed.',
+          { unclassifiedPreDispatch: true },
         ),
       };
     }
@@ -1819,6 +1840,7 @@ function mapBudgetErrorToTerminalError(error: WindowsAppDecisionBudgetError): Wi
         'unsupported',
         'input_exceeds_decision_bound',
         'That message exceeds the maximum length supported for a single Windows app Decision request, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       );
     case 'choice_option_limit_exceeded':
       return makeTerminalError(
@@ -1889,6 +1911,7 @@ function prepareDegradedDecisionResult<TRequest extends ReflexDecisionRequestSha
         'unsupported',
         'input_exceeds_decision_bound',
         'That message exceeds the maximum length supported for a single Windows app Decision request, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       ),
       metrics: baseMetrics,
     };
@@ -2239,6 +2262,7 @@ export function prepareWindowsAppDecisionRequest<TRequest extends ReflexDecision
           'unsupported',
           'input_exceeds_decision_bound',
           'That message exceeds the maximum length supported for a single Windows app Decision request, so nothing was changed.',
+          { unclassifiedPreDispatch: true },
         ),
         metrics: baseMetrics,
       };
@@ -2749,6 +2773,7 @@ function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestS
           'failed',
           'decision_invalid_answer',
           'The fast Decision classifier returned an invalid addressed score, so nothing was changed.',
+          { unclassifiedPreDispatch: true },
         ),
       );
     }
@@ -2774,6 +2799,7 @@ function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestS
           'failed',
           'decision_invalid_answer',
           'The Voice Decision response omitted a valid complete_command score, so nothing was changed.',
+          { unclassifiedPreDispatch: true },
         ),
       );
     }
@@ -2803,6 +2829,7 @@ function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestS
           'failed',
           'decision_invalid_answer',
           'The degraded Windows Decision response returned an invalid whole_request score, so nothing was changed.',
+          { unclassifiedPreDispatch: true },
         ),
       );
     }
@@ -2815,26 +2842,43 @@ function evaluateDegradedDecisionOutcome<TRequest extends ReflexDecisionRequestS
         'failed',
         'decision_invalid_answer',
         'The degraded Windows Decision route answer was malformed, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       ),
     );
   }
-  if (!isCertainChoice(route, thresholds.choiceConfidence, thresholds.choiceMargin)) {
-    return recordIfTerminal(prepared.degradedError);
-  }
-  if (route.choice === 'noncommand') {
-    return Object.freeze({
-      kind: 'noncommand',
-      reason: 'ordinary_conversation_while_degraded',
-      dispatched: false,
-      fallbackToPi: true,
-    });
-  }
-  if (route.choice === 'analysis_only') {
+  if (route.choice === 'noncommand' || route.choice === 'analysis_only') {
+    const clearNonCommand = isCertainChoice(route, Math.min(0.75, thresholds.choiceConfidence), 0.25) &&
+      (!route.probabilities || Math.max(0, ...Object.entries(route.probabilities).filter(([k]) => k !== route.choice).map(([, v]) => v)) <= 0.20);
+    const closeNonCommand = !clearNonCommand && (
+      route.probabilities
+        ? (() => {
+          const chosenProb = route.probabilities[route.choice] ?? route.confidence;
+          let maxCompeting = 0;
+          for (const [k, v] of Object.entries(route.probabilities)) {
+            if (k !== route.choice && v > maxCompeting) maxCompeting = v;
+          }
+          return chosenProb >= 0.70 && chosenProb - maxCompeting >= 0.25 && maxCompeting <= 0.25;
+        })()
+        : route.confidence >= 0.70
+    );
+    if (!clearNonCommand && !closeNonCommand) {
+      return recordIfTerminal(prepared.degradedError);
+    }
+    if (route.choice === 'noncommand') {
+      return Object.freeze({
+        kind: 'noncommand',
+        reason: closeNonCommand ? 'close_noncommand_safe_conversation' : 'ordinary_conversation_while_degraded',
+        dispatched: false,
+        fallbackToPi: true,
+        ...(closeNonCommand ? { safeConversationOnly: true as const } : {}),
+      });
+    }
     return Object.freeze({
       kind: 'pi_analysis',
       reason: 'analysis_beyond_app_data',
       dispatched: false,
       fallbackToPi: true,
+      ...(closeNonCommand ? { safeConversationOnly: true as const } : {}),
     });
   }
   // App command while degraded -> stop explicitly with the underlying degraded error, zero PI fallback, zero second call.
@@ -2906,6 +2950,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
           'failed',
           'decision_invalid_answer',
           'Voice Windows turns require a valid complete_command score, so nothing was changed.',
+          { unclassifiedPreDispatch: true },
         ),
       );
     }
@@ -2936,6 +2981,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
         'failed',
         'decision_invalid_answer',
         'The Decision response returned an invalid whole_request score, so nothing was changed.',
+        { unclassifiedPreDispatch: true },
       ),
     );
   }
@@ -2954,6 +3000,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       reason: decoded.reason,
       dispatched: false,
       fallbackToPi: true,
+      ...(decoded.safeConversationOnly ? { safeConversationOnly: true as const } : {}),
     });
   }
 
@@ -2964,6 +3011,7 @@ export async function executeWindowsAppDecisionOutcome<TRequest extends ReflexDe
       ...(decoded.relatedTopic ? { relatedTopic: decoded.relatedTopic } : {}),
       dispatched: false,
       fallbackToPi: true,
+      ...(decoded.safeConversationOnly ? { safeConversationOnly: true as const } : {}),
     });
   }
 

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
 import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
-import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
+import { bindWindowsTurn, blockWindowsActionsForTurn, releaseWindowsTurn, windowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
 import { chatBlockLimits, nativeResultsSchema, type ConversationSearchPage } from '@jarvis/contracts';
@@ -765,6 +765,7 @@ return {
             ? undefined : app.reflexClassifier;
           const finishReflex = classifier ? registerChatReflex(userMessage.id) : undefined;
           let fastPathNote: string | undefined;
+          let safeConversationReason: string | undefined;
           if (classifier && finishReflex) {
             const reflex = windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, userMessage.id, controller.signal, {
               source: 'chat',
@@ -832,6 +833,9 @@ return {
               }
               activeTurn.phase = 'model';
               fastPathNote = reflexTurnNote(action);
+              if (action?.safeConversationOnly) {
+                safeConversationReason = action.safeConversationReason ?? 'safe_conversation';
+              }
             }
           }
           // A turn the fast path answered just before this one in the session never reached PI; PI hears it once now.
@@ -841,6 +845,7 @@ ${fastPathNote}` : earlierAnswer;
           let turnMessageId = userMessage.id;
           let turnText = text;
           let turnFastPathNote = fastPathNote;
+          let turnSafeConversationReason = safeConversationReason;
           let turnFastPathReply: string | undefined;
           let turnFastPathAnswer: string | undefined;
           let isSteering = false;
@@ -920,23 +925,27 @@ ${fastPathNote}` : earlierAnswer;
                     );
                   }
                 }
-                if (origin && piRequested) {
+                const blockWindowsActions = Boolean(origin && piRequested && turnSafeConversationReason);
+                if (blockWindowsActions && origin) {
+                  blockWindowsActionsForTurn(turnMessageId, origin.ownerId, turnSafeConversationReason!);
+                  windowsMessages.add(turnMessageId);
+                } else if (origin && piRequested) {
                   bindWindowsTurn(turnMessageId, origin);
                   windowsMessages.add(turnMessageId);
                 }
-                if (piRequested && request.sharedScreenContext) {
+                if (piRequested && request.sharedScreenContext && !blockWindowsActions) {
                   // The PI agent calls its tools in requests of their own; they find the shared page by this message.
                   rememberSharedScreen(turnMessageId, request.sharedScreenContext);
                   sharedScreenMessages.add(turnMessageId);
                 }
                 // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
-                const screenNote = origin ? app.workspaceCommands.windowsScreen(origin) : undefined;
+                const screenNote = origin && !blockWindowsActions ? app.workspaceCommands.windowsScreen(origin) : undefined;
                 agentIterator = agent.stream({
                   messageId: turnMessageId,
-                  ...(origin ? { windowsSurface: origin.surface } : {}),
+                  ...(origin && !blockWindowsActions ? { windowsSurface: origin.surface } : {}),
                   ...(screenNote ? { windowsScreen: screenNote } : {}),
                   ...(turnFastPathNote ? { fastPathNote: turnFastPathNote } : {}),
-                  ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
+                  ...(origin?.surface === 'browser' && sharedTab && !blockWindowsActions ? { windowsTabShared: true } : {}),
                   requestId: request.id,
                   agentSessionId,
                   text: turnText,
@@ -1090,6 +1099,7 @@ ${fastPathNote}` : earlierAnswer;
               turnFastPathReply = nextFollowUp.fastPathReply;
               turnFastPathAnswer = nextFollowUp.fastPathReply !== undefined ? nextFollowUp.fastPathNote : undefined;
               turnFastPathNote = nextFollowUp.fastPathReply === undefined ? nextFollowUp.fastPathNote : undefined;
+              turnSafeConversationReason = undefined;
               isSteering = true;
               activeTurn.roundController = null;
               continue;

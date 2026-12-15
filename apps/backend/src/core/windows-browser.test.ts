@@ -7007,4 +7007,185 @@ describe('the real Windows Chat turn for a web destination', () => {
       expect(q.needs_confirmation?.instructions, tc.text).toContain('system-permission');
     }
   });
+
+  it('Item 3: POST /now/windows/browser/:id/scroll-ended clears exact active continuous scroll preserving direction, guards stale/newer/unauthenticated/ordering races, and bounds stale scroll state by TTL', async () => {
+    const owner = 'owner-scroll-ended';
+    const sessionId = randomUUID();
+    const otherSessionId = randomUUID();
+    const tabId = 'web-' + randomUUID();
+    const otherTabId = 'web-' + randomUUID();
+    const grant = randomUUID();
+    let nowMs = 10_000;
+
+    // 1. Unit channel contract: exact match, ordering race before start receipt, duplicate/stale/replaced-scroll no-op, and TTL expiry.
+    const channel = new WindowsBrowserChannel({ now: () => nowMs, continuousScrollMaxMs: 30_000 });
+    const frames: WindowsBrowserFrame[] = [];
+    channel.connect(owner, sessionId, (frame) => {
+      frames.push(frame);
+      return true;
+    });
+    channel.recordSnapshot(owner, sessionId, tabId, grant, {
+      supportsContinuousScroll: true,
+      snapshotId: 'snap-1',
+      url: 'https://example.org/article',
+    });
+
+    // 1a. Start continuous scroll #1 and settle receipt.
+    const start1 = channel.request(owner, sessionId, {
+      kind: 'act',
+      tabId,
+      input: { action: 'scroll', direction: 'down', mode: 'continuous', snapshotId: 'snap-1' },
+    }, new AbortController().signal, grant);
+    const frame1 = frames.at(-1)!;
+    expect(frame1.kind).toBe('act');
+    channel.receipt(owner, sessionId, frame1.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
+    await start1;
+    channel.recordScrollAct(owner, sessionId, tabId, grant, { mode: 'continuous', direction: 'down', scrollState: 'running' });
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
+      continuousScrollActive: true,
+      lastScrollDirection: 'down',
+    });
+
+    // Wrong owner / wrong session / wrong tab / wrong op ID -> strict no-op.
+    expect(channel.scrollEnded('other-owner', sessionId, frame1.id, tabId)).toBe(false);
+    expect(channel.scrollEnded(owner, otherSessionId, frame1.id, tabId)).toBe(false);
+    expect(channel.scrollEnded(owner, sessionId, frame1.id, otherTabId)).toBe(false);
+    expect(channel.scrollEnded(owner, sessionId, randomUUID(), tabId)).toBe(false);
+    expect(channel.scrollState(owner, sessionId, tabId, grant)?.continuousScrollActive).toBe(true);
+
+    // Exact match clears continuousScrollActive while preserving lastScrollDirection; duplicate is a no-op.
+    expect(channel.scrollEnded(owner, sessionId, frame1.id, tabId)).toBe(true);
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
+      continuousScrollActive: false,
+      lastScrollDirection: 'down',
+    });
+    expect(channel.scrollEnded(owner, sessionId, frame1.id, tabId)).toBe(false);
+
+    // 1b. Replaced/newer continuous scroll #2 is protected against stale scroll-ended from #1.
+    const start2 = channel.request(owner, sessionId, {
+      kind: 'act',
+      tabId,
+      input: { action: 'scroll', direction: 'up', mode: 'continuous', snapshotId: 'snap-1' },
+    }, new AbortController().signal, grant);
+    const frame2 = frames.at(-1)!;
+    channel.receipt(owner, sessionId, frame2.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
+    await start2;
+    channel.recordScrollAct(owner, sessionId, tabId, grant, { mode: 'continuous', direction: 'up', scrollState: 'running' });
+    expect(channel.scrollEnded(owner, sessionId, frame1.id, tabId)).toBe(false);
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
+      continuousScrollActive: true,
+      lastScrollDirection: 'up',
+    });
+
+    // 1c. Bounded TTL expiry for older clients that never send scroll-ended.
+    nowMs += 30_000;
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
+      continuousScrollActive: false,
+      lastScrollDirection: 'up',
+    });
+
+    // 1d. Ordering race: scroll-ended arrives BEFORE start #3's receipt settles; receipt + recordScrollAct do NOT resurrect active scroll.
+    const start3 = channel.request(owner, sessionId, {
+      kind: 'act',
+      tabId,
+      input: { action: 'scroll', direction: 'down', mode: 'continuous', snapshotId: 'snap-1' },
+    }, new AbortController().signal, grant);
+    const frame3 = frames.at(-1)!;
+    expect(channel.scrollEnded(owner, sessionId, frame3.id, tabId)).toBe(true);
+    channel.receipt(owner, sessionId, frame3.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
+    await start3;
+    channel.recordScrollAct(owner, sessionId, tabId, grant, { mode: 'continuous', direction: 'down', scrollState: 'running' });
+    expect(channel.scrollState(owner, sessionId, tabId, grant)).toMatchObject({
+      continuousScrollActive: false,
+      lastScrollDirection: 'down',
+    });
+
+    // 2. Real Fastify route POST /now/windows/browser/:id/scroll-ended auth, strict schema, 204 No Content, and live broker state.
+    let callerId = owner;
+    const routeConfig = {
+      ...loadConfig({
+        AZURE_TENANT_ID: 'tenant-1',
+        AZURE_CLIENT_ID: 'client-1',
+        AZURE_OWNER_OBJECT_ID: owner,
+        AZURE_SQL_CONNECTION_STRING: '',
+        JARVIS_PI_IN_PROCESS: 'false',
+      }),
+      auth: { tenantId: 'tenant-1', clientId: 'client-1', ownerObjectId: owner, scopes: [], requiredScopes: [] },
+    };
+    const app = buildApp(routeConfig, createLogger({ ...routeConfig, logLevel: 'silent' } as unknown as typeof routeConfig), {
+      auth: async () => ({ objectId: callerId, tenantId: 'tenant-1', displayName: 'Dan' }),
+    });
+    await app.ready();
+    try {
+      const routeLease = randomUUID();
+      const routeFrames: WindowsBrowserFrame[] = [];
+      const conn = app.workspaceCommands.connect(owner, () => true, false, routeLease);
+      app.workspaceCommands.windowsBrowser.connect(owner, conn.sessionId, (frame) => {
+        routeFrames.push(frame);
+        return true;
+      });
+      const routeOrigin = { ownerId: owner, clientId: routeLease, surface: 'browser' as const, tabId, grant };
+      app.workspaceCommands.recordWindowsBrowserSnapshot(routeOrigin, tabId, {
+        supportsContinuousScroll: true,
+        snapshotId: 'snap-route',
+        url: 'https://example.org/news',
+      });
+      const pendingOp = app.workspaceCommands.windowsBrowser.request(
+        owner,
+        conn.sessionId,
+        { kind: 'act', tabId, input: { action: 'scroll', direction: 'down', mode: 'continuous', snapshotId: 'snap-route' } },
+        new AbortController().signal,
+        grant,
+      );
+      await vi.waitFor(() => expect(routeFrames.some((f) => f.kind === 'act')).toBe(true));
+      const actFrame = routeFrames.find((f) => f.kind === 'act')!;
+      app.workspaceCommands.windowsBrowser.receipt(owner, conn.sessionId, actFrame.id, tabId, true, { acted: true, action: 'scroll', scrollState: 'running' });
+      await pendingOp;
+      expect(app.workspaceCommands.windowsBrowserScrollState(routeOrigin, tabId)?.continuousScrollActive).toBe(true);
+
+      // Non-owner -> 403.
+      callerId = 'not-the-owner';
+      const forbiddenRes = await app.inject({
+        method: 'POST',
+        url: `/now/windows/browser/${actFrame.id}/scroll-ended`,
+        headers: { authorization: 'Bearer a.b.c' },
+        payload: { sessionId: conn.sessionId, tabId },
+      });
+      expect(forbiddenRes.statusCode).toBe(403);
+
+      // Invalid UUID or unexpected property -> 400.
+      callerId = owner;
+      const badIdRes = await app.inject({
+        method: 'POST',
+        url: '/now/windows/browser/not-a-uuid/scroll-ended',
+        headers: { authorization: 'Bearer a.b.c' },
+        payload: { sessionId: conn.sessionId, tabId },
+      });
+      expect(badIdRes.statusCode).toBe(400);
+      const extraFieldRes = await app.inject({
+        method: 'POST',
+        url: `/now/windows/browser/${actFrame.id}/scroll-ended`,
+        headers: { authorization: 'Bearer a.b.c' },
+        payload: { sessionId: conn.sessionId, tabId, extra: true },
+      });
+      expect(extraFieldRes.statusCode).toBe(400);
+
+      // Valid owner request -> 204 No Content and clears active scroll while keeping lastScrollDirection.
+      const okRes = await app.inject({
+        method: 'POST',
+        url: `/now/windows/browser/${actFrame.id}/scroll-ended`,
+        headers: { authorization: 'Bearer a.b.c' },
+        payload: { sessionId: conn.sessionId, tabId },
+      });
+      expect(okRes.statusCode).toBe(204);
+      expect(okRes.body).toBe('');
+      expect(app.workspaceCommands.windowsBrowserScrollState(routeOrigin, tabId)).toMatchObject({
+        continuousScrollActive: false,
+        lastScrollDirection: 'down',
+      });
+      conn.close();
+    } finally {
+      await app.close();
+    }
+  });
 });

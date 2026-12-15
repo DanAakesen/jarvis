@@ -542,6 +542,14 @@ export interface ReflexActionResult {
   readonly reply?: string;
   /** Typed terminal status when the Windows fast path resolved a command directly without PI. */
   readonly terminalStatus?: WindowsCommandTerminalStatus;
+  /**
+   * True when an active Windows v2 turn fell through to PI for safe conversation/clarification only
+   * (unclassified pre-dispatch failure or genuine close noncommand winner). Windows/browser/PC actions
+   * are hard-blocked server-side for the turn.
+   */
+  readonly safeConversationOnly?: true;
+  /** Sanitized reason for entering the safe-conversation PI path. */
+  readonly safeConversationReason?: string;
 }
 
 export interface ReflexActionReplay {
@@ -1699,6 +1707,7 @@ export function createJevReflexClassifier(
           fallbackToPi: false,
           dispatched: false,
           dispatchState: 'not_sent',
+          unclassifiedPreDispatch: true,
         });
       }
       let decision: DecisionTarget | undefined;
@@ -2113,17 +2122,70 @@ function makeWindowsV2FailureFromJev(failure: JevFailure['failure']): WindowsApp
   };
 }
 
+function windowsV2SafeConversationResult(
+  reason: string,
+  providerAttempts?: number,
+): ReflexActionResult {
+  const note =
+    `[Fast Windows command classification did not confirm a safe Windows action on this turn (${reason}). ` +
+    'Answer conversationally if this is ordinary conversation, a question, or text analysis. ' +
+    'Windows app, browser, and PC action tools are disabled server-side on this turn — do not attempt, guess, or claim any Windows app, browser, or PC action. ' +
+    'If Dan asked for a Windows app, browser, or PC action, briefly say you could not confirm or run it automatically and ask him to clarify or repeat the specific command.]';
+  return {
+    tool: 'windows_command',
+    arguments: { redacted: true, status: 'safe_conversation', reason },
+    result: {
+      redacted: true,
+      status: 'safe_conversation',
+      reason,
+      dispatched: false,
+      dispatchState: 'not_sent',
+      safeConversationOnly: true,
+      ...(providerAttempts !== undefined ? { decisionCalls: providerAttempts } : {}),
+    },
+    outcome: 'refused',
+    safeConversationOnly: true,
+    safeConversationReason: reason,
+    note,
+  };
+}
+
+function isVerifiedWindowsV2OwnerOrigin(request: FastifyRequest): boolean {
+  const origin = windowsTurn.getStore();
+  const principalId = request.principal?.objectId;
+  if (!origin || !principalId) return false;
+  return origin.ownerId.toLowerCase() === principalId.toLowerCase();
+}
+
+function isUnclassifiedPreDispatchSafeError(
+  error: WindowsAppDecisionExecutionError,
+  request: FastifyRequest,
+): boolean {
+  return error.unclassifiedPreDispatch === true &&
+    error.dispatched === false &&
+    error.dispatchState === 'not_sent' &&
+    isVerifiedWindowsV2OwnerOrigin(request);
+}
+
 async function executeWindowsV2ReflexAction(
   v2: WindowsV2ClassificationPayload,
   request: FastifyRequest,
   messageId: string,
   signal: AbortSignal,
+  mode: 'partial' | 'final' | 'undo' = 'final',
   turnLedger?: WindowsAppDecisionTurnLedger,
   timingHooks?: WindowsVoiceControlTimingHooks,
 ): Promise<{ readonly handled: false } | { readonly handled: true; readonly result: ReflexActionResult | null }> {
   if (signal.aborted) return { handled: true, result: null };
   if (v2.prepared.status === 'error') {
     if (!v2.prepared.error.dispatched) timingHooks?.onDecisionUnavailable?.();
+    if (isUnclassifiedPreDispatchSafeError(v2.prepared.error, request)) {
+      if (mode === 'partial') return { handled: true, result: null };
+      return {
+        handled: true,
+        result: windowsV2SafeConversationResult(v2.prepared.error.reason, v2.providerAttempts ?? 0),
+      };
+    }
     return { handled: true, result: windowsV2ErrorResult(v2.prepared.error, v2.providerAttempts ?? 0) };
   }
   if (v2.prepared.status === 'ineligible') {
@@ -2207,16 +2269,50 @@ async function executeWindowsV2ReflexAction(
   }
 
   if (outcome.kind === 'noncommand') {
+    if (outcome.safeConversationOnly && isVerifiedWindowsV2OwnerOrigin(request)) {
+      if (mode === 'partial') return { handled: true, result: null };
+      return {
+        handled: true,
+        result: windowsV2SafeConversationResult(outcome.reason, v2.providerAttempts),
+      };
+    }
     return { handled: false };
   }
-  if (outcome.kind === 'pi_analysis' || outcome.kind === 'deferred_partial') {
+  if (outcome.kind === 'pi_analysis') {
+    if (outcome.safeConversationOnly && isVerifiedWindowsV2OwnerOrigin(request)) {
+      if (mode === 'partial') return { handled: true, result: null };
+      return {
+        handled: true,
+        result: windowsV2SafeConversationResult(outcome.reason, v2.providerAttempts),
+      };
+    }
+    return { handled: true, result: null };
+  }
+  if (outcome.kind === 'deferred_partial') {
     return { handled: true, result: null };
   }
   if (outcome.kind === 'error') {
     if (dispatchStarted && outcome.dispatched && outcome.dispatchState !== 'uncertain') {
       timingHooks?.onReceipt?.(timingHooks.now());
-    } else if (!outcome.dispatched && (outcome.reason.startsWith('decision_') || outcome.reason === 'audit_unavailable')) {
+    } else if (!outcome.dispatched && (outcome.reason.startsWith('decision_') || outcome.reason === 'audit_unavailable' || outcome.unclassifiedPreDispatch === true)) {
       timingHooks?.onDecisionUnavailable?.();
+    }
+    if (isUnclassifiedPreDispatchSafeError(outcome, request)) {
+      if (activityStarted) {
+        request.server.jarvisActivityHub.publish({
+          type: 'tool-call-finished',
+          activityId,
+          source,
+          toolName: 'workspace_command',
+          outcome: 'refused',
+          ...activityMessage,
+        });
+      }
+      if (mode === 'partial') return { handled: true, result: null };
+      return {
+        handled: true,
+        result: windowsV2SafeConversationResult(outcome.reason, v2.providerAttempts),
+      };
     }
     const { outcome: toolOutcome, status } = windowsV2ErrorOutcomeAndStatus(outcome);
     if (outcome.dispatched) {
@@ -2425,6 +2521,7 @@ export async function executeReflexAction(
       request,
       messageId,
       signal,
+      mode,
       options?.turnLedger,
       options?.timingHooks,
     );
@@ -3498,7 +3595,12 @@ export async function runReflexTurn(
     let failedProvider: DecisionProviderId | undefined;
     let decisionMs: number | undefined;
     let actionMs: number | undefined;
+    let enteredExecution = false;
     const activeV2Turn = () => windows && options.turnEnding !== false && isActiveWindowsV2Origin(request, origin);
+    const v2SafeConversationOrPartial = (reason: string, providerAttempts: number): ReflexActionResult | null => {
+      if (options.source === 'voice-partial') return null;
+      return windowsV2SafeConversationResult(reason, providerAttempts);
+    };
     const v2Channel: WindowsAppDecisionChannel = options.source === 'chat' ? 'chat' : 'voice';
     const v2VoiceMode: WindowsAppVoiceMode | undefined = options.source === 'voice-partial'
       ? 'partial'
@@ -3544,7 +3646,7 @@ export async function runReflexTurn(
               options.timingHooks?.onDecisionUnavailable?.();
               if (activeV2Turn()) {
                 failureReason = 'timeout';
-                action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+                action = v2SafeConversationOrPartial('decision_timeout', 0);
                 return action;
               }
             }
@@ -3557,8 +3659,9 @@ export async function runReflexTurn(
       }
       if (classificationSignal.aborted) {
         if (budgetController.signal.aborted && !runSignal.aborted && activeV2Turn()) {
+          options.timingHooks?.onDecisionUnavailable?.();
           failureReason = 'timeout';
-          action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+          action = v2SafeConversationOrPartial('decision_timeout', 0);
           return action;
         }
         return null;
@@ -3625,7 +3728,7 @@ export async function runReflexTurn(
             options.timingHooks?.onDecisionUnavailable?.();
             if (activeV2Turn()) {
               failureReason = 'timeout';
-              action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+              action = v2SafeConversationOrPartial('decision_timeout', 0);
               return action;
             }
           }
@@ -3653,27 +3756,29 @@ export async function runReflexTurn(
           options.timingHooks?.onDecisionUnavailable?.();
           if (activeV2Turn()) {
             failureReason = 'timeout';
-            action = recordAndFailV2(makeWindowsV2FailureFromJev('timeout'), 0);
+            action = v2SafeConversationOrPartial('decision_timeout', 0);
             return action;
           }
         }
         return null;
       }
       if (bareFailure && activeV2Turn()) {
-        action = recordAndFailV2(makeWindowsV2FailureFromJev(bareFailure.failure), 1);
+        const mapped = makeWindowsV2FailureFromJev(bareFailure.failure);
+        action = v2SafeConversationOrPartial(mapped.reason, 1);
         return action;
       }
       if (classification === null && !runSignal.aborted) {
         options.timingHooks?.onDecisionUnavailable?.();
         if (activeV2Turn()) {
           failureReason = 'network_error';
-          action = recordAndFailV2(makeWindowsV2FailureFromJev('network_error'), 0);
+          action = v2SafeConversationOrPartial('decision_network_error', 0);
           return action;
         }
       }
       decisionMs = performance.now() - startedAt;
       const actionStartedAt = performance.now();
       const executionMode: 'partial' | 'final' = options.source === 'voice-partial' ? 'partial' : 'final';
+      enteredExecution = true;
       action = await executeReflexAction(classification, request, messageId, runSignal, executionMode, {
         ...(turnLedger ? { turnLedger } : {}),
         ...(options.timingHooks ? { timingHooks: options.timingHooks } : {}),
@@ -3687,6 +3792,11 @@ export async function runReflexTurn(
     } catch {
       if (!runSignal.aborted && activeV2Turn()) {
         failureReason = 'unexpected_error';
+        if (!enteredExecution) {
+          options.timingHooks?.onDecisionUnavailable?.();
+          action = v2SafeConversationOrPartial('unexpected_error', 0);
+          return action;
+        }
         action = recordAndFailV2({
           kind: 'error',
           code: 'failed',
@@ -3740,6 +3850,12 @@ export interface WindowsFastPathOutcome {
   readonly note?: string;
   /** With a reply: what the next PI turn of the session is told about this one (fastPathAnswerNote). */
   readonly answerNote?: string;
+  /**
+   * True when the turn fell through to PI for safe conversation/clarification only (unclassified pre-dispatch failure or
+   * genuine close noncommand winner). Windows/browser/PC action tools are disabled server-side for this turn.
+   */
+  readonly safeConversationOnly?: true;
+  readonly safeConversationReason?: string;
 }
 
 function deriveActionTerminalStatus(action: ReflexActionResult): WindowsCommandTerminalStatus {
@@ -3761,6 +3877,14 @@ export function windowsFastPathOutcome(action: ReflexActionResult | null): Windo
       reply: action.reply,
       ...(action.terminalStatus ? { terminalStatus: action.terminalStatus } : {}),
       ...(answerNote ? { answerNote } : {}),
+    };
+  }
+  if (action?.safeConversationOnly) {
+    const note = reflexTurnNote(action);
+    return {
+      ...(note ? { note } : {}),
+      safeConversationOnly: true,
+      ...(action.safeConversationReason ? { safeConversationReason: action.safeConversationReason } : {}),
     };
   }
   const note = reflexTurnNote(action);
@@ -3821,6 +3945,7 @@ export const windowsReflexBudgetMs = 1_500;
  */
 export function reflexTurnNote(action: ReflexActionResult | null): string | undefined {
   if (!action) return undefined;
+  if (action.safeConversationOnly) return action.note;
   if (action.outcome === 'refused') {
     // A browser refusal can come after the page was already opened, so PI hears it rather than starting over blind.
     if (browserTools.has(action.tool)) {
@@ -3975,4 +4100,3 @@ export async function tryStopActiveWindowsContinuousScroll(
     return null;
   }
 }
-

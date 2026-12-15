@@ -292,6 +292,8 @@ export interface WindowsAppDecisionError {
   readonly message: string;
   readonly retryable: false;
   readonly fallbackToPi: false;
+  /** True only for unclassified pre-dispatch failures (never after command route classification). */
+  readonly unclassifiedPreDispatch?: true;
 }
 
 export interface WindowsAppDecisionNonCommand {
@@ -302,13 +304,18 @@ export interface WindowsAppDecisionNonCommand {
     | 'v1_context'
     | 'not_addressed'
     | 'incomplete_voice_command'
-    | 'not_app_command';
+    | 'not_app_command'
+    | 'close_noncommand_safe_conversation';
+  /** True for genuine close noncommand winners that must hand off to PI for safe conversation only (no Windows/browser actions). */
+  readonly safeConversationOnly?: true;
 }
 
 export interface WindowsAppDecisionPiAnalysis {
   readonly kind: 'pi_analysis';
   readonly reason: 'analysis_beyond_app_data';
   readonly relatedTopic?: WindowsShowDataTopic;
+  /** True when the underlying noncommand route won closely rather than cleanly; PI may answer conversationally only. */
+  readonly safeConversationOnly?: true;
 }
 
 export interface WindowsAppControlPlanOutcome {
@@ -454,6 +461,7 @@ function terminalError(
   code: WindowsAppDecisionErrorCode,
   reason: WindowsAppDecisionErrorReason,
   message: string,
+  options?: { readonly unclassifiedPreDispatch?: true },
 ): WindowsAppDecisionError {
   return Object.freeze({
     kind: 'error',
@@ -463,6 +471,7 @@ function terminalError(
     message,
     retryable: false,
     fallbackToPi: false,
+    ...(options?.unclassifiedPreDispatch ? { unclassifiedPreDispatch: true as const } : {}),
   });
 }
 
@@ -542,10 +551,20 @@ function resolveThresholds(overrides?: WindowsAppDecisionThresholds): Required<W
   };
 }
 
+type NonCommandCertaintyResult =
+  | { readonly kind: 'clear' }
+  | { readonly kind: 'close_safe_conversation' }
+  | { readonly kind: 'error'; readonly error: WindowsAppDecisionError };
+
+const WINDOWS_APP_CLOSE_NONCOMMAND_CONFIDENCE = 0.70;
+const WINDOWS_APP_CLOSE_NONCOMMAND_NO_MAP_CONFIDENCE = 0.70;
+const WINDOWS_APP_CLOSE_NONCOMMAND_MARGIN = 0.25;
+const WINDOWS_APP_CLOSE_NONCOMMAND_MAX_COMPETING = 0.25;
+
 function checkNonCommandRouteCertainty(
   choice: ParsedChoiceAnswer,
   thresholds: Required<WindowsAppDecisionThresholds>,
-): WindowsAppDecisionError | null {
+): NonCommandCertaintyResult {
   const effectiveMinConfidence = Math.min(thresholds.noncommandConfidence, thresholds.choiceConfidence);
   if (choice.probabilities) {
     const chosenProb = choice.probabilities[choice.choice] ?? choice.confidence;
@@ -555,37 +574,64 @@ function checkNonCommandRouteCertainty(
         maxCompetingProb = prob;
       }
     }
+    const margin = chosenProb - maxCompetingProb;
     if (
-      chosenProb - maxCompetingProb < thresholds.noncommandMargin ||
-      maxCompetingProb > thresholds.noncommandMaxCompeting
+      chosenProb >= effectiveMinConfidence &&
+      margin >= thresholds.noncommandMargin &&
+      maxCompetingProb <= thresholds.noncommandMaxCompeting
     ) {
-      return terminalError(
-        'ambiguous',
-        'ambiguous_choice_margin',
-        'That Windows app request is ambiguous. Please specify whether you want a Windows app action.',
-      );
+      return { kind: 'clear' };
     }
-    if (chosenProb < effectiveMinConfidence) {
-      return terminalError(
+    // Genuine close noncommand winner (e.g. noncommand 0.70 vs show_data 0.25): safe conversational PI handoff
+    // with Windows/browser/PC action tools blocked, while ties (0.52 vs 0.48) and weak negatives stay terminal.
+    const closeMinConfidence = Math.min(WINDOWS_APP_CLOSE_NONCOMMAND_CONFIDENCE, effectiveMinConfidence);
+    const closeMinMargin = Math.min(WINDOWS_APP_CLOSE_NONCOMMAND_MARGIN, thresholds.noncommandMargin);
+    const closeMaxCompeting = Math.max(WINDOWS_APP_CLOSE_NONCOMMAND_MAX_COMPETING, thresholds.noncommandMaxCompeting);
+    if (
+      chosenProb >= closeMinConfidence &&
+      margin >= closeMinMargin &&
+      maxCompetingProb <= closeMaxCompeting
+    ) {
+      return { kind: 'close_safe_conversation' };
+    }
+    if (margin < thresholds.noncommandMargin || maxCompetingProb > thresholds.noncommandMaxCompeting) {
+      return {
+        kind: 'error',
+        error: terminalError(
+          'ambiguous',
+          'ambiguous_choice_margin',
+          'That Windows app request is ambiguous. Please specify whether you want a Windows app action.',
+        ),
+      };
+    }
+    return {
+      kind: 'error',
+      error: terminalError(
         'ambiguous',
         'low_route_confidence',
         'That Windows app request is ambiguous. Please specify whether you want a Windows app action.',
-      );
-    }
-    return null;
+      ),
+    };
   }
   const effectiveNoMapMinConfidence = Math.min(
     Math.max(effectiveMinConfidence, WINDOWS_APP_DEFAULT_NONCOMMAND_NO_MAP_CONFIDENCE),
     thresholds.choiceConfidence,
   );
-  if (choice.confidence < effectiveNoMapMinConfidence) {
-    return terminalError(
+  if (choice.confidence >= effectiveNoMapMinConfidence) {
+    return { kind: 'clear' };
+  }
+  const closeNoMapMinConfidence = Math.min(WINDOWS_APP_CLOSE_NONCOMMAND_NO_MAP_CONFIDENCE, effectiveNoMapMinConfidence);
+  if (choice.confidence >= closeNoMapMinConfidence) {
+    return { kind: 'close_safe_conversation' };
+  }
+  return {
+    kind: 'error',
+    error: terminalError(
       'ambiguous',
       'low_route_confidence',
       'That Windows app request is ambiguous. Please specify whether you want a Windows app action.',
-    );
-  }
-  return null;
+    ),
+  };
 }
 
 function checkChoiceMargin(
@@ -3252,6 +3298,7 @@ export function decodeWindowsAppDecision(
         'unsupported',
         'input_exceeds_decision_bound',
         'That message exceeds the maximum length supported for a single Windows app Decision request.',
+        { unclassifiedPreDispatch: true },
       );
     }
     return Object.freeze({ kind: 'noncommand', reason: augmentation.ineligibleReason });
@@ -3262,6 +3309,7 @@ export function decodeWindowsAppDecision(
       'unavailable',
       'decision_provider_unavailable',
       'The fast Decision service did not return an answer for this Windows command.',
+      { unclassifiedPreDispatch: true },
     );
   }
   if (isJevFailure(answersOrFailure)) {
@@ -3270,16 +3318,18 @@ export function decodeWindowsAppDecision(
         'failed',
         'decision_invalid_answer',
         'The fast Decision service returned a malformed answer.',
+        { unclassifiedPreDispatch: true },
       );
     }
     return terminalError(
       'unavailable',
       'decision_provider_unavailable',
       'The fast Decision service is currently unavailable.',
+      { unclassifiedPreDispatch: true },
     );
   }
   if (!isPlainRecord(answersOrFailure)) {
-    return terminalError('failed', 'invalid_answer', 'Decision answers payload was not an object.');
+    return terminalError('failed', 'invalid_answer', 'Decision answers payload was not an object.', { unclassifiedPreDispatch: true });
   }
 
   const thresholds = resolveThresholds(options?.thresholds);
@@ -3288,7 +3338,7 @@ export function decodeWindowsAppDecision(
   if (Object.hasOwn(answersOrFailure, 'addressed')) {
     const addressed = parseNoul(answersOrFailure, 'addressed');
     if (!addressed) {
-      return terminalError('failed', 'invalid_answer', 'Invalid addressed judgment in Decision response.');
+      return terminalError('failed', 'invalid_answer', 'Invalid addressed judgment in Decision response.', { unclassifiedPreDispatch: true });
     }
     if (addressed.noul < thresholds.addressed) {
       return Object.freeze({ kind: 'noncommand', reason: 'not_addressed' });
@@ -3297,7 +3347,7 @@ export function decodeWindowsAppDecision(
   if (Object.hasOwn(answersOrFailure, 'complete_command')) {
     const complete = parseNoul(answersOrFailure, 'complete_command');
     if (!complete) {
-      return terminalError('failed', 'invalid_answer', 'Invalid complete_command judgment in Decision response.');
+      return terminalError('failed', 'invalid_answer', 'Invalid complete_command judgment in Decision response.', { unclassifiedPreDispatch: true });
     }
     if (complete.noul < thresholds.completeCommand) {
       return Object.freeze({ kind: 'noncommand', reason: 'incomplete_voice_command' });
@@ -3306,16 +3356,16 @@ export function decodeWindowsAppDecision(
 
   const routeQuestion = augmentation.questions[Q_ROUTE];
   if (!routeQuestion || routeQuestion.type !== 'choice') {
-    return terminalError('failed', 'invalid_answer', 'Route question was missing from augmentation.');
+    return terminalError('failed', 'invalid_answer', 'Route question was missing from augmentation.', { unclassifiedPreDispatch: true });
   }
   const parsedRoute = parseChoice(answersOrFailure, Q_ROUTE, routeQuestion.criteria);
   if (!parsedRoute.ok) {
-    return terminalError('failed', parsedRoute.reason, 'Invalid route judgment in Decision response.');
+    return terminalError('failed', parsedRoute.reason, 'Invalid route judgment in Decision response.', { unclassifiedPreDispatch: true });
   }
 
   const piAnalysisAnswer = parseNoul(answersOrFailure, Q_PI_ANALYSIS);
   if (!piAnalysisAnswer) {
-    return terminalError('failed', 'invalid_answer', 'Missing analysis judgment in Decision response.');
+    return terminalError('failed', 'invalid_answer', 'Missing analysis judgment in Decision response.', { unclassifiedPreDispatch: true });
   }
   const separatePiAnalysisRequested = piAnalysisAnswer.noul >= thresholds.piAnalysis;
 
@@ -3328,11 +3378,12 @@ export function decodeWindowsAppDecision(
     );
   }
 
-  // Separate clear ordinary noncommands from command execution while keeping `.52/.48` ties,
-  // uncertain `.61` without a probability map, and uncertain app commands terminal (`fallbackToPi: false`).
+  // Separate clear ordinary noncommands and genuine close noncommand winners from command execution
+  // while keeping `.52/.48` ties, uncertain `.61` without a probability map, and uncertain app commands terminal.
   if (route === 'noncommand') {
-    const noncommandCertaintyError = checkNonCommandRouteCertainty(parsedRoute.answer, thresholds);
-    if (noncommandCertaintyError) return noncommandCertaintyError;
+    const noncommandCertainty = checkNonCommandRouteCertainty(parsedRoute.answer, thresholds);
+    if (noncommandCertainty.kind === 'error') return noncommandCertainty.error;
+    const safeConversationOnly = noncommandCertainty.kind === 'close_safe_conversation';
     if (separatePiAnalysisRequested) {
       const topicQuestion = augmentation.questions[Q_DATA_TOPIC];
       let relatedTopic: WindowsShowDataTopic | undefined;
@@ -3350,9 +3401,14 @@ export function decodeWindowsAppDecision(
         kind: 'pi_analysis',
         reason: 'analysis_beyond_app_data',
         ...(relatedTopic ? { relatedTopic } : {}),
+        ...(safeConversationOnly ? { safeConversationOnly: true as const } : {}),
       });
     }
-    return Object.freeze({ kind: 'noncommand', reason: 'not_app_command' });
+    return Object.freeze({
+      kind: 'noncommand',
+      reason: safeConversationOnly ? 'close_noncommand_safe_conversation' : 'not_app_command',
+      ...(safeConversationOnly ? { safeConversationOnly: true as const } : {}),
+    });
   }
 
   // Command execution routes (`control`, `show_data`, `unsupported_app_command`) keep strict >= 0.90 certainty & margin.
