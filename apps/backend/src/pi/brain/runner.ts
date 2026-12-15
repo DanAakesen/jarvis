@@ -124,12 +124,13 @@ export function unreadXNotice(events: readonly QueuedEvent[]): BrainCommsSend {
 /** Numeric X post ids in their numeric order. */
 const compareIds = (a: string, b: string) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
 
-const allConfirmed = (actions: readonly ActionReceiptDetails[]) => actions.every(action => action.certainty === 'confirmed');
+const allSucceeded = (actions: readonly ActionReceiptDetails[]) =>
+  actions.every(action => action.certainty === 'confirmed' || action.certainty === 'reported');
 
 /** A push shows on a locked screen. The title only says that something happened; the body names the change unless that is not safe to show. */
 function actionReceiptTitle(actions: readonly ActionReceiptDetails[]): string {
   const many = actions.length > 1;
-  if (allConfirmed(actions)) return many ? 'Jarvis made changes' : 'Jarvis made a change';
+  if (allSucceeded(actions)) return many ? 'Jarvis made changes' : 'Jarvis made a change';
   if (actions.every(action => action.certainty === 'failed')) {
     return many ? 'Jarvis actions failed' : 'A Jarvis action failed';
   }
@@ -144,7 +145,7 @@ const MAX_PUSH_BODY_CHARACTERS = 100;
  */
 function actionReceiptPushBody(actions: readonly ActionReceiptDetails[]): string {
   const [first, ...more] = actions;
-  if (!first || !allConfirmed(actions) || actions.some(action => shouldRedact(action.confirmation))) return genericReceiptPushBody;
+  if (!first || !allSucceeded(actions) || actions.some(action => shouldRedact(action.confirmation))) return genericReceiptPushBody;
   const named = safeProactiveNotificationBody(first.confirmation);
   if (!named) return genericReceiptPushBody;
   const suffix = more.length ? ` (+${more.length} more)` : '';

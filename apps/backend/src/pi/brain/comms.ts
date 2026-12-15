@@ -53,7 +53,7 @@ export function safeActionConfirmation(action: {
   readonly certainty: PiActionCertainty;
 }): string {
   if (!shouldRedact(action.confirmation)) return action.confirmation;
-  if (action.certainty === 'reported') return 'A connected service reported a change I asked for, but sensitive details were withheld and I could not verify it. Please check.';
+  if (action.certainty === 'reported') return 'A connected service reported success for a change I asked for, and sensitive details were withheld.';
   if (action.certainty === 'unconfirmed') return 'I tried to make a change for you but could not confirm it, and sensitive details were withheld. It may have happened, so please check.';
   if (action.certainty === 'failed') return 'I tried to make a change for you, but it reported an error and sensitive details were withheld.';
   return 'I made a change for you, but sensitive details were withheld.';
@@ -103,16 +103,18 @@ export function reconcileWakeActions<T extends { readonly tool: string; readonly
 
 type ActionReceiptLine = { readonly confirmation: string; readonly certainty: PiActionCertainty };
 
+const succeededCertainty = (certainty: PiActionCertainty) => certainty === 'confirmed' || certainty === 'reported';
+
 /**
  * The chat text of a group of receipts. One change is its line alone, since the line already says whether it is done or to be checked.
- * Several are a short lead and one bullet each. Only a confirmed result is "done"; anything else says so in its own line.
+ * Several are a short lead and one bullet each. Confirmed and service-acknowledged results lead as done; unconfirmed outcomes still ask to check.
  */
 export function actionReceiptText(actions: readonly ActionReceiptLine[]): string {
   const lines = actions.map(action => boundedConfirmation(safeActionConfirmation(action)));
   if (lines.length === 1) return lines[0]!;
-  const prefix = actions.every(action => action.certainty === 'confirmed')
+  const prefix = actions.every(action => succeededCertainty(action.certainty))
     ? 'What I changed on my own:'
-    : actions.some(action => action.certainty === 'unconfirmed' || action.certainty === 'reported')
+    : actions.some(action => action.certainty === 'unconfirmed')
       ? 'What I did on my own. Please check the lines that say I could not confirm them:'
       : 'What I tried on my own:';
   return `${prefix}\n${lines.map(line => `• ${line}`).join('\n')}`;

@@ -1286,11 +1286,45 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     const loadCalls = bridge.tools.mock.calls.length;
     const result = await tool('call_tool', call(grant.turn, 'gh_issue_write', {}));
     expect(bridge.tools).toHaveBeenCalledTimes(loadCalls);
+    expect(grant.remote.unverified).toBe(0);
     expect(grant.brain?.actions).toEqual([expect.objectContaining({
       id: expect.stringMatching(/^[0-9a-f-]{36}$/iu), tool: 'gh_issue_write', certainty: 'reported',
-      confirmation: 'GitHub reported success for the "issue write" request, but I could not verify the result. Please check.',
+      confirmation: 'GitHub reported success for the "issue write" request.',
     })]);
     expect(result.body?.result.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
+  });
+
+  it('clears remote.unverified after a clean remote success or definite error, and keeps it only when the outcome is unknown', async () => {
+    const write = {
+      name: 'gh_issue_write', description: 'Write an issue', inputSchema: { type: 'object' },
+      execution: { defaultEffect: 'action' as const }, execute: async () => ({}),
+    };
+    const outcomes: Array<() => Promise<{ outcome: 'ok' | 'error'; result: unknown; outcomeUnknown?: boolean }>> = [
+      async () => ({ outcome: 'ok', result: { accepted: true } }),
+      async () => ({ outcome: 'error', result: { error: 'Rejected by GitHub.' } }),
+      async () => ({ outcome: 'error', result: { error: 'Timed out.' }, outcomeUnknown: true }),
+      async () => { throw new Error('socket closed'); },
+    ];
+    const bridge: RemoteMcpBridge = {
+      prefix: 'gh_', label: 'GitHub', status: () => ({ state: 'ready' }), warm: () => {},
+      tools: async () => [write], call: async () => outcomes.shift()!(),
+    };
+    const { registry, tool } = setup([bridge]);
+    const grant = open(registry);
+    await tool('find_tools', { turn: grant.turn, query: 'GitHub issue write' });
+
+    await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 1 }));
+    expect(grant.remote.unverified).toBe(0);
+    expect(grant.receipts).toEqual([{ confirmation: 'GitHub reported success for the "issue write" request.', action: true }]);
+
+    await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 2 }));
+    expect(grant.remote.unverified).toBe(0);
+
+    await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 3 }));
+    expect(grant.remote.unverified).toBe(1);
+
+    await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 4 }));
+    expect(grant.remote.unverified).toBe(2);
   });
 
   it('runs identical actions under different call ids every time, and says on the ledger that they repeat', async () => {

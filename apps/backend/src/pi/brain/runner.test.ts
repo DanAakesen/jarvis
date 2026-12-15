@@ -263,6 +263,23 @@ describe('autonomous durable action receipts', () => {
     expect(receipts.pending()).toEqual([]);
   });
 
+  it('delivers a service-reported wake receipt as a completed change rather than asking Dan to check', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    await receipts.record(receiptFor(25, 24, {
+      certainty: 'reported',
+      confirmation: 'GitHub reported success for the "issue write" request.',
+    }));
+    const t = setup({ receipts, start: '2026-11-16T10:07:00Z' });
+    await t.ready;
+    await t.brain.start();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(sentToDan(t)[0]?.text).toBe('GitHub reported success for the "issue write" request.');
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toBe('Jarvis made a change');
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence)
+      .toMatchObject({ notificationBody: 'GitHub reported success for the "issue write" request.' });
+    expect(receipts.pending()).toEqual([]);
+  });
+
   it.each([
     ['switched off', { enabled: false }],
     ['paused', { paused: true }],
