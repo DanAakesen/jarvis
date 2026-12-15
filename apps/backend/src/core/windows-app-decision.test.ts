@@ -2685,6 +2685,85 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         expectedMatch: '10',
         expectedText: '明日の12',
       },
+      // Gap 1: EOF, leading payload whitespace, ASCII arrows, variation-selector/keycap/modifier emoji, and fullwidth equivalents
+      {
+        balanced: 'Replace "10" with " 12"',
+        unclosed: 'Replace "10" with "',
+        expectedMatch: '10',
+        expectedText: ' 12',
+      },
+      {
+        balanced: 'Replace "10"–" 12"',
+        unclosed: 'Replace "10"–"',
+        expectedMatch: '10',
+        expectedText: ' 12',
+      },
+      {
+        balanced: 'Replace "10"→" 12"',
+        unclosed: 'Replace "10"→" 12',
+        expectedMatch: '10',
+        expectedText: ' 12',
+      },
+      {
+        balanced: 'Replace "10"–" -5"',
+        unclosed: 'Replace "10"–" -5',
+        expectedMatch: '10',
+        expectedText: ' -5',
+      },
+      {
+        balanced: 'Replace "10":" foo"',
+        unclosed: 'Replace "10":" foo',
+        expectedMatch: '10',
+        expectedText: ' foo',
+      },
+      {
+        balanced: 'Replace "10"," bar"',
+        unclosed: 'Replace "10"," bar',
+        expectedMatch: '10',
+        expectedText: ' bar',
+      },
+      {
+        balanced: 'Replace "10"->"-5"',
+        unclosed: 'Replace "10"->"-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
+      {
+        balanced: 'Replace "10"=>"(a) 12"',
+        unclosed: 'Replace "10"=>"(a) 12',
+        expectedMatch: '10',
+        expectedText: '(a) 12',
+      },
+      {
+        balanced: 'Replace "10"➡️"-5"',
+        unclosed: 'Replace "10"➡️"-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
+      {
+        balanced: 'Replace ＂10＂→＂ -5＂',
+        unclosed: 'Replace ＂10＂→＂ -5',
+        expectedMatch: '10',
+        expectedText: ' -5',
+      },
+      {
+        balanced: 'Replace ＂10＂➡️＂-5＂',
+        unclosed: 'Replace ＂10＂➡️＂-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
+      {
+        balanced: 'Replace "10"1️⃣"-5"',
+        unclosed: 'Replace "10"1️⃣"-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
+      {
+        balanced: 'Replace "10"👍🏽"-5"',
+        unclosed: 'Replace "10"👍🏽"-5',
+        expectedMatch: '10',
+        expectedText: '-5',
+      },
     ];
 
     for (const tc of pairedCases) {
@@ -2707,6 +2786,8 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       const balAug = buildWindowsAppDecisionAugmentation({ text: tc.balanced, snapshot });
       expect(balAug.eligible, tc.balanced).toBe(true);
       if (balAug.eligible) {
+        expect(JSON.stringify(balAug.statePatch), tc.balanced).not.toContain('quoteScanSteps');
+        expect(JSON.stringify(balAug.questions), tc.balanced).not.toContain('quoteScanSteps');
         const balRes = decodeWindowsAppDecision(
           balAug,
           baseAnswers({
@@ -2728,7 +2809,7 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         });
       }
 
-      // Missing 4th quote: MUST NOT fabricate a merged span, MUST refuse both quote and token-range paths without save or PI fallback
+      // Missing 4th quote: MUST NOT fabricate a merged span, MUST refuse quote, token, owner, title, and tail paths without save or PI fallback
       const unSpans = extractOwnerTextSpans(tc.unclosed);
       expect(unSpans.quotedAmbiguous, tc.unclosed).toBe(true);
       expect(unSpans.quoted, tc.unclosed).toEqual([]);
@@ -2736,6 +2817,11 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       const unAug = buildWindowsAppDecisionAugmentation({ text: tc.unclosed, snapshot });
       expect(unAug.eligible, tc.unclosed).toBe(true);
       if (!unAug.eligible) continue;
+      expect(JSON.stringify(unAug.statePatch), tc.unclosed).not.toContain('quoteScanSteps');
+      expect(JSON.stringify(unAug.questions), tc.unclosed).not.toContain('quoteScanSteps');
+
+      const lastTokId = unSpans.tokens[unSpans.tokens.length - 1]?.id ?? 'tok_0';
+      const secondTokId = unSpans.tokens[Math.min(1, unSpans.tokens.length - 1)]?.id ?? 'tok_0';
 
       const replaceTokenRes = decodeWindowsAppDecision(
         unAug,
@@ -2744,18 +2830,39 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
           win_app_control_target: choice('t_4'),
           win_app_control_action: choice('replace'),
           win_app_match_source: choice('owner_span'),
-          win_app_match_start: choice('tok_1'),
-          win_app_match_end: choice('tok_2'),
+          win_app_match_start: choice(secondTokId),
+          win_app_match_end: choice(secondTokId),
           win_app_text_span: choice('token_range'),
-          win_app_text_start: choice('tok_2'),
-          win_app_text_end: choice('tok_3'),
+          win_app_text_start: choice(secondTokId),
+          win_app_text_end: choice(lastTokId),
           win_app_explicit_save: noul(0.05),
         }),
       );
-      expect(replaceTokenRes, `${tc.unclosed} (replace token_range)`).toMatchObject({
+      expect(replaceTokenRes, `${tc.unclosed} (replace owner_span + token_range)`).toMatchObject({
         kind: 'error',
         code: 'ambiguous',
         reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+
+      const replaceWithSaveRes = decodeWindowsAppDecision(
+        unAug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('replace'),
+          win_app_match_source: choice('owner_span'),
+          win_app_match_start: choice(secondTokId),
+          win_app_match_end: choice(secondTokId),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice(secondTokId),
+          win_app_text_end: choice(lastTokId),
+          win_app_explicit_save: noul(0.95),
+        }),
+      );
+      expect(replaceWithSaveRes, `${tc.unclosed} (replace + explicit_save never saves or falls back)`).toMatchObject({
+        kind: 'error',
+        terminal: true,
         fallbackToPi: false,
       });
 
@@ -2766,12 +2873,156 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
           win_app_control_target: choice('t_4'),
           win_app_control_action: choice('append'),
           win_app_text_span: choice('token_range'),
-          win_app_text_start: choice('tok_1'),
-          win_app_text_end: choice('tok_3'),
+          win_app_text_start: choice(secondTokId),
+          win_app_text_end: choice(lastTokId),
           win_app_explicit_save: noul(0.05),
         }),
       );
       expect(appendTokenRes, `${tc.unclosed} (append token_range)`).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+
+      const noteTitleRes = decodeWindowsAppDecision(
+        unAug,
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice('note'),
+          win_app_data_mode: choice('view'),
+          win_app_note_mode: choice('title_span'),
+          win_app_note_title_start: choice(secondTokId),
+          win_app_note_title_end: choice(lastTokId),
+        }),
+      );
+      expect(noteTitleRes, `${tc.unclosed} (note title_span bypass)`).toMatchObject({
+        kind: 'error',
+        code: 'ambiguous',
+        reason: 'ambiguous_quoted_text',
+        fallbackToPi: false,
+      });
+
+      const firstTail = unSpans.tails[0];
+      if (firstTail) {
+        const appendTailRes = decodeWindowsAppDecision(
+          unAug,
+          baseAnswers({
+            win_app_route: choice('control'),
+            win_app_control_target: choice('t_4'),
+            win_app_control_action: choice('append'),
+            win_app_text_span: choice(firstTail.id),
+            win_app_explicit_save: noul(0.05),
+          }),
+        );
+        expect(appendTailRes, `${tc.unclosed} (append ${firstTail.id} bypass)`).toMatchObject({
+          kind: 'error',
+          code: 'ambiguous',
+          reason: 'ambiguous_quoted_text',
+          fallbackToPi: false,
+        });
+
+        const noteTailRes = decodeWindowsAppDecision(
+          unAug,
+          baseAnswers({
+            win_app_route: choice('show_data'),
+            win_app_data_topic: choice('note'),
+            win_app_data_mode: choice('view'),
+            win_app_note_mode: choice(firstTail.id),
+          }),
+        );
+        expect(noteTailRes, `${tc.unclosed} (note ${firstTail.id} bypass)`).toMatchObject({
+          kind: 'error',
+          code: 'ambiguous',
+          reason: 'ambiguous_quoted_text',
+          fallbackToPi: false,
+        });
+      }
+    }
+  });
+
+  it('restores genuine CJK, fullwidth, closing-bracket, and NFD quoted measurements while refusing structurally ambiguous trailing whitespace or open brackets after an inch mark', () => {
+    const snapshot = makeSnapshot();
+
+    const validMeasurements: readonly {
+      readonly text: string;
+      readonly expected: string;
+    }[] = [
+      { text: 'メモに"10"幅"を追加', expected: '10"幅' },
+      { text: 'メモに"27"画面"。', expected: '27"画面' },
+      { text: 'Append "10"幅".', expected: '10"幅' },
+      { text: 'メモに＂10＂幅＂を追加', expected: '10＂幅' },
+      { text: 'Append "10" (wide)"', expected: '10" (wide)' },
+      { text: 'Append "10" (wide)".', expected: '10" (wide)' },
+      { text: 'メモに"10"（幅）"を追加', expected: '10"（幅）' },
+      { text: 'Append "10" cafe\u0301"', expected: '10" cafe\u0301' },
+    ];
+
+    for (const tc of validMeasurements) {
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.text).toBe(false);
+      expect(
+        spans.quoted.map((q) => q.text),
+        tc.text,
+      ).toEqual([tc.expected]);
+      expect(
+        tc.text.slice(spans.quoted[0]!.start, spans.quoted[0]!.end),
+        tc.text,
+      ).toBe(tc.expected);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot });
+      expect(aug.eligible, tc.text).toBe(true);
+      if (!aug.eligible) continue;
+      const decoded = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('quote_0'),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded, tc.text).toMatchObject({
+        kind: 'control',
+        command: {
+          action: 'append',
+          text: tc.expected,
+        },
+      });
+    }
+
+    const ambiguousAfterInch: readonly string[] = [
+      'Append "10" "',
+      'Append "10" monitor "',
+      'Append "10" ("',
+      'Append "10" (".',
+      'Append "10" ".',
+      'メモに"10"を"(a) 12',
+    ];
+
+    for (const text of ambiguousAfterInch) {
+      const spans = extractOwnerTextSpans(text);
+      expect(spans.quotedAmbiguous, text).toBe(true);
+      expect(spans.quoted, text).toEqual([]);
+
+      const aug = buildWindowsAppDecisionAugmentation({ text, snapshot });
+      expect(aug.eligible, text).toBe(true);
+      if (!aug.eligible) continue;
+      const lastTokId = spans.tokens[spans.tokens.length - 1]?.id ?? 'tok_0';
+      const decoded = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_4'),
+          win_app_control_action: choice('append'),
+          win_app_text_span: choice('token_range'),
+          win_app_text_start: choice('tok_0'),
+          win_app_text_end: choice(lastTokId),
+          win_app_explicit_save: noul(0.05),
+        }),
+      );
+      expect(decoded, text).toMatchObject({
         kind: 'error',
         code: 'ambiguous',
         reason: 'ambiguous_quoted_text',
@@ -2827,6 +3078,12 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
         expectedStart: 1,
         expectedEnd: 2 + 9_990 * 2,
       },
+      {
+        label: 'combining-mark runs before straight double quotes',
+        text: `➡${'\uFE0F'.repeat(9_990)}"b${'\u0301'.repeat(9_990)}"`,
+        expectedStart: 9_992,
+        expectedEnd: 19_983,
+      },
     ];
 
     for (const tc of repeatedOpenerCases) {
@@ -2836,6 +3093,42 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
       expect(spans.quoted.length, tc.label).toBe(1);
       expect(spans.quoted[0]?.start, tc.label).toBe(tc.expectedStart);
       expect(spans.quoted[0]?.end, tc.label).toBe(tc.expectedEnd);
+      expect(spans.quoteScanSteps, tc.label).toBeGreaterThan(0);
+      expect(spans.quoteScanSteps, tc.label).toBeLessThanOrEqual(maxAllowedSteps);
+    }
+
+    // Unmatched and mixed interleaved openers at max length must remain strictly O(n)
+    const unmatchedAndMixedCases: readonly {
+      readonly label: string;
+      readonly text: string;
+      readonly expectedAmbiguous: boolean;
+      readonly expectedCount: number;
+    }[] = [
+      {
+        label: 'unmatched CJK corner openers',
+        text: '「'.repeat(maxLen),
+        expectedAmbiguous: false,
+        expectedCount: 0,
+      },
+      {
+        label: 'unmatched curly double openers',
+        text: '“'.repeat(maxLen),
+        expectedAmbiguous: false,
+        expectedCount: 0,
+      },
+      {
+        label: 'mixed interleaved unmatched and matched openers',
+        text: `${"「“«' ".repeat(3_999)}」”»`,
+        expectedAmbiguous: false,
+        expectedCount: 1,
+      },
+    ];
+
+    for (const tc of unmatchedAndMixedCases) {
+      expect(tc.text.length, tc.label).toBeLessThanOrEqual(maxLen);
+      const spans = extractOwnerTextSpans(tc.text);
+      expect(spans.quotedAmbiguous, tc.label).toBe(tc.expectedAmbiguous);
+      expect(spans.quoted.length, tc.label).toBe(tc.expectedCount);
       expect(spans.quoteScanSteps, tc.label).toBeGreaterThan(0);
       expect(spans.quoteScanSteps, tc.label).toBeLessThanOrEqual(maxAllowedSteps);
     }
