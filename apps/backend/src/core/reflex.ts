@@ -900,9 +900,7 @@ export function createJevReflexClassifier(
       }
 
       let target: ReflexTarget | null = null;
-      const isSpokenWebChoice = resolvedChoice === spokenWebChoices.current || resolvedChoice === spokenWebChoices.newTab;
-      if (isSpokenWebChoice) {
-        if (!spokenPlan || !spokenBrowserTool) return { failure: 'invalid_answer' };
+      const readSpokenDomainAnswers = () => {
         const startAnswer = answer(answers, 'spoken_domain_start', 'choice');
         const endAnswer = answer(answers, 'spoken_domain_end', 'choice');
         const sepAnswer = answer(answers, 'spoken_domain_separator', 'choice');
@@ -916,77 +914,86 @@ export function createJevReflexClassifier(
             typeof endChoice !== 'string' || !Object.hasOwn(spokenEndChoices, endChoice) ||
             typeof sepChoice !== 'string' || !Object.hasOwn(spokenSeparatorChoices, sepChoice) ||
             !validProbability(startConf) || !validProbability(endConf) || !validProbability(sepConf)) {
-          return { failure: 'invalid_answer' };
+          return null;
         }
-        confidence = Math.min(confidence, startConf, endConf, sepConf);
-        if (startChoice === 'none' || endChoice === 'none' || sepChoice === 'none' ||
-            startConf < jevChoiceConfidenceThreshold || endConf < jevChoiceConfidenceThreshold ||
-            sepConf < jevChoiceConfidenceThreshold) {
+        return { startChoice, endChoice, sepChoice, startConf, endConf, sepConf };
+      };
+      const isSpokenWebChoice = resolvedChoice === spokenWebChoices.current || resolvedChoice === spokenWebChoices.newTab;
+      if (isSpokenWebChoice) {
+        if (!spokenPlan || !spokenBrowserTool) return { failure: 'invalid_answer' };
+        const spoken = readSpokenDomainAnswers();
+        if (!spoken) {
+          // Malformed/missing/out-of-membership spoken_domain_* reply on an address decision: fail closed as
+          // terminal ambiguous (no web dispatch, no PI retry) without affecting ordinary non-address turns.
+          confidence = 0;
           terminalCommand = 'ambiguous';
         } else {
-          const startIndex = Number(startChoice.slice(4));
-          const endIndex = Number(endChoice.slice(4));
-          const separatorValue = spokenSeparatorById.get(sepChoice);
-          const resolved = separatorValue
-            ? resolveSpokenWebDestination(spokenPlan, { startIndex, endIndex, separator: separatorValue })
-            : null;
-          if (!resolved) {
-            terminalCommand = 'unsupported';
+          confidence = Math.min(confidence, spoken.startConf, spoken.endConf, spoken.sepConf);
+          if (spoken.startChoice === 'none' || spoken.endChoice === 'none' || spoken.sepChoice === 'none' ||
+              spoken.startConf < jevChoiceConfidenceThreshold || spoken.endConf < jevChoiceConfidenceThreshold ||
+              spoken.sepConf < jevChoiceConfidenceThreshold) {
+            terminalCommand = 'ambiguous';
           } else {
-            target = createWebDestinationTarget(
-              spokenBrowserTool,
-              resolved,
-              resolvedChoice === spokenWebChoices.newTab,
-              resolvedChoice,
-              context?.windows?.sharedTab === true,
-            );
+            const startIndex = Number(spoken.startChoice.slice(4));
+            const endIndex = Number(spoken.endChoice.slice(4));
+            const separatorValue = spokenSeparatorById.get(spoken.sepChoice);
+            const resolved = separatorValue
+              ? resolveSpokenWebDestination(spokenPlan, { startIndex, endIndex, separator: separatorValue })
+              : null;
+            if (!resolved) {
+              terminalCommand = 'unsupported';
+            } else {
+              target = createWebDestinationTarget(
+                spokenBrowserTool,
+                resolved,
+                resolvedChoice === spokenWebChoices.newTab,
+                resolvedChoice,
+                context?.windows?.sharedTab === true,
+              );
+            }
           }
         }
       } else if (resolvedChoice && resolvedChoice !== 'main_agent' && terminalCommand === undefined) {
         const candidate = targets.find((item) => item.choice === resolvedChoice) ?? null;
-        // Never allow a truncated literal URL fragment (`open_web_url*`) or partial match to outrank or substitute for
-        // a spoken/mixed domain identified by Decision's parallel `spoken_domain_*` questions in the same pass.
+        // Never allow a truncated literal URL fragment (`open_web_url*`) or partial match to execute unless all
+        // three parallel `spoken_domain_*` answers are structurally valid, in-membership, finite-confidence, and
+        // either all confidently `'none'` or unanimously resolved to the exact same canonical URL.
         if (candidate && spokenPlan && candidate.tool.name === 'browser_do' && candidate.choice.startsWith('open_web_')) {
-          const startAnswer = answer(answers, 'spoken_domain_start', 'choice');
-          const endAnswer = answer(answers, 'spoken_domain_end', 'choice');
-          const sepAnswer = answer(answers, 'spoken_domain_separator', 'choice');
-          const hasSpokenClaim = [startAnswer, endAnswer, sepAnswer].some((item) =>
-            typeof item?.choice === 'string' && item.choice !== 'none');
-          if (hasSpokenClaim) {
-            const startChoice = startAnswer?.choice;
-            const endChoice = endAnswer?.choice;
-            const sepChoice = sepAnswer?.choice;
-            const startConf = startAnswer?.confidence;
-            const endConf = endAnswer?.confidence;
-            const sepConf = sepAnswer?.confidence;
-            const allValidAndConfident =
-              typeof startChoice === 'string' && startChoice !== 'none' && Object.hasOwn(spokenStartChoices, startChoice) &&
-              typeof endChoice === 'string' && endChoice !== 'none' && Object.hasOwn(spokenEndChoices, endChoice) &&
-              typeof sepChoice === 'string' && sepChoice !== 'none' && Object.hasOwn(spokenSeparatorChoices, sepChoice) &&
-              validProbability(startConf) && startConf >= jevChoiceConfidenceThreshold &&
-              validProbability(endConf) && endConf >= jevChoiceConfidenceThreshold &&
-              validProbability(sepConf) && sepConf >= jevChoiceConfidenceThreshold;
-            if (!allValidAndConfident) {
+          const spoken = readSpokenDomainAnswers();
+          if (!spoken) {
+            confidence = 0;
+            terminalCommand = 'ambiguous';
+          } else if (spoken.startChoice === 'none' && spoken.endChoice === 'none' && spoken.sepChoice === 'none') {
+            if (spoken.startConf < jevChoiceConfidenceThreshold ||
+                spoken.endConf < jevChoiceConfidenceThreshold ||
+                spoken.sepConf < jevChoiceConfidenceThreshold) {
+              confidence = Math.min(confidence, spoken.startConf, spoken.endConf, spoken.sepConf);
               terminalCommand = 'ambiguous';
             } else {
-              const startIndex = Number(startChoice.slice(4));
-              const endIndex = Number(endChoice.slice(4));
-              const separatorValue = spokenSeparatorById.get(sepChoice);
-              const spokenResolved = separatorValue
-                ? resolveSpokenWebDestination(spokenPlan, { startIndex, endIndex, separator: separatorValue })
-                : null;
-              if (!spokenResolved) {
-                confidence = Math.min(confidence, startConf, endConf, sepConf);
-                terminalCommand = 'unsupported';
-              } else if (spokenResolved.url !== candidate.arguments.url) {
-                confidence = Math.min(confidence, startConf, endConf, sepConf);
-                terminalCommand = 'ambiguous';
-              } else {
-                target = candidate;
-              }
+              target = candidate;
             }
+          } else if (spoken.startChoice === 'none' || spoken.endChoice === 'none' || spoken.sepChoice === 'none' ||
+              spoken.startConf < jevChoiceConfidenceThreshold ||
+              spoken.endConf < jevChoiceConfidenceThreshold ||
+              spoken.sepConf < jevChoiceConfidenceThreshold) {
+            confidence = Math.min(confidence, spoken.startConf, spoken.endConf, spoken.sepConf);
+            terminalCommand = 'ambiguous';
           } else {
-            target = candidate;
+            const startIndex = Number(spoken.startChoice.slice(4));
+            const endIndex = Number(spoken.endChoice.slice(4));
+            const separatorValue = spokenSeparatorById.get(spoken.sepChoice);
+            const spokenResolved = separatorValue
+              ? resolveSpokenWebDestination(spokenPlan, { startIndex, endIndex, separator: separatorValue })
+              : null;
+            if (!spokenResolved) {
+              confidence = Math.min(confidence, spoken.startConf, spoken.endConf, spoken.sepConf);
+              terminalCommand = 'unsupported';
+            } else if (spokenResolved.url !== candidate.arguments.url) {
+              confidence = Math.min(confidence, spoken.startConf, spoken.endConf, spoken.sepConf);
+              terminalCommand = 'ambiguous';
+            } else {
+              target = candidate;
+            }
           }
         } else {
           target = candidate;

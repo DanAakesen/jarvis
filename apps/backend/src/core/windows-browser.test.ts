@@ -2153,6 +2153,69 @@ describe('opening one web destination through the Windows Decision fast path, in
       { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
       { id: 'url_2', name: 'example.org', url: 'https://example.org/' },
     ]);
+    // Explicit `https?://` script boundaries (both trailing and leading CJK) extract cleanly without retargeting
+    // legitimate Unicode hosts (IDN labels/TLDs) or dropping Unicode `/path`, `?query`, or `#fragment`.
+    expect(extractExplicitWebUrls('https://example.orgを開いて')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    expect(extractExplicitWebUrls('https://dr.dkを開いて')).toEqual([
+      { id: 'url', name: 'dr.dk', url: 'https://dr.dk/' },
+    ]);
+    expect(extractExplicitWebUrls('開いてhttps://example.org')).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
+    expect(extractExplicitWebUrls('www.drドットdkを開いて')).toEqual([]);
+    const wwwCjkSpokenPlan = buildSpokenDomainTokenPlan('www.drドットdkを開いて')!;
+    expect(wwwCjkSpokenPlan).not.toBeNull();
+    expect(wwwCjkSpokenPlan.tokens).toEqual(['www.dr', 'ドット', 'dk', 'を開いて']);
+    expect(resolveSpokenWebDestination(wwwCjkSpokenPlan, { startIndex: 0, endIndex: 2, separator: 'ドット' })).toEqual({
+      id: 'spoken',
+      name: 'dr.dk',
+      url: 'https://www.dr.dk/',
+    });
+    expect(extractExplicitWebUrls('https://日本語.jpを開いて')).toEqual([
+      { id: 'url', name: 'xn--wgv71a119e.jp', url: 'https://xn--wgv71a119e.jp/' },
+    ]);
+    expect(extractExplicitWebUrls('https://日本語.jp/パス?q=検索#見出し')).toEqual([
+      {
+        id: 'url',
+        name: 'xn--wgv71a119e.jp',
+        url: 'https://xn--wgv71a119e.jp/%E3%83%91%E3%82%B9?q=%E6%A4%9C%E7%B4%A2#%E8%A6%8B%E5%87%BA%E3%81%97',
+      },
+    ]);
+    expect(extractExplicitWebUrls('https://example.org/パス?q=テスト#見出し')).toEqual([
+      {
+        id: 'url',
+        name: 'example.org',
+        url: 'https://example.org/%E3%83%91%E3%82%B9?q=%E3%83%86%E3%82%B9%E3%83%88#%E8%A6%8B%E5%87%BA%E3%81%97',
+      },
+    ]);
+    expect(extractExplicitWebUrls('https://bücher.example.org/über?k=ø#æ')).toEqual([
+      {
+        id: 'url',
+        name: 'xn--bcher-kva.example.org',
+        url: 'https://xn--bcher-kva.example.org/%C3%BCber?k=%C3%B8#%C3%A6',
+      },
+    ]);
+    expect(extractExplicitWebUrls('https://example.みんな')).toEqual([
+      { id: 'url', name: 'example.xn--q9jyb4c', url: 'https://example.xn--q9jyb4c/' },
+    ]);
+    // Malformed explicit URLs are still claimed and rejected so bare-domain scanning never leaks fragments.
+    expect(extractExplicitWebUrls(
+      'https://user:pass@example.org https://example.org.. https://example.org.123 https://example.org:abc',
+    )).toEqual([]);
+    // Missing-plan deterministic protection: bare domains adjacent to `dot..` / `dot.` or inside > 32 token
+    // utterances are never extracted as unguarded clipped literals, while explicit `https://` URLs stay usable.
+    expect(extractExplicitWebUrls('news dot.. bbc.co.uk')).toEqual([]);
+    expect(extractExplicitWebUrls('news dot. bbc.co.uk')).toEqual([]);
+    expect(extractExplicitWebUrls('open news dot.. bbc.co.uk')).toEqual([]);
+    expect(extractExplicitWebUrls('open news dot. bbc.co.uk')).toEqual([]);
+    const filler33 = Array.from({ length: 33 }, (_, i) => `word${i}`).join(' ');
+    expect(extractExplicitWebUrls(`${filler33} news dot bbc.co.uk`)).toEqual([]);
+    expect(extractExplicitWebUrls(`${filler33} one.two.three dot example dot com`)).toEqual([]);
+    expect(extractExplicitWebUrls(`${filler33} open https://example.org`)).toEqual([
+      { id: 'url', name: 'example.org', url: 'https://example.org/' },
+    ]);
     // Rejects RFC 2606 reserved `.example` and incomplete scheme-less 2-label `www.<label>` fragments in mixed addresses.
     expect(extractExplicitWebUrls('öffne docs.example punkt org')).toEqual([]);
     expect(extractExplicitWebUrls('open www.dr dot dk and open www.bbc dot co dot uk')).toEqual([]);
@@ -2236,6 +2299,46 @@ describe('opening one web destination through the Windows Decision fast path, in
     });
     // Over-bound token count (> 32 tokens) is rejected outright rather than silently truncated.
     expect(buildSpokenDomainTokenPlan(Array.from({ length: 35 }, (_, i) => `t${i}`).join(' '))).toBeNull();
+    // Preserves true sentence/clause punctuation (`?`, `:`) on spoken domains while rejecting attached and split
+    // unsupported URL continuations (query, port, fragment, path) without clipping.
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Can you open example dot com?')!,
+      { startIndex: 3, endIndex: 5, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'example.com', url: 'https://example.com/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Kan du åbne dr dot dk?')!,
+      { startIndex: 3, endIndex: 5, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'dr.dk', url: 'https://dr.dk/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open news dot bbc.co.uk?')!,
+      { startIndex: 1, endIndex: 3, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'news.bbc.co.uk', url: 'https://news.bbc.co.uk/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Open example dot org: now')!,
+      { startIndex: 1, endIndex: 3, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'example.org', url: 'https://example.org/' });
+    expect(resolveSpokenWebDestination(
+      buildSpokenDomainTokenPlan('Can you open example dot com ?')!,
+      { startIndex: 3, endIndex: 5, separator: 'dot' },
+    )).toEqual({ id: 'spoken', name: 'example.com', url: 'https://example.com/' });
+    for (const [text, startIndex, endIndex] of [
+      ['Open example dot com?lang=da', 1, 3],
+      ['Open example dot com:8080', 1, 3],
+      ['Open example dot com#sec', 1, 3],
+      ['Open example dot com/docs', 1, 3],
+      ['Open example dot org: 8080', 1, 3],
+      ['Open example? dot com', 1, 3],
+      ['Open example: dot com', 1, 3],
+      ['open example dot com # sec', 1, 3],
+      ['open example dot com : 8080', 1, 3],
+      ['open example dot com ? lang=da', 1, 3],
+      ['open example dot com / docs', 1, 3],
+    ] as const) {
+      expect(resolveSpokenWebDestination(
+        buildSpokenDomainTokenPlan(text)!,
+        { startIndex, endIndex, separator: 'dot' },
+      ), text).toBeNull();
+    }
 
     // Hard negatives: external browsers, installed PC apps, questions, describe-only requests, ordinary conversation,
     // and mixed command + separately requested analysis (wholeRequest: false) stay on PI with 0 fast-path dispatches.
@@ -2333,12 +2436,22 @@ describe('opening one web destination through the Windows Decision fast path, in
     const classifier = (wholeRequest: unknown, targetChoice = 'open_web_youtube') => createJevReflexClassifier(
       async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev', token: 'tok' }),
       (async (_url: unknown, init?: RequestInit) => {
-        bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        bodies.push(body);
+        const questions = body.questions as Record<string, unknown>;
+        const spokenDefaults = questions.spoken_domain_start
+          ? {
+              spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.99 },
+              spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+              spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+            }
+          : {};
         return new Response(JSON.stringify({ answers: {
           addressed: { type: 'noul', noul: 1 },
           intent: { type: 'choice', choice: 'action', confidence: 1 },
           target: { type: 'choice', choice: targetChoice, confidence: 1 },
           needs_confirmation: { type: 'noul', noul: 0 },
+          ...spokenDefaults,
           ...(wholeRequest === undefined ? {} : { whole_request: wholeRequest }),
         } }), { status: 200, headers: { 'content-type': 'application/json' } });
       }) as typeof fetch,
@@ -3619,6 +3732,8 @@ describe('the real Windows Chat turn for a web destination', () => {
         if (key.startsWith('target_')) {
           const picked = overrides.partitionOverrides?.[key];
           answers[key] = { type: 'choice', choice: picked?.choice ?? 'none', confidence: picked?.confidence ?? 0.97 };
+        } else if (key.startsWith('spoken_domain_')) {
+          answers[key] = { type: 'choice', choice: 'none', confidence: 0.99 };
         }
       }
       return jsonResponse({ ...answers, ...(overrides.extra ?? {}) });
@@ -4553,14 +4668,51 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(voiceOpen).toMatchObject({ reply: 'Opened dr.dk in a new tab.', terminalStatus: 'completed' });
     expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://dr.dk/', url: 'https://dr.dk/', newTab: true });
 
-    const voiceNegReq = makeRequest(false, '/voice/relay');
-    nextAnswers = () => jsonResponse({
+    // Real `startWindowsVoiceFastPath` conflicting literal rejection: Decision picks literal `bbc.co.uk` while
+    // parallel `spoken_domain_*` resolves `news.bbc.co.uk` -> terminal `ambiguous`, 0 dispatches, no PI fallback.
+    const voiceConflictCallsBefore = panelCalls.length;
+    nextAnswers = (body) => jsonResponse({
       addressed: { type: 'noul', noul: 0.99 },
-      intent: { type: 'choice', choice: 'question', confidence: 0.98 },
-      target: { type: 'choice', choice: 'main_agent', confidence: 0.98 },
-      whole_request: { type: 'noul', noul: 0.05 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'open_web_url', confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
       needs_confirmation: { type: 'noul', noul: 0.01 },
+      spoken_domain_start: { type: 'choice', choice: 'tok_1', confidence: 0.98 },
+      spoken_domain_end: { type: 'choice', choice: 'tok_3', confidence: 0.98 },
+      spoken_domain_separator: { type: 'choice', choice: findSep(body, 'dot') ?? 'none', confidence: 0.98 },
     });
+    const voiceConflict = await startWindowsVoiceFastPath(
+      makeRequest(false, '/voice/relay'),
+      classifier,
+      'open news dot bbc.co.uk',
+      '99160b',
+      desktopOrigin,
+      AbortSignal.timeout(5_000),
+    );
+    expect(voiceConflict).toMatchObject({
+      terminalStatus: 'ambiguous',
+      reply: expect.stringContaining('ambiguous'),
+    });
+    expect(panelCalls).toHaveLength(voiceConflictCallsBefore);
+
+    const voiceNegReq = makeRequest(false, '/voice/relay');
+    nextAnswers = (body) => {
+      const questions = body.questions as Record<string, unknown>;
+      return jsonResponse({
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: 'question', confidence: 0.98 },
+        target: { type: 'choice', choice: 'main_agent', confidence: 0.98 },
+        whole_request: { type: 'noul', noul: 0.05 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+        ...(questions.spoken_domain_start
+          ? {
+              spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.99 },
+              spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+              spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+            }
+          : {}),
+      });
+    };
     const voiceNeg = await startWindowsVoiceFastPath(
       voiceNegReq,
       classifier,
@@ -5193,5 +5345,325 @@ describe('the real Windows Chat turn for a web destination', () => {
     );
     expect(invalidChunkRes).toMatchObject({ failure: 'invalid_answer' });
     expect(customCalls).toHaveLength(0);
+  });
+
+  it('validates all spoken_domain_* replies and blocks missing-plan clipped literals across flat and partitioned modes while preserving valid opens', async () => {
+    const ownerId = 'owner-spoken-adversarial';
+    const clientId = 'desktop-spoken-adversarial';
+    const sharedTabId = 'web-22345678-1234-4123-8123-1234567890ef';
+    const sharedGrant = '32345678-1234-4123-8123-1234567890ef';
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://jev.invalid/decide',
+      model: 'jev',
+      token: 'tok',
+    };
+    const jsonResponse = (answers: Record<string, unknown>) =>
+      new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const panelCalls: Array<{ goal: string; url?: string; newTab?: boolean; originGrant?: string | undefined }> = [];
+    const browserTool: RegisteredTool = {
+      name: 'browser_do',
+      moduleId: 'core',
+      description: 'Internal browser',
+      inputSchema: { type: 'object', properties: { goal: { type: 'string' }, url: { type: 'string' }, newTab: { type: 'boolean' } }, required: ['goal'] },
+      reflexSafe: true,
+      execute: async (rawArgs) => {
+        const args = rawArgs as { goal: string; url?: string; newTab?: boolean };
+        panelCalls.push({ ...args, originGrant: windowsTurn.getStore()?.grant });
+        return {
+          status: 'completed',
+          acted: false,
+          navigated: true,
+          browser: 'internal browser',
+          tabId: args.newTab ? 'web-fresh-tab' : sharedTabId,
+          steps: 1,
+          result: `Opened ${args.url ?? 'https://example.org/'}`,
+        };
+      },
+    };
+    const dummyAppTool: RegisteredTool = {
+      name: 'windows_extra_app',
+      moduleId: 'core',
+      description: 'Extra Windows app action',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+      reflexSafe: true,
+      execute: async () => ({ status: 'completed' }),
+    };
+    const fillerTargets: ReflexTarget[] = Array.from({ length: 255 }, (_, i) => ({
+      choice: `pad_app_${i}`,
+      tool: dummyAppTool,
+      arguments: { id: `pad-${i}` },
+      description: `pad app action ${i}`,
+      windowsCommand: true,
+      turnScope: `pad app action ${i}`,
+      turnReply: () => 'Done.',
+    }));
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let nextAnswers: (body: Record<string, unknown>) => Response = () => jsonResponse({});
+    const classifier = createJevReflexClassifier(async () => decisionTarget, (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      sentBodies.push(body);
+      return nextAnswers(body);
+    }) as typeof fetch);
+
+    const makeRequest = (shared = false): FastifyRequest => ({
+      principal: { objectId: ownerId, name: 'Dan' },
+      sharedScreenContext: shared ? { windowsTab: { id: sharedTabId, grant: sharedGrant } } : undefined,
+      routeOptions: { url: '/chat' },
+      compileValidationSchema: () => () => true,
+      log: { info: vi.fn(), warn: vi.fn() },
+      server: {
+        ownerObjectId: ownerId,
+        workspaceCommands: {
+          snapshot: () => undefined,
+          hasSession: () => false,
+          hasDesktopSession: () => false,
+        },
+        jarvisTools: {
+          list: () => [browserTool],
+          get: (name: string) => (name === 'browser_do' ? browserTool : undefined),
+        },
+        jarvisActivityHub: { publish: () => {} },
+        systemHealthDiagnostics: { record: () => {} },
+        toolCallStore: { record: async () => {} },
+      },
+    }) as unknown as FastifyRequest;
+    const desktopOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'desktop' };
+    const sharedOrigin: WindowsTurnOrigin = { clientId, ownerId, surface: 'browser', tabId: sharedTabId, grant: sharedGrant };
+
+    const findSep = (body: Record<string, unknown>, literal: string) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      return Object.entries(questions.spoken_domain_separator?.criteria ?? {})
+        .find(([k, label]) => k !== 'none' && label === `Separator token "${literal}"`)?.[0];
+    };
+    const buildAnswers = (
+      body: Record<string, unknown>,
+      mode: 'flat' | 'partitioned',
+      targetChoice: string,
+      spokenOverride: Record<string, unknown> | 'omit_all' | 'default_none',
+      overrides?: { intent?: 'action' | 'question'; wholeRequest?: number },
+    ) => {
+      const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+      const answers: Record<string, unknown> = {
+        addressed: { type: 'noul', noul: 0.99 },
+        intent: { type: 'choice', choice: overrides?.intent ?? 'action', confidence: 0.98 },
+        whole_request: { type: 'noul', noul: overrides?.wholeRequest ?? 0.98 },
+        needs_confirmation: { type: 'noul', noul: 0.01 },
+      };
+      if (mode === 'flat') {
+        expect(Object.keys(questions).filter((k) => k.startsWith('target_'))).toHaveLength(0);
+        answers.target = { type: 'choice', choice: targetChoice, confidence: 0.97 };
+      } else {
+        const partKeys = Object.keys(questions).filter((k) => k.startsWith('target_'));
+        expect(partKeys.length).toBeGreaterThanOrEqual(2);
+        if (targetChoice === 'main_agent' || targetChoice.startsWith('windows_command_')) {
+          answers.target = { type: 'choice', choice: targetChoice, confidence: 0.97 };
+          for (const key of partKeys) answers[key] = { type: 'choice', choice: 'none', confidence: 0.97 };
+        } else {
+          answers.target = { type: 'choice', choice: 'group_app', confidence: 0.97 };
+          for (const key of partKeys) {
+            const hasChoice = Object.hasOwn(questions[key]?.criteria ?? {}, targetChoice);
+            answers[key] = { type: 'choice', choice: hasChoice ? targetChoice : 'none', confidence: 0.97 };
+          }
+        }
+      }
+      if (spokenOverride === 'default_none') {
+        for (const key of Object.keys(questions)) {
+          if (key.startsWith('spoken_domain_')) {
+            answers[key] = { type: 'choice', choice: 'none', confidence: 0.99 };
+          }
+        }
+      } else if (spokenOverride !== 'omit_all') {
+        for (const [key, val] of Object.entries(spokenOverride)) {
+          if (val !== undefined) answers[key] = val;
+        }
+      }
+      return jsonResponse(answers);
+    };
+
+    const malformedSpokenCases: Array<[string, Record<string, unknown> | 'omit_all']> = [
+      ['missing_all', 'omit_all'],
+      ['missing_separator', {
+        spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['wrong_type_noul', {
+        spoken_domain_start: { type: 'noul', noul: 0.99 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['non_string_choice', {
+        spoken_domain_start: { type: 'choice', choice: 123, confidence: 0.99 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['out_of_membership_choice', {
+        spoken_domain_start: { type: 'choice', choice: 'tok_999', confidence: 0.99 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['invalid_confidence_over_1', {
+        spoken_domain_start: { type: 'choice', choice: 'none', confidence: 1.5 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['invalid_confidence_negative', {
+        spoken_domain_start: { type: 'choice', choice: 'none', confidence: -0.2 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['missing_confidence', {
+        spoken_domain_start: { type: 'choice', choice: 'none' },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['low_confidence_none_start', {
+        spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.45 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+      }],
+      ['low_confidence_none_separator', {
+        spoken_domain_start: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_end: { type: 'choice', choice: 'none', confidence: 0.99 },
+        spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.79 },
+      }],
+    ];
+
+    for (const mode of ['flat', 'partitioned'] as const) {
+      const turnOpts = {
+        source: 'chat' as const,
+        budgetMs: 5_000,
+        ...(mode === 'partitioned' ? { extraWindowsTargets: async () => fillerTargets } : {}),
+      };
+
+      // 1. Malformed or low-confidence `'none'` `spoken_domain_*` answers MUST NEVER execute a literal web target
+      //    and MUST NOT retry via PI (resolve directly to terminal `ambiguous`, 0 dispatches).
+      for (const [label, spokenOverride] of malformedSpokenCases) {
+        const beforeCalls = panelCalls.length;
+        const req = makeRequest(true);
+        nextAnswers = (body) => buildAnswers(body, mode, 'open_web_url', spokenOverride);
+        const res = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(req, classifier, 'open news dot bbc.co.uk', `9930-${mode}-${label}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(res, `${mode}/${label}`).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          terminalStatus: 'ambiguous',
+        });
+        expect(panelCalls, `${mode}/${label}`).toHaveLength(beforeCalls);
+      }
+
+      // Malformed `spoken_domain_*` when `open_web_spoken` is selected also fails closed as terminal `ambiguous` (no PI retry).
+      {
+        const beforeCalls = panelCalls.length;
+        nextAnswers = (body) => buildAnswers(body, mode, spokenWebChoices.current, {
+          spoken_domain_start: { type: 'choice', choice: 'tok_999', confidence: 0.99 },
+          spoken_domain_end: { type: 'choice', choice: 'tok_3', confidence: 0.99 },
+          spoken_domain_separator: { type: 'choice', choice: 'none', confidence: 0.99 },
+        });
+        const res = await windowsTurn.run(desktopOrigin, () =>
+          runReflexTurn(makeRequest(), classifier, 'open example dot org', `9931-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(res, `${mode}/malformed-spoken-choice`).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          terminalStatus: 'ambiguous',
+        });
+        expect(panelCalls).toHaveLength(beforeCalls);
+      }
+
+      // 2. Ordinary non-address conversation still routes cleanly to PI (`null`, `reason: 'not_action'`, no warn).
+      {
+        const beforeCalls = panelCalls.length;
+        const req = makeRequest();
+        nextAnswers = (body) => buildAnswers(body, mode, 'main_agent', 'default_none', { intent: 'question', wholeRequest: 0.03 });
+        const res = await windowsTurn.run(desktopOrigin, () =>
+          runReflexTurn(req, classifier, 'What is the dot product of two vectors?', `9932-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(res).toBeNull();
+        expect(panelCalls).toHaveLength(beforeCalls);
+        expect(req.log.info).toHaveBeenCalledWith(
+          expect.objectContaining({ intent: 'question', executed: false, reason: 'not_action' }),
+          'reflex.decision',
+        );
+        expect(req.log.warn).not.toHaveBeenCalled();
+      }
+
+      // 3. Missing `spokenPlan` (> 32 tokens with bare domains, or `news dot..` / `news dot. bbc.co.uk`):
+      //    deterministically offers ZERO clipped `open_web_url*` targets and executes ZERO dispatches.
+      const filler33 = Array.from({ length: 33 }, (_, i) => `filler${i}`).join(' ');
+      for (const [label, text] of [
+        ['over32-bbc', `${filler33} open news dot bbc.co.uk`],
+        ['over32-one-two-three', `${filler33} open one.two.three dot example dot com`],
+        ['dot-double', 'news dot.. bbc.co.uk'],
+        ['dot-single', 'news dot. bbc.co.uk'],
+      ] as const) {
+        const beforeCalls = panelCalls.length;
+        nextAnswers = (body) => {
+          const questions = body.questions as Record<string, { criteria?: Record<string, string> }>;
+          expect(questions.spoken_domain_start, `${mode}/${label}`).toBeUndefined();
+          const allChoices = Object.values(questions).flatMap((q) => Object.keys(q.criteria ?? {}));
+          expect(allChoices.filter((c) => c.startsWith('open_web_url')), `${mode}/${label}`).toEqual([]);
+          return buildAnswers(body, mode, windowsTerminalChoices.unsupported, 'default_none');
+        };
+        const res = await windowsTurn.run(desktopOrigin, () =>
+          runReflexTurn(makeRequest(), classifier, text, `9933-${mode}-${label}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(res, `${mode}/${label}`).toMatchObject({
+          tool: 'windows_command',
+          outcome: 'refused',
+          terminalStatus: 'unsupported',
+        });
+        expect(panelCalls, `${mode}/${label}`).toHaveLength(beforeCalls);
+      }
+
+      // 4. Positive opens stay usable with 1 exact action, retaining current-tab sharing vs fresh-tab (`newTab: true`) semantics:
+      //    (a) > 32 tokens with explicit `https://example.org` (current shared tab),
+      //    (b) `Can you open example dot com?` (new unshared tab),
+      //    (c) `https://example.orgを開いて` (current shared tab),
+      //    (d) `www.drドットdkを開いて` (new unshared tab).
+      {
+        const beforeCalls = panelCalls.length;
+        const fetchesBefore = sentBodies.length;
+        nextAnswers = (body) => buildAnswers(body, mode, 'open_web_url', 'default_none');
+        const longExplicitRes = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(makeRequest(true), classifier, `${filler33} open https://example.org`, `9934a-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(sentBodies.length).toBe(fetchesBefore + 1);
+        expect(longExplicitRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened example.org.' });
+        expect(panelCalls.length).toBe(beforeCalls + 1);
+        expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://example.org/', url: 'https://example.org/', originGrant: sharedGrant });
+      }
+      {
+        const beforeCalls = panelCalls.length;
+        nextAnswers = (body) => buildAnswers(body, mode, spokenWebChoices.newTab, {
+          spoken_domain_start: { type: 'choice', choice: 'tok_3', confidence: 0.98 },
+          spoken_domain_end: { type: 'choice', choice: 'tok_5', confidence: 0.98 },
+          spoken_domain_separator: { type: 'choice', choice: findSep(body, 'dot') ?? 'none', confidence: 0.98 },
+        });
+        const punctRes = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(makeRequest(true), classifier, 'Can you open example dot com?', `9934b-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(punctRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened example.com in a new tab.' });
+        expect(panelCalls.length).toBe(beforeCalls + 1);
+        expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://example.com/', url: 'https://example.com/', newTab: true, originGrant: sharedGrant });
+      }
+      {
+        const beforeCalls = panelCalls.length;
+        nextAnswers = (body) => buildAnswers(body, mode, 'open_web_url', 'default_none');
+        const cjkExplicitRes = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(makeRequest(true), classifier, 'https://example.orgを開いて', `9934c-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(cjkExplicitRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened example.org.' });
+        expect(panelCalls.length).toBe(beforeCalls + 1);
+        expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://example.org/', url: 'https://example.org/', originGrant: sharedGrant });
+      }
+      {
+        const beforeCalls = panelCalls.length;
+        nextAnswers = (body) => buildAnswers(body, mode, spokenWebChoices.newTab, {
+          spoken_domain_start: { type: 'choice', choice: 'tok_0', confidence: 0.98 },
+          spoken_domain_end: { type: 'choice', choice: 'tok_2', confidence: 0.98 },
+          spoken_domain_separator: { type: 'choice', choice: findSep(body, 'ドット') ?? 'none', confidence: 0.98 },
+        });
+        const wwwCjkRes = await windowsTurn.run(sharedOrigin, () =>
+          runReflexTurn(makeRequest(true), classifier, 'www.drドットdkを開いて', `9934d-${mode}`, AbortSignal.timeout(5_000), turnOpts));
+        expect(wwwCjkRes).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed', reply: 'Opened dr.dk in a new tab.' });
+        expect(panelCalls.length).toBe(beforeCalls + 1);
+        expect(panelCalls.at(-1)).toEqual({ goal: 'Open https://www.dr.dk/', url: 'https://www.dr.dk/', newTab: true, originGrant: sharedGrant });
+      }
+    }
   });
 });

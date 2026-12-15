@@ -54,9 +54,15 @@ export const maxSpokenDomainTokens = 32;
 export const maxSpelledLabelLength = 12;
 export const maxSpokenDomainLabels = 4;
 
-/** Pure structural URL token scanner (explicit scheme or leading `www.`): zero language or verb matching. */
+/**
+ * Pure structural URL token scanner (explicit scheme or leading `www.`): zero language or verb matching.
+ * Supports clear leading/trailing non-space-delimited script boundaries (e.g. `開いてhttps://example.org`,
+ * `https://example.orgを開いて`, `https://dr.dkを開いて`) while preserving legitimate Unicode hosts (including
+ * IDN labels/TLDs) and Unicode `/path`, `?query`, and `#fragment` components, and still claiming malformed
+ * explicit URL spans (`user:pass@host`, `host..`, `host.123`) so bare-domain extraction cannot leak fragments.
+ */
 const explicitUrlTokenPattern =
-  /(?:^|[\s([{"'“‘«<「『【（《〈\u3000])((?:https?:\/\/[^\s<>"'”’»`」』】）》〉。、！？\u3000]+|www\.[^\s<>"'”’»`」』】）》〉。、！？\u3000\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}/?#]+(?:\/[^\s<>"'”’»`」』】）》〉。、！？\u3000]*|\?[^\s<>"'”’»`」』】）》〉。、！？\u3000]+|#[^\s<>"'”’»`」』】）》〉。、！？\u3000]+)?))/giu;
+  /(?:^|[\s([{"'“‘«<「『【（《〈\u3000]|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}])((?:https?:\/\/(?:[^\s<>"'”’»`」』】）》〉。、！？\u3000/?#:@]+\.)+(?:[a-z]{2,24}|xn--[a-z0-9]{2,59})(?::\d{1,5})?(?:(?:\/[^\s<>"'”’»`」』】）》〉。、！？\u3000]*|\?[^\s<>"'”’»`」』】）》〉。、！？\u3000]+|#[^\s<>"'”’»`」』】）》〉。、！？\u3000]+)|(?=$|[\s,;!?)\]}"'”’»>」』】）》〉。、！？：；\u3000]|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]|[.:](?=$|[\s)\]}"'”’»>」』】）》〉。、！？：；\u3000])))|https?:\/\/[^\s<>"'”’»`」』】）》〉。、！？\u3000]+|www\.[^\s<>"'”’»`」』】）》〉。、！？\u3000\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}/?#]+(?:\/[^\s<>"'”’»`」』】）》〉。、！？\u3000]*|\?[^\s<>"'”’»`」』】）》〉。、！？\u3000]+|#[^\s<>"'”’»`」』】）》〉。、！？\u3000]+)?))/giu;
 /**
  * Pure structural bare domain token scanner (`label.tld` + optional `:port` + optional `/path`, `?query`, or
  * `#fragment`). Stops cleanly at non-space-delimited script boundaries and CJK punctuation (e.g. `dr.dkを開いて`,
@@ -183,9 +189,11 @@ function tokenizeSpokenDomainText(text: string): readonly string[] {
   const tokens: string[] = [];
   for (const chunk of text.trim().split(/\s+/u)) {
     if (!chunk) continue;
-    // Keep explicit URLs and space-delimited scripts (including accented Latin/Cyrillic/etc.) intact while
-    // separating non-space-delimited scripts (CJK/Kana/Hangul/Thai) from adjacent DNS runs.
-    if (/^(?:https?:\/\/|www\.)/iu.test(chunk) || !nonSpaceDelimitedScriptPattern.test(chunk)) {
+    // Keep explicit scheme URLs, `www.` URLs carrying a path/query/fragment, and space-delimited scripts
+    // intact while separating non-space-delimited scripts (CJK/Kana/Hangul/Thai) from adjacent DNS runs
+    // (including mixed `www.` hosts like `www.drドットdkを開いて`).
+    if (/^https?:\/\//iu.test(chunk) || (/^www\./iu.test(chunk) && /[/?#]/u.test(chunk)) ||
+        !nonSpaceDelimitedScriptPattern.test(chunk)) {
       tokens.push(chunk);
       continue;
     }
@@ -248,11 +256,20 @@ export function resolveSpokenWebDestination(
     }
   }
   if (endIndex + 1 < plan.tokens.length) {
-    const nextRaw = plan.tokens[endIndex + 1]!.replace(leadingWrapperPattern, '');
-    const nextStripped = stripTokenWrapper(plan.tokens[endIndex + 1]!, false);
-    const nextSep = normalizeSeparatorToken(plan.tokens[endIndex + 1]!);
+    const nextToken = plan.tokens[endIndex + 1]!;
+    const nextRaw = nextToken.replace(leadingWrapperPattern, '');
+    const nextStripped = stripTokenWrapper(nextToken, false);
+    const nextSep = normalizeSeparatorToken(nextToken);
+    const hasTokenAfterNext = endIndex + 2 < plan.tokens.length;
+    // Reject attached or split URL continuations (`/docs`, `/ docs`, `#sec`, `# sec`, `:8080`, `: 8080`,
+    // `?lang=da`, `? lang=da`) while keeping standalone final question punctuation (`open example dot com ?`).
+    const splitContinuation =
+      nextRaw.startsWith('/') ||
+      nextRaw.startsWith('#') ||
+      (nextRaw.startsWith(':') && (nextRaw.length > 1 || hasTokenAfterNext)) ||
+      (nextRaw.startsWith('?') && (nextRaw.length > 1 || hasTokenAfterNext));
     if (nextSep === normalizedSep || nextSep === '.' || nextStripped === '.' || nextStripped.includes('..') ||
-        nextRaw.startsWith('.') || nextRaw.startsWith('/') || /^[?#:][^\s]/u.test(nextRaw)) {
+        nextRaw.startsWith('.') || splitContinuation) {
       return null;
     }
   }
@@ -320,9 +337,24 @@ export function resolveSpokenWebDestination(
 
     if (segment.length === 1) {
       const raw = segment[0]!;
-      if (raw.includes('@') || raw.includes('/') || raw.includes(':') || raw.includes('?') ||
-          raw.includes('#') || raw.includes('..')) {
+      if (raw.includes('@') || raw.includes('/') || raw.includes('#') || raw.includes('..')) {
         return null;
+      }
+      // Interior segments cannot carry trailing sentence punctuation (`?`, `:`); only the final segment
+      // may end with ordinary sentence/clause punctuation (`com?`, `org: now`) while attached query/port
+      // continuations (`com?lang=da`, `com:8080`) and split `org: 8080` / `com? lang=da` remain rejected.
+      if (!isLastSegment && (raw.includes('?') || raw.includes(':'))) {
+        return null;
+      }
+      if (isLastSegment && endIndex + 1 < plan.tokens.length) {
+        const nextRaw = plan.tokens[endIndex + 1]!.replace(leadingWrapperPattern, '');
+        const withoutQuotes = raw.replace(/[)\]}"'”’»>」』】）》〉]+$/u, '');
+        if (withoutQuotes.endsWith(':') && /^\d{1,5}(?:[/?#,.;!?)}\]"'”’»>」』】）》〉。、！？：；]|$)/u.test(nextRaw)) {
+          return null;
+        }
+        if (withoutQuotes.endsWith('?') && nextRaw.includes('=')) {
+          return null;
+        }
       }
       const single = singleSpelledChar(raw);
       if (single && (!single.hadTrailingDot || (isLastSegment && atSentenceEnd)) &&
@@ -330,7 +362,10 @@ export function resolveSpokenWebDestination(
         return null;
       }
       const cleaned = stripTokenWrapper(raw, isLastSegment && atSentenceEnd);
-      if (!cleaned || cleaned.startsWith('.') || cleaned.endsWith('.')) return null;
+      if (!cleaned || cleaned.includes('?') || cleaned.includes(':') ||
+          cleaned.startsWith('.') || cleaned.endsWith('.')) {
+        return null;
+      }
       const literalParts = cleaned.split('.');
       for (const part of literalParts) {
         if (!part || !validUnicodeDnsLabelPattern.test(part)) return null;
@@ -425,14 +460,27 @@ export function extractExplicitWebUrls(text: string | undefined): readonly WebDe
       pushHref(parseValidatedWebUrl(raw, true));
     }
   }
-  for (const match of text.matchAll(bareDomainTokenPattern)) {
-    if (results.length >= maxExplicitUrls) break;
-    const raw = match[1]!;
-    const start = match.index + match[0].length - raw.length;
-    const end = start + raw.length;
-    if (overlapsClaimed(start, end)) continue;
-    claimedSpans.push([start, end]);
-    pushHref(parseValidatedWebUrl(raw, false));
+  // When the utterance exceeds `maxSpokenDomainTokens`, Decision has no `spokenPlan` to cross-check a bare
+  // domain against surrounding spoken labels (`news dot bbc.co.uk`, `one.two.three dot example dot com`).
+  // Keep unambiguous explicit `http(s)://` / `www.` URLs usable while deterministically suppressing unguarded
+  // bare-domain extraction in over-limit utterances and next to malformed dot tokens (`dot.`, `dot..`, `.`).
+  if (tokenizeSpokenDomainText(text).length <= maxSpokenDomainTokens) {
+    for (const match of text.matchAll(bareDomainTokenPattern)) {
+      if (results.length >= maxExplicitUrls) break;
+      const raw = match[1]!;
+      const start = match.index + match[0].length - raw.length;
+      const end = start + raw.length;
+      if (overlapsClaimed(start, end)) continue;
+      claimedSpans.push([start, end]);
+      const prevChunk = text.slice(0, start).trimEnd().split(/\s+/u).at(-1) ?? '';
+      const nextChunk = text.slice(end).trimStart().split(/\s+/u)[0] ?? '';
+      const prevCore = prevChunk.replace(/[)\]}"'”’»>」』】）》〉]+$/u, '');
+      const nextCore = nextChunk.replace(leadingWrapperPattern, '');
+      if (prevCore.endsWith('.') || prevCore.includes('..') || nextCore.startsWith('.') || nextCore.includes('..')) {
+        continue;
+      }
+      pushHref(parseValidatedWebUrl(raw, false));
+    }
   }
   return results;
 }
