@@ -1571,38 +1571,32 @@ interface NormalizedTask {
   readonly scope: 'work' | 'personal' | null;
   readonly done: boolean;
   readonly dueDate: string | null;
-  readonly dueAt: string | null;
 }
 
-function isTaskOverdue(task: NormalizedTask, todayKey: string, timeZone: string): boolean {
-  if (task.done) return false;
-  if (task.dueAt !== null) {
-    const dueMs = Date.parse(task.dueAt);
-    if (Number.isFinite(dueMs)) return localDateKey(new Date(dueMs), timeZone) < todayKey;
-  }
-  if (task.dueDate !== null && isValidDateKey(task.dueDate)) {
-    return task.dueDate < todayKey;
-  }
-  return false;
+/**
+ * Matches Windows `useLibrary.ts` (`due: t.dueDate || ""`) and `task-list.mjs` (`groupOf`/`matchesDay`):
+ * classify and preview solely by the saved YYYY-MM-DD `dueDate`, never overriding across time zones
+ * with `dueAt` or inventing a date match when `dueDate` is absent or invalid.
+ */
+function taskDueDateKey(task: NormalizedTask): string | null {
+  if (task.done) return null;
+  return task.dueDate !== null && isValidDateKey(task.dueDate) ? task.dueDate : null;
 }
 
-function isTaskDueOnDate(task: NormalizedTask, targetDateKey: string, timeZone: string): boolean {
-  if (task.done) return false;
-  if (task.dueAt !== null) {
-    const dueMs = Date.parse(task.dueAt);
-    if (Number.isFinite(dueMs)) return localDateKey(new Date(dueMs), timeZone) === targetDateKey;
-  }
-  if (task.dueDate !== null && isValidDateKey(task.dueDate)) {
-    return task.dueDate === targetDateKey;
-  }
-  return false;
+function isTaskOverdue(task: NormalizedTask, todayKey: string): boolean {
+  const dueKey = taskDueDateKey(task);
+  return dueKey !== null && dueKey < todayKey;
+}
+
+function isTaskDueOnDate(task: NormalizedTask, targetDateKey: string): boolean {
+  const dueKey = taskDueDateKey(task);
+  return dueKey !== null && dueKey === targetDateKey;
 }
 
 async function resolveTasks(
   request: FastifyRequest,
   parsed: Extract<ValidatedRequest, { topic: 'tasks' }>,
   todayKey: string,
-  timeZone: string,
   signal: AbortSignal,
 ): Promise<WindowsShowDataResolution> {
   const hasOwnerRoute = Boolean(
@@ -1652,7 +1646,6 @@ async function resolveTasks(
         scope,
         done: item.done === true,
         dueDate: typeof item.dueDate === 'string' ? item.dueDate : null,
-        dueAt: typeof item.dueAt === 'string' ? item.dueAt : null,
       };
     })
     .filter((item) => !item.done && item.text.length > 0);
@@ -1666,9 +1659,9 @@ async function resolveTasks(
       ? shiftDateKey(todayKey, 1)
       : null;
   const matched = parsed.filter === 'overdue'
-    ? scoped.filter((task) => isTaskOverdue(task, todayKey, timeZone))
+    ? scoped.filter((task) => isTaskOverdue(task, todayKey))
     : targetDueKey !== null
-      ? scoped.filter((task) => isTaskDueOnDate(task, targetDueKey, timeZone))
+      ? scoped.filter((task) => isTaskDueOnDate(task, targetDueKey))
       : scoped;
 
   const descriptorParts: string[] = [];
@@ -1684,9 +1677,10 @@ async function resolveTasks(
   if (matched.length === 0) {
     return { command, answer: `No ${descriptor} Vault tasks${periodSuffix} found.` };
   }
-  const preview = matched.slice(0, 5).map((task) =>
-    task.dueDate ? `${task.text} (due ${task.dueDate})` : task.text,
-  );
+  const preview = matched.slice(0, 5).map((task) => {
+    const dueKey = taskDueDateKey(task);
+    return dueKey ? `${task.text} (due ${dueKey})` : task.text;
+  });
   const moreNote = matched.length > 5 ? ` and ${matched.length - 5} more` : '';
   return {
     command,
@@ -1938,26 +1932,31 @@ function extractUtcEndDatePart(
   return extractUtcDatePart(iso);
 }
 
+function parseNonNegativeWholeBigInt(value: unknown): bigint | null {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    return BigInt(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^\d+$/u.test(trimmed)) return null;
+    return BigInt(trimmed);
+  }
+  return null;
+}
+
 function summarizeUnpricedToolCalls(raw: unknown): string | null {
   if (!Array.isArray(raw) || raw.length === 0) return null;
-  let totalCalls = 0;
-  let parsedAny = false;
+  let totalCalls = 0n;
   for (const item of raw) {
-    if (!isPlainRecord(item)) continue;
-    const parsedCount = typeof item.count === 'number'
-      ? item.count
-      : typeof item.count === 'string' && /^\d+$/u.test(item.count.trim())
-        ? Number.parseInt(item.count.trim(), 10)
-        : NaN;
-    if (Number.isFinite(parsedCount) && parsedCount > 0) {
-      totalCalls += parsedCount;
-      parsedAny = true;
+    const count = isPlainRecord(item) ? parseNonNegativeWholeBigInt(item.count) : null;
+    if (count === null) {
+      return `${raw.length} unpriced tool group${raw.length === 1 ? '' : 's'} (cost unverified)`;
     }
+    totalCalls += count;
   }
-  if (parsedAny && totalCalls > 0) {
-    return `${totalCalls} unpriced tool call${totalCalls === 1 ? '' : 's'} (cost unverified)`;
-  }
-  return `${raw.length} unpriced tool group${raw.length === 1 ? '' : 's'} (cost unverified)`;
+  if (totalCalls === 0n) return null;
+  return `${totalCalls.toString()} unpriced tool call${totalCalls === 1n ? '' : 's'} (cost unverified)`;
 }
 
 async function resolveUsage(
@@ -2356,7 +2355,7 @@ export async function resolveWindowsShowData(
     case 'training':
       return resolveTraining(request, parsed, todayKey, timeZone, signal);
     case 'tasks':
-      return resolveTasks(request, parsed, todayKey, timeZone, signal);
+      return resolveTasks(request, parsed, todayKey, signal);
     case 'calendar':
       return resolveCalendar(request, parsed, todayKey, timeZone, signal);
     case 'usage':
