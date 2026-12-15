@@ -725,9 +725,11 @@ function registerVoiceRoute(
     };
 
     /**
-     * Revalidates a group's Windows origin at dispatch against the latest authorized same-owner/same-client session
-     * state. Drops any revoked grant unconditionally, adopts a mid-utterance share/unshare on the same tab (or from a
-     * non-tab desktop/widget origin), and never silently retargets a tab-bound utterance to a different tab.
+     * Revalidates a turn's pinned starting Windows origin at dispatch against the latest authorized same-owner/
+     * same-client session state. Pins the utterance's starting surface and tab for the entire turn (both fast path
+     * and PI) per the next-utterance rule in docs/ios/integration-contract.md: a mid-utterance context update never
+     * converts desktop/widget into a browser turn, never retargets another tab, and never escalates or substitutes a
+     * grant, while any dropped, replaced, or revoked grant is stripped immediately before dispatch.
      */
     const resolveDispatchWindowsOrigin = (bound: WindowsTurnOrigin | undefined): WindowsTurnOrigin | undefined => {
       if (!bound) return undefined;
@@ -737,21 +739,16 @@ function registerVoiceRoute(
         surface: origin.surface,
         ...(origin.tabId ? { tabId: origin.tabId } : {}),
       });
+      if (!bound.grant) return stripGrant(bound);
       const live = windowsOrigin;
-      if (!live || live.ownerId !== bound.ownerId || live.clientId !== bound.clientId) {
-        return stripGrant(bound);
-      }
-      const liveGrantValid = live.grant !== undefined && !app.workspaceCommands.windowsBrowser.isRevoked(live.grant);
-      if (bound.tabId) {
-        if (live.tabId === bound.tabId) {
-          return liveGrantValid ? live : stripGrant(live);
-        }
-        const boundGrantValid = bound.grant !== undefined &&
-          live.grant === bound.grant &&
-          !app.workspaceCommands.windowsBrowser.isRevoked(bound.grant);
-        return boundGrantValid ? bound : stripGrant(bound);
-      }
-      return liveGrantValid ? live : stripGrant(live);
+      const stillAuthorized = live !== undefined &&
+        live.ownerId === bound.ownerId &&
+        live.clientId === bound.clientId &&
+        live.surface === bound.surface &&
+        live.tabId === bound.tabId &&
+        live.grant === bound.grant &&
+        !app.workspaceCommands.windowsBrowser.isRevoked(bound.grant);
+      return stillAuthorized ? bound : stripGrant(bound);
     };
 
     const persistDelegatedTurn = async (group: InputGroup, delegationId: string, signal: AbortSignal) => {
@@ -1375,12 +1372,12 @@ function registerVoiceRoute(
 
     /**
      * A later Windows context for this call (#2553): what Dan now shares or looks at, sent on share, unshare and surface or
-     * tab change once the first audio bound the call to a Windows app. At dispatch, an in-flight utterance revalidates
-     * its origin against this latest authorized same-owner/same-client state so revoked grants are never used and a
-     * mid-utterance share or unshare on the same tab (or from desktop/widget) takes effect without silently retargeting a
-     * tab-bound utterance to another tab. A grant it drops, replaces or that comes with a refused update is revoked at
-     * once, also for reads and actions already waiting under it. A duplicate, reordered or early update changes nothing,
-     * and none of it ever reaches the audio provider, a model or a log.
+     * tab change once the first audio bound the call to a Windows app. An applied update binds the next utterance only;
+     * an utterance already heard keeps its pinned starting surface and tab for the entire turn (both fast path and PI),
+     * revalidating its starting grant at dispatch so any dropped, replaced, or revoked grant is stripped immediately
+     * without escalating, substituting, or retargeting. A grant it drops, replaces or that comes with a refused update is
+     * revoked at once, also for reads and actions already waiting under it. A duplicate, reordered or early update
+     * changes nothing, and none of it ever reaches the audio provider, a model or a log.
      */
     function receiveWindowsContext(event: Record<string, unknown>): void {
       const revision = event.revision;

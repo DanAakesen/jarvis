@@ -31,8 +31,10 @@ const defaultRequestTimeoutMs = 1_200;
 const maxResponseBytes = 256 * 1024;
 /** Upper bound on Decision request body size (matches browser-agent.ts and pc-act.ts). */
 export const maxDecisionRequestBytes = 512 * 1024;
-/** Upper bound on Decision `target` choice count per request (accommodates 40 visible + 32 windows + 10 recent + web + nav). */
-export const maxDecisionChoices = 450;
+/** Provider schema hard maximum options per Decision `choice` question. */
+export const maxDecisionChoices = 255;
+/** Upper bound on parallel target partition questions in a single Decision request. */
+export const maxDecisionTargetPartitions = 12;
 
 export interface JevReflexClassifierOptions {
   readonly requestTimeoutMs?: number;
@@ -334,6 +336,73 @@ async function readBounded(response: Response): Promise<unknown> {
   return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
 }
 
+type DecisionTargetDomain = 'windows' | 'controls' | 'app' | 'tools';
+
+interface DecisionTargetEntry {
+  readonly choice: string;
+  readonly description: string;
+  readonly domain: DecisionTargetDomain;
+}
+
+interface DecisionTargetPartition {
+  readonly questionKey: string;
+  readonly domain: DecisionTargetDomain;
+  readonly criteria: Record<string, string>;
+  readonly instructions: string;
+}
+
+const decisionDomainOrder: readonly DecisionTargetDomain[] = ['windows', 'controls', 'app', 'tools'];
+
+const decisionDomainGroupChoice: Record<DecisionTargetDomain, string> = {
+  windows: 'group_windows',
+  controls: 'group_controls',
+  app: 'group_app',
+  tools: 'group_tools',
+};
+
+const decisionDomainGroupDescription: Record<DecisionTargetDomain, string> = {
+  windows: 'Dan wants to control an open Jarvis workspace window (show, focus, minimise, restore, close, or resize one of the workspace windows).',
+  controls: 'Dan wants to open, select, or resume a visible or recently viewed item/control on the active Jarvis screen (including ordinals like "the second one" or relative references like "the note below that").',
+  app: 'Dan wants to navigate Jarvis (pages, settings, layout, context panel), open a website or explicit/spoken web address in the Jarvis internal browser, act on a shared internal browser tab, or run another Jarvis Windows app command.',
+  tools: 'Dan wants a safe PC or task utility action (such as PC media controls, launching a listed PC app, pausing a task, or another safe tool).',
+};
+
+const workspaceWindowOperations = new Set(['show', 'focus', 'minimise', 'restore', 'close', 'resize']);
+
+function classifyDecisionTargetDomain(target: ReflexTarget): DecisionTargetDomain {
+  if (target.tool.name === 'workspace_command') {
+    const operation = typeof target.arguments.operation === 'string' ? target.arguments.operation : undefined;
+    if (operation === 'control') return 'controls';
+    if (operation && workspaceWindowOperations.has(operation)) return 'windows';
+    return 'app';
+  }
+  if (target.tool.name === 'browser_do' || target.windowsCommand === true) return 'app';
+  return 'tools';
+}
+
+function decisionPartitionInstructions(domain: DecisionTargetDomain, hasWindowsCommands: boolean): string {
+  const scope = domain === 'windows'
+    ? 'open Jarvis workspace window commands (show, focus, minimise, restore, close, resize)'
+    : domain === 'controls'
+      ? 'active-screen visible and recently viewed item/control commands (open, select, resume; count ordinals such as "the second one" and relative references such as "the note below that" after a "(selected)" item strictly in listed display order for the requested action)'
+      : domain === 'app'
+        ? 'Jarvis app navigation, settings, layout, context panel, internal browser destinations/shared tab actions, and extra Jarvis Windows app commands (an explicit request for the Chat page means the full Chat page control, never side/split Chat or the context panel unless explicitly asked; Search uses its listed Search rail select control)'
+        : 'safe PC and task utility tool actions';
+  return hasWindowsCommands
+    ? `Looking only at state.text, state.windows_surface, and state.windows_tab_shared, evaluate only ${scope}. ` +
+      'Choose one exact listed target if it completely matches Dan\'s request; never substitute a different target. ' +
+      'If Dan\'s request is in this category but cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination). ' +
+      'Choose none if Dan\'s request is ordinary conversation, external work, or belongs to a different category.'
+    : `Looking only at state.text, evaluate only ${scope}. Choose one exact listed target if it completely matches Dan's request; otherwise choose none.`;
+}
+
+function terminalReasonFromChoice(choice: string): WindowsCommandNoExecReason | undefined {
+  return choice === windowsTerminalChoices.missing ? 'missing'
+    : choice === windowsTerminalChoices.ambiguous ? 'ambiguous'
+      : choice === windowsTerminalChoices.unsupported ? 'unsupported'
+        : undefined;
+}
+
 export function createJevReflexClassifier(
   resolveTarget: DecisionTargetResolver,
   fetcher: typeof fetch = fetch,
@@ -341,7 +410,7 @@ export function createJevReflexClassifier(
 ): ReflexClassifier {
   const requestTimeoutMs = options.requestTimeoutMs ?? defaultRequestTimeoutMs;
   const maxRequestBytes = options.maxRequestBytes ?? maxDecisionRequestBytes;
-  const maxChoices = options.maxChoices ?? maxDecisionChoices;
+  const maxChoices = Math.min(maxDecisionChoices, Math.max(1, Math.floor(options.maxChoices ?? maxDecisionChoices)));
 
   const decideWith = async (
     decision: DecisionTarget,
@@ -366,9 +435,9 @@ export function createJevReflexClassifier(
       const spokenSeparatorChoices: Record<string, string> = {};
       const spokenSeparatorById = new Map<string, string>();
       if (spokenPlan) {
-        spokenStartChoices.none = 'No spoken domain with a spoken dot separator is present in state.text.';
-        spokenEndChoices.none = 'No spoken domain with a spoken dot separator is present in state.text.';
-        spokenSeparatorChoices.none = 'No spoken domain with a spoken dot separator is present in state.text.';
+        spokenStartChoices.none = 'No website domain with a spoken dot separator or spaced literal "." is present in state.text.';
+        spokenEndChoices.none = 'No website domain with a spoken dot separator or spaced literal "." is present in state.text.';
+        spokenSeparatorChoices.none = 'No website domain with a spoken dot separator or spaced literal "." is present in state.text.';
         for (let index = 0; index <= spokenPlan.tokens.length - 3; index += 1) {
           spokenStartChoices[`tok_${index}`] = `Token ${index}: ${JSON.stringify(spokenPlan.tokens[index])}`;
         }
@@ -380,26 +449,98 @@ export function createJevReflexClassifier(
           spokenSeparatorById.set(sep.id, sep.value);
         }
       }
-      const choices: Record<string, string> = { main_agent: 'Use the main Jarvis agent.' };
-      if (hasWindowsCommands) {
-        choices[windowsTerminalChoices.missing] =
-          'Dan gave a Windows app or internal browser command targeting a specific item, ordinal, relative item (such as "below that"), window, or control that is not present among the listed choices.';
-        choices[windowsTerminalChoices.ambiguous] =
-          'Dan gave a Windows app or internal browser command whose target is ambiguous among multiple listed controls, items, tabs, destinations, or options.';
-        choices[windowsTerminalChoices.unsupported] =
-          'Dan gave a Windows app or internal browser command that this screen, mode, or capability does not support (such as using the internal browser on the compact widget, acting on an unshared internal browser tab, opening an invalid or unverified destination, or requesting a page or action not offered here).';
-      }
+      const targetEntries: DecisionTargetEntry[] = [];
       for (const target of targets) {
         // The command ID is minted per choice and means nothing to Decision; leave it out of every choice.
-        choices[target.choice] = `${target.description ?? target.tool.name} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`;
+        targetEntries.push({
+          choice: target.choice,
+          description: `${target.description ?? target.tool.name} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`,
+          domain: classifyDecisionTargetDomain(target),
+        });
       }
       if (spokenPlan) {
-        choices[spokenWebChoices.current] =
-          'open a spoken web domain from state.text (whose domain labels are separated by a spoken dot word in any language, not already listed as an explicit URL or trusted site above) in the current or reused tab of the Jarvis internal browser, and nothing more';
-        choices[spokenWebChoices.newTab] =
-          'open a spoken web domain from state.text (whose domain labels are separated by a spoken dot word in any language, not already listed as an explicit URL or trusted site above) in a new tab of the Jarvis internal browser, and nothing more';
+        targetEntries.push(
+          {
+            choice: spokenWebChoices.current,
+            description: 'open a spoken or spaced web domain from state.text (whose domain labels are separated by a spoken dot word in any language or a spaced literal ".", not already listed as an explicit URL or trusted site, and NOT an ordinary non-address phrase merely mentioning a dot) in the current or reused tab of the Jarvis internal browser, and nothing more',
+            domain: 'app',
+          },
+          {
+            choice: spokenWebChoices.newTab,
+            description: 'open a spoken or spaced web domain from state.text (whose domain labels are separated by a spoken dot word in any language or a spaced literal ".", not already listed as an explicit URL or trusted site, and NOT an ordinary non-address phrase merely mentioning a dot) in a new tab of the Jarvis internal browser, and nothing more',
+            domain: 'app',
+          },
+        );
+      }
+
+      const terminalCriteria: Record<string, string> = hasWindowsCommands ? {
+        [windowsTerminalChoices.missing]:
+          'Dan gave a Windows app or internal browser command targeting a specific item, ordinal, relative item (such as "below that"), window, or control that is not present among the listed choices.',
+        [windowsTerminalChoices.ambiguous]:
+          'Dan gave a Windows app or internal browser command whose target is ambiguous among multiple listed controls, items, tabs, destinations, or options.',
+        [windowsTerminalChoices.unsupported]:
+          'Dan gave a Windows app or internal browser command that this screen, mode, or capability does not support (such as using the internal browser on the compact widget, acting on an unshared internal browser tab, opening an invalid or unverified destination, or requesting a page or action not offered here).',
+      } : {};
+
+      const flatChoiceCount = 1 + Object.keys(terminalCriteria).length + targetEntries.length;
+      const choices: Record<string, string> = {
+        main_agent: 'Use the main Jarvis agent.',
+        ...terminalCriteria,
+      };
+      const partitions: DecisionTargetPartition[] = [];
+      const domainByGroupChoice = new Map<string, DecisionTargetDomain>();
+
+      if (flatChoiceCount <= maxChoices) {
+        for (const entry of targetEntries) {
+          choices[entry.choice] = entry.description;
+        }
+      } else {
+        const groupOverhead = 1 + Object.keys(terminalCriteria).length;
+        const maxPerPartition = maxChoices - groupOverhead;
+        if (maxPerPartition < 1) return { failure: 'invalid_answer' };
+        for (const domain of decisionDomainOrder) {
+          const domainEntries = targetEntries.filter((entry) => entry.domain === domain);
+          if (domainEntries.length === 0) continue;
+          const groupChoice = decisionDomainGroupChoice[domain];
+          choices[groupChoice] = decisionDomainGroupDescription[domain];
+          domainByGroupChoice.set(groupChoice, domain);
+          const chunkCount = Math.ceil(domainEntries.length / maxPerPartition);
+          for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
+            const chunk = domainEntries.slice(chunkIndex * maxPerPartition, (chunkIndex + 1) * maxPerPartition);
+            const questionKey = chunkCount === 1
+              ? `target_${domain}`
+              : `target_${domain}_${chunkIndex + 1}`;
+            const criteria: Record<string, string> = {
+              none: 'Dan\'s request does not match any listed action in this category (it is ordinary conversation, external work, or belongs to a different category).',
+              ...terminalCriteria,
+            };
+            for (const entry of chunk) {
+              criteria[entry.choice] = entry.description;
+            }
+            partitions.push({
+              questionKey,
+              domain,
+              criteria,
+              instructions: decisionPartitionInstructions(domain, hasWindowsCommands),
+            });
+          }
+        }
+        if (partitions.length === 0 || partitions.length > maxDecisionTargetPartitions) {
+          return { failure: 'invalid_answer' };
+        }
       }
       if (Object.keys(choices).length > maxChoices) return { failure: 'invalid_answer' };
+      for (const partition of partitions) {
+        if (Object.keys(partition.criteria).length > maxChoices) return { failure: 'invalid_answer' };
+      }
+      if (spokenPlan && (
+        Object.keys(spokenStartChoices).length > maxChoices ||
+        Object.keys(spokenEndChoices).length > maxChoices ||
+        Object.keys(spokenSeparatorChoices).length > maxChoices
+      )) {
+        return { failure: 'invalid_answer' };
+      }
+      const isPartitioned = partitions.length > 0;
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       // System One questions execute independently against shared `state` only — never reference `target` or "listed choices".
       const turnScopes = targets.flatMap(({ turnReply, turnScope }) => turnReply && turnScope ? [turnScope] : []);
@@ -407,15 +548,28 @@ export function createJevReflexClassifier(
       const wholeRequestInstructions = turnScopes.length === 1 && !context?.windows
         ? `Looking only at state.text, is Dan's whole message only a request for Jarvis to ${turnScopes[0]}? Answer 1 only if doing exactly that leaves nothing else in the message to do. Answer 0 if the message also or instead asks for anything else, such as a search, playing something, signing in, clicking or typing on a page, another website, Chrome or another browser, an app, an answer to a question, a reminder, a later time or a condition, or if it says not to open it.`
         : 'Looking only at state.text, state.windows_surface, and state.windows_tab_shared, is Dan\'s whole message only a single standalone Jarvis Windows app or internal browser command (such as navigating Jarvis, controlling a workspace window, panel, layout, or screen control, opening one website or web address in the internal browser, or acting on the internal browser tab — including a standalone command whose target may be missing, ambiguous, or unsupported on this screen), with nothing else requested? Answer 1 if the entire message is only that standalone app or browser command. Answer 0 if the message is ordinary conversation, a question or request to read/list/describe information, external work (email, reminders, calendar, memory, web search, Chrome or another external browser, or another installed PC app), or asks for separate analysis, summary, or follow-up work in addition to or instead of an app or browser command.';
-      const targetInstructions = hasWindowsCommands
-        ? 'Choose one exact route. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or Chrome/external browser), or any request that includes separately requested analysis beyond app data. ' +
-          'For a Windows app or internal browser command, choose the one exact matching listed target. Never substitute a different target. If it is a Windows app or internal browser command that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination) instead of main_agent. ' +
-          'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
-          'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches or nothing is below the selected item, choose windows_command_missing; if ambiguous, choose windows_command_ambiguous.'
-        : 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. ' +
-          'If Dan only asks to list, read, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), use main_agent. ' +
-          'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
-          'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches, nothing is below the selected item, or the reference is ambiguous, use main_agent.';
+      const targetInstructions = isPartitioned
+        ? (hasWindowsCommands
+          ? 'Choose one exact route category for Dan\'s request. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options, external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or Chrome/external browser), or any request that includes separately requested analysis beyond app data. ' +
+            'For a Windows app or internal browser command, choose the matching group_* category (group_windows, group_controls, group_app, or group_tools). If the command cannot match any category cleanly, choose windows_command_missing, windows_command_ambiguous, or windows_command_unsupported instead of main_agent.'
+          : 'Choose one exact route category for Dan\'s request. Use main_agent unless Dan\'s request completely matches one safe action category (group_*).')
+        : (hasWindowsCommands
+          ? 'Choose one exact route. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or Chrome/external browser), or any request that includes separately requested analysis beyond app data. ' +
+            'For a Windows app or internal browser command, choose the one exact matching listed target. Never substitute a different target. If it is a Windows app or internal browser command that cannot match one listed target cleanly, choose windows_command_missing (missing item/ordinal/relative target), windows_command_ambiguous (matches more than one target), or windows_command_unsupported (not supported in this screen/mode/unshared tab or invalid destination) instead of main_agent. ' +
+            'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
+            'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches or nothing is below the selected item, choose windows_command_missing; if ambiguous, choose windows_command_ambiguous.'
+          : 'Choose one exact route. Use main_agent unless one listed safe action completely matches the request. ' +
+            'If Dan only asks to list, read, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), use main_agent. ' +
+            'An explicit request for the Chat page means the full Chat page control, never the context panel or a side/split/beside Chat control unless Dan explicitly asks for side or split Chat; Search uses its listed Search rail select control. ' +
+            'For an ordinal such as "the second one" or a relative reference such as "the note below that" after a "(selected)" item, count only the listed items with the requested action in display order, as their descriptions number them; if none matches, nothing is below the selected item, or the reference is ambiguous, use main_agent.');
+      const partitionQuestions: Record<string, unknown> = {};
+      for (const partition of partitions) {
+        partitionQuestions[partition.questionKey] = {
+          type: 'choice',
+          instructions: partition.instructions,
+          criteria: partition.criteria,
+        };
+      }
       const questions: Record<string, unknown> = {
         addressed: {
           type: 'noul',
@@ -435,6 +589,7 @@ export function createJevReflexClassifier(
           instructions: targetInstructions,
           criteria: choices,
         },
+        ...partitionQuestions,
         ...(askWholeRequest ? {
           whole_request: {
             type: 'noul',
@@ -444,17 +599,17 @@ export function createJevReflexClassifier(
         ...(spokenPlan ? {
           spoken_domain_start: {
             type: 'choice',
-            instructions: 'Looking only at state.text and state.text_tokens, if Dan names a website domain using a spoken dot-separator word between domain labels (in any language, not already written as a single literal URL), choose the exact token where that domain begins. Choose none otherwise.',
+            instructions: 'Looking only at state.text and state.text_tokens, if Dan is naming a website domain using a spoken dot-separator word (in any language) or a spaced literal "." between domain labels (not already written as a single literal URL, and NOT an ordinary non-address phrase merely mentioning a dot such as "put a dot in the middle" or "red dot on the screen"), choose the exact token where the domain itself begins — excluding any surrounding verb, article, preposition, or qualifier even if it is a single letter. Choose none otherwise.',
             criteria: spokenStartChoices,
           },
           spoken_domain_end: {
             type: 'choice',
-            instructions: 'Looking only at state.text and state.text_tokens, if Dan names a website domain using a spoken dot-separator word between domain labels (in any language, not already written as a single literal URL), choose the exact token where that domain ends (the final token of its top-level domain). Choose none otherwise.',
+            instructions: 'Looking only at state.text and state.text_tokens, if Dan is naming a website domain using a spoken dot-separator word (in any language) or a spaced literal "." between domain labels (not already written as a single literal URL, and NOT an ordinary non-address phrase merely mentioning a dot), choose the exact token where the domain itself ends (the final token of its top-level domain) — excluding any trailing words, prepositions, or qualifiers even if single letters. Choose none otherwise.',
             criteria: spokenEndChoices,
           },
           spoken_domain_separator: {
             type: 'choice',
-            instructions: 'Looking only at state.text and state.text_tokens, if Dan names a website domain using a spoken dot-separator word between domain labels (in any language, not already written as a single literal URL), choose the exact token from state.text_tokens serving as the spoken dot separator between labels. Choose none otherwise.',
+            instructions: 'Looking only at state.text and state.text_tokens, if Dan is naming a website domain using a spoken dot-separator word (in any language) or a spaced literal "." between domain labels (not already written as a single literal URL, and NOT an ordinary non-address phrase merely mentioning a dot), choose the exact token from state.text_tokens serving as the dot separator between labels. Choose none otherwise.',
             criteria: spokenSeparatorChoices,
           },
         } : {}),
@@ -595,14 +750,70 @@ export function createJevReflexClassifier(
         selectedContradiction = 'none';
       }
       const completeCommandScore = validProbability(completeCommand) ? completeCommand : undefined;
-      let terminalCommand: WindowsCommandNoExecReason | undefined =
-        choice === windowsTerminalChoices.missing ? 'missing'
-          : choice === windowsTerminalChoices.ambiguous ? 'ambiguous'
-            : choice === windowsTerminalChoices.unsupported ? 'unsupported'
-              : undefined;
+      let terminalCommand: WindowsCommandNoExecReason | undefined = terminalReasonFromChoice(choice);
       let confidence = Math.min(intentAnswer.confidence, routeConfidence);
+      let resolvedChoice: string | undefined = choice;
+
+      if (isPartitioned) {
+        const partitionResults: Array<{
+          readonly partition: DecisionTargetPartition;
+          readonly choice: string;
+          readonly confidence: number;
+          readonly terminal: WindowsCommandNoExecReason | undefined;
+          readonly isConcrete: boolean;
+        }> = [];
+        for (const partition of partitions) {
+          const partAnswer = answer(answers, partition.questionKey, 'choice');
+          const partChoice = partAnswer?.choice;
+          const partConfidence = partAnswer?.confidence;
+          if (typeof partChoice !== 'string' || !Object.hasOwn(partition.criteria, partChoice) ||
+              !validProbability(partConfidence)) {
+            return { failure: 'invalid_answer' };
+          }
+          const partTerminal = terminalReasonFromChoice(partChoice);
+          partitionResults.push({
+            partition,
+            choice: partChoice,
+            confidence: partConfidence,
+            terminal: partTerminal,
+            isConcrete: partChoice !== 'none' && partTerminal === undefined,
+          });
+        }
+        const selectedDomain = domainByGroupChoice.get(choice);
+        if (selectedDomain) {
+          const domainResults = partitionResults.filter((item) => item.partition.domain === selectedDomain);
+          const otherConcrete = partitionResults.some((item) =>
+            item.partition.domain !== selectedDomain &&
+            item.isConcrete &&
+            item.confidence >= jevChoiceConfidenceThreshold);
+          const concreteInDomain = domainResults.filter((item) => item.isConcrete);
+          const ambiguousInDomain = domainResults.some((item) =>
+            item.terminal === 'ambiguous' && item.confidence >= jevChoiceConfidenceThreshold);
+          if (otherConcrete || ambiguousInDomain || concreteInDomain.length > 1) {
+            resolvedChoice = undefined;
+            terminalCommand = hasWindowsCommands ? 'ambiguous' : undefined;
+          } else if (concreteInDomain.length === 1) {
+            const picked = concreteInDomain[0]!;
+            resolvedChoice = picked.choice;
+            confidence = Math.min(confidence, picked.confidence);
+          } else {
+            resolvedChoice = undefined;
+            if (hasWindowsCommands) {
+              const terminalPriority: readonly WindowsCommandNoExecReason[] = ['ambiguous', 'unsupported', 'missing'];
+              const pickedTerminal = terminalPriority.find((reason) =>
+                domainResults.some((item) => item.terminal === reason));
+              terminalCommand = pickedTerminal ?? 'missing';
+              const terminalMatch = domainResults.find((item) => item.terminal === pickedTerminal);
+              if (terminalMatch) confidence = Math.min(confidence, terminalMatch.confidence);
+            }
+          }
+        } else {
+          resolvedChoice = choice === 'main_agent' ? 'main_agent' : undefined;
+        }
+      }
+
       let target: ReflexTarget | null = null;
-      const isSpokenWebChoice = choice === spokenWebChoices.current || choice === spokenWebChoices.newTab;
+      const isSpokenWebChoice = resolvedChoice === spokenWebChoices.current || resolvedChoice === spokenWebChoices.newTab;
       if (isSpokenWebChoice) {
         if (!spokenPlan || !spokenBrowserTool) return { failure: 'invalid_answer' };
         const startAnswer = answer(answers, 'spoken_domain_start', 'choice');
@@ -638,14 +849,14 @@ export function createJevReflexClassifier(
             target = createWebDestinationTarget(
               spokenBrowserTool,
               resolved,
-              choice === spokenWebChoices.newTab,
-              choice,
+              resolvedChoice === spokenWebChoices.newTab,
+              resolvedChoice,
               context?.windows?.sharedTab === true,
             );
           }
         }
-      } else if (choice !== 'main_agent' && terminalCommand === undefined) {
-        target = targets.find((item) => item.choice === choice) ?? null;
+      } else if (resolvedChoice && resolvedChoice !== 'main_agent' && terminalCommand === undefined) {
+        target = targets.find((item) => item.choice === resolvedChoice) ?? null;
       }
       return {
         addressed: addressed >= reflexAddressedThreshold,
@@ -935,8 +1146,11 @@ function reflexSkipReason(
   if (classification.confidence < jevChoiceConfidenceThreshold) return 'low_confidence';
   if (classification.needsConfirmation) return 'confirmation_required';
   if (!target) return 'no_target';
-  // A turn-ending target never runs for part of a message: the rest would be lost with PI never starting.
-  if (target.turnReply && classification.wholeRequest !== true) return 'partial_request';
+  // Never execute any action when whole_request was evaluated and did not clear the high-confidence threshold
+  // (including uncertain mixed-command scores such as 0.15) or for any turn-ending target without wholeRequest === true.
+  if ((target.turnReply || classification.wholeRequest !== undefined) && classification.wholeRequest !== true) {
+    return 'partial_request';
+  }
   if (!modeSafe) return 'unsafe_target';
   const validateInput = request.compileValidationSchema(target.tool.inputSchema, 'body');
   return validateInput(target.arguments) ? null : 'invalid_arguments';

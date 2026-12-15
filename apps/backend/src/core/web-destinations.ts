@@ -142,10 +142,22 @@ function normalizeSeparatorToken(token: string): string {
   return cleaned.replace(/\.+$/u, '').toLowerCase();
 }
 
-function singleSpelledChar(token: string): string | undefined {
-  const cleaned = stripTokenWrapper(token, true);
+function singleSpelledChar(token: string): { readonly char: string; readonly caseKind: 'upper' | 'lower' | 'digit'; readonly hadTrailingDot: boolean } | undefined {
+  const outerCleaned = token.replace(/^[([{"'“‘«<]+/u, '').replace(/[,;:!?)\]}"'”’»>]+$/u, '');
+  if (outerCleaned.endsWith('..')) return undefined;
+  const hadTrailingDot = outerCleaned.endsWith('.');
+  const cleaned = hadTrailingDot
+    ? outerCleaned.slice(0, -1).replace(/[,;:!?)\]}"'”’»>]+$/u, '')
+    : outerCleaned;
   const match = /^([a-z0-9])$/iu.exec(cleaned);
-  return match?.[1]?.toLowerCase();
+  if (!match) return undefined;
+  const rawChar = match[1]!;
+  const caseKind = rawChar >= 'A' && rawChar <= 'Z'
+    ? 'upper'
+    : rawChar >= 'a' && rawChar <= 'z'
+      ? 'lower'
+      : 'digit';
+  return { char: rawChar.toLowerCase(), caseKind, hadTrailingDot };
 }
 
 function tokenizeSpokenDomainText(text: string): readonly string[] {
@@ -206,10 +218,14 @@ export function resolveSpokenWebDestination(
   if (!Number.isInteger(startIndex) || !Number.isInteger(endIndex)) return null;
   if (startIndex < 0 || endIndex >= plan.tokens.length || endIndex - startIndex < 2) return null;
 
-  // Reject clipped prefixes/suffixes or dangling separators continuing immediately outside the selected span.
-  if (startIndex > 0 && normalizeSeparatorToken(plan.tokens[startIndex - 1]!) === normalizedSep) return null;
-  if (endIndex + 1 < plan.tokens.length && normalizeSeparatorToken(plan.tokens[endIndex + 1]!) === normalizedSep) {
-    return null;
+  // Reject clipped prefixes/suffixes or dangling separators (including spaced literal `.`) immediately outside the span.
+  if (startIndex > 0) {
+    const prevSep = normalizeSeparatorToken(plan.tokens[startIndex - 1]!);
+    if (prevSep === normalizedSep || prevSep === '.') return null;
+  }
+  if (endIndex + 1 < plan.tokens.length) {
+    const nextSep = normalizeSeparatorToken(plan.tokens[endIndex + 1]!);
+    if (nextSep === normalizedSep || nextSep === '.') return null;
   }
 
   const slice = plan.tokens.slice(startIndex, endIndex + 1);
@@ -244,14 +260,25 @@ export function resolveSpokenWebDestination(
       continue;
     }
 
-    // Multi-token segment is valid ONLY as a contiguous spelled-character run within `maxSpelledLabelLength`.
+    // Multi-token segment is valid ONLY as a contiguous spelled-character run within `maxSpelledLabelLength`,
+    // with uniform letter case (rejects sweeping an adjacent lowercase word like `a`/`i` into uppercase `D R`/`D K`)
+    // and consistent interior period punctuation (rejects fusing across a sentence period like `a. d r`).
     if (segment.length > maxSpelledLabelLength) return null;
     const chars: string[] = [];
-    for (const token of segment) {
-      const ch = singleSpelledChar(token);
-      if (ch === undefined) return null;
-      chars.push(ch);
+    let hasUpper = false;
+    let hasLower = false;
+    let interiorDots = 0;
+    const interiorCount = segment.length - 1;
+    for (let tokenIndex = 0; tokenIndex < segment.length; tokenIndex += 1) {
+      const spelled = singleSpelledChar(segment[tokenIndex]!);
+      if (!spelled) return null;
+      if (spelled.caseKind === 'upper') hasUpper = true;
+      else if (spelled.caseKind === 'lower') hasLower = true;
+      if (tokenIndex < interiorCount && spelled.hadTrailingDot) interiorDots += 1;
+      chars.push(spelled.char);
     }
+    if (hasUpper && hasLower) return null;
+    if (interiorDots > 0 && interiorDots !== interiorCount) return null;
     // Reject if a max-length spelled run continues immediately outside the span (clipped letter run).
     if (chars.length === maxSpelledLabelLength) {
       if (segIndex === 0 && startIndex > 0 && singleSpelledChar(plan.tokens[startIndex - 1]!) !== undefined) {

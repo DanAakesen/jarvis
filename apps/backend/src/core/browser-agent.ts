@@ -2218,7 +2218,11 @@ export function createBrowserAgent(
             };
           }
           runtime.state.progress.nextSnapshot = postSnapshot;
-          if (progressed || (decision.completesGoal !== true && elementsDiffer(snapshot.elements, postSnapshot.elements))) {
+          // Only genuine progress on the clicked control (navigation, dismissal, or state change) clears the anti-repeat
+          // set. Incidental DOM churn (such as a ticking clock or rotating banner) must never clear it and let an
+          // uncertain or false completesGoal re-click the exact same unchanged control; clicking a genuinely different
+          // newly revealed control (such as a menu item) remains unaffected because keys are per-control.
+          if (progressed) {
             runtime.state.progress.unchangedClickedControls?.clear();
           } else {
             runtime.state.progress.unchangedClickedControls ??= new Set();
