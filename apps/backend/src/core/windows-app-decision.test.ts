@@ -5855,5 +5855,117 @@ describe('windows-app-decision restored 37ee4e2e9 coverage & post-lookup show-da
       ),
     ).toThrow(WindowsAppDecisionBudgetError);
   });
+
+  it('routes reversible Home layout draft add/remove activate targets directly outside edit mode without confirmation, auto-save, or second command', () => {
+    const homeDraftSnapshot = makeSnapshot(
+      makeRichV2Context({
+        revision: 'rev-home-draft',
+        surface: 'home',
+        targets: [
+          {
+            ref: 'home_draft_add_usage',
+            label: 'Add Usage widget to Home layout draft',
+            actions: ['activate'],
+          },
+          {
+            ref: 'home_draft_remove_usage',
+            label: 'Remove Usage widget from Home layout draft',
+            actions: ['activate'],
+          },
+        ],
+        showData: [
+          { topic: 'usage', periods: ['week', 'month', 'last_month'] },
+          { topic: 'steps', periods: ['today', 'week', 'month'] },
+        ],
+      }),
+      [{ viewId: 'home', title: 'Home', front: true }],
+    );
+
+    const cases = [
+      { text: 'Add Usage widget to Home', targetChoice: 't_0', expectedRef: 'home_draft_add_usage' },
+      { text: 'Remove Usage widget from Home', targetChoice: 't_1', expectedRef: 'home_draft_remove_usage' },
+    ] as const;
+
+    for (const tc of cases) {
+      const aug = buildWindowsAppDecisionAugmentation({ text: tc.text, snapshot: homeDraftSnapshot });
+      expect(aug.eligible, tc.text).toBe(true);
+      if (!aug.eligible) continue;
+
+      expect(aug.questions.win_app_route?.instructions).toContain('Home layout draft');
+      expect(aug.questions.win_app_requires_confirmation?.instructions).toContain('Home layout draft');
+      // No `save` target is present outside edit mode, so auto-save is not even offered.
+      expect(aug.questions.win_app_explicit_save).toBeUndefined();
+
+      const merged = augmentDecisionRequest(
+        {
+          model: 'jev-test',
+          state: { text: tc.text },
+          questions: {
+            needs_confirmation: { type: 'noul', instructions: 'Needs confirmation?' },
+            target: { type: 'choice', instructions: 'Route', criteria: { main_agent: 'Main agent' } },
+          },
+        },
+        aug,
+      );
+      expect((merged.questions.needs_confirmation as { instructions: string }).instructions).toContain('Home layout draft');
+      expect((merged.questions.needs_confirmation as { instructions: string }).instructions).toContain('system-permission');
+
+      const plan = decodeWindowsAppDecision(
+        aug,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice(tc.targetChoice),
+          win_app_control_action: choice('activate'),
+          win_app_requires_confirmation: noul(0.02),
+          win_app_explicit_save: noul(0.02),
+        }),
+        { currentSnapshot: homeDraftSnapshot },
+      );
+      expect(plan, tc.text).toMatchObject({
+        kind: 'control',
+        command: {
+          operation: 'control',
+          ref: tc.expectedRef,
+          action: 'activate',
+        },
+      });
+      if (plan.kind === 'control') {
+        expect(validateWindowsAppPlanAgainstSnapshot(plan, homeDraftSnapshot)).toBeNull();
+      }
+    }
+
+    // Refuses cleanly if the draft target is no longer present in the current visible snapshot.
+    const withoutAddSnapshot = makeSnapshot(
+      makeRichV2Context({
+        revision: 'rev-home-draft-2',
+        surface: 'home',
+        targets: [
+          {
+            ref: 'home_draft_remove_usage',
+            label: 'Remove Usage widget from Home layout draft',
+            actions: ['activate'],
+          },
+        ],
+        showData: [
+          { topic: 'usage', periods: ['week', 'month', 'last_month'] },
+        ],
+      }),
+      [{ viewId: 'home', title: 'Home', front: true }],
+    );
+    const augAdd = buildWindowsAppDecisionAugmentation({ text: 'Add Usage widget to Home', snapshot: homeDraftSnapshot });
+    expect(augAdd.eligible).toBe(true);
+    if (augAdd.eligible) {
+      const planAdd = decodeWindowsAppDecision(
+        augAdd,
+        baseAnswers({
+          win_app_route: choice('control'),
+          win_app_control_target: choice('t_0'),
+          win_app_control_action: choice('activate'),
+        }),
+        { currentSnapshot: withoutAddSnapshot },
+      );
+      expect(planAdd).toMatchObject({ kind: 'error', code: 'stale', fallbackToPi: false });
+    }
+  });
 });
 

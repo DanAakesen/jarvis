@@ -3625,5 +3625,137 @@ describe('GPT-Live authoritative client events', () => {
       expect(typeof turnStartedLog2?.groupId).toBe('string');
       expect(turnStartedLog2?.groupId).not.toBe(groupId1);
     }, 30_000);
+
+    it('stops active shared-tab continuous scrolling promptly on Voice without extra inspect or duplicate stop on delegation', async () => {
+      const writes: Array<{ id: string; role: string; text: string }> = [];
+      const store = {
+        createSession: async () => ({ id: '904', channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
+        endSession: async () => true,
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          const id = String(5000 + writes.length);
+          writes.push({ id, role: input.role, text: input.text });
+          return {
+            id,
+            sessionId: input.sessionId,
+            role: input.role,
+            text: input.text,
+            model: input.model,
+            at: new Date(),
+          } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+
+      const piInputs: ConversationAgentInput[] = [];
+      const browserOps: WindowsBrowserFrame[] = [];
+      let classifyCalls = 0;
+      const relay = await startRelay(
+        store,
+        {
+          async *stream(input) {
+            piInputs.push(input);
+            yield 'PI voice answer.';
+          },
+        },
+        [],
+        {
+          reflexClassifier: {
+            classify: async (_text, targets) => {
+              classifyCalls += 1;
+              return {
+                addressed: true,
+                intent: 'action',
+                confidence: 0.98,
+                needsConfirmation: false,
+                wholeRequest: true,
+                completeCommand: true,
+                target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null,
+              };
+            },
+          },
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+          modules: [
+            createBrowserAgentModule(createBrowserAgent(
+              { decide: async () => ({ operation: 'scroll_stop', confidence: 0.96, completesGoal: true }) },
+              { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+            )),
+          ],
+        },
+      );
+
+      const lease = crypto.randomUUID();
+      const grant = crypto.randomUUID();
+      const tabId = `web-${crypto.randomUUID()}`;
+      const conn = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, conn.sessionId, {
+        device: { kind: 'desktop' },
+        windows: [{ viewId: tabId, title: 'DR', state: 'open' }],
+        contextPanelOpen: false,
+      } as WorkspaceSnapshot, lease);
+      relay.broker.windowsBrowser.connect(relay.owner, conn.sessionId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        browserOps.push(frame);
+        setImmediate(() => {
+          relay.broker.windowsBrowser.receipt(relay.owner, conn.sessionId, frame.id, frame.tabId, true, {
+            acted: true,
+            action: 'scroll',
+            scrollState: 'stopped',
+          });
+        });
+        return true;
+      });
+      const activeOrigin: WindowsTurnOrigin = { ownerId: relay.owner, clientId: lease, surface: 'browser', tabId, grant };
+      relay.broker.recordWindowsBrowserSnapshot(activeOrigin, tabId, {
+        supportsContinuousScroll: true,
+        snapshotId: 'voice-snap-1',
+        url: 'https://www.dr.dk/',
+      });
+      relay.broker.recordWindowsBrowserScrollAct(activeOrigin, tabId, {
+        mode: 'continuous',
+        direction: 'down',
+        scrollState: 'running',
+      });
+
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append',
+        audio: 'AAE=',
+        windowsOrigin: { sessionId: conn.sessionId, surface: 'browser', tabId },
+        windowsTabGrant: grant,
+      }));
+      await until(() => relay.upstreamEvents.some((e) => e.type === 'session.input_audio.append'), 'voice audio forwarded');
+
+      const send = (event: Record<string, unknown>) => relay.upstreamSockets[0]!.send(JSON.stringify(event));
+      const commentary = () => relay.upstreamEvents.filter((e) => e.type === 'session.commentary.append');
+
+      send({
+        type: 'session.input_transcript.delta',
+        event_id: 'ev-stop-1',
+        delta: 'Stop',
+        start_ms: 0,
+        end_ms: 100,
+      });
+      send({
+        type: 'session.delegation.created',
+        event_id: 'del-stop-1',
+        offset_ms: 150,
+        delegation: { id: 'del-voice-scroll-stop', target: 'client' },
+      });
+
+      await until(() => commentary().length >= 1, 'voice scroll stop commentary');
+      // Exactly 1 zero-inspect stop act (no duplicate stop and no per-tab concurrency collision) and 0 PI calls!
+      expect(browserOps).toHaveLength(1);
+      expect(browserOps[0]).toMatchObject({
+        kind: 'act',
+        tabId,
+        input: { tabId, snapshotId: 'voice-snap-1', action: 'scroll', mode: 'stop' },
+      });
+      expect(classifyCalls).toBe(1);
+      expect(piInputs).toHaveLength(0);
+      expect(commentary()[0]).toMatchObject({
+        delegation_id: 'del-voice-scroll-stop',
+        content: 'Stopped continuous scrolling on the shared browser page.',
+      });
+      expect(relay.broker.windowsBrowserScrollState(activeOrigin, tabId)?.continuousScrollActive).toBe(false);
+    }, 20_000);
   });
 });

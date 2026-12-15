@@ -10,7 +10,13 @@ import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js'
 import { createConversationModule } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
 import type { ToolCallStore } from './tool-calls.js';
-import { createBrowserAgent, createBrowserAgentModule, createJevBrowserPlanner } from './browser-agent.js';
+import {
+  createBrowserAgent,
+  createBrowserAgentModule,
+  createJevBrowserPlanner,
+  stopSharedBrowserContinuousScroll,
+  type BrowserDecisionInput,
+} from './browser-agent.js';
 import type { DecisionTarget } from './decision-provider.js';
 import {
   isInternalBrowserConfirmationKeySequence,
@@ -6439,6 +6445,517 @@ describe('the real Windows Chat turn for a web destination', () => {
         expect(out?.reply, `${channel}/${tc.kind}`).not.toContain(poison);
         expect(out?.reply, `${channel}/${tc.kind}`).not.toContain('stopped before acting');
       }
+    }
+  });
+
+  it('supports additive shared-tab continuous scroll/stop, strict receipts, fail-closed invalidation, old-client/Chrome isolation, Chat /steer stop, and combined #2553+v2 test-58 routes', async () => {
+    const ownerId = config.auth.ownerObjectId;
+    const lease = randomUUID();
+    const tabId = `web-${randomUUID()}`;
+    const grant = randomUUID();
+    const broker = new WorkspaceCommandBroker();
+    let connSessionId = '';
+    const conn = broker.connect(ownerId, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        setImmediate(() => broker.acknowledge(ownerId, connSessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, lease);
+    connSessionId = conn.sessionId;
+    const snapshotWithV2 = (): WorkspaceSnapshot => ({
+      device: { kind: 'desktop' },
+      windows: [{ viewId: tabId, title: 'DR', state: 'open' }],
+      contextPanelOpen: false,
+      controlContext: {
+        version: 2,
+        revision: 'rev-58',
+        surface: 'home',
+        targets: [
+          {
+            ref: 'home_draft_add_usage',
+            label: 'Add Usage widget to Home layout draft',
+            actions: ['activate'],
+          },
+        ],
+        recent: [],
+        showData: [{ topic: 'usage', periods: ['week', 'month', 'last_month'] }],
+      },
+    } as unknown as WorkspaceSnapshot);
+    broker.updateSnapshot(ownerId, conn.sessionId, snapshotWithV2(), lease);
+
+    const origin: WindowsTurnOrigin = { ownerId, clientId: lease, surface: 'browser', tabId, grant };
+    const ops: WindowsBrowserRequest[] = [];
+    let supportsContinuous = true;
+    let nextScrollState: 'running' | 'stopped' | 'wrong' | undefined = 'running';
+    let nextReceiptError: string | undefined;
+    let snapSeq = 0;
+
+    broker.windowsBrowser.connect(ownerId, conn.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      ops.push(frame);
+      setImmediate(() => {
+        if (nextReceiptError) {
+          const code = nextReceiptError;
+          nextReceiptError = undefined;
+          broker.windowsBrowser.receipt(ownerId, conn.sessionId, frame.id, frame.tabId, false, {
+            reason: code,
+            message: code,
+          });
+          return;
+        }
+        if (frame.kind === 'inspect') {
+          snapSeq += 1;
+          broker.windowsBrowser.receipt(ownerId, conn.sessionId, frame.id, frame.tabId, true, {
+            tabId,
+            snapshotId: `snap-${snapSeq}`,
+            title: 'DR',
+            url: 'https://www.dr.dk/',
+            ...(supportsContinuous ? { supportsContinuousScroll: true } : {}),
+            elements: [
+              { index: 0, role: 'scroll area', name: 'Page', value: 'more above and below' },
+              { index: 1, role: 'button', name: 'Tillad alle', value: '' },
+            ],
+          });
+          return;
+        }
+        if (frame.kind === 'act') {
+          const input = frame.input as Record<string, unknown>;
+          if (input.action === 'scroll' && 'mode' in input) {
+            const receipt: Record<string, unknown> = { acted: true, action: 'scroll' };
+            if (nextScrollState !== undefined) receipt.scrollState = nextScrollState;
+            broker.windowsBrowser.receipt(ownerId, conn.sessionId, frame.id, frame.tabId, true, receipt);
+            return;
+          }
+          broker.windowsBrowser.receipt(ownerId, conn.sessionId, frame.id, frame.tabId, true, {
+            acted: true,
+            action: input.action,
+          });
+          return;
+        }
+        broker.windowsBrowser.receipt(ownerId, conn.sessionId, frame.id, frame.tabId, true, { tabId });
+      });
+      return true;
+    });
+
+    const makeReq = (withGrant = true): FastifyRequest => ({
+      headers: {},
+      principal: { objectId: ownerId, tenantId: config.auth.tenantId, displayName: 'Owner' },
+      routeOptions: { url: '/conversation/sessions/1/turns' },
+      compileValidationSchema: () => () => true,
+      server: {
+        ownerObjectId: ownerId,
+        workspaceCommands: broker,
+        jarvisTools: { list: () => [], get: () => undefined },
+        jarvisActivityHub: { publish: () => {} },
+        systemHealthDiagnostics: { record: () => {} },
+        toolCallStore: { record: async () => undefined },
+      },
+      ...(withGrant ? {
+        requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: tabId, grant } },
+      } : {}),
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    }) as unknown as FastifyRequest;
+
+    // 1a. Continuous scroll start requires supportsContinuousScroll:true + exact scrollState:'running'.
+    const seenContexts: BrowserDecisionInput[] = [];
+    const continuousStartAgent = createBrowserAgent(
+      {
+        decide: async (ctx) => {
+          seenContexts.push(ctx);
+          return { operation: 'scroll_continuous_down', targetIndex: 0, confidence: 0.96, completesGoal: true };
+        },
+      },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+    );
+    const started = await windowsTurn.run(origin, () =>
+      continuousStartAgent.runSharedTask({ goal: 'Scroll slowly down', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000)));
+    expect(started).toMatchObject({ status: 'completed', acted: true, actionOutcome: 'continuous_scroll_started_down' });
+    expect(ops.map((o) => o.kind)).toEqual(['inspect', 'act']);
+    expect(ops[1]).toMatchObject({
+      kind: 'act',
+      tabId,
+      input: { tabId, snapshotId: 'snap-1', action: 'scroll', elementIndex: 0, direction: 'down', mode: 'continuous' },
+    });
+    expect(broker.windowsBrowserScrollState(origin, tabId)).toMatchObject({
+      supportsContinuousScroll: true,
+      snapshotId: 'snap-1',
+      continuousScrollActive: true,
+      lastScrollDirection: 'down',
+    });
+
+    // 1b. Missing/wrong scrollState fails closed with outcomeUnknown: true (never positive answer).
+    nextScrollState = undefined;
+    await expect(
+      windowsTurn.run(origin, () =>
+        continuousStartAgent.runSharedTask({ goal: 'Scroll slowly down', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000))),
+    ).rejects.toMatchObject({ outcomeUnknown: true });
+
+    // 1c. Cached-snapshot stop sends NO elementIndex/direction, ZERO inspect calls, requires scrollState:'stopped', and is idempotent.
+    ops.length = 0;
+    nextScrollState = 'stopped';
+    const stopped1 = await stopSharedBrowserContinuousScroll(makeReq(), origin, AbortSignal.timeout(5_000));
+    expect(stopped1).toMatchObject({ outcome: 'completed', actionOutcome: 'continuous_scroll_stopped' });
+    expect(ops).toHaveLength(1);
+    expect(ops[0]).toMatchObject({
+      kind: 'act',
+      tabId,
+      input: { tabId, snapshotId: 'snap-2', action: 'scroll', mode: 'stop' },
+    });
+    expect((ops[0] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('elementIndex');
+    expect((ops[0] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('direction');
+    expect(broker.windowsBrowserScrollState(origin, tabId)?.continuousScrollActive).toBe(false);
+    // Idempotent second stop while already stopped still succeeds with zero inspect.
+    const stopped2 = await stopSharedBrowserContinuousScroll(makeReq(), origin, AbortSignal.timeout(5_000));
+    expect(stopped2).toMatchObject({ outcome: 'completed', actionOutcome: 'continuous_scroll_stopped' });
+    expect(ops).toHaveLength(2);
+    expect(ops.every((o) => o.kind === 'act')).toBe(true);
+
+    // 1d. "a little more" / "lidt mere" same-context single scroll reuses lastScrollDirection ('down') in Decision scrollContext,
+    //     and ordinary single scroll omits `mode`; non-scroll action clears lastScrollDirection (no guessing).
+    ops.length = 0;
+    seenContexts.length = 0;
+    const moreAgent = createBrowserAgent(
+      {
+        decide: async (ctx) => {
+          seenContexts.push(ctx);
+          return { operation: 'scroll_down', targetIndex: 0, confidence: 0.96, completesGoal: true };
+        },
+      },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+    );
+    const moreOut = await windowsTurn.run(origin, () =>
+      moreAgent.runSharedTask({ goal: 'lidt mere', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000)));
+    expect(moreOut).toMatchObject({ status: 'completed', actionOutcome: 'scrolled_down' });
+    expect(seenContexts[0]?.scrollContext).toMatchObject({
+      supportsContinuousScroll: true,
+      lastScrollDirection: 'down',
+    });
+    expect((ops[1] as Extract<WindowsBrowserRequest, { kind: 'act' }>).input).not.toHaveProperty('mode');
+    broker.recordWindowsBrowserNonScrollAct(origin, tabId);
+    expect(broker.windowsBrowserScrollState(origin, tabId)?.lastScrollDirection).toBeUndefined();
+
+    // 1e. Old client (supportsContinuousScroll omitted) never receives `mode` and refuses continuous scroll; Chrome also refuses.
+    supportsContinuous = false;
+    ops.length = 0;
+    await expect(
+      windowsTurn.run(origin, () =>
+        continuousStartAgent.runSharedTask({ goal: 'Scroll slowly down', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000))),
+    ).rejects.toThrow(/does not support continuous scrolling/iu);
+    expect(ops.filter((o) => o.kind === 'act')).toHaveLength(0);
+    expect(await stopSharedBrowserContinuousScroll(makeReq(), origin, AbortSignal.timeout(5_000))).toBeNull();
+    // Chrome external browser refuses continuous scroll & never gets `mode`.
+    const chromeActs: unknown[] = [];
+    const chromeAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'scroll_continuous_down', targetIndex: 0, confidence: 0.96, completesGoal: true }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
+    );
+    await expect(
+      chromeAgent.runTask({ goal: 'Scroll slowly down', surface: 'chrome' }, {
+        ...makeReq(false),
+        server: {
+          ...makeReq(false).server,
+          jarvisTools: {
+            list: () => [],
+            get: (name: string) => ({
+              name,
+              description: name,
+              moduleId: 'pc',
+              inputSchema: { type: 'object', properties: {} },
+              execute: async (input: unknown) => {
+                if (name === 'pc_browser_tabs') return { tabs: [{ id: 'tab_1', title: 'DR', url: 'https://www.dr.dk/', focused: true }], nextOffset: null };
+                if (name === 'pc_browser_snapshot') {
+                  return {
+                    tabId: 'tab_1',
+                    snapshotId: 'ch-1',
+                    url: 'https://www.dr.dk/',
+                    title: 'DR',
+                    elements: [{ index: 0, role: 'scroll area', name: 'Page', value: 'more below' }],
+                  };
+                }
+                chromeActs.push(input);
+                return { acted: true };
+              },
+            }),
+          },
+        },
+      } as unknown as FastifyRequest, AbortSignal.timeout(5_000)),
+    ).rejects.toThrow(/shared Windows internal browser tab/iu);
+    expect(chromeActs).toHaveLength(0);
+
+    // 1f. Fail-closed invalidation on page_changed, sharing_ended, open, revokeGrant, and disconnect.
+    supportsContinuous = true;
+    nextScrollState = 'running';
+    await windowsTurn.run(origin, () =>
+      continuousStartAgent.runSharedTask({ goal: 'Scroll slowly down', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000)));
+    expect(broker.windowsBrowserScrollState(origin, tabId)?.continuousScrollActive).toBe(true);
+    nextReceiptError = 'page_changed';
+    await expect(stopSharedBrowserContinuousScroll(makeReq(), origin, AbortSignal.timeout(5_000))).rejects.toThrow();
+    expect(broker.windowsBrowserScrollState(origin, tabId)).toBeUndefined();
+
+    // Re-seed and invalidate via open, then revokeGrant.
+    nextScrollState = 'running';
+    await windowsTurn.run(origin, () =>
+      continuousStartAgent.runSharedTask({ goal: 'Scroll slowly down', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000)));
+    await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url: 'https://www.tv2.dk/', create: false }, AbortSignal.timeout(5_000));
+    expect(broker.windowsBrowserScrollState(origin, tabId)).toBeUndefined();
+
+    nextScrollState = 'running';
+    await windowsTurn.run(origin, () =>
+      continuousStartAgent.runSharedTask({ goal: 'Scroll slowly down', screenDescription: 'DR' }, makeReq(), AbortSignal.timeout(5_000)));
+    broker.windowsBrowser.revokeGrant(grant);
+    expect(broker.windowsBrowserScrollState(origin, tabId)).toBeUndefined();
+
+    // 1g. Chat POST /conversation/sessions/:id/steer prompts immediate zero-inspect stop during an active turn without invoking PI.
+    const steerOps: WindowsBrowserRequest[] = [];
+    const steerTab = `web-${randomUUID()}`;
+    const steerGrant = randomUUID();
+    const steerLease = randomUUID();
+    const steerPiInputs: ConversationAgentInput[] = [];
+    let releaseFirstTurn: (() => void) | undefined;
+    const firstTurnStarted = new Promise<void>((resolve) => {
+      releaseFirstTurn = resolve;
+    });
+    let finishFirstTurn: (() => void) | undefined;
+    const firstTurnGate = new Promise<void>((resolve) => {
+      finishFirstTurn = resolve;
+    });
+    const steerLogger = createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
+      write(_c, _e, done) { done(); },
+    }));
+    const steerApp = buildApp(config, steerLogger, {
+      modules: [
+        createConversationModule(),
+        createBrowserAgentModule(createBrowserAgent(
+          { decide: async () => ({ operation: 'scroll_stop', confidence: 0.96, completesGoal: true }) },
+          { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+        )),
+      ],
+      auth: async () => ({ objectId: ownerId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      conversationStore: {
+        getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+        addMessage: async (m: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => ({ id: 'm-' + randomUUID(), ...m, at: new Date() }),
+        getDanMessagesAfter: async () => [],
+        readRecentUserMessages: async () => [],
+      } as unknown as ConversationStore,
+      piAgent: {
+        async *stream(input) {
+          steerPiInputs.push(input);
+          if (steerPiInputs.length === 1) {
+            releaseFirstTurn?.();
+            await firstTurnGate;
+          }
+          yield 'First turn done.';
+        },
+      },
+      reflexClassifier: {
+        classify: async (text, targets) => {
+          if (text.toLowerCase().includes('stop')) {
+            return {
+              addressed: true,
+              intent: 'action',
+              confidence: 0.97,
+              needsConfirmation: false,
+              wholeRequest: true,
+              target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null,
+            };
+          }
+          return {
+            addressed: true,
+            intent: 'question',
+            confidence: 0.96,
+            needsConfirmation: false,
+            wholeRequest: false,
+            target: null,
+          };
+        },
+      },
+      toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+    });
+    apps.push(steerApp);
+    const steerConn = steerApp.workspaceCommands.connect(ownerId, () => true, false, steerLease);
+    steerApp.workspaceCommands.updateSnapshot(ownerId, steerConn.sessionId, {
+      device: { kind: 'desktop' },
+      windows: [{ viewId: steerTab, title: 'DR' }],
+      contextPanelOpen: false,
+    } as WorkspaceSnapshot, steerLease);
+    steerApp.workspaceCommands.windowsBrowser.connect(ownerId, steerConn.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      steerOps.push(frame);
+      setImmediate(() => {
+        steerApp.workspaceCommands.windowsBrowser.receipt(ownerId, steerConn.sessionId, frame.id, frame.tabId, true, {
+          acted: true,
+          action: 'scroll',
+          scrollState: 'stopped',
+        });
+      });
+      return true;
+    });
+    const steerOrigin: WindowsTurnOrigin = { ownerId, clientId: steerLease, surface: 'browser', tabId: steerTab, grant: steerGrant };
+    steerApp.workspaceCommands.recordWindowsBrowserSnapshot(steerOrigin, steerTab, {
+      supportsContinuousScroll: true,
+      snapshotId: 'steer-snap-1',
+      url: 'https://www.dr.dk/',
+    });
+    steerApp.workspaceCommands.recordWindowsBrowserScrollAct(steerOrigin, steerTab, {
+      mode: 'continuous',
+      direction: 'down',
+      scrollState: 'running',
+    });
+
+    const activeTurnPromise = steerApp.inject({
+      method: 'POST',
+      url: '/conversation/sessions/888/turns',
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+      payload: {
+        text: 'Summarize this article slowly',
+        windowsOrigin: { sessionId: steerConn.sessionId, surface: 'browser', tabId: steerTab },
+        sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: steerTab, grant: steerGrant } },
+      },
+    });
+    await firstTurnStarted;
+    const steerRes = await steerApp.inject({
+      method: 'POST',
+      url: '/conversation/sessions/888/steer',
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+      payload: { text: 'Stop scrolling' },
+    });
+    expect(steerRes.statusCode).toBe(202);
+    // Stop was sent IMMEDIATELY during /steer with ZERO inspect round-trips, BEFORE first turn finished!
+    expect(steerOps).toHaveLength(1);
+    expect(steerOps[0]).toMatchObject({
+      kind: 'act',
+      tabId: steerTab,
+      input: { tabId: steerTab, snapshotId: 'steer-snap-1', action: 'scroll', mode: 'stop' },
+    });
+    finishFirstTurn?.();
+    const activeTurnRes = await activeTurnPromise;
+    expect(activeTurnRes.statusCode).toBe(200);
+    expect(activeTurnRes.body).toContain('Stopped continuous scrolling on the shared browser page.');
+    // Standalone scroll stop did NOT invoke PI a second time.
+    expect(steerPiInputs).toHaveLength(1);
+
+    // 3. Combined #2553 + #2563 v2 route preserves YouTube, explicit new tabs dr.dk/tv2.dk (EN/DA), and cookie-consent confirmation wording.
+    const v2Grant = randomUUID();
+    const v2Origin: WindowsTurnOrigin = { ownerId, clientId: lease, surface: 'browser', tabId, grant: v2Grant };
+    const sentV2Bodies: Array<Record<string, unknown>> = [];
+    const openedCalls: Array<Record<string, unknown>> = [];
+    const fakeBrowserTool: RegisteredTool = {
+      name: 'browser_do',
+      moduleId: 'core',
+      description: 'Internal browser',
+      reflexSafe: true,
+      inputSchema: { type: 'object', properties: {} },
+      execute: async (input) => {
+        openedCalls.push(input as Record<string, unknown>);
+        return {
+          status: 'completed',
+          acted: false,
+          navigated: true,
+          browser: 'internal browser',
+          tabId,
+          steps: 1,
+          result: 'Opened.',
+        };
+      },
+    };
+    const v2DecisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://decision.test/v1/systemone',
+      model: 'system-one-test',
+      token: 'test-token',
+    };
+    let nextChoiceKey = 'open_web_youtube';
+    const v2Classifier = createJevReflexClassifier(
+      async () => v2DecisionTarget,
+      (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentV2Bodies.push(body);
+        const questions = body.questions as Record<string, { type: string; criteria?: Record<string, string> }>;
+        const answers: Record<string, unknown> = {};
+        for (const [qKey, q] of Object.entries(questions)) {
+          if (q.type === 'noul') {
+            answers[qKey] = { type: 'noul', noul: 0.01 };
+          } else if (q.criteria) {
+            const fallback = Object.hasOwn(q.criteria, 'none') ? 'none' : Object.keys(q.criteria)[0]!;
+            answers[qKey] = { type: 'choice', choice: fallback, confidence: 0.99 };
+          }
+        }
+        answers.addressed = { type: 'noul', noul: 0.99 };
+        answers.intent = { type: 'choice', choice: 'action', confidence: 0.99 };
+        answers.whole_request = { type: 'noul', noul: 0.99 };
+        answers.needs_confirmation = { type: 'noul', noul: 0.01 };
+        if (questions.win_app_route) answers.win_app_route = { type: 'choice', choice: 'noncommand', confidence: 0.99 };
+        if (questions.win_app_single_action) answers.win_app_single_action = { type: 'noul', noul: 0.99 };
+        if (questions.win_app_pi_analysis) answers.win_app_pi_analysis = { type: 'noul', noul: 0.01 };
+        if (questions.win_app_requires_confirmation) answers.win_app_requires_confirmation = { type: 'noul', noul: 0.01 };
+        if (questions.target?.criteria && Object.hasOwn(questions.target.criteria, nextChoiceKey)) {
+          answers.target = { type: 'choice', choice: nextChoiceKey, confidence: 0.98 };
+        } else {
+          const matchPartition = Object.entries(questions).find(
+            ([qKey, q]) => qKey.startsWith('target_') && q.criteria && Object.hasOwn(q.criteria, nextChoiceKey),
+          );
+          const groupKey = matchPartition
+            ? `group_${matchPartition[0].slice('target_'.length).replace(/_\d+$/u, '')}`
+            : 'group_windows';
+          answers.target = { type: 'choice', choice: groupKey, confidence: 0.98 };
+          for (const [qKey, q] of Object.entries(questions)) {
+            if (!qKey.startsWith('target_')) continue;
+            answers[qKey] = {
+              type: 'choice',
+              choice: q.criteria && Object.hasOwn(q.criteria, nextChoiceKey) ? nextChoiceKey : 'none',
+              confidence: 0.98,
+            };
+          }
+        }
+        if (questions.spoken_domain_start) {
+          answers.spoken_domain_start = { type: 'choice', choice: 'none', confidence: 0.99 };
+          answers.spoken_domain_end = { type: 'choice', choice: 'none', confidence: 0.99 };
+          answers.spoken_domain_separator = { type: 'choice', choice: 'none', confidence: 0.99 };
+        }
+        return new Response(JSON.stringify({ answers }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as typeof fetch,
+    );
+    const v2Req = (): FastifyRequest => ({
+      ...makeReq(true),
+      sharedScreenContext: { screenDescription: 'DR', windowsTab: { id: tabId, grant: v2Grant } },
+      server: {
+        ...makeReq(true).server,
+        jarvisTools: {
+          list: () => [workspaceCommandTool, fakeBrowserTool],
+          get: (name: string) => (name === 'browser_do' ? fakeBrowserTool : name === 'workspace_command' ? workspaceCommandTool : undefined),
+        },
+      },
+    }) as unknown as FastifyRequest;
+
+    const test58Cases: ReadonlyArray<{ text: string; choiceKey: string; expectedUrl: string; newTab?: true }> = [
+      { text: 'Open YouTube', choiceKey: 'open_web_youtube', expectedUrl: 'https://www.youtube.com/' },
+      { text: 'Open dr.dk in a new tab', choiceKey: 'open_web_url_new_tab', expectedUrl: 'https://dr.dk/', newTab: true },
+      { text: 'Åbn dr.dk i en ny fane', choiceKey: 'open_web_url_new_tab', expectedUrl: 'https://dr.dk/', newTab: true },
+      { text: 'Open tv2.dk in a new tab', choiceKey: 'open_web_url_new_tab', expectedUrl: 'https://tv2.dk/', newTab: true },
+      { text: 'Åbn tv2.dk i en ny fane', choiceKey: 'open_web_url_new_tab', expectedUrl: 'https://tv2.dk/', newTab: true },
+    ];
+    for (const [idx, tc] of test58Cases.entries()) {
+      nextChoiceKey = tc.choiceKey;
+      const req = v2Req();
+      const out = await windowsTurn.run(v2Origin, () =>
+        runReflexTurn(req, v2Classifier, tc.text, `9970-${idx}`, AbortSignal.timeout(5_000), {
+          source: 'chat',
+          budgetMs: 5_000,
+        }));
+      expect(req.log.warn, tc.text).not.toHaveBeenCalled();
+      expect(out, tc.text).toMatchObject({ tool: 'browser_do', terminalStatus: 'completed' });
+      expect(openedCalls.at(-1), tc.text).toEqual(
+        tc.newTab ? { goal: `Open ${tc.expectedUrl}`, url: tc.expectedUrl, newTab: true } : { goal: `Open ${tc.expectedUrl}`, url: tc.expectedUrl },
+      );
+      const q = sentV2Bodies.at(-1)!.questions as Record<string, { instructions?: string }>;
+      expect(q.win_app_route, tc.text).toBeDefined();
+      expect(q.win_app_control_target, tc.text).toBeDefined();
+      expect(q.needs_confirmation?.instructions, tc.text).toContain('cookie-consent');
+      expect(q.needs_confirmation?.instructions, tc.text).toContain('system-permission');
     }
   });
 });

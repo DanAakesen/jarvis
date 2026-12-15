@@ -7,7 +7,12 @@ import { isWorkspaceFastPathOperation, maxWindowsScreenControls } from './worksp
 import { quotedTitle } from './workspace-context.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
-import { isOpenedUnverifiedBrowserResult, type BrowserActionOutcome } from './browser-agent.js';
+import {
+  isOpenedUnverifiedBrowserResult,
+  stopSharedBrowserContinuousScroll,
+  type BrowserActionOutcome,
+} from './browser-agent.js';
+import type { SharedTabScrollState } from './windows-browser.js';
 import {
   buildSpokenDomainTokenPlan,
   listWindowsWebDestinations,
@@ -511,6 +516,7 @@ export interface ReflexContext {
   readonly windows?: {
     readonly surface: WindowsTurnOrigin['surface'];
     readonly sharedTab: boolean;
+    readonly sharedTabScroll?: SharedTabScrollState;
   };
   /** Present on Windows turns so Decision augments the same single request with #2563 v2 control/show-data questions when negotiated. */
   readonly windowsV2?: WindowsV2ReflexContext;
@@ -965,7 +971,7 @@ export function createJevReflexClassifier(
           } : {}),
           needs_confirmation: {
             type: 'noul',
-            instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, opening, selecting or resuming an item its screen lists, opening a web address Dan wrote or spoke or a listed website in the internal browser, and non-destructive navigation/scroll/read/click/type actions on a shared internal browser tab are reversible and need no confirmation.',
+            instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, opening, selecting or resuming an item its screen lists, staging a reversible Home layout draft widget add/remove control, opening a web address Dan wrote or spoke or a listed website in the internal browser, and non-destructive navigation, single or continuous scrolling, stopping scrolling, reading, clicking an explicitly requested page or cookie-consent button, or typing on a shared internal browser tab are reversible and need no confirmation.',
           },
         };
         if (isStreaming || includeVoiceCompleteCommand) {
@@ -987,15 +993,28 @@ export function createJevReflexClassifier(
             criteria: contradictedActionChoices,
           };
         }
+        const sharedScroll = context?.windows?.sharedTab ? context.windows.sharedTabScroll : undefined;
         return {
           model,
           state: {
             text: stateText,
             // Without this, Jev judged every voice turn as "not addressed" (L105).
-            situation: 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, so his requests—including brief acknowledgements or continuations—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.',
+            situation: sharedScroll?.continuousScrollActive
+              ? 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, and continuous scrolling is currently running on the shared internal browser tab. Brief commands like "stop" or "hold" are addressed to Jarvis to stop scrolling unless Dan clearly means something else (such as media playback or a background task). Voice transcripts can contain background speech or noise fragments.'
+              : 'Dan is speaking or typing directly to Jarvis in Jarvis\'s own chat or voice interface, so his requests—including brief acknowledgements or continuations—are addressed to Jarvis unless he is clearly talking to someone else. Voice transcripts can contain background speech or noise fragments.',
             ...(spokenState ? { text_tokens: spokenState.plan.tokens.map((token, index) => `${index}: ${token}`) } : {}),
             ...(isStreaming ? { already_executed: context!.executed!.slice(-8) } : {}),
-            ...(context?.windows ? { windows_surface: context.windows.surface, windows_tab_shared: context.windows.sharedTab } : {}),
+            ...(context?.windows ? {
+              windows_surface: context.windows.surface,
+              windows_tab_shared: context.windows.sharedTab,
+              ...(sharedScroll ? {
+                windows_shared_scroll: {
+                  supportsContinuousScroll: sharedScroll.supportsContinuousScroll,
+                  continuousScrollActive: sharedScroll.continuousScrollActive,
+                  ...(sharedScroll.lastScrollDirection ? { lastScrollDirection: sharedScroll.lastScrollDirection } : {}),
+                },
+              } : {}),
+            } : {}),
           },
           questions,
         };
@@ -2623,6 +2642,17 @@ export interface ReflexTargetOptions {
   readonly extraWindowsTargets?: WindowsCommandTargetProvider;
 }
 
+function effectiveSharedTabOrigin(
+  request: FastifyRequest,
+  origin: WindowsTurnOrigin | undefined,
+): WindowsTurnOrigin | undefined {
+  if (!origin?.tabId) return undefined;
+  if (origin.grant) return origin;
+  const tab = request.sharedScreenContext?.windowsTab;
+  if (tab && tab.id === origin.tabId) return { ...origin, grant: tab.grant };
+  return undefined;
+}
+
 export async function reflexTargets(request: FastifyRequest, browserGoal?: string, options: ReflexTargetOptions = {}): Promise<ReflexTarget[]> {
   const workspace = request.principal
     ? request.server.workspaceCommands.snapshot(request.principal.objectId) : undefined;
@@ -2646,6 +2676,10 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
   const windows = origin !== undefined && origin.ownerId === request.principal?.objectId;
   const tools = request.server.jarvisTools.list();
   const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
+  const sharedOrigin = windows && sharedTab ? effectiveSharedTabOrigin(request, origin) : undefined;
+  const sharedTabScroll = sharedOrigin?.tabId
+    ? request.server.workspaceCommands.windowsBrowserScrollState?.(sharedOrigin, sharedOrigin.tabId)
+    : undefined;
   const turnEnding = options.turnEnding !== false;
   // On Windows desktop/browser turns (not the compact widget, and not when another non-browser screen is required),
   // expose all allowed web destinations (trusted sites + any explicit URLs in the message) as typed choices so Decision
@@ -2666,6 +2700,7 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
       turnEnding,
       health: request.server.jarvisTools.get('health_query')?.moduleId === 'health',
       ...(sharedTab ? { sharedTab: true } : {}),
+      ...(sharedTabScroll ? { sharedTabScroll } : {}),
       ...(webDestinations.length > 0 ? { webDestinations } : {}),
       ...(extraTargets && extraTargets.length > 0 ? { extraTargets } : {}),
     } : undefined,
@@ -2686,6 +2721,8 @@ export interface WindowsReflexOptions {
   readonly webDestinations?: readonly WebDestination[];
   /** An internal browser tab is shared with this turn, so a browser page task acts on its current page. */
   readonly sharedTab?: boolean;
+  /** Current same-tab, same-grant scroll capability and recent direction for the shared internal browser tab. */
+  readonly sharedTabScroll?: SharedTabScrollState;
   /** Additive Windows command targets supplied by future #2563 modules (show-data/edits). */
   readonly extraTargets?: readonly ReflexTarget[];
 }
@@ -2757,6 +2794,9 @@ export function webOpenReply(name: string, outcome: ToolCallOutcome, result: unk
 const browserActionOutcomeReplies: Readonly<Record<BrowserActionOutcome, string>> = {
   scrolled_down: 'Scrolled down on the shared browser page.',
   scrolled_up: 'Scrolled up on the shared browser page.',
+  continuous_scroll_started_down: 'Started continuous scrolling down on the shared browser page.',
+  continuous_scroll_started_up: 'Started continuous scrolling up on the shared browser page.',
+  continuous_scroll_stopped: 'Stopped continuous scrolling on the shared browser page.',
   at_bottom: 'The shared browser page is already at the bottom, so nothing was scrolled.',
   at_top: 'The shared browser page is already at the top, so nothing was scrolled.',
   scroll_down_unverified: 'I sent one scroll down command on the shared browser page, but could not verify movement. I did not scroll again.',
@@ -3097,7 +3137,55 @@ export function createReflexTargets(
       if (typeof browserGoal === 'string' && browserGoal.trim().length > 0 && browserGoal.length <= 4_000) {
         if (windows) {
           if (windows.sharedTab) {
-            const scope = 'perform a page action (scroll, click, type, select, or key) on the page already open in the shared internal browser tab';
+            const scrollState = windows.sharedTabScroll;
+            if (scrollState?.supportsContinuousScroll === true && scrollState.snapshotId) {
+              const stopScope = 'stop continuous scrolling on the shared internal browser tab';
+              const stopTool: RegisteredTool = {
+                ...tool,
+                async execute(_input, req, sig) {
+                  const activeOrigin = effectiveSharedTabOrigin(req, windowsTurn.getStore());
+                  if (!activeOrigin?.tabId || !activeOrigin.grant) {
+                    throw new ToolRefusal('This turn has no shared internal browser tab to stop scrolling.');
+                  }
+                  const stopped = await stopSharedBrowserContinuousScroll(req, activeOrigin, sig);
+                  if (!stopped) {
+                    throw new ToolRefusal('The shared internal browser tab does not currently support continuous scrolling or has no current page snapshot.');
+                  }
+                  return {
+                    status: 'completed',
+                    acted: true,
+                    navigated: false,
+                    actionOutcome: stopped.actionOutcome,
+                    browser: 'Jarvis internal browser',
+                    tabId: stopped.tabId,
+                    steps: 1,
+                    result: stopped.detail,
+                  };
+                },
+              };
+              const stopDescription = scrollState.continuousScrollActive
+                ? `${stopScope} (choose for "stop", "hold", "stop scrolling", "stop med at scrolle" while continuous scrolling is running; do NOT choose for unrelated stops such as pausing media playback, pausing a background task, or stopping Jarvis from speaking)`
+                : `${stopScope} (choose ONLY when Dan explicitly asks to stop scrolling such as "stop scrolling" or "stop med at scrolle"; do NOT choose for bare "stop" or unrelated stops such as media playback or pausing a task)`;
+              targets.push({
+                choice: 'browser_shared_scroll_stop',
+                tool: stopTool,
+                arguments: { goal: 'stop continuous scrolling' },
+                description: stopDescription,
+                ...(terminalWindows ? {
+                  windowsCommand: true,
+                  turnScope: stopScope,
+                  turnReply: (outcome, result) => browserSharedTerminal(outcome, result).reply,
+                  turnStatus: (outcome, result) => browserSharedTerminal(outcome, result).status,
+                } : {}),
+              });
+            }
+            const scrollNote = scrollState?.supportsContinuousScroll
+              ? ', including starting explicit continuous/slow reading scroll'
+              : '';
+            const followUpNote = scrollState?.lastScrollDirection
+              ? ` or continuing a short follow-up scroll ("a little more" / "lidt mere") ${scrollState.lastScrollDirection}`
+              : '';
+            const scope = `perform a page action (scroll${scrollNote}${followUpNote}, click a visible page or cookie-consent button, type, select, or key) on the page already open in the shared internal browser tab`;
             targets.push({
               choice: 'browser_shared_page',
               tool,
@@ -3442,9 +3530,17 @@ export async function runReflexTurn(
       }
 
       const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
+      const sharedOrigin = windows && sharedTab ? effectiveSharedTabOrigin(request, origin) : undefined;
+      const sharedTabScroll = sharedOrigin?.tabId
+        ? request.server.workspaceCommands.windowsBrowserScrollState?.(sharedOrigin, sharedOrigin.tabId)
+        : undefined;
       const windowsContext: ReflexContext | undefined = windows && options.turnEnding !== false
         ? {
-          windows: { surface: origin.surface, sharedTab },
+          windows: {
+            surface: origin.surface,
+            sharedTab,
+            ...(sharedTabScroll ? { sharedTabScroll } : {}),
+          },
           windowsV2: {
             request,
             channel: v2Channel,
@@ -3718,3 +3814,84 @@ export function takeFastPathAnswer(ownerId: string, channel: 'chat' | 'voice', s
   answeredTurns.delete(key);
   return entry && Date.now() - entry.at <= answeredTurnTtlMs ? entry.note : undefined;
 }
+
+export interface ActiveScrollStopOutcome {
+  readonly stopped: boolean;
+  readonly wholeRequest: boolean;
+  readonly reply: string;
+  readonly note: string;
+}
+
+/**
+ * Promptly checks an active-turn utterance (Chat /steer or Voice non-delegated barge-in) and stops active
+ * continuous scrolling on the exact same shared Windows internal browser tab without waiting for PI or re-inspecting.
+ * Zero-cost no-op unless continuous scrolling is currently active on this exact (owner, session, tabId, grant).
+ */
+export async function tryStopActiveWindowsContinuousScroll(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  text: string,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+): Promise<ActiveScrollStopOutcome | null> {
+  const trimmed = text.trim();
+  const effectiveOrigin = effectiveSharedTabOrigin(request, origin);
+  if (!trimmed || !effectiveOrigin?.tabId || !effectiveOrigin.grant) return null;
+  if (effectiveOrigin.ownerId !== request.principal?.objectId) return null;
+  const broker = request.server.workspaceCommands;
+  if (!broker) return null;
+  const known = broker.windowsBrowserScrollState?.(effectiveOrigin, effectiveOrigin.tabId);
+  if (!known?.supportsContinuousScroll || !known.continuousScrollActive || !known.snapshotId) {
+    return null;
+  }
+  const browserDo = request.server.jarvisTools.get('browser_do');
+  if (!browserDo?.reflexSafe) return null;
+  const stopScope = 'stop continuous scrolling on the shared internal browser tab';
+  const stopTarget: ReflexTarget = {
+    choice: 'browser_shared_scroll_stop',
+    tool: browserDo,
+    arguments: { goal: 'stop continuous scrolling' },
+    description: `${stopScope} (choose for "stop", "hold", "stop scrolling", "stop med at scrolle" while continuous scrolling is running; do NOT choose for unrelated stops such as pausing media playback, pausing a background task, cancelling a Jarvis reply, or any non-scroll request — choose main_agent instead)`,
+    windowsCommand: true,
+    turnScope: stopScope,
+  };
+  const classifySignal = AbortSignal.any([signal, AbortSignal.timeout(2_500)]);
+  let classification: ReflexClassification | JevFailure | null;
+  try {
+    classification = await classifier.classify(trimmed, [stopTarget], classifySignal, {
+      windows: { surface: effectiveOrigin.surface, sharedTab: true, sharedTabScroll: known },
+    });
+  } catch {
+    return null;
+  }
+  if (!classification || isJevFailure(classification)) return null;
+  if (!classification.addressed ||
+      classification.intent !== 'action' ||
+      classification.needsConfirmation ||
+      classification.confidence < reflexAddressedThreshold ||
+      classification.target?.choice !== 'browser_shared_scroll_stop') {
+    return null;
+  }
+  const wholeRequest = classification.wholeRequest === true;
+  try {
+    const stopped = await stopSharedBrowserContinuousScroll(request, effectiveOrigin, signal);
+    if (!stopped) return null;
+    return {
+      stopped: true,
+      wholeRequest,
+      reply: browserActionOutcomeReplies.continuous_scroll_stopped,
+      note: 'Fast path already stopped continuous scrolling on the shared internal browser tab (confirmed). Do not repeat browser_do to stop scrolling.',
+    };
+  } catch (error) {
+    if (error instanceof ToolFailure) {
+      return {
+        stopped: false,
+        wholeRequest,
+        reply: browserActionOutcomeReplies.acted_unverified,
+        note: 'Fast path attempted to stop continuous scrolling on the shared internal browser tab, but confirmation failed; do not claim it stopped or blindly repeat browser_do.',
+      };
+    }
+    return null;
+  }
+}
+

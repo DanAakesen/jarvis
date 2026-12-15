@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
 import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
-import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, windowsOriginSchema, type WindowsOriginInput } from './windows-origin.js';
+import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
 import { chatBlockLimits, type ConversationSearchPage } from '@jarvis/contracts';
@@ -41,6 +41,7 @@ import {
   rememberFastPathAnswer,
   runReflexTurn,
   takeFastPathAnswer,
+  tryStopActiveWindowsContinuousScroll,
   windowsReflexBudgetMs,
 } from './reflex.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
@@ -212,16 +213,23 @@ const steeringMessagesSchema = {
   additionalProperties: false,
 };
 
+interface PendingChatFollowUp {
+  readonly message: ConversationSteeringMessage;
+  readonly fastPathReply?: string;
+  readonly fastPathNote?: string;
+}
+
 interface ActiveChatTurn {
   readonly sessionId: string;
   readonly language: ConversationLanguage;
   readonly runtimeTest?: 'current' | 'copilot';
+  readonly windowsOrigin?: WindowsTurnOrigin;
   rootMessageId: string;
   phase: 'model' | 'tools' | 'finishing';
   consumedThrough: string;
   roundController: AbortController | null;
   steeringWrites: Promise<void>;
-  readonly pendingFollowUps: ConversationSteeringMessage[];
+  readonly pendingFollowUps: PendingChatFollowUp[];
 }
 
 function validId(value: string): boolean {
@@ -649,10 +657,14 @@ return {
       const visualTurnKey = visualContext?.turnId ?? visualContext?.frameId;
       const sourceItemId = visualTurnKey === undefined ? undefined
         : `screen:chat:${createHash('sha256').update(`${sessionId}:${visualTurnKey}`).digest('hex')}`;
+      const turnWindowsOrigin = origin && sharedTab && origin.tabId === sharedTab.id
+        ? { ...origin, grant: sharedTab.grant }
+        : origin;
       const activeTurn: ActiveChatTurn = {
         sessionId,
         language: session.language,
         ...(session.runtimeTest ? { runtimeTest: session.runtimeTest } : {}),
+        ...(turnWindowsOrigin ? { windowsOrigin: turnWindowsOrigin } : {}),
         rootMessageId: '',
         phase: 'model',
         consumedThrough: '',
@@ -828,6 +840,9 @@ return {
 ${fastPathNote}` : earlierAnswer;
           let turnMessageId = userMessage.id;
           let turnText = text;
+          let turnFastPathNote = fastPathNote;
+          let turnFastPathReply: string | undefined;
+          let turnFastPathAnswer: string | undefined;
           let isSteering = false;
           let firstTurnTokenLogged = false;
           while (!controller.signal.aborted) {
@@ -866,100 +881,112 @@ ${fastPathNote}` : earlierAnswer;
               }
             });
             try {
-              const proactiveContext = session.runtimeTest ? undefined
-                : await app.proactiveConversationContext?.read(request.principal!.objectId);
-              if (origin && piRequested) {
-                bindWindowsTurn(turnMessageId, origin);
-                windowsMessages.add(turnMessageId);
-              }
-              if (piRequested && request.sharedScreenContext) {
-                // The PI agent calls its tools in requests of their own; they find the shared page by this message.
-                rememberSharedScreen(turnMessageId, request.sharedScreenContext);
-                sharedScreenMessages.add(turnMessageId);
-              }
-              // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
-              const screenNote = origin ? app.workspaceCommands.windowsScreen(origin) : undefined;
-              agentIterator = agent.stream({
-                messageId: turnMessageId,
-                ...(origin ? { windowsSurface: origin.surface } : {}),
-                ...(screenNote ? { windowsScreen: screenNote } : {}),
-                ...(fastPathNote && turnMessageId === userMessage.id ? { fastPathNote } : {}),
-                ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
-                requestId: request.id,
-                agentSessionId,
-                text: turnText,
-                ...(proactiveContext ? { proactiveContext } : {}),
-                turnId: activeTurn.rootMessageId,
-                ...(piRequested ? { sessionId } : {}),
-                onAgentPhaseTimings: (timings) => {
-                  const replyTimings: AgentPhaseTimings = {};
-                  for (const phase of CHAT_AGENT_PHASES) {
-                    const durationMs = timings[phase];
-                    if (durationMs !== undefined) replyTimings[phase] = durationMs;
-                  }
-                  agentPhaseTimings = Object.keys(replyTimings).length > 0 ? replyTimings : undefined;
-                  for (const phase of [...CHAT_AGENT_PHASES, ...CHAT_AGENT_DIAGNOSTIC_PHASES]) {
-                    const durationMs = timings[phase];
-                    if (durationMs !== undefined) {
-                      request.log.info({ msg: 'chat.latency', phase, durationMs }, 'chat.latency');
-                    }
-                  }
-                },
-                onAgentSessionTelemetry: (telemetry) => {
-                  request.log.info({ ...telemetry }, 'chat.agent_session');
-                },
-                ...(isSteering ? { steering: true } : {}),
-                ...(!isSteering && agentVisualContext !== undefined
-                  ? { visualContext: agentVisualContext, sessionId,
-                    onVisualResult: (result: ConversationVisualResult) => { visualResult = result; } }
-                  : {}),
-                ...(!isSteering && attachmentContext.length > 0
-                  ? { attachments: attachmentContext }
-                  : {}),
-              }, authorization, signal)[Symbol.asyncIterator]();
-              let next = agentIterator.next();
-              while (true) {
-                const result = await Promise.race([
-                  next.then(chunk => ({ chunk })),
-                  invitationReady.then(() => null),
-                ]);
-                while (invitations.length) yield invitations.shift()!;
-                invitationReady = new Promise<void>(resolve => { wakeInvitation = resolve; });
-                if (result === null) continue;
-                const { chunk } = result;
-                if (chunk.done) break;
-                const delta = chunk.value;
-                if (typeof delta !== 'string') {
-                  const interim = partial.trimStart();
-                  const progress = delta.text.trimStart();
-                  // Progress is its own event. Text that was already streamed as reply is moved out of the reply; a repeated
-                  // or unmatched line is only shown as progress and never ends the turn.
-                  if (progress && interim.startsWith(progress)) {
-                    partial = interim.slice(progress.length);
-                    partialBytes = Buffer.byteLength(partial);
-                    lastCodeUnit = partial.charCodeAt(partial.length - 1);
-                  }
-                  yield streamEvent(delta.type, { text: delta.text });
-                  next = agentIterator.next();
-                  continue;
-                }
-                if (!firstByteLogged) {
-                  firstByteLogged = true;
-                  logChatLatency(request, 'agent_first_byte', agentStartedAt);
-                }
+              if (turnFastPathReply !== undefined) {
+                partial = turnFastPathReply;
                 if (!firstTurnTokenLogged) {
                   firstTurnTokenLogged = true;
                   logChatLatency(request, 'turn_first_token', turnStartedAt);
                 }
-                partialBytes += Buffer.byteLength(delta);
-                // Separately encoded surrogate halves cost six bytes. Once joined they cost four.
-                const first = delta.charCodeAt(0);
-                if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff && first >= 0xdc00 && first <= 0xdfff) partialBytes -= 2;
-                if (delta.length) lastCodeUnit = delta.charCodeAt(delta.length - 1);
-                if (partialBytes > 512 * 1024) throw new Error('Chat response exceeded the size limit');
-                partial += delta;
-                yield streamEvent('delta', { text: delta });
-                next = agentIterator.next();
+                yield streamEvent('delta', { text: partial });
+                if (turnFastPathAnswer) {
+                  rememberFastPathAnswer(request.principal!.objectId, 'chat', sessionId, turnFastPathAnswer);
+                }
+              } else {
+                const proactiveContext = session.runtimeTest ? undefined
+                  : await app.proactiveConversationContext?.read(request.principal!.objectId);
+                if (origin && piRequested) {
+                  bindWindowsTurn(turnMessageId, origin);
+                  windowsMessages.add(turnMessageId);
+                }
+                if (piRequested && request.sharedScreenContext) {
+                  // The PI agent calls its tools in requests of their own; they find the shared page by this message.
+                  rememberSharedScreen(turnMessageId, request.sharedScreenContext);
+                  sharedScreenMessages.add(turnMessageId);
+                }
+                // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
+                const screenNote = origin ? app.workspaceCommands.windowsScreen(origin) : undefined;
+                agentIterator = agent.stream({
+                  messageId: turnMessageId,
+                  ...(origin ? { windowsSurface: origin.surface } : {}),
+                  ...(screenNote ? { windowsScreen: screenNote } : {}),
+                  ...(turnFastPathNote ? { fastPathNote: turnFastPathNote } : {}),
+                  ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
+                  requestId: request.id,
+                  agentSessionId,
+                  text: turnText,
+                  ...(proactiveContext ? { proactiveContext } : {}),
+                  turnId: activeTurn.rootMessageId,
+                  ...(piRequested ? { sessionId } : {}),
+                  onAgentPhaseTimings: (timings) => {
+                    const replyTimings: AgentPhaseTimings = {};
+                    for (const phase of CHAT_AGENT_PHASES) {
+                      const durationMs = timings[phase];
+                      if (durationMs !== undefined) replyTimings[phase] = durationMs;
+                    }
+                    agentPhaseTimings = Object.keys(replyTimings).length > 0 ? replyTimings : undefined;
+                    for (const phase of [...CHAT_AGENT_PHASES, ...CHAT_AGENT_DIAGNOSTIC_PHASES]) {
+                      const durationMs = timings[phase];
+                      if (durationMs !== undefined) {
+                        request.log.info({ msg: 'chat.latency', phase, durationMs }, 'chat.latency');
+                      }
+                    }
+                  },
+                  onAgentSessionTelemetry: (telemetry) => {
+                    request.log.info({ ...telemetry }, 'chat.agent_session');
+                  },
+                  ...(isSteering ? { steering: true } : {}),
+                  ...(!isSteering && agentVisualContext !== undefined
+                    ? { visualContext: agentVisualContext, sessionId,
+                      onVisualResult: (result: ConversationVisualResult) => { visualResult = result; } }
+                    : {}),
+                  ...(!isSteering && attachmentContext.length > 0
+                    ? { attachments: attachmentContext }
+                    : {}),
+                }, authorization, signal)[Symbol.asyncIterator]();
+                let next = agentIterator.next();
+                while (true) {
+                  const result = await Promise.race([
+                    next.then(chunk => ({ chunk })),
+                    invitationReady.then(() => null),
+                  ]);
+                  while (invitations.length) yield invitations.shift()!;
+                  invitationReady = new Promise<void>(resolve => { wakeInvitation = resolve; });
+                  if (result === null) continue;
+                  const { chunk } = result;
+                  if (chunk.done) break;
+                  const delta = chunk.value;
+                  if (typeof delta !== 'string') {
+                    const interim = partial.trimStart();
+                    const progress = delta.text.trimStart();
+                    // Progress is its own event. Text that was already streamed as reply is moved out of the reply; a repeated
+                    // or unmatched line is only shown as progress and never ends the turn.
+                    if (progress && interim.startsWith(progress)) {
+                      partial = interim.slice(progress.length);
+                      partialBytes = Buffer.byteLength(partial);
+                      lastCodeUnit = partial.charCodeAt(partial.length - 1);
+                    }
+                    yield streamEvent(delta.type, { text: delta.text });
+                    next = agentIterator.next();
+                    continue;
+                  }
+                  if (!firstByteLogged) {
+                    firstByteLogged = true;
+                    logChatLatency(request, 'agent_first_byte', agentStartedAt);
+                  }
+                  if (!firstTurnTokenLogged) {
+                    firstTurnTokenLogged = true;
+                    logChatLatency(request, 'turn_first_token', turnStartedAt);
+                  }
+                  partialBytes += Buffer.byteLength(delta);
+                  // Separately encoded surrogate halves cost six bytes. Once joined they cost four.
+                  const first = delta.charCodeAt(0);
+                  if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff && first >= 0xdc00 && first <= 0xdfff) partialBytes -= 2;
+                  if (delta.length) lastCodeUnit = delta.charCodeAt(delta.length - 1);
+                  if (partialBytes > 512 * 1024) throw new Error('Chat response exceeded the size limit');
+                  partial += delta;
+                  yield streamEvent('delta', { text: delta });
+                  next = agentIterator.next();
+                }
               }
             } catch (error) {
               if (controller.signal.aborted) throw error;
@@ -980,9 +1007,11 @@ ${fastPathNote}` : earlierAnswer;
             await activeTurn.steeringWrites;
             if (controller.signal.aborted) break;
             // Each owner message needs its own activation. Tools verify and deduplicate writes against that message ID.
-            const nextFollowUp = piRequested ? activeTurn.pendingFollowUps.shift() : (await store.getDanMessagesAfter({
-              sessionId, after: activeTurn.consumedThrough, limit: 1,
-            }))[0];
+            const nextFollowUp: PendingChatFollowUp | undefined = piRequested
+              ? activeTurn.pendingFollowUps.shift()
+              : (await store.getDanMessagesAfter({
+                sessionId, after: activeTurn.consumedThrough, limit: 1,
+              })).map(message => ({ message }))[0];
             if (activationFailure) {
               if (!nextFollowUp) throw activationFailure;
               // Keep the failure in the transcript. Each admitted follow-up can still run independently.
@@ -1014,15 +1043,18 @@ ${fastPathNote}` : earlierAnswer;
                   sessionId,
                   role: 'jarvis',
                   text: partial,
-                  model: piRequested ? 'pi' : null,
+                  model: piRequested && turnFastPathReply === undefined ? 'pi' : null,
                   interrupted,
                   ...(partialBlocks.length > 0 ? { blocks: partialBlocks } : {}),
                 })
                 : null;
               if (partialMessage) yield streamEvent(interrupted ? 'interrupted' : 'continued', partialMessage);
-              activeTurn.consumedThrough = nextFollowUp.id;
-              turnMessageId = nextFollowUp.id;
-              turnText = nextFollowUp.text;
+              activeTurn.consumedThrough = nextFollowUp.message.id;
+              turnMessageId = nextFollowUp.message.id;
+              turnText = nextFollowUp.message.text;
+              turnFastPathReply = nextFollowUp.fastPathReply;
+              turnFastPathAnswer = nextFollowUp.fastPathReply !== undefined ? nextFollowUp.fastPathNote : undefined;
+              turnFastPathNote = nextFollowUp.fastPathReply === undefined ? nextFollowUp.fastPathNote : undefined;
               isSteering = true;
               activeTurn.roundController = null;
               continue;
@@ -1040,7 +1072,7 @@ ${fastPathNote}` : earlierAnswer;
               sessionId,
               role: 'jarvis',
               text: partial,
-              model: piRequested ? 'pi' : null,
+              model: piRequested && turnFastPathReply === undefined ? 'pi' : null,
               replyToTurnId: userMessage.id,
               ...(replyBlocks.length > 0 ? { blocks: replyBlocks } : {}),
               ...(app.replyNotificationsEnabled ? {
@@ -1181,7 +1213,26 @@ ${fastPathNote}` : earlierAnswer;
           saved, approvalDeciderFor(request), AbortSignal.timeout(10_000),
         );
         if (!activeTurn.runtimeTest) {
-          if (!handled) activeTurn.pendingFollowUps.push(saved);
+          if (!handled) {
+            const stopOutcome = activeTurn.windowsOrigin && app.reflexClassifier
+              ? await tryStopActiveWindowsContinuousScroll(
+                request,
+                app.reflexClassifier,
+                text,
+                activeTurn.windowsOrigin,
+                AbortSignal.timeout(5_000),
+              )
+              : null;
+            if (stopOutcome) {
+              activeTurn.pendingFollowUps.push({
+                message: saved,
+                ...(stopOutcome.wholeRequest ? { fastPathReply: stopOutcome.reply } : {}),
+                fastPathNote: stopOutcome.note,
+              });
+            } else {
+              activeTurn.pendingFollowUps.push({ message: saved });
+            }
+          }
         } else if (BigInt(saved.id) > BigInt(activeTurn.consumedThrough)) {
           if (handled) activeTurn.consumedThrough = saved.id;
           else if (activeTurn.phase === 'model') activeTurn.roundController?.abort();

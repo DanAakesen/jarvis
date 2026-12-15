@@ -13,7 +13,14 @@ import { createVoiceCredentialCache } from './credential-cache.js';
 import { createSessionLimits, SESSION_LIMIT_CHECK_MS, type SessionEndReason } from './session-limits.js';
 import { createVoiceStatusAnnouncer } from './status-updates.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
-import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer } from '../core/reflex.js';
+import {
+  rememberFastPathAnswer,
+  startWindowsVoiceFastPath,
+  takeFastPathAnswer,
+  tryStopActiveWindowsContinuousScroll,
+  type ActiveScrollStopOutcome,
+  type WindowsFastPathOutcome,
+} from '../core/reflex.js';
 import {
   commentaryParts, dataSize, FOUNDRY_VOICE_SCOPE, GPT_LIVE_DEPLOYMENT, isCompatibleLiveSessionFormat,
   endLateVoiceSession, LiveVoiceUsageTracker, parseVoiceEvent,
@@ -56,6 +63,8 @@ interface InputGroup {
   persistence?: Promise<ConversationMessage>;
   // A completed reply has been given to this turn, so a later delegation is a new request.
   answered?: boolean;
+  scrollStopAttempted?: boolean;
+  scrollStopTask?: Promise<ActiveScrollStopOutcome | null>;
   nextEventSequence: number;
 }
 
@@ -703,7 +712,9 @@ function registerVoiceRoute(
       clearInputWait();
       if (resumed) refreshActivity('input_resumed');
       if (!activeOutput && !group.answered && !group.delegationId && group.text.trim()) {
+        const quietGroup = group;
         inputWaitTimer = clock.setTimeout(() => {
+          maybeStopActiveWindowsScroll(quietGroup);
           waitingForDirectReply = true;
           refreshActivity('input_quiet');
           inputWaitTimer = clock.setTimeout(() => {
@@ -798,10 +809,20 @@ function registerVoiceRoute(
       const captureSignal = AbortSignal.any([signal, controller.signal]);
       const dispatchOrigin = resolveDispatchWindowsOrigin(group.windowsOrigin);
       if (dispatchOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
+      const preStop = group.scrollStopTask ? await group.scrollStopTask : null;
+      if (signal.aborted || controller.signal.aborted || !termination.isActive ||
+          pendingDelegationGroup !== group) return;
       // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up. A turn it answers is
       // timed from here, so its log covers Decision, the open and the read rather than only the handover to speech.
       const fastPathStartedAt = clock.now();
-      const fastPathRun = dispatchOrigin && app.reflexClassifier
+      const preStopFastPath: WindowsFastPathOutcome | undefined = preStop?.wholeRequest
+        ? {
+          reply: preStop.reply,
+          answerNote: preStop.note,
+          terminalStatus: preStop.stopped ? 'completed' : 'unverified',
+        }
+        : undefined;
+      const fastPathRun = !preStopFastPath && dispatchOrigin && app.reflexClassifier
         ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, dispatchOrigin, captureSignal, {
           mode: 'final',
           turnId: group.id,
@@ -813,10 +834,10 @@ function registerVoiceRoute(
         : undefined;
       // A turn the fast path answers needs no frame: its capture is abandoned rather than waited for.
       const windowsCaptureController = new AbortController();
-      const windowsCapture = dispatchOrigin
+      const windowsCapture = !preStopFastPath && dispatchOrigin
         ? windowsVision.capture(sendClient, AbortSignal.any([captureSignal, windowsCaptureController.signal]), turnText)
         : undefined;
-      const fastPath = fastPathRun ? await fastPathRun : undefined;
+      const fastPath = preStopFastPath ?? (fastPathRun ? await fastPathRun : undefined);
       if (fastPath?.reply) windowsCaptureController.abort();
       const visualContext = fastPath?.reply ? undefined
         : dispatchOrigin ? await windowsCapture : iphoneCapture?.context;
@@ -935,14 +956,44 @@ function registerVoiceRoute(
       queuedAudioBytes = 0;
     };
 
+    const maybeStopActiveWindowsScroll = (group: InputGroup): void => {
+      if (group.delegationId || group.scrollStopAttempted || !app.reflexClassifier) return;
+      const text = group.text.trim();
+      if (!text) return;
+      const dispatchOrigin = resolveDispatchWindowsOrigin(group.windowsOrigin);
+      if (!dispatchOrigin?.tabId || !dispatchOrigin.grant) return;
+      const known = app.workspaceCommands.windowsBrowserScrollState?.(dispatchOrigin, dispatchOrigin.tabId);
+      if (!known?.supportsContinuousScroll || !known.continuousScrollActive) return;
+      group.scrollStopAttempted = true;
+      const stopTask = tryStopActiveWindowsContinuousScroll(
+        request,
+        app.reflexClassifier,
+        text,
+        dispatchOrigin,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
+      ).then(outcome => {
+        if (outcome && sessionId && request.principal) {
+          rememberFastPathAnswer(request.principal.objectId, 'voice', sessionId, outcome.note);
+        }
+        return outcome;
+      }, () => null);
+      group.scrollStopTask = stopTask;
+      const tracked = stopTask.then(() => undefined);
+      delegationTasks.add(tracked);
+      void tracked.finally(() => delegationTasks.delete(tracked));
+    };
+
     const persistDirectGroup = (
       group: InputGroup,
       reason: 'direct_quiet' | 'before_output' | 'session_end',
-    ): Promise<void> => persistOwnerGroup(group, reason).then(() => undefined, (error: unknown) => {
-      if (controller.signal.aborted) return;
-      log.warn({ failure: safeFailure(error), language }, 'voice.direct_transcript_failed');
-      closeSession(1011, 'Voice turn could not be saved');
-    });
+    ): Promise<void> => {
+      if (reason !== 'session_end') maybeStopActiveWindowsScroll(group);
+      return persistOwnerGroup(group, reason).then(() => undefined, (error: unknown) => {
+        if (controller.signal.aborted) return;
+        log.warn({ failure: safeFailure(error), language }, 'voice.direct_transcript_failed');
+        closeSession(1011, 'Voice turn could not be saved');
+      });
+    };
 
     // GPT-Live starts answering while Dan's transcript still arrives. Closing the owner turn then would
     // split his sentence, so a direct turn is stored only once its input has been quiet.

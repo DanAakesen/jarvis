@@ -1,5 +1,5 @@
 import { DesktopPcChannel, registerDesktopPcRoutes } from './desktop-pc.js';
-import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type WindowsBrowserRequest } from './windows-browser.js';
+import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type SharedTabScrollState, type WindowsBrowserRequest } from './windows-browser.js';
 import { isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { quotedTitle } from './workspace-context.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -331,6 +331,42 @@ export class WorkspaceCommandBroker {
       throw new ToolRefusal('A new internal browser tab is opened only when Dan asks for one or has none, fresh and without another tab’s share, so nothing was opened.');
     }
     return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant);
+  }
+
+  windowsBrowserScrollState(origin: WindowsTurnOrigin | undefined, tabId: string): SharedTabScrollState | undefined {
+    if (!origin?.grant || !origin.tabId || origin.tabId !== tabId) return undefined;
+    const connection = this.originatingConnection(origin);
+    if (!connection) return undefined;
+    return this.windowsBrowser.scrollState(origin.ownerId, connection.sessionId, tabId, origin.grant);
+  }
+
+  recordWindowsBrowserSnapshot(
+    origin: WindowsTurnOrigin,
+    tabId: string,
+    snapshot: { readonly snapshotId: string; readonly url: string; readonly supportsContinuousScroll?: boolean },
+  ): void {
+    if (!origin.grant || !origin.tabId || origin.tabId !== tabId) return;
+    const connection = this.originatingConnection(origin);
+    if (!connection) return;
+    this.windowsBrowser.recordSnapshot(origin.ownerId, connection.sessionId, tabId, origin.grant, snapshot);
+  }
+
+  recordWindowsBrowserScrollAct(
+    origin: WindowsTurnOrigin,
+    tabId: string,
+    update: { readonly mode?: 'continuous' | 'stop'; readonly direction?: 'up' | 'down'; readonly scrollState?: 'running' | 'stopped' },
+  ): void {
+    if (!origin.grant || !origin.tabId || origin.tabId !== tabId) return;
+    const connection = this.originatingConnection(origin);
+    if (!connection) return;
+    this.windowsBrowser.recordScrollAct(origin.ownerId, connection.sessionId, tabId, origin.grant, update);
+  }
+
+  recordWindowsBrowserNonScrollAct(origin: WindowsTurnOrigin, tabId: string): void {
+    if (!origin.grant || !origin.tabId || origin.tabId !== tabId) return;
+    const connection = this.originatingConnection(origin);
+    if (!connection) return;
+    this.windowsBrowser.recordNonScrollAct(origin.ownerId, connection.sessionId, tabId, origin.grant);
   }
 
   /**

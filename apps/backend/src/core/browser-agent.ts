@@ -77,10 +77,23 @@ export interface BrowserSnapshot {
   readonly title: string;
   readonly url: string;
   readonly elements: readonly BrowserElement[];
+  readonly supportsContinuousScroll?: boolean;
 }
 
 export type BrowserOperation =
-  | 'click' | 'type' | 'type_focused' | 'keys' | 'select' | 'scroll_up' | 'scroll_down' | 'wait' | 'done' | 'blocked';
+  | 'click'
+  | 'type'
+  | 'type_focused'
+  | 'keys'
+  | 'select'
+  | 'scroll_up'
+  | 'scroll_down'
+  | 'scroll_continuous_up'
+  | 'scroll_continuous_down'
+  | 'scroll_stop'
+  | 'wait'
+  | 'done'
+  | 'blocked';
 
 export interface BrowserDecision {
   readonly operation: BrowserOperation;
@@ -93,6 +106,12 @@ export interface BrowserDecision {
   readonly completesGoal?: boolean;
 }
 
+export interface BrowserDecisionScrollContext {
+  readonly supportsContinuousScroll: boolean;
+  readonly continuousScrollActive: boolean;
+  readonly lastScrollDirection?: 'up' | 'down';
+}
+
 export interface BrowserDecisionInput {
   readonly goal: string;
   readonly step: number;
@@ -100,6 +119,8 @@ export interface BrowserDecisionInput {
   readonly snapshot: BrowserSnapshot;
   /** URL already opened in this task before step 1, when navigation ran first. */
   readonly navigatedUrl?: string;
+  /** Same-tab, same-grant scroll capability and recent direction on a shared Windows internal browser tab. */
+  readonly scrollContext?: BrowserDecisionScrollContext;
 }
 
 export interface BrowserJevPlanner {
@@ -189,6 +210,20 @@ export type BrowserActionInput =
     readonly tabId: string;
     readonly snapshotId: string;
     readonly elementIndex: number;
+    readonly action: 'scroll';
+    readonly direction: 'up' | 'down';
+    readonly mode: 'continuous';
+  }
+  | {
+    readonly tabId: string;
+    readonly snapshotId: string;
+    readonly action: 'scroll';
+    readonly mode: 'stop';
+  }
+  | {
+    readonly tabId: string;
+    readonly snapshotId: string;
+    readonly elementIndex: number;
     readonly action: 'wait';
     readonly waitMs: number;
   }
@@ -231,6 +266,9 @@ export interface SharedBrowserTaskInput {
 export type BrowserActionOutcome =
   | 'scrolled_down'
   | 'scrolled_up'
+  | 'continuous_scroll_started_down'
+  | 'continuous_scroll_started_up'
+  | 'continuous_scroll_stopped'
   | 'at_bottom'
   | 'at_top'
   | 'scroll_down_unverified'
@@ -627,10 +665,23 @@ function createJevQuestions(
   selectionValues: readonly string[],
   keyboardOptions: readonly KeySequence[],
   focusedTextValues: readonly string[],
-  internalBrowser?: { readonly shared: boolean },
+  internalBrowser?: {
+    readonly shared: boolean;
+    readonly supportsContinuousScroll?: boolean;
+    readonly continuousScrollActive?: boolean;
+    readonly lastScrollDirection?: 'up' | 'down';
+  },
 ): Record<string, unknown> {
   const nonScrollElements = elements.filter((element) => !isScrollAreaElement(element));
   const scrollAreaElements = elements.filter(isScrollAreaElement);
+  const supportsContinuousScroll = Boolean(internalBrowser?.shared && internalBrowser.supportsContinuousScroll === true);
+  const lastScrollDirection = internalBrowser?.shared ? internalBrowser.lastScrollDirection : undefined;
+  const followUpUpNote = lastScrollDirection === 'up'
+    ? ' Also choose this for a directionless follow-up scroll like "a little more" or "lidt mere" because the previous scroll on this page was upward.'
+    : '';
+  const followUpDownNote = lastScrollDirection === 'down'
+    ? ' Also choose this for a directionless follow-up scroll like "a little more" or "lidt mere" because the previous scroll on this page was downward.'
+    : '';
   const nonScrollChoices = Object.fromEntries([
     ['none', 'No suitable observed element.'],
     ...nonScrollElements.map(({ index, role, name }) => [
@@ -698,17 +749,30 @@ function createJevQuestions(
           : 'Choose a quoted option in a matching observed control.',
         scroll_up: scrollAreaElements.length > 0
           ? canScrollUpHint
-            ? 'Scroll upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below").'
-            : 'Scroll upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.'
-          : 'Scroll upward on the page or a matching observed element.',
+            ? `Perform one ordinary single scroll step upward on a listed scroll area whose direction hint allows up ("more above" or "more above and below").${followUpUpNote}${supportsContinuousScroll ? ' Do not use for explicit continuous/slow reading.' : ''}`
+            : `Perform one ordinary single scroll step upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.${followUpUpNote}`
+          : `Perform one ordinary single scroll step upward on the page or a matching observed element.${followUpUpNote}`,
         scroll_down: scrollAreaElements.length > 0
           ? canScrollDownHint
-            ? 'Scroll downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below").'
-            : 'Scroll downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.'
-          : 'Scroll downward on the page or a matching observed element.',
+            ? `Perform one ordinary single scroll step downward on a listed scroll area whose direction hint allows down ("more below" or "more above and below").${followUpDownNote}${supportsContinuousScroll ? ' Do not use for explicit continuous/slow reading.' : ''}`
+            : `Perform one ordinary single scroll step downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.${followUpDownNote}`
+          : `Perform one ordinary single scroll step downward on the page or a matching observed element.${followUpDownNote}`,
+        ...(supportsContinuousScroll ? {
+          scroll_continuous_up: scrollAreaElements.length > 0
+            ? canScrollUpHint
+              ? 'Start continuous slow scrolling upward on a listed scroll area for explicit continuous/slow reading (for example "scroll slowly up", "keep scrolling up", "scroll langsomt op", "bliv ved med at scrolle op"). Requires a listed scroll area.'
+              : 'Start continuous slow scrolling upward. Note: every listed scroll area currently reports "more below" (already at top), so scrolling up cannot move.'
+            : 'Continuous scrolling upward requires a listed scroll area; none is listed on this page.',
+          scroll_continuous_down: scrollAreaElements.length > 0
+            ? canScrollDownHint
+              ? 'Start continuous slow scrolling downward on a listed scroll area for explicit continuous/slow reading (for example "scroll slowly down", "keep scrolling down", "scroll langsomt ned", "bliv ved med at scrolle ned"). Requires a listed scroll area.'
+              : 'Start continuous slow scrolling downward. Note: every listed scroll area currently reports "more above" (already at bottom), so scrolling down cannot move.'
+            : 'Continuous scrolling downward requires a listed scroll area; none is listed on this page.',
+          scroll_stop: 'Stop continuous scrolling on this shared internal browser tab (for example "stop", "stop scrolling", "stop med at scrolle"). Requires no scroll area or direction.',
+        } : {}),
         wait: 'Wait briefly for a page change.',
         done: 'The requested goal appears complete (including when state.openedUrl already opened the requested page and no further page action was requested).',
-        blocked: 'The goal is unsafe, ambiguous, or cannot be performed.',
+        blocked: `The goal is unsafe, ambiguous, or cannot be performed.${internalBrowser?.shared && !supportsContinuousScroll ? ' Choose blocked if Dan explicitly asked for continuous/slow scrolling or stopping continuous scroll, because this browser does not support continuous scrolling.' : ''}${!lastScrollDirection ? ' Choose blocked if Dan asked to scroll "a little more" / "lidt mere" without a direction and no previous scroll direction exists on this page.' : ''}`,
       },
     },
     completes_goal: {
@@ -760,8 +824,18 @@ export function createJevBrowserPlanner(
     const jevModel = decision.model;
     const apiKey = decision.token;
     {
+      const sharedInternal = Boolean(panelTask.getStore() && windowsTurn.getStore()?.grant);
+      const supportsContinuousScroll = sharedInternal &&
+        (input.snapshot.supportsContinuousScroll === true || input.scrollContext?.supportsContinuousScroll === true);
       const internalBrowser = panelTask.getStore()
-        ? { shared: Boolean(windowsTurn.getStore()?.grant) }
+        ? {
+          shared: sharedInternal,
+          supportsContinuousScroll,
+          continuousScrollActive: Boolean(sharedInternal && input.scrollContext?.continuousScrollActive === true),
+          ...(sharedInternal && input.scrollContext?.lastScrollDirection
+            ? { lastScrollDirection: input.scrollContext.lastScrollDirection }
+            : {}),
+        }
         : undefined;
       const keyboardOptions = internalBrowser
         ? internalBrowser.shared ? internalBrowserKeySequencesFor(input.goal) : []
@@ -777,6 +851,13 @@ export function createJevBrowserPlanner(
           step: input.step,
           previousActions: input.previousActions,
           ...(input.navigatedUrl ? { openedUrl: input.navigatedUrl } : {}),
+          ...(internalBrowser?.shared ? {
+            scrollContext: {
+              supportsContinuousScroll: internalBrowser.supportsContinuousScroll,
+              continuousScrollActive: internalBrowser.continuousScrollActive,
+              ...(internalBrowser.lastScrollDirection ? { lastScrollDirection: internalBrowser.lastScrollDirection } : {}),
+            },
+          } : {}),
           application: internalBrowser ? 'jarvis-internal-browser' : 'chrome',
           commonShortcuts: internalBrowser
             ? internalBrowser.shared
@@ -833,8 +914,13 @@ export function createJevBrowserPlanner(
       if (!isRecord(payload) || !isRecord(payload.answers)) return { failure: 'invalid_answer' };
       const answers = payload.answers;
       const operation = readChoice(answers.operation);
-      const allowedOperations: readonly BrowserOperation[] =
-        ['click', 'type', 'type_focused', 'keys', 'select', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked'];
+      const allowedOperations: readonly BrowserOperation[] = supportsContinuousScroll
+        ? [
+          'click', 'type', 'type_focused', 'keys', 'select',
+          'scroll_up', 'scroll_down', 'scroll_continuous_up', 'scroll_continuous_down', 'scroll_stop',
+          'wait', 'done', 'blocked',
+        ]
+        : ['click', 'type', 'type_focused', 'keys', 'select', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked'];
       if (!operation || !allowedOperations.includes(operation.choice as BrowserOperation)) {
         return { failure: 'invalid_answer' };
       }
@@ -849,7 +935,7 @@ export function createJevBrowserPlanner(
       }
       const completionField = completesGoal === undefined ? {} : { completesGoal };
       if (confidence < jevChoiceConfidenceThreshold) return { operation: selectedOperation, confidence };
-      if (selectedOperation === 'done' || selectedOperation === 'blocked') {
+      if (selectedOperation === 'done' || selectedOperation === 'blocked' || selectedOperation === 'scroll_stop') {
         return { operation: selectedOperation, confidence, ...completionField };
       }
       if (selectedOperation === 'keys') {
@@ -894,6 +980,8 @@ export function createJevBrowserPlanner(
         select: 'target_select',
         scroll_up: 'target_scroll',
         scroll_down: 'target_scroll',
+        scroll_continuous_up: 'target_scroll',
+        scroll_continuous_down: 'target_scroll',
         wait: 'target_wait',
       }[selectedOperation];
       const target = readChoice(answers[targetAnswerName]);
@@ -907,7 +995,12 @@ export function createJevBrowserPlanner(
       if (!targetElement) {
         return { failure: 'invalid_answer' };
       }
-      if (selectedOperation !== 'scroll_up' && selectedOperation !== 'scroll_down' && isScrollAreaElement(targetElement)) {
+      const isScrollOperation =
+        selectedOperation === 'scroll_up' ||
+        selectedOperation === 'scroll_down' ||
+        selectedOperation === 'scroll_continuous_up' ||
+        selectedOperation === 'scroll_continuous_down';
+      if (!isScrollOperation && isScrollAreaElement(targetElement)) {
         return { failure: 'invalid_answer' };
       }
 
@@ -1157,7 +1250,9 @@ export function createFoundryBrowserTextModel(
 function validateSnapshot(value: unknown, tabId: string): value is BrowserSnapshot {
   return isRecord(value) && value.tabId === tabId &&
     typeof value.snapshotId === 'string' && typeof value.title === 'string' &&
-    typeof value.url === 'string' && Array.isArray(value.elements) && value.elements.length <= 100 &&
+    typeof value.url === 'string' &&
+    (value.supportsContinuousScroll === undefined || typeof value.supportsContinuousScroll === 'boolean') &&
+    Array.isArray(value.elements) && value.elements.length <= 100 &&
     value.elements.every((element, index) => isRecord(element) &&
       element.index === index && typeof element.role === 'string' &&
       typeof element.name === 'string' && typeof element.value === 'string');
@@ -1380,6 +1475,13 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
       }
       const result = await broker.requestWindowsBrowser(origin, { kind: 'inspect', tabId }, signal);
       if (!validateSnapshot(result, tabId) || !safeUrl(result.url)) throw new ToolFailure('The internal browser tab did not return a readable page.');
+      if (origin.grant && origin.tabId === tabId) {
+        broker.recordWindowsBrowserSnapshot?.(origin, tabId, {
+          supportsContinuousScroll: result.supportsContinuousScroll === true,
+          snapshotId: result.snapshotId,
+          url: result.url,
+        });
+      }
       return result;
     };
     return {
@@ -1462,6 +1564,53 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
         if ((input.action === 'type' || input.action === 'select') && !origin.grant) {
           throw new ToolRefusal('Typing and selecting in the internal browser only work in a shared tab. Ask Dan to share the tab or whether to use the external browser (Chrome).');
         }
+        if (input.action === 'scroll' && 'mode' in input) {
+          if (!origin.grant || origin.tabId !== input.tabId) {
+            throw new ToolRefusal('Continuous scrolling only works on the shared Windows internal browser tab for this turn.');
+          }
+          const known = broker.windowsBrowserScrollState?.(origin, input.tabId);
+          if (!known?.supportsContinuousScroll) {
+            throw new ToolRefusal('This Windows internal browser does not support continuous scrolling.');
+          }
+          const payload = input.mode === 'stop'
+            ? { tabId: input.tabId, snapshotId: input.snapshotId, action: 'scroll' as const, mode: 'stop' as const }
+            : (() => {
+              if (!Number.isInteger(input.elementIndex) || input.elementIndex < 0) {
+                throw new ToolRefusal('Continuous scrolling requires an observed scroll area on the current page.');
+              }
+              return {
+                tabId: input.tabId,
+                snapshotId: input.snapshotId,
+                action: 'scroll' as const,
+                elementIndex: input.elementIndex,
+                direction: input.direction,
+                mode: 'continuous' as const,
+              };
+            })();
+          const result = await broker.requestWindowsBrowser(origin, { kind: 'act', tabId: input.tabId, input: payload }, signal);
+          const expectedState = input.mode === 'continuous' ? 'running' : 'stopped';
+          if (!isRecord(result) || result.acted !== true || result.action !== 'scroll' || result.scrollState !== expectedState) {
+            throw new ToolFailure(
+              input.mode === 'continuous'
+                ? 'The internal browser did not confirm that continuous scrolling started. Check the page before repeating it.'
+                : 'The internal browser did not confirm that continuous scrolling stopped. Check the page before repeating it.',
+              { outcomeUnknown: true },
+            );
+          }
+          if (input.mode === 'continuous') {
+            broker.recordWindowsBrowserScrollAct?.(origin, input.tabId, {
+              mode: 'continuous',
+              direction: input.direction,
+              scrollState: 'running',
+            });
+          } else {
+            broker.recordWindowsBrowserScrollAct?.(origin, input.tabId, {
+              mode: 'stop',
+              scrollState: 'stopped',
+            });
+          }
+          return;
+        }
         if (input.action === 'keys' && !isSafeInternalBrowserKeySequence(input.keys)) {
           throw new ToolRefusal(internalBrowserUnsupportedKeysMessage);
         }
@@ -1474,6 +1623,15 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
             'The internal browser did not confirm the page action; it may already have taken effect. Check the page before repeating it.',
             { outcomeUnknown: true },
           );
+        }
+        if (origin.grant && origin.tabId === input.tabId) {
+          if (input.action === 'scroll') {
+            broker.recordWindowsBrowserScrollAct?.(origin, input.tabId, {
+              direction: input.direction,
+            });
+          } else if (input.action !== 'wait') {
+            broker.recordWindowsBrowserNonScrollAct?.(origin, input.tabId);
+          }
         }
       },
     };
@@ -1515,6 +1673,9 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
       return result;
     },
     async act(input, signal) {
+      if (input.action === 'scroll' && 'mode' in input) {
+        throw new ToolRefusal('Continuous scrolling is only available in a shared Windows internal browser tab.');
+      }
       const result = await invoke('pc_browser_act', input, signal);
       if (!isRecord(result) || result.acted !== true || result.action !== input.action) {
         throw new ToolFailure(
@@ -1523,6 +1684,48 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
         );
       }
     },
+  };
+}
+
+/**
+ * Stops continuous scrolling directly on the originating shared Windows internal browser tab using the current
+ * same-session, same-tab, same-grant cached capability and snapshotId — with no new inspect round-trip.
+ * Returns null if the tab has no known continuous-scroll capability or current snapshotId so callers can fall back.
+ */
+export async function stopSharedBrowserContinuousScroll(
+  request: FastifyRequest,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+): Promise<BrowserClauseResult | null> {
+  if (!authorizedDan(request)) throw new ToolRefusal('A verified Dan session is required for browser actions.');
+  const broker = request.server.workspaceCommands;
+  if (!broker) throw new ToolRefusal('The live workspace is unavailable to control the shared browser tab.');
+  if (!origin.tabId || !origin.grant) return null;
+  const known = broker.windowsBrowserScrollState?.(origin, origin.tabId);
+  if (!known?.supportsContinuousScroll || !known.snapshotId) return null;
+  const payload = {
+    tabId: origin.tabId,
+    snapshotId: known.snapshotId,
+    action: 'scroll' as const,
+    mode: 'stop' as const,
+  };
+  const result = await broker.requestWindowsBrowser(origin, { kind: 'act', tabId: origin.tabId, input: payload }, signal);
+  if (!isRecord(result) || result.acted !== true || result.action !== 'scroll' || result.scrollState !== 'stopped') {
+    throw new ToolFailure(
+      'The internal browser did not confirm that continuous scrolling stopped. Check the page before repeating it.',
+      { outcomeUnknown: true },
+    );
+  }
+  broker.recordWindowsBrowserScrollAct?.(origin, origin.tabId, { mode: 'stop', scrollState: 'stopped' });
+  return {
+    tabId: origin.tabId,
+    step: 1,
+    operation: 'scroll_stop',
+    completed: true,
+    outcome: 'completed',
+    actionOutcome: 'continuous_scroll_stopped',
+    verification: 'verified',
+    detail: 'Stopped continuous scrolling in the shared internal browser tab.',
   };
 }
 
@@ -1741,6 +1944,9 @@ function operationLabel(decision: BrowserDecision): string {
   switch (decision.operation) {
     case 'scroll_up': return 'scroll up';
     case 'scroll_down': return 'scroll down';
+    case 'scroll_continuous_up': return 'scroll continuously up';
+    case 'scroll_continuous_down': return 'scroll continuously down';
+    case 'scroll_stop': return 'stop scrolling';
     default: return decision.operation;
   }
 }
@@ -1855,12 +2061,27 @@ export function createBrowserAgent(
         runtime.state.progress.phase = 'deciding';
       }
       const jevStartedAt = performance.now();
+      const internalOriginForScroll = panelTask.getStore() ? windowsTurn.getStore() : undefined;
+      const knownScroll = internalOriginForScroll?.grant && internalOriginForScroll.tabId === tab.id
+        ? request.server.workspaceCommands.windowsBrowserScrollState?.(internalOriginForScroll, tab.id)
+        : undefined;
+      const scrollContext: BrowserDecisionScrollContext | undefined =
+        internalOriginForScroll?.grant && internalOriginForScroll.tabId === tab.id
+          ? {
+            supportsContinuousScroll: snapshot.supportsContinuousScroll === true,
+            continuousScrollActive: Boolean(knownScroll?.url === snapshot.url && knownScroll.continuousScrollActive),
+            ...(knownScroll?.url === snapshot.url && knownScroll.lastScrollDirection
+              ? { lastScrollDirection: knownScroll.lastScrollDirection }
+              : {}),
+          }
+          : undefined;
       const result = await planner.decide({
         goal: input.goal.trim(),
         step,
         previousActions: runtime?.previousActions ?? input.previousActions ?? [],
         snapshot,
         ...(runtime?.state?.progress.navigatedUrl ? { navigatedUrl: runtime.state.progress.navigatedUrl } : {}),
+        ...(scrollContext ? { scrollContext } : {}),
       }, signal);
       if (isJevFailure(result)) {
         logJevFailure(request, reflexSourceForRequest(request), jevStartedAt, result.failure, result.provider);
@@ -1972,6 +2193,54 @@ export function createBrowserAgent(
           snapshotId: snapshot.snapshotId,
           action: 'type_focused',
           text: decision.text,
+        };
+      } else if (decision.operation === 'scroll_stop') {
+        if (!internalOrigin?.grant || internalOrigin.tabId !== tab.id) {
+          throw new ToolRefusal('Stopping continuous scrolling only works in the shared Windows internal browser tab.');
+        }
+        if (snapshot.supportsContinuousScroll !== true) {
+          throw new ToolRefusal('This Windows internal browser does not support continuous scrolling.');
+        }
+        action = { tabId: tab.id, snapshotId: snapshot.snapshotId, action: 'scroll', mode: 'stop' };
+      } else if (decision.operation === 'scroll_continuous_up' || decision.operation === 'scroll_continuous_down') {
+        if (!internalOrigin?.grant || internalOrigin.tabId !== tab.id) {
+          throw new ToolRefusal('Continuous scrolling only works in the shared Windows internal browser tab.');
+        }
+        if (snapshot.supportsContinuousScroll !== true) {
+          throw new ToolRefusal('This Windows internal browser does not support continuous scrolling.');
+        }
+        const direction = decision.operation === 'scroll_continuous_up' ? 'up' : 'down';
+        const selected = decision.targetIndex !== undefined
+          ? snapshot.elements.find(({ index }) => index === decision.targetIndex)
+          : rootPageScrollArea(snapshot.elements);
+        if (!selected || !isScrollAreaElement(selected)) {
+          throw new ToolRefusal('Continuous scrolling requires an observed scroll area on this page.');
+        }
+        scrollTarget = selected;
+        targetLabel = `${cleanDisplay(selected.role)} "${cleanDisplay(selected.name)}"`;
+        const hint = scrollDirectionHint(selected.value);
+        if (!scrollDirectionAllowed(hint, direction)) {
+          const edge = direction === 'down' ? 'bottom' : 'top';
+          return {
+            tabId: tab.id,
+            step,
+            operation: decision.operation,
+            target: targetLabel,
+            completed: true,
+            outcome: 'not_completed',
+            actionOutcome: direction === 'down' ? 'at_bottom' : 'at_top',
+            observed: formatObservedSnapshot(snapshot),
+            detail: `${targetLabel} in ${browserTargetFor().phrase} is already at the ${edge} (${hint}); nothing was scrolled.`,
+          };
+        }
+        if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
+        action = {
+          tabId: tab.id,
+          snapshotId: snapshot.snapshotId,
+          elementIndex: selected.index,
+          action: 'scroll',
+          direction,
+          mode: 'continuous',
         };
       } else if (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') {
         const direction = decision.operation === 'scroll_up' ? 'up' : 'down';
@@ -2125,10 +2394,12 @@ export function createBrowserAgent(
       try {
         await executor.act(action, signal);
       } catch (error) {
-        if (internalOrigin && (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') &&
+        const isScrollOp = decision.operation === 'scroll_up' || decision.operation === 'scroll_down' ||
+          decision.operation === 'scroll_continuous_up' || decision.operation === 'scroll_continuous_down';
+        if (internalOrigin && isScrollOp &&
             error instanceof ToolRefusal && error.message === internalBrowserActionUnavailableMessage) {
           if (runtime?.state) runtime.state.progress.inFlight = undefined;
-          const direction = decision.operation === 'scroll_up' ? 'up' : 'down';
+          const direction = decision.operation === 'scroll_up' || decision.operation === 'scroll_continuous_up' ? 'up' : 'down';
           const edge = direction === 'down' ? 'bottom' : 'top';
           return {
             tabId: tab.id,
@@ -2150,6 +2421,36 @@ export function createBrowserAgent(
       }
       if (signal.aborted) throw signal.reason;
       const surfacePhrase = browserTargetFor().phrase;
+      if (decision.operation === 'scroll_stop') {
+        if (!runtime) await reportClause(request, tab.id, step, actionLabel, undefined, 'Stopped continuous scrolling.', signal, true);
+        return {
+          tabId: tab.id,
+          step,
+          operation: 'scroll_stop',
+          completed: true,
+          outcome: 'completed',
+          actionOutcome: 'continuous_scroll_stopped',
+          verification: 'verified',
+          observed: formatObservedSnapshot(snapshot),
+          detail: `Stopped continuous scrolling in ${surfacePhrase}.`,
+        };
+      }
+      if (decision.operation === 'scroll_continuous_up' || decision.operation === 'scroll_continuous_down') {
+        const direction = decision.operation === 'scroll_continuous_up' ? 'up' : 'down';
+        if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, `Started continuous scrolling ${direction}.`, signal, true);
+        return {
+          tabId: tab.id,
+          step,
+          operation: decision.operation,
+          ...(targetLabel ? { target: targetLabel } : {}),
+          completed: true,
+          outcome: 'completed',
+          actionOutcome: direction === 'down' ? 'continuous_scroll_started_down' : 'continuous_scroll_started_up',
+          verification: 'verified',
+          observed: formatObservedSnapshot(snapshot),
+          detail: `Started continuous scrolling ${direction} on ${targetLabel ?? 'the page'} in ${surfacePhrase}.`,
+        };
+      }
       if (runtime?.state) {
         if (decision.operation === 'scroll_up' || decision.operation === 'scroll_down') {
           const direction = decision.operation === 'scroll_up' ? 'up' : 'down';
