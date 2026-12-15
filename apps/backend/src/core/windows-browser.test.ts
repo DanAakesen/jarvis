@@ -4073,6 +4073,12 @@ describe('the real Windows Chat turn for a web destination', () => {
       .toEqual({ status: 'unverified', reply: 'I clicked the requested control once on the shared browser page, but the page did not appear to change. I did not click it again.' });
     expect(browserSharedTerminal('ok', { status: 'unverified', interstitial: 'login', acted: false, result: poison }))
       .toEqual({ status: 'unverified', reply: 'Reached a sign-in page in the shared browser tab and stopped before acting.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'acted_unverified', interstitial: 'error', acted: true, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'I acted on the shared browser page, but reached an error page instead. I did not try again.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'acted_unverified', interstitial: 'login', acted: true, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'I acted on the shared browser page, but reached a sign-in page instead. I did not try again.' });
+    expect(browserSharedTerminal('ok', { status: 'unverified', actionOutcome: 'acted_unverified', interstitial: 'consent', acted: true, result: poison }))
+      .toEqual({ status: 'unverified', reply: 'I acted on the shared browser page, but reached a consent page instead. I did not try again.' });
 
     // 6. Auth & audit guards enforced BEFORE no-exec terminal (missing principal or toolCallStore returns null, 0 dispatches).
     nextAnswers = (body) => partitionedAnswers(body, { route: windowsTerminalChoices.missing });
@@ -6034,6 +6040,404 @@ describe('the real Windows Chat turn for a web destination', () => {
             originGrant: sharedGrant,
           });
         }
+      }
+    }
+  });
+
+  it('rejects false verified completion on post-click error, sign-in, and consent interstitials across URL, dismissal, and value changes without repeat clicks or untrusted echo', async () => {
+    const ownerId = 'owner-post-click-interstitial';
+    const clientId = '66666666-1234-4123-8123-1234567890ab';
+    const tabId = 'web-44444444-1234-4123-8123-1234567890ab';
+    const grant = '55555555-1234-4123-8123-1234567890ab';
+    const sharedOrigin: WindowsTurnOrigin = { ownerId, clientId, surface: 'browser', tabId, grant };
+    const poison = 'INJECTED_UNTRUSTED_PAGE_TEXT';
+
+    const wsBroker = new WorkspaceCommandBroker();
+    let activeFrameHandler: (frame: WindowsBrowserFrame) => void = () => {};
+    const wsConn = wsBroker.connect(ownerId, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        setImmediate(() => wsBroker.acknowledge(ownerId, wsConn.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, clientId);
+    wsBroker.updateSnapshot(ownerId, wsConn.sessionId, {
+      device: { kind: 'desktop' },
+      windows: [{ viewId: tabId, title: 'Account', minimised: false }],
+      contextPanelOpen: true,
+    }, clientId);
+    wsBroker.windowsBrowser.connect(ownerId, wsConn.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      setImmediate(() => activeFrameHandler(frame));
+      return true;
+    });
+
+    type PagePayload = {
+      url: string;
+      title: string;
+      elements: Array<{ index: number; role: string; name: string; value: string }>;
+    };
+
+    const makeAgentRequest = (): FastifyRequest => ({
+      principal: { objectId: ownerId, name: 'Dan' },
+      sharedScreenContext: { windowsTab: { id: tabId, grant } },
+      requireSharedScreenContext: true,
+      routeOptions: { url: '/chat' },
+      compileValidationSchema: () => () => true,
+      log: { info: vi.fn(), warn: vi.fn() },
+      server: {
+        ownerObjectId: ownerId,
+        workspaceCommands: wsBroker,
+        jarvisActivityHub: { publish: () => {} },
+        systemHealthDiagnostics: { record: () => {} },
+        toolCallStore: { record: async () => {} },
+      },
+    }) as unknown as FastifyRequest;
+
+    const runPostClickCase = async (
+      prePage: PagePayload,
+      postPage: PagePayload,
+      completesGoal: boolean | undefined,
+    ) => {
+      const acts: Array<Record<string, unknown>> = [];
+      let inspects = 0;
+      let decideCalls = 0;
+      activeFrameHandler = (frame) => {
+        if (frame.kind === 'inspect') {
+          inspects += 1;
+          const payload = inspects === 1 ? prePage : postPage;
+          wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+            tabId, snapshotId: `pci-${inspects}`, ...payload,
+          });
+        } else if (frame.kind === 'act') {
+          acts.push(frame.input as unknown as Record<string, unknown>);
+          wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+            acted: true, action: frame.input.action,
+          });
+        }
+      };
+      const agent = createBrowserAgent(
+        {
+          decide: async () => {
+            decideCalls += 1;
+            return {
+              operation: 'click',
+              targetIndex: 0,
+              confidence: 0.96,
+              ...(completesGoal === undefined ? {} : { completesGoal }),
+            };
+          },
+        },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+      );
+      const outcome = await windowsTurn.run(sharedOrigin, () =>
+        agent.runSharedTask({ goal: 'Click Billing', screenDescription: 'Account' }, makeAgentRequest(), AbortSignal.timeout(5_000)));
+      return { outcome, acts, inspects, decideCalls };
+    };
+
+    const accountPage: PagePayload = {
+      url: 'https://example.org/account',
+      title: 'Account',
+      elements: [
+        { index: 0, role: 'link', name: `Billing ${poison}`, value: '' },
+        { index: 1, role: 'heading', name: 'Account overview', value: '' },
+      ],
+    };
+
+    // 1. Exact reported bug + consistent interstitial handling across URL change, disappearance, value change,
+    //    and completesGoal true / false / undefined.
+    const interstitialCases: Array<{
+      label: string;
+      expected: 'error' | 'login' | 'consent';
+      completesGoal: boolean | undefined;
+      pre: PagePayload;
+      post: PagePayload;
+    }> = [
+      {
+        label: 'error-billing-404-url-and-dismissed',
+        expected: 'error',
+        completesGoal: true,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/billing',
+          title: `404 Not Found ${poison}`,
+          elements: [{ index: 0, role: 'heading', name: `Page not found ${poison}`, value: '' }],
+        },
+      },
+      {
+        label: 'error-same-url-target-dismissed',
+        expected: 'error',
+        completesGoal: true,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/account',
+          title: `404 Not Found ${poison}`,
+          elements: [{ index: 0, role: 'heading', name: 'Billing unavailable', value: '' }],
+        },
+      },
+      {
+        label: 'error-same-url-value-changed-false-goal',
+        expected: 'error',
+        completesGoal: false,
+        pre: {
+          url: 'https://example.org/account',
+          title: 'Account',
+          elements: [{ index: 0, role: 'button', name: 'Billing', value: 'collapsed' }],
+        },
+        post: {
+          url: 'https://example.org/account',
+          title: '500 Internal Server Error',
+          elements: [
+            { index: 0, role: 'button', name: 'Billing', value: 'expanded' },
+            { index: 1, role: 'heading', name: 'Server error', value: '' },
+          ],
+        },
+      },
+      {
+        label: 'login-redirect-url-changed-true',
+        expected: 'login',
+        completesGoal: true,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/login',
+          title: `Sign in ${poison}`,
+          elements: [{ index: 0, role: 'heading', name: 'Sign in to continue', value: '' }],
+        },
+      },
+      {
+        label: 'login-redirect-false-completes-goal',
+        expected: 'login',
+        completesGoal: false,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/login',
+          title: 'Sign in',
+          elements: [{ index: 0, role: 'password', name: 'Password', value: '' }],
+        },
+      },
+      {
+        label: 'login-overlay-value-changed-uncertain-goal',
+        expected: 'login',
+        completesGoal: undefined,
+        pre: {
+          url: 'https://example.org/account',
+          title: 'Account',
+          elements: [{ index: 0, role: 'button', name: 'Billing', value: 'off' }],
+        },
+        post: {
+          url: 'https://example.org/account',
+          title: 'Account',
+          elements: [
+            { index: 0, role: 'button', name: 'Billing', value: 'on' },
+            { index: 1, role: 'password', name: 'Password', value: '' },
+          ],
+        },
+      },
+      {
+        label: 'consent-overlay-target-dismissed-true',
+        expected: 'consent',
+        completesGoal: true,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/account',
+          title: `Before you continue ${poison}`,
+          elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }],
+        },
+      },
+      {
+        label: 'consent-redirect-false-completes-goal',
+        expected: 'consent',
+        completesGoal: false,
+        pre: accountPage,
+        post: {
+          url: 'https://example.org/consent',
+          title: 'Cookie consent',
+          elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }],
+        },
+      },
+      {
+        label: 'consent-overlay-value-changed-uncertain-goal',
+        expected: 'consent',
+        completesGoal: undefined,
+        pre: {
+          url: 'https://example.org/account',
+          title: 'Account',
+          elements: [{ index: 0, role: 'button', name: 'Billing', value: 'idle' }],
+        },
+        post: {
+          url: 'https://example.org/account',
+          title: 'Cookie preferences',
+          elements: [
+            { index: 0, role: 'button', name: 'Billing', value: 'clicked' },
+            { index: 1, role: 'heading', name: 'Cookie settings', value: '' },
+          ],
+        },
+      },
+    ];
+
+    for (const tc of interstitialCases) {
+      const { outcome, acts, inspects, decideCalls } = await runPostClickCase(tc.pre, tc.post, tc.completesGoal);
+      expect(acts, tc.label).toHaveLength(1);
+      expect(inspects, tc.label).toBe(2);
+      expect(decideCalls, tc.label).toBe(1);
+      expect(outcome, tc.label).toMatchObject({
+        status: 'unverified',
+        actionOutcome: 'acted_unverified',
+        acted: true,
+        interstitial: tc.expected,
+        steps: 1,
+      });
+      expect(outcome.result, tc.label).not.toContain(poison);
+    }
+
+    // 2. Genuine click progress still passes: dismissing a consent banner onto a clean page, and menu reveal -> item dismissal.
+    {
+      const { outcome, acts, decideCalls } = await runPostClickCase(
+        {
+          url: 'https://example.org/consent',
+          title: 'Cookie consent',
+          elements: [{ index: 0, role: 'button', name: 'Reject all', value: '' }],
+        },
+        {
+          url: 'https://example.org/account',
+          title: 'Account',
+          elements: [{ index: 0, role: 'heading', name: 'Account overview', value: '' }],
+        },
+        true,
+      );
+      expect(acts).toHaveLength(1);
+      expect(decideCalls).toBe(1);
+      expect(outcome).toMatchObject({ status: 'completed', actionOutcome: 'clicked', acted: true, steps: 1 });
+      expect(outcome.interstitial).toBeUndefined();
+    }
+
+    // 3. End-to-end truthful terminal responses through real Chat (`runReflexTurn`) and Voice (`startWindowsVoiceFastPath`)
+    //    paths backed by the real `createBrowserAgent.runSharedTask`: acted truthfully, never verified success,
+    //    never "stopped before acting", never retries or falls back to PI, and never echoes untrusted page text.
+    const decisionTarget: DecisionTarget = {
+      provider: 'jev',
+      endpoint: 'https://jev.invalid/decide',
+      model: 'jev',
+      token: 'tok',
+    };
+    const jsonResponse = (answers: Record<string, unknown>) =>
+      new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const classifier = createJevReflexClassifier(async () => decisionTarget, (async () => jsonResponse({
+      addressed: { type: 'noul', noul: 0.99 },
+      intent: { type: 'choice', choice: 'action', confidence: 0.98 },
+      target: { type: 'choice', choice: 'browser_shared_page', confidence: 0.97 },
+      whole_request: { type: 'noul', noul: 0.98 },
+      needs_confirmation: { type: 'noul', noul: 0.01 },
+    })) as typeof fetch);
+
+    const e2eCases: Array<{
+      kind: 'error' | 'login' | 'consent';
+      post: PagePayload;
+      expectedReply: string;
+    }> = [
+      {
+        kind: 'error',
+        post: {
+          url: `https://example.org/billing/${poison}`,
+          title: `404 Not Found ${poison}`,
+          elements: [{ index: 0, role: 'heading', name: `Not found ${poison}`, value: '' }],
+        },
+        expectedReply: 'I acted on the shared browser page, but reached an error page instead. I did not try again.',
+      },
+      {
+        kind: 'login',
+        post: {
+          url: `https://example.org/login/${poison}`,
+          title: `Sign in ${poison}`,
+          elements: [{ index: 0, role: 'heading', name: `Sign in ${poison}`, value: '' }],
+        },
+        expectedReply: 'I acted on the shared browser page, but reached a sign-in page instead. I did not try again.',
+      },
+      {
+        kind: 'consent',
+        post: {
+          url: `https://example.org/consent/${poison}`,
+          title: `Before you continue ${poison}`,
+          elements: [{ index: 0, role: 'button', name: `Accept all ${poison}`, value: '' }],
+        },
+        expectedReply: 'I acted on the shared browser page, but reached a consent page instead. I did not try again.',
+      },
+    ];
+
+    for (const channel of ['chat', 'voice'] as const) {
+      for (const tc of e2eCases) {
+        const acts: Array<Record<string, unknown>> = [];
+        let inspects = 0;
+        let plannerCalls = 0;
+        activeFrameHandler = (frame) => {
+          if (frame.kind === 'inspect') {
+            inspects += 1;
+            const payload = inspects === 1 ? accountPage : tc.post;
+            wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+              tabId, snapshotId: `e2e-${channel}-${tc.kind}-${inspects}`, ...payload,
+            });
+          } else if (frame.kind === 'act') {
+            acts.push(frame.input as unknown as Record<string, unknown>);
+            wsBroker.windowsBrowser.receipt(ownerId, wsConn.sessionId, frame.id, frame.tabId, true, {
+              acted: true, action: frame.input.action,
+            });
+          }
+        };
+        const liveAgent = createBrowserAgent(
+          {
+            decide: async () => {
+              plannerCalls += 1;
+              return { operation: 'click', targetIndex: 0, confidence: 0.96, completesGoal: true };
+            },
+          },
+          { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+        );
+        const browserTool: RegisteredTool = {
+          name: 'browser_do',
+          moduleId: 'core',
+          description: 'Internal browser',
+          inputSchema: { type: 'object', properties: { goal: { type: 'string' } }, required: ['goal'] },
+          reflexSafe: true,
+          execute: async (rawArgs, toolRequest, toolSignal) => {
+            const args = rawArgs as { goal: string };
+            return liveAgent.runSharedTask({ goal: args.goal, screenDescription: 'Account' }, toolRequest, toolSignal);
+          },
+        };
+        const req = {
+          principal: { objectId: ownerId, name: 'Dan' },
+          sharedScreenContext: { windowsTab: { id: tabId, grant } },
+          requireSharedScreenContext: true,
+          routeOptions: { url: channel === 'voice' ? '/voice/relay' : '/chat' },
+          compileValidationSchema: () => () => true,
+          log: { info: vi.fn(), warn: vi.fn() },
+          server: {
+            ownerObjectId: ownerId,
+            workspaceCommands: wsBroker,
+            jarvisTools: {
+              list: () => [browserTool],
+              get: (name: string) => (name === 'browser_do' ? browserTool : undefined),
+            },
+            jarvisActivityHub: { publish: () => {} },
+            systemHealthDiagnostics: { record: () => {} },
+            toolCallStore: { record: async () => {} },
+          },
+        } as unknown as FastifyRequest;
+
+        const out = channel === 'chat'
+          ? await windowsTurn.run(sharedOrigin, () =>
+            runReflexTurn(req, classifier, 'Click Billing', `9960-chat-${tc.kind}`, AbortSignal.timeout(5_000), {
+              source: 'chat',
+              budgetMs: 5_000,
+            }))
+          : await startWindowsVoiceFastPath(req, classifier, 'Click Billing', `9960-voice-${tc.kind}`, sharedOrigin, AbortSignal.timeout(5_000));
+
+        expect(acts, `${channel}/${tc.kind}`).toHaveLength(1);
+        expect(plannerCalls, `${channel}/${tc.kind}`).toBe(1);
+        expect(out, `${channel}/${tc.kind}`).toMatchObject({
+          terminalStatus: 'unverified',
+          reply: tc.expectedReply,
+        });
+        expect(out?.reply, `${channel}/${tc.kind}`).not.toContain(poison);
+        expect(out?.reply, `${channel}/${tc.kind}`).not.toContain('stopped before acting');
       }
     }
   });

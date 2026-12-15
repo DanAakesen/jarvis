@@ -250,6 +250,7 @@ export interface BrowserClauseResult {
   readonly completed: boolean;
   readonly outcome?: 'completed' | 'not_completed' | 'unverified';
   readonly actionOutcome?: BrowserActionOutcome;
+  readonly interstitial?: BrowserInterstitialKind;
   readonly verification?: 'verified' | 'not_complete' | 'unavailable';
   readonly observed?: BrowserObservedPage;
   readonly detail: string;
@@ -2203,7 +2204,31 @@ export function createBrowserAgent(
           const postSnapshot = await executor.snapshot(tab.id, signal);
           refuseGmailComputerAccess(postSnapshot.url, postSnapshot.title);
           runtime.state.lastSnapshot = postSnapshot;
-          const urlChanged = postSnapshot.url !== snapshot.url && detectBrowserInterstitial(postSnapshot) !== 'error';
+          const postInterstitial = detectBrowserInterstitial(postSnapshot);
+          if (postInterstitial) {
+            const interstitialPhrase = postInterstitial === 'login'
+              ? 'a sign-in page'
+              : postInterstitial === 'consent'
+                ? 'a consent page'
+                : 'an error page';
+            const seenUrl = cleanObservedText(redactObservedUrl(postSnapshot.url), 160);
+            return {
+              tabId: tab.id,
+              step,
+              operation: 'click',
+              ...(targetLabel ? { target: targetLabel } : {}),
+              completed: true,
+              outcome: 'unverified',
+              actionOutcome: 'acted_unverified',
+              interstitial: postInterstitial,
+              observed: formatObservedSnapshot(postSnapshot),
+              detail: cleanObservedText(
+                `Clicked the requested control once in ${surfacePhrase}, but reached ${interstitialPhrase} at ${seenUrl} instead. I did not click it again. Check the page before repeating.`,
+                490,
+              ),
+            };
+          }
+          const urlChanged = postSnapshot.url !== snapshot.url;
           const targetDismissed = postSnapshot.elements.length > 0 &&
             !postSnapshot.elements.some((element) => sameControl(element, clickedTarget));
           const targetStateChanged = postSnapshot.elements.some((element) =>
@@ -2529,6 +2554,7 @@ export function createBrowserAgent(
               status: result.outcome,
               ...(result.actionOutcome ? { actionOutcome: result.actionOutcome } : {}),
               acted: runState.acted,
+              ...(result.interstitial ? { interstitial: result.interstitial } : {}),
               browser: target.label,
               tabId: tab.id,
               steps: step,

@@ -1557,16 +1557,31 @@ export function browserSharedTerminal(outcome: ToolCallOutcome, result: unknown)
       return { status: 'completed', reply: browserActionOutcomeReplies.verified };
     }
     if (value?.status === 'unverified') {
-      if (actionOutcome) return { status: 'unverified', reply: browserActionOutcomeReplies[actionOutcome] };
       if (value.interstitial === 'login') {
-        return { status: 'unverified', reply: 'Reached a sign-in page in the shared browser tab and stopped before acting.' };
+        return {
+          status: 'unverified',
+          reply: value.acted === true
+            ? 'I acted on the shared browser page, but reached a sign-in page instead. I did not try again.'
+            : 'Reached a sign-in page in the shared browser tab and stopped before acting.',
+        };
       }
       if (value.interstitial === 'consent') {
-        return { status: 'unverified', reply: 'Reached a consent page in the shared browser tab and stopped before acting.' };
+        return {
+          status: 'unverified',
+          reply: value.acted === true
+            ? 'I acted on the shared browser page, but reached a consent page instead. I did not try again.'
+            : 'Reached a consent page in the shared browser tab and stopped before acting.',
+        };
       }
       if (value.interstitial === 'error') {
-        return { status: 'unverified', reply: 'Reached an error page in the shared browser tab and stopped before acting.' };
+        return {
+          status: 'unverified',
+          reply: value.acted === true
+            ? 'I acted on the shared browser page, but reached an error page instead. I did not try again.'
+            : 'Reached an error page in the shared browser tab and stopped before acting.',
+        };
       }
+      if (actionOutcome) return { status: 'unverified', reply: browserActionOutcomeReplies[actionOutcome] };
       if (value.acted === false) {
         return { status: 'unverified', reply: 'I could not verify the shared browser page, so nothing was changed.' };
       }

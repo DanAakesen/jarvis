@@ -105,6 +105,27 @@ describe('the confirmation of a failed or refused tool call', () => {
       result: 'Sent one scroll down command in the shared internal browser tab and the browser confirmed it, but this client snapshot does not report scroll position so movement could not be independently verified. I did not scroll again.',
     })).toBe('Ran the requested browser action once in the shared internal browser tab, but its effect could not be independently verified. Check the page before repeating.');
     expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'unverified',
+      acted: true,
+      interstitial: 'error',
+      browser: 'shared internal browser tab',
+      result: 'UNTRUSTED 404 PAGE TEXT',
+    })).toBe('Ran the requested browser action once in the shared internal browser tab, but reached an error page instead. Check the page before repeating.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'unverified',
+      acted: true,
+      interstitial: 'login',
+      browser: 'shared internal browser tab',
+      result: 'UNTRUSTED LOGIN TEXT',
+    })).toBe('Ran the requested browser action once in the shared internal browser tab, but reached a sign-in page instead. Check the page before repeating.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'unverified',
+      acted: true,
+      interstitial: 'consent',
+      browser: 'shared internal browser tab',
+      result: 'UNTRUSTED CONSENT TEXT',
+    })).toBe('Ran the requested browser action once in the shared internal browser tab, but reached a consent page instead. Check the page before repeating.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
       status: 'not_completed',
       acted: true,
       browser: 'shared internal browser tab',
