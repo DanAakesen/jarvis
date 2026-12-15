@@ -21,6 +21,22 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-15 · Keep routine acknowledgements brief ([#2595](https://github.com/DanAakesen/jarvis/pull/2595))
+
+A clear service response is enough to report the outcome it establishes. Keep failures and unresolved writes distinct so a successful action does not prompt a redundant warning and an uncertain one is not repeated. Voice passes the request to PI silently and speaks each result once unless the owner asks for repetition or a detail needs clarification or approval.
+
+### 2026-12-15 · Bind native actions to verified results ([#2593](https://github.com/DanAakesen/jarvis/pull/2593))
+
+Only the server can link a native action to a specific result for the signed-in owner. Keep each Voice turn separate in history. Recheck the approved target and available capacity before changing a model deployment. The deployment configuration controls Voice startup greetings so a normal deployment can disable them without rewriting live instructions.
+
+Request a fresh iPhone location only on demand and keep the result transient. Count gym sessions and runs toward training while retaining other activities in history.
+
+### 2026-12-15 · Use recent context for greetings and alert replies ([#2591](https://github.com/DanAakesen/jarvis/pull/2591))
+
+Chat and Voice share recent owner context. An alert can identify an open task. PI checks for a single current match before acting on a clear confirmation. Keep spoken startup greetings opt-in until the live Foundry instructions are aligned so the owner hears one greeting.
+
+Use the public subject for X topic matching and keep the owner's reasons available to PI. Reuse billing message receipts to prevent duplicate reports. During throttling, label earlier readings with their observation time and allow one recovery update.
+
 ### 2026-12-14 · Alert feedback and meal portions in Chat and Voice ([#2567](https://github.com/DanAakesen/jarvis/issues/2567))
 
 In [#2568](https://github.com/DanAakesen/jarvis/pull/2568) (`6da792c36`), PI interprets the authenticated owner's direct request once. A second intent check could veto an ordinary request to snooze an alert or log a favorite. The server still verifies the owner, target and write. For alerts it compares the most recent prior recall with the item opened by the owner, checks that the finding is unchanged and allows one operation per message. Reopening refreshes the snapshot. A restart can require another open or recall.
