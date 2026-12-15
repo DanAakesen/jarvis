@@ -1838,7 +1838,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
         expect(startUtc.toISOString()).toBe('2026-04-17T22:00:00.000Z');
         expect(endUtcExclusive.toISOString()).toBe('2026-04-18T22:00:00.000Z');
         return {
-          status: 'ok' as const,
+          complete: true as const,
           notes: [{ path: 'Personal/Journal/2026-04-18.md', title: '2026-04-18' }],
         };
       });
@@ -1878,7 +1878,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
         initialNowMs: fixedNow,
         vaultNoteHistory: {
           editedNotesInRange: vi.fn(async () => ({
-            status: 'incomplete' as const,
+            complete: false as const,
             reason: 'history_page_limit_exceeded' as const,
           })),
         },
@@ -1899,6 +1899,35 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       );
       expect(incompleteHarness.injectSpy).not.toHaveBeenCalled();
       expect(incompleteHarness.sent).toHaveLength(0);
+
+      // 2b. Malformed or legacy-shaped history payloads fail closed before note selection with zero dispatch.
+      for (const [label, malformedPayload] of [
+        ['null-notes', { complete: true, notes: null }],
+        ['legacy-status-ok', { status: 'ok', notes: [{ path: 'Personal/Journal/2026-04-18.md', title: '2026-04-18' }] }],
+      ] as const) {
+        const malformedHarness = createCrossModuleHarness({
+          initialNowMs: fixedNow,
+          vaultNoteHistory: {
+            editedNotesInRange: vi.fn(async () => malformedPayload as unknown as Awaited<ReturnType<VaultNoteHistoryReader['editedNotesInRange']>>),
+          },
+          inject: () => ({
+            statusCode: 200,
+            body: { notes: [{ path: 'Personal/WrongSyncFallback.md', title: 'Wrong', updatedAt: '2026-04-18T12:00:00.000Z' }], hasMore: false },
+          }),
+        });
+        await expect(windowsTurn.run(malformedHarness.origin, () =>
+          resolveAndDispatchWindowsShowData(
+            malformedHarness.request,
+            { topic: 'note', period: 'yesterday', intent: 'view' },
+            new AbortController().signal,
+            { timeZone: 'Europe/Copenhagen' },
+          ),
+        ), label).rejects.toSatisfy((error: unknown) =>
+          error instanceof WindowsShowDataError && error.code === 'upstream_unavailable',
+        );
+        expect(malformedHarness.injectSpy, label).not.toHaveBeenCalled();
+        expect(malformedHarness.sent, label).toHaveLength(0);
+      }
 
       // 3. Missing vaultNoteHistory service fails closed with zero dispatch and zero /notes fallback.
       const missingHistoryHarness = createCrossModuleHarness({ initialNowMs: fixedNow });
@@ -1937,7 +1966,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       expect(deniedHistoryHarness.sent).toHaveLength(0);
 
       // 5. Model-supplied notePath alongside period:'yesterday' is rejected before any history call or dispatch.
-      const guardSpy = vi.fn(async () => ({ status: 'ok' as const, notes: [] }));
+      const guardSpy = vi.fn(async () => ({ complete: true as const, notes: [] }));
       const forgedPathHarness = createCrossModuleHarness({
         initialNowMs: fixedNow,
         vaultNoteHistory: { editedNotesInRange: guardSpy },
@@ -2119,7 +2148,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       // 1. Pre-aborted signal performs zero lookup and zero dispatch with exact pre-send cancellation contract.
       const preAbortedController = new AbortController();
       preAbortedController.abort();
-      const untouchedSpy = vi.fn(async () => ({ status: 'ok' as const, notes: [] }));
+      const untouchedSpy = vi.fn(async () => ({ complete: true as const, notes: [] }));
       const preAbortHarness = createCrossModuleHarness({
         initialNowMs: fixedNow,
         vaultNoteHistory: { editedNotesInRange: untouchedSpy },
@@ -2145,8 +2174,8 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       const midController = new AbortController();
       let markStarted!: () => void;
       const lookupStarted = new Promise<void>((resolve) => { markStarted = resolve; });
-      let resolveLate!: (value: { status: 'ok'; notes: Array<{ path: string; title: string; editedAt: Date }> }) => void;
-      const latePromise = new Promise<{ status: 'ok'; notes: Array<{ path: string; title: string; editedAt: Date }> }>((resolve) => {
+      let resolveLate!: (value: { complete: true; notes: Array<{ path: string; title: string; editedAt: Date }> }) => void;
+      const latePromise = new Promise<{ complete: true; notes: Array<{ path: string; title: string; editedAt: Date }> }>((resolve) => {
         resolveLate = resolve;
       });
       const midAbortHarness = createCrossModuleHarness({
@@ -2177,7 +2206,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       );
       // Now resolve the ignored upstream promise late and flush microtasks: still zero dispatch.
       resolveLate({
-        status: 'ok',
+        complete: true,
         notes: [{ path: 'Personal/Late Note.md', title: 'Late Note', editedAt: new Date('2026-04-18T15:00:00.000Z') }],
       });
       await Promise.resolve();
@@ -2989,11 +3018,7 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       mockedValidate.mockClear();
       mockedValidate.mockReturnValueOnce({
         ok: false,
-        error: {
-          code: 'invalid_command',
-          reason: 'invalid_show_data_wire',
-          message: 'synthetic planner wire contract failure',
-        },
+        reason: 'invalid_show_data_wire',
       });
 
       await expect(windowsTurn.run(wireHarness.origin, () =>

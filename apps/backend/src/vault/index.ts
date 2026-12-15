@@ -127,8 +127,8 @@ export interface VaultEditedNoteMatch {
 }
 
 export type VaultEditedNotesResult =
-  | { readonly status: 'ok'; readonly notes: readonly VaultEditedNoteMatch[] }
-  | { readonly status: 'incomplete'; readonly reason: string };
+  | { readonly complete: true; readonly notes: readonly VaultEditedNoteMatch[] }
+  | { readonly complete: false; readonly reason: string };
 
 export class VaultHistoryAuthorizationError extends Error {
   constructor(message = 'Verified signed-in owner authorization is required for vault edit history.') {
@@ -2863,21 +2863,21 @@ export function createVaultModule(options: {
             !Number.isFinite(endUtcExclusive.getTime()) ||
             startUtc.getTime() >= endUtcExclusive.getTime()
           ) {
-            return { status: 'incomplete', reason: 'invalid_time_range' };
+            return { complete: false, reason: 'invalid_time_range' };
           }
           if (indexStatus !== 'ready') {
-            return { status: 'incomplete', reason: 'vault_index_not_ready' };
+            return { complete: false, reason: 'vault_index_not_ready' };
           }
           if (!options.client.commitsSince || !options.client.commitDetails) {
-            return { status: 'incomplete', reason: 'history_client_unavailable' };
+            return { complete: false, reason: 'history_client_unavailable' };
           }
           const range = await options.client.commitsSince(startUtc, signal, { maxPages: maxHistoryPagesPerLookup });
           if (!range.complete) {
-            return { status: 'incomplete', reason: 'commit_list_truncated' };
+            return { complete: false, reason: 'commit_list_truncated' };
           }
           const reconstructed = reconstructLinearHistory(range.commits, range.rootSha);
           if (!reconstructed.ok) {
-            return { status: 'incomplete', reason: reconstructed.reason };
+            return { complete: false, reason: reconstructed.reason };
           }
           const ordered = reconstructed.ordered;
           const startMs = startUtc.getTime();
@@ -2892,11 +2892,11 @@ export function createVaultModule(options: {
             }
           }
           if (firstInWindowIndex === -1) {
-            return { status: 'ok', notes: [] };
+            return { complete: true, notes: [] };
           }
           const commitsToInspect = ordered.slice(firstInWindowIndex);
           if (commitsToInspect.length > maxHistoryCommitsPerLookup) {
-            return { status: 'incomplete', reason: 'commit_history_limit_exceeded' };
+            return { complete: false, reason: 'commit_history_limit_exceeded' };
           }
 
           let editedPaths = new Set<string>();
@@ -2914,11 +2914,11 @@ export function createVaultModule(options: {
               details.sha !== commit.sha ||
               !sameParents(details.parents, commit.parents)
             ) {
-              return { status: 'incomplete', reason: 'commit_files_incomplete' };
+              return { complete: false, reason: 'commit_files_incomplete' };
             }
             const tracked = applyPathTracking(editedPaths, details);
             if (!tracked.ok) {
-              return { status: 'incomplete', reason: tracked.reason };
+              return { complete: false, reason: tracked.reason };
             }
             editedPaths = tracked.next;
             const ms = commit.committedAt.getTime();
@@ -2935,7 +2935,7 @@ export function createVaultModule(options: {
           signal.throwIfAborted();
           const eligibleCandidates = [...editedPaths].filter((path) => isIndexedNotePath(path)).sort();
           if (eligibleCandidates.length === 0) {
-            return { status: 'ok', notes: [] };
+            return { complete: true, notes: [] };
           }
           const indexedFiles = await options.indexStore.graphFiles(signal);
           const indexedByPath = new Map<string, VaultEditedNoteMatch>();
@@ -2948,11 +2948,11 @@ export function createVaultModule(options: {
           for (const path of eligibleCandidates) {
             const found = indexedByPath.get(path);
             if (!found) {
-              return { status: 'incomplete', reason: 'vault_index_out_of_sync' };
+              return { complete: false, reason: 'vault_index_out_of_sync' };
             }
             matches.push(found);
           }
-          return { status: 'ok', notes: matches };
+          return { complete: true, notes: matches };
         },
       };
       if (!app.hasDecorator('vaultNoteHistory')) {

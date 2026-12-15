@@ -1226,7 +1226,7 @@ describe('windows-app-decision-adapter', () => {
     it('resolves yesterday note via server-side commit history lookup and training muscle via real muscle:true capability in both view and data modes', async () => {
       // 1) Yesterday note -> server resolves authoritative notePath from app.vaultNoteHistory (never /notes sync-time fallback)
       const noteHistorySpy = vi.fn(async () => ({
-        status: 'ok' as const,
+        complete: true as const,
         notes: [{ path: 'Personal/Daily/2026-03-28.md', title: '2026-03-28' }],
       }));
       const noteHarness = createTestHarness({
@@ -1260,6 +1260,45 @@ describe('windows-app-decision-adapter', () => {
           notePath: 'Personal/Daily/2026-03-28.md',
         },
       ]);
+
+      // 1b) Incomplete and malformed history refuse before note selection with zero dispatch and no PI fallback/retry
+      for (const [label, payload] of [
+        ['incomplete', { complete: false as const, reason: 'commit_list_truncated' }],
+        ['malformed', { complete: true, notes: null } as unknown as Awaited<ReturnType<VaultNoteHistoryReader['editedNotesInRange']>>],
+      ] as const) {
+        const badHistorySpy = vi.fn(async () => payload);
+        const badHarness = createTestHarness({
+          initialNowMs: Date.parse('2026-03-29T10:00:00.000Z'),
+          vaultNoteHistory: { editedNotesInRange: badHistorySpy },
+        });
+        const badRes = await windowsTurn.run(badHarness.origin, () =>
+          runWindowsAppDecisionTurn(
+            badHarness.request,
+            makeBaseDecisionRequest(yesterdayText),
+            async (req) =>
+              makeNativeDecisionResponse(req, {
+                win_app_route: choice('show_data', 0.98),
+                win_app_data_topic: choice('note', 0.98),
+                win_app_data_mode: choice('view', 0.97),
+                win_app_note_mode: choice('yesterday', 0.97),
+              }),
+            new AbortController().signal,
+            { text: yesterdayText, timeZone: OWNER_ZONE, createCommandId: () => `cmd-note-bad-${label}` },
+          ),
+        );
+        expect(badHistorySpy, label).toHaveBeenCalledTimes(1);
+        expect(badHarness.injectCalls, label).toHaveLength(0);
+        expect(badHarness.sentCommands, label).toHaveLength(0);
+        expect(badRes.outcome, label).toMatchObject({
+          kind: 'error',
+          code: 'unavailable',
+          terminal: true,
+          retryable: false,
+          fallbackToPi: false,
+          dispatched: false,
+          dispatchState: 'not_sent',
+        });
+      }
 
       // 2) Training with muscle: true in data mode -> calls gym_sessions and dispatches canonical show-data command
       const trainingDataHarness = createTestHarness();

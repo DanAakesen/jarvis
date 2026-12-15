@@ -2182,7 +2182,7 @@ async function resolveNote(
     }
     assertNotAborted(signal, 'note');
 
-    if (historyResult.status !== 'ok') {
+    if (!historyResult || historyResult.complete !== true || !Array.isArray(historyResult.notes)) {
       throw new WindowsShowDataError(
         'upstream_unavailable',
         'Vault commit history was incomplete; could not determine a unique note edited yesterday.',

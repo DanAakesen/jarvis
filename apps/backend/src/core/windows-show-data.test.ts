@@ -618,7 +618,7 @@ describe('windows-show-data v2 capability snapshot gating', () => {
     }));
     const vaultNoteHistory: VaultNoteHistoryReader = {
       editedNotesInRange: vi.fn(async () => ({
-        status: 'ok' as const,
+        complete: true as const,
         notes: [{ path: 'Work/Daily Brief.md', title: 'Daily Brief' }],
       })),
     };
@@ -1844,7 +1844,7 @@ describe('windows-show-data note resolution (authoritative commit history, timez
       expect(startUtc.toISOString()).toBe('2026-04-13T22:00:00.000Z');
       expect(endUtcExclusive.toISOString()).toBe('2026-04-14T22:00:00.000Z');
       return {
-        status: 'ok' as const,
+        complete: true as const,
         notes: [{ path: 'Work/Architecture Brief.md', title: 'Architecture Brief' }],
       };
     });
@@ -1885,7 +1885,7 @@ describe('windows-show-data note resolution (authoritative commit history, timez
     const { request, logCalls } = makeRequest({
       vaultNoteHistory: {
         editedNotesInRange: async () => ({
-          status: 'ok',
+          complete: true,
           notes: [
             { path: 'Work/Secret Project Alpha.md', title: 'Secret Project Alpha' },
             { path: 'Personal/Private Diary.md', title: 'Private Diary' },
@@ -1906,7 +1906,7 @@ describe('windows-show-data note resolution (authoritative commit history, timez
 
   it('maps empty history to not_found, incomplete history to upstream_unavailable, missing adapter to capability_unavailable, and auth error to unauthorized', async () => {
     const { request: noneReq } = makeRequest({
-      vaultNoteHistory: { editedNotesInRange: async () => ({ status: 'ok', notes: [] }) },
+      vaultNoteHistory: { editedNotesInRange: async () => ({ complete: true, notes: [] }) },
     });
     await expectShowDataError(
       resolveWindowsShowData(noneReq, { topic: 'note', period: 'yesterday' }, new AbortController().signal, { now: fixedNow }),
@@ -1914,10 +1914,20 @@ describe('windows-show-data note resolution (authoritative commit history, timez
     );
 
     const { request: incompleteReq } = makeRequest({
-      vaultNoteHistory: { editedNotesInRange: async () => ({ status: 'incomplete', reason: 'truncated' }) },
+      vaultNoteHistory: { editedNotesInRange: async () => ({ complete: false, reason: 'truncated' }) },
     });
     await expectShowDataError(
       resolveWindowsShowData(incompleteReq, { topic: 'note', period: 'yesterday' }, new AbortController().signal, { now: fixedNow }),
+      'upstream_unavailable',
+    );
+
+    const { request: malformedReq } = makeRequest({
+      vaultNoteHistory: {
+        editedNotesInRange: async () => ({ complete: true, notes: null }) as unknown as Awaited<ReturnType<VaultNoteHistoryReader['editedNotesInRange']>>,
+      },
+    });
+    await expectShowDataError(
+      resolveWindowsShowData(malformedReq, { topic: 'note', period: 'yesterday' }, new AbortController().signal, { now: fixedNow }),
       'upstream_unavailable',
     );
 
@@ -2075,7 +2085,7 @@ describe('windows-show-data view intent and failure isolation (no fallback, no r
       tools: [makeTool('health_query', stepsSpy)],
       vaultNoteHistory: {
         editedNotesInRange: async () => ({
-          status: 'ok',
+          complete: true,
           notes: [{ path: 'Work/Yesterday.md', title: 'Yesterday' }],
         }),
       },
@@ -2470,6 +2480,28 @@ describe('windows-show-data offline integration with real backend tools and vaul
       expect(res.answer).toContain('Q2 Architecture v2');
       expect(res.answer).toContain('2026-04-14');
       expect(res.answer).toContain('Git commit timestamps');
+
+      // Direct check on the internal completeness contract (distinct from public tool status)
+      const directComplete = await app.vaultNoteHistory!.editedNotesInRange(
+        request,
+        new Date('2026-04-13T22:00:00Z'),
+        new Date('2026-04-14T22:00:00Z'),
+        new AbortController().signal,
+      );
+      expect(directComplete).toEqual({
+        complete: true,
+        notes: [{ path: 'Work/Q2 Architecture v2.md', title: 'Q2 Architecture v2' }],
+      });
+      const directIncomplete = await app.vaultNoteHistory!.editedNotesInRange(
+        request,
+        new Date('2026-04-14T22:00:00Z'),
+        new Date('2026-04-13T22:00:00Z'),
+        new AbortController().signal,
+      );
+      expect(directIncomplete).toEqual({
+        complete: false,
+        reason: 'invalid_time_range',
+      });
 
       // Direct call with non-owner principal is rejected by the internal adapter itself
       const { request: nonOwnerReq } = makeRequest({
