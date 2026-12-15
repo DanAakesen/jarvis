@@ -172,7 +172,45 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     });
     expect(voiceOnlyReady.data.pcHost).toBeUndefined();
 
-    // Browser query param, Origin header, Sec-Fetch-Mode, iPhone (no header), and invalid UUID must NEVER get v2.
+    // Real Node global fetch shape (matches apps/windows/electron/owner-service.mjs):
+    // Node/undici sends `sec-fetch-mode: cors` alone without `sec-fetch-site`, `sec-fetch-dest`, or `origin`.
+    const nodeFetchShapeStream = await openSse(address, '/now/events', {
+      'x-jarvis-windows-client': randomUUID(),
+      'sec-fetch-mode': 'cors',
+    });
+    openStreams.push(nodeFetchShapeStream);
+    const nodeFetchShapeReady = await nodeFetchShapeStream.nextEvent();
+    expect(isNowSseEvent(nodeFetchShapeReady)).toBe(true);
+    expect(nodeFetchShapeReady.data).toMatchObject({
+      windowsControlVersion: 2,
+      windowsTurnOrigin: true,
+      windowsVoiceTab: false,
+    });
+    nodeFetchShapeStream.close();
+
+    // Verify actual loopback globalThis.fetch with x-jarvis-windows-client also receives v2 workspace-ready.
+    const liveFetchController = new AbortController();
+    const liveFetchResponse = await fetch(`${address}/now/events`, {
+      headers: { accept: 'text/event-stream', 'x-jarvis-windows-client': randomUUID() },
+      signal: liveFetchController.signal,
+    });
+    expect(liveFetchResponse.status).toBe(200);
+    const liveReader = liveFetchResponse.body?.getReader();
+    expect(liveReader).toBeDefined();
+    let liveBuffer = '';
+    while (!liveBuffer.includes('\n\n')) {
+      const chunk = await liveReader!.read();
+      if (chunk.done) break;
+      liveBuffer += Buffer.from(chunk.value).toString('utf8');
+    }
+    liveFetchController.abort();
+    await liveReader?.cancel().catch(() => {});
+    const liveDataLine = liveBuffer.split('\n').find((line) => line.startsWith('data: '));
+    expect(liveDataLine).toBeDefined();
+    const liveReadyPayload = JSON.parse(liveDataLine!.slice(6)) as Record<string, unknown>;
+    expect(liveReadyPayload).toMatchObject({ windowsControlVersion: 2, windowsTurnOrigin: true });
+
+    // Browser query param, Origin header, same-origin browser fetch metadata + UUID, iPhone (no header), and invalid UUID must NEVER get v2.
     const nonWindowsCases: Array<{ path: string; headers: Record<string, string> }> = [
       { path: '/now/events?client=browser', headers: {} },
       { path: '/now/events', headers: { origin: 'https://jarvis.example.test' } },
@@ -180,6 +218,10 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
       { path: '/now/events', headers: {} },
       { path: '/now/events', headers: { 'x-jarvis-windows-client': clientId, origin: 'https://evil.example' } },
       { path: '/now/events?client=browser', headers: { 'x-jarvis-windows-client': clientId } },
+      { path: '/now/events', headers: { 'x-jarvis-windows-client': clientId, 'sec-fetch-mode': 'cors', 'sec-fetch-site': 'same-origin' } },
+      { path: '/now/events', headers: { 'x-jarvis-windows-client': clientId, 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' } },
+      { path: '/now/events', headers: { 'x-jarvis-windows-client': clientId, 'sec-fetch-site': 'same-origin', 'sec-fetch-dest': 'empty' } },
+      { path: '/now/events', headers: { 'x-jarvis-windows-client': clientId, 'sec-fetch-mode': 'navigate', 'sec-fetch-user': '?1' } },
       { path: '/now/events', headers: { 'x-jarvis-windows-client': 'not-a-uuid' } },
     ];
 
@@ -292,7 +334,22 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     });
     expect(spoofedAck.statusCode).toBe(409);
 
-    // Real Windows client ack (works both with matching header or without header, matching workspace-feed.mjs).
+    // Contradictory applied:true + outcome/reason acks must return 400 without mutating or settling the pending command.
+    const contradictoryOutcomeAck = await server.inject({
+      method: 'POST',
+      url: `/now/workspace/commands/${commandEvent.data.command.commandId}/ack`,
+      payload: { sessionId: windowsSessionId, applied: true, outcome: 'refused' },
+    });
+    expect(contradictoryOutcomeAck.statusCode).toBe(400);
+
+    const contradictoryReasonAck = await server.inject({
+      method: 'POST',
+      url: `/now/workspace/commands/${commandEvent.data.command.commandId}/ack`,
+      payload: { sessionId: windowsSessionId, applied: true, reason: 'Client refused' },
+    });
+    expect(contradictoryReasonAck.statusCode).toBe(400);
+
+    // Real Windows client ack (headerless { sessionId, applied: true } matching workspace-feed.mjs) still settles cleanly.
     const realAck = await server.inject({
       method: 'POST',
       url: `/now/workspace/commands/${commandEvent.data.command.commandId}/ack`,

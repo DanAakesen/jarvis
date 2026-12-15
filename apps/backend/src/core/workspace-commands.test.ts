@@ -277,10 +277,30 @@ describe('context-aware control of the focused Windows screen', () => {
     await expect(pending).rejects.toThrow('stale revision');
   });
 
-  it('keeps ordinary direct owner calls to the old list: page navigation and control only for the Windows fast path', async () => {
+  it('keeps ordinary direct owner calls to the old list: page navigation and legacy v1 control only for the Windows fast path', async () => {
     expect(isWorkspaceReflexOperation(control('r-2', 't1', 'open'))).toBe(false);
     expect(isWorkspaceReflexOperation({ operation: 'navigate', page: 'notes' })).toBe(false);
     expect(isWorkspaceFastPathOperation(control('r-2', 't1', 'open'))).toBe(true);
+    expect(isWorkspaceFastPathOperation(control('r-2', 't1', 'select'))).toBe(true);
+    expect(isWorkspaceFastPathOperation(control('r-2', 't1', 'resume'))).toBe(true);
+    for (const v2OrMalformed of [
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'save' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'append', text: 'hi' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'replace', match: 'a', text: 'b' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'enable' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'disable' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'activate' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'grow' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'shrink' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'move-before', relativeRef: 't2' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'move-after', relativeRef: 't2' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'unknown-action' },
+      { operation: 'control', revision: 'r-2', ref: 't1' },
+      { operation: 'control', revision: 'r-2', ref: 't1', action: 'open', extra: true },
+      { operation: 'show-data', topic: 'steps', period: 'today' },
+    ]) {
+      expect(isWorkspaceFastPathOperation(v2OrMalformed), JSON.stringify(v2OrMalformed)).toBe(false);
+    }
     const request = { headers: {}, agentPrincipal: null, principal: { objectId: owner }, server: { ownerObjectId: owner } } as unknown as FastifyRequest;
     const navigate = { commandId: randomUUID(), operation: 'navigate', page: 'notes' };
     const refused = /can only control existing windows, the conversation, the session and the layout/u;

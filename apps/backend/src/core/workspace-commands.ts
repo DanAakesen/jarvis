@@ -18,6 +18,7 @@ import {
   type WorkspaceSnapshot,
   type GeneratedView,
   workspaceControlContextSchema,
+  workspaceControlV1Actions,
 } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import { archiveVoiceWindow, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
@@ -773,6 +774,7 @@ export class WorkspaceCommandBroker {
     command: WindowsV2WireCommand,
     signal: AbortSignal,
   ): Promise<void> {
+    this.assertActiveWindowsTurnMatches(binding);
     if (signal.aborted) {
       throw new ToolFailure('Workspace command was cancelled.');
     }
@@ -900,6 +902,7 @@ export class WorkspaceCommandBroker {
     const record = this.records.get(ownerId)?.get(commandId);
     if (!record) return { status: 'unknown' };
     if (!record.sessionIds.has(sessionId)) return { status: 'stale' };
+    if (applied && (outcome !== undefined || reason !== undefined)) return { status: 'unknown' };
     if (mapReceipt !== undefined && !(record.receiptKind === 'map' && applied && isAppleMapsReceipt(mapReceipt))) return { status: 'unknown' };
     if (record.receiptKind === 'map' && applied && mapReceipt === undefined) return { status: 'unknown' };
     if (locationReceipt !== undefined && (reason !== undefined || outcome !== undefined)) return { status: 'unknown' };
@@ -1060,6 +1063,10 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
   }>('/now/workspace/commands/:commandId/ack', {
     preValidation: async (request, reply) => {
       const body = request.body;
+      if (body && typeof body === 'object' && 'applied' in body && body.applied === true &&
+          (('outcome' in body && body.outcome !== undefined) || ('reason' in body && body.reason !== undefined))) {
+        return reply.code(400).send({ error: 'Applied workspace receipts cannot include outcome or reason' });
+      }
       if (body && typeof body === 'object' && 'locationReceipt' in body && !isLocationReceipt(body.locationReceipt)) {
         return reply.code(400).send({ error: 'Expected a bounded iPhone location receipt' });
       }
@@ -1138,13 +1145,22 @@ export function isWorkspaceReflexOperation(args: Readonly<Record<string, unknown
       args.action === 'open' && args.view === undefined);
 }
 
+const legacyControlActions: ReadonlySet<string> = new Set(workspaceControlV1Actions);
+const legacyControlKeys: ReadonlySet<string> = new Set(['commandId', 'operation', 'target', 'revision', 'ref', 'action']);
+
 /**
  * What the Decision fast path may also do on a Windows turn: move the owner's own app to a page, or act on an item its
- * screen advertised (#2553). Both are reversible UI state; ordinary direct owner calls keep the narrower list above.
+ * screen advertised with a legacy v1 control action (`open`, `select`, `resume`) (#2553). Version 2 control writes
+ * (`save`, `append`, `replace`, `enable`, `disable`, `activate`, `grow`, `shrink`, `move-before`, `move-after`) and
+ * `show-data` must always use the server-only bound v2 dispatch path, never the generic fast path.
  */
 export function isWorkspaceFastPathOperation(args: Readonly<Record<string, unknown>>): boolean {
   return isWorkspaceReflexOperation(args) || args.operation === 'navigate' ||
-    (args.operation === 'control' && !isWorkspaceV2OnlyCommand(args));
+    (args.operation === 'control' &&
+      typeof args.action === 'string' &&
+      legacyControlActions.has(args.action) &&
+      !isWorkspaceV2OnlyCommand(args) &&
+      Object.keys(args).every((key) => legacyControlKeys.has(key)));
 }
 
 const maxExplainedProblemCharacters = 356;

@@ -52,6 +52,14 @@ const controlAppendKeys = new Set([...controlBaseKeys, 'text']);
 const controlReplaceKeys = new Set([...controlBaseKeys, 'match', 'text', 'expectedSelection', 'expectedSelectionViewId']);
 const controlMoveKeys = new Set([...controlBaseKeys, 'relativeRef']);
 
+/**
+ * Default snapshot freshness bound aligned with the Windows SSE stream lifetime (30 minutes in
+ * `owner-service.mjs`; `useWorkspaceDisplay.ts` publishes on ready and state changes with no periodic timer).
+ */
+export const DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS = 30 * 60_000;
+/** Default bound on how long a single turn's v2 binding remains valid across async reads/lookups before dispatch. */
+export const DEFAULT_WINDOWS_CONTROL_V2_MAX_BINDING_AGE_MS = 60_000;
+
 export type WorkspaceControlContextV2 = WorkspaceControlContext & { readonly version: 2 };
 type WorkspaceControlTargetEntry = WorkspaceControlContext['targets'][number];
 
@@ -77,20 +85,23 @@ export interface WindowsControlV2Binding {
   readonly revision: string;
   readonly snapshotAt: number;
   readonly snapshotUpdatedAtMs: number;
+  readonly boundAtMs: number;
   readonly surface: string;
   /** Real active-window selection captured at bind time (never `window.content`); used to detect same-revision drift on `replace`. */
   readonly snapshotSelection?: Readonly<WindowsControlV2SnapshotSelection>;
-  /** Snapshot copy treated as model-untrusted screen text; labels are never instructions. */
+  /** Deep-frozen snapshot copy treated as model-untrusted screen text; labels are never instructions. */
   readonly controlContext: Readonly<WorkspaceControlContextV2>;
 }
 
 export interface WindowsControlV2BindOptions {
   readonly expectedSessionId?: string;
   readonly maxSnapshotAgeMs?: number;
+  readonly maxBindingAgeMs?: number;
 }
 
 export interface WindowsControlV2ValidationOptions {
   readonly maxSnapshotAgeMs?: number;
+  readonly maxBindingAgeMs?: number;
   readonly expectedTimeZone?: string;
 }
 
@@ -315,7 +326,57 @@ function isNonBlankBounded(value: unknown, maxLength: number): value is string {
 }
 
 function isValidMaxSnapshotAgeMs(value: number | undefined): boolean {
-  return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value > 0);
+  return value === undefined ||
+    (typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS);
+}
+
+function isValidMaxBindingAgeMs(value: number | undefined): boolean {
+  return value === undefined ||
+    (typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= DEFAULT_WINDOWS_CONTROL_V2_MAX_BINDING_AGE_MS);
+}
+
+function isValidIanaTimeZone(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value !== value.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value !== 'object' || value === null || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Object.values(value as Record<string, unknown>)) {
+    deepFreeze(child);
+  }
+  return value;
+}
+
+function deepEqualJson(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (typeof left !== typeof right || left === null || right === null) return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (!deepEqualJson(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  if (typeof left === 'object') {
+    const leftKeys = Object.keys(left as Record<string, unknown>);
+    const rightKeys = Object.keys(right as Record<string, unknown>);
+    if (leftKeys.length !== rightKeys.length) return false;
+    for (const key of leftKeys) {
+      if (!Object.hasOwn(right as Record<string, unknown>, key)) return false;
+      if (!deepEqualJson((left as Record<string, unknown>)[key], (right as Record<string, unknown>)[key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -423,26 +484,29 @@ function sameCivilDate(left: CivilDate, right: CivilDate): boolean {
 
 /**
  * Verifies that a validated calendar availability object covers the exact requested owner-local day
- * (`today` or `tomorrow`, DST-aware) at `nowMs`, and optionally matches `expectedTimeZone`.
+ * (`today` or `tomorrow`, DST-aware) at `nowMs` and matches the configured owner `expectedTimeZone`.
  */
 export function verifyCalendarAvailabilityForPeriod(
   availability: WorkspaceCalendarAvailability,
   period: WorkspaceShowDataCalendarFreePeriod,
   nowMs: number,
-  expectedTimeZone?: string,
+  expectedTimeZone: string | undefined,
 ): WindowsV2Result<WorkspaceCalendarAvailability> {
   if (!isWorkspaceCalendarAvailability(availability)) {
     return fail('invalid_command', 'Verified personal calendar availability is incomplete or malformed, so nothing was shown.');
   }
-  if (expectedTimeZone !== undefined && availability.timeZone !== expectedTimeZone) {
+  if (!isValidIanaTimeZone(expectedTimeZone)) {
+    return fail('availability_timezone_mismatch', 'Calendar free-time availability requires a valid configured owner time zone, so nothing was shown.');
+  }
+  if (availability.timeZone !== expectedTimeZone) {
     return fail('availability_timezone_mismatch', 'Verified personal calendar availability did not match the owner time zone, so nothing was shown.');
   }
   if (!Number.isFinite(nowMs)) {
     return fail('invalid_command', 'The current time could not be verified for calendar availability, so nothing was shown.');
   }
-  const todayLocal = localCivilDate(nowMs, availability.timeZone);
-  const startLocal = localCivilDate(Date.parse(availability.start), availability.timeZone);
-  const endLocal = localCivilDate(Date.parse(availability.end), availability.timeZone);
+  const todayLocal = localCivilDate(nowMs, expectedTimeZone);
+  const startLocal = localCivilDate(Date.parse(availability.start), expectedTimeZone);
+  const endLocal = localCivilDate(Date.parse(availability.end), expectedTimeZone);
   if (!todayLocal || !startLocal || !endLocal) {
     return fail('invalid_command', 'Verified personal calendar availability time zone could not be resolved, so nothing was shown.');
   }
@@ -456,18 +520,22 @@ export function verifyCalendarAvailabilityForPeriod(
 
 /**
  * Wraps server-computed personal calendar free-slot availability (from `calendar_find_free_slots`)
- * for server-only v2 `show-data` dispatch. Deep-copies and freezes slots so callers cannot mutate after validation.
+ * for server-only v2 `show-data` dispatch. Requires the configured owner `expectedTimeZone` and
+ * deep-copies/freezes slots so callers cannot mutate after validation.
  */
 export function createTrustedCalendarAvailability(
   availability: WorkspaceCalendarAvailability,
   context: {
     readonly period: WorkspaceShowDataCalendarFreePeriod;
-    readonly expectedTimeZone?: string;
+    readonly expectedTimeZone: string;
     readonly nowMs?: number;
   },
 ): TrustedCalendarAvailability {
   if (!freePeriodSet.has(context.period)) {
     throw new TypeError('Calendar free-time availability only supports today or tomorrow.');
+  }
+  if (!isValidIanaTimeZone(context.expectedTimeZone)) {
+    throw new TypeError('Calendar free-time availability requires a valid configured owner time zone.');
   }
   const copy: WorkspaceCalendarAvailability = Object.freeze({
     timeZone: availability.timeZone,
@@ -500,6 +568,41 @@ export function isTrustedCalendarAvailability(value: unknown): value is TrustedC
     isWorkspaceCalendarAvailability((value as unknown as TrustedCalendarAvailability).availability);
 }
 
+interface BoundWindowIdentityEntry {
+  readonly viewId: string;
+  readonly title: string;
+  readonly front: boolean;
+}
+
+interface BoundSnapshotIntegrity {
+  readonly controlContext: WorkspaceControlContextV2;
+  readonly selection: SnapshotSelectionExtractionResult;
+  readonly visibleWindows: readonly BoundWindowIdentityEntry[];
+  readonly view: WorkspaceSnapshot['view'];
+}
+
+const boundSnapshotIntegrities = new WeakMap<WindowsControlV2Binding, BoundSnapshotIntegrity>();
+
+function extractVisibleWindowIdentity(snapshot: WorkspaceSnapshot | undefined): readonly BoundWindowIdentityEntry[] {
+  const windows = snapshot?.windows;
+  if (!Array.isArray(windows) || windows.length === 0) return Object.freeze([]);
+  return Object.freeze(
+    windows
+      .filter((window) => window.state !== 'minimised')
+      .map((window) => Object.freeze({
+        viewId: window.viewId,
+        title: window.title,
+        front: window.front === true,
+      })),
+  );
+}
+
+function sameSelectionState(left: SnapshotSelectionExtractionResult, right: SnapshotSelectionExtractionResult): boolean {
+  if (left.status !== right.status) return false;
+  if (left.status !== 'present' || right.status !== 'present') return true;
+  return left.text === right.text && left.viewId === right.viewId;
+}
+
 function resolveLiveV2Connection(
   connections: Iterable<WindowsControlV2ConnectionView>,
   clientId: string,
@@ -509,6 +612,9 @@ function resolveLiveV2Connection(
 ): WindowsV2Result<{ readonly connection: WindowsControlV2ConnectionView; readonly context: WorkspaceControlContextV2 }> {
   if (!isValidMaxSnapshotAgeMs(maxSnapshotAgeMs)) {
     return fail('invalid_command', 'Snapshot freshness limit is invalid, so nothing was changed.');
+  }
+  if (!Number.isFinite(nowMs)) {
+    return fail('invalid_command', 'Current time could not be verified, so nothing was changed.');
   }
   const matches: WindowsControlV2ConnectionView[] = [];
   for (const connection of connections) {
@@ -527,13 +633,15 @@ function resolveLiveV2Connection(
   if (connection.browser || !connection.windowsClientId) {
     return fail('non_windows_client', 'Version 2 workspace commands require an authenticated Windows desktop connection, so nothing was changed.');
   }
-  if (!connection.snapshot || connection.snapshotAt === undefined || connection.snapshotUpdatedAtMs === undefined) {
+  if (!connection.snapshot || connection.snapshotAt === undefined || connection.snapshotUpdatedAtMs === undefined ||
+      !Number.isFinite(connection.snapshotUpdatedAtMs)) {
     return fail('missing_snapshot', 'The originating Windows app has not reported a current screen snapshot, so nothing was changed.');
   }
   if (connection.snapshot.device?.kind !== 'desktop') {
     return fail('non_windows_client', 'Version 2 workspace commands require a Windows desktop snapshot, so nothing was changed.');
   }
-  if (maxSnapshotAgeMs !== undefined && nowMs - connection.snapshotUpdatedAtMs > maxSnapshotAgeMs) {
+  const effectiveMaxSnapshotAgeMs = maxSnapshotAgeMs ?? DEFAULT_WINDOWS_CONTROL_V2_MAX_SNAPSHOT_AGE_MS;
+  if (nowMs - connection.snapshotUpdatedAtMs > effectiveMaxSnapshotAgeMs) {
     return fail('stale_snapshot', 'The originating Windows screen snapshot is stale, so nothing was changed.');
   }
   const context = connection.snapshot.controlContext;
@@ -596,6 +704,9 @@ export function bindWindowsControlV2FromConnections(
   if (!origin) {
     return fail('missing_origin', 'Only an authenticated Windows turn can run version 2 workspace commands.');
   }
+  if (!isValidMaxBindingAgeMs(options.maxBindingAgeMs)) {
+    return fail('invalid_command', 'Binding freshness limit is invalid, so nothing was changed.');
+  }
   const live = resolveLiveV2Connection(connections, origin.clientId, options.expectedSessionId, nowMs, options.maxSnapshotAgeMs);
   if (!live.ok) return live;
   const { connection, context } = live.value;
@@ -606,20 +717,30 @@ export function bindWindowsControlV2FromConnections(
       ...(extractedSelection.viewId !== undefined ? { viewId: extractedSelection.viewId } : {}),
     })
     : undefined;
+  const frozenContext = deepFreeze(structuredClone(context));
+  const frozenView = connection.snapshot?.view !== undefined ? deepFreeze(structuredClone(connection.snapshot.view)) : undefined;
+  const binding: WindowsControlV2Binding = Object.freeze({
+    ownerId: origin.ownerId,
+    clientId: origin.clientId,
+    originSurface: origin.surface,
+    sessionId: connection.sessionId,
+    revision: context.revision,
+    snapshotAt: connection.snapshotAt!,
+    snapshotUpdatedAtMs: connection.snapshotUpdatedAtMs!,
+    boundAtMs: nowMs,
+    surface: context.surface,
+    ...(snapshotSelection ? { snapshotSelection } : {}),
+    controlContext: frozenContext,
+  });
+  boundSnapshotIntegrities.set(binding, Object.freeze({
+    controlContext: frozenContext,
+    selection: Object.freeze({ ...extractedSelection }),
+    visibleWindows: extractVisibleWindowIdentity(connection.snapshot),
+    view: frozenView,
+  }));
   return {
     ok: true,
-    value: Object.freeze({
-      ownerId: origin.ownerId,
-      clientId: origin.clientId,
-      originSurface: origin.surface,
-      sessionId: connection.sessionId,
-      revision: context.revision,
-      snapshotAt: connection.snapshotAt!,
-      snapshotUpdatedAtMs: connection.snapshotUpdatedAtMs!,
-      surface: context.surface,
-      ...(snapshotSelection ? { snapshotSelection } : {}),
-      controlContext: structuredClone(context),
-    }),
+    value: binding,
   };
 }
 
@@ -627,19 +748,42 @@ function resolveBoundLiveContext(
   connections: Iterable<WindowsControlV2ConnectionView>,
   binding: WindowsControlV2Binding,
   nowMs: number,
-  maxSnapshotAgeMs: number | undefined,
+  options: WindowsControlV2ValidationOptions = {},
 ): WindowsV2Result<{ readonly connection: WindowsControlV2ConnectionView; readonly context: WorkspaceControlContextV2 }> {
-  const live = resolveLiveV2Connection(connections, binding.clientId, binding.sessionId, nowMs, maxSnapshotAgeMs);
+  const integrity = boundSnapshotIntegrities.get(binding);
+  if (!integrity || !Number.isFinite(binding.boundAtMs)) {
+    return fail('invalid_command', 'The Windows screen binding is invalid, so nothing was changed.');
+  }
+  if (!isValidMaxBindingAgeMs(options.maxBindingAgeMs)) {
+    return fail('invalid_command', 'Binding freshness limit is invalid, so nothing was changed.');
+  }
+  const live = resolveLiveV2Connection(connections, binding.clientId, binding.sessionId, nowMs, options.maxSnapshotAgeMs);
   if (!live.ok) return live;
+  const effectiveMaxBindingAgeMs = options.maxBindingAgeMs ?? DEFAULT_WINDOWS_CONTROL_V2_MAX_BINDING_AGE_MS;
+  if (nowMs - binding.boundAtMs > effectiveMaxBindingAgeMs) {
+    return fail('stale_snapshot', 'The bound Windows screen snapshot expired before dispatch, so nothing was changed.');
+  }
   if (live.value.context.revision !== binding.revision) {
     return fail('stale_revision', 'The Windows screen changed since it was read, so nothing was changed.');
+  }
+  if (!deepEqualJson(integrity.controlContext, live.value.context)) {
+    return fail('stale_revision', 'The Windows screen controls changed without advancing revision, so nothing was changed.');
+  }
+  const liveSelection = extractBoundSnapshotSelection(live.value.connection.snapshot);
+  if (!sameSelectionState(integrity.selection, liveSelection)) {
+    return fail('stale_selection', 'The selected text on the originating Windows screen changed since it was read, so nothing was changed.');
+  }
+  const liveWindows = extractVisibleWindowIdentity(live.value.connection.snapshot);
+  if (!deepEqualJson(integrity.visibleWindows, liveWindows) || !deepEqualJson(integrity.view, live.value.connection.snapshot?.view)) {
+    return fail('stale_revision', 'The originating Windows screen target identity changed since it was read, so nothing was changed.');
   }
   return live;
 }
 
 /**
  * Re-reads the live version 2 control context for an existing bound Windows session, verifying that
- * the originating client, exact SSE session, snapshot freshness, version 2, and revision still match.
+ * the originating client, exact SSE session, snapshot freshness, binding lifetime, version 2, revision,
+ * full control context, selection, and target identity still match.
  */
 export function readBoundWindowsControlV2ContextFromConnections(
   connections: Iterable<WindowsControlV2ConnectionView>,
@@ -647,14 +791,15 @@ export function readBoundWindowsControlV2ContextFromConnections(
   nowMs: number,
   options: WindowsControlV2ValidationOptions = {},
 ): WindowsV2Result<WorkspaceControlContextV2> {
-  const live = resolveBoundLiveContext(connections, binding, nowMs, options.maxSnapshotAgeMs);
+  const live = resolveBoundLiveContext(connections, binding, nowMs, options);
   if (!live.ok) return live;
   return { ok: true, value: structuredClone(live.value.context) };
 }
 
 /**
  * Re-reads a cloned live `WorkspaceSnapshot` for an existing bound Windows v2 session, verifying that
- * the originating client, exact SSE session, snapshot freshness, version 2, and revision still match.
+ * the originating client, exact SSE session, snapshot freshness, binding lifetime, version 2, revision,
+ * full control context, selection, and target identity still match.
  */
 export function readBoundWindowsControlV2SnapshotFromConnections(
   connections: Iterable<WindowsControlV2ConnectionView>,
@@ -662,7 +807,7 @@ export function readBoundWindowsControlV2SnapshotFromConnections(
   nowMs: number,
   options: WindowsControlV2ValidationOptions = {},
 ): WindowsV2Result<WorkspaceSnapshot> {
-  const live = resolveBoundLiveContext(connections, binding, nowMs, options.maxSnapshotAgeMs);
+  const live = resolveBoundLiveContext(connections, binding, nowMs, options);
   if (!live.ok) return live;
   return { ok: true, value: structuredClone(live.value.connection.snapshot!) };
 }
@@ -734,7 +879,7 @@ export function buildValidatedWindowsControlV2Command(
   nowMs: number,
   options: WindowsControlV2ValidationOptions = {},
 ): WindowsV2Result<{ readonly connection: WindowsControlV2ConnectionView; readonly command: WindowsControlV2Command }> {
-  const live = resolveBoundLiveContext(connections, binding, nowMs, options.maxSnapshotAgeMs);
+  const live = resolveBoundLiveContext(connections, binding, nowMs, options);
   if (!live.ok) return live;
   if (!isPlainObject(request)) {
     return fail('invalid_command', 'The Windows control request is malformed, so nothing was changed.');
@@ -867,6 +1012,9 @@ function validateShowDataCapability(
     readonly filter?: unknown;
   },
 ): WindowsV2Result<WorkspaceControlShowDataCapability> {
+  if (topic === 'tasks' && options.filter === 'overdue' && options.period !== undefined) {
+    return fail('invalid_command', 'Task overdue filter cannot be combined with a period, so nothing was shown.');
+  }
   const capability = context.showData?.find((item) => item.topic === topic);
   if (!capability) {
     return fail('capability_unavailable', 'The originating Windows app does not advertise support for showing that data.');
@@ -954,7 +1102,7 @@ export function precheckWindowsShowDataV2Request(
   nowMs: number,
   options: WindowsControlV2ValidationOptions = {},
 ): WindowsV2Result<WorkspaceControlShowDataCapability> {
-  const live = resolveBoundLiveContext(connections, binding, nowMs, options.maxSnapshotAgeMs);
+  const live = resolveBoundLiveContext(connections, binding, nowMs, options);
   if (!live.ok) return live;
   if (!isPlainObject(request)) {
     return fail('invalid_command', 'The requested data topic is unsupported, so nothing was shown.');
@@ -987,7 +1135,7 @@ export function buildValidatedWindowsShowDataV2Command(
   nowMs: number,
   options: WindowsControlV2ValidationOptions = {},
 ): WindowsV2Result<{ readonly connection: WindowsControlV2ConnectionView; readonly command: WindowsShowDataV2Command }> {
-  const live = resolveBoundLiveContext(connections, binding, nowMs, options.maxSnapshotAgeMs);
+  const live = resolveBoundLiveContext(connections, binding, nowMs, options);
   if (!live.ok) return live;
   if (!isPlainObject(request)) {
     return fail('invalid_command', 'The requested data topic is unsupported, so nothing was shown.');

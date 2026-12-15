@@ -170,18 +170,12 @@ function toBrokerPrecheckRequest(input: WindowsDataRequest): WindowsShowDataV2Pr
         ...(input.muscle !== undefined ? { muscle: input.muscle } : {}),
       };
     case 'tasks':
-      if (input.filter === 'overdue') {
-        return {
-          topic: 'tasks',
-          filter: 'overdue',
-          ...(input.scope !== undefined ? { scope: input.scope } : {}),
-        };
-      }
       return {
         topic: 'tasks',
         ...(input.period !== undefined ? { period: input.period } : {}),
         ...(input.scope !== undefined ? { scope: input.scope } : {}),
-      };
+        ...(input.filter !== undefined ? { filter: input.filter } : {}),
+      } as WindowsShowDataV2PrecheckRequest;
     case 'calendar':
       if (input.filter === 'free') {
         return {
@@ -227,20 +221,13 @@ function toTrustedBrokerShowDataRequest(
         ...(command.muscle !== undefined ? { muscle: command.muscle } : {}),
       };
     case 'tasks':
-      if (command.filter === 'overdue') {
-        return {
-          commandId,
-          topic: 'tasks',
-          filter: 'overdue',
-          ...(command.scope !== undefined ? { scope: command.scope } : {}),
-        };
-      }
       return {
         commandId,
         topic: 'tasks',
         ...(command.period !== undefined ? { period: command.period } : {}),
         ...(command.scope !== undefined ? { scope: command.scope } : {}),
-      };
+        ...(command.filter !== undefined ? { filter: command.filter } : {}),
+      } as WindowsShowDataV2Request;
     case 'calendar':
       if (command.filter === 'free') {
         let trustedAvailability;

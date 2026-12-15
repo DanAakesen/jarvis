@@ -437,6 +437,16 @@ describe('Windows show-data server-only adapter (#2563)', () => {
       ),
     )).rejects.toBeInstanceOf(WindowsShowDataError);
 
+    // Tasks overdue + period must be rejected before any vault/task lookup or dispatch even when both are advertised.
+    await expect(windowsTurn.run(harness.origin, () =>
+      resolveAndDispatchWindowsShowData(
+        harness.request,
+        { topic: 'tasks', filter: 'overdue', period: 'today', intent: 'view' } as never,
+        new AbortController().signal,
+        { timeZone: 'Europe/Copenhagen' },
+      ),
+    )).rejects.toBeInstanceOf(WindowsShowDataError);
+
     expect(harness.injectSpy).toHaveBeenCalledTimes(spyCountBefore);
     expect(harness.sent).toHaveLength(1);
   });
