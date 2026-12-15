@@ -243,12 +243,12 @@ private actor EvictedTurnTransport: HTTPTransport {
     private(set) var calls: [String] = []
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        calls.append("\(request.method) \(request.url.path)")
+        calls.append("\(request.method.rawValue) \(request.url.path)")
         return HTTPResponse(statusCode: 200, body: Data(#"{"messages":[]}"#.utf8))
     }
 
     func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
-        calls.append("\(request.method) \(request.url.path)")
+        calls.append("\(request.method.rawValue) \(request.url.path)")
         let body = AsyncThrowingStream<Data, any Error> { continuation in
             continuation.yield(Data(#"{"error":"This reply cannot be reattached. Check saved conversation and action status before trying again."}"#.utf8))
             continuation.finish()

@@ -1455,6 +1455,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         var refreshedHistory = 0
         var markedHandoff = 0
         var refreshedActivity = 0
+        var didStartWaiter = false
         var waiterStarted: CheckedContinuation<Void, Never>?
     }
 
@@ -1788,13 +1789,13 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         // 4) Genuine live foreground send stays nonblocking and returns immediately without awaiting sendTask.
         do {
             let harness = ResumeUnwindHarness()
+            let liveSendGate = WarmOpenGate()
             _ = harness.lifecycle.beginSubmission(sessionID: "12")
             let liveSend = Task<Void, Never> { @MainActor in
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    harness.releaseUnwind = cont
-                }
+                await liveSendGate.enterAndWaitForRelease()
             }
             harness.sendTask = liveSend
+            await liveSendGate.waitUntilEntered()
             let outcome = await ChatResumeCoordinator.run(
                 isSessionValid: { true },
                 isObservationSuspended: { false },
@@ -1821,8 +1822,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             )
             XCTAssertEqual(outcome, .keptLiveForegroundSend)
             XCTAssertEqual(harness.refreshActivityCount, 1)
-            harness.releaseUnwind?.resume()
-            harness.releaseUnwind = nil
+            liveSendGate.release()
             await liveSend.value
         }
     }
@@ -1877,6 +1877,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
                 cancelledObservationTask: { nil },
                 unwindingObservationTask: { nil },
                 waitForSharedPreAckHandoff: {
+                    effects.didStartWaiter = true
                     effects.waiterStarted?.resume()
                     effects.waiterStarted = nil
                     await waiterStore.waitForPreAckHandoff(epoch: 1)
@@ -1894,8 +1895,10 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             )
         }
 
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            effects.waiterStarted = cont
+        if !effects.didStartWaiter {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                effects.waiterStarted = cont
+            }
         }
         await Task.yield()
         waiterStore.invalidate()
