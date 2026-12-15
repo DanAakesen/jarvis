@@ -82,7 +82,9 @@ struct JarvisChatScreen: View {
     @State private var liveToolsExpanded = true
     @State private var replyOpenTracker: ChatReplyOpenTracker
     @State private var replyOpenTask: Task<Void, Never>?
+    @State private var proactiveOpenTask: Task<Void, Never>?
     @State private var handledProactiveOpenRevision: Int
+    @State private var didOpenInitialActivitySheet = false
 
     private var reduceMotion: Bool {
         systemReduceMotion || (JarvisChatFeedbackFixtureTransport.isEnabled &&
@@ -190,27 +192,40 @@ struct JarvisChatScreen: View {
             }
             if handoff?.id == pending.id { handoff = nil }
         }
-        .task(id: backgroundPaused) {
-            guard !backgroundPaused else { return }
-            let initialReplyRevision = replyOpenRevision
-            let hasInitialReplyTarget = replyTarget != nil
-            let completedInitialLoad = await model.load()
-            if hasInitialReplyTarget && completedInitialLoad {
-                reportReplyTargetOpenedIfNeeded(revision: initialReplyRevision, completed: true)
-            }
-            if completedInitialLoad && isActiveAndUnlocked {
+        .task(id: isActiveAndUnlocked) {
+            guard isActiveAndUnlocked, !model.isSessionInvalidated else { return }
+            model.warmPiIfNeeded()
+            if !model.hasLoaded {
+                model.prepareForActiveLoad()
+                let initialReplyRevision = replyOpenRevision
+                let hasInitialReplyTarget = replyTarget != nil
+                let completedInitialLoad = await model.load()
+                if hasInitialReplyTarget && completedInitialLoad {
+                    reportReplyTargetOpenedIfNeeded(revision: initialReplyRevision, completed: true)
+                }
+                guard !Task.isCancelled, isActiveAndUnlocked, !model.isObservationSuspended, !model.isSessionInvalidated else {
+                    return
+                }
+                if completedInitialLoad {
+                    await model.resumeIfSuspended()
+                }
+                if !didOpenInitialActivitySheet, let initialActivitySheet {
+                    didOpenInitialActivitySheet = true
+                    presentedSheet = .activity(initialActivitySheet)
+                }
+#if targetEnvironment(simulator)
+                // Simulator captures only: `--screenshot-chat-keyboard` opens the keyboard to show the latest message above it.
+                if ProcessInfo.processInfo.arguments.contains("--screenshot-chat-keyboard") {
+                    try? await Task.sleep(for: .seconds(2))
+                    composerFocused = true
+                }
+#endif
+            } else {
                 await model.resumeIfSuspended()
             }
-            if let initialActivitySheet {
-                presentedSheet = .activity(initialActivitySheet)
+            guard !Task.isCancelled, isActiveAndUnlocked, !model.isObservationSuspended, !model.isSessionInvalidated else {
+                return
             }
-#if targetEnvironment(simulator)
-            // Simulator captures only: `--screenshot-chat-keyboard` opens the keyboard to show the latest message above it.
-            if ProcessInfo.processInfo.arguments.contains("--screenshot-chat-keyboard") {
-                try? await Task.sleep(for: .seconds(2))
-                composerFocused = true
-            }
-#endif
             await model.watchActivity()
         }
         .onChange(of: replyOpenRevision) { _, revision in
@@ -228,7 +243,8 @@ struct JarvisChatScreen: View {
         .onChange(of: proactiveOpenRevision) { _, revision in
             guard revision != handledProactiveOpenRevision else { return }
             handledProactiveOpenRevision = revision
-            Task {
+            proactiveOpenTask?.cancel()
+            proactiveOpenTask = Task {
                 if let error = notificationContextError {
                     model.actionError = error
                 } else {
@@ -277,13 +293,6 @@ struct JarvisChatScreen: View {
         .onChange(of: backgroundPaused) { _, isPaused in
             if isPaused { model.suspendObservation() }
         }
-        .onChange(of: isActiveAndUnlocked) { wasActive, isActive in
-            guard isActive && !wasActive else { return }
-            model.warmPiIfNeeded()
-            if model.hasLoaded {
-                Task { await model.resume() }
-            }
-        }
     }
 
     var body: some View {
@@ -298,15 +307,12 @@ struct JarvisChatScreen: View {
         .jarvisComposerCovered(presentedSheet != nil || expandedChatBlock != nil || showsCameraScreen
             || fileImporterPresented || photosPickerPresented)
         .onAppear {
-            guard isActiveAndUnlocked else { return }
+            guard isActiveAndUnlocked, !model.isSessionInvalidated else { return }
             model.warmPiIfNeeded()
-            if model.hasLoaded {
-                Task { await model.resumeIfSuspended() }
-            }
         }
         .onChange(of: liveSource) { _, _ in updateLiveStream() }
         .task(id: isActiveAndUnlocked) {
-            if isActiveAndUnlocked { await model.sharedDraft?.follow() }
+            if isActiveAndUnlocked, !model.isSessionInvalidated { await model.sharedDraft?.follow() }
         }
         .task(id: scenePhase) {
             guard scenePhase != .background else { return }
@@ -340,11 +346,19 @@ struct JarvisChatScreen: View {
                 teardownForDeparture()
             }
         }
+        .onChange(of: model.isSessionInvalidated) { _, invalidated in
+            if ChatScreenDeparturePolicy.shouldTeardownOnSessionInvalidation(
+                isSessionInvalidated: invalidated
+            ) {
+                teardownForDeparture()
+            }
+        }
         .onDisappear {
             if ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
                 isPresentingExpandedBlock: expandedChatBlock != nil,
                 isPresentingCamera: showsCameraScreen,
-                isStillOnChatDestination: navigation.currentDestination == .chat
+                isStillOnChatDestination: navigation.currentDestination == .chat,
+                isSessionInvalidated: model.isSessionInvalidated
             ) {
                 teardownForDeparture()
             }
@@ -357,6 +371,8 @@ struct JarvisChatScreen: View {
         presentedSheet = nil
         replyOpenTask?.cancel()
         replyOpenTask = nil
+        proactiveOpenTask?.cancel()
+        proactiveOpenTask = nil
         dictation.stop()
         model.suspendObservation()
         model.stopLiveStream()

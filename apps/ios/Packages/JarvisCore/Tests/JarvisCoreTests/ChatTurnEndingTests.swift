@@ -932,7 +932,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
 
         // Suspend observation (e.g. backgrounding during attachment upload/session creation before POST /turns),
         // then cancel when the background handoff lease expires.
-        XCTAssertFalse(coordinator.suspendObservation())
+        XCTAssertEqual(coordinator.suspendObservation(), .waitForServerAcknowledgement)
         XCTAssertEqual(
             coordinator.recordSubmissionFailure(
                 error: CancellationError(),
@@ -1012,6 +1012,26 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertFalse(
             ChatScreenDeparturePolicy.shouldTeardownOnDestinationChange(isStillOnChatDestination: true)
         )
+
+        // Session/epoch invalidation tears down even while still on Chat with camera or expanded cover presented.
+        XCTAssertTrue(
+            ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
+                isPresentingExpandedBlock: true,
+                isPresentingCamera: false,
+                isStillOnChatDestination: true,
+                isSessionInvalidated: true
+            )
+        )
+        XCTAssertTrue(
+            ChatScreenDeparturePolicy.shouldTeardownOnDisappear(
+                isPresentingExpandedBlock: false,
+                isPresentingCamera: true,
+                isStillOnChatDestination: true,
+                isSessionInvalidated: true
+            )
+        )
+        XCTAssertTrue(ChatScreenDeparturePolicy.shouldTeardownOnSessionInvalidation(isSessionInvalidated: true))
+        XCTAssertFalse(ChatScreenDeparturePolicy.shouldTeardownOnSessionInvalidation(isSessionInvalidated: false))
     }
 
     func testRecoveryLedgerInvalidateSynchronouslyBlocksOldEpochAndClearsState() {
@@ -1097,5 +1117,310 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         )
         XCTAssertTrue(activeCleanup.clearLoading)
         XCTAssertTrue(activeCleanup.markReadyForHandoff)
+    }
+
+    @MainActor
+    func testRecoveryStoreLeaseAndPreAckWaitersCompleteExactlyOnceAcrossCancellationAndSignOut() async {
+        @MainActor
+        final class MainActorFlag {
+            var value = false
+        }
+
+        @MainActor
+        final class MainActorCounter {
+            var value = 0
+        }
+
+        final class AtomicEndCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var synchronousEnds = 0
+            private var totalEnds = 0
+
+            func record(synchronous: Bool) {
+                lock.lock()
+                totalEnds += 1
+                if synchronous { synchronousEnds += 1 }
+                lock.unlock()
+            }
+
+            func snapshot() -> (total: Int, synchronous: Int) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (totalEnds, synchronousEnds)
+            }
+        }
+
+        final class CancellableGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Never>?
+            private var cancelled = false
+
+            func wait() async {
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        lock.lock()
+                        if cancelled || Task.isCancelled {
+                            cancelled = true
+                            lock.unlock()
+                            continuation.resume()
+                        } else {
+                            self.continuation = continuation
+                            lock.unlock()
+                        }
+                    }
+                } onCancel: {
+                    self.cancel()
+                }
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let pending = continuation
+                continuation = nil
+                lock.unlock()
+                pending?.resume()
+            }
+        }
+
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        let leaseCounter = AtomicEndCounter()
+        var lease: ChatBackgroundTaskLease? = ChatBackgroundTaskLease()
+        lease?.install { synchronous in
+            leaseCounter.record(synchronous: synchronous)
+        }
+        let leaseID = store.registerBackgroundLease(lease!, epoch: 1)
+        XCTAssertNotNil(leaseID)
+
+        let submissionID = UUID()
+        let gate = CancellableGate()
+        let cancelledFlag = AtomicEndCounter()
+        let inFlightTask = Task<Void, Never> {
+            await withTaskCancellationHandler {
+                await gate.wait()
+            } onCancel: {
+                cancelledFlag.record(synchronous: true)
+            }
+        }
+        XCTAssertTrue(store.beginPreAckSubmission(id: submissionID, epoch: 1, task: inFlightTask))
+
+        let observerHits = MainActorCounter()
+        let observerToken = store.observeStateChanges {
+            observerHits.value += 1
+        }
+
+        // Start two pre-ack waiters: cancel one early and wake the other via synchronous sign-out invalidate().
+        let waiter1Resumed = MainActorFlag()
+        let waiter1 = Task { @MainActor in
+            await store.waitForPreAckHandoff(epoch: 1)
+            waiter1Resumed.value = true
+        }
+        let waiter2Resumed = MainActorFlag()
+        let waiter2 = Task { @MainActor in
+            await store.waitForPreAckHandoff(epoch: 1)
+            waiter2Resumed.value = true
+        }
+        await Task.yield()
+        XCTAssertFalse(waiter1Resumed.value)
+        XCTAssertFalse(waiter2Resumed.value)
+
+        waiter1.cancel()
+        await waiter1.value
+        XCTAssertTrue(waiter1Resumed.value)
+        XCTAssertFalse(waiter2Resumed.value)
+
+        store.invalidate()
+        await waiter2.value
+        await inFlightTask.value
+
+        XCTAssertTrue(waiter2Resumed.value)
+        XCTAssertFalse(store.isCurrent(epoch: 1))
+        XCTAssertFalse(store.hasActivePreAckSubmission(epoch: 1))
+        XCTAssertGreaterThanOrEqual(observerHits.value, 1)
+        XCTAssertEqual(cancelledFlag.snapshot().total, 1, "Pre-ack task must be cancelled on synchronous invalidate")
+
+        // Original lease registered with store ended synchronously exactly once during invalidate(),
+        // and repeated end() or deinit never fires the end callback again.
+        XCTAssertFalse(lease!.end(synchronous: true))
+        lease = nil
+        XCTAssertEqual(leaseCounter.snapshot().total, 1)
+        XCTAssertEqual(leaseCounter.snapshot().synchronous, 1)
+
+        // Ending a lease before install immediately ends the late-installed handle synchronously once.
+        let lateInstallCounter = AtomicEndCounter()
+        var lateInstallLease: ChatBackgroundTaskLease? = ChatBackgroundTaskLease()
+        XCTAssertTrue(lateInstallLease!.end(synchronous: true))
+        lateInstallLease?.install { synchronous in
+            lateInstallCounter.record(synchronous: synchronous)
+        }
+        XCTAssertFalse(lateInstallLease!.end(synchronous: true))
+        lateInstallLease = nil
+        XCTAssertEqual(lateInstallCounter.snapshot().total, 1)
+        XCTAssertEqual(lateInstallCounter.snapshot().synchronous, 1)
+
+        // Registering a new lease on an invalidated epoch ends it synchronously immediately and returns nil.
+        let staleLeaseCounter = AtomicEndCounter()
+        let staleLease = ChatBackgroundTaskLease()
+        staleLease.install { synchronous in staleLeaseCounter.record(synchronous: synchronous) }
+        XCTAssertNil(store.registerBackgroundLease(staleLease, epoch: 1))
+        XCTAssertEqual(staleLeaseCounter.snapshot().total, 1)
+        XCTAssertEqual(staleLeaseCounter.snapshot().synchronous, 1)
+
+        observerToken.cancel()
+    }
+
+    @MainActor
+    func testUndispatchedRetryPublicationIsSingleOwnerAcrossDismissRetryNewerDraftAndNewSend() async {
+        @MainActor
+        final class MainActorFlag {
+            var value = false
+        }
+
+        struct DraftPayload: Equatable {
+            let text: String
+            let attachmentNames: [String]
+            let visualFrameLabel: String?
+            let draftRevision: UUID
+        }
+
+        let store = ChatTurnRecoveryStore<DraftPayload>(initialEpoch: 1)
+        let id1 = UUID()
+        let initialDraft = ComposerDraft()
+        let payload1 = DraftPayload(
+            text: "Inspect this photo and camera frame",
+            attachmentNames: ["receipt.jpg"],
+            visualFrameLabel: "camera-frame-1",
+            draftRevision: initialDraft.revision
+        )
+        let oldTask = Task<Void, Never> {}
+        XCTAssertTrue(store.beginPreAckSubmission(id: id1, epoch: 1, task: oldTask))
+
+        // Recreated model waits on pre-ack handoff; lease expiry publishes retry once and wakes waiter.
+        let waiterResumed = MainActorFlag()
+        let waiter = Task { @MainActor in
+            await store.waitForPreAckHandoff(epoch: 1)
+            waiterResumed.value = true
+        }
+        await Task.yield()
+        XCTAssertFalse(waiterResumed.value)
+
+        XCTAssertTrue(store.publishUndispatchedRetry(payload1, submissionID: id1, epoch: 1))
+        await waiter.value
+        XCTAssertTrue(waiterResumed.value)
+        XCTAssertEqual(store.undispatchedRetry(epoch: 1), payload1)
+        XCTAssertEqual(store.undispatchedRetrySubmissionID(epoch: 1), id1)
+
+        // 1) Immediate duplicate unwind from the same submission (cancelledBeforeDispatch / failedBeforeAcceptance)
+        // is rejected because lease expiry already consumed ownership of id1.
+        XCTAssertFalse(store.publishUndispatchedRetry(payload1, submissionID: id1, epoch: 1))
+        XCTAssertFalse(store.finishPreAckSubmission(id: id1, epoch: 1))
+
+        // 2) After Dismiss in the same epoch, late unwind from id1 must NOT resurrect old retry/attachments/visual.
+        store.clearUndispatchedRetry(epoch: 1)
+        XCTAssertNil(store.undispatchedRetry(epoch: 1))
+        XCTAssertFalse(store.publishUndispatchedRetry(payload1, submissionID: id1, epoch: 1))
+        XCTAssertNil(store.undispatchedRetry(epoch: 1))
+
+        // 3) After explicit Retry (new submission id2 in same epoch), late unwind from id1 cannot clobber id2.
+        let id2 = UUID()
+        let retryTask = Task<Void, Never> {}
+        XCTAssertTrue(store.beginPreAckSubmission(id: id2, epoch: 1, task: retryTask))
+        XCTAssertFalse(store.publishUndispatchedRetry(payload1, submissionID: id1, epoch: 1))
+        XCTAssertTrue(store.hasActivePreAckSubmission(epoch: 1))
+
+        // If id2 itself fails before dispatch, id2 owns publication once with attachments + visual frame intact.
+        XCTAssertTrue(store.publishUndispatchedRetry(payload1, submissionID: id2, epoch: 1))
+        XCTAssertEqual(store.undispatchedRetry(epoch: 1)?.attachmentNames, ["receipt.jpg"])
+        XCTAssertEqual(store.undispatchedRetry(epoch: 1)?.visualFrameLabel, "camera-frame-1")
+        XCTAssertEqual(store.undispatchedRetrySubmissionID(epoch: 1), id2)
+
+        // 4) Newer draft edit is never clobbered by untouched-draft restore, and a newer send (id3) blocks late id2 unwind.
+        var recreatedDraft = ComposerDraft()
+        let untouchedRev = recreatedDraft.revision
+        recreatedDraft.replace(with: "Brand new message")
+        XCTAssertFalse(recreatedDraft.restore(payload1.text, revision: untouchedRev))
+        XCTAssertEqual(recreatedDraft.text, "Brand new message")
+
+        let id3 = UUID()
+        let newSendTask = Task<Void, Never> {}
+        XCTAssertTrue(store.beginPreAckSubmission(id: id3, epoch: 1, task: newSendTask))
+        XCTAssertNil(store.undispatchedRetry(epoch: 1))
+        XCTAssertFalse(store.publishUndispatchedRetry(payload1, submissionID: id2, epoch: 1))
+        XCTAssertFalse(store.publishPendingSubmission(sessionID: "12", payload: payload1, submissionID: id2, epoch: 1))
+        XCTAssertTrue(store.hasActivePreAckSubmission(epoch: 1))
+        XCTAssertTrue(store.finishPreAckSubmission(id: id3, epoch: 1))
+
+        _ = (waiter, oldTask, retryTask, newSendTask)
+    }
+
+    @MainActor
+    func testSessionInvalidationPreventsLateSteerRestartOrDraftRestore() {
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        XCTAssertTrue(
+            ChatSteeringContinuationPolicy.shouldRestartAsNextTurn(
+                taskCancelled: false,
+                isSessionValid: store.isCurrent(epoch: 1),
+                currentSessionID: "12",
+                expectedSessionID: "12",
+                isSending: false,
+                hasActiveSharedPreAckSubmission: false
+            )
+        )
+
+        // Sign-out / 401 invalidates session synchronously and clears sessionID before late steer resumes after originalTurn await.
+        store.invalidate()
+        XCTAssertFalse(
+            ChatSteeringContinuationPolicy.canContinue(
+                taskCancelled: false,
+                isSessionValid: store.isCurrent(epoch: 1)
+            )
+        )
+        XCTAssertFalse(
+            ChatSteeringContinuationPolicy.shouldRestartAsNextTurn(
+                taskCancelled: false,
+                isSessionValid: store.isCurrent(epoch: 1),
+                currentSessionID: nil,
+                expectedSessionID: "12",
+                isSending: false,
+                hasActiveSharedPreAckSubmission: false
+            )
+        )
+        XCTAssertFalse(
+            ChatSteeringContinuationPolicy.shouldRestoreDraftAfterFailure(
+                taskCancelled: false,
+                isSessionValid: store.isCurrent(epoch: 1)
+            )
+        )
+
+        // Even before epoch invalidation lands, a 401/signInRequired/notOwner error must never restore old account text.
+        XCTAssertFalse(
+            ChatSteeringContinuationPolicy.shouldRestoreDraftAfterFailure(
+                taskCancelled: false,
+                isSessionValid: true,
+                error: JarvisClientError.httpStatus(401)
+            )
+        )
+        XCTAssertFalse(
+            ChatSteeringContinuationPolicy.shouldRestoreDraftAfterFailure(
+                taskCancelled: false,
+                isSessionValid: true,
+                error: JarvisClientError.signInRequired
+            )
+        )
+        XCTAssertFalse(
+            ChatSteeringContinuationPolicy.shouldRestoreDraftAfterFailure(
+                taskCancelled: false,
+                isSessionValid: true,
+                error: JarvisClientError.notOwner
+            )
+        )
+        // Ordinary transient network failure in a valid session still restores the follow-up text.
+        XCTAssertTrue(
+            ChatSteeringContinuationPolicy.shouldRestoreDraftAfterFailure(
+                taskCancelled: false,
+                isSessionValid: true,
+                error: JarvisClientError.networkFailure
+            )
+        )
     }
 }

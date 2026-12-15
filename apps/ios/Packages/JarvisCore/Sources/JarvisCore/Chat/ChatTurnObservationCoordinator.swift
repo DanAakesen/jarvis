@@ -356,7 +356,7 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
     }
 }
 
-/// Pure epoch-scoped recovery ledger backing `JarvisChatTurnRecoveryStore`.
+/// Pure epoch-scoped recovery ledger backing `ChatTurnRecoveryStore`.
 /// Synchronously isolates remembered turns, pre-ack handoff tracking, unconfirmed post-dispatch payloads, and
 /// definitely-undispatched retry payloads to the active `sessionEpoch` so model recreation or account switches
 /// never adopt stale data or accept late writes.
@@ -367,6 +367,8 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public private(set) var pendingSubmission: PendingPayload?
     public private(set) var pendingSubmissionSessionID: String?
     public private(set) var undispatchedRetry: PendingPayload?
+    public private(set) var undispatchedRetrySubmissionID: UUID?
+    public private(set) var retryGeneration = 0
     public private(set) var preAckSubmissionID: UUID?
 
     public init(initialEpoch: Int = 0) {
@@ -393,6 +395,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         pendingSubmission = nil
         pendingSubmissionSessionID = nil
         undispatchedRetry = nil
+        undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
     }
 
@@ -406,6 +409,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         pendingSubmission = nil
         pendingSubmissionSessionID = nil
         undispatchedRetry = nil
+        undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
         return true
     }
@@ -417,6 +421,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         pendingSubmission = nil
         pendingSubmissionSessionID = nil
         undispatchedRetry = nil
+        undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
     }
 
@@ -431,6 +436,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         pendingSubmission = nil
         pendingSubmissionSessionID = nil
         undispatchedRetry = nil
+        undispatchedRetrySubmissionID = nil
         return true
     }
 
@@ -452,6 +458,25 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         pendingSubmissionSessionID = sessionID
         pendingSubmission = payload
         undispatchedRetry = nil
+        undispatchedRetrySubmissionID = nil
+        return true
+    }
+
+    /// Publishes an unconfirmed post-dispatch submission at most once for the currently owned pre-ack submission,
+    /// atomically closing pre-ack ownership so a late unwind cannot overwrite a newer submission in the same epoch.
+    @discardableResult
+    public mutating func publishPendingSubmission(
+        sessionID: String?,
+        payload: PendingPayload?,
+        submissionID: UUID,
+        epoch: Int
+    ) -> Bool {
+        guard isCurrent(epoch: epoch), preAckSubmissionID == submissionID else { return false }
+        preAckSubmissionID = nil
+        pendingSubmissionSessionID = sessionID
+        pendingSubmission = payload
+        undispatchedRetry = nil
+        undispatchedRetrySubmissionID = nil
         return true
     }
 
@@ -467,6 +492,29 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public mutating func markUndispatchedRetry(_ payload: PendingPayload, epoch: Int) -> Bool {
         guard isCurrent(epoch: epoch), !hasPendingSubmissionRecovery else { return false }
         undispatchedRetry = payload
+        undispatchedRetrySubmissionID = nil
+        retryGeneration += 1
+        return true
+    }
+
+    /// Publishes a definitely-undispatched retry payload at most once for the currently owned pre-ack submission,
+    /// atomically closing pre-ack ownership so a late `cancelledBeforeDispatch` / `failedBeforeAcceptance` unwind
+    /// after dismiss, explicit Retry, newer draft, or a newer send in the same epoch cannot republish stale state.
+    @discardableResult
+    public mutating func publishUndispatchedRetry(
+        _ payload: PendingPayload,
+        submissionID: UUID,
+        epoch: Int
+    ) -> Bool {
+        guard isCurrent(epoch: epoch),
+              !hasPendingSubmissionRecovery,
+              preAckSubmissionID == submissionID else {
+            return false
+        }
+        preAckSubmissionID = nil
+        undispatchedRetry = payload
+        undispatchedRetrySubmissionID = submissionID
+        retryGeneration += 1
         return true
     }
 
@@ -474,6 +522,8 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public mutating func clearUndispatchedRetry(epoch: Int) -> Bool {
         guard isCurrent(epoch: epoch) else { return false }
         undispatchedRetry = nil
+        undispatchedRetrySubmissionID = nil
+        retryGeneration += 1
         return true
     }
 
@@ -481,6 +531,8 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public mutating func beginPreAckSubmission(id: UUID, epoch: Int) -> Bool {
         guard isCurrent(epoch: epoch) else { return false }
         preAckSubmissionID = id
+        undispatchedRetry = nil
+        undispatchedRetrySubmissionID = nil
         return true
     }
 
@@ -495,21 +547,376 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
 extension ChatTurnRecoveryLedger: Equatable where PendingPayload: Equatable {}
 extension ChatTurnRecoveryLedger: Sendable where PendingPayload: Sendable {}
 
+/// Owns a single background-task handle and guarantees its end closure runs at most once — synchronously on
+/// explicit end/expiration or asynchronously on `deinit` — even when expiration races invalidation or model release.
+public final class ChatBackgroundTaskLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var onEnd: (@Sendable (_ synchronous: Bool) -> Void)?
+    private var ended = false
+
+    public init() {}
+
+    public func install(_ onEnd: @escaping @Sendable (_ synchronous: Bool) -> Void) {
+        let immediateEnd: (@Sendable (_ synchronous: Bool) -> Void)?
+        lock.lock()
+        if ended {
+            immediateEnd = onEnd
+        } else {
+            self.onEnd = onEnd
+            immediateEnd = nil
+        }
+        lock.unlock()
+        immediateEnd?(true)
+    }
+
+    @discardableResult
+    public func end(synchronous: Bool = true) -> Bool {
+        let handler: (@Sendable (_ synchronous: Bool) -> Void)?
+        lock.lock()
+        if ended {
+            lock.unlock()
+            return false
+        }
+        ended = true
+        handler = onEnd
+        onEnd = nil
+        lock.unlock()
+        handler?(synchronous)
+        return true
+    }
+
+    deinit {
+        _ = end(synchronous: false)
+    }
+}
+
+public final class ChatTurnRecoveryObserverToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remove: (@Sendable () -> Void)?
+
+    public init(remove: @escaping @Sendable () -> Void) {
+        self.remove = remove
+    }
+
+    public func cancel() {
+        lock.lock()
+        let handler = remove
+        remove = nil
+        lock.unlock()
+        handler?()
+    }
+
+    deinit {
+        cancel()
+    }
+}
+
+/// Session-scoped handoff store owned above `ContentView` so switching tabs or backgrounding while on another
+/// destination never loses an acknowledged turn, orphans an unacknowledged submission, or leaks across account changes.
+@MainActor
+public final class ChatTurnRecoveryStore<PendingPayload> {
+    private var ledger: ChatTurnRecoveryLedger<PendingPayload>
+    private var activeSubmissionTasks: [UUID: Task<Void, Never>] = [:]
+    private var activeLeases: [UUID: ChatBackgroundTaskLease] = [:]
+    private var preAckWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var stateObservers: [UUID: @MainActor () -> Void] = [:]
+
+    public init(initialEpoch: Int = 0) {
+        self.ledger = ChatTurnRecoveryLedger(initialEpoch: initialEpoch)
+    }
+
+    /// Synchronously invalidates the active account session on sign-out, revocation, or 401 expiry — even while
+    /// off Chat or before SwiftUI destroys `ContentView` via `signOutGeneration`. Cancels in-flight pre-ack tasks,
+    /// releases tracked background task leases synchronously, and resumes every waiter exactly once.
+    public func invalidate() {
+        ledger.invalidate()
+        cancelAllSubmissionTasks()
+        endAllActiveLeasesSynchronously()
+        resumeAllPreAckWaiters()
+        notifyObservers()
+    }
+
+    public func activate(epoch: Int) {
+        guard ledger.activate(epoch: epoch) else { return }
+        cancelAllSubmissionTasks()
+        endAllActiveLeasesSynchronously()
+        resumeAllPreAckWaiters()
+        notifyObservers()
+    }
+
+    public func reset(toEpoch epoch: Int? = nil) {
+        let targetEpoch = epoch ?? ledger.activeEpoch
+        ledger.reset(toEpoch: targetEpoch)
+        cancelAllSubmissionTasks()
+        endAllActiveLeasesSynchronously()
+        resumeAllPreAckWaiters()
+        notifyObservers()
+    }
+
+    public func isCurrent(epoch: Int) -> Bool {
+        ledger.isCurrent(epoch: epoch)
+    }
+
+    public func rememberedTurn(epoch: Int) -> ActiveChatTurn? {
+        guard ledger.isCurrent(epoch: epoch) else { return nil }
+        return ledger.rememberedTurn
+    }
+
+    public func hasPendingSubmissionRecovery(epoch: Int) -> Bool {
+        guard ledger.isCurrent(epoch: epoch) else { return false }
+        return ledger.hasPendingSubmissionRecovery
+    }
+
+    public func pendingSubmissionSessionID(epoch: Int) -> String? {
+        guard ledger.isCurrent(epoch: epoch) else { return nil }
+        return ledger.pendingSubmissionSessionID
+    }
+
+    public func pendingSubmission(epoch: Int) -> PendingPayload? {
+        guard ledger.isCurrent(epoch: epoch) else { return nil }
+        return ledger.pendingSubmission
+    }
+
+    public func undispatchedRetry(epoch: Int) -> PendingPayload? {
+        guard ledger.isCurrent(epoch: epoch) else { return nil }
+        return ledger.undispatchedRetry
+    }
+
+    public func undispatchedRetrySubmissionID(epoch: Int) -> UUID? {
+        guard ledger.isCurrent(epoch: epoch) else { return nil }
+        return ledger.undispatchedRetrySubmissionID
+    }
+
+    public func retryGeneration(epoch: Int) -> Int? {
+        guard ledger.isCurrent(epoch: epoch) else { return nil }
+        return ledger.retryGeneration
+    }
+
+    public func hasActivePreAckSubmission(epoch: Int) -> Bool {
+        ledger.isCurrent(epoch: epoch) && ledger.hasPreAckSubmission
+    }
+
+    public func observeStateChanges(_ handler: @escaping @MainActor () -> Void) -> ChatTurnRecoveryObserverToken {
+        let id = UUID()
+        stateObservers[id] = handler
+        return ChatTurnRecoveryObserverToken { [weak self] in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                self?.stateObservers.removeValue(forKey: id)
+            }
+        }
+    }
+
+    public func registerBackgroundLease(_ lease: ChatBackgroundTaskLease, epoch: Int) -> UUID? {
+        guard ledger.isCurrent(epoch: epoch) else {
+            _ = lease.end(synchronous: true)
+            return nil
+        }
+        let id = UUID()
+        activeLeases[id] = lease
+        return id
+    }
+
+    public func unregisterBackgroundLease(id: UUID) {
+        activeLeases.removeValue(forKey: id)
+    }
+
+    public func remember(_ turn: ActiveChatTurn, epoch: Int) {
+        guard ledger.remember(turn, epoch: epoch) else { return }
+        notifyObservers()
+    }
+
+    public func clearRememberedTurn(matching turn: ActiveChatTurn? = nil, epoch: Int) {
+        guard ledger.clearRememberedTurn(matching: turn, epoch: epoch) else { return }
+        notifyObservers()
+    }
+
+    @discardableResult
+    public func publishPendingSubmission(
+        sessionID: String?,
+        payload: PendingPayload?,
+        submissionID: UUID,
+        epoch: Int
+    ) -> Bool {
+        guard ledger.publishPendingSubmission(
+            sessionID: sessionID,
+            payload: payload,
+            submissionID: submissionID,
+            epoch: epoch
+        ) else { return false }
+        resumeAllPreAckWaiters()
+        notifyObservers()
+        return true
+    }
+
+    public func clearPendingSubmission(epoch: Int) {
+        guard ledger.clearPendingSubmission(epoch: epoch) else { return }
+        notifyObservers()
+    }
+
+    @discardableResult
+    public func publishUndispatchedRetry(
+        _ payload: PendingPayload,
+        submissionID: UUID,
+        epoch: Int
+    ) -> Bool {
+        guard ledger.publishUndispatchedRetry(payload, submissionID: submissionID, epoch: epoch) else { return false }
+        resumeAllPreAckWaiters()
+        notifyObservers()
+        return true
+    }
+
+    public func clearUndispatchedRetry(epoch: Int) {
+        guard ledger.clearUndispatchedRetry(epoch: epoch) else { return }
+        notifyObservers()
+    }
+
+    @discardableResult
+    public func beginPreAckSubmission(id: UUID, epoch: Int, task: Task<Void, Never>) -> Bool {
+        guard ledger.beginPreAckSubmission(id: id, epoch: epoch) else {
+            task.cancel()
+            return false
+        }
+        activeSubmissionTasks[id] = task
+        notifyObservers()
+        return true
+    }
+
+    @discardableResult
+    public func finishPreAckSubmission(id: UUID, epoch: Int) -> Bool {
+        guard ledger.finishPreAckSubmission(id: id, epoch: epoch) else { return false }
+        resumeAllPreAckWaiters()
+        notifyObservers()
+        return true
+    }
+
+    public func endSubmissionTask(id: UUID, epoch: Int) {
+        activeSubmissionTasks.removeValue(forKey: id)
+        if ledger.finishPreAckSubmission(id: id, epoch: epoch) {
+            resumeAllPreAckWaiters()
+            notifyObservers()
+        }
+    }
+
+    /// Waits only until the shared submission receives `event: user`, exits, expires, or its epoch changes — never for
+    /// the entire SSE stream to complete.
+    public func waitForPreAckHandoff(epoch: Int) async {
+        guard ledger.isCurrent(epoch: epoch), ledger.hasPreAckSubmission else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                guard ledger.isCurrent(epoch: epoch), ledger.hasPreAckSubmission, !Task.isCancelled else {
+                    continuation.resume()
+                    return
+                }
+                preAckWaiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumePreAckWaiter(id: waiterID)
+            }
+        }
+    }
+
+    private func resumePreAckWaiter(id: UUID) {
+        preAckWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    private func resumeAllPreAckWaiters() {
+        let waiters = Array(preAckWaiters.values)
+        preAckWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func cancelAllSubmissionTasks() {
+        let tasks = Array(activeSubmissionTasks.values)
+        activeSubmissionTasks.removeAll()
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
+    private func endAllActiveLeasesSynchronously() {
+        let leases = Array(activeLeases.values)
+        activeLeases.removeAll()
+        for lease in leases {
+            _ = lease.end(synchronous: true)
+        }
+    }
+
+    private func notifyObservers() {
+        let observers = Array(stateObservers.values)
+        for observer in observers {
+            observer()
+        }
+    }
+}
+
+/// Guards late follow-up steering tasks against restarting a turn or restoring old account text after
+/// sign-out, 401 session invalidation, or session identity reset.
+public enum ChatSteeringContinuationPolicy {
+    public static func isAuthInvalidationError(_ error: any Error) -> Bool {
+        guard let clientError = error as? JarvisClientError else { return false }
+        switch clientError {
+        case .signInRequired, .notOwner, .httpStatus(401):
+            return true
+        default:
+            return false
+        }
+    }
+
+    public static func canContinue(taskCancelled: Bool, isSessionValid: Bool) -> Bool {
+        !taskCancelled && isSessionValid
+    }
+
+    public static func shouldRestartAsNextTurn(
+        taskCancelled: Bool,
+        isSessionValid: Bool,
+        currentSessionID: String?,
+        expectedSessionID: String,
+        isSending: Bool,
+        hasActiveSharedPreAckSubmission: Bool
+    ) -> Bool {
+        canContinue(taskCancelled: taskCancelled, isSessionValid: isSessionValid) &&
+            currentSessionID == expectedSessionID &&
+            !isSending &&
+            !hasActiveSharedPreAckSubmission
+    }
+
+    public static func shouldRestoreDraftAfterFailure(
+        taskCancelled: Bool,
+        isSessionValid: Bool,
+        error: (any Error)? = nil
+    ) -> Bool {
+        guard canContinue(taskCancelled: taskCancelled, isSessionValid: isSessionValid) else { return false }
+        if let error, isAuthInvalidationError(error) { return false }
+        return true
+    }
+}
+
 /// Distinguishes temporary in-chat full-screen cover presentations (expanded block or in-chat camera)
-/// from true departures off the Chat destination (tab switch, notification jump, quick action, or URL handoff),
-/// including departures that happen while an in-chat cover is still presented.
+/// from true departures off the Chat destination (tab switch, notification jump, quick action, or URL handoff)
+/// and from session/epoch invalidation teardown even while still on the Chat destination.
 public struct ChatScreenDeparturePolicy: Equatable, Sendable {
     public static func shouldTeardownOnDisappear(
         isPresentingExpandedBlock: Bool,
         isPresentingCamera: Bool,
-        isStillOnChatDestination: Bool
+        isStillOnChatDestination: Bool,
+        isSessionInvalidated: Bool = false
     ) -> Bool {
+        if isSessionInvalidated { return true }
         guard isStillOnChatDestination else { return true }
         return !(isPresentingExpandedBlock || isPresentingCamera)
     }
 
     public static func shouldTeardownOnDestinationChange(isStillOnChatDestination: Bool) -> Bool {
         !isStillOnChatDestination
+    }
+
+    public static func shouldTeardownOnSessionInvalidation(isSessionInvalidated: Bool) -> Bool {
+        isSessionInvalidated
     }
 }
 

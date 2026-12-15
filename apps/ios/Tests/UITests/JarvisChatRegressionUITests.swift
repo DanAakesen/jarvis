@@ -610,7 +610,7 @@ final class JarvisChatRegressionUITests: XCTestCase {
             _ = waitUntil(timeout: 4) { !self.hasKeyboardFocus(recreatedInput) }
         }
 
-        // Leave Chat again, finish offscreen, and evict the server turn so reattach hits 404 Chat turn not found.
+        // Leave Chat again, finish offscreen, and evict the server turn so reattach hits GET /events 404.
         todayTab.tap()
         XCTAssertTrue(waitUntil(timeout: 6) { !dock.exists }, "Chat did not unmount before eviction")
         postDarwinNotificationAndWait("com.jarvis.uitests.bg-tool-complete-and-evict")

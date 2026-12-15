@@ -71,7 +71,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
     private var recoverableTurn: SyntheticRecoverableTurn?
     private var pendingDelayedAck: PendingDelayedAck?
     private var pendingDelayedAckCommand: DelayedAckCommand?
+    private var notifyAckOnDetachSubscriberID: UUID?
     private var completeOnDetachSubscriberID: UUID?
+    private var pendingEvictedReply: [String: Any]?
     private var activeUserMessageID: String = "42"
     private var postTurnCount = 0
     private var reattach404Count = 0
@@ -562,7 +564,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
     private func completeAndEvictBackgroundToolTurn() {
         guard recoverableTurn?.isActive == true else { return }
         advanceBackgroundToolTurn(notifyDone: false)
-        completeBackgroundToolTurn(notifyDone: false)
+        // Stage the saved final reply until reattach hits GET /events 404 so recreated Chat's
+        // initial history-first load cannot short-circuit the 404 -> history reconciliation path.
+        completeBackgroundToolTurn(notifyDone: false, deferHistoryAppendUntilReattach404: true)
         evictRecoverableTurn()
         if recoverableTurn == nil {
             postDarwinNotification("com.jarvis.uitests.bg-tool-complete-and-evict.done")
@@ -574,9 +578,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             pendingDelayedAckCommand = .ack
             return
         }
-        if deliverDelayedAckInternal(pending) {
-            postDarwinNotification("com.jarvis.uitests.bg-tool-ack.done")
-        }
+        guard pending.continuation != nil else { return }
+        notifyAckOnDetachSubscriberID = pending.subscriberID
+        _ = deliverDelayedAckInternal(pending)
     }
 
     private func deliverDelayedAckInternal(_ pending: PendingDelayedAck) -> Bool {
@@ -604,6 +608,10 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             pendingDelayedAck?.continuation = nil
         }
         removeTurnSubscriber(id)
+        if notifyAckOnDetachSubscriberID == id {
+            notifyAckOnDetachSubscriberID = nil
+            postDarwinNotification("com.jarvis.uitests.bg-tool-ack.done")
+        }
         if completeOnDetachSubscriberID == id {
             completeOnDetachSubscriberID = nil
             advanceBackgroundToolTurn(notifyDone: false)
@@ -637,7 +645,10 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         }
     }
 
-    private func completeBackgroundToolTurn(notifyDone: Bool = true) {
+    private func completeBackgroundToolTurn(
+        notifyDone: Bool = true,
+        deferHistoryAppendUntilReattach404: Bool = false
+    ) {
         guard recoverableTurn?.isActive == true else { return }
         broadcastTurnFrame(event("tool_activity", [
             "type": "tool-call-finished",
@@ -655,7 +666,11 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
         }
         let replyText = "Background synthetic tool complete (submissions: \(postTurnCount))."
         let saved = message(id: "45", role: "jarvis", text: replyText, replyToTurnID: activeUserMessageID)
-        history.append(saved)
+        if deferHistoryAppendUntilReattach404 {
+            pendingEvictedReply = saved
+        } else {
+            history.append(saved)
+        }
         broadcastTurnFrame(event("delta", ["text": replyText]))
         broadcastTurnFrame(event("done", saved))
         completeRecoverableTurn()
@@ -685,10 +700,14 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
 
     private func reattachRecoverableTurnStream(messageID: String) throws -> HTTPStreamResponse {
         guard let existing = recoverableTurn, existing.messageID == messageID else {
+            if let deferred = pendingEvictedReply {
+                pendingEvictedReply = nil
+                history.append(deferred)
+            }
             reattach404Count += 1
             postDarwinNotification("com.jarvis.uitests.bg-tool-reattach-404")
             let errorData = try JSONSerialization.data(withJSONObject: [
-                "error": "Chat turn not found",
+                "error": "This reply cannot be reattached. Check saved conversation and action status before trying again.",
             ])
             let body = AsyncThrowingStream<Data, any Error> { continuation in
                 continuation.yield(errorData)

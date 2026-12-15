@@ -139,7 +139,7 @@ final class ChatStreamLimitTests: XCTestCase {
 
         do {
             _ = try await client.reattachTurn(sessionId: "12", messageId: "430")
-            XCTFail("Expected 404 Chat turn not found to throw JarvisChatClientError.turnNotFound")
+            XCTFail("Expected GET /events 404 reattach error to throw JarvisChatClientError.turnNotFound")
         } catch let error as JarvisChatClientError {
             XCTAssertEqual(error, .turnNotFound)
         }
@@ -250,7 +250,7 @@ private actor EvictedTurnTransport: HTTPTransport {
     func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
         calls.append("\(request.method) \(request.url.path)")
         let body = AsyncThrowingStream<Data, any Error> { continuation in
-            continuation.yield(Data(#"{"error":"Chat turn not found"}"#.utf8))
+            continuation.yield(Data(#"{"error":"This reply cannot be reattached. Check saved conversation and action status before trying again."}"#.utf8))
             continuation.finish()
         }
         return HTTPStreamResponse(statusCode: 404, headers: ["content-type": "application/json"], body: body)
