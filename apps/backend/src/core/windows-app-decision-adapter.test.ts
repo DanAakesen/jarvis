@@ -21,7 +21,7 @@ import {
   createDecisionResolver,
   createSingleAttemptDecisionSender,
 } from './decision-provider.js';
-import { confirmToolCall, type ToolCallStore } from './tool-calls.js';
+import { confirmToolCall, type ToolCallRecord, type ToolCallStore } from './tool-calls.js';
 import { classifyResultStatus } from '../pi/action-outcome.js';
 import {
   DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
@@ -280,7 +280,7 @@ interface TestHarness {
   readonly injectCalls: string[];
   readonly request: FastifyRequest;
   setNow(epochMs: number): void;
-  setAutoAck(mode: 'apply' | 'decline' | 'none'): void;
+  setAutoAck(mode: 'apply' | 'decline' | 'error' | 'disconnect' | 'none'): void;
 }
 
 function createTestHarness(options?: {
@@ -302,7 +302,7 @@ function createTestHarness(options?: {
   const sentCommands: WorkspaceCommand[] = [];
   const toolCalls: Array<{ readonly name: string; readonly args: Record<string, unknown>; readonly request: FastifyRequest }> = [];
   const injectCalls: string[] = [];
-  let ackMode: 'apply' | 'decline' | 'none' = 'apply';
+  let ackMode: 'apply' | 'decline' | 'error' | 'disconnect' | 'none' = 'apply';
   let sessionId = '';
 
   const connected = broker.connect(
@@ -329,6 +329,22 @@ function createTestHarness(options?: {
             'Synthetic raw refusal detail: widget-742 locked',
             'refused',
           );
+        });
+      } else if (ackMode === 'error') {
+        queueMicrotask(() => {
+          // Real client-error receipt: applied:false, outcome:'error', synthetic sensitive error detail.
+          broker.acknowledge(
+            OWNER_ID,
+            sessionId,
+            frame.command.commandId,
+            false,
+            'Synthetic raw error secret: token-999',
+            'error',
+          );
+        });
+      } else if (ackMode === 'disconnect') {
+        queueMicrotask(() => {
+          connected.close();
         });
       }
       return true;
@@ -503,7 +519,7 @@ function createTestHarness(options?: {
     setNow: (epochMs: number) => {
       nowMs = epochMs;
     },
-    setAutoAck: (mode: 'apply' | 'decline' | 'none') => {
+    setAutoAck: (mode: 'apply' | 'decline' | 'error' | 'disconnect' | 'none') => {
       ackMode = mode;
     },
   };
@@ -4714,8 +4730,8 @@ describe('windows-app-decision-adapter', () => {
       expect(staleHarness.sentCommands).toHaveLength(0);
     });
 
-    it('uses canonical refused/failed status with specific terminalStatus and reasons on v2 no-exec outcomes (2c283a520 alignment)', async () => {
-      const makeSnapshot = (revision: string, periods: readonly ('today' | 'week' | 'month')[]): WorkspaceSnapshot => ({
+    it('uses canonical refused/failed/unverified status, failure + outcomeUnknown, and redacted toolCallStore audits on runReflexTurn outcomes (2c283a520 + d73753107)', async () => {
+      const makeSnapshot = (revision: string, periods: readonly ('week' | 'month')[]): WorkspaceSnapshot => ({
         windows: [],
         contextPanelOpen: false,
         device: { kind: 'desktop' },
@@ -4734,15 +4750,19 @@ describe('windows-app-decision-adapter', () => {
       const cases: Array<{
         readonly label: string;
         readonly text: string;
-        readonly initialPeriods: readonly ('today' | 'week' | 'month')[];
-        readonly shiftPeriods?: readonly ('today' | 'week' | 'month')[];
-        readonly declineAck?: boolean;
+        readonly initialPeriods: readonly ('week' | 'month')[];
+        readonly shiftPeriods?: readonly ('week' | 'month')[];
+        readonly ackMode?: 'apply' | 'decline' | 'error' | 'disconnect';
+        readonly rejectAuditStore?: boolean;
+        readonly invalidDecisionResponse?: boolean;
         readonly decision: (req: ReflexDecisionRequestShape) => Record<string, unknown>;
         readonly expectedTool: 'windows_command' | 'workspace_command';
         readonly expectedOutcome: 'refused' | 'error';
-        readonly expectedStatus: 'refused' | 'failed';
-        readonly expectedTerminalStatus: 'ambiguous' | 'unsupported' | 'stale' | 'refused';
+        readonly expectedStatus: 'refused' | 'failed' | 'unverified';
+        readonly expectedTerminalStatus: 'ambiguous' | 'unsupported' | 'stale' | 'refused' | 'failed' | 'unverified';
         readonly expectedDispatched: boolean;
+        readonly expectedAuditCount: number;
+        readonly expectedOutcomeUnknown?: true;
       }> = [
         {
           label: 'ambiguous low-confidence control',
@@ -4759,6 +4779,7 @@ describe('windows-app-decision-adapter', () => {
           expectedStatus: 'refused',
           expectedTerminalStatus: 'ambiguous',
           expectedDispatched: false,
+          expectedAuditCount: 0,
         },
         {
           label: 'unsupported show-data period',
@@ -4776,6 +4797,7 @@ describe('windows-app-decision-adapter', () => {
           expectedStatus: 'refused',
           expectedTerminalStatus: 'unsupported',
           expectedDispatched: false,
+          expectedAuditCount: 0,
         },
         {
           label: 'stale snapshot drift',
@@ -4794,12 +4816,13 @@ describe('windows-app-decision-adapter', () => {
           expectedStatus: 'refused',
           expectedTerminalStatus: 'stale',
           expectedDispatched: false,
+          expectedAuditCount: 0,
         },
         {
           label: 'refused client decline after dispatch',
           text: 'Turn on Dark mode',
           initialPeriods: ['month'],
-          declineAck: true,
+          ackMode: 'decline',
           decision: (req) => makeNativeDecisionResponse(req, {
             whole_request: noul(0.98),
             win_app_route: choice('control', 0.98),
@@ -4811,24 +4834,120 @@ describe('windows-app-decision-adapter', () => {
           expectedStatus: 'refused',
           expectedTerminalStatus: 'refused',
           expectedDispatched: true,
+          expectedAuditCount: 1,
+        },
+        {
+          label: 'failed before dispatch (Decision invalid answer)',
+          text: 'Turn on Dark mode',
+          initialPeriods: ['month'],
+          invalidDecisionResponse: true,
+          decision: () => ({}),
+          expectedTool: 'windows_command',
+          expectedOutcome: 'error',
+          expectedStatus: 'failed',
+          expectedTerminalStatus: 'failed',
+          expectedDispatched: false,
+          expectedAuditCount: 0,
+        },
+        {
+          label: 'failed client error after dispatch',
+          text: 'Turn on Dark mode',
+          initialPeriods: ['month'],
+          ackMode: 'error',
+          decision: (req) => makeNativeDecisionResponse(req, {
+            whole_request: noul(0.98),
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('enable', 0.98),
+            win_app_control_target: choice('t_0', 0.98),
+          }),
+          expectedTool: 'workspace_command',
+          expectedOutcome: 'error',
+          expectedStatus: 'failed',
+          expectedTerminalStatus: 'failed',
+          expectedDispatched: true,
+          expectedAuditCount: 1,
+        },
+        {
+          label: 'unverified disconnect before ack after dispatch',
+          text: 'Turn on Dark mode',
+          initialPeriods: ['month'],
+          ackMode: 'disconnect',
+          decision: (req) => makeNativeDecisionResponse(req, {
+            whole_request: noul(0.98),
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('enable', 0.98),
+            win_app_control_target: choice('t_0', 0.98),
+          }),
+          expectedTool: 'workspace_command',
+          expectedOutcome: 'error',
+          expectedStatus: 'unverified',
+          expectedTerminalStatus: 'unverified',
+          expectedDispatched: true,
+          expectedAuditCount: 1,
+          expectedOutcomeUnknown: true,
+        },
+        {
+          label: 'unverified audit store write failure after dispatch',
+          text: 'Turn on Dark mode',
+          initialPeriods: ['month'],
+          ackMode: 'apply',
+          rejectAuditStore: true,
+          decision: (req) => makeNativeDecisionResponse(req, {
+            whole_request: noul(0.98),
+            win_app_route: choice('control', 0.98),
+            win_app_control_action: choice('enable', 0.98),
+            win_app_control_target: choice('t_0', 0.98),
+          }),
+          expectedTool: 'workspace_command',
+          expectedOutcome: 'error',
+          expectedStatus: 'unverified',
+          expectedTerminalStatus: 'unverified',
+          expectedDispatched: true,
+          expectedAuditCount: 1,
+          expectedOutcomeUnknown: true,
         },
       ];
 
       for (const [index, entry] of cases.entries()) {
         const harness = createTestHarness({ snapshot: makeSnapshot(`rev-can-${index}`, entry.initialPeriods) });
-        if (entry.declineAck) harness.setAutoAck('decline');
+        if (entry.ackMode) harness.setAutoAck(entry.ackMode);
+
+        // Realistic capturing ToolCallStore compatible with #2553 7e2297c0e guards (records every call; rejects if configured).
+        const auditRecords: ToolCallRecord[] = [];
+        const toolCallStore: ToolCallStore = {
+          record: vi.fn(async (call: ToolCallRecord) => {
+            auditRecords.push(call);
+            if (entry.rejectAuditStore) {
+              throw new Error('Synthetic audit DB error: secret-dsn-password');
+            }
+          }),
+        };
+        const activityEvents: unknown[] = [];
+        const logCalls: unknown[] = [];
+        const recordLog = (...args: unknown[]) => {
+          logCalls.push(args);
+        };
+
         const request = Object.assign(Object.create(harness.request), {
-          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+          log: { info: vi.fn(recordLog), warn: vi.fn(recordLog), error: vi.fn(recordLog) },
           routeOptions: { url: '/chat' },
           server: Object.assign(Object.create(harness.request.server), {
-            jarvisActivityHub: { publish: vi.fn() },
+            toolCallStore,
+            jarvisActivityHub: { publish: vi.fn((ev: unknown) => { activityEvents.push(ev); }) },
             systemHealthDiagnostics: { record: vi.fn() },
           }),
         }) as FastifyRequest;
+
         const classifier = createJevReflexClassifier(
           async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
           async (_url, init) => {
             const req = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+            if (entry.invalidDecisionResponse) {
+              return new Response('not-valid-json{{{', {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
             if (entry.shiftPeriods) {
               harness.broker.updateSnapshot(
                 OWNER_ID,
@@ -4843,12 +4962,14 @@ describe('windows-app-decision-adapter', () => {
             });
           },
         );
+
+        const messageId = `9901${index}`;
         const action = await windowsTurn.run(harness.origin, () =>
           runReflexTurn(
             request,
             classifier,
             entry.text,
-            `9901${index}`,
+            messageId,
             new AbortController().signal,
             { source: 'chat', budgetMs: 2_000 },
           ),
@@ -4858,27 +4979,142 @@ describe('windows-app-decision-adapter', () => {
           tool: entry.expectedTool,
           outcome: entry.expectedOutcome,
           terminalStatus: entry.expectedTerminalStatus,
-          arguments: expect.objectContaining({ redacted: true, status: entry.expectedStatus, reason: expect.any(String) }),
+          arguments: expect.objectContaining({ redacted: true }),
           result: expect.objectContaining({
             redacted: true,
             status: entry.expectedStatus,
-            reason: expect.any(String),
-            refused: action?.reply,
-            dispatched: entry.expectedDispatched,
           }),
           reply: expect.any(String),
         });
-        const result = action!.result as { status: string; reason: string; refused?: string };
-        expect(classifyResultStatus(result.status), entry.label).toBe('not_done');
-        expect(confirmToolCall(entry.expectedTool, action!.outcome, action!.result), entry.label).toBe(`Not done. ${action!.reply}`);
-        expect(confirmToolCall(entry.expectedTool, 'ok', action!.result), entry.label).toBe(`Not done. ${result.reason}`);
+
+        const result = action!.result as {
+          status: string;
+          reason?: string;
+          refused?: string;
+          failure?: string;
+          outcomeUnknown?: boolean;
+          dispatched?: boolean;
+          retryable?: boolean;
+          fallbackToPi?: boolean;
+        };
+        if (!entry.rejectAuditStore) {
+          expect(result.dispatched, entry.label).toBe(entry.expectedDispatched);
+          expect(result.retryable, entry.label).toBe(false);
+          expect(result.fallbackToPi, entry.label).toBe(false);
+        }
+
+        const confirmation = confirmToolCall(entry.expectedTool, action!.outcome, action!.result);
+        if (entry.expectedStatus === 'refused') {
+          expect(classifyResultStatus(result.status), entry.label).toBe('not_done');
+          expect(result.refused, entry.label).toBe(action!.reply);
+          expect(result.outcomeUnknown, entry.label).toBeUndefined();
+          expect(confirmation, entry.label).toBe(`Not done. ${action!.reply}`);
+          expect(confirmToolCall(entry.expectedTool, 'ok', action!.result), entry.label).toBe(`Not done. ${result.reason}`);
+        } else if (entry.expectedStatus === 'failed') {
+          expect(classifyResultStatus(result.status), entry.label).toBe('not_done');
+          expect(result.failure, entry.label).toBe(action!.reply);
+          expect(result.outcomeUnknown, entry.label).toBeUndefined();
+          expect(confirmation, entry.label).toBe(`Not done. ${action!.reply}`);
+          expect(confirmation, entry.label).not.toContain('no reason came back');
+        } else {
+          // Unverified / uncertain dispatch: truthful uncertainty without false completion or false "Not done."
+          expect(classifyResultStatus(result.status), entry.label).toBe('unverified');
+          expect(result.failure, entry.label).toBe(action!.reply);
+          expect(result.outcomeUnknown, entry.label).toBe(true);
+          expect(confirmation, entry.label).toBe(action!.reply);
+          expect(confirmation, entry.label).not.toMatch(/^(?:Done|Not done)\b/iu);
+          expect(confirmToolCall(entry.expectedTool, 'ok', action!.result), entry.label).not.toMatch(/^(?:Done|Not done)\b/iu);
+        }
+
+        // Terminal fast-path outcome: zero PI retry or fallback.
         expect(windowsFastPathOutcome(action), entry.label).toEqual({
           reply: action!.reply,
           terminalStatus: entry.expectedTerminalStatus,
           answerNote: expect.stringMatching(/^\[Dan's previous message in this conversation was answered by the fast decision path without you/u),
         });
         expect(harness.sentCommands, entry.label).toHaveLength(entry.expectedDispatched ? 1 : 0);
+
+        // Audit store assertions: zero dispatch audit on unsent; redacted audit on sent refusal/failure/uncertainty.
+        expect(auditRecords, entry.label).toHaveLength(entry.expectedAuditCount);
+        if (entry.expectedAuditCount === 1) {
+          const audit = auditRecords[0]!;
+          expect(audit.messageId, entry.label).toBe(messageId);
+          expect(audit.tool, entry.label).toBe('workspace_command');
+          expect(audit.arguments, entry.label).toEqual(expect.objectContaining({ redacted: true }));
+          expect(audit.result, entry.label).toEqual(expect.objectContaining({ redacted: true }));
+          if (!entry.rejectAuditStore) {
+            expect(audit.outcome, entry.label).toBe(entry.expectedOutcome);
+            expect((audit.result as { status?: string }).status, entry.label).toBe(entry.expectedStatus);
+            if (entry.expectedOutcomeUnknown) {
+              expect((audit.result as { outcomeUnknown?: boolean }).outcomeUnknown, entry.label).toBe(true);
+            } else {
+              expect((audit.result as { outcomeUnknown?: boolean }).outcomeUnknown, entry.label).toBeUndefined();
+            }
+          }
+        }
+
+        // Privacy: raw client refusal/error/DB strings must never leak into action, audits, activity, or logs.
+        const serializedAll = JSON.stringify({ action, auditRecords, activityEvents, logCalls });
+        expect(serializedAll, entry.label).not.toContain('widget-742');
+        expect(serializedAll, entry.label).not.toContain('token-999');
+        expect(serializedAll, entry.label).not.toContain('secret-dsn-password');
+        expect(serializedAll, entry.label).not.toContain('Synthetic raw');
       }
+
+      // Separate missing-store protection remains enforced before dispatch (zero commands sent, no PI retry).
+      const missingStoreHarness = createTestHarness({ snapshot: makeSnapshot('rev-can-no-store', ['month']) });
+      const missingStoreRequest = Object.assign(Object.create(missingStoreHarness.request), {
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        routeOptions: { url: '/chat' },
+        server: Object.assign(Object.create(missingStoreHarness.request.server), {
+          toolCallStore: undefined,
+          jarvisActivityHub: { publish: vi.fn() },
+          systemHealthDiagnostics: { record: vi.fn() },
+        }),
+      }) as FastifyRequest;
+      const missingStoreClassifier = createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        async (_url, init) => {
+          const req = JSON.parse(String(init?.body)) as ReflexDecisionRequestShape;
+          return new Response(
+            JSON.stringify(
+              makeNativeDecisionResponse(req, {
+                whole_request: noul(0.98),
+                win_app_route: choice('control', 0.98),
+                win_app_control_action: choice('enable', 0.98),
+                win_app_control_target: choice('t_0', 0.98),
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      );
+      const missingAction = await windowsTurn.run(missingStoreHarness.origin, () =>
+        runReflexTurn(
+          missingStoreRequest,
+          missingStoreClassifier,
+          'Turn on Dark mode',
+          '990199',
+          new AbortController().signal,
+          { source: 'chat', budgetMs: 2_000 },
+        ),
+      );
+      expect(missingAction).toMatchObject({
+        tool: 'windows_command',
+        outcome: 'error',
+        terminalStatus: 'failed',
+        result: expect.objectContaining({
+          redacted: true,
+          status: 'failed',
+          reason: 'audit_unavailable',
+          failure: missingAction?.reply,
+          dispatched: false,
+          fallbackToPi: false,
+          retryable: false,
+        }),
+      });
+      expect(confirmToolCall('windows_command', missingAction!.outcome, missingAction!.result)).toBe(`Not done. ${missingAction!.reply}`);
+      expect(missingStoreHarness.sentCommands).toHaveLength(0);
     });
 
     it('routes Tasks dueDate-strict overdue/today/tomorrow and Usage unpricedToolCalls + period boundaries end to end (4c8aa5b2d + f23af79c9)', async () => {

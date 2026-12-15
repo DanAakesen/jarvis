@@ -1867,11 +1867,33 @@ function windowsV2ErrorOutcomeAndStatus(error: WindowsAppDecisionExecutionError)
   return { terminalStatus, outcome, status: outcome === 'refused' ? 'refused' : 'failed' };
 }
 
+const WINDOWS_V2_FALLBACK_REASON: Readonly<Record<'refused' | 'unverified' | 'failed', string>> = {
+  refused: 'The Windows app command was refused, so nothing was changed.',
+  unverified: 'The Windows app command was sent, but its outcome could not be confirmed. Check the Windows app before retrying.',
+  failed: 'The Windows app command could not be completed, so nothing was changed.',
+};
+
+function sanitizeWindowsV2FailureReason(
+  value: unknown,
+  status: 'refused' | 'unverified' | 'failed',
+): string {
+  if (typeof value !== 'string') return WINDOWS_V2_FALLBACK_REASON[status];
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 300 || /[\p{Cc}]/u.test(trimmed)) {
+    return WINDOWS_V2_FALLBACK_REASON[status];
+  }
+  if (status === 'unverified' && /^(?:done|not done)\b/iu.test(trimmed)) {
+    return WINDOWS_V2_FALLBACK_REASON.unverified;
+  }
+  return trimmed;
+}
+
 function windowsV2ErrorResult(
   error: WindowsAppDecisionExecutionError,
   providerAttempts?: number,
 ): ReflexActionResult {
   const { terminalStatus, outcome, status } = windowsV2ErrorOutcomeAndStatus(error);
+  const safeMessage = sanitizeWindowsV2FailureReason(error.message, status);
   const receiptBase = {
     redacted: true,
     code: error.code,
@@ -1887,12 +1909,17 @@ function windowsV2ErrorResult(
     tool: error.dispatched ? 'workspace_command' : 'windows_command',
     arguments: { redacted: true, status, reason: error.reason },
     result: outcome === 'refused'
-      ? { ...receiptBase, status: 'refused', refused: error.message }
-      : { ...receiptBase, status },
+      ? { ...receiptBase, status: 'refused', refused: safeMessage }
+      : {
+          ...receiptBase,
+          status,
+          failure: safeMessage,
+          ...(status === 'unverified' ? { outcomeUnknown: true } : {}),
+        },
     outcome,
     terminalStatus,
-    reply: error.message,
-    note: `Fast path resolved Windows v2 command as ${terminalStatus} (${error.reason}): ${error.message}`,
+    reply: safeMessage,
+    note: `Fast path resolved Windows v2 command as ${terminalStatus} (${error.reason}): ${safeMessage}`,
   };
 }
 
@@ -2065,15 +2092,16 @@ async function executeWindowsV2ReflexAction(
       request.server.jarvisActivityHub.publish({ type: 'failed', activityId, source, ...activityMessage });
     }
     if (signal.aborted) return { handled: true, result: null };
+    const failure = 'The Windows app command failed unexpectedly. Nothing was retried.';
     return {
       handled: true,
       result: {
         tool: 'windows_command',
         arguments: { redacted: true, status: 'failed', reason: 'unexpected_error' },
-        result: { redacted: true, status: 'failed', reason: 'unexpected_error' },
+        result: { redacted: true, status: 'failed', reason: 'unexpected_error', failure },
         outcome: 'error',
         terminalStatus: 'failed',
-        reply: 'The Windows app command failed unexpectedly. Nothing was retried.',
+        reply: failure,
         note: 'Fast path failed to execute Windows v2 command unexpectedly.',
       },
     };
@@ -2089,7 +2117,13 @@ async function executeWindowsV2ReflexAction(
     const { outcome: toolOutcome, status } = windowsV2ErrorOutcomeAndStatus(outcome);
     if (outcome.dispatched) {
       const auditArgs = { redacted: true, operation: 'windows_v2', reason: outcome.reason };
-      const auditResult = { redacted: true, status, reason: outcome.reason, dispatchState: outcome.dispatchState };
+      const auditResult = {
+        redacted: true,
+        status,
+        reason: outcome.reason,
+        dispatchState: outcome.dispatchState,
+        ...(status === 'unverified' ? { outcomeUnknown: true } : {}),
+      };
       const recorded = await recordWindowsV2Audit(
         request, messageId, source, activityId, activityMessage,
         auditArgs,
@@ -2099,15 +2133,16 @@ async function executeWindowsV2ReflexAction(
       );
       if (!recorded) {
         request.server.systemHealthDiagnostics.record('failed');
+        const failure = 'I sent that Windows command, but could not record its result, so I cannot confirm its status. I did not try again.';
         return {
           handled: true,
           result: {
             tool: 'workspace_command',
             arguments: auditArgs,
-            result: { ...auditResult, status: 'unverified' },
+            result: { ...auditResult, status: 'unverified', failure, outcomeUnknown: true },
             outcome: 'error',
             terminalStatus: 'unverified',
-            reply: 'I sent that Windows command, but could not record its result, so I cannot confirm its status. I did not try again.',
+            reply: failure,
             note: `Windows v2 command (${outcome.reason}) was dispatched, but its result could not be recorded.`,
           },
         };
@@ -2163,15 +2198,24 @@ async function executeWindowsV2ReflexAction(
     );
     if (!recorded) {
       request.server.systemHealthDiagnostics.record('failed');
+      const failure = 'I ran that Windows command, but could not record its result, so I cannot confirm its status. I did not try again.';
       return {
         handled: true,
         result: {
           tool: 'workspace_command',
           arguments: auditArgs,
-          result: auditResult,
+          result: {
+            redacted: true,
+            status: 'unverified',
+            action: outcome.receipt.action,
+            ref: outcome.receipt.ref,
+            ...(outcome.receipt.revision !== undefined ? { revision: outcome.receipt.revision } : {}),
+            failure,
+            outcomeUnknown: true,
+          },
           outcome: 'error',
           terminalStatus: 'unverified',
-          reply: 'I ran that Windows command, but could not record its result, so I cannot confirm its status. I did not try again.',
+          reply: failure,
           note: 'Windows v2 control may have completed, but its result could not be recorded.',
         },
       };
@@ -2216,15 +2260,23 @@ async function executeWindowsV2ReflexAction(
   );
   if (!recorded) {
     request.server.systemHealthDiagnostics.record('failed');
+    const failure = 'I opened that Windows data view, but could not record its result, so I cannot confirm its status. I did not try again.';
     return {
       handled: true,
       result: {
         tool: 'workspace_command',
         arguments: auditArgs,
-        result: auditResult,
+        result: {
+          redacted: true,
+          status: 'unverified',
+          topic: outcome.receipt.topic,
+          intent: outcome.intent,
+          failure,
+          outcomeUnknown: true,
+        },
         outcome: 'error',
         terminalStatus: 'unverified',
-        reply: 'I opened that Windows data view, but could not record its result, so I cannot confirm its status. I did not try again.',
+        reply: failure,
         note: 'Windows v2 show-data may have completed, but its result could not be recorded.',
       },
     };
