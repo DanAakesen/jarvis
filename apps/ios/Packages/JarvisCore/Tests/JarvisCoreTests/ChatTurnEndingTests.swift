@@ -2151,29 +2151,47 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
     }
 
     func testWarmOpenCoordinatorTracksCrossKindSequenceAndRejectsStaleRestoreAndAckBothDirections() {
-        var coordinator = ChatWarmOpenCoordinator(initialReplyRevision: 0, initialProactiveRevision: 0)
-
-        // 1) Cold reply load superseded by warm proactive revision with equal numeric revision cannot falsely acknowledge.
-        let coldSequence = coordinator.latestSequence
-        XCTAssertTrue(coordinator.noteProactiveRevision(1))
+        // 1) Cold reply load superseded by warm proactive revision with equal numeric revision (1 vs 1)
+        // cannot falsely acknowledge, and duplicate same-kind observations remain rejected even after clearPending().
+        var coldCoordinator = ChatWarmOpenCoordinator(initialReplyRevision: 1, initialProactiveRevision: 0)
+        let coldSequence = coldCoordinator.latestSequence
+        XCTAssertTrue(coldCoordinator.noteProactiveRevision(1))
+        XCTAssertFalse(
+            coldCoordinator.noteProactiveRevision(1),
+            "Duplicate same-kind proactive revision must be rejected"
+        )
         XCTAssertNil(
-            coordinator.acknowledgeInitialReplyIfCurrent(
-                revision: 0,
+            coldCoordinator.acknowledgeInitialReplyIfCurrent(
+                revision: 1,
                 initialSequence: coldSequence,
-                currentRevision: 0,
+                currentRevision: 1,
                 hasTarget: true,
                 completed: true
             ),
             "Stale cold reply must not acknowledge once a warm proactive revision arrived"
         )
-        coordinator.clearPending()
+        coldCoordinator.clearPending()
+        XCTAssertFalse(
+            coldCoordinator.noteProactiveRevision(1),
+            "Already-observed proactive revision must remain rejected after clearPending()"
+        )
 
-        // 2) Suspended -> reply(1) -> proactive(1) -> reply(2) -> active resume claims only latest reply(2) once.
+        // 2) Suspended -> reply(1) -> proactive(1) -> reply(2) -> active resume claims only latest reply(2) once,
+        // preserving equal numeric cross-kind replacement while rejecting same-kind duplicates.
+        var coordinator = ChatWarmOpenCoordinator(initialReplyRevision: 0, initialProactiveRevision: 0)
         XCTAssertTrue(coordinator.noteReplyRevision(1, hasTarget: true))
+        XCTAssertFalse(
+            coordinator.noteReplyRevision(1, hasTarget: true),
+            "Duplicate same-kind reply revision must be rejected"
+        )
         XCTAssertNil(coordinator.claimPendingRequest(isActiveSession: false, hasReplyTarget: true))
         XCTAssertEqual(coordinator.pendingOpen, .reply(revision: 1))
 
         XCTAssertTrue(coordinator.noteProactiveRevision(1))
+        XCTAssertFalse(
+            coordinator.noteProactiveRevision(1),
+            "Duplicate same-kind proactive revision must be rejected"
+        )
         XCTAssertEqual(coordinator.pendingOpen, .proactive(revision: 1))
 
         XCTAssertTrue(coordinator.noteReplyRevision(2, hasTarget: true))
@@ -2200,6 +2218,27 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
                     completed: true
                 ),
                 "Successful reply target must be acknowledged strictly once"
+            )
+        }
+
+        // 2b) Reverse suspended equal-numeric direction: proactive(1) -> reply(1) -> active resume claims reply(1).
+        var reverseSuspended = ChatWarmOpenCoordinator(initialReplyRevision: 0, initialProactiveRevision: 0)
+        XCTAssertTrue(reverseSuspended.noteProactiveRevision(1))
+        XCTAssertNil(reverseSuspended.claimPendingRequest(isActiveSession: false, hasReplyTarget: true))
+        XCTAssertEqual(reverseSuspended.pendingOpen, .proactive(revision: 1))
+        XCTAssertTrue(reverseSuspended.noteReplyRevision(1, hasTarget: true))
+        XCTAssertEqual(reverseSuspended.pendingOpen, .reply(revision: 1))
+        let claimedReverseReply1 = reverseSuspended.claimPendingRequest(isActiveSession: true, hasReplyTarget: true)
+        XCTAssertEqual(claimedReverseReply1?.kind, .reply(revision: 1))
+        if let claimedReverseReply1 {
+            XCTAssertEqual(
+                reverseSuspended.acknowledgeReplyIfCurrent(
+                    request: claimedReverseReply1,
+                    currentRevision: 1,
+                    hasTarget: true,
+                    completed: true
+                ),
+                1
             )
         }
 
