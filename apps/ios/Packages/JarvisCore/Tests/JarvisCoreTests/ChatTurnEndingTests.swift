@@ -1121,6 +1121,45 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         )
         XCTAssertTrue(activeCleanup.clearLoading)
         XCTAssertTrue(activeCleanup.markReadyForHandoff)
+
+        // Completed history load cancelled on .inactive (isObservationSuspended == false) before post-load recovery
+        // settles must NOT mark handoff ready even when session is valid and no pre-ack submission is active.
+        let inactiveUnsettledGen = coordinator.beginPrimaryLoad()
+        let inactiveUnsettledCleanup = coordinator.finishPrimaryLoad(
+            inactiveUnsettledGen,
+            completed: true,
+            isObservationSuspended: false,
+            hasActiveSharedPreAckSubmission: false,
+            isSessionValid: true,
+            recoverySettled: false,
+            taskCancelled: true,
+            needsPostLoadResumeRecovery: true
+        )
+        XCTAssertTrue(inactiveUnsettledCleanup.clearLoading)
+        XCTAssertFalse(inactiveUnsettledCleanup.allowInitialLoadRetry)
+        XCTAssertFalse(inactiveUnsettledCleanup.markReadyForHandoff)
+
+        // Pending post-load recovery or task cancellation alone also withholds cleanup markReadyForHandoff.
+        let cancelledGen = coordinator.beginPrimaryLoad()
+        XCTAssertFalse(
+            coordinator.finishPrimaryLoad(
+                cancelledGen,
+                completed: true,
+                recoverySettled: true,
+                taskCancelled: true,
+                needsPostLoadResumeRecovery: false
+            ).markReadyForHandoff
+        )
+        let pendingRecoveryGen = coordinator.beginPrimaryLoad()
+        XCTAssertFalse(
+            coordinator.finishPrimaryLoad(
+                pendingRecoveryGen,
+                completed: true,
+                recoverySettled: true,
+                taskCancelled: false,
+                needsPostLoadResumeRecovery: true
+            ).markReadyForHandoff
+        )
     }
 
     @MainActor
@@ -3032,5 +3071,587 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         invalidGate.release()
         _ = await invalidColdTask.value
         XCTAssertTrue(invalidState.acknowledgedRevisions.isEmpty, "Sign-out / session invalidation must block cold reply acknowledgement")
+    }
+
+    @MainActor
+    private final class HandoffRecoveryHarness {
+        var openingReplyTarget: String?
+        var replyOpenRevision: Int
+        var modelReplyTarget: String?
+        var historyCoordinator = ChatHistoryLoadCoordinator()
+        var didLoad = false
+        var isReadyForHandoff = false
+        var isAwaitingSharedSubmission = false
+        var needsPostLoadResumeRecovery = false
+        var isActiveSession = true
+        var isObservationSuspended = false
+        var isSessionInvalidated = false
+        var hasPendingDispatchedSubmission = true
+        var pendingHandoff: String?
+        var sentHandoffPrompts: [String] = []
+        var acknowledgedRevisions: [Int] = []
+        var events: [String] = []
+        var activityRefreshCount = 0
+
+        init(openingReplyTarget: String?, replyOpenRevision: Int) {
+            self.openingReplyTarget = openingReplyTarget
+            self.replyOpenRevision = replyOpenRevision
+            self.modelReplyTarget = openingReplyTarget
+        }
+
+        var isSessionValid: Bool { !isSessionInvalidated }
+
+        func acknowledge(_ revision: Int) {
+            acknowledgedRevisions.append(revision)
+            events.append("ack-\(revision)")
+            if replyOpenRevision == revision {
+                openingReplyTarget = nil
+            }
+        }
+
+        /// Mirrors JarvisChatScreen's handoff `.task(id:)` gate (`isActiveSession && isReadyForHandoff && !isAwaitingSharedSubmission`).
+        func evaluateHandoffGate() {
+            guard isActiveSession,
+                  isSessionValid,
+                  isReadyForHandoff,
+                  !isAwaitingSharedSubmission,
+                  let prompt = pendingHandoff else { return }
+            pendingHandoff = nil
+            sentHandoffPrompts.append(prompt)
+            events.append("handoff-post:\(prompt)")
+        }
+
+        func invalidateSession() {
+            isSessionInvalidated = true
+            isActiveSession = false
+            isReadyForHandoff = false
+            needsPostLoadResumeRecovery = false
+            historyCoordinator.invalidate()
+        }
+    }
+
+    @MainActor
+    func testColdLoadInactiveInterruptionBeforeRecoveryBlocksPendingHandoffUntilResumeSettlesAndPreservesRefreshOnlyReadiness() async {
+        // Scenario 1: Cold load applies reply target (acked once), then .inactive cancels during delayed
+        // reconciliation while isObservationSuspended stays false. Pending handoff at .inactive -> .active
+        // must stay blocked until ChatResumeCoordinator finishes reconciliation, then send once with no duplicate ack.
+        do {
+            let state = HandoffRecoveryHarness(openingReplyTarget: "reply-1", replyOpenRevision: 1)
+            let orchestrator = ChatWarmOpenOrchestrator(initialReplyRevision: 1, initialProactiveRevision: 0)
+            let coldReconcileGate = WarmOpenGate()
+            let resumeReconcileGate = WarmOpenGate()
+
+            let coldTask = Task<Bool, Never> { @MainActor in
+                await orchestrator.runActiveResume(
+                    isActiveSession: { state.isActiveSession },
+                    isObservationSuspended: { state.isObservationSuspended },
+                    isSessionInvalidated: { state.isSessionInvalidated },
+                    hasReplyTarget: { state.openingReplyTarget != nil },
+                    currentReplyRevision: { state.replyOpenRevision },
+                    beforeDrain: {
+                        guard !state.didLoad else { return true }
+                        let outcome = await orchestrator.runColdPrimaryLoad(
+                            isSessionInvalidated: { state.isSessionInvalidated },
+                            hasReplyTarget: { state.openingReplyTarget != nil },
+                            currentReplyRevision: { state.replyOpenRevision },
+                            clearInitialReplyTarget: { state.modelReplyTarget = nil },
+                            loadPrimary: { onReplyTargetApplied in
+                                state.didLoad = true
+                                let generation = state.historyCoordinator.beginPrimaryLoad()
+                                var completedHistoryLoad = false
+                                var recoverySettled = false
+                                defer {
+                                    let cleanup = state.historyCoordinator.finishPrimaryLoad(
+                                        generation,
+                                        completed: completedHistoryLoad,
+                                        isObservationSuspended: state.isObservationSuspended,
+                                        hasActiveSharedPreAckSubmission: state.isAwaitingSharedSubmission,
+                                        isSessionValid: state.isSessionValid,
+                                        recoverySettled: recoverySettled,
+                                        taskCancelled: Task.isCancelled,
+                                        needsPostLoadResumeRecovery: state.needsPostLoadResumeRecovery
+                                    )
+                                    if cleanup.markReadyForHandoff {
+                                        state.isReadyForHandoff = true
+                                        state.evaluateHandoffGate()
+                                    }
+                                }
+                                if let target = state.modelReplyTarget {
+                                    state.modelReplyTarget = nil
+                                    state.events.append("apply-\(target)")
+                                    completedHistoryLoad = true
+                                    onReplyTargetApplied()
+                                }
+                                state.historyCoordinator.endPrimaryLoad(generation)
+                                // Delayed post-load reconciliation before readiness is eligible.
+                                await coldReconcileGate.enterAndWaitForRelease()
+                                guard state.historyCoordinator.canContinuePrimaryLoad(
+                                    generation,
+                                    taskCancelled: Task.isCancelled,
+                                    isObservationSuspended: state.isObservationSuspended,
+                                    isSessionValid: state.isSessionValid
+                                ) else {
+                                    if state.isSessionValid && state.historyCoordinator.isCurrentGeneration(generation) {
+                                        state.needsPostLoadResumeRecovery = true
+                                        return .interrupted
+                                    }
+                                    return .supersededOrInvalidated
+                                }
+                                recoverySettled = true
+                                state.isReadyForHandoff = true
+                                state.evaluateHandoffGate()
+                                return .completed
+                            },
+                            onReplyAcknowledged: { state.acknowledge($0) }
+                        )
+                        return outcome == .completed || outcome == .unavailableOrFailed
+                    },
+                    perform: { _ in .completed },
+                    onReplyAcknowledged: { state.acknowledge($0) }
+                )
+            }
+
+            await coldReconcileGate.waitUntilEntered()
+            XCTAssertEqual(state.acknowledgedRevisions, [1])
+            XCTAssertNil(state.openingReplyTarget)
+            XCTAssertFalse(state.isReadyForHandoff)
+
+            // Transition to .inactive (NOT .background): isObservationSuspended stays false while Task is cancelled.
+            state.isActiveSession = false
+            XCTAssertFalse(state.isObservationSuspended)
+            orchestrator.cancelForInactivity()
+            coldReconcileGate.release()
+            let coldContinued = await coldTask.value
+
+            XCTAssertFalse(coldContinued)
+            XCTAssertTrue(state.didLoad)
+            XCTAssertTrue(state.needsPostLoadResumeRecovery)
+            XCTAssertFalse(state.isReadyForHandoff, "defer cleanup must not mark handoff ready before recovery settles")
+
+            // Pending prompt arrives and scene flips .inactive -> .active.
+            state.pendingHandoff = "Follow-up after reconcile"
+            state.isActiveSession = true
+            state.evaluateHandoffGate()
+            XCTAssertTrue(state.sentHandoffPrompts.isEmpty, "Pending handoff must not POST before resume reconciles")
+
+            let resumeTask = Task<Bool, Never> { @MainActor in
+                await orchestrator.runActiveResume(
+                    isActiveSession: { state.isActiveSession },
+                    isObservationSuspended: { state.isObservationSuspended },
+                    isSessionInvalidated: { state.isSessionInvalidated },
+                    hasReplyTarget: { state.openingReplyTarget != nil },
+                    currentReplyRevision: { state.replyOpenRevision },
+                    beforeDrain: {
+                        XCTAssertTrue(state.didLoad)
+                        guard state.needsPostLoadResumeRecovery || !state.isReadyForHandoff else { return true }
+                        let outcome = await ChatResumeCoordinator.run(
+                            isSessionValid: { state.isSessionValid },
+                            isObservationSuspended: { state.isObservationSuspended },
+                            isSending: { false },
+                            cancelledObservationTask: { nil },
+                            unwindingObservationTask: { nil },
+                            waitForSharedPreAckHandoff: {},
+                            adoptRecovery: {},
+                            hasPendingDispatchedSubmission: { state.hasPendingDispatchedSubmission },
+                            resolvePendingDispatchedSubmission: {
+                                await resumeReconcileGate.enterAndWaitForRelease()
+                                guard !Task.isCancelled, state.isSessionValid else { return }
+                                state.hasPendingDispatchedSubmission = false
+                                state.events.append("reconcile-resolved")
+                            },
+                            reattachActiveTurn: { .noActiveTurn },
+                            refreshHistory: { _ in },
+                            markReadyForHandoffIfEligible: {
+                                if state.isSessionValid
+                                    && !Task.isCancelled
+                                    && !state.isObservationSuspended
+                                    && state.didLoad
+                                    && !state.isReadyForHandoff
+                                    && !state.isAwaitingSharedSubmission {
+                                    state.isReadyForHandoff = true
+                                    state.evaluateHandoffGate()
+                                }
+                            },
+                            refreshActivity: {
+                                state.activityRefreshCount += 1
+                            }
+                        )
+                        if outcome != .aborted,
+                           state.isSessionValid,
+                           !Task.isCancelled,
+                           !state.isObservationSuspended,
+                           !state.isAwaitingSharedSubmission,
+                           state.isReadyForHandoff {
+                            state.needsPostLoadResumeRecovery = false
+                        }
+                        return !Task.isCancelled && state.isActiveSession && !state.isObservationSuspended
+                    },
+                    perform: { _ in .completed },
+                    onReplyAcknowledged: { state.acknowledge($0) }
+                )
+            }
+
+            // While resume reconciliation is still in flight, pending handoff must remain blocked (no early POST).
+            await resumeReconcileGate.waitUntilEntered()
+            state.evaluateHandoffGate()
+            XCTAssertFalse(state.isReadyForHandoff)
+            XCTAssertTrue(state.sentHandoffPrompts.isEmpty, "Handoff must remain blocked during in-flight reconciliation")
+            XCTAssertTrue(state.needsPostLoadResumeRecovery)
+
+            // Once reconciliation resolves safely, handoff unlocks and fires strictly once after reconciliation.
+            resumeReconcileGate.release()
+            let resumed = await resumeTask.value
+            XCTAssertTrue(resumed)
+            XCTAssertTrue(state.isReadyForHandoff)
+            XCTAssertFalse(state.needsPostLoadResumeRecovery)
+            XCTAssertEqual(state.sentHandoffPrompts, ["Follow-up after reconcile"])
+            XCTAssertNil(state.pendingHandoff)
+            XCTAssertEqual(
+                state.events,
+                ["apply-reply-1", "ack-1", "reconcile-resolved", "handoff-post:Follow-up after reconcile"]
+            )
+            XCTAssertEqual(state.acknowledgedRevisions, [1], "Cold reply target must never duplicate acknowledgement")
+        }
+
+        // Scenario 2: Reconciliation completes cleanly, then .inactive interrupts ONLY during refreshActivity().
+        // Valid handoff readiness must be preserved while needsPostLoadResumeRecovery remains true for refresh.
+        do {
+            let state = HandoffRecoveryHarness(openingReplyTarget: "reply-2", replyOpenRevision: 2)
+            let orchestrator = ChatWarmOpenOrchestrator(initialReplyRevision: 2, initialProactiveRevision: 0)
+            let refreshGate = WarmOpenGate()
+
+            let coldTask = Task<Bool, Never> { @MainActor in
+                await orchestrator.runActiveResume(
+                    isActiveSession: { state.isActiveSession },
+                    isObservationSuspended: { state.isObservationSuspended },
+                    isSessionInvalidated: { state.isSessionInvalidated },
+                    hasReplyTarget: { state.openingReplyTarget != nil },
+                    currentReplyRevision: { state.replyOpenRevision },
+                    beforeDrain: {
+                        let outcome = await orchestrator.runColdPrimaryLoad(
+                            isSessionInvalidated: { state.isSessionInvalidated },
+                            hasReplyTarget: { state.openingReplyTarget != nil },
+                            currentReplyRevision: { state.replyOpenRevision },
+                            clearInitialReplyTarget: { state.modelReplyTarget = nil },
+                            loadPrimary: { onReplyTargetApplied in
+                                state.didLoad = true
+                                let generation = state.historyCoordinator.beginPrimaryLoad()
+                                var completedHistoryLoad = false
+                                var recoverySettled = false
+                                defer {
+                                    let cleanup = state.historyCoordinator.finishPrimaryLoad(
+                                        generation,
+                                        completed: completedHistoryLoad,
+                                        isObservationSuspended: state.isObservationSuspended,
+                                        hasActiveSharedPreAckSubmission: state.isAwaitingSharedSubmission,
+                                        isSessionValid: state.isSessionValid,
+                                        recoverySettled: recoverySettled,
+                                        taskCancelled: Task.isCancelled,
+                                        needsPostLoadResumeRecovery: state.needsPostLoadResumeRecovery
+                                    )
+                                    if cleanup.markReadyForHandoff {
+                                        state.isReadyForHandoff = true
+                                    }
+                                }
+                                if let target = state.modelReplyTarget {
+                                    state.modelReplyTarget = nil
+                                    state.events.append("apply-\(target)")
+                                    completedHistoryLoad = true
+                                    onReplyTargetApplied()
+                                }
+                                state.historyCoordinator.endPrimaryLoad(generation)
+                                // Reconciliation completes before refreshActivity.
+                                state.hasPendingDispatchedSubmission = false
+                                state.events.append("reconcile-resolved")
+                                recoverySettled = true
+                                state.isReadyForHandoff = true
+                                // Interruption happens only during refreshActivity().
+                                await refreshGate.enterAndWaitForRelease()
+                                guard !Task.isCancelled, !state.isObservationSuspended else {
+                                    state.needsPostLoadResumeRecovery = true
+                                    return .interrupted
+                                }
+                                state.needsPostLoadResumeRecovery = false
+                                return .completed
+                            },
+                            onReplyAcknowledged: { state.acknowledge($0) }
+                        )
+                        return outcome == .completed
+                    },
+                    perform: { _ in .completed },
+                    onReplyAcknowledged: { state.acknowledge($0) }
+                )
+            }
+
+            await refreshGate.waitUntilEntered()
+            XCTAssertTrue(state.isReadyForHandoff)
+            state.isActiveSession = false
+            orchestrator.cancelForInactivity()
+            refreshGate.release()
+            _ = await coldTask.value
+
+            XCTAssertTrue(state.isReadyForHandoff, "Completed reconciliation must preserve valid readiness when interrupted only during refresh")
+            XCTAssertTrue(state.needsPostLoadResumeRecovery, "Refresh interruption must keep pending recovery true")
+            XCTAssertEqual(state.acknowledgedRevisions, [2])
+
+            state.pendingHandoff = "Prompt after refresh cancel"
+            state.isActiveSession = true
+            state.evaluateHandoffGate()
+            XCTAssertEqual(state.sentHandoffPrompts, ["Prompt after refresh cancel"])
+
+            // Subsequent active resume completes activity refresh and clears needsPostLoadResumeRecovery without duplicating ack.
+            let resumed = await orchestrator.runActiveResume(
+                isActiveSession: { state.isActiveSession },
+                isObservationSuspended: { state.isObservationSuspended },
+                isSessionInvalidated: { state.isSessionInvalidated },
+                hasReplyTarget: { state.openingReplyTarget != nil },
+                currentReplyRevision: { state.replyOpenRevision },
+                beforeDrain: {
+                    let outcome = await ChatResumeCoordinator.run(
+                        isSessionValid: { state.isSessionValid },
+                        isObservationSuspended: { state.isObservationSuspended },
+                        isSending: { false },
+                        cancelledObservationTask: { nil },
+                        unwindingObservationTask: { nil },
+                        waitForSharedPreAckHandoff: {},
+                        adoptRecovery: {},
+                        hasPendingDispatchedSubmission: { false },
+                        resolvePendingDispatchedSubmission: {},
+                        reattachActiveTurn: { .noActiveTurn },
+                        refreshHistory: { _ in },
+                        markReadyForHandoffIfEligible: {},
+                        refreshActivity: { state.activityRefreshCount += 1 }
+                    )
+                    if outcome != .aborted, state.isReadyForHandoff {
+                        state.needsPostLoadResumeRecovery = false
+                    }
+                    return true
+                },
+                perform: { _ in .completed },
+                onReplyAcknowledged: { state.acknowledge($0) }
+            )
+            XCTAssertTrue(resumed)
+            XCTAssertFalse(state.needsPostLoadResumeRecovery)
+            XCTAssertEqual(state.activityRefreshCount, 1)
+            XCTAssertEqual(state.acknowledgedRevisions, [2])
+        }
+
+        // Scenario 3: Supersession by newer warm reply (rev 2) during .inactive after pre-recovery interruption,
+        // followed by active resume with a pending handoff: reconciliation settles first, handoff sends once,
+        // and warm reply(2) drains and acknowledges once with zero duplicate ack of rev 1.
+        do {
+            let state = HandoffRecoveryHarness(openingReplyTarget: "reply-1", replyOpenRevision: 1)
+            let orchestrator = ChatWarmOpenOrchestrator(initialReplyRevision: 1, initialProactiveRevision: 0)
+            let coldGate = WarmOpenGate()
+            let reattachGate = WarmOpenGate()
+
+            let coldTask = Task<Bool, Never> { @MainActor in
+                await orchestrator.runActiveResume(
+                    isActiveSession: { state.isActiveSession },
+                    isObservationSuspended: { state.isObservationSuspended },
+                    isSessionInvalidated: { state.isSessionInvalidated },
+                    hasReplyTarget: { state.openingReplyTarget != nil },
+                    currentReplyRevision: { state.replyOpenRevision },
+                    beforeDrain: {
+                        let outcome = await orchestrator.runColdPrimaryLoad(
+                            isSessionInvalidated: { state.isSessionInvalidated },
+                            hasReplyTarget: { state.openingReplyTarget != nil },
+                            currentReplyRevision: { state.replyOpenRevision },
+                            clearInitialReplyTarget: { state.modelReplyTarget = nil },
+                            loadPrimary: { onReplyTargetApplied in
+                                state.didLoad = true
+                                let generation = state.historyCoordinator.beginPrimaryLoad()
+                                var completedHistoryLoad = false
+                                let recoverySettled = false
+                                defer {
+                                    let cleanup = state.historyCoordinator.finishPrimaryLoad(
+                                        generation,
+                                        completed: completedHistoryLoad,
+                                        isObservationSuspended: state.isObservationSuspended,
+                                        hasActiveSharedPreAckSubmission: false,
+                                        isSessionValid: state.isSessionValid,
+                                        recoverySettled: recoverySettled,
+                                        taskCancelled: Task.isCancelled,
+                                        needsPostLoadResumeRecovery: state.needsPostLoadResumeRecovery
+                                    )
+                                    if cleanup.markReadyForHandoff { state.isReadyForHandoff = true }
+                                }
+                                if let target = state.modelReplyTarget {
+                                    state.modelReplyTarget = nil
+                                    state.events.append("apply-\(target)")
+                                    completedHistoryLoad = true
+                                    onReplyTargetApplied()
+                                }
+                                await coldGate.enterAndWaitForRelease()
+                                state.needsPostLoadResumeRecovery = true
+                                return .interrupted
+                            },
+                            onReplyAcknowledged: { state.acknowledge($0) }
+                        )
+                        return outcome == .completed
+                    },
+                    perform: { _ in .completed },
+                    onReplyAcknowledged: { state.acknowledge($0) }
+                )
+            }
+
+            await coldGate.waitUntilEntered()
+            state.isActiveSession = false
+            orchestrator.cancelForInactivity()
+            coldGate.release()
+            _ = await coldTask.value
+            XCTAssertFalse(state.isReadyForHandoff)
+            XCTAssertEqual(state.acknowledgedRevisions, [1])
+
+            // Newer warm reply (rev 2) and pending handoff arrive while inactive.
+            state.openingReplyTarget = "reply-2"
+            state.replyOpenRevision = 2
+            XCTAssertTrue(orchestrator.noteReplyRevision(2, hasTarget: true))
+            state.pendingHandoff = "Prompt after warm supersession"
+            state.isActiveSession = true
+            state.evaluateHandoffGate()
+            XCTAssertTrue(state.sentHandoffPrompts.isEmpty, "Must not POST before resume reattach settles")
+
+            let resumeTask = Task<Bool, Never> { @MainActor in
+                await orchestrator.runActiveResume(
+                    isActiveSession: { state.isActiveSession },
+                    isObservationSuspended: { state.isObservationSuspended },
+                    isSessionInvalidated: { state.isSessionInvalidated },
+                    hasReplyTarget: { state.openingReplyTarget != nil },
+                    currentReplyRevision: { state.replyOpenRevision },
+                    beforeDrain: {
+                        let outcome = await ChatResumeCoordinator.run(
+                            isSessionValid: { state.isSessionValid },
+                            isObservationSuspended: { state.isObservationSuspended },
+                            isSending: { false },
+                            cancelledObservationTask: { nil },
+                            unwindingObservationTask: { nil },
+                            waitForSharedPreAckHandoff: {},
+                            adoptRecovery: {},
+                            hasPendingDispatchedSubmission: { false },
+                            resolvePendingDispatchedSubmission: {},
+                            reattachActiveTurn: {
+                                await reattachGate.enterAndWaitForRelease()
+                                state.events.append("reattach-settled")
+                                return .noActiveTurn
+                            },
+                            refreshHistory: { _ in },
+                            markReadyForHandoffIfEligible: {
+                                state.isReadyForHandoff = true
+                                state.evaluateHandoffGate()
+                            },
+                            refreshActivity: {}
+                        )
+                        if outcome != .aborted, state.isReadyForHandoff {
+                            state.needsPostLoadResumeRecovery = false
+                        }
+                        return true
+                    },
+                    perform: { kind in
+                        if case .reply = kind, let target = state.openingReplyTarget {
+                            state.events.append("warm-\(target)")
+                        }
+                        return .completed
+                    },
+                    onReplyAcknowledged: { state.acknowledge($0) }
+                )
+            }
+
+            await reattachGate.waitUntilEntered()
+            state.evaluateHandoffGate()
+            XCTAssertFalse(state.isReadyForHandoff)
+            XCTAssertTrue(state.sentHandoffPrompts.isEmpty)
+
+            reattachGate.release()
+            let resumed = await resumeTask.value
+            XCTAssertTrue(resumed)
+            XCTAssertTrue(state.isReadyForHandoff)
+            XCTAssertFalse(state.needsPostLoadResumeRecovery)
+            XCTAssertEqual(state.sentHandoffPrompts, ["Prompt after warm supersession"])
+            XCTAssertEqual(state.acknowledgedRevisions, [1, 2])
+            XCTAssertNil(state.openingReplyTarget)
+            XCTAssertEqual(
+                state.events,
+                [
+                    "apply-reply-1",
+                    "ack-1",
+                    "reattach-settled",
+                    "handoff-post:Prompt after warm supersession",
+                    "warm-reply-2",
+                    "ack-2"
+                ]
+            )
+        }
+
+        // Scenario 4: Session invalidation / sign-out during delayed recovery never unlocks handoff or sends POST.
+        do {
+            let state = HandoffRecoveryHarness(openingReplyTarget: "reply-3", replyOpenRevision: 3)
+            let orchestrator = ChatWarmOpenOrchestrator(initialReplyRevision: 3, initialProactiveRevision: 0)
+            let invalidationGate = WarmOpenGate()
+            state.pendingHandoff = "Must never post"
+
+            let coldTask = Task<Bool, Never> { @MainActor in
+                await orchestrator.runActiveResume(
+                    isActiveSession: { state.isActiveSession },
+                    isObservationSuspended: { state.isObservationSuspended },
+                    isSessionInvalidated: { state.isSessionInvalidated },
+                    hasReplyTarget: { state.openingReplyTarget != nil },
+                    currentReplyRevision: { state.replyOpenRevision },
+                    beforeDrain: {
+                        let outcome = await orchestrator.runColdPrimaryLoad(
+                            isSessionInvalidated: { state.isSessionInvalidated },
+                            hasReplyTarget: { state.openingReplyTarget != nil },
+                            currentReplyRevision: { state.replyOpenRevision },
+                            clearInitialReplyTarget: { state.modelReplyTarget = nil },
+                            loadPrimary: { onReplyTargetApplied in
+                                state.didLoad = true
+                                let generation = state.historyCoordinator.beginPrimaryLoad()
+                                var completedHistoryLoad = false
+                                let recoverySettled = false
+                                defer {
+                                    let cleanup = state.historyCoordinator.finishPrimaryLoad(
+                                        generation,
+                                        completed: completedHistoryLoad,
+                                        isObservationSuspended: state.isObservationSuspended,
+                                        hasActiveSharedPreAckSubmission: false,
+                                        isSessionValid: state.isSessionValid,
+                                        recoverySettled: recoverySettled,
+                                        taskCancelled: Task.isCancelled,
+                                        needsPostLoadResumeRecovery: state.needsPostLoadResumeRecovery
+                                    )
+                                    if cleanup.markReadyForHandoff {
+                                        state.isReadyForHandoff = true
+                                        state.evaluateHandoffGate()
+                                    }
+                                }
+                                if state.modelReplyTarget != nil {
+                                    state.modelReplyTarget = nil
+                                    completedHistoryLoad = true
+                                    onReplyTargetApplied()
+                                }
+                                await invalidationGate.enterAndWaitForRelease()
+                                guard state.isSessionValid else { return .supersededOrInvalidated }
+                                return .completed
+                            },
+                            onReplyAcknowledged: { state.acknowledge($0) }
+                        )
+                        return outcome == .completed
+                    },
+                    perform: { _ in .completed },
+                    onReplyAcknowledged: { state.acknowledge($0) }
+                )
+            }
+
+            await invalidationGate.waitUntilEntered()
+            state.invalidateSession()
+            orchestrator.teardown()
+            invalidationGate.release()
+            let continued = await coldTask.value
+
+            XCTAssertFalse(continued)
+            XCTAssertFalse(state.isReadyForHandoff)
+            XCTAssertTrue(state.sentHandoffPrompts.isEmpty, "Invalidated session must never send a pending handoff")
+            XCTAssertEqual(state.pendingHandoff, "Must never post")
+        }
     }
 }

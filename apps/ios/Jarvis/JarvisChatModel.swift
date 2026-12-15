@@ -401,7 +401,11 @@ final class JarvisChatModel: ObservableObject {
         guard let client else {
             historyError = startupError ?? "Chat is unavailable."
             isLoading = false
-            if isSessionValid && !lifecycle.isObservationSuspended && !hasActiveSharedPreAckSubmission {
+            if isSessionValid
+                && !Task.isCancelled
+                && !lifecycle.isObservationSuspended
+                && !hasActiveSharedPreAckSubmission
+                && !needsPostLoadResumeRecovery {
                 isReadyForHandoff = true
             }
             return .unavailableOrFailed
@@ -410,6 +414,7 @@ final class JarvisChatModel: ObservableObject {
         let generation = beginHistoryLoad()
         isLoading = messages.isEmpty
         var completedHistoryLoad = false
+        var recoverySettled = false
         var primaryLoadFailed = false
         let initialReplyTarget = replyTarget
         defer {
@@ -418,7 +423,10 @@ final class JarvisChatModel: ObservableObject {
                 completed: completedHistoryLoad,
                 isObservationSuspended: lifecycle.isObservationSuspended,
                 hasActiveSharedPreAckSubmission: hasActiveSharedPreAckSubmission,
-                isSessionValid: isSessionValid
+                isSessionValid: isSessionValid,
+                recoverySettled: recoverySettled,
+                taskCancelled: Task.isCancelled,
+                needsPostLoadResumeRecovery: needsPostLoadResumeRecovery
             )
             if cleanup.clearLoading {
                 isLoading = false
@@ -518,7 +526,10 @@ final class JarvisChatModel: ObservableObject {
             return outcome
         }
         if !hasActiveSharedPreAckSubmission {
+            recoverySettled = true
             isReadyForHandoff = true
+        } else {
+            needsPostLoadResumeRecovery = true
         }
         await refreshActivity()
         guard isSessionValid, historyCoordinator.isCurrentGeneration(generation) else {
@@ -528,7 +539,9 @@ final class JarvisChatModel: ObservableObject {
             needsPostLoadResumeRecovery = true
             return .interrupted
         }
-        needsPostLoadResumeRecovery = false
+        if recoverySettled && !hasActiveSharedPreAckSubmission {
+            needsPostLoadResumeRecovery = false
+        }
         return primaryLoadFailed ? .unavailableOrFailed : .completed
     }
 
@@ -640,13 +653,17 @@ final class JarvisChatModel: ObservableObject {
         didLoad = true
         isLoading = messages.isEmpty
         var completedAttempt = false
+        var recoverySettled = false
         defer {
             let cleanup = historyCoordinator.finishPrimaryLoad(
                 generation,
                 completed: completedAttempt,
                 isObservationSuspended: lifecycle.isObservationSuspended,
                 hasActiveSharedPreAckSubmission: hasActiveSharedPreAckSubmission,
-                isSessionValid: isSessionValid
+                isSessionValid: isSessionValid,
+                recoverySettled: recoverySettled,
+                taskCancelled: Task.isCancelled,
+                needsPostLoadResumeRecovery: needsPostLoadResumeRecovery
             )
             if cleanup.clearLoading {
                 isLoading = false
@@ -666,6 +683,9 @@ final class JarvisChatModel: ObservableObject {
             completedAttempt = true
         case .unavailableOrFailed:
             completedAttempt = true
+            if !isReadyForHandoff {
+                needsPostLoadResumeRecovery = true
+            }
             return .unavailableOrFailed
         case .interrupted:
             return .interrupted
@@ -682,14 +702,26 @@ final class JarvisChatModel: ObservableObject {
             taskCancelled: Task.isCancelled,
             isObservationSuspended: lifecycle.isObservationSuspended,
             isSessionValid: isSessionValid
-        ) else { return interruptedOrSupersededOutcome(for: generation) }
+        ) else {
+            let outcome = interruptedOrSupersededOutcome(for: generation)
+            if outcome == .interrupted {
+                needsPostLoadResumeRecovery = true
+            }
+            return outcome
+        }
         await waitForSharedPreAckHandoffIfNeeded()
         guard historyCoordinator.canContinuePrimaryLoad(
             generation,
             taskCancelled: Task.isCancelled,
             isObservationSuspended: lifecycle.isObservationSuspended,
             isSessionValid: isSessionValid
-        ) else { return interruptedOrSupersededOutcome(for: generation) }
+        ) else {
+            let outcome = interruptedOrSupersededOutcome(for: generation)
+            if outcome == .interrupted {
+                needsPostLoadResumeRecovery = true
+            }
+            return outcome
+        }
         adoptSharedTurnRecovery()
         syncSharedSubmissionState()
         if hasPendingDispatchedSubmission {
@@ -702,16 +734,29 @@ final class JarvisChatModel: ObservableObject {
             taskCancelled: Task.isCancelled,
             isObservationSuspended: lifecycle.isObservationSuspended,
             isSessionValid: isSessionValid
-        ) else { return interruptedOrSupersededOutcome(for: generation) }
+        ) else {
+            let outcome = interruptedOrSupersededOutcome(for: generation)
+            if outcome == .interrupted {
+                needsPostLoadResumeRecovery = true
+            }
+            return outcome
+        }
         if !hasActiveSharedPreAckSubmission {
+            recoverySettled = true
             isReadyForHandoff = true
+        } else {
+            needsPostLoadResumeRecovery = true
         }
         await refreshActivity()
         guard isSessionValid, historyCoordinator.isCurrentGeneration(generation) else {
             return .supersededOrInvalidated
         }
         guard !Task.isCancelled, !lifecycle.isObservationSuspended else {
+            needsPostLoadResumeRecovery = true
             return .interrupted
+        }
+        if recoverySettled && !hasActiveSharedPreAckSubmission {
+            needsPostLoadResumeRecovery = false
         }
         return .completed
     }
@@ -729,13 +774,17 @@ final class JarvisChatModel: ObservableObject {
         isLoading = messages.isEmpty
         if messages.isEmpty { historyError = nil }
         var completedRefresh = false
+        var recoverySettled = false
         defer {
             let cleanup = historyCoordinator.finishPrimaryLoad(
                 generation,
                 completed: completedRefresh,
                 isObservationSuspended: lifecycle.isObservationSuspended,
                 hasActiveSharedPreAckSubmission: hasActiveSharedPreAckSubmission,
-                isSessionValid: isSessionValid
+                isSessionValid: isSessionValid,
+                recoverySettled: recoverySettled,
+                taskCancelled: Task.isCancelled,
+                needsPostLoadResumeRecovery: needsPostLoadResumeRecovery
             )
             if cleanup.clearLoading { isLoading = false }
             if cleanup.markReadyForHandoff { isReadyForHandoff = true }
@@ -752,6 +801,9 @@ final class JarvisChatModel: ObservableObject {
         }
         guard page != nil else {
             completedRefresh = true
+            if !isReadyForHandoff {
+                needsPostLoadResumeRecovery = true
+            }
             return .unavailableOrFailed
         }
         completedRefresh = true
@@ -762,14 +814,26 @@ final class JarvisChatModel: ObservableObject {
             taskCancelled: Task.isCancelled,
             isObservationSuspended: lifecycle.isObservationSuspended,
             isSessionValid: isSessionValid
-        ) else { return interruptedOrSupersededOutcome(for: generation) }
+        ) else {
+            let outcome = interruptedOrSupersededOutcome(for: generation)
+            if outcome == .interrupted {
+                needsPostLoadResumeRecovery = true
+            }
+            return outcome
+        }
         await waitForSharedPreAckHandoffIfNeeded()
         guard historyCoordinator.canContinuePrimaryLoad(
             generation,
             taskCancelled: Task.isCancelled,
             isObservationSuspended: lifecycle.isObservationSuspended,
             isSessionValid: isSessionValid
-        ) else { return interruptedOrSupersededOutcome(for: generation) }
+        ) else {
+            let outcome = interruptedOrSupersededOutcome(for: generation)
+            if outcome == .interrupted {
+                needsPostLoadResumeRecovery = true
+            }
+            return outcome
+        }
         adoptSharedTurnRecovery()
         syncSharedSubmissionState()
         if hasPendingDispatchedSubmission {
@@ -782,16 +846,29 @@ final class JarvisChatModel: ObservableObject {
             taskCancelled: Task.isCancelled,
             isObservationSuspended: lifecycle.isObservationSuspended,
             isSessionValid: isSessionValid
-        ) else { return interruptedOrSupersededOutcome(for: generation) }
+        ) else {
+            let outcome = interruptedOrSupersededOutcome(for: generation)
+            if outcome == .interrupted {
+                needsPostLoadResumeRecovery = true
+            }
+            return outcome
+        }
         if !hasActiveSharedPreAckSubmission {
+            recoverySettled = true
             isReadyForHandoff = true
+        } else {
+            needsPostLoadResumeRecovery = true
         }
         await refreshActivity()
         guard isSessionValid, historyCoordinator.isCurrentGeneration(generation) else {
             return .supersededOrInvalidated
         }
         guard !Task.isCancelled, !lifecycle.isObservationSuspended else {
+            needsPostLoadResumeRecovery = true
             return .interrupted
+        }
+        if recoverySettled && !hasActiveSharedPreAckSubmission {
+            needsPostLoadResumeRecovery = false
         }
         return .completed
     }
@@ -1290,6 +1367,7 @@ final class JarvisChatModel: ObservableObject {
         guard lifecycle.isObservationSuspended
             || lifecycle.needsRecoveryOnResume
             || needsPostLoadResumeRecovery
+            || !isReadyForHandoff
             || hasActiveSharedPreAckSubmission
             || sendTask?.isCancelled == true else {
             return
@@ -1298,16 +1376,25 @@ final class JarvisChatModel: ObservableObject {
     }
 
     func resume() async {
-        guard isSessionValid else { return }
+        guard isSessionValid, !Task.isCancelled else { return }
         guard !fixtureMode || JarvisChatFeedbackFixtureTransport.isEnabled else { return }
-        resumeTask?.cancel()
+        let previous = resumeTask
+        previous?.cancel()
+        if let previous {
+            await previous.value
+            guard !Task.isCancelled, isSessionValid else { return }
+        }
         lifecycle.resumeObservation()
         let task = Task { [weak self] in
             guard let self else { return }
             await self.performResume()
         }
         resumeTask = task
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func performResume() async {
@@ -1343,7 +1430,12 @@ final class JarvisChatModel: ObservableObject {
                 _ = await self.refreshHistory(liveUpdate ? .liveUpdate : .normal)
             },
             markReadyForHandoffIfEligible: {
-                if self.didLoad && !self.isReadyForHandoff && !self.hasActiveSharedPreAckSubmission {
+                if self.isSessionValid
+                    && !Task.isCancelled
+                    && !self.lifecycle.isObservationSuspended
+                    && self.didLoad
+                    && !self.isReadyForHandoff
+                    && !self.hasActiveSharedPreAckSubmission {
                     self.isReadyForHandoff = true
                 }
             },
@@ -1354,7 +1446,9 @@ final class JarvisChatModel: ObservableObject {
         if outcome != .aborted,
            isSessionValid,
            !Task.isCancelled,
-           !lifecycle.isObservationSuspended {
+           !lifecycle.isObservationSuspended,
+           !hasActiveSharedPreAckSubmission,
+           isReadyForHandoff {
             needsPostLoadResumeRecovery = false
         }
     }

@@ -304,10 +304,10 @@ public final class ChatWarmOpenOrchestrator {
     /// is valid, and the current target prop still matches the initial cold reply revision.
     @discardableResult
     public func acknowledgeColdReplyIfCurrent(
-        isSessionInvalidated: () -> Bool,
-        hasReplyTarget: () -> Bool,
-        currentReplyRevision: () -> Int,
-        onReplyAcknowledged: (Int) -> Void
+        isSessionInvalidated: @MainActor () -> Bool,
+        hasReplyTarget: @MainActor () -> Bool,
+        currentReplyRevision: @MainActor () -> Int,
+        onReplyAcknowledged: @MainActor (Int) -> Void
     ) -> Int? {
         guard !isSessionInvalidated(),
               let acknowledged = coordinator.acknowledgeInitialReplyIfCurrent(
@@ -649,12 +649,18 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
     /// Completes or cancels a primary history load without letting a superseded load clear a newer load's busy state.
     /// When a load cancels before applying either history or an error on the current generation, `allowInitialLoadRetry`
     /// permits retry while `markReadyForHandoff` stays `false` so handoff sends wait for a completed, active load.
+    /// Even after history applies (`completed == true`), `markReadyForHandoff` stays `false` unless post-load
+    /// recovery has settled (`recoverySettled == true`), the task is uncancelled (`!taskCancelled`), and no
+    /// post-load resume recovery remains pending (`!needsPostLoadResumeRecovery`).
     public mutating func finishPrimaryLoad(
         _ generation: Int,
         completed: Bool,
         isObservationSuspended: Bool = false,
         hasActiveSharedPreAckSubmission: Bool = false,
-        isSessionValid: Bool = true
+        isSessionValid: Bool = true,
+        recoverySettled: Bool = true,
+        taskCancelled: Bool = false,
+        needsPostLoadResumeRecovery: Bool = false
     ) -> PrimaryLoadCleanup {
         endPrimaryLoad(generation)
         guard isCurrentGeneration(generation) else {
@@ -667,7 +673,13 @@ public struct ChatHistoryLoadCoordinator: Equatable, Sendable {
         return PrimaryLoadCleanup(
             clearLoading: true,
             allowInitialLoadRetry: isSessionValid && !completed,
-            markReadyForHandoff: isSessionValid && completed && !isObservationSuspended && !hasActiveSharedPreAckSubmission
+            markReadyForHandoff: isSessionValid
+                && completed
+                && recoverySettled
+                && !taskCancelled
+                && !isObservationSuspended
+                && !hasActiveSharedPreAckSubmission
+                && !needsPostLoadResumeRecovery
         )
     }
 
