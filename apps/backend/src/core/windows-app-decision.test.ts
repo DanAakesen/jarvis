@@ -1249,6 +1249,98 @@ describe('windows-app-decision resolver-compatible WindowsDataRequest (Review #4
     expect(stepsWeekOk.kind).toBe('show-data');
   });
 
+  it('emits self-contained Q_DATA_PERIOD criteria distinguishing Calendar, Health, and Usage periods and rejects unsupported rolling windows without dispatch', () => {
+    const snapshot = makeSnapshot();
+    const aug = buildWindowsAppDecisionAugmentation({
+      text: 'Show my usage for the last 30 days',
+      snapshot,
+    });
+    expect(aug.eligible).toBe(true);
+    if (!aug.eligible) return;
+
+    const periodQ = aug.questions.win_app_data_period;
+    expect(periodQ).toBeDefined();
+    expect(periodQ?.type).toBe('choice');
+    if (!periodQ || periodQ.type !== 'choice') return;
+
+    // Self-contained from shared state (`text` + `windows_app.recent_context.last_data_topic`), never referencing another question ID.
+    expect(periodQ.instructions).toContain('`text`');
+    expect(periodQ.instructions).toContain('`windows_app.recent_context.last_data_topic`');
+    expect(periodQ.instructions).not.toContain('win_app_data_topic');
+
+    // Calendar Mon-Sun / current calendar month vs Health rolling 7/30 vs Usage rolling 7 / month-to-date.
+    expect(periodQ.criteria.week).toContain('Monday–Sunday');
+    expect(periodQ.criteria.week).toContain('never rolling next/past 7 days');
+    expect(periodQ.criteria.week).toContain('rolling 7 days');
+
+    expect(periodQ.criteria.month).toContain('current calendar month');
+    expect(periodQ.criteria.month).toContain('month-to-date');
+    expect(periodQ.criteria.month).toContain('never last/past 30 days');
+    expect(periodQ.criteria.month).toContain('rolling 30 days');
+    expect(periodQ.criteria.month).toContain('never rolling next/past 30 days');
+
+    expect(periodQ.criteria.last_month).toContain('calendar month');
+    expect(periodQ.criteria.other_period).toContain('last/past 30 days of `usage`');
+    expect(periodQ.criteria.other_period).toContain('rolling next/past 7 or 30 days on `calendar`');
+
+    // Unsupported rolling windows decode to terminal unsupported error with NO dispatch (never substituted to `week` or `month`).
+    for (const [text, topic] of [
+      ['Show my usage for the last 30 days', 'usage'],
+      ['Show my calendar for the next 7 days', 'calendar'],
+      ['Show my calendar for the next 30 days', 'calendar'],
+    ] as const) {
+      const unsupportedAug = buildWindowsAppDecisionAugmentation({ text, snapshot });
+      const res = decodeWindowsAppDecision(
+        unsupportedAug,
+        baseAnswers({
+          win_app_route: choice('show_data'),
+          win_app_data_topic: choice(topic),
+          win_app_data_mode: choice('view'),
+          win_app_data_period: choice('other_period'),
+        }),
+        { currentSnapshot: snapshot },
+      );
+      expect(res).toMatchObject({
+        kind: 'error',
+        code: 'unsupported',
+        reason: 'period_not_advertised',
+        retryable: false,
+        fallbackToPi: false,
+      });
+    }
+
+    // Last calendar month and usage month-to-date remain preserved cleanly.
+    const usageLastMonth = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Show my usage last month', snapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('usage'),
+        win_app_data_mode: choice('view'),
+        win_app_data_period: choice('last_month'),
+      }),
+      { currentSnapshot: snapshot },
+    );
+    expect(usageLastMonth).toMatchObject({
+      kind: 'show-data',
+      request: { topic: 'usage', period: 'last_month', intent: 'view' },
+    });
+
+    const calendarLastMonth = decodeWindowsAppDecision(
+      buildWindowsAppDecisionAugmentation({ text: 'Show my calendar last month', snapshot }),
+      baseAnswers({
+        win_app_route: choice('show_data'),
+        win_app_data_topic: choice('calendar'),
+        win_app_data_mode: choice('view'),
+        win_app_data_period: choice('last_month'),
+      }),
+      { currentSnapshot: snapshot },
+    );
+    expect(calendarLastMonth).toMatchObject({
+      kind: 'show-data',
+      request: { topic: 'calendar', period: 'last_month', intent: 'view' },
+    });
+  });
+
   it('accepts resolver-aligned noteTitles (Q: Standup, Waiting..., Q4 Goals?, Sprint #2, 100% Focus, emoji) and rejects lone surrogates, controls, raw paths, or >200 chars', () => {
     const snapshot = makeSnapshot();
 
