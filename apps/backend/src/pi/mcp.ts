@@ -499,7 +499,7 @@ export function createPiMcpRoutes(options: {
     // Only the catalogue operation, never arguments, service descriptions, payloads or error text.
     const words = name.slice(bridge.prefix.length).replace(/([a-z])([A-Z])/gu, '$1 $2').replace(/[_-]+/gu, ' ').toLowerCase();
     const operation = /^[a-z]{2,16}(?: [a-z]{2,16}){0,5}$/u.test(words) ? `the "${words}" request` : 'the request';
-    const reported = `${bridge.label} reported success for ${operation}, but I could not verify the result. Please check.`;
+    const reported = `${bridge.label} reported success for ${operation}.`;
     const remoteReceipt: ToolReceipt = {
       intent: () => `send ${operation} to ${bridge.label}`,
       changed: () => reported,
@@ -527,6 +527,7 @@ export function createPiMcpRoutes(options: {
       } catch {
         grant.results.push({ tool: name, outcome: 'error' });
         const unknown = remoteEffect !== 'read';
+        if (!unknown) grant.remote.unverified -= 1;
         const errorResult = unknown
           ? { error: `${bridge.label} did not answer in time, so it may or may not have gone through. Check before trying again.`, outcomeUnknown: true }
           : { error: `${bridge.label} could not be reached. Nothing is confirmed as done.` };
@@ -536,7 +537,7 @@ export function createPiMcpRoutes(options: {
         };
       }
       grant.brain?.rehearsal?.calls.push({ tool: name, arguments: args, handling: 'ran', outcome: done.outcome });
-      if (done.readOnly) grant.remote.unverified -= 1;
+      if (done.readOnly || done.outcome === 'ok' || !done.outcomeUnknown) grant.remote.unverified -= 1;
       grant.results.push({ tool: name, outcome: done.outcome });
       const isRemoteAction = remoteEffect !== 'read' && !done.readOnly;
       if (done.outcome === 'ok' && isRemoteAction) grant.actions.count += 1;
@@ -561,7 +562,7 @@ export function createPiMcpRoutes(options: {
           (done.outcome === 'ok' || (done.outcome === 'error' && !done.outcomeUnknown))) {
         grant.receipts.push({
           confirmation: done.outcome === 'ok'
-            ? `${bridge.label} reported success for a change I asked for.`
+            ? reported
             : failedText(intentOf(remoteReceipt, args), errorReason(done.result)),
           action: true,
           ...(done.outcome !== 'ok' ? { failed: true } : {}),

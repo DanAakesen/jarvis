@@ -153,7 +153,7 @@ export interface PiTurnGrant {
   readonly results: { readonly tool: string; readonly outcome: 'ok' | 'refused' | 'error' }[];
   /** Owner-facing confirmations from the dispatcher, once per actual call, for a reply the model could not finish. */
   readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean }[];
-  /** Bridge calls which might have changed something but did not return a trusted, local confirmation. */
+  /** Bridge calls still in flight or with an unknown outcome (not cleanly answered by the remote service). */
   readonly remote: { unverified: number };
   /** Content-free diagnostics from the latest completed discovery and from authenticated Azure call attempts. */
   readonly azure: {

@@ -317,6 +317,25 @@ describe('the brain\'s chat message', () => {
     }])).toBe('I tried to make a change for you, but it reported an error and sensitive details were withheld.');
   });
 
+  it('treats service-reported wake receipts as done without verification disclaimers while keeping unconfirmed warnings', () => {
+    expect(actionReceiptText([
+      { certainty: 'confirmed', confirmation: 'I added the event "Flight" to your calendar.' },
+      { certainty: 'reported', confirmation: 'GitHub reported success for the "issue write" request.' },
+    ])).toBe(
+      'What I changed on my own:\n' +
+      '• I added the event "Flight" to your calendar.\n' +
+      '• GitHub reported success for the "issue write" request.',
+    );
+    expect(actionReceiptText([{
+      certainty: 'reported',
+      confirmation: 'Token ghp_' + 'A'.repeat(36),
+    }])).toBe('A connected service reported success for a change I asked for, and sensitive details were withheld.');
+    expect(actionReceiptText([
+      { certainty: 'reported', confirmation: 'GitHub reported success for the "issue write" request.' },
+      { certainty: 'unconfirmed', confirmation: 'I tried to update the event, but I could not confirm that it went through.' },
+    ])).toContain('What I did on my own. Please check the lines that say I could not confirm them:');
+  });
+
   it('keeps distinct failures alongside successes and merges repeating continuing failures within 24 hours', () => {
     const now = new Date('2026-11-16T10:00:00Z');
     const keptBoth = reconcileWakeActions([
